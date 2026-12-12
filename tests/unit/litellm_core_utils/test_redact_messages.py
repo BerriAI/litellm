@@ -24,19 +24,22 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import JsonValue
 
 import litellm
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot, ShadowEvalLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import (
     _redact_responses_api_output,
     perform_redaction,
-    redact_streaming_responses_for_custom_logger,
+    redacted_model_call_details_for_custom_logger,
     redacted_standard_logging_payload,
     should_redact_message_logging,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.main import mock_responses_api_response
+from litellm.responses.utils import responses_api_response_keeping_valid_fields
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
     ModelResponse,
@@ -946,6 +949,48 @@ class TestPerformRedaction:
         assert "vertex_ai_safety_ratings" not in hidden_params
         assert "vertex_ai_citation_metadata" not in hidden_params
 
+    def test_vertex_metadata_redaction_leaves_the_response_hidden_params_it_was_copied_from(self):
+        """Non-streamed success_handler stores the response's own _hidden_params dict in metadata, and the
+        proxy still reads that response after logging."""
+        grounding: Final = [{"webSearchQueries": ["sensitive search term"]}]
+        response_hidden_params: Final = {"response_cost": 0.01, "vertex_ai_grounding_metadata": grounding}
+        details: Final[dict[str, object]] = {"litellm_params": {"metadata": {"hidden_params": response_hidden_params}}}
+
+        perform_redaction(details, None)
+
+        assert details["litellm_params"]["metadata"]["hidden_params"] == {"response_cost": 0.01}
+        assert response_hidden_params == {"response_cost": 0.01, "vertex_ai_grounding_metadata": grounding}
+
+    def test_streaming_redaction_leaves_the_callers_responses_api_reply_as_sent(self):
+        """The MCP auto-execute loop runs tools from the streamed reply the caller holds."""
+        arguments: Final = '{"text": "lavender field"}'
+        served: Final = responses_api_response_keeping_valid_fields(
+            {
+                "id": "resp_1",
+                "created_at": 1,
+                "model": "grok-4.7",
+                "object": "response",
+                "status": "completed",
+                "truncation": "",
+                "output": [
+                    {
+                        "id": "fc_1",
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "reverse_text",
+                        "arguments": arguments,
+                        "status": "completed",
+                    }
+                ],
+            }
+        )
+        details: Final[dict[str, object]] = {"stream": True, "async_complete_streaming_response": served}
+
+        perform_redaction(details, None)
+
+        assert details["async_complete_streaming_response"].output[0].arguments == REDACTED_BY_LITELLM
+        assert served.output[0].arguments == arguments
+
     def test_redact_async_complete_streaming_response(self):
         """Test that async_complete_streaming_response is properly redacted."""
         response_obj = litellm.ModelResponse(
@@ -1046,7 +1091,7 @@ class TestPerformRedaction:
         )
 
 
-class TestRedactStreamingResponsesForCustomLogger:
+class TestRedactedModelCallDetailsForCustomLogger:
     def _model_call_details(self):
         response_obj = litellm.ModelResponse(
             choices=[litellm.Choices(message=litellm.Message(content="secret content", role="assistant"))]
@@ -1060,7 +1105,7 @@ class TestRedactStreamingResponsesForCustomLogger:
         model_call_details, response_obj = self._model_call_details()
         opted_out_logger = CustomLogger(message_logging=False)
 
-        redacted_details = redact_streaming_responses_for_custom_logger(
+        redacted_details = redacted_model_call_details_for_custom_logger(
             model_call_details=model_call_details, custom_logger=opted_out_logger
         )
 
@@ -1073,7 +1118,7 @@ class TestRedactStreamingResponsesForCustomLogger:
         model_call_details, response_obj = self._model_call_details()
         compliant_logger = CustomLogger()
 
-        result_details = redact_streaming_responses_for_custom_logger(
+        result_details = redacted_model_call_details_for_custom_logger(
             model_call_details=model_call_details, custom_logger=compliant_logger
         )
 
@@ -1503,6 +1548,138 @@ async def test_streaming_redaction_scoped_to_opted_out_logger():
         assert compliant_logger.response_obj.choices[0].message.content == "hello"
     finally:
         litellm.callbacks = []
+
+
+class _PromptAndAnswerRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.hooked: tuple[tuple[object, object], ...] = ()
+        self.seen: tuple[tuple[object, object], ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_logging_hook(self, kwargs, result, call_type):
+        self.hooked = (*self.hooked, (kwargs["messages"][0]["content"], result.choices[0].message.content))
+        return kwargs, result
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.seen = (*self.seen, (kwargs["messages"][0]["content"], response_obj.choices[0].message.content))
+        self.logged.set()
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_logger_opted_out_of_message_logging_leaves_the_next_logger_its_prompt_and_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    opted_out_logger: Final = _PromptAndAnswerRecorder(message_logging=False)
+    compliant_logger: Final = _PromptAndAnswerRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [opted_out_logger, compliant_logger])
+
+    _ = await litellm.acompletion(
+        model="gpt-5-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello"
+    )
+    _ = await asyncio.wait_for(
+        asyncio.gather(opted_out_logger.logged.wait(), compliant_logger.logged.wait()), timeout=5
+    )
+
+    assert (opted_out_logger.hooked, opted_out_logger.seen, compliant_logger.hooked, compliant_logger.seen) == (
+        ((REDACTED_BY_LITELLM, REDACTED_BY_LITELLM),),
+        ((REDACTED_BY_LITELLM, REDACTED_BY_LITELLM),),
+        (("hi", "hello"),),
+        (("hi", "hello"),),
+    )
+
+
+class _OptedOutShadowEvalRecorder(ShadowEvalLogger):
+    message_logging = False
+
+    def __init__(self) -> None:
+        super().__init__(prisma_provider=lambda: None, jobs_cache=InMemoryCache())
+        self.seen: tuple[object, ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: object,
+        end_time: object,
+        *,
+        guardrail_snapshot: GuardrailRequestSnapshot | None = None,
+    ) -> None:
+        assert isinstance(response_obj, ModelResponse)
+        self.seen = (*self.seen, response_obj.choices[0].message.content)
+        self.logged.set()
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_shadow_eval_logger_opted_out_of_message_logging_gets_the_answer_redacted_and_the_next_logger_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    shadow_logger: Final = _OptedOutShadowEvalRecorder()
+    compliant_logger: Final = _PromptAndAnswerRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [shadow_logger, compliant_logger])
+
+    _ = await litellm.acompletion(
+        model="gpt-5-mini", messages=[{"role": "user", "content": "hi"}], mock_response="hello"
+    )
+    _ = await asyncio.wait_for(asyncio.gather(shadow_logger.logged.wait(), compliant_logger.logged.wait()), timeout=5)
+
+    assert (shadow_logger.seen, compliant_logger.seen) == ((REDACTED_BY_LITELLM,), (("hi", "hello"),))
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_responses_api_reply_without_output_still_reaches_callbacks_when_message_logging_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    recorder: Final = TestCustomLogger()
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime.now(),
+        litellm_call_id="no-output",
+        function_id="no-output",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "no-output", "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    served: Final = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="gpt-5.6",
+        raw_response=httpx.Response(
+            200,
+            json={
+                "id": "resp_no_output",
+                "created_at": 1,
+                "model": "gpt-5.6",
+                "object": "response",
+                "status": "completed",
+                "usage": {"input_tokens": 15, "output_tokens": 2, "total_tokens": 17},
+            },
+        ),
+        logging_obj=logging_obj,
+    )
+
+    await logging_obj.async_success_handler(result=served, start_time=datetime.now(), end_time=datetime.now())
+
+    assert recorder.response_obj is not None
+    assert recorder.response_obj.model_dump(exclude={"usage"}) == served.model_dump(exclude={"usage"})
+    assert recorder.logged_standard_logging_payload is not None
+    assert (
+        recorder.logged_standard_logging_payload["prompt_tokens"],
+        recorder.logged_standard_logging_payload["completion_tokens"],
+    ) == (15, 2)
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")

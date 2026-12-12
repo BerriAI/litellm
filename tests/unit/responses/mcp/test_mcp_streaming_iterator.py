@@ -1,8 +1,9 @@
+import asyncio
 import datetime
 import json
 import sys
 import types
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Final, cast
@@ -16,6 +17,8 @@ import litellm  # noqa: F401 - ensures litellm.responses.main is registered in s
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     OpenAiResponsesToChatCompletionStreamIterator,
 )
+from litellm.constants import REDACTED_BY_LITELLM
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.pass_through.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
@@ -645,3 +648,113 @@ async def test_auto_execute_stream_whose_only_round_omits_output_count_reaches_a
     assert estimated_output > 0
     assert await served_through(stream) == ((12, estimated_output),)
 
+
+_REVERSE_TEXT_ARGUMENTS: Final = '{"text": "lavender field"}'
+
+
+class _ToolArgumentsRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged_arguments: tuple[object, ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        reply: Final = kwargs.get("async_complete_streaming_response")
+        self.logged_arguments = (
+            *self.logged_arguments,
+            *(getattr(item, "arguments", None) for item in getattr(reply, "output", ())),
+        )
+        self.logged.set()
+
+
+def _tool_round_failing_validation(recorder: _ToolArgumentsRecorder) -> ResponsesAPIStreamingIterator:
+    tool_call: Final = {
+        "id": "fc_1",
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "reverse_text",
+        "arguments": _REVERSE_TEXT_ARGUMENTS,
+        "status": "completed",
+    }
+    completed: Final = {
+        "type": "response.completed",
+        "sequence_number": 1,
+        "response": {
+            "id": "resp_tool_round",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "grok-4.7",
+            "truncation": "",
+            "output": [tool_call],
+            "usage": {"input_tokens": 9, "output_tokens": 4, "total_tokens": 13},
+        },
+    }
+    logging_obj: Final = Logging(
+        model="grok-4.7",
+        messages=[{"role": "user", "content": "Reverse lavender field"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="mcp-redacted-tool-round",
+        function_id="mcp-redacted-tool-round",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="grok-4.7",
+        user=None,
+        optional_params={},
+        litellm_params={"aresponses": True},
+        custom_llm_provider="perplexity",
+    )
+    return ResponsesAPIStreamingIterator(
+        response=httpx.Response(200, content=f"data: {json.dumps(completed)}\n\n".encode()),
+        model="grok-4.7",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        request_data={"model": "grok-4.7", "input": "Reverse lavender field"},
+        custom_llm_provider="perplexity",
+    )
+
+
+async def _after_logging_ran(
+    stream: ResponsesAPIStreamingIterator, recorder: _ToolArgumentsRecorder
+) -> AsyncIterator[object]:
+    async for event in stream:
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED:
+            _ = await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+        yield event
+
+
+@pytest.mark.asyncio
+async def test_auto_execute_runs_the_tool_with_real_arguments_while_message_logging_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    call_tool: Final = _mock_mcp_environment(monkeypatch)
+    follow_up: Final = AsyncMock(return_value=_text_only_stream("dleif redneval", response_id="resp_final"))
+    monkeypatch.setattr(responses_main_module, "aresponses", follow_up)
+    recorder: Final = _ToolArgumentsRecorder()
+    stream: Final = MCPEnhancedStreamingIterator(
+        base_iterator=cast(
+            "ResponsesAPIStreamingIterator", _after_logging_ran(_tool_round_failing_validation(recorder), recorder)
+        ),
+        mcp_events=[],
+        tool_server_map={"reverse_text": "rig"},
+        mcp_tools_with_litellm_proxy=[{"require_approval": "never"}],
+        user_api_key_auth=None,
+        original_request_params={"model": "grok-4.7", "input": "Reverse lavender field", "tools": [{"type": "mcp"}]},
+    )
+
+    _ = [chunk async for chunk in stream]
+
+    round_two_calls: Final = [
+        item
+        for item in follow_up.call_args.kwargs["input"]
+        if isinstance(item, dict) and item.get("type") == "function_call"
+    ]
+    assert (
+        recorder.logged_arguments,
+        call_tool.call_args.kwargs["arguments"],
+        [item["arguments"] for item in round_two_calls],
+    ) == ((REDACTED_BY_LITELLM,), json.loads(_REVERSE_TEXT_ARGUMENTS), [_REVERSE_TEXT_ARGUMENTS])

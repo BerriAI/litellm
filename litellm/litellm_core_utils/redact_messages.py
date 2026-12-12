@@ -24,12 +24,11 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
 )
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
-from litellm.llms.vertex_ai.common_utils import (
-    redact_vertex_ai_metadata_from_litellm_params,
-    redact_vertex_ai_metadata_from_logged_object,
-)
+from litellm.llms.vertex_ai.common_utils import redact_vertex_ai_metadata_from_logged_object
 from litellm.responses.utils import responses_api_response_typed_where_valid
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.llms.vertex_ai import VERTEX_AI_PROVIDER_METADATA_FIELDS
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import StandardCallbackDynamicParams
 from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS
@@ -44,30 +43,37 @@ else:
     LiteLLMLoggingObject = Any
 
 
-def redact_message_input_output_from_custom_logger(
-    litellm_logging_obj: LiteLLMLoggingObject, result, custom_logger: CustomLogger
-):
-    if hasattr(custom_logger, "message_logging") and custom_logger.message_logging is not True:
-        return perform_redaction(litellm_logging_obj.model_call_details, result, redact_streaming_responses=False)
+def _opted_out_of_message_logging(custom_logger: CustomLogger) -> bool:
+    return hasattr(custom_logger, "message_logging") and custom_logger.message_logging is not True
+
+
+def redact_message_input_output_from_custom_logger(result: object, custom_logger: CustomLogger) -> object:
+    """A redacted copy of the result when the custom logger has opted out of message logging, else the result."""
+    if _opted_out_of_message_logging(custom_logger):
+        return perform_redaction({}, result, redact_streaming_responses=False)
     return result
 
 
-def redact_streaming_responses_for_custom_logger(model_call_details: dict, custom_logger: CustomLogger) -> dict:
+def redacted_model_call_details_for_custom_logger(
+    model_call_details: dict[str, object], custom_logger: CustomLogger
+) -> dict[str, object]:
     """
-    Returns a copy of model_call_details whose streaming response entries are redacted deepcopies
-    when the custom logger has opted out of message logging. The shared model_call_details is left
-    untouched so other callbacks still receive the unredacted response.
+    Returns a copy of model_call_details with the request messages, request fields and streaming responses
+    redacted when the custom logger has opted out of message logging. The shared model_call_details is left
+    untouched so other callbacks and the spend log still receive the unredacted values.
     """
-    if not (hasattr(custom_logger, "message_logging") and custom_logger.message_logging is not True):
+    if not _opted_out_of_message_logging(custom_logger):
         return model_call_details
-    redacted_entries: Final = {
-        streaming_key: _redacted_streaming_response_copy(model_call_details[streaming_key])
-        for streaming_key in ("complete_streaming_response", "async_complete_streaming_response")
-        if model_call_details.get(streaming_key) is not None
+    redacted_details: Final = {
+        **model_call_details,
+        **{
+            streaming_key: _redacted_streaming_response_copy(model_call_details[streaming_key])
+            for streaming_key in ("complete_streaming_response", "async_complete_streaming_response")
+            if model_call_details.get(streaming_key) is not None
+        },
     }
-    if not redacted_entries:
-        return model_call_details
-    return {**model_call_details, **redacted_entries}
+    perform_redaction(redacted_details, None, redact_streaming_responses=False)
+    return redacted_details
 
 
 def _redacted_streaming_response_copy(streaming_response):
@@ -116,6 +122,22 @@ def _redact_bedrock_guardrail_trace(response: object) -> None:
     for field, value in ((name, getattr(response, name, None)) for name in BEDROCK_GUARDRAIL_TRACE_FIELDS):
         if value is not None:
             setattr(response, field, _redacted_bedrock_trace(value))
+
+
+def _redacted_streaming_response(streaming_response: object) -> object:
+    """Responses API replies are redacted on a copy since the stream's caller may still hold their output items.
+    Assembled chat responses are built for logging alone and are redacted in place."""
+    if isinstance(streaming_response, litellm.ResponsesAPIResponse):
+        return _redacted_responses_api_copy(streaming_response)
+    _redact_streaming_response(streaming_response)
+    return streaming_response
+
+
+def _redacted_responses_api_copy(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+    output: Final[object] = getattr(response, "output", None)
+    detached: Final = response.model_copy(update={"output": copy.deepcopy(output)} if isinstance(output, list) else {})
+    _redact_streaming_response(detached)
+    return detached
 
 
 def _redact_streaming_response(streaming_response):
@@ -389,6 +411,32 @@ def _redact_hidden_provider_specific_fields(params: Mapping[str, object]) -> Non
             }
 
 
+def _without_vertex_ai_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
+    """
+    success_handler() merges response._hidden_params into litellm_params.metadata['hidden_params'] before
+    redaction runs, so the Vertex metadata is dropped from that copy too. The metadata is rebuilt rather than
+    edited, since its hidden_params can be the response's own dict.
+    """
+    stripped: Final = {
+        key: {**metadata, "hidden_params": _hidden_params_without_vertex_ai_metadata(metadata)}
+        for key, value in params.items()
+        if key in ("metadata", "litellm_metadata")
+        and (metadata := _as_mapping(value)) is not None
+        and _holds_vertex_ai_metadata(metadata.get("hidden_params"))
+    }
+    return {**params, **stripped} if stripped else params
+
+
+def _holds_vertex_ai_metadata(hidden_params: object) -> bool:
+    fields: Final = _as_mapping(hidden_params)
+    return fields is not None and any(field in fields for field in VERTEX_AI_PROVIDER_METADATA_FIELDS)
+
+
+def _hidden_params_without_vertex_ai_metadata(metadata: Mapping[str, object]) -> Mapping[str, object]:
+    hidden_params: Final = _as_mapping(metadata.get("hidden_params")) or {}
+    return {key: value for key, value in hidden_params.items() if key not in VERTEX_AI_PROVIDER_METADATA_FIELDS}
+
+
 def redacted_litellm_params(params: Mapping[str, object], *, redact_request_body: bool = True) -> dict[str, object]:
     """
     Copy of litellm_params without classifier audit fields or baseline route request parameters.
@@ -416,7 +464,7 @@ def perform_redaction(model_call_details: dict[str, object], result, redact_stre
 
     redact_streaming_responses=False skips the in-place redaction of the shared streaming
     response entries; per-callback redaction hands each opted-out callback its own redacted
-    copy via redact_streaming_responses_for_custom_logger instead. It also leaves the shared
+    copy via redacted_model_call_details_for_custom_logger instead. It also leaves the shared
     proxy request body and hidden provider fields as they are, since the spend log reads them.
     """
     # Redact model_call_details
@@ -424,8 +472,8 @@ def perform_redaction(model_call_details: dict[str, object], result, redact_stre
     if params is not None:
         if redact_streaming_responses:
             _redact_hidden_provider_specific_fields(params)
-        model_call_details["litellm_params"] = redacted_litellm_params(
-            params, redact_request_body=redact_streaming_responses
+        model_call_details["litellm_params"] = _without_vertex_ai_metadata(
+            redacted_litellm_params(params, redact_request_body=redact_streaming_responses)
         )
     model_call_details["messages"] = [{"role": "user", "content": REDACTED_BY_LITELLM}]
     model_call_details["prompt"] = ""
@@ -441,12 +489,16 @@ def perform_redaction(model_call_details: dict[str, object], result, redact_stre
     standard_logging_object: Final = model_call_details.get("standard_logging_object")
     if isinstance(standard_logging_object, Mapping):
         model_call_details["standard_logging_object"] = _redact_standard_logging_object(standard_logging_object)
-    redact_vertex_ai_metadata_from_litellm_params(model_call_details)
 
     # Redact streaming response
     if redact_streaming_responses and model_call_details.get("stream", False) is True:
-        for _streaming_key in ("complete_streaming_response", "async_complete_streaming_response"):
-            _redact_streaming_response(model_call_details.get(_streaming_key))
+        model_call_details.update(
+            {
+                streaming_key: _redacted_streaming_response(model_call_details[streaming_key])
+                for streaming_key in ("complete_streaming_response", "async_complete_streaming_response")
+                if model_call_details.get(streaming_key) is not None
+            }
+        )
 
     # Redact result
     if result is not None:
@@ -484,7 +536,9 @@ def perform_redaction(model_call_details: dict[str, object], result, redact_stre
                 _redact_responses_api_output_dict(_result["output"], REDACTED_BY_LITELLM)
         elif isinstance(_result, litellm.ResponsesAPIResponse):
             typed_result: Final = responses_api_response_typed_where_valid(_result)
-            _redact_responses_api_output(typed_result.output)
+            output: Final[object] = getattr(typed_result, "output", None)
+            if isinstance(output, list):
+                _redact_responses_api_output(output)
             # Redact reasoning field in ResponsesAPIResponse
             if typed_result.reasoning is not None:
                 typed_result.reasoning = None

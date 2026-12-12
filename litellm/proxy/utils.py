@@ -1773,6 +1773,12 @@ def _attribution_to_the_attempt_that_answered_without_an_image(
     )
 
 
+STREAM_SUCCESS_BILLS_THE_FAILURE_KEY: Final = "litellm_stream_success_bills_the_failure"
+STREAM_SUCCESS_BILLS_THE_FAILURE: Final = object()
+"""Lifted onto a failed stream's request data when the stream's own success row bills the request. An object
+rather than ``True`` because ``request_data`` is the client body, and JSON cannot forge this identity."""
+
+
 def _failure_fields_to_lift(
     request_data: Mapping[str, object], provider_billed: bool = False, answered_without_an_image: bool = False
 ) -> Mapping[str, object]:
@@ -1825,6 +1831,12 @@ def _failure_fields_to_lift(
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
         ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
         ("billed_failed_attempts", _earlier_attempts or None),
+        (
+            STREAM_SUCCESS_BILLS_THE_FAILURE_KEY,
+            STREAM_SUCCESS_BILLS_THE_FAILURE
+            if isinstance(_logging_obj, Logging) and _logging_obj.stream_success_bills_the_failure
+            else None,
+        ),
         (
             "standard_callback_dynamic_params",
             {"turn_off_message_logging": True}
@@ -4907,6 +4919,9 @@ class ProxyLogging:
                     request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
                     upstream,
                 )
+                ProxyLogging._bill_failure_on_parked_stream_success(
+                    request_data,  # pyright: ignore[reportUnknownArgumentType]  # the hook's request_data parameter is untyped on this line
+                )
                 ProxyLogging.fire_deferred_stream_logging(request_data)
                 raise
             await ProxyLogging._bill_refused_stream(
@@ -5216,6 +5231,14 @@ class ProxyLogging:
             asyncio.create_task(_deferred_cb(*_args))
 
     _fire_deferred_stream_logging = fire_deferred_stream_logging
+
+    @staticmethod
+    def _bill_failure_on_parked_stream_success(request_data: Mapping[str, object]) -> None:
+        match request_data.get("litellm_logging_obj"):
+            case Logging(_deferred_stream_complete_args=tuple()) as logging_obj:
+                logging_obj.bill_failure_on_stream_success()
+            case _:
+                return
 
     @staticmethod
     def _discard_deferred_stream_logging_for_failure(request_data: Mapping[str, object], error: Exception) -> bool:

@@ -41,7 +41,9 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 from litellm.types.caching import DEFAULT_CACHING_SUPPORTED_CALL_TYPES, CachingSupportedCallTypes, LiteLLMCacheType
@@ -913,6 +915,89 @@ async def test_guarded_responses_stream_the_client_leaves_once_it_completes_keep
     await _settle_tasks_started_since(running)
 
     assert rows.rows == (("success", "response", 12, 6, 18, 0.0042, False),)
+
+
+class _StreamEventBlocker(CustomGuardrail):
+    def __init__(self, raise_after: str) -> None:
+        super().__init__(guardrail_name="event-blocker", default_on=True, event_hook=GuardrailEventHooks.post_call)
+        self._raise_after: Final = raise_after
+
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        response: AsyncIterator[object],
+        request_data: dict[str, object],
+    ) -> AsyncGenerator[object, None]:
+        async for event in response:
+            yield event
+            if getattr(event, "type", None) == self._raise_after:
+                raise ValueError(f"raised after {self._raise_after}")
+
+
+class _FailureSpendRows:
+    rows: tuple[Mapping[str, object], ...] = ()
+
+    async def update_database(self, **kwargs: object) -> bool:
+        self.rows = (*self.rows, kwargs)
+        return False
+
+
+async def _spend_rows_of_a_responses_stream_whose_hook_raises(
+    raise_after: str, usage: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> tuple[tuple[tuple[object, ...], ...], tuple[Mapping[str, object], ...]]:
+    running: Final = frozenset(asyncio.all_tasks())
+    _mock_provider_stream(respx_mock, _RESPONSES_DEPLOYMENT, usage)
+    _send_provider_calls_through_respx(monkeypatch)
+    failure_rows: Final = _FailureSpendRows()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _StreamEventBlocker(raise_after),
+            ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows)),
+        ],
+    )
+    rows: Final = _SpendRows()
+    logging_obj: Final = _spend_logged_call(_CHAT_DEPLOYMENT, "aresponses", "responses-hook-error", rows)
+    response: Final = await litellm.aresponses(
+        model=_CHAT_DEPLOYMENT, input="hi", stream=True, api_key="<API_KEY>", litellm_logging_obj=logging_obj
+    )
+    await _relay_guarded_stream(response, "aresponses", "blocked_with_value_error", logging_obj)
+    await _settle_tasks_started_since(running)
+    return rows.rows, failure_rows.rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "billed"),
+    [
+        (_REPORTED_USAGE, (12, 6, 18, 0.0042)),
+        ({"input_tokens": 12, "output_tokens": None, "total_tokens": 30, "cost": 0.0042}, (12, 18, 30, 0.0042)),
+    ],
+    ids=["reported_usage", "null_output_tokens"],
+)
+async def test_responses_stream_a_hook_error_ends_after_response_completed_writes_only_its_success_row(
+    usage: Mapping[str, object],
+    billed: tuple[int, int, int, float],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows: Final = await _spend_rows_of_a_responses_stream_whose_hook_raises(
+        "response.completed", usage, respx_mock, monkeypatch
+    )
+
+    assert rows == ((("success", "response", *billed, False),), ())
+
+
+@pytest.mark.asyncio
+async def test_responses_stream_a_hook_error_raised_mid_stream_still_writes_its_failure_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_rows, failure_rows = await _spend_rows_of_a_responses_stream_whose_hook_raises(
+        "response.created", _REPORTED_USAGE, respx_mock, monkeypatch
+    )
+
+    assert (success_rows, len(failure_rows)) == ((), 1)
 
 
 async def _bridged_messages_stream_cost(guard: Literal["off", "allows", "blocks"], call_id: str) -> object:
