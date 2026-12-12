@@ -949,6 +949,26 @@ async def test_a_batch_of_retries_that_lost_the_database_retries_only_its_first_
 
 
 @pytest.mark.asyncio
+async def test_retries_after_the_first_applies_alone_keep_going_past_a_half_that_fails_and_settles() -> None:
+    ledger: Final = _RetryLedger("r1", "r2", "r3", "r4", "r5")
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
+
+    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> tuple[str, ...]:
+        delivery_ids: Final = tuple(str(delivery.row["request_id"]) for delivery in deliveries)
+        if len(delivery_ids) == 5:
+            raise ConnectionError("database connection lost")
+        if "r2" in delivery_ids:
+            raise ValueError("Invalid projected destination")
+        return delivery_ids
+
+    result: Final = await repository.apply_pending(apply, retry_only=True, max_attempts=2, retry_batch_size=5)
+
+    assert result.committed == (("r1",), ("r3", "r4", "r5"))
+    assert (result.applied, result.failed, result.deferred, result.parked) == (4, 1, 0, ("r2",))
+    assert ledger.pending == frozenset()
+
+
+@pytest.mark.asyncio
 async def test_a_retry_raising_an_os_error_backs_off_alone_while_its_neighbours_apply() -> None:
     ledger: Final = _RetryLedger("r1", "r2", "r3")
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)

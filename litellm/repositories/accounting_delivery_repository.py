@@ -487,7 +487,7 @@ class AccountingDeliveryRepository:
             )
             for result in results:
                 yield result
-            database_is_down = down and isinstance(outcome, Exception)
+            database_is_down = down and part is parts[0] and isinstance(outcome, Exception)
             if database_is_down or _settled(results) < len(part) or results[-1].error == _DRAIN_SLOTS_BUSY:
                 return
 
