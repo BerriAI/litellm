@@ -54,8 +54,10 @@ from litellm.responses.sse_output_recovery import (
 )
 from litellm.responses.utils import (
     FillsMissingUsageCounts,
+    ResponseAPILoggingUtils,
     ResponsesAPIRequestUtils,
     normalize_responses_api_stream_options,
+    responses_api_response_typed_where_valid,
 )
 from litellm.types.llms.openai import (
     ChatCompletionAnnotation,
@@ -1727,12 +1729,30 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         keeps_every_reasoning_item: bool = False,
     ) -> "ModelResponse":
         """Transform Responses API response to chat completion response"""
-        from litellm.responses.utils import ResponseAPILoggingUtils
-        from litellm.types.llms.openai import ResponsesAPIResponse
-
         if not isinstance(raw_response, ResponsesAPIResponse):
             raise ValueError(f"Unexpected response type: {type(raw_response)}")
+        return self._chat_response(
+            model=model,
+            raw_response=responses_api_response_typed_where_valid(raw_response),
+            model_response=model_response,
+            logging_obj=logging_obj,
+            request_data=cast("Mapping[str, object]", request_data),  # cast-ok: request_data is untyped
+            optional_params=cast("Mapping[str, object]", optional_params),  # cast-ok: optional_params is untyped
+            litellm_params=cast("Mapping[str, object]", litellm_params),  # cast-ok: litellm_params is untyped
+            keeps_every_reasoning_item=keeps_every_reasoning_item,
+        )
 
+    def _chat_response(
+        self,
+        model: str,
+        raw_response: ResponsesAPIResponse,
+        model_response: "ModelResponse",
+        logging_obj: "LiteLLMLoggingObj",
+        request_data: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        keeps_every_reasoning_item: bool,
+    ) -> "ModelResponse":
         if raw_response.error is not None:
             raise ValueError(f"Error in response: {raw_response.error}")
 
@@ -1753,9 +1773,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         choices: Final = self._convert_response_output_to_choices(
             output_items=output_items,
             handle_raw_dict_callback=self._handle_raw_dict_response_item,
-            structured_output=is_structured_output_request(
-                cast("Mapping[str, object]", optional_params)  # cast-ok: optional_params is an untyped dict
-            ),
+            structured_output=is_structured_output_request(optional_params),
             keeps_every_reasoning_item=keeps_every_reasoning_item,
         )
 
@@ -1764,14 +1782,10 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         )
 
         if len(choices) == 0 and not response_is_incomplete:
-            if raw_response.status in _UNFINISHED_RUN_STATUSES and requests_background_run(
-                cast("Mapping[str, object]", request_data)  # cast-ok: request_data is an untyped dict
-            ):
+            if raw_response.status in _UNFINISHED_RUN_STATUSES and requests_background_run(request_data):
                 raise unretrievable_background_run(
                     model,
-                    _served_provider(
-                        cast("Mapping[str, object]", litellm_params)  # cast-ok: litellm_params is an untyped dict
-                    ),
+                    _served_provider(litellm_params),
                     started=True,
                 )
             raise ValueError(f"Unknown items in responses API response: {output_items}")
