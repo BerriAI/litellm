@@ -2528,12 +2528,13 @@ def _serve_two_chat_events(respx_mock: respx.MockRouter, then_drops: bool) -> No
 
 
 class _RefusesOnceTheProviderDrops(CustomGuardrail):
-    def __init__(self, hung_up: asyncio.Event, waits_for_the_hang_up: bool) -> None:
+    def __init__(self, hung_up: asyncio.Event, waits_for_the_hang_up: bool, refusal_status: int = 400) -> None:
         super().__init__(
             guardrail_name="refuses-once-the-provider-drops", event_hook=GuardrailEventHooks.post_call, default_on=True
         )
         self.hung_up: Final = hung_up
         self.waits_for_the_hang_up: Final = waits_for_the_hang_up
+        self.refusal_status: Final = refusal_status
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -2548,7 +2549,7 @@ class _RefusesOnceTheProviderDrops(CustomGuardrail):
             self.hung_up.set()
             if self.waits_for_the_hang_up:
                 await self._wait_for_the_hang_up()
-            raise HTTPException(status_code=400, detail="cedar is not allowed")
+            raise HTTPException(status_code=self.refusal_status, detail="cedar is not allowed")
 
     @staticmethod
     async def _wait_for_the_hang_up() -> None:
@@ -2766,6 +2767,60 @@ async def test_a_provider_drop_stays_counted_when_the_refusal_logs_while_the_dro
         _daily_report_failed_requests(daily_report, router),
     ) == ((("failure", {}),), [1.0], 1, 1)
 
+
+
+@pytest.mark.usefixtures("_a_fresh_prometheus_registry")
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_provider_drop_a_server_error_refusal_logs_first_counts_as_the_drop_and_never_cools_the_deployment(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _serve_two_chat_events(respx_mock, then_drops=True)
+    prometheus: Final = PrometheusLogger()
+    logged: Final = _LoggedEvents()
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "luna",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_key": "<API_KEY>",
+                    "api_base": _LUNA_API_BASE,
+                    "max_retries": 0,
+                },
+                "model_info": {"id": luna_id},
+            }
+            for luna_id in ("luna-a", "luna-b")
+        ],
+        allowed_fails=0,
+        cooldown_time=60,
+        num_retries=0,
+    )
+    handled: Final = _watch_the_sync_failure_callbacks(monkeypatch)
+
+    response, _ = await _open_a_proxy_stream(
+        monkeypatch,
+        router,
+        [
+            _RefusesOnceTheProviderDrops(asyncio.Event(), False, refusal_status=502),
+            _HoldsTheAsyncFailureLogUntilASyncOneRan(handled),
+            prometheus,
+        ],
+        logged,
+    )
+    with pytest.raises(HTTPException):
+        async for _ in response.body_iterator:
+            pass
+    await asyncio.wait_for(logged.failed.wait(), timeout=15)
+    assert await asyncio.to_thread(handled.wait, 10)
+
+    assert (
+        [
+            (labels["exception_class"], value)
+            for labels, value in _counted(prometheus.litellm_deployment_failure_responses)
+        ],
+        get_cooldown_deployments(router, None),
+    ) == ([("ReadError", 1.0)], [])
 
 # ---------------------------------------------------------------------------
 # _format_streaming_sse_chunk

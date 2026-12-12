@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import json
+import re
 from collections.abc import Callable, Mapping
 from datetime import timezone
 from types import MappingProxyType
@@ -4020,6 +4021,40 @@ def test_get_logging_payload_litellm_call_id_when_response_has_no_id():
 
     assert json.loads(payload["metadata"])["litellm_call_id"] == trace_call_id
     assert payload["request_id"] == trace_call_id
+
+
+@pytest.mark.parametrize(
+    "logging_id,expected",
+    [
+        pytest.param(
+            "call-blocked-cached_cache_hit1797048962.22",
+            r"call-blocked-cached_cache_hit1797048962\.22",
+            id="logging_id_already_suffixed",
+        ),
+        pytest.param("call-blocked-cached", r"call-blocked-cached_cache_hit[0-9.]+", id="logging_id_unsuffixed"),
+    ],
+)
+def test_a_failed_cache_hit_row_carries_exactly_one_cache_hit_suffix(logging_id: str, expected: str):
+    now: Final = datetime.datetime.now(timezone.utc)
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": "openai/gpt-4.1-mini",
+            "call_type": "acompletion",
+            "litellm_call_id": "call-blocked-cached",
+            "cache_hit": True,
+            "litellm_params": {"metadata": {"user_api_key": "sk-test"}},
+            "standard_logging_object": {
+                **_make_standard_logging_payload_with_usage_object(usage_object={}),
+                "id": logging_id,
+                "status": "failure",
+            },
+        },
+        response_obj=ValueError("blocked by the content filter"),
+        start_time=now,
+        end_time=now,
+    )
+
+    assert re.fullmatch(expected, payload["request_id"])
 
 
 def test_get_logging_payload_cache_hit_keeps_raw_litellm_call_id():

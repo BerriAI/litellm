@@ -114,6 +114,7 @@ _is_master_key: Final = is_master_key
 
 
 _HASHED_JWT_RE = re.compile(r"hashed-jwt-[a-fA-F0-9]{64}")
+_CACHE_HIT_SUFFIX: Final = re.compile(r"_cache_hit[0-9.]+$")
 _NON_SECRET_KEY_ALIASES: Final = frozenset(
     {
         LITELLM_PROXY_MASTER_KEY_ALIAS,
@@ -820,7 +821,7 @@ def get_logging_payload(
         cache_key = litellm_params["preset_cache_key"]
     else:
         cache_key = litellm.cache.get_cache_key(**kwargs)
-    if cache_hit is True:
+    if cache_hit is True and not _CACHE_HIT_SUFFIX.search(str(id)):
         import time
 
         id = f"{id}_cache_hit{time.time()}"  # SpendLogs does not allow duplicate request_id
