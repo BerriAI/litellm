@@ -13,7 +13,11 @@ from urllib.parse import urlsplit, urlunsplit
 import psycopg
 import pytest
 import pytest_asyncio
-from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES, ensure_request_log_indexes
+from litellm_proxy_extras.request_log_indexes import (
+    REQUEST_LOG_INDEXES,
+    RequestLogIndex,
+    ensure_request_log_indexes,
+)
 from prisma import Prisma
 
 from litellm.proxy.db.db_spend_update_writer import lock_teams
@@ -986,11 +990,20 @@ _RETRY_INDEX_NAME: Final = "LiteLLM_SpendLogDelivery_retry_due_idx"
 _RETRY_INDEXES: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.name == _RETRY_INDEX_NAME)
 
 
-def _ensure_retry_index(connection: psycopg.Connection[tuple[object, ...]]) -> bool:
+_BATCH_INDEXES: Final = tuple(
+    index for index in REQUEST_LOG_INDEXES if index.name == "LiteLLM_SpendLogDelivery_batch_idx"
+)
+
+
+def _ensure_indexes(connection: psycopg.Connection[tuple[object, ...]], indexes: tuple[RequestLogIndex, ...]) -> bool:
     url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{connection.info.dbname}"))
     schema: Final = connection.execute("SELECT current_schema()").fetchone()
     assert schema is not None
-    return ensure_request_log_indexes(url, str(schema[0]), indexes=_RETRY_INDEXES)
+    return ensure_request_log_indexes(url, str(schema[0]), indexes=indexes)
+
+
+def _ensure_retry_index(connection: psycopg.Connection[tuple[object, ...]]) -> bool:
+    return _ensure_indexes(connection, _RETRY_INDEXES)
 
 
 def _partial_retry_indexes(connection: psycopg.Connection[tuple[object, ...]]) -> tuple[tuple[object, ...], ...]:
@@ -1130,6 +1143,35 @@ def test_a_retry_claim_reads_only_due_retries_behind_a_large_fresh_backlog(
     assert explained is not None
     plan: Final = explained[0][0]["Plan"]
     assert plan["Actual Rows"] == min(due_retries, 1), plan
+    assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < table_pages[0] / 20, plan
+
+
+@pytest.mark.parametrize("delivery_database", ["public", "ledger_tenant"], indirect=True)
+@pytest.mark.parametrize("batch_rows", [0, 40])
+def test_the_storage_report_counts_batch_rows_without_reading_a_large_non_batch_table(
+    delivery_database: psycopg.Connection[tuple[object, ...]], batch_rows: int
+) -> None:
+    from litellm.repositories.accounting_delivery_repository import _STORAGE
+
+    delivery_database.execute(
+        'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch) '
+        "SELECT 'row-' || n, 'row-' || n, jsonb_build_object('payload', repeat(md5(n::text), 32)), "
+        "n %% 500 = 0 AND n <= %s FROM generate_series(1, 20000) AS n",
+        (batch_rows * 500,),
+    )
+    assert _BATCH_INDEXES, "the batch index is in the list the proxy builds"
+    assert _ensure_indexes(delivery_database, _BATCH_INDEXES) is True
+    delivery_database.execute('ANALYZE "LiteLLM_SpendLogDelivery"')
+    table_pages: Final = delivery_database.execute(
+        "SELECT relpages FROM pg_class WHERE oid = '\"LiteLLM_SpendLogDelivery\"'::regclass"
+    ).fetchone()
+    assert table_pages is not None and table_pages[0] > 1000
+
+    counted: Final = delivery_database.execute(_STORAGE).fetchone()
+    assert counted is not None and counted[0] == batch_rows
+    explained: Final = delivery_database.execute(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {_STORAGE}").fetchone()
+    assert explained is not None
+    plan: Final = explained[0][0]["Plan"]
     assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < table_pages[0] / 20, plan
 
 
