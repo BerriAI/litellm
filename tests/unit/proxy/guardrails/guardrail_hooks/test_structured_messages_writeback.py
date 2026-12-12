@@ -149,9 +149,7 @@ AGENTIC_ANTHROPIC_MESSAGES = [
 
 
 async def _write_back_identity(messages: list) -> list:
-    """Run the request through a guardrail that changes nothing but returns a
-    new list, which is what puts a compression guardrail on the write-back
-    path, and return the resulting Anthropic messages."""
+    """Return the Anthropic messages after a guardrail echoes the structured rows in a new list."""
     from litellm.llms.anthropic.chat.guardrail_translation.handler import (
         AnthropicMessagesHandler,
     )
@@ -240,7 +238,7 @@ async def test_write_back_sends_the_client_url_blocks_as_the_client_sent_them(as
     written = await _write_back_identity([dict(m) for m in messages])
 
     assert async_only_image_fetch.fetched == []
-    assert [m["content"] for m in written[1:]] == [messages[1]["content"][:1], messages[1]["content"][1:]]
+    assert written == messages
 
 
 @pytest.mark.asyncio
@@ -275,4 +273,4 @@ async def test_write_back_keeps_each_url_document_fields_when_a_tool_result_afte
 
     written = await _write_back_identity([dict(m) for m in messages])
 
-    assert [m["content"] for m in written[1:]] == [messages[1]["content"][1:], messages[1]["content"][:1]]
+    assert written == messages

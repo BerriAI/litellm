@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from copy import deepcopy
 from itertools import chain
 from types import MappingProxyType
 from typing import (
+    TYPE_CHECKING,
     Final,
     Literal,
+    NamedTuple,
     TypeAlias,
     TypeVar,
     cast,  # noqa: TID251  # a rebuilt chat row has no typed constructor across roles
@@ -15,15 +19,147 @@ from typing import (
 from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.gemini import GEMINI_SEARCH_TOOL_ID_PREFIX
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage
 from litellm.types.responses.main import hosted_web_tool_call, web_search_call_tool_id, with_hosted_web_tool_arguments
+from litellm.types.utils import GenericGuardrailAPIInputs
+
+if TYPE_CHECKING:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.litellm_core_utils.litellm_logging import Logging
 
 _DECODED_JSON: Final = TypeAdapter(object)
 _SCANNED_HOSTED_SEARCH_TOOL_ID_PREFIXES: Final = (ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX, GEMINI_SEARCH_TOOL_ID_PREFIX)
+
+
+class GuardrailPayloadResult(NamedTuple):
+    returned: GenericGuardrailAPIInputs
+    changes: GenericGuardrailAPIInputs
+
+
+def _strict_payload_children(before: object, after: object) -> Iterable[tuple[object, object]] | None:
+    if (before_fields := _mapping_or_none(before)) is not None and (
+        after_fields := _mapping_or_none(after)
+    ) is not None:
+        before_by_key: Final = {(type(key), key): value for key, value in before_fields.items()}
+        after_by_key: Final = {(type(key), key): value for key, value in after_fields.items()}
+        if before_by_key.keys() != after_by_key.keys():
+            return None
+        return ((value, after_by_key[key]) for key, value in before_by_key.items())
+    if type(before) is not type(after):
+        return None
+    if isinstance(before, BaseModel) and isinstance(after, BaseModel):
+        return ((vars(before), vars(after)), (before.model_extra, after.model_extra))
+    if (before_items := _list_or_tuple_or_none(before)) is not None and (
+        after_items := _list_or_tuple_or_none(after)
+    ) is not None:
+        return zip(before_items, after_items, strict=True) if len(before_items) == len(after_items) else None
+    return () if before == after else None
+
+
+def _equal_beyond_patch_depth(original: object, rewritten: object) -> bool:
+    pending: Final[deque[tuple[object, object]]] = deque(  # mutable-ok: local stack avoids unbounded recursion
+        ((original, rewritten),)
+    )
+    seen: Final[set[tuple[int, int]]] = set()  # mutable-ok: local memo terminates comparisons of cyclic values
+
+    def visit(before: object, after: object) -> bool:
+        pair: Final = (id(before), id(after))
+        if before is after or pair in seen:
+            return True
+        seen.add(pair)
+        children: Final = _strict_payload_children(before, after)
+        if children is None:
+            return False
+        pending.extend(children)
+        return True
+
+    while pending:
+        if not visit(*pending.pop()):
+            return False
+    return True
+
+
+def _reuse_unchanged_payload(original: object, rewritten: object, depth: int = DEFAULT_MAX_RECURSE_DEPTH) -> object:
+    if original is rewritten:
+        return original
+    if depth <= 0:
+        return original if _equal_beyond_patch_depth(original, rewritten) else rewritten
+    if isinstance(original, BaseModel) and isinstance(rewritten, BaseModel):
+        original_model_fields: Final = vars(original)
+        original_extra: Final = original.model_extra
+        return (
+            original
+            if type(original) is type(rewritten)
+            and _reuse_unchanged_payload(original_model_fields, vars(rewritten), depth - 1) is original_model_fields
+            and _reuse_unchanged_payload(original_extra, rewritten.model_extra, depth - 1) is original_extra
+            else rewritten
+        )
+    if (original_fields := _mapping_or_none(original)) is not None and (
+        rewritten_fields := _mapping_or_none(rewritten)
+    ) is not None:
+        original_keys: Final = {(type(key), key): key for key in original_fields}
+        fields: Final = {
+            key: _reuse_unchanged_payload(original_fields[original_keys[type(key), key]], value, depth - 1)
+            if (type(key), key) in original_keys
+            else value
+            for key, value in rewritten_fields.items()
+        }
+        if len(original_fields) == len(fields) and all(
+            (type(key), key) in original_keys and value is original_fields[original_keys[type(key), key]]
+            for key, value in fields.items()
+        ):
+            return original
+        return fields
+    original_items: Final = _list_or_tuple_or_none(original)
+    rewritten_items: Final = _list_or_tuple_or_none(rewritten)
+    if type(original) is not type(rewritten):
+        return rewritten
+    if original_items is not None and rewritten_items is not None:
+        if len(original_items) != len(rewritten_items):
+            return rewritten
+        items: Final = tuple(
+            _reuse_unchanged_payload(before, after, depth - 1)
+            for before, after in zip(original_items, rewritten_items, strict=True)
+        )
+        if all(before is after for before, after in zip(original_items, items, strict=True)):
+            return original
+        return items if isinstance(rewritten, tuple) else list(items)
+    return original if original == rewritten else rewritten
+
+
+def guardrail_payloads_equal(original: object, rewritten: object) -> bool:
+    return _reuse_unchanged_payload(original, rewritten) is original
+
+
+async def apply_guardrail_payload_patch(
+    guardrail: CustomGuardrail,
+    *,
+    inputs: GenericGuardrailAPIInputs,
+    request_data: dict[str, object],  # mutable-ok: the guardrail records its audit metadata here
+    input_type: Literal["request", "response"],
+    logging_obj: Logging | None,
+) -> GuardrailPayloadResult:
+    result: Final = await guardrail.apply_guardrail(
+        inputs=deepcopy(inputs),
+        request_data=request_data,
+        input_type=input_type,
+        logging_obj=logging_obj,
+    )
+    changes: Final = cast(  # cast-ok: a subset of an optional-key TypedDict keeps its field types
+        GenericGuardrailAPIInputs,
+        {
+            key: patched
+            for key, value in result.items()
+            if (patched := _reuse_unchanged_payload(before := inputs.get(key), value)) is not before
+            or key not in inputs
+        },
+    )
+    return GuardrailPayloadResult(result, changes)
 
 
 def _dict_or_none(value: object) -> Mapping[object, object] | None:
@@ -32,6 +168,12 @@ def _dict_or_none(value: object) -> Mapping[object, object] | None:
 
 def _list_or_none(value: object) -> Sequence[object] | None:
     return value if isinstance(value, list) else None
+
+
+def _list_or_tuple_or_none(value: object) -> Sequence[object] | None:
+    if isinstance(value, tuple):
+        return cast("tuple[object, ...]", value)  # cast-ok: opaque tuple items
+    return _list_or_none(value)
 
 
 def _mapping_or_none(value: object) -> Mapping[object, object] | None:

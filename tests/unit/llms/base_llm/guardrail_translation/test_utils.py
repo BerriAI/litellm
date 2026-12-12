@@ -1,17 +1,66 @@
 import json
-from typing import Final
+from functools import reduce
+from typing import Final, Literal
 
 import pytest
 
 import litellm
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    apply_guardrail_payload_patch,
     blocked_response_usage,
     blocked_responses_stream_usage,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    guardrail_payloads_equal,
 )
 from litellm.proxy.guardrails.guardrail_hooks.lakera_ai_v2 import LakeraAIGuardrail
 from litellm.types.llms.openai import ResponseAPIUsage
+from litellm.types.utils import GenericGuardrailAPIInputs
+
+
+@pytest.mark.parametrize(("rewritten", "expected"), [(1, True), (True, False)])
+def test_deep_tool_schemas_only_compare_equal_when_value_types_match(rewritten: int | bool, expected: bool) -> None:
+    def schema(value: int | bool) -> object:
+        return reduce(
+            lambda nested, _: {"type": "array", "items": nested},
+            range(DEFAULT_MAX_RECURSE_DEPTH + 1),
+            {"enum": [value]},
+        )
+
+    assert guardrail_payloads_equal(schema(1), schema(rewritten)) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("before", "after"), [(1, True), (False, 0), (1, 1.0)])
+async def test_guardrail_patch_keeps_type_only_tool_schema_edits(before: bool | int, after: bool | int | float) -> None:
+    class RewriteSchema(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: Logging | None = None,
+        ) -> GenericGuardrailAPIInputs:
+            inputs["tools"][0]["function"]["parameters"]["properties"]["value"]["enum"][0] = after
+            return inputs
+
+    stable: Final = {"type": "string"}
+    properties: Final = {"value": {"enum": [before]}, "other": stable}
+    inputs: Final = GenericGuardrailAPIInputs(
+        tools=[{"type": "function", "function": {"name": "lookup", "parameters": {"properties": properties}}}]
+    )
+
+    result: Final = await apply_guardrail_payload_patch(
+        RewriteSchema(), inputs=inputs, request_data={}, input_type="request", logging_obj=None
+    )
+
+    rewritten: Final = result.changes["tools"][0]["function"]["parameters"]["properties"]
+    assert json.dumps(rewritten["value"]["enum"]) == json.dumps([after])
+    assert rewritten["other"] is stable
+    assert json.dumps(properties["value"]["enum"]) == json.dumps([before])
 
 
 @pytest.mark.parametrize(

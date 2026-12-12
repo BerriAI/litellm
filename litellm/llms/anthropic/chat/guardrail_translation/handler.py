@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequen
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import reduce
-from itertools import chain, filterfalse, groupby, repeat
+from itertools import chain, filterfalse, groupby, repeat, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, overload, runtime_checkable
 
@@ -71,6 +71,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     anthropic_mcp_server_name,
     anthropic_tool_name,
     anthropic_tool_names,
+    apply_guardrail_payload_patch,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
@@ -1251,7 +1252,6 @@ class AnthropicMessagesHandler(BaseTranslation):
             shown_tool_fingerprints: Final = (
                 () if scan_only_tool_results else tuple(map(stream_item_fingerprint, tools_to_check))
             )
-            original_structured_messages: Final = structured_messages
             if structured_messages:
                 inputs["structured_messages"] = structured_messages
             # Include model information if available
@@ -1260,15 +1260,24 @@ class AnthropicMessagesHandler(BaseTranslation):
             original_tool_names: Final = _original_tool_names(
                 cast(Mapping[str, object], data)  # cast-ok: Anthropic request body
             )
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
+            guardrail_result: Final = await apply_guardrail_payload_patch(
+                guardrail_to_apply,
                 inputs=inputs,
-                request_data=data if request_data is None else request_data,
+                request_data=(
+                    cast("dict[str, object]", data)  # cast-ok: the guardrail records audit data on the original dict
+                    if request_data is None
+                    else request_data
+                ),
                 input_type="request",
                 logging_obj=litellm_logging_obj,
             )
 
+            guardrailed_inputs: Final = guardrail_result.changes
             guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
-            guardrailed_tools: Final = guardrailed_inputs.get("tools")
+            incompatible_tools: Final = any(map(_is_openai_format_tool, request_tools_as_sent))
+            guardrailed_tools: Final = (guardrail_result.returned if incompatible_tools else guardrailed_inputs).get(
+                "tools"
+            )
             if guardrailed_tools is not None:
                 data["tools"] = (
                     merge_returned_tools_into_request_tools(
@@ -1286,10 +1295,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 )
 
             guardrailed_structured_messages: Final = guardrailed_inputs.get("structured_messages")
-            if (
-                guardrailed_structured_messages is not None
-                and guardrailed_structured_messages is not original_structured_messages
-            ):
+            if guardrailed_structured_messages is not None:
                 self._write_back_structured_messages(
                     data,
                     guardrailed_structured_messages
@@ -1320,6 +1326,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                     responses=guardrailed_texts,
                     scanned=scanned,
                 )
+                if guardrail_result.returned.get("structured_messages") is not None:
+                    self._hoist_unchanged_leading_system_rows(data)
 
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
 
@@ -1386,6 +1394,16 @@ class AnthropicMessagesHandler(BaseTranslation):
                 anthropic_block["cache_control"] = deepcopy(cache_control)
             blocks.append(anthropic_block)
         return {"role": "system", "content": blocks} if blocks else None
+
+    @staticmethod
+    def _hoist_unchanged_leading_system_rows(data: dict[str, object]) -> None:  # mutable-ok: API message payload
+        messages: Final = list_field(data, "messages")
+        leading_systems: Final = tuple(takewhile(AnthropicMessagesHandler._is_system, messages))
+        if leading_systems:
+            AnthropicMessagesHandler._fold_leading_systems_into_top_level(
+                data, leading_systems, include_existing_system=True
+            )
+            data["messages"] = list(messages[len(leading_systems) :])  # rebind-ok: remove only the hoisted rows
 
     @staticmethod
     def _fold_leading_systems_into_top_level(
@@ -1742,6 +1760,8 @@ class AnthropicMessagesHandler(BaseTranslation):
         raw_messages: Final = data.get("messages")
         messages: Final[Sequence[_WritableMessage]] = raw_messages if isinstance(raw_messages, list) else ()
         for item, guardrail_response in zip(scanned, responses):
+            if guardrail_response == item.text:
+                continue
             match item.target:
                 case SystemStringTarget():
                     if isinstance(data.get("system"), str):
@@ -1854,12 +1874,15 @@ class AnthropicMessagesHandler(BaseTranslation):
             )
             pre_guardrail_tool_calls: Final = _tool_call_shapes(tool_calls_to_check)
 
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=request_data,
-                input_type="response",
-                logging_obj=litellm_logging_obj,
-            )
+            guardrailed_inputs: Final = (
+                await apply_guardrail_payload_patch(
+                    guardrail_to_apply,
+                    inputs=inputs,
+                    request_data=request_data,
+                    input_type="response",
+                    logging_obj=litellm_logging_obj,
+                )
+            ).changes
 
             web_search_rewrites, reply_rewrites = _split_web_search_texts(
                 guardrailed_inputs.get("texts", []), len(web_search_strings), len(texts_to_check)
