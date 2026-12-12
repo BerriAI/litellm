@@ -993,6 +993,9 @@ _RETRY_INDEXES: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.na
 _BATCH_INDEXES: Final = tuple(
     index for index in REQUEST_LOG_INDEXES if index.name == "LiteLLM_SpendLogDelivery_batch_idx"
 )
+_FRESH_INDEXES: Final = tuple(
+    index for index in REQUEST_LOG_INDEXES if index.name == "LiteLLM_SpendLogDelivery_fresh_due_idx"
+)
 
 
 def _ensure_indexes(connection: psycopg.Connection[tuple[object, ...]], indexes: tuple[RequestLogIndex, ...]) -> bool:
@@ -1143,6 +1146,44 @@ def test_a_retry_claim_reads_only_due_retries_behind_a_large_fresh_backlog(
     assert explained is not None
     plan: Final = explained[0][0]["Plan"]
     assert plan["Actual Rows"] == min(due_retries, 1), plan
+    assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < table_pages[0] / 20, plan
+
+
+@pytest.mark.parametrize("plan_cache_mode", ["force_generic_plan", "force_custom_plan"])
+@pytest.mark.parametrize("delivery_database", ["public", "ledger_tenant"], indirect=True)
+@pytest.mark.parametrize("fresh_rows", [0, 2])
+def test_a_fresh_claim_reads_only_fresh_rows_behind_a_large_due_retry_backlog(
+    delivery_database: psycopg.Connection[tuple[object, ...]], plan_cache_mode: str, fresh_rows: int
+) -> None:
+    from litellm.repositories.accounting_delivery_repository import _CLAIM_FRESH
+
+    delivery_database.execute(
+        'INSERT INTO "LiteLLM_SpendLogDelivery" '
+        "(delivery_id, request_id, accounting_payload, is_batch, attempts, next_attempt_at) "
+        "SELECT 'retry-' || n, 'retry-' || n, jsonb_build_object('payload', repeat(md5(n::text), 32)), false, 1, "
+        "TIMESTAMP '2026-01-01' FROM generate_series(1, 20000) AS n"
+    )
+    assert _FRESH_INDEXES, "the fresh claim index is in the list the proxy builds"
+    assert _ensure_indexes(delivery_database, _FRESH_INDEXES) is True
+    delivery_database.execute('ANALYZE "LiteLLM_SpendLogDelivery"')
+    table_pages: Final = delivery_database.execute(
+        "SELECT relpages FROM pg_class WHERE oid = '\"LiteLLM_SpendLogDelivery\"'::regclass"
+    ).fetchone()
+    assert table_pages is not None and table_pages[0] > 1000
+    delivery_database.execute(f"SET plan_cache_mode = {plan_cache_mode}")
+    delivery_database.execute(f"PREPARE fresh_claim(integer) AS {_CLAIM_FRESH}")
+
+    delivery_database.execute(
+        'UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 0, next_attempt_at = TIMESTAMP \'2026-01-02\' '
+        "WHERE delivery_id = ANY(%s::text[])",
+        ([f"retry-{n}" for n in range(1, fresh_rows + 1)],),
+    )
+    explained: Final = delivery_database.execute(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE fresh_claim(1)"
+    ).fetchone()
+    assert explained is not None
+    plan: Final = explained[0][0]["Plan"]
+    assert plan["Actual Rows"] == min(fresh_rows, 1), plan
     assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < table_pages[0] / 20, plan
 
 
