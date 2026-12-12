@@ -2,11 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import { Providers } from "../provider_info_helpers";
 import {
   buildCredential,
+  credentialProviderOptions,
   displayNameChange,
   initialFormValues,
   resetCredentialFormOnProviderChange,
 } from "./credential_form_helpers";
-import type { CredentialItem } from "../networking";
+import type { CredentialItem, ProviderCreateInfo } from "../networking";
 
 /**
  * Build a minimal FormInstance stub that records calls. We don't depend
@@ -186,5 +187,43 @@ describe("initialFormValues", () => {
     expect(initialFormValues(credential, null)).toMatchObject({ credential_name: "plain", display_name: "" });
     expect(initialFormValues(null, "OpenAI")).toEqual({ custom_llm_provider: "OpenAI" });
     expect(initialFormValues(null, null)).toBeUndefined();
+  });
+});
+
+describe("credentialProviderOptions", () => {
+  const options = [
+    { label: "OpenAI", value: "OpenAI" },
+    { label: "ChatGPT Subscription", value: "CHATGPT" },
+    { label: "Ollama", value: "Ollama" },
+  ];
+  const metadata = (displayName: string, fieldCount: number): ProviderCreateInfo => ({
+    provider: displayName,
+    provider_display_name: displayName,
+    litellm_provider: displayName.toLowerCase(),
+    credential_fields: Array.from({ length: fieldCount }, (_, index) => ({
+      key: `field_${index}`,
+      label: `Field ${index}`,
+    })),
+  });
+
+  it("drops providers whose metadata lists no credential fields", () => {
+    const providerMetadata = [metadata("OpenAI", 2), metadata("ChatGPT Subscription", 0), metadata("Ollama", 1)];
+
+    expect(credentialProviderOptions(options, providerMetadata, null).map(({ value }) => value)).toEqual([
+      "OpenAI",
+      "Ollama",
+    ]);
+  });
+
+  it("keeps providers that metadata does not mention and every provider before metadata loads", () => {
+    expect(credentialProviderOptions(options, [metadata("OpenAI", 1)], null)).toEqual(options);
+    expect(credentialProviderOptions(options, undefined, null)).toEqual(options);
+  });
+
+  it("keeps the stored credential's provider even when it has no credential fields", () => {
+    const providerMetadata = [metadata("OpenAI", 1), metadata("ChatGPT Subscription", 0)];
+
+    expect(credentialProviderOptions(options, providerMetadata, "chatgpt")).toEqual(options);
+    expect(credentialProviderOptions(options, providerMetadata, "ChatGPT Subscription")).toEqual(options);
   });
 });
