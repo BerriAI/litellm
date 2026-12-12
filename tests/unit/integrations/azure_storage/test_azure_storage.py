@@ -1058,3 +1058,26 @@ async def test_cold_storage_read_gives_up_when_storage_does_not_answer_in_time(m
     )
 
     assert (found, store.asked_for) == (None, ["2026-12-01/time-12-00-00-000123_resp_YWJjZA.json"])
+
+
+@pytest.mark.asyncio
+async def test_cold_storage_reads_ask_the_identity_for_a_token_one_at_a_time(mock_env_vars, monkeypatch):
+    monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: _DataLakeOverRest())
+    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_READ_TIMEOUT_SECONDS", 0.2)
+    logger: Final = AzureBlobStorageLogger()
+    asking: Final[list[int]] = []
+    most_at_once: Final[list[int]] = []
+
+    async def slow_identity() -> None:
+        asking.append(1)
+        most_at_once.append(len(asking))
+        await asyncio.sleep(0.05)
+        asking.pop()
+
+    monkeypatch.setattr(logger, "set_valid_azure_ad_token", slow_identity)
+
+    await asyncio.gather(
+        *(logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) for _ in range(3))
+    )
+
+    assert (max(most_at_once), len(most_at_once)) == (1, 3)

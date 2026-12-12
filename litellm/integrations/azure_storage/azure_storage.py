@@ -185,6 +185,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
             asyncio.create_task(self.periodic_flush())
             self.flush_lock = asyncio.Lock()
+            self._cold_storage_token_lock: Final = asyncio.Lock()
             self.log_queue: list[AzureStorageLogQueueItem] = []
             super().__init__(**kwargs, flush_lock=self.flush_lock)
         except Exception as e:
@@ -282,7 +283,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             ).get_file_client(file_path)
             return await (await file_client.download_file()).readall()
 
-        await self.set_valid_azure_ad_token()
+        async with self._cold_storage_token_lock:  # row opens ask for a token one at a time
+            await self.set_valid_azure_ad_token()
         async_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
         response: Final = await async_client.get(
             self._file_url(file_path),
