@@ -1082,6 +1082,7 @@ def test_arize_emits_response_cost():
     attrs = _collect_calls(span)
     assert attrs["llm.cost.total"] == 0.0012345
     assert attrs["llm.response.cost"] == 0.0012345  # legacy key still emitted
+    assert attrs["gen_ai.usage.cost"] == 0.0012345  # Langfuse OTel cost key
 
 
 _PRICE_LOOKUP_FAILED: Final = {"error_str": "This model isn't mapped yet. model=openai/unpriced-model", "traceback_str": ""}
@@ -1131,6 +1132,7 @@ def test_arize_cost_attrs_tell_unpriced_call_from_free_call(
 
     assert span.attributes.get("llm.cost.total") == expected_cost
     assert span.attributes.get("llm.response.cost") == expected_cost
+    assert span.attributes.get("gen_ai.usage.cost") == expected_cost
 
 
 def test_arize_passthrough_bedrock_anthropic_normalization():
