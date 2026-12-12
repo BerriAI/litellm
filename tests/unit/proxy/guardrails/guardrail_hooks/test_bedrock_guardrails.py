@@ -33,7 +33,9 @@ from litellm.constants import BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
     BedrockContentChunkResult,
     BedrockGuardrail,
+    BedrockGuardrailScanError,
     _redact_pii_matches,
+    _surfaced_scan_error,
 )
 from litellm.proxy.guardrails.guardrail_initializers import initialize_bedrock
 from litellm.proxy.utils import ProxyLogging
@@ -8980,3 +8982,41 @@ async def test_masking_on_a_responses_stream_rewrites_the_events_the_client_read
 
     assert "".join(event.delta for event in yielded[:-1]) == "Hello <NAME>"
     assert "Hello world" not in yielded[-1].model_dump_json()
+
+
+def test_surfaced_scan_error_preserves_original_error_type():
+    """Regression for #57475: guardrail scan failures were wrapped in a bare
+    Exception, so bug reports only showed "Exception: Exception"."""
+    original = TimeoutError("bedrock endpoint timed out")
+    surfaced = _surfaced_scan_error(original)
+
+    assert isinstance(surfaced, BedrockGuardrailScanError)
+    assert type(surfaced) is not Exception
+    assert surfaced.original_error is original
+    assert "TimeoutError" in str(surfaced)
+    assert "bedrock endpoint timed out" in str(surfaced)
+    assert str(surfaced).startswith("Bedrock guardrail failed: ")
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_raises_typed_scan_error_with_cause():
+    guardrail = BedrockGuardrail(guardrailIdentifier="test-guardrail", guardrailVersion="DRAFT")
+    original = ConnectionError("could not reach bedrock")
+
+    with patch.object(
+        guardrail,
+        "_scan_tool_calls_logging_texts_on_failure",
+        AsyncMock(return_value=[]),
+    ), patch.object(
+        guardrail, "_apply_guardrail_to_texts", AsyncMock(side_effect=original)
+    ):
+        with pytest.raises(BedrockGuardrailScanError) as exc_info:
+            await guardrail.apply_guardrail(
+                inputs={"texts": ["hello"]},
+                request_data={},
+                input_type="request",
+            )
+
+    assert exc_info.value.original_error is original
+    assert exc_info.value.__cause__ is original
+    assert "ConnectionError" in str(exc_info.value)

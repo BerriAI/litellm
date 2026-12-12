@@ -354,9 +354,29 @@ def _one_output_per_line(response: BedrockGuardrailResponse) -> BedrockGuardrail
     return {**response, "outputs": [BedrockGuardrailOutput(text="\n".join(texts))]}
 
 
-def _surfaced_scan_error(error: Exception) -> Exception:
-    verbose_proxy_logger.error("Bedrock Guardrail: Failed to apply guardrail: %s", str(error))
-    return Exception(f"Bedrock guardrail failed: {error}")
+class BedrockGuardrailScanError(Exception):
+    """A Bedrock guardrail scan failed for a non-blocking reason.
+
+    Wrapping the underlying failure (throttling, credentials, validation,
+    network, ...) in a bare ``Exception`` made every failure look identical
+    in client-facing errors and auto-generated bug reports (``Exception:
+    Exception`` with no message). This type keeps the original error
+    reachable via ``original_error`` / ``__cause__`` and names its class in
+    the message so reports are self-diagnosing.
+    """
+
+    def __init__(self, original_error: Exception) -> None:
+        self.original_error: Final = original_error
+        super().__init__(
+            f"Bedrock guardrail failed: {type(original_error).__name__}: {original_error}"
+        )
+
+
+def _surfaced_scan_error(error: Exception) -> BedrockGuardrailScanError:
+    verbose_proxy_logger.error(
+        "Bedrock Guardrail: Failed to apply guardrail: %s: %s", type(error).__name__, str(error)
+    )
+    return BedrockGuardrailScanError(error)
 
 
 def _masked_block_texts(response: BedrockGuardrailResponse, blocks: Sequence[str]) -> tuple[str, ...]:
@@ -2789,8 +2809,10 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         except Exception as e:
             if event_type != GuardrailEventHooks.pre_call:
                 raise
-            verbose_proxy_logger.error("Bedrock Guardrail: Failed to scan attachments: %s", str(e))
-            raise Exception(f"Bedrock guardrail failed: {e}") from e  # noqa: TRY002  # same error the text scan raises
+            verbose_proxy_logger.error(
+                "Bedrock Guardrail: Failed to scan attachments: %s: %s", type(e).__name__, str(e)
+            )
+            raise BedrockGuardrailScanError(e) from e  # same error the text scan raises
 
     async def async_scan_images(
         self,
