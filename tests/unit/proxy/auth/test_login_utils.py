@@ -1790,6 +1790,50 @@ class TestDisablePasswordLoginWhenSSOEnabled:
     so admins can never lock themselves out with no SSO to fall back to."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("managed_secret", "rejected_status"), [("configured", "403"), (None, "401")])
+    async def test_login_throttle_limits_microsoft_secret_reads(self, monkeypatch, managed_secret, rejected_status):
+        import litellm
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+        reads: list[str] = []
+
+        class RecordingSecretManager(CustomSecretManager):
+            def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+                raise AssertionError("Sign-in must use the async secret manager")
+
+            async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+                reads.append(secret_name)
+                return managed_secret
+
+        monkeypatch.setattr(litellm, "secret_manager_client", RecordingSecretManager())
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(
+            litellm,
+            "_key_management_settings",
+            KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+        )
+        _set_throttle_clock(monkeypatch, now=100)
+        throttle = _throttle(source_limit=1, user_limit=10)
+
+        with patch.dict(os.environ, {"MICROSOFT_CLIENT_ID": "ms-client", "MICROSOFT_TENANT": "ms-tenant"}, clear=True):
+            statuses = []
+            for username in ("first", "second", "third"):
+                with pytest.raises(ProxyException) as rejected:
+                    await authenticate_user(
+                        username=username,
+                        password="wrong",
+                        master_key=MASTER_KEY,
+                        prisma_client=None,
+                        throttle=throttle,
+                        general_settings={"disable_password_login_when_sso_enabled": True},
+                    )
+                statuses.append(rejected.value.code)
+
+        assert statuses == [rejected_status, rejected_status, "429"]
+        assert reads == ["MICROSOFT_CLIENT_SECRET"] * 2
+
+    @pytest.mark.asyncio
     async def test_rejects_correct_admin_credentials_when_sso_configured(self):
         master_key = MASTER_KEY
         ui_username = "admin"

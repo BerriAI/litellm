@@ -175,11 +175,11 @@ def _admin_credentials_match(
     )
 
 
-async def _invalid_credentials_message(general_settings: Mapping[str, object]) -> str:
-    """One rejection message for unknown usernames and wrong passwords alike, so neither can be enumerated."""
-    if await async_is_env_credential_login_enabled(general_settings):
-        return INVALID_UI_CREDENTIALS_MESSAGE
-    return INVALID_USER_PASSWORD_MESSAGE
+def _invalid_credentials_message(general_settings: Mapping[str, object]) -> str:
+    """Use the same message for unknown users and wrong passwords after the SSO gate."""
+    if general_settings.get("disable_env_credential_login") is True:
+        return INVALID_USER_PASSWORD_MESSAGE
+    return INVALID_UI_CREDENTIALS_MESSAGE
 
 
 def is_env_credential_login_enabled(general_settings: Mapping[str, object]) -> bool:
@@ -281,10 +281,22 @@ async def authenticate_user(
     client id is present, so an incomplete SSO setup can never disable the
     only working login path.
     """
+    if master_key is None:
+        raise ProxyException(
+            message="Master Key not set for Proxy. Please set Master Key to use Admin UI. Set `LITELLM_MASTER_KEY` in .env or set general_settings:master_key in config.yaml.  https://docs.litellm.ai/docs/proxy/virtual_keys. If set, use `--detailed_debug` to debug issue.",
+            type=ProxyErrorTypes.auth_error,
+            param="master_key",
+            code=500,
+        )
+
+    attempt: Final = await throttle.attempt(username)
+    # Readiness may need the remote secret manager. Count SSO rejections so a
+    # blocked login is refused before it can make that request again.
     if (
         general_settings.get("disable_password_login_when_sso_enabled") is True
         and await async_is_sso_provider_fully_configured()
     ):
+        await attempt.failed()
         raise ProxyException(
             message=(
                 "Username/password login is disabled because SSO is configured "
@@ -295,15 +307,6 @@ async def authenticate_user(
             code=403,
         )
 
-    if master_key is None:
-        raise ProxyException(
-            message="Master Key not set for Proxy. Please set Master Key to use Admin UI. Set `LITELLM_MASTER_KEY` in .env or set general_settings:master_key in config.yaml.  https://docs.litellm.ai/docs/proxy/virtual_keys. If set, use `--detailed_debug` to debug issue.",
-            type=ProxyErrorTypes.auth_error,
-            param="master_key",
-            code=500,
-        )
-
-    attempt: Final = await throttle.attempt(username)
     return await _sign_in(username, password, master_key, prisma_client, attempt, general_settings)
 
 
@@ -487,7 +490,7 @@ async def _sign_in(
         else:
             await attempt.failed()
             raise ProxyException(
-                message=await _invalid_credentials_message(general_settings),
+                message=_invalid_credentials_message(general_settings),
                 type=ProxyErrorTypes.auth_error,
                 param="invalid_credentials",
                 code=401,
@@ -495,7 +498,7 @@ async def _sign_in(
     else:
         await attempt.failed()
         raise ProxyException(
-            message=await _invalid_credentials_message(general_settings),
+            message=_invalid_credentials_message(general_settings),
             type=ProxyErrorTypes.auth_error,
             param="invalid_credentials",
             code=401,
