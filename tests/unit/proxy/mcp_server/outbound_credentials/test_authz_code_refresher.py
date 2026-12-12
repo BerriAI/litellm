@@ -1,5 +1,8 @@
 """Tests for the authorization_code refresher: the refresh_token grant, parsing, and persist."""
 
+from collections.abc import Awaitable, Callable
+from typing import Final
+
 import pytest
 
 from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import (
@@ -50,10 +53,19 @@ def _endpoint(body, sink=None):
     return post
 
 
-def _recording_persist(sink):
+def _recording_persist(
+    sink: list[tuple[str, str, str, str | None, int | None, tuple[str, ...] | None]],
+) -> Callable[..., Awaitable[None]]:
     async def persist(
-        user_id, server_id, access_token, refresh_token, expires_in, scopes, cimd_client_id=None
-    ):
+        user_id: str,
+        server_id: str,
+        access_token: str,
+        refresh_token: str | None,
+        expires_in: int | None,
+        scopes: tuple[str, ...] | None,
+        cimd_client_id: str | None = None,
+        refreshed_from: str | None = None,
+    ) -> None:
         sink.append(
             (user_id, server_id, access_token, refresh_token, expires_in, scopes)
         )
@@ -170,6 +182,35 @@ async def test_unknown_server_or_no_token_url_yields_none():
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_refresh_whose_save_lost_to_a_newer_grant_returns_no_token() -> None:
+    attempted: Final[list[tuple[str, str | None, str | None]]] = []
+
+    async def persist_superseded_by_a_newer_grant(
+        user_id: str,
+        server_id: str,
+        access_token: str,
+        refresh_token: str | None,
+        expires_in: int | None,
+        scopes: tuple[str, ...] | None,
+        identity_binding_proof: str | None = None,
+        cimd_client_id: str | None = None,
+        refreshed_from: str | None = None,
+    ) -> bool:
+        attempted.append((access_token, refresh_token, refreshed_from))
+        return False
+
+    refresher = AuthorizationCodeRefresher(
+        _lookup(_Server()),
+        _endpoint({"access_token": "rotated-at", "refresh_token": "rotated-rt", "expires_in": 3600}),
+        persist_superseded_by_a_newer_grant,
+        clock=lambda: 1000.0,
+    )
+
+    assert await refresher.refresh("u", "srv", OAuthToken(access_token="old-at", refresh_token="old-rt")) is None
+    assert attempted == [("rotated-at", "rotated-rt", "old-rt")]
 
 
 @pytest.mark.asyncio

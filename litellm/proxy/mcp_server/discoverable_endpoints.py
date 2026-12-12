@@ -3,7 +3,7 @@ import html as _html
 import json
 import secrets
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import (
@@ -118,11 +118,9 @@ from litellm.proxy.mcp_server.oauth_utils import (
     get_cimd_client_id,
     get_cimd_document_url,
     get_request_base_url,
-    grant_covers_scopes,
     needs_cimd_discovery,
     oauth_client_registration_matches,
     resolve_upstream_resource,
-    server_scope_names,
     validate_trusted_redirect_uri,
     well_known_root_suffix,
 )
@@ -321,6 +319,7 @@ def decode_state_hash(encrypted_state: str) -> dict:
 
 
 _MANAGED_AUTH_CODE_PREFIX: Final = "llm_scope_"
+_REFRESH_SCOPE: Final = "offline_access"
 _DECODED_JSON: Final = TypeAdapter(object)
 _DECODED_STATE: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
 
@@ -708,6 +707,7 @@ async def _store_per_user_token_server_side(
     identity_binding_proof: str | None = None,
     cimd_client_id: str | None = None,
     requested_scope: str | None = None,
+    refreshed_from: str | None = None,
 ) -> None:
     """Persist the OAuth token server-side and warm the Redis cache.
 
@@ -735,7 +735,7 @@ async def _store_per_user_token_server_side(
     except (TypeError, ValueError):
         expires_in = None
 
-    refresh_token: Final[str | None] = token_response.get("refresh_token") or None
+    refresh_token: Final[str | None] = token_response.get("refresh_token") or refreshed_from
     raw_scope: Final[object] = _DECODED_JSON.validate_python(token_response.get("scope", requested_scope))
     scopes: Final[list[str] | None] = raw_scope.split() if isinstance(raw_scope, str) else None
 
@@ -745,7 +745,7 @@ async def _store_per_user_token_server_side(
             store_user_oauth_credential,
         )
 
-        await store_user_oauth_credential(
+        stored: Final = await store_user_oauth_credential(
             prisma_client=prisma_client,
             user_id=user_id,
             server_id=server.server_id,
@@ -755,7 +755,10 @@ async def _store_per_user_token_server_side(
             scopes=scopes,
             identity_binding_proof=identity_binding_proof,
             **({"cimd_client_id": cimd_client_id} if cimd_client_id is not None else {}),
+            **({"refreshed_from": refreshed_from} if refreshed_from is not None else {}),
         )
+        if stored is False:
+            return
         verbose_logger.info(
             "_store_per_user_token_server_side: stored token for user=%s server=%s",
             user_id,
@@ -1072,7 +1075,8 @@ async def _managed_authorization_scope(
     kept_scope: Final = (
         None if prior_grant is None or asks_for_wildcard(scope) else " ".join(prior_grant.get("scopes") or ())
     )
-    merged_scope: Final = union_scopes(kept_scope, scope)
+    refused_scope: Final = " ".join(prior_grant.get("needs_scopes") or ()) if prior_grant is not None else None
+    merged_scope: Final = union_scopes(union_scopes(kept_scope, refused_scope), scope)
     selected_scope: Final = (
         get_client_metadata_scopes(
             merged_scope,
@@ -1085,7 +1089,17 @@ async def _managed_authorization_scope(
         if merged_scope is not None
         else None
     )
-    return selected_scope, scope_user_id
+    return _with_server_refresh_scope(selected_scope, server.scopes), scope_user_id
+
+
+def _with_server_refresh_scope(selected_scope: str | None, server_scopes: Sequence[str] | None) -> str | None:
+    """Gateway resource metadata hides ``offline_access``, so a client echoing it never asks for refresh.
+    Restore it when the server's effective scopes (configured, else discovered) carry it, since the SDK
+    only adds it from authorization server metadata."""
+    requested: Final = (selected_scope or "").split()
+    if not requested or _REFRESH_SCOPE in requested or _REFRESH_SCOPE not in (server_scopes or ()):
+        return selected_scope
+    return f"{selected_scope} {_REFRESH_SCOPE}"
 
 
 async def _hydrate_bridge_shared_client(mcp_server: MCPServer, request: Request) -> None:
@@ -1580,6 +1594,7 @@ async def exchange_token_with_server(
                         token_response=token_response,
                         identity_binding_proof=binding_proof,
                         requested_scope=requested_scope,
+                        **({"refreshed_from": refresh_token} if grant_type == "refresh_token" else {}),
                         **({"cimd_client_id": cimd_client_id} if cimd_client_id is not None else {}),
                     )
                 else:
@@ -2562,9 +2577,7 @@ async def token_endpoint(
     )
 
 
-async def _vendor_credential_state(
-    user_id: str, server_id: str, requested_scopes: tuple[str, ...] = ()
-) -> VendorCredentialState:
+async def _vendor_credential_state(user_id: str, server_id: str) -> VendorCredentialState:
     """Whether the gateway itself can see a live vendor credential for this user and server.
 
     The one reading of "authorized" the connect page displays and the finish step enforces, so
@@ -2574,9 +2587,6 @@ async def _vendor_credential_state(
         get_user_oauth_credential,
         oauth_grant_state,
     )
-    from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # circular import at module load
-        global_mcp_server_manager,
-    )
     from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # circular import at module load
 
     if prisma_client is None:
@@ -2585,15 +2595,9 @@ async def _vendor_credential_state(
         credential: Final = await get_user_oauth_credential(prisma_client, user_id, server_id)
     except Exception:  # noqa: BLE001  # a credential-read fault must fail the scoped grant closed
         return "unavailable"
-    if oauth_grant_state(credential) == "absent":
+    if oauth_grant_state(credential) == "absent" or credential is None or credential.get("needs_scopes"):
         return "absent"
-    granted_scopes: Final = credential.get("scopes") if credential else None
-    covered: Final = grant_covers_scopes(
-        tuple(granted_scopes or ()),
-        requested_scopes,
-        lambda: server_scope_names(global_mcp_server_manager.get_mcp_server_by_id(server_id)),
-    )
-    return "present" if covered else "absent"
+    return "present"
 
 
 @router.get("/authorize/flow")
