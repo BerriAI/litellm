@@ -211,6 +211,13 @@ def _decoded(delivery: _ClaimedDelivery) -> DeliveryProjection | None:
         return None
 
 
+async def _end_statements_after(transaction: LedgerTransaction, timeout: timedelta) -> None:
+    """A transaction's own timeout does not end a statement that is waiting on a row lock, so the database is told to."""
+    _ = await transaction.query_raw(
+        "SELECT set_config('statement_timeout', $1, true)", str(max(1, int(timeout.total_seconds() * 1000)))
+    )
+
+
 def _is_lock_timeout(error: Exception) -> bool:
     from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
@@ -452,7 +459,9 @@ class AccountingDeliveryRepository:
             return DeliveryBatchResult(deferred=len(group), error=_error_label(error))
 
     async def _defer(self, claimed: tuple[_Claim, ...], error: Exception) -> DeliveryBatchResult[Never]:
-        async with self._database.tx(timeout=self._bookkeeping_timeout()) as transaction:
+        timeout: Final = self._bookkeeping_timeout()
+        async with self._database.tx(timeout=timeout) as transaction:
+            await _end_statements_after(transaction, timeout)
             await transaction.execute_raw(_DEFERRED, _snapshot(row for row, _ in claimed), _error_label(error))
         return DeliveryBatchResult(deferred=len(claimed), error=_error_label(error))
 
@@ -461,7 +470,9 @@ class AccountingDeliveryRepository:
     ) -> DeliveryBatchResult[Never]:
         """Charges every delivery of the failed batch an attempt and parks each one that has used up its attempts,
         whatever failed, since a batch is retried whole and nothing tells which of its deliveries failed it."""
-        async with self._database.tx(timeout=self._bookkeeping_timeout()) as transaction:
+        timeout: Final = self._bookkeeping_timeout()
+        async with self._database.tx(timeout=timeout) as transaction:
+            await _end_statements_after(transaction, timeout)
             updated: Final = _DELIVERIES.validate_python(
                 await transaction.query_raw(_FAILED, _snapshot(claimed), _error_label(error), max_attempts)
             )
