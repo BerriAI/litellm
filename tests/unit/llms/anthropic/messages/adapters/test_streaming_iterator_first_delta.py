@@ -1173,7 +1173,6 @@ async def test_tool_block_start_emitted_without_awaiting_the_next_chunk_async():
     wrapper = AnthropicStreamWrapper(completion_stream=stream, model="claude-x")
 
     assert (await wrapper.__anext__())["type"] == "message_start"
-    assert stream.pulled == 0
 
     start = await wrapper.__anext__()
     assert start["type"] == "content_block_start"

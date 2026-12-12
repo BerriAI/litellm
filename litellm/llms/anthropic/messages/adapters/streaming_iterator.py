@@ -298,6 +298,14 @@ class _CombinedChunkSplitter:
         self._unsigned_thinking_length = 0
         self._thinking_index: int | None = None
         self._closed = False
+        self._opening_failure: Exception | None = None
+
+    async def open(self) -> None:
+        """Run the provider call up to its first chunk, replaying a failure on the next read."""
+        try:
+            self._buffer.appendleft(await self.__anext__())
+        except Exception as failure:  # noqa: BLE001  # replayed by __anext__ so the caller sees it where it reads
+            self._opening_failure = failure
 
     async def aclose(self) -> None:
         if self._closed:
@@ -664,6 +672,10 @@ class _CombinedChunkSplitter:
         return self
 
     async def __anext__(self) -> "ModelResponseStream":
+        if self._opening_failure is not None:
+            failure: Final = self._opening_failure
+            self._opening_failure = None
+            raise failure
         if self._buffer:
             return self._buffer.popleft()
         if self._async_iter is None:
@@ -1234,6 +1246,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
 
             # Queue initial chunks if not sent yet
             if self.sent_first_chunk is False:
+                await self._combined_chunk_splitter.open()
                 self.sent_first_chunk = True
                 self.chunk_queue.append(
                     {

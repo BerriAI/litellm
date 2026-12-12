@@ -111,8 +111,9 @@ async def test_sse_stream_close_releases_http_response_before_upstream_body(star
     stream: Final = AnthropicSSEStream(AnthropicStreamWrapper(completion_stream=upstream, model="test-model"))
     if started:
         assert (await anext(stream)).startswith(b"event: message_start")
+    else:
+        assert not response.is_closed
     assert not response.is_stream_consumed
-    assert not response.is_closed
 
     await stream.aclose()
     await stream.aclose()
@@ -152,3 +153,106 @@ async def test_sse_stream_releases_upstream_once_after_content(finish_stream: bo
     await stream.aclose()
 
     assert upstream.close_calls == 1
+
+
+class _StreamRecoveringOnOpen:
+    """A provider stream whose first read is rejected, rewritten, and resent before any chunk arrives."""
+
+    def __init__(self, logging_obj: Logging, items: list[MagicMock]):
+        self._logging_obj: Final = logging_obj
+        self._it: Final = iter(items)
+        self._opened = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self._opened:
+            self._opened = True
+            self._logging_obj.record_recovered_provider_errors(
+                [
+                    {
+                        "attempt": 1,
+                        "status_code": 400,
+                        "trigger": "thought_signature_placeholder",
+                        "error_type": "INVALID_ARGUMENT",
+                        "error_message": "Corrupted thought signature.",
+                    }
+                ]
+            )
+        try:
+            return next(self._it)
+        except StopIteration:
+            raise StopAsyncIteration
+
+
+@pytest.mark.asyncio
+async def test_streamed_response_headers_count_an_error_recovered_while_opening_the_provider_stream() -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing, create_response
+
+    logging_obj: Final = Logging(
+        model="gemini-2.5-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=1.0,
+        litellm_call_id="recovered-on-open",
+        function_id="test",
+    )
+    upstream: Final = _StreamRecoveringOnOpen(
+        logging_obj, [_make_chunk(Delta(content="Once")), _make_chunk(Delta(content=" upon"), finish_reason="stop")]
+    )
+    wrapper: Final = AnthropicStreamWrapper(
+        completion_stream=upstream, model="gemini-2.5-flash", litellm_logging_obj=logging_obj
+    )
+
+    def response_headers() -> dict[str, str]:
+        return ProxyBaseLLMRequestProcessing.get_custom_headers(
+            user_api_key_dict=UserAPIKeyAuth(),
+            call_id="recovered-on-open",
+            model_id="model-recovered-on-open",
+            version="1.0.0",
+            litellm_logging_obj=logging_obj,
+        )
+
+    async def refreshed_headers() -> dict[str, str]:
+        return response_headers()
+
+    response: Final = await create_response(
+        generator=wrapper.async_anthropic_sse_wrapper(),
+        media_type="text/event-stream",
+        headers=response_headers(),
+        refresh_headers=refreshed_headers,
+    )
+    body: Final = b"".join([part if isinstance(part, bytes) else part.encode() async for part in response.body_iterator])
+
+    assert response.headers.get("x-litellm-recovered-provider-errors") == "1", dict(response.headers)
+    assert body.startswith(b"event: message_start\n"), body
+    assert [frame.split(b"\n", 1)[0].removeprefix(b"event: ") for frame in body.strip().split(b"\n\n")] == [
+        b"message_start",
+        b"content_block_start",
+        b"content_block_delta",
+        b"content_block_delta",
+        b"content_block_stop",
+        b"message_delta",
+        b"message_stop",
+    ], body
+
+
+class _StreamFailingOnOpen:
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise httpx.ConnectError("provider unreachable")
+
+
+@pytest.mark.asyncio
+async def test_a_provider_stream_that_fails_to_open_still_starts_the_message_before_its_error_event() -> None:
+    wrapper: Final = AnthropicStreamWrapper(completion_stream=_StreamFailingOnOpen(), model="gemini-2.5-flash")
+
+    events: Final = [event async for event in wrapper.async_anthropic_sse_wrapper()]
+
+    assert [event.split(b"\n", 1)[0] for event in events] == [b"event: message_start", b"event: error"], events
+    assert b"provider unreachable" in events[1], events[1]
