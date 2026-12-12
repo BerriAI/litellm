@@ -212,7 +212,13 @@ from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
+    coerce_default_reasoning_effort,
+    coerce_reasoning_effort_levels,
+    coerce_supports_reasoning,
     coerce_token_limit,
+    combine_default_reasoning_effort,
+    combine_reasoning_effort_levels,
+    combine_supports_reasoning,
     get_or_create_metadata_bucket,
     has_attributes,
     independent_snapshot,
@@ -11931,6 +11937,75 @@ def _first_token_limit(candidates: tuple[ModelInfo, ...], field: str) -> int | N
     )
 
 
+def _first_supports_reasoning(candidates: tuple[ModelInfo, ...]) -> bool | None:
+    return next(
+        (
+            flag
+            for flag in (coerce_supports_reasoning(info.get("supports_reasoning")) for info in candidates)
+            if flag is not None
+        ),
+        None,
+    )
+
+
+def _first_reasoning_effort_levels(candidates: tuple[ModelInfo, ...]) -> tuple[str, ...] | None:
+    return next(
+        (
+            levels
+            for levels in (coerce_reasoning_effort_levels(info.get("reasoning_effort_levels")) for info in candidates)
+            if levels is not None
+        ),
+        None,
+    )
+
+
+def _first_default_reasoning_effort(candidates: tuple[ModelInfo, ...]) -> str | None:
+    return next(
+        (
+            effort
+            for effort in (coerce_default_reasoning_effort(info.get("default_reasoning_effort")) for info in candidates)
+            if effort is not None
+        ),
+        None,
+    )
+
+
+def _group_supports_reasoning(candidate_sets: tuple[tuple[ModelInfo, ...], ...]) -> bool | None:
+    return combine_supports_reasoning(_first_supports_reasoning(candidates) for candidates in candidate_sets)
+
+
+def _group_reasoning_effort_levels(candidate_sets: tuple[tuple[ModelInfo, ...], ...]) -> tuple[str, ...] | None:
+    return combine_reasoning_effort_levels(_first_reasoning_effort_levels(candidates) for candidates in candidate_sets)
+
+
+def _group_default_reasoning_effort(candidate_sets: tuple[tuple[ModelInfo, ...], ...]) -> str | None:
+    effort, _ = combine_default_reasoning_effort(
+        _first_default_reasoning_effort(candidates) for candidates in candidate_sets
+    )
+    return effort
+
+
+def _attach_reasoning_fields(
+    entry: ModelInfoResponse,
+    supports_reasoning: bool | None,
+    reasoning_effort_levels: tuple[str, ...] | None,
+    default_reasoning_effort: str | None,
+) -> ModelInfoResponse:
+    with_flag: Final[ModelInfoResponse] = (
+        entry if supports_reasoning is None else {**entry, "supports_reasoning": supports_reasoning}
+    )
+    with_levels: Final[ModelInfoResponse] = (
+        with_flag
+        if reasoning_effort_levels is None
+        else {**with_flag, "reasoning_effort_levels": list(reasoning_effort_levels)}
+    )
+    return (
+        with_levels
+        if default_reasoning_effort is None
+        else {**with_levels, "default_reasoning_effort": default_reasoning_effort}
+    )
+
+
 def _group_token_limit(candidate_sets: tuple[tuple[ModelInfo, ...], ...], field: str) -> int | None:
     """The widest limit any deployment behind the listed name declares for ``field``.
 
@@ -12038,8 +12113,37 @@ def create_model_info_response(
     if max_output_tokens is not None:
         base["max_output_tokens"] = max_output_tokens
 
+    cost_supports_reasoning: Final = _group_supports_reasoning(candidate_sets)
+    supports_reasoning: Final = (
+        listing_info.supports_reasoning
+        if listing_info is not None and listing_info.supports_reasoning is not None
+        else cost_supports_reasoning
+    )
+    cost_reasoning_effort_levels: Final = _group_reasoning_effort_levels(candidate_sets)
+    reasoning_effort_levels: Final = (
+        listing_info.reasoning_effort_levels
+        if listing_info is not None and listing_info.reasoning_effort_levels is not None
+        else cost_reasoning_effort_levels
+    )
+    cost_default_reasoning_effort: Final = _group_default_reasoning_effort(candidate_sets)
+    default_reasoning_effort: Final = (
+        None
+        if listing_info is not None and listing_info.conflicting_default_reasoning_effort
+        else (
+            listing_info.default_reasoning_effort
+            if listing_info is not None and listing_info.default_reasoning_effort is not None
+            else cost_default_reasoning_effort
+        )
+    )
+    resolved_base: Final = _attach_reasoning_fields(
+        base,
+        supports_reasoning=supports_reasoning,
+        reasoning_effort_levels=reasoning_effort_levels,
+        default_reasoning_effort=default_reasoning_effort,
+    )
+
     if not include_metadata:
-        return base
+        return resolved_base
 
     effective_fallback_type: Final = fallback_type if fallback_type is not None else "general"
 
@@ -12055,7 +12159,7 @@ def create_model_info_response(
         llm_router=llm_router,
         fallback_type=effective_fallback_type,
     )
-    return {**base, "metadata": {"fallbacks": fallbacks}}
+    return {**resolved_base, "metadata": {"fallbacks": fallbacks}}
 
 
 def validate_model_access(

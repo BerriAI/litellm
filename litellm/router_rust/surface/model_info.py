@@ -45,7 +45,17 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     prepare_response_for_header_attachment,
 )
 from litellm.litellm_core_utils.batch_utils import deployment_supported_endpoints
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit, without
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    coerce_default_reasoning_effort,
+    coerce_reasoning_effort_levels,
+    coerce_supports_reasoning,
+    coerce_token_limit,
+    combine_default_reasoning_effort,
+    combine_reasoning_effort_levels,
+    combine_supports_reasoning,
+    without,
+)
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
 from litellm.litellm_core_utils.reasoning_effort_capability import (
@@ -165,6 +175,30 @@ def _widest_limit(model_infos: Sequence[Mapping[str, object]], field: str) -> in
         if limit is not None
     )
     return max(limits) if limits else None
+
+
+def _build_deployment_listing_info(
+    cost_map_keys: tuple[str, ...],
+    max_input_tokens: int | None,
+    max_output_tokens: int | None,
+    model_infos: Sequence[Mapping[str, object]],
+) -> DeploymentModelListingInfo:
+    default_effort, conflicting_default = combine_default_reasoning_effort(
+        coerce_default_reasoning_effort(info.get("default_reasoning_effort")) for info in model_infos
+    )
+    return DeploymentModelListingInfo(
+        cost_map_keys=cost_map_keys,
+        max_input_tokens=max_input_tokens,
+        max_output_tokens=max_output_tokens,
+        supports_reasoning=combine_supports_reasoning(
+            coerce_supports_reasoning(info.get("supports_reasoning")) for info in model_infos
+        ),
+        reasoning_effort_levels=combine_reasoning_effort_levels(
+            coerce_reasoning_effort_levels(info.get("reasoning_effort_levels")) for info in model_infos
+        ),
+        default_reasoning_effort=default_effort,
+        conflicting_default_reasoning_effort=conflicting_default,
+    )
 
 
 def _operator_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
@@ -741,10 +775,12 @@ class HostModelInfo:
         call: Final = self._core_handle().model_listing_info([wire.to_wire(deployment) for deployment in deployments])
         done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire))
         listing: Final = as_str_mapping(done["value"]) or {}
-        return DeploymentModelListingInfo(
+        configured_infos: Final = tuple(_configured_model_info(deployment) for deployment in deployments)
+        return _build_deployment_listing_info(
             cost_map_keys=tuple(cast(list[str], listing["cost_map_keys"])),  # cast-ok: router-core's key list
             max_input_tokens=cast("int | None", listing["max_input_tokens"]),  # cast-ok: router-core's limit
             max_output_tokens=cast("int | None", listing["max_output_tokens"]),  # cast-ok: router-core's limit
+            model_infos=configured_infos,
         )
 
     def _core_get_wildcard_listing_info(
@@ -753,10 +789,11 @@ class HostModelInfo:
         model_infos: Final = self._wildcard_catalog_model_infos(model_name, team_id)
         if not model_infos:
             return None
-        return DeploymentModelListingInfo(
+        return _build_deployment_listing_info(
             cost_map_keys=(),
             max_input_tokens=_widest_limit(model_infos, "max_input_tokens"),
             max_output_tokens=_widest_limit(model_infos, "max_output_tokens"),
+            model_infos=model_infos,
         )
 
     def _wildcard_catalog_model_infos(self, model_name: str, team_id: str | None) -> tuple[Mapping[str, object], ...]:

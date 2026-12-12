@@ -5811,6 +5811,131 @@ def test_create_model_info_response_resolves_model_group_alias_to_target(model_g
     assert alias_response["mode"] == "embedding"
 
 
+def test_create_model_info_response_includes_reasoning_fields_from_cost_map():
+    response = create_model_info_response(
+        model_id="some-reasoning-model",
+        provider="openai",
+        llm_router=None,
+        get_model_info=lambda _model: _fake_model_info(
+            supports_reasoning=True,
+            reasoning_effort_levels=["low", "medium", "high"],
+            default_reasoning_effort="medium",
+        ),
+    )
+
+    assert response["supports_reasoning"] is True
+    assert response["reasoning_effort_levels"] == ["low", "medium", "high"]
+    assert response["default_reasoning_effort"] == "medium"
+
+
+def test_create_model_info_response_deployment_reasoning_fields_override_cost_map(local_model_cost_map):
+    from litellm import Router
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "custom-reasoner",
+                "litellm_params": {"model": "hosted_vllm/unmapped-reasoner"},
+                "model_info": {
+                    "supports_reasoning": True,
+                    "reasoning_effort_levels": ["low", "high"],
+                    "default_reasoning_effort": "low",
+                },
+            },
+            {
+                "model_name": "disabled-reasoner",
+                "litellm_params": {"model": "openai/o3-mini"},
+                "model_info": {
+                    "supports_reasoning": False,
+                },
+            },
+        ],
+        model_group_alias={"team-reasoner": "custom-reasoner"},
+    )
+
+    unmapped_response = create_model_info_response(
+        model_id="custom-reasoner",
+        provider="openai",
+        llm_router=router,
+        get_model_info=_raise_unmapped,
+    )
+    alias_response = create_model_info_response(
+        model_id="team-reasoner",
+        provider="openai",
+        llm_router=router,
+        get_model_info=_raise_unmapped,
+    )
+    disabled_response = create_model_info_response(
+        model_id="disabled-reasoner",
+        provider="openai",
+        llm_router=router,
+        get_model_info=lambda _model: _fake_model_info(supports_reasoning=True),
+    )
+
+    assert unmapped_response["supports_reasoning"] is True
+    assert unmapped_response["reasoning_effort_levels"] == ["low", "high"]
+    assert unmapped_response["default_reasoning_effort"] == "low"
+    assert alias_response["id"] == "team-reasoner"
+    for field in ("supports_reasoning", "reasoning_effort_levels", "default_reasoning_effort"):
+        assert alias_response.get(field) == unmapped_response.get(field)
+    assert disabled_response["supports_reasoning"] is False
+
+
+def test_create_model_info_response_aggregates_reasoning_fields_across_mixed_deployments(local_model_cost_map):
+    from litellm import Router
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "mixed-reasoner",
+                "litellm_params": {"model": "hosted_vllm/reasoner-a"},
+                "model_info": {
+                    "supports_reasoning": True,
+                    "reasoning_effort_levels": ["low", "medium", "high"],
+                    "default_reasoning_effort": "low",
+                },
+            },
+            {
+                "model_name": "mixed-reasoner",
+                "litellm_params": {"model": "hosted_vllm/reasoner-b"},
+                "model_info": {
+                    "supports_reasoning": True,
+                    "reasoning_effort_levels": ["medium", "high", "max"],
+                    "default_reasoning_effort": "high",
+                },
+            },
+        ]
+    )
+
+    response = create_model_info_response(
+        model_id="mixed-reasoner",
+        provider="openai",
+        llm_router=router,
+        get_model_info=lambda _model: _fake_model_info(default_reasoning_effort="medium"),
+    )
+
+    assert response["supports_reasoning"] is True
+    assert response["reasoning_effort_levels"] == ["medium", "high"]
+    assert "default_reasoning_effort" not in response
+
+
+def test_create_model_info_response_ignores_malformed_reasoning_fields():
+    response = create_model_info_response(
+        model_id="malformed-reasoning-model",
+        provider="openai",
+        llm_router=None,
+        get_model_info=lambda _model: _fake_model_info(
+            supports_reasoning="yes",
+            reasoning_effort_levels="low",
+            default_reasoning_effort="   ",
+        ),
+    )
+
+    assert "supports_reasoning" not in response
+    assert "reasoning_effort_levels" not in response
+    assert "default_reasoning_effort" not in response
+
+
 @pytest.mark.parametrize(
     "key_metadata, team_metadata, expected_to_run",
     [

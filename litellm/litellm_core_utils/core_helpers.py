@@ -557,6 +557,54 @@ def coerce_token_limit(value: object) -> int | None:
     return None
 
 
+def coerce_supports_reasoning(value: object) -> bool | None:
+    """Coerce a ``supports_reasoning`` value to a strict ``bool``, treating any other type as absent."""
+    return value if isinstance(value, bool) else None
+
+
+def coerce_reasoning_effort_levels(value: object) -> tuple[str, ...] | None:
+    """Coerce ``reasoning_effort_levels`` to a deduplicated tuple of non-empty strings, or ``None`` when malformed."""
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        return None
+    if not all(isinstance(item, str) and bool(item.strip()) for item in value):
+        return None
+    return tuple(dict.fromkeys(item.strip() for item in value if isinstance(item, str)))
+
+
+def coerce_default_reasoning_effort(value: object) -> str | None:
+    """Coerce ``default_reasoning_effort`` to a non-empty string, or ``None`` when absent or malformed."""
+    if not isinstance(value, str):
+        return None
+    stripped: Final = value.strip()
+    return stripped if stripped else None
+
+
+def combine_supports_reasoning(values: Iterable[bool | None]) -> bool | None:
+    """Aggregate ``supports_reasoning`` across deployments: ``False`` if any lacks it, ``True`` if all support it."""
+    declared: Final = frozenset(flag for flag in values if flag is not None)
+    return None if not declared else (False not in declared)
+
+
+def combine_reasoning_effort_levels(values: Iterable[tuple[str, ...] | None]) -> tuple[str, ...] | None:
+    """Intersect ``reasoning_effort_levels`` across declaring deployments in first-seen order."""
+    declared: Final = tuple(levels for levels in values if levels is not None)
+    if not declared:
+        return None
+    common: Final = frozenset(declared[0]).intersection(*declared[1:])
+    return tuple(level for level in declared[0] if level in common)
+
+
+def combine_default_reasoning_effort(values: Iterable[str | None]) -> tuple[str | None, bool]:
+    """Return ``(effort, conflicting)`` across declaring deployments (unanimous effort, or ``(None, True)`` on conflict)."""
+    declared: Final = tuple(effort for effort in values if effort is not None)
+    if not declared:
+        return (None, False)
+    first: Final = declared[0]
+    if all(effort == first for effort in declared):
+        return (first, False)
+    return (None, True)
+
+
 _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
     # Anthropic
     "stop_sequence": "stop",

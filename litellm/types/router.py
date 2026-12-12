@@ -1031,6 +1031,10 @@ class DeploymentModelListingInfo:
     cost_map_keys: tuple[str, ...]
     max_input_tokens: int | None
     max_output_tokens: int | None
+    supports_reasoning: bool | None = None
+    reasoning_effort_levels: tuple[str, ...] | None = None
+    default_reasoning_effort: str | None = None
+    conflicting_default_reasoning_effort: bool = False
 
 
 class RouterErrors(enum.Enum):
