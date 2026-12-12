@@ -2461,6 +2461,10 @@ class _PdfFileBytes(io.BytesIO):
         return super().read(size)
 
 
+def _pdf_file(data: bytes) -> io.BytesIO:
+    return io.BytesIO(data) if _pdf_reading.get() is None else _PdfFileBytes(data)
+
+
 def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
     if not data_url.startswith(PDF_DATA_URL_PREFIX) or data_url.startswith(
         TRUNCATED_BASE64_MARKER, len(PDF_DATA_URL_PREFIX)
@@ -2477,7 +2481,7 @@ def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
             _charged_pdf_reader(
                 partial(
                     ChargedPdfReader,
-                    _PdfFileBytes(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])),
+                    _pdf_file(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])),
                     _pdf_stream_bytes,
                     _charge_pdf_work,
                 )
