@@ -2273,8 +2273,6 @@ class RealTimeStreaming:
         self._track_open_response(event)
         for response_id in self._open_response_ids - open_before:
             await self._send_guardrail_cancel(response_id)
-        if self._usage_meter is not None:
-            self._usage_meter.observe_backend_event(event)
         if event.get("type") != "response.done":
             return
         normalized: Final = self._normalize_event_for_ga_client(event)
@@ -2290,7 +2288,7 @@ class RealTimeStreaming:
     async def _settle_open_responses(self) -> None:
         import websockets
 
-        if self._listens_only or not self._open_response_ids:
+        if self._listens_only or self._usage_meter is not None or not self._open_response_ids:
             return
         try:
             await asyncio.wait_for(self._cancel_and_record_open_responses(), self._open_response_usage_wait_seconds)
@@ -2313,6 +2311,7 @@ class RealTimeStreaming:
 
     async def backend_to_client_send_messages(self) -> BackendClose:
         import websockets
+        from starlette.websockets import WebSocketDisconnect
 
         try:
             await self._relay_backend_messages()
@@ -2329,7 +2328,11 @@ class RealTimeStreaming:
             raise
         except Exception as e:
             verbose_logger.exception("Error in backend to client send messages: %s", e)
-            await self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
+            await (
+                self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
+                if isinstance(e, WebSocketDisconnect)
+                else self._end_backend_session(self._refusal_before_relay_ended())
+            )
             return BackendClose(code=1011, reason="proxy failed while relaying the upstream websocket")
 
     def _backend_refused_session(self, close: BackendClose) -> bool:

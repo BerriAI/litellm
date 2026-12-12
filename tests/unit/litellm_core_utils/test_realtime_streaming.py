@@ -8772,7 +8772,7 @@ class _HungUpSession:
 
 def _hung_up_session(
     backend: _OpenAIRealtimeBackend,
-    client: _ClientHangingUp,
+    client: _ClientHangingUp | MagicMock,
     *,
     listens_only: bool = False,
     open_response_usage_wait_seconds: float = 5.0,
@@ -8804,7 +8804,14 @@ _STREAMING_RESPONSE: Final = (_response_created("resp_1"), *(_text_delta("resp_1
 @pytest.mark.parametrize("relay_notices_first", [False, True], ids=["client_loop_notices", "relay_send_fails"])
 async def test_a_client_hanging_up_mid_response_is_billed_for_the_cancelled_response(relay_notices_first: bool):
     backend: Final = _OpenAIRealtimeBackend(
-        _STREAMING_RESPONSE, {"resp_1": (_finished_response("resp_1", "cancelled", 133, 49),)}
+        _STREAMING_RESPONSE,
+        {
+            "resp_1": (
+                json.dumps({"type": "rate_limits.updated"}),
+                "not json",
+                _finished_response("resp_1", "cancelled", 133, 49),
+            )
+        },
     )
     session: Final = _hung_up_session(
         backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=relay_notices_first)
@@ -8887,17 +8894,10 @@ def _audio_delta(response_id: str, seconds: float) -> str:
 
 
 @pytest.mark.asyncio
-async def test_an_xai_session_hung_up_mid_response_meters_the_audio_the_cancelled_response_still_sent():
+async def test_an_xai_session_hung_up_mid_response_ends_at_once_without_cancelling_the_metered_response():
     backend: Final = _OpenAIRealtimeBackend(
         (_response_created("resp_1"), _audio_delta("resp_1", 0.5), _audio_delta("resp_1", 0.5)),
-        {
-            "resp_1": (
-                json.dumps({"type": "ping"}),
-                "not json",
-                _audio_delta("resp_1", 0.5),
-                _finished_response("resp_1", "cancelled", 0, 0),
-            )
-        },
+        {"resp_1": (_audio_delta("resp_1", 0.5), _finished_response("resp_1", "cancelled", 0, 0))},
     )
     session: Final = _hung_up_session(
         backend,
@@ -8907,6 +8907,20 @@ async def test_an_xai_session_hung_up_mid_response_meters_the_audio_the_cancelle
 
     await session.relay.run()
 
+    assert backend.cancelled == ()
     metered: Final = session.relay.logging.model_call_details[REALTIME_METERED_USAGE_KEY]
     assert isinstance(metered, RealtimeMeteredUsage)
-    assert metered.audio_seconds_received == 1.5
+    assert metered.audio_seconds_received == 1.0
+
+
+@pytest.mark.asyncio
+async def test_an_internal_relay_error_mid_response_closes_the_client_at_once_without_waiting_on_the_response():
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {})
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.send_text = AsyncMock(side_effect=[None, RuntimeError("relay bug"), None])
+    session: Final = _hung_up_session(backend, client_ws)
+
+    await session.relay.run()
+
+    assert backend.cancelled == ()
+    assert client_ws.close.await_args.kwargs["code"] == 1011
