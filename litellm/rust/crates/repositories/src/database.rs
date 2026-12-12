@@ -115,9 +115,12 @@ pub(crate) struct Session<'a> {
     named: bool,
 }
 
-#[derive(Clone, Copy, strum::VariantArray)]
+/// Where an operation's unqualified table names resolve when the endpoint pins no schema.
+#[derive(Clone, Copy, Debug, strum::VariantArray)]
 pub(crate) enum DefaultSchema {
+    /// `public`, where Prisma qualifies a model operation.
     Public,
+    /// Whatever the connection's own search path lists, as Prisma's raw queries do behind `pgbouncer=true`.
     SearchPath,
 }
 
@@ -140,11 +143,17 @@ impl<'a> Session<'a> {
         default: DefaultSchema,
         steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
     ) -> Result<T, litellm_db::Error> {
-        let schema = self.checkout.schema.or(match default {
-            DefaultSchema::Public => Some("public"),
-            DefaultSchema::SearchPath => None,
-        });
-        in_transaction(&mut self.checkout.connection, self.named, schema, steps).await
+        let search_path = match default {
+            DefaultSchema::Public => Some(self.checkout.model_schema()),
+            DefaultSchema::SearchPath => self.checkout.raw_sql_schema().await?,
+        };
+        in_transaction(
+            &mut self.checkout.connection,
+            self.named,
+            search_path,
+            steps,
+        )
+        .await
     }
 }
 
@@ -194,14 +203,14 @@ impl Connections for Transaction<'_> {
 async fn in_transaction<T>(
     connection: &mut PgConnection,
     named: bool,
-    schema: Option<&str>,
+    search_path: Option<&str>,
     steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
 ) -> Result<T, litellm_db::Error> {
     let mut transaction = Transaction {
         inner: sqlx::Connection::begin(connection).await?,
         named,
     };
-    if let Some(schema) = schema {
+    if let Some(schema) = search_path {
         #[expect(
             clippy::disallowed_methods,
             reason = "A session setting is independent of the migrated tables"

@@ -4,7 +4,7 @@ use litellm_secret_value::SecretValue;
 use rstest::fixture;
 use sqlx::{PgPool, postgres::PgConnectOptions};
 
-use crate::{ConnectOptions, PoolLimits, SslMode};
+use crate::{ConnectOptions, PoolLimits, Schema, SslMode};
 
 #[fixture]
 pub async fn database_pool() -> Result<PgPool, Box<dyn StdError>> {
@@ -28,7 +28,7 @@ pub fn database_connect_options() -> Result<ConnectOptions, Box<dyn StdError>> {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
-        schema: None,
+        schema: Schema::Unpinned,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {
@@ -53,7 +53,7 @@ pub fn local_connect_options(port: u16) -> ConnectOptions {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
-        schema: None,
+        schema: Schema::Unpinned,
         options: Vec::new(),
         statement_cache_capacity: 0,
         pool: PoolLimits {
