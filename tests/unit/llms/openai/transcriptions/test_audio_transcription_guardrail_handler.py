@@ -1466,24 +1466,57 @@ class TestPIIMaskingScenario:
                 "",
                 ["[人名]", "", "ok", "今", "天", "[PERSON NAME]", "ok", "来", "了", "[人名]", ""],
             ),
+            (
+                ("李", "名", "今", "天", "张", "名"),
+                "[PERSON]",
+                "",
+                ["[人名]", "", "今", "天", "[人名]", ""],
+            ),
+            (
+                ("我", "们", "人", "李", "今", "天", "人", "李"),
+                "[PERSON]",
+                "",
+                ["我", "们", "[人名]", "", "今", "天", "[人名]", ""],
+            ),
+            (
+                ("王", "五", "今", "天", "（", "赵", "六", "）", "张", "三"),
+                "[PERSON]",
+                "",
+                ["***", "", "今", "天", "（", "某某", "", "）", "***", ""],
+            ),
+            (
+                ("王", "五", "今", "天", "（", "李", "名", "）", "张", "三"),
+                "[PERSON]",
+                "",
+                ["***", "", "今", "天", "（", "[人名]", "", "）", "***", ""],
+            ),
         ],
     )
     async def test_a_chinese_word_list_the_guardrail_unspaces_keeps_each_returned_word_in_its_place(
         self, spoken: Tuple[str, ...], person: str, note: str, expected: List[str]
     ):
+        masks = {
+            "李培": "[人名]",
+            "李名": "[人名]",
+            "张名": "[人名]",
+            "人李": "[人名]",
+            "王五": "***",
+            "张三": "***",
+            "赵六": "某某",
+        }
+
         def unspaced(text: str) -> str:
-            return re.sub(r"(?<=[一-鿿]) (?=[一-鿿])", "", text)
+            return re.sub(r"(?<=[一-鿿（）]) (?=[一-鿿（）])", "", text)
+
+        def masked(text: str) -> str:
+            named = re.sub(r"Dana(?: Whitfield)?", person, unspaced(text))
+            return re.sub("|".join(masks), lambda match: masks[match.group()], named)
 
         class UnspacedNameMaskWithNote(CustomGuardrail):
             async def apply_guardrail(
                 self, inputs: dict, request_data: dict, input_type: str, **kwargs
             ) -> dict:
-                return {
-                    "texts": [
-                        re.sub(r"Dana(?: Whitfield)?", person, unspaced(text)).replace("李培", "[人名]") + note
-                        for text in inputs["texts"]
-                    ]
-                }
+                return {"texts": [masked(text) + note for text in inputs["texts"]]}
 
         response = TranscriptionResponse(
             text=unspaced(" ".join(spoken)),

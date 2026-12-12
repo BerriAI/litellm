@@ -43,6 +43,12 @@ _ALNUM_RUN: Final = re.compile(r"[^\W_]+")
 _SHORTEST_INNER_MASK: Final = 3
 _SOURCE_AGREEMENT: Final = 0.75
 _BRACKET_PAIRS: Final = ("()", "[]", "{}", "<>", "（）", "［］", "｛｝", "〈〉", "《》", "「」", "『』", "【】", "〔〕")
+_INNERMOST_BRACKETED: Final = re.compile(
+    "|".join(
+        f"{re.escape(opening)}[^{re.escape(''.join(_BRACKET_PAIRS))}]*{re.escape(closing)}"
+        for opening, closing in _BRACKET_PAIRS
+    )
+)
 
 
 def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
@@ -128,10 +134,39 @@ def _spans_words(opcode: tuple[str, int, int, int, int], ends: tuple[int, ...]) 
     return tag == "equal" and bisect_right(ends, start) != bisect_right(ends, end - 1)
 
 
+def _one_replace(group: tuple[tuple[str, int, int, int, int], ...]) -> tuple[str, int, int, int, int]:
+    if len(group) == 1:
+        return group[0]
+    return ("replace", group[0][1], group[-1][2], group[0][3], group[-1][4])
+
+
+def _inserted_brackets(opcodes: tuple[tuple[str, int, int, int, int], ...], glued: str) -> tuple[tuple[int, int], ...]:
+    kept: Final = tuple((glued_start, glued_end) for tag, glued_start, glued_end, _, _ in opcodes if tag == "equal")
+    kept_ends: Final = tuple(end for _, end in kept)
+    return tuple(
+        match.span()
+        for match in _INNERMOST_BRACKETED.finditer(glued)
+        if _first_overlapping(kept, kept_ends, match.start(), match.start() + 1) is None
+    )
+
+
+def _brackets_kept_whole(
+    opcodes: tuple[tuple[str, int, int, int, int], ...], glued: str
+) -> tuple[tuple[str, int, int, int, int], ...]:
+    spans: Final = _inserted_brackets(opcodes, glued)
+    span_ends: Final = tuple(end for _, end in spans)
+    groups: Final = groupby(opcodes, key=lambda opcode: _first_overlapping(spans, span_ends, opcode[1], opcode[2]))
+    return tuple(
+        chain.from_iterable(group if span is None else (_one_replace(tuple(group)),) for span, group in groups)
+    )
+
+
 def _glued_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
     glued: Final = _joined(guardrailed)
     ends: Final = tuple(accumulate(map(len, originals)))
-    opcodes: Final = tuple(_anchored_opcodes(tuple(glued), tuple("".join(originals)), 0, 0, 0))
+    opcodes: Final = _brackets_kept_whole(
+        tuple(_anchored_opcodes(tuple(glued), tuple("".join(originals)), 0, 0, 0)), glued
+    )
     if not any(_spans_words(opcode, ends) for opcode in opcodes):
         return _merged_into_first(originals, guardrailed)
     pieces: Final = chain.from_iterable(_owned_pieces(opcode, glued, ends) for opcode in opcodes)
