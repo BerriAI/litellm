@@ -83,6 +83,7 @@ from litellm.constants import (
     MAX_TOKEN_TRIMMING_ATTEMPTS,
     MINIMUM_PROMPT_CACHE_TOKEN_COUNT_OVERRIDE,
     NON_INFERENCE_CALL_TYPES,
+    OPENAI_CHAT_COMPLETION_PARAMS,
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
@@ -263,6 +264,7 @@ def _get_cached_audio_utils():
 
 
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper as _TextCompletionStreamWrapper
+from litellm.types.litellm_params import params_the_prompt_hook_changed, prompt_management_applied_with
 from litellm.types.llms.base_model import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -273,6 +275,7 @@ from litellm.types.llms.openai import (
     HttpxBinaryResponseContent,
     OpenAITextCompletionUserMessage,
     OpenAIWebSearchOptions,
+    ResponsesAPIOptionalRequestParams,
 )
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
@@ -2612,8 +2615,7 @@ def client(original_function):
                     and not isinstance(result, Awaitable)
                 ):
                     chunks = []
-                    for idx, chunk in enumerate(result):
-                        chunks.append(chunk)
+                    chunks.extend(result)
                     return litellm.stream_chunk_builder(chunks, messages=kwargs.get("messages", None))
                 else:
                     return result
@@ -2711,8 +2713,7 @@ def client(original_function):
                     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 
                     chunks = []
-                    for idx, chunk in enumerate(result):
-                        chunks.append(chunk)
+                    chunks.extend(result)
                     assembly_chunks: Final = (
                         result.chunks
                         if isinstance(result, CustomStreamWrapper)
@@ -5924,7 +5925,7 @@ def remove_additional_properties(schema: _SchemaT) -> _SchemaT:
             del schema["additionalProperties"]
 
         # Recursively process all dictionary values
-        for key, value in schema.items():
+        for value in schema.values():
             remove_additional_properties(value)
 
     elif isinstance(schema, list):
@@ -5948,7 +5949,7 @@ def remove_strict_from_schema(schema: _SchemaT) -> _SchemaT:
             del schema["strict"]
 
         # Recursively process all dictionary values
-        for key, value in schema.items():
+        for value in schema.values():
             remove_strict_from_schema(value)
 
     elif isinstance(schema, list):
@@ -5984,7 +5985,7 @@ def remove_json_schema_refs(schema: _SchemaT, max_depth: int = 10) -> _SchemaT:
         schema.pop("$schema", None)
 
         # Recursively process all dictionary values
-        for key, value in schema.items():
+        for value in schema.values():
             remove_json_schema_refs(value, max_depth - 1)
 
     elif isinstance(schema, list):
@@ -10715,6 +10716,110 @@ def validate_chat_completion_tool_choice(
     )
 
 
+_PROMPT_TEMPLATE_REQUEST_SETTINGS: Final = frozenset(
+    {
+        "functions",
+        "function_call",
+        "temperature",
+        "top_p",
+        "n",
+        "stop",
+        "max_tokens",
+        "max_completion_tokens",
+        "modalities",
+        "prediction",
+        "audio",
+        "presence_penalty",
+        "frequency_penalty",
+        "logit_bias",
+        "response_format",
+        "seed",
+        "logprobs",
+        "top_logprobs",
+        "parallel_tool_calls",
+        "verbosity",
+        "safety_identifier",
+        "service_tier",
+        "store",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+    }
+)
+_PROMPT_TEMPLATE_RESPONSES_SETTINGS: Final = frozenset(ResponsesAPIOptionalRequestParams.__annotations__) - frozenset(
+    OPENAI_CHAT_COMPLETION_PARAMS
+)
+_PROMPT_TEMPLATE_RESPONSES_SETTINGS_NAMED_LIKE_LITELLM_PARAMS: Final = frozenset(
+    name for name in _PROMPT_TEMPLATE_RESPONSES_SETTINGS if is_litellm_owned_kwarg(name)
+)
+_PROMPT_TEMPLATE_CALL_SETTINGS: Final = frozenset(
+    {
+        "tools",
+        "tool_choice",
+        "reasoning_effort",
+        "thinking",
+        "web_search_options",
+        "user",
+        "stream_options",
+        "timeout",
+        "extra_headers",
+    }
+)
+_CallerSetting = TypeVar("_CallerSetting")
+_STOP_SEQUENCES_ADAPTER: Final = TypeAdapter[str | list[str] | None](str | list[str] | None)
+
+
+@dataclass(frozen=True, slots=True)
+class PromptTemplateSettings:
+    chat: Mapping[str, object]
+    responses_only: Mapping[str, object]
+    call: Mapping[str, object]
+
+    def call_setting(self, name: str, callers: _CallerSetting) -> _CallerSetting:
+        return cast(_CallerSetting, self.call.get(name, callers))  # cast-ok: unvalidated, like acompletion's overrides
+
+    @property
+    def responses_only_named_like_litellm_params(self) -> Mapping[str, object]:
+        return MappingProxyType(
+            {
+                key: value
+                for key, value in self.responses_only.items()
+                if key in _PROMPT_TEMPLATE_RESPONSES_SETTINGS_NAMED_LIKE_LITELLM_PARAMS
+            }
+        )
+
+    @property
+    def applied_request_kwargs(self) -> Mapping[str, object]:
+        return MappingProxyType({**self.chat, **self.call, **prompt_management_applied_with(self.responses_only)})
+
+
+def _prompt_template_settings_among(names: frozenset[str], changed: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in changed.items() if key in names and value is not None})
+
+
+def _template_stop_sequences(stop: object) -> object:
+    try:
+        return validate_openai_optional_params(stop=_STOP_SEQUENCES_ADAPTER.validate_python(stop))
+    except ValidationError:
+        return stop
+
+
+def _with_template_stop_sequences(settings: Mapping[str, object]) -> Mapping[str, object]:
+    if "stop" not in settings:
+        return settings
+    return MappingProxyType({**settings, "stop": _template_stop_sequences(settings["stop"])})
+
+
+def prompt_template_settings(
+    params_the_hook_saw: Mapping[str, object], params_it_returned: Mapping[str, object]
+) -> PromptTemplateSettings:
+    changed: Final = params_the_prompt_hook_changed(params_the_hook_saw, params_it_returned)
+    return PromptTemplateSettings(
+        chat=_with_template_stop_sequences(_prompt_template_settings_among(_PROMPT_TEMPLATE_REQUEST_SETTINGS, changed)),
+        responses_only=_prompt_template_settings_among(_PROMPT_TEMPLATE_RESPONSES_SETTINGS, changed),
+        call=_prompt_template_settings_among(_PROMPT_TEMPLATE_CALL_SETTINGS, changed),
+    )
+
+
 def validate_openai_optional_params(stop: str | list[str] | None = None, **kwargs: object) -> str | list[str] | None:
     """
     Validates and fixes OpenAI optional parameters.
@@ -12645,10 +12750,6 @@ class ProviderConfigManager:
         """
         Get text-to-speech configuration for a given provider.
         """
-        from litellm.llms.base_llm.text_to_speech.transformation import (
-            BaseTextToSpeechConfig,
-        )
-
         if litellm.LlmProviders.AZURE == provider:
             # Only return Azure AVA config for Azure Speech Service models (speech/)
             # Azure OpenAI TTS models (azure/azure-tts) should not use this config

@@ -85,7 +85,11 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.pricing_currency import ReferenceRateLookup
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
-from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES, PROMPT_MANAGEMENT_APPLIED_FIELD
+from litellm.types.litellm_params import (
+    AGENTIC_LOOP_KWARG_NAMES,
+    PROMPT_MANAGEMENT_APPLIED_FIELD,
+    PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD,
+)
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
 from litellm.types.utils import CredentialItem, ProviderSpecificHeader
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -1740,6 +1744,7 @@ async def test_key_metadata_enable_prompt_caching_promoted_to_request_root(key_v
         "litellm_disabled_callbacks",
         *AGENTIC_LOOP_KWARG_NAMES,
         PROMPT_MANAGEMENT_APPLIED_FIELD,
+        PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD,
     ],
 )
 async def test_add_litellm_data_to_request_strips_callback_control_fields(
@@ -1781,6 +1786,7 @@ async def test_add_litellm_data_to_request_strips_callback_control_fields(
         "_headroom_interception_converted_stream": True,
         "max_agentic_loops": 9999,
         PROMPT_MANAGEMENT_APPLIED_FIELD: True,
+        PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD: {"metadata": {"forged": "yes"}},
     }
     sample_value: Final = sample_values.get(control_field, "forged")
 

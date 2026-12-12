@@ -224,7 +224,6 @@ class CompletionDispatchContext:
     logger_fn: Callable[..., object] | None
     logging: LiteLLMLoggingObj
     max_retries: int | None
-    max_tokens: int | None
     messages: list[AllMessageValues]
     metadata: dict | None
     model: str
@@ -236,11 +235,9 @@ class CompletionDispatchContext:
     request_params: Mapping[str, object]
     shared_session: ClientSession | None
     stream: bool | None
-    temperature: float | None
     text_completion: bool
     timeout: float | httpx.Timeout | None
     timeout_for_optional_params: Callable[[Mapping[str, object]], float | httpx.Timeout]
-    top_p: float | None
     unnarrowed_optional_params: dict  # mutable-ok: provider paths pop credential keys from it before forwarding
 
 

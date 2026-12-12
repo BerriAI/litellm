@@ -412,6 +412,7 @@ WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
         "mcp_handler_context": {"server": "wire"},
         "_encrypted_content_affinity_pinned": True,
         "_litellm_prompt_management_applied": True,
+        "_litellm_prompt_template_responses_settings": {"instructions": "wire"},
         "fallback_depth": 1,
         "max_fallbacks": 1,
         UNDECLARED_SENTINEL: "internal",

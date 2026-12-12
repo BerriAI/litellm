@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -56,7 +56,11 @@ from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messag
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_llm import CustomLLM
-from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD, ControlOptions
+from litellm.types.litellm_params import (
+    PROMPT_MANAGEMENT_APPLIED_FIELD,
+    PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD,
+    ControlOptions,
+)
 from litellm.types.llms.openai import AllMessageValues, HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.utils import (
@@ -9386,10 +9390,106 @@ ONE_WORD: Final = "Answer in one word."
 ONE_WORD_INSTRUCTION: Final[AllMessageValues] = {"role": "system", "content": ONE_WORD}
 ONE_SENTENCE_INSTRUCTION: Final[AllMessageValues] = {"role": "system", "content": "Answer in one sentence."}
 SKY_QUESTION: Final[AllMessageValues] = {"role": "user", "content": "What color is the sky?"}
+WEATHER_TOOL: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Look up the weather in a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+        },
+    }
+)
 PROMPT_TEMPLATES: Final[Mapping[str, tuple[AllMessageValues, Mapping[str, object]]]] = MappingProxyType(
     {
         "one-word": (ONE_WORD_INSTRUCTION, MappingProxyType({})),
         "one-sentence-at-low-temperature": (ONE_SENTENCE_INSTRUCTION, MappingProxyType({"temperature": 0.25})),
+        "one-sentence-stopping-at-five-words": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"stop": ["one", "two", "three", "four", "five"]}),
+        ),
+        "one-sentence-stopping-at-a-number": (ONE_SENTENCE_INSTRUCTION, MappingProxyType({"stop": 5})),
+        "one-short-sentence-at-low-temperature": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"temperature": 0.25, "top_p": 0.5, "max_tokens": 64}),
+        ),
+        "one-sentence-leaving-settings-unset": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"temperature": None, "max_tokens": None}),
+        ),
+        "one-sentence-in-few-output-tokens": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"max_output_tokens": 64, "truncation": "auto", "max_tool_calls": 3}),
+        ),
+        "one-sentence-after-a-weather-lookup": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType(
+                {
+                    "tools": [dict(WEATHER_TOOL)],
+                    "tool_choice": "required",
+                    "reasoning_effort": "low",
+                    "user": "template-user",
+                    "instructions": "Name the city.",
+                }
+            ),
+        ),
+        "one-sentence-tagged-for-its-dashboard": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"metadata": {"prompt_template": "one-sentence"}}),
+        ),
+        "one-sentence-from-the-gateways-wiki": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType(
+                {"temperature": 0.25, "tools": [{"type": "mcp", "server_label": "wiki", "server_url": "litellm_proxy"}]}
+            ),
+        ),
+        "one-sentence-after-reading-the-gateways-wiki": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType(
+                {
+                    "tools": [
+                        {
+                            "type": "mcp",
+                            "server_label": "wiki",
+                            "server_url": "litellm_proxy",
+                            "require_approval": "never",
+                        }
+                    ]
+                }
+            ),
+        ),
+        "one-sentence-in-french-from-the-gateways-wiki": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType(
+                {
+                    "tools": [{"type": "mcp", "server_label": "wiki", "server_url": "litellm_proxy"}],
+                    "instructions": "Answer in French.",
+                }
+            ),
+        ),
+        "one-sentence-with-low-reasoning": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"reasoning": {"effort": "low", "summary": "concise"}}),
+        ),
+        "one-sentence-with-a-description": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"temperature": 0.25, "description": "Answers in one sentence"}),
+        ),
+        "one-sentence-streaming-its-usage": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType({"stream_options": {"include_usage": True, "include_obfuscation": False}}),
+        ),
+        "one-sentence-from-a-weather-function": (
+            ONE_SENTENCE_INSTRUCTION,
+            MappingProxyType(
+                {
+                    "functions": [WEATHER_TOOL["function"]],
+                    "function_call": {"name": "get_weather"},
+                    "timeout": 17.0,
+                    "extra_headers": {"x-prompt-template": "weather"},
+                }
+            ),
+        ),
     }
 )
 SETTINGS_ONLY_TEMPLATES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
@@ -9598,6 +9698,25 @@ async def test_a_fallback_with_its_own_prompt_settings_sends_the_template_they_r
 
 
 @pytest.mark.asyncio
+async def test_a_caller_supplied_responses_settings_field_is_not_sent_without_a_template(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/responses"])
+    )
+
+    _ = await litellm.acompletion(
+        model="openai/responses/gpt-5.5",
+        messages=[SKY_QUESTION],
+        api_key="<API_KEY>",
+        **{PROMPT_MANAGEMENT_APPLIED_FIELD: True, PROMPT_TEMPLATE_RESPONSES_SETTINGS_FIELD: {"metadata": {"a": "b"}}},
+    )
+
+    assert "metadata" not in json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
 async def test_a_prompt_manager_runs_once_for_a_call_with_fallbacks(is_async: bool) -> None:
     on_prompt: Final = MagicMock()
@@ -9758,6 +9877,704 @@ async def test_a_chat_call_the_responses_api_hands_back_to_chat_sends_the_templa
 
     assert response.choices[0].message.content == "Blue"
     assert route.calls.last.request.content.decode().count(ONE_WORD) == 1
+
+
+_OPENAI_ANSWERS_BLUE: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "/responses": {
+            "id": "resp_one_sentence",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "backup",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_one_sentence",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Blue", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 25, "output_tokens": 1, "total_tokens": 26},
+        },
+        "/chat/completions": {
+            "id": "chatcmpl-one-sentence",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "backup",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Blue"}, "finish_reason": "stop"}],
+        },
+    }
+)
+
+
+async def _chat_call_with_a_template(
+    asynchronous: bool, model: str, prompt_id: str, prompt_manager: CustomPromptManagement
+) -> ModelResponse | CustomStreamWrapper:
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": model,
+            "messages": [SKY_QUESTION],
+            "prompt_id": prompt_id,
+            "callbacks": [prompt_manager],
+            "api_key": "<API_KEY>",
+            "api_base": "https://api.openai.com/v1",
+        }
+    )
+    return await litellm.acompletion(**request) if asynchronous else litellm.completion(**request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+@pytest.mark.parametrize(
+    ("model", "path"),
+    [("openai/responses/backup", "/responses"), ("openai/backup", "/chat/completions")],
+    ids=["responses-model", "chat-model"],
+)
+async def test_a_chat_call_sends_the_temperature_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+    model: str,
+    path: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(f"https://api.openai.com/v1{path}").respond(json=dict(_OPENAI_ANSWERS_BLUE[path]))
+
+    response: Final = await _chat_call_with_a_template(
+        asynchronous, model, "one-sentence-at-low-temperature", prompt_manager()
+    )
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "Blue"
+    assert json.loads(route.calls.last.request.content)["temperature"] == 0.25
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_sends_at_most_four_of_its_templates_stop_sequences(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, asynchronous: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/backup", "one-sentence-stopping-at-five-words", _SyncOnlyPromptManager()
+    )
+
+    assert json.loads(route.calls.last.request.content)["stop"] == ["one", "two", "three", "four"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_hands_a_template_stop_the_provider_rejects_to_the_provider(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, asynchronous: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/backup", "one-sentence-stopping-at-a-number", _SyncOnlyPromptManager()
+    )
+
+    assert json.loads(route.calls.last.request.content)["stop"] == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+@pytest.mark.parametrize(
+    ("model", "path", "sent_settings"),
+    [
+        ("openai/responses/backup", "/responses", {"temperature": 0.25, "top_p": 0.5, "max_output_tokens": 64}),
+        ("openai/backup", "/chat/completions", {"temperature": 0.25, "top_p": 0.5, "max_tokens": 64}),
+    ],
+    ids=["responses-model", "chat-model"],
+)
+async def test_a_chat_call_sends_every_setting_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    asynchronous: bool,
+    model: str,
+    path: str,
+    sent_settings: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(f"https://api.openai.com/v1{path}").respond(json=dict(_OPENAI_ANSWERS_BLUE[path]))
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, model, "one-short-sentence-at-low-temperature", _SyncOnlyPromptManager()
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {key: sent.get(key) for key in sent_settings} == sent_settings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+@pytest.mark.parametrize(
+    ("model", "path", "sent_settings"),
+    [
+        ("openai/responses/backup", "/responses", {"temperature": 0.7, "max_output_tokens": 32}),
+        ("openai/backup", "/chat/completions", {"temperature": 0.7, "max_tokens": 32}),
+    ],
+    ids=["responses-model", "chat-model"],
+)
+async def test_a_chat_call_keeps_the_callers_settings_its_template_leaves_unset(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+    model: str,
+    path: str,
+    sent_settings: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(f"https://api.openai.com/v1{path}").respond(json=dict(_OPENAI_ANSWERS_BLUE[path]))
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": model,
+            "messages": [SKY_QUESTION],
+            "prompt_id": "one-sentence-leaving-settings-unset",
+            "callbacks": [prompt_manager()],
+            "api_key": "<API_KEY>",
+            "api_base": "https://api.openai.com/v1",
+            "temperature": 0.7,
+            "max_tokens": 32,
+        }
+    )
+
+    _ = await litellm.acompletion(**request) if asynchronous else litellm.completion(**request)
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert {key: sent.get(key) for key in sent_settings} == sent_settings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_bridged_to_the_responses_api_sends_the_responses_settings_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/responses"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/responses/backup", "one-sentence-in-few-output-tokens", prompt_manager()
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert (sent.get("max_output_tokens"), sent.get("truncation"), sent.get("max_tool_calls")) == (64, "auto", 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_to_a_chat_model_leaves_out_the_responses_settings_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, asynchronous: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/backup", "one-sentence-in-few-output-tokens", _SyncOnlyPromptManager()
+    )
+
+    assert {"max_output_tokens", "truncation", "max_tool_calls"}.isdisjoint(json.loads(route.calls.last.request.content))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_to_a_responses_model_sends_the_tools_reasoning_and_user_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/responses"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/responses/gpt-5.5", "one-sentence-after-a-weather-lookup", prompt_manager()
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert [tool["name"] for tool in sent["tools"]] == ["get_weather"]
+    assert (sent["tool_choice"], sent["reasoning"]["effort"], sent["user"]) == ("required", "low", "template-user")
+    assert "Name the city." in sent["instructions"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_moved_to_the_responses_api_by_tools_and_reasoning_sends_its_templates_responses_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/responses"])
+    )
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": "openai/gpt-5.5",
+            "messages": [SKY_QUESTION],
+            "prompt_id": "one-sentence-in-few-output-tokens",
+            "callbacks": [prompt_manager()],
+            "api_key": "<API_KEY>",
+            "api_base": "https://api.openai.com/v1",
+            "tools": [dict(WEATHER_TOOL)],
+            "reasoning_effort": "low",
+        }
+    )
+
+    _ = await litellm.acompletion(**request) if asynchronous else litellm.completion(**request)
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert (sent.get("max_output_tokens"), sent.get("truncation"), sent.get("max_tool_calls")) == (64, "auto", 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_to_a_responses_model_sends_the_responses_api_fields_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/responses"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/responses/gpt-5.5", "one-sentence-with-low-reasoning", prompt_manager()
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["reasoning"] == {"effort": "low", "summary": "concise"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+@pytest.mark.parametrize(
+    ("model", "path", "sent_metadata"),
+    [
+        ("openai/responses/gpt-5.5", "/responses", {"prompt_template": "one-sentence"}),
+        ("openai/backup", "/chat/completions", None),
+    ],
+    ids=["responses-model", "chat-model"],
+)
+async def test_a_chat_call_sends_its_templates_metadata_only_to_the_responses_api_and_logs_the_callers(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+    model: str,
+    path: str,
+    sent_metadata: Mapping[str, object] | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _PreCallParamsRecorder()
+    route: Final = respx_mock.post(f"https://api.openai.com/v1{path}").respond(json=dict(_OPENAI_ANSWERS_BLUE[path]))
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": model,
+            "messages": [SKY_QUESTION],
+            "prompt_id": "one-sentence-tagged-for-its-dashboard",
+            "metadata": {"caller": "sky-app"},
+            "callbacks": [prompt_manager(), recorder],
+            "api_key": "<API_KEY>",
+            "api_base": "https://api.openai.com/v1",
+        }
+    )
+
+    _ = await litellm.acompletion(**request) if asynchronous else litellm.completion(**request)
+
+    assert json.loads(route.calls.last.request.content).get("metadata") == sent_metadata
+    logged_metadata: Final = tuple(
+        cast("Mapping[str, object]", params).get("metadata")  # cast-ok: litellm_params is an untyped dict
+        for params in recorder.litellm_params
+        if isinstance(params, Mapping)
+    )
+    assert len(logged_metadata) > 0
+    assert all(
+        isinstance(metadata, Mapping) and metadata.get("caller") == "sky-app" and "prompt_template" not in metadata
+        for metadata in logged_metadata
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+async def test_acompletion_sends_the_gateway_tools_its_template_names_as_the_gateways_functions(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, prompt_manager: type[CustomPromptManagement]
+) -> None:
+    from mcp.types import Tool as MCPTool
+
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+
+    async def wiki_server_tools(**_: object) -> tuple[list[MCPTool], dict[str, str]]:
+        return [MCPTool(name="read_wiki", description="Reads a wiki page", inputSchema={"type": "object"})], {
+            "read_wiki": "wiki"
+        }
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        LiteLLM_Proxy_MCP_Handler, "process_mcp_tools_without_openai_transform", staticmethod(wiki_server_tools)
+    )
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = await litellm.acompletion(
+        model="openai/backup",
+        messages=[SKY_QUESTION],
+        prompt_id="one-sentence-from-the-gateways-wiki",
+        callbacks=[prompt_manager()],
+        api_key="<API_KEY>",
+        api_base="https://api.openai.com/v1",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert (
+        [tool["function"]["name"] for tool in sent["tools"]],
+        sent["messages"],
+        sent["temperature"],
+    ) == (["read_wiki"], [ONE_SENTENCE_INSTRUCTION, SKY_QUESTION], 0.25)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "path", "sends_instructions"),
+    [("openai/responses/gpt-5.5", "/responses", True), ("openai/backup", "/chat/completions", False)],
+    ids=["responses-model", "chat-model"],
+)
+async def test_a_sync_hooks_gateway_template_sends_its_responses_only_settings_only_to_the_responses_api(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, model: str, path: str, sends_instructions: bool
+) -> None:
+    from mcp.types import Tool as MCPTool
+
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+
+    async def wiki_server_tools(**_: object) -> tuple[list[MCPTool], dict[str, str]]:
+        return [MCPTool(name="read_wiki", description="Reads a wiki page", inputSchema={"type": "object"})], {
+            "read_wiki": "wiki"
+        }
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        LiteLLM_Proxy_MCP_Handler, "process_mcp_tools_without_openai_transform", staticmethod(wiki_server_tools)
+    )
+    route: Final = respx_mock.post(f"https://api.openai.com/v1{path}").respond(json=dict(_OPENAI_ANSWERS_BLUE[path]))
+
+    _ = await litellm.acompletion(
+        model=model,
+        messages=[SKY_QUESTION],
+        prompt_id="one-sentence-in-french-from-the-gateways-wiki",
+        callbacks=[_SyncOnlyPromptManager()],
+        api_key="<API_KEY>",
+        api_base="https://api.openai.com/v1",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert ("Answer in French." in str(sent.get("instructions")), "read_wiki" in str(sent["tools"])) == (
+        sends_instructions,
+        True,
+    )
+
+
+def _chat_answer_after_reading_the_wiki(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    read_the_wiki: Final = any(message["role"] == "tool" for message in body["messages"])
+    wiki_call: Final = {"id": "call_wiki", "type": "function", "function": {"name": "read_wiki", "arguments": "{}"}}
+    message: Final = (
+        {"role": "assistant", "content": "Blue"} if read_the_wiki else {"role": "assistant", "tool_calls": [wiki_call]}
+    )
+    finish_reason: Final = "stop" if read_the_wiki else "tool_calls"
+    usage: Final = {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}
+    answer: Final = {"id": "chatcmpl-wiki", "created": 1, "model": "backup"}
+    if not body.get("stream"):
+        return httpx.Response(
+            200,
+            json={
+                **answer,
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+                "usage": usage,
+            },
+        )
+    delta: Final = message if read_the_wiki else {"role": "assistant", "tool_calls": [{"index": 0, **wiki_call}]}
+    frames: Final = (
+        {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]},
+        {"choices": [], "usage": usage},
+    )
+    content: Final = "".join(
+        f"data: {json.dumps({**answer, 'object': 'chat.completion.chunk', **frame})}\n\n" for frame in frames
+    )
+    return httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=f"{content}data: [DONE]\n\n".encode()
+    )
+
+
+def _sse_data_lines(chunk: bytes) -> tuple[bytes, ...]:
+    return tuple(line.removeprefix(b"data: ") for line in chunk.splitlines() if line.startswith(b"data: "))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+async def test_a_streamed_messages_call_to_a_chat_model_gets_only_the_answer_after_its_templates_gateway_tools_run(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, prompt_manager: type[CustomPromptManagement]
+) -> None:
+    from mcp.types import Tool as MCPTool
+
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
+
+    async def wiki_server_tools(**_: object) -> tuple[list[MCPTool], dict[str, str]]:
+        return [MCPTool(name="read_wiki", description="Reads a wiki page", inputSchema={"type": "object"})], {
+            "read_wiki": "wiki"
+        }
+
+    async def read_wiki(**_: object) -> list[dict[str, str]]:
+        return [{"tool_call_id": "call_wiki", "result": "The sky scatters blue light the most."}]
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        LiteLLM_Proxy_MCP_Handler, "process_mcp_tools_without_openai_transform", staticmethod(wiki_server_tools)
+    )
+    monkeypatch.setattr(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", staticmethod(read_wiki))
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "backup",
+        {"input_cost_per_token": 1e-6, "output_cost_per_token": 3e-6, "litellm_provider": "openai", "mode": "chat"},
+    )
+    recorder: Final = _SuccessEventRecorder()
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_chat_answer_after_reading_the_wiki
+    )
+
+    stream: Final = await litellm.anthropic.messages.acreate(
+        model="openai/backup",
+        max_tokens=200,
+        stop_sequences=["zzqq"],
+        messages=[{"role": "user", "content": "What color is the sky?"}],
+        stream=True,
+        prompt_id="one-sentence-after-reading-the-gateways-wiki",
+        callbacks=[prompt_manager(), recorder],
+        api_key="<API_KEY>",
+        api_base="https://api.openai.com/v1",
+    )
+    chunks: Final = [chunk async for chunk in cast(AsyncIterator[bytes], stream)]
+    events: Final = tuple(json.loads(line) for line in chain.from_iterable(map(_sse_data_lines, chunks)))
+    billed: Final = await _wait_for_success_event(recorder, call_type="anthropic_messages")
+
+    assert (
+        [(event["type"], event.get("index"), event.get("content_block", {}).get("type")) for event in events],
+        "".join(event["delta"].get("text", "") for event in events if event["type"] == "content_block_delta"),
+        [event["delta"]["stop_reason"] for event in events if event["type"] == "message_delta"],
+        route.call_count,
+        billed.logged_tokens,
+        billed.logged_response_cost,
+    ) == (
+        [
+            ("message_start", None, None),
+            ("content_block_start", 0, "text"),
+            ("content_block_delta", 0, None),
+            ("content_block_stop", 0, None),
+            ("message_delta", None, None),
+            ("message_stop", None, None),
+        ],
+        "Blue",
+        ["end_turn"],
+        2,
+        (40, 10),
+        pytest.approx(40 * 1e-6 + 10 * 3e-6),
+    )
+
+
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+def test_completion_leaves_out_the_keys_its_template_sets_that_are_not_request_settings(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, prompt_manager: type[CustomPromptManagement]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = litellm.completion(
+        model="openai/backup",
+        messages=[SKY_QUESTION],
+        prompt_id="one-sentence-with-a-description",
+        callbacks=[prompt_manager()],
+        api_key="<API_KEY>",
+        api_base="https://api.openai.com/v1",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert (sent.get("temperature"), "description" in sent) == (0.25, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_sends_the_functions_headers_and_timeout_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/backup", "one-sentence-from-a-weather-function", prompt_manager()
+    )
+
+    request: Final = route.calls.last.request
+    sent: Final = json.loads(request.content)
+    assert sent["functions"] == [WEATHER_TOOL["function"]]
+    assert sent["function_call"] == {"name": "get_weather"}
+    assert request.headers["x-prompt-template"] == "weather"
+    assert request.extensions["timeout"]["read"] == 17.0
+
+
+class _ProxyAuthNamingTheTemplateHeader:
+    def get_auth_headers(self) -> Mapping[str, str]:
+        return {"x-prompt-template": "proxy-auth"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_the_proxy_auth_headers_win_over_the_headers_a_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "proxy_auth", _ProxyAuthNamingTheTemplateHeader())
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=dict(_OPENAI_ANSWERS_BLUE["/chat/completions"])
+    )
+
+    _ = await _chat_call_with_a_template(
+        asynchronous, "openai/backup", "one-sentence-from-a-weather-function", prompt_manager()
+    )
+
+    assert route.calls.last.request.headers["x-prompt-template"] == "proxy-auth"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_streamed_chat_call_sends_the_stream_options_its_template_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, content=_chat_completion_sse(), headers={"content-type": "text/event-stream"}
+    )
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": "openai/backup",
+            "messages": [SKY_QUESTION],
+            "prompt_id": "one-sentence-streaming-its-usage",
+            "callbacks": [prompt_manager()],
+            "api_key": "<API_KEY>",
+            "api_base": "https://api.openai.com/v1",
+            "stream": True,
+        }
+    )
+
+    if asynchronous:
+        _ = [chunk async for chunk in await litellm.acompletion(**request)]
+    else:
+        _ = list(litellm.completion(**request))
+
+    assert json.loads(route.calls.last.request.content)["stream_options"] == {
+        "include_usage": True,
+        "include_obfuscation": False,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_custom_api_call_sends_the_temperature_its_template_sets(
+    respx_mock: respx.MockRouter, prompt_manager: type[CustomPromptManagement], asynchronous: bool
+) -> None:
+    route: Final = respx_mock.post("https://custom-llm.example/generate").respond(
+        json={"data": [{"prompt": "", "output": ["Blue"]}], "message": "ok"}
+    )
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": "custom/backup",
+            "messages": [SKY_QUESTION],
+            "prompt_id": "one-sentence-at-low-temperature",
+            "callbacks": [prompt_manager()],
+            "api_base": "https://custom-llm.example/generate",
+        }
+    )
+
+    response: Final = await litellm.acompletion(**request) if asynchronous else litellm.completion(**request)
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "Blue"
+    assert json.loads(route.calls.last.request.content)["params"]["temperature"] == 0.25
 
 
 def _anthropic_answering_blue(respx_mock: respx.MockRouter) -> respx.Route:
