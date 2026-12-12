@@ -734,7 +734,7 @@ async def find_mcp_server_identifier_conflict(
 
 def _advisory_lock_key(name: str) -> int:
     """Signed 64-bit Postgres advisory-lock key for ``name``: BLAKE2b-64, or the
-    first 8 bytes of SHA-256 when general_settings.fips_mode is on."""
+    first 8 bytes of SHA-256 when fips_mode is on."""
     digest: Final = (
         hashlib.sha256(name.encode()).digest()[:8]
         if fips_mode_active()
