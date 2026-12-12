@@ -212,6 +212,7 @@ type MCPServerRequest struct {
 	URL             string            `json:"url"`
 	MCPInfo         *MCPInfo          `json:"mcp_info,omitempty"`
 	MCPAccessGroups []string          `json:"mcp_access_groups,omitempty"`
+	AllowedTools    []string          `json:"allowed_tools,omitempty"`
 	Command         string            `json:"command,omitempty"`
 	Args            []string          `json:"args,omitempty"`
 	Env             map[string]string `json:"env,omitempty"`
@@ -243,6 +244,13 @@ type MCPCredentials struct {
 	AuthValue                  string   `json:"auth_value,omitempty"`
 	ClientID                   string   `json:"client_id,omitempty"`
 	ClientSecret               string   `json:"client_secret,omitempty"`
+	AWSAccessKeyID             string   `json:"aws_access_key_id,omitempty"`
+	AWSSecretAccessKey         string   `json:"aws_secret_access_key,omitempty"`
+	AWSSessionToken            string   `json:"aws_session_token,omitempty"`
+	AWSRegionName              string   `json:"aws_region_name,omitempty"`
+	AWSServiceName             string   `json:"aws_service_name,omitempty"`
+	AWSRoleName                string   `json:"aws_role_name,omitempty"`
+	AWSSessionName             string   `json:"aws_session_name,omitempty"`
 }
 
 // MCPServerResponse represents a response from the API containing MCP server information.
@@ -261,6 +269,7 @@ type MCPServerResponse struct {
 	UpdatedBy        string              `json:"updated_by,omitempty"`
 	Teams            []map[string]string `json:"teams,omitempty"`
 	MCPAccessGroups  []string            `json:"mcp_access_groups,omitempty"`
+	AllowedTools     []string            `json:"allowed_tools,omitempty"`
 	MCPInfo          *MCPInfo            `json:"mcp_info,omitempty"`
 	Status           string              `json:"status,omitempty"`
 	LastHealthCheck  string              `json:"last_health_check,omitempty"`
