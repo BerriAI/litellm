@@ -17214,6 +17214,35 @@ async def test_handle_llm_api_exception_forwards_provider_headers_on_http_status
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("status_code", "plain_retry_after"), ((429, ("7", "7000")), (503, (None, None))))
+async def test_handle_llm_api_exception_sends_a_plain_retry_after_for_a_pass_through_429_only(
+    status_code: int, plain_retry_after: tuple[str | None, str | None]
+) -> None:
+    request: Final = httpx.Request("POST", "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse")
+    response: Final = httpx.Response(
+        status_code=status_code,
+        headers={"retry-after": "7", "retry-after-ms": "7000"},
+        content=b'{"message": "Too many requests, please wait before trying again."}',
+        request=request,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+    with pytest.raises(HTTPException) as forwarded:
+        await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
+            e=httpx.HTTPStatusError("boom", request=request, response=response),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+    forwarded_headers: Final = forwarded.value.headers or {}
+    assert forwarded.value.status_code == status_code
+    assert forwarded_headers["llm_provider-retry-after"] == "7"
+    assert (forwarded_headers.get("retry-after"), forwarded_headers.get("retry-after-ms")) == plain_retry_after
+
+
+@pytest.mark.asyncio
 async def test_a_hooks_credential_named_header_reaches_the_client_when_the_call_fails_with_an_http_status_error():
     import httpx
     from starlette.requests import Request
@@ -17338,6 +17367,54 @@ async def test_handle_llm_api_exception_forwards_exactly_the_upstream_headers_of
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "mapped_error", "plain_retry_after"),
+    (
+        (429, litellm.RateLimitError, ("7", "7000")),
+        (503, litellm.ServiceUnavailableError, (None, None)),
+        (400, litellm.BadRequestError, (None, None)),
+    ),
+)
+async def test_handle_llm_api_exception_sends_a_plain_retry_after_only_for_an_upstream_429(
+    status_code: int, mapped_error: type[Exception], plain_retry_after: tuple[str | None, str | None]
+) -> None:
+    wire_body, wire_headers = _upstream_rejection_wire(None)
+    upstream_headers: Final = {**wire_headers, "retry-after": "7", "retry-after-ms": "7000"}
+    transport: Final = httpx.MockTransport(
+        lambda _request: httpx.Response(status_code, content=wire_body, headers=upstream_headers)
+    )
+    with pytest.raises(mapped_error) as mapped:
+        await litellm.acompletion(
+            model="openai/gpt-5.6",
+            messages=[{"role": "user", "content": "hi"}],
+            num_retries=0,
+            client=openai.AsyncOpenAI(
+                api_key="transport-only",
+                base_url="https://upstream.example/v1",
+                max_retries=0,
+                http_client=httpx.AsyncClient(transport=transport),
+            ),
+        )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+    with pytest.raises(ProxyException) as forwarded:
+        await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
+            e=mapped.value,
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+    forwarded_headers: Final = forwarded.value.headers
+    assert (forwarded_headers["llm_provider-retry-after"], forwarded_headers["llm_provider-retry-after-ms"]) == (
+        "7",
+        "7000",
+    )
+    assert (forwarded_headers.get("retry-after"), forwarded_headers.get("retry-after-ms")) == plain_retry_after
+
+
 async def _call_the_shared_handler(route: Literal["responses", "chat", "anthropic"], client: AsyncHTTPHandler) -> None:
     match route:
         case "responses":
@@ -17382,7 +17459,7 @@ async def test_proxy_forwards_the_same_headers_and_retry_after_when_the_error_ex
     route: Literal["responses", "chat", "anthropic"], content_encoding: Literal["gzip"] | None
 ) -> None:
     wire_body, wire_headers = _upstream_rejection_wire(content_encoding)
-    upstream_headers: Final = {**wire_headers, "retry-after": "7"}
+    upstream_headers: Final = {**wire_headers, "retry-after": "7", "retry-after-ms": "7000"}
     mapped: Final = await _rejected_through_the_shared_handler(
         route, httpx.MockTransport(lambda _request: httpx.Response(429, content=wire_body, headers=upstream_headers))
     )
@@ -17401,6 +17478,7 @@ async def test_proxy_forwards_the_same_headers_and_retry_after_when_the_error_ex
     assert {name: value for name, value in forwarded.value.headers.items() if name.startswith("llm_provider-")} == {
         f"llm_provider-{name}": value for name, value in decoded_reply_headers.items()
     }
+    assert (forwarded.value.headers["retry-after"], forwarded.value.headers["retry-after-ms"]) == ("7", "7000")
     assert _get_response_headers(mapped)["retry-after"] == "7"
     assert mapped.response.content == _UPSTREAM_REJECTION_BODY
 
