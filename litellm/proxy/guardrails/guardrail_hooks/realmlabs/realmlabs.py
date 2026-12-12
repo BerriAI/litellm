@@ -102,6 +102,13 @@ class RealmLabsGuardrail(GenericGuardrailAPI):
             or {}
         )
         set_in_config: Final = self.additional_provider_specific_params
+        overridden: Final = tuple(sorted(key for key in requested if key in set_in_config))
+        if overridden:
+            verbose_proxy_logger.warning(
+                "Guardrail '%s' ignores %s from the request because the guardrail config sets them",
+                self.guardrail_name,
+                ", ".join(overridden),
+            )
         return {key: value for key, value in requested.items() if key not in set_in_config}
 
     def _request_body(

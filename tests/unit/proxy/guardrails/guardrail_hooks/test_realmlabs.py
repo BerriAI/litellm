@@ -4,6 +4,7 @@ customer's config the way the proxy does and scripts the service at the HTTP bou
 """
 
 import json
+import logging
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -261,6 +262,7 @@ async def test_header_the_config_names_in_extra_headers_reaches_the_service(serv
 
 async def test_config_value_wins_over_the_value_a_request_sends_for_the_guardrail(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setattr(proxy_server, "premium_user", True)
     service: Final = _RealmLabsService()
@@ -281,15 +283,17 @@ litellm_params:
         "patterns": [{"name": "employee_id", "regex": r"EMP-\d{6}", "action": "redact"}],
     }
 
-    await CHAT.pre_call(
-        {**CHAT.request("Is invoice 8841 paid?"), "guardrails": [{"realmguard": {"extra_body": requested}}]}
-    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await CHAT.pre_call(
+            {**CHAT.request("Is invoice 8841 paid?"), "guardrails": [{"realmguard": {"extra_body": requested}}]}
+        )
 
     [check] = service.checks
     assert check["additional_provider_specific_params"] == {
         "realm_app_id": "0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e4",
         "patterns": [{"name": "employee_id", "regex": r"EMP-\d{6}", "action": "redact"}],
     }
+    assert "Guardrail 'realmguard' ignores realm_app_id from the request" in caplog.text
 
 
 CONFIG_WITHOUT_APP_SETTINGS: Final = """
