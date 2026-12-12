@@ -277,6 +277,10 @@ KNOWN_PROXY_ROUTES: Final = frozenset(
 _OPENAI_OVERLOAD_ROUTE_TYPES: Final = frozenset({"acompletion", "atext_completion", "aresponses"})
 
 ProxyRouteType: TypeAlias = Literal[
+    "acreate_3d_generation",
+    "aget_3d_generation",
+    "aget_3d_generation_content",
+    "adelete_3d_generation",
     "acompletion",
     "aembedding",
     "aresponses",
@@ -3692,6 +3696,10 @@ class ProxyBaseLLMRequestProcessing:
             "adecisions",
             "asystemone",
             "aextraction",
+            "acreate_3d_generation",
+            "aget_3d_generation",
+            "aget_3d_generation_content",
+            "adelete_3d_generation",
             "avideo_generation",
             "avideo_list",
             "avideo_status",

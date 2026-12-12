@@ -47,6 +47,7 @@ from litellm.litellm_core_utils.attribute_shapes import require_attributes
 from litellm.router_config import detached
 
 if TYPE_CHECKING:
+    from contextlib import ExitStack
     from functools import _lru_cache_wrapper
     from typing import Any  # noqa: TID251  # only to spell the cores' untyped (Unknown) containers and one Any type
 
@@ -1567,6 +1568,8 @@ class RouterSettings:
 
 class RouterHealth(Protocol):
     """Cooldowns, blocked deployments, health checks and usage (``health()``)."""
+
+    def deployment_slot(self, deployment: Mapping[str, object], request: Mapping[str, object]) -> "ExitStack": ...
 
     @property
     def store(self) -> "DualCache":

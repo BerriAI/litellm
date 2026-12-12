@@ -107,6 +107,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
+from litellm.types.generation_3d import GENERATION_3D_COST_SUFFIX
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyIds,
     customer_budget_scopes_from_request,
@@ -237,7 +238,16 @@ def _is_settle_once_cost_row(payload: Mapping[str, object]) -> bool:
         return False
     if call_type == CallTypes.aretrieve_batch.value:
         return request_id.endswith(BATCH_COST_REQUEST_ID_SUFFIX)
+    if call_type in _3D_SETTLEMENT_CALL_TYPES:
+        return request_id.endswith(GENERATION_3D_COST_SUFFIX)
     return call_type in VIDEO_STATUS_CALL_TYPES and request_id.endswith(VIDEO_COST_REQUEST_ID_SUFFIX)
+
+
+_3D_SETTLEMENT_CALL_TYPES: Final = (CallTypes.aget_3d_generation.value, CallTypes.aget_3d_generation_content.value)
+
+
+def _settlement_call_types(call_type: str) -> tuple[str, ...]:
+    return _3D_SETTLEMENT_CALL_TYPES if call_type in _3D_SETTLEMENT_CALL_TYPES else (call_type,)
 
 
 _COST_CLAIM_FIELDS: Final = frozenset({"request_id", "call_type", "spend", "startTime", "endTime", "status"})
@@ -1231,7 +1241,11 @@ class DBSpendUpdateWriter:
         if claimed == 1:
             await _track_guardrail_usage_of_cost_row(payload, prisma_client, disable_spend_logs)
             return True
-        if existing is None or existing.call_type != payload["call_type"] or existing.status != "success":
+        if (
+            existing is None
+            or existing.call_type not in _settlement_call_types(payload["call_type"])
+            or existing.status != "success"
+        ):
             verbose_proxy_logger.warning(
                 "Spend row %s belongs to a %s request, so this job's cost is charged without a row of its own",
                 request_id,
@@ -1266,13 +1280,16 @@ class DBSpendUpdateWriter:
             )
             return False
         try:
+            call_types: Final = _settlement_call_types(payload["call_type"])
             taken_over: Final = await SpendLogsRepository(prisma_client).table.update_many(
                 data=prisma_client.jsonify_object(
                     MappingProxyType({field: value for field, value in row.items() if field != "request_id"})
                 ),
                 where={
                     "request_id": request_id,
-                    "call_type": payload["call_type"],
+                    "call_type": payload["call_type"]
+                    if len(call_types) == 1
+                    else {"in": list(call_types)},  # bounded-ok: at most the two 3D settlement endpoints
                     "status": "success",
                     "spend": 0.0,
                 },

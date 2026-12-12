@@ -65,6 +65,8 @@ pub enum OutputModality {
     Audio,
     Video,
     Code,
+    #[serde(rename = "3d")]
+    ThreeD,
 }
 
 /// API route a model can be called through.
@@ -105,6 +107,8 @@ pub enum Endpoint {
     LiveSessions,
     #[serde(rename = "/v1/videos")]
     Videos,
+    #[serde(rename = "/v1/3d/generations")]
+    ThreeDGenerations,
     #[serde(rename = "/v1/ocr")]
     Ocr,
     #[serde(rename = "/v1/listen")]

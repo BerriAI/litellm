@@ -919,6 +919,24 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "BYTEPLUS",
+    "provider_display_name": "BytePlus ModelArk",
+    "litellm_provider": "byteplus",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "byteplus/doubao-seed3d-2-0-260328"
+  },
+  {
     "provider": "Cerebras",
     "provider_display_name": "Cerebras",
     "litellm_provider": "cerebras",

@@ -140,6 +140,7 @@ from litellm.router_rust.invoke.shaping import (
     serves_caller_credentials,
     sole_provider,
 )
+from litellm.router_rust.invoke.slots import deployment_slot as acquire_deployment_slot
 from litellm.router_rust.invoke.slots import enter_deployment_slot, max_parallel_requests_limit
 from litellm.router_rust.invoke.streaming import (
     FirstOutputMissed,
@@ -1282,6 +1283,9 @@ class RustHealth:
     def session_pins(self) -> RouterSessionPinStore:
         return self._core._session_pins  # pyright: ignore[reportPrivateUsage]  # see above
 
+    def deployment_slot(self, deployment: Mapping[str, object], request: Mapping[str, object]) -> contextlib.ExitStack:
+        return acquire_deployment_slot(self._core._port, deployment, request)  # pyright: ignore[reportPrivateUsage]  # the health view reads its own core
+
     def failures_this_minute(self, deployment_id: str) -> int:
         count: Final[object] = self.store.get_cache(f"{deployment_id}:fails", local_only=True)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # DualCache's reads are untyped
         return int(count) if isinstance(count, int | float) else 0
@@ -1399,6 +1403,7 @@ _HEALTH_SERVED: Final = frozenset(
         "store",
         "cooldowns",
         "session_pins",
+        "deployment_slot",
         "failures_this_minute",
         "record_failure",
         "usage",

@@ -517,6 +517,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
             "completion",
             "embedding",
             "image_generation",
+            "3d_generation",
             "chat",
             "audio_transcription",
             "audio_speech",
@@ -668,6 +669,10 @@ class CallTypes(str, Enum):
     acreate_video = "acreate_video"
     video_generation = "video_generation"
     avideo_generation = "avideo_generation"
+    acreate_3d_generation = "acreate_3d_generation"
+    aget_3d_generation = "aget_3d_generation"
+    aget_3d_generation_content = "aget_3d_generation_content"
+    adelete_3d_generation = "adelete_3d_generation"
     avideo_retrieve = "avideo_retrieve"
     video_retrieve = "video_retrieve"
     avideo_content = "avideo_content"
@@ -793,6 +798,10 @@ class CallTypes(str, Enum):
 
 
 CallTypesLiteral = Literal[
+    "acreate_3d_generation",
+    "aget_3d_generation",
+    "aget_3d_generation_content",
+    "adelete_3d_generation",
     "embedding",
     "aembedding",
     "completion",
@@ -4909,6 +4918,7 @@ class LlmProviders(str, Enum):
     NADIR = "nadir"
     AI21_CHAT = "ai21_chat"
     VOLCENGINE = "volcengine"
+    BYTEPLUS = "byteplus"
     CODESTRAL = "codestral"
     TEXT_COMPLETION_CODESTRAL = "text-completion-codestral"
     DASHSCOPE = "dashscope"
