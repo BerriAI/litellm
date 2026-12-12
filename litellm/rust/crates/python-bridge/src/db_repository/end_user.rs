@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::EndUserRepository;
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The end user repository. `find_with_budget_and_object_permission` answers the row with its budget and object permission as JSON text.
 #[pyclass(frozen)]
@@ -12,7 +12,7 @@ pub(crate) struct RustEndUserRepository(Arc<EndUserRepository>);
 #[pymethods]
 impl RustEndUserRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(EndUserRepository::new(
             database.repository_database()?,
         ))))

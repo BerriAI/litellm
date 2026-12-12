@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Final
 from unittest.mock import patch
 
+import click
 import pytest
 from prometheus_client import CollectorRegistry, multiprocess
 
@@ -223,6 +224,55 @@ class TestMaybeSetupPrometheusMultiprocDir:
             assert os.path.isdir(result_dir)
 
             os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+
+    def test_multiple_workers_start_without_a_shared_dir_when_no_temp_dir_is_usable(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("tempfile.gettempdir", side_effect=FileNotFoundError("No usable temporary directory found")),
+        ):
+            os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+            os.environ.pop("prometheus_multiproc_dir", None)
+
+            result_dir = ProxyInitializationHelpers._maybe_setup_prometheus_multiproc_dir(
+                num_workers=4,
+                litellm_settings={"callbacks": ["prometheus"]},
+            )
+
+            assert result_dir is None
+            assert "PROMETHEUS_MULTIPROC_DIR" not in os.environ
+            assert "Set PROMETHEUS_MULTIPROC_DIR to a writable directory" in capsys.readouterr().out
+
+    def test_separate_metrics_port_is_refused_with_a_fix_when_no_temp_dir_is_usable(self) -> None:
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch("tempfile.gettempdir", side_effect=FileNotFoundError("No usable temporary directory found")),
+        ):
+            os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+            os.environ.pop("prometheus_multiproc_dir", None)
+
+            with pytest.raises(click.ClickException, match="Set PROMETHEUS_MULTIPROC_DIR to a writable directory"):
+                ProxyInitializationHelpers._maybe_setup_prometheus_multiproc_dir(
+                    num_workers=1,
+                    litellm_settings={"callbacks": ["prometheus"]},
+                    prometheus_metrics_port=4001,
+                )
+
+            assert "PROMETHEUS_MULTIPROC_DIR" not in os.environ
+
+    def test_operator_dir_is_used_when_no_temp_dir_is_usable(self, tmp_path: Path) -> None:
+        with (
+            patch.dict(os.environ, {"PROMETHEUS_MULTIPROC_DIR": str(tmp_path)}, clear=False),
+            patch("tempfile.gettempdir", side_effect=FileNotFoundError("No usable temporary directory found")),
+        ):
+            result_dir = ProxyInitializationHelpers._maybe_setup_prometheus_multiproc_dir(
+                num_workers=1,
+                litellm_settings=None,
+                prometheus_metrics_port=4001,
+            )
+
+            assert result_dir == str(tmp_path)
 
     def test_lowercase_env_var_is_reused_and_exported_uppercase(self, tmp_path):
         """prometheus_client honours both spellings; the metrics server only reads the uppercase one."""

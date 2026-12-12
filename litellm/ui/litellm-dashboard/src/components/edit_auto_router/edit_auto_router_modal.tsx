@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { autoRouterListKey, fetchAllModelDeployments } from "@/app/(dashboard)/hooks/models/useModels";
 import DecisionModelSelect from "../add_model/DecisionModelSelect";
 import { AutoRouterAvailabilityContext, useAutoRouterAvailability } from "../add_model/AutoRouterAvailability";
@@ -376,9 +377,11 @@ const ExistingEditAutoRouterModal: React.FC<EditAutoRouterModalProps> = ({
       if (!accessToken) return;
       setModelInfo([]);
       try {
-        const uniqueModels = isMemberManaged
-          ? await fetchAutoRouterModels(accessToken, modelData?.model_info?.team_id)
-          : await fetchAvailableModels(accessToken);
+        const routerTeamId = modelData?.model_info?.team_id;
+        const uniqueModels =
+          isMemberManaged || routerTeamId
+            ? await fetchAutoRouterModels(accessToken, routerTeamId)
+            : await fetchAvailableModels(accessToken);
         if (active) setModelInfo(uniqueModels);
       } catch (error) {
         console.error("Error fetching model info:", error);
@@ -468,12 +471,13 @@ const ExistingEditAutoRouterModal: React.FC<EditAutoRouterModalProps> = ({
   };
 
   const saveValues = async (values: EditAutoRouterFormValues) => {
+    const isSameSession = captureProxySession();
     if (routerAvailability.saveBlockedReason) {
       toast.fromError(routerAvailability.saveBlockedReason);
       return;
     }
     if (isComplexityRouterModel) {
-      const { tiers, custom_tier_set, classifier_llm_config } = complexityRouterConfig;
+      const { tiers, custom_tier_set } = complexityRouterConfig;
       const rows = activeTierRows(complexityRouterConfig);
       const builtInTiersEmpty = Object.values(tiers).every((models) => models.length === 0);
       const tierSetError = custom_tier_set
@@ -555,6 +559,10 @@ const ExistingEditAutoRouterModal: React.FC<EditAutoRouterModalProps> = ({
         keywordMatching,
       );
       const serverVerdict = await validateAutoRouterConfig(accessToken, updatedConfig, modelData?.model_info?.team_id);
+      if (!isSameSession()) {
+        toast.fromError(t("controlPlane.dataplaneChanged"));
+        return;
+      }
       const dryRunError = dryRunRejection(serverVerdict);
       if (dryRunError) {
         setShowValidationErrors(true);

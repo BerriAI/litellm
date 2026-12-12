@@ -80,5 +80,5 @@
   - response-cache services expose no coordination counters or reservation APIs. A shared Redis deployment does not make response storage and accounting coordination the same dependency
 - Cache lookup follows provider preparation, credential resolution, and the request interceptor
   - keys describe the effective provider URL, authenticated headers, and rewritten body
-  - signed requests bypass caching until the signing identity has a stable cache representation
+  - a signed request's key also names the access key id it is signed with (`CacheRequest::signed_as`), since its wire headers carry no credential
 - A service that keys entries by the caller's arguments (`keyed_by_caller`, the Python host's legacy cache) is looked up before provider preparation, as Python's `@client` wrapper does, and a hit skips request building and the request interceptor

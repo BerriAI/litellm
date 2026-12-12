@@ -1,5 +1,6 @@
 import os
 import time
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Final,
@@ -10,8 +11,11 @@ from typing import (
 
 from litellm._logging import verbose_proxy_logger
 from litellm.accounting.application import AppliedDeliveries, apply_deliveries
-from litellm.accounting.delivery_projection import entity_transactions
-from litellm.accounting.metrics import record_backlog, record_storage
+from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
+from litellm.accounting.metrics import record_backlog, record_deferred, record_storage
+from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
+from litellm.proxy.db.db_spend_update_writer import charged_team_ids
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -34,26 +38,50 @@ class _AccountingAlerts(Protocol):
 
 
 _JOB: Final = "accounting_delivery"
+_NO_WAIT_LOCK_TIMEOUT_MS: Final = min(100, SPEND_ROLLUP_LOCK_TIMEOUT_MS)
 
 
-def _filled(result: DeliveryBatchResult, batch_size: int) -> bool:
+def _filled(result: DeliveryBatchResult[object], batch_size: int) -> bool:
     return result.applied + len(result.parked) >= batch_size
 
 
-def _progressed(result: DeliveryBatchResult) -> bool:
+def _progressed(result: DeliveryBatchResult[object]) -> bool:
     return bool(result.applied or result.failed)
+
+
+def _locked_teams(delivery: DeliveryProjection) -> tuple[str, ...]:
+    return charged_team_ids(entity_transactions(project_deliveries((delivery,))))
+
+
+async def _recheck_team_spend_key(failures: tuple[Exception, ...], prisma_client: "PrismaClient") -> None:
+    if any(is_conflict_key_mismatch(apply_error) for apply_error in failures):
+        _ = await destructive_migration_runner.refresh(prisma_client)
 
 
 async def flush_accounting_deliveries(
     writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
 ) -> None:
-    applied: AppliedDeliveries = AppliedDeliveries()  # rebind-ok: retain the committed batch for notifications
+    apply_errors: Final[list[Exception]] = []  # mutable-ok: the key is rechecked once the transaction has released
 
-    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
-        nonlocal applied
-        applied = await apply_deliveries(  # rebind-ok: invalidate caches only after the outer transaction commits
-            transaction, deliveries, prisma_client=prisma_client, writer=writer, proxy_logging_obj=proxy_logging_obj
-        )
+    async def apply(
+        transaction: LedgerTransaction,
+        deliveries: tuple[DeliveryProjection, ...],
+        lock_timeout_ms: int | None = None,
+    ) -> AppliedDeliveries:
+        try:
+            return await apply_deliveries(
+                transaction,
+                deliveries,
+                prisma_client=prisma_client,
+                writer=writer,
+                proxy_logging_obj=proxy_logging_obj,
+                lock_timeout_ms=lock_timeout_ms,
+            )
+        except Exception as apply_error:
+            apply_errors.append(apply_error)
+            raise
+
+    apply_without_waiting: Final = partial(apply, lock_timeout_ms=_NO_WAIT_LOCK_TIMEOUT_MS)
 
     database: Final = cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
         LedgerDatabase, prisma_client
@@ -62,15 +90,32 @@ async def flush_accounting_deliveries(
     started: Final = time.monotonic()
     batch_size: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "500"))
 
-    async def run_batch(*, retry_only: bool) -> DeliveryBatchResult:
-        result: Final = await repository.apply_pending(apply, batch_size=batch_size, retry_only=retry_only)
-        if result.applied:
+    async def run_batch(*, retry_only: bool) -> DeliveryBatchResult[AppliedDeliveries]:
+        try:
+            result: Final = await repository.apply_pending(
+                apply,
+                batch_size=batch_size,
+                retry_only=retry_only,
+                lock_group=_locked_teams,
+                retry_batch_size=batch_size,
+                apply_without_waiting=apply_without_waiting,
+            )
+        finally:
+            failures: Final = tuple(apply_errors)
+            apply_errors.clear()
+            await _recheck_team_spend_key(failures, prisma_client)
+        for applied in result.committed:
             await writer.invalidate_accounting_entities(applied.contributions, proxy_logging_obj)
             await CustomerBudgetAlerting.detect_committed_batch(
                 entity_transactions(applied.contributions),
                 prisma_client,
                 proxy_logging_obj.internal_usage_cache.dual_cache,
                 windows=applied.windows,
+            )
+        if result.deferred:
+            record_deferred(result.deferred)
+            verbose_proxy_logger.info(
+                "Accounting delivery left %d requests for a later flush after %s", result.deferred, result.error
             )
         if result.parked:
             verbose_proxy_logger.error(

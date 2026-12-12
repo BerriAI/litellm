@@ -11,19 +11,20 @@ instead, so the route table is complete before the first request.
 import asyncio
 import importlib
 import os
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Protocol
 
 from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Lifespan, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
 from litellm.proxy.route_priority import (
     builtin_pass_through_routes_first,
     configured_pass_through_routes_first,
@@ -34,16 +35,57 @@ if TYPE_CHECKING:
     from fastapi import APIRouter, FastAPI
 
 
-def _include_router(attr_name: str = "router") -> Callable[["FastAPI", object], None]:
+class _RouterModule(Protocol):
+    @property
+    def router(self) -> "APIRouter": ...
+
+
+class _ClaudeCodeMarketplaceModule(Protocol):
+    @property
+    def claude_code_marketplace_router(self) -> "APIRouter": ...
+
+
+class _ScimModule(Protocol):
+    @property
+    def scim_router(self) -> "APIRouter": ...
+
+
+class _AsgiAppModule(Protocol):
+    @property
+    def app(self) -> ASGIApp: ...
+
+
+def _module_router(module: object) -> "APIRouter":
+    return require_attributes(module, _RouterModule, "router").router
+
+
+def _claude_code_marketplace_router(module: object) -> "APIRouter":
+    marketplace_module: Final = require_attributes(
+        module, _ClaudeCodeMarketplaceModule, "claude_code_marketplace_router"
+    )
+    return marketplace_module.claude_code_marketplace_router
+
+
+def _scim_router(module: object) -> "APIRouter":
+    return require_attributes(module, _ScimModule, "scim_router").scim_router
+
+
+def _module_app(module: object) -> ASGIApp:
+    return require_attributes(module, _AsgiAppModule, "app").app
+
+
+def _include_router(
+    router_of: Callable[[object], "APIRouter"] = _module_router,
+) -> Callable[["FastAPI", object], None]:
     def _register(app: "FastAPI", module: object) -> None:
-        app.include_router(getattr(module, attr_name))
+        app.include_router(router_of(module))
 
     return _register
 
 
-def _mount_app(prefix: str, attr_name: str = "app") -> Callable[["FastAPI", object], None]:
+def _mount_app(prefix: str, app_of: Callable[[object], ASGIApp] = _module_app) -> Callable[["FastAPI", object], None]:
     def _register(app: "FastAPI", module: object) -> None:
-        app.mount(path=prefix, app=getattr(module, attr_name))
+        app.mount(path=prefix, app=app_of(module))
 
     return _register
 
@@ -62,7 +104,7 @@ class LazyFeature:
     name: str
     module_path: str
     path_prefixes: tuple[str, ...]
-    register_fn: Callable[["FastAPI", object], None] = field(default_factory=lambda: _include_router("router"))
+    register_fn: Callable[["FastAPI", object], None] = field(default_factory=lambda: _include_router(_module_router))
     # For routes whose path has a leading parameter (e.g. /{server}/authorize)
     # — startswith can't match those, so the matcher also checks endswith.
     path_suffixes: tuple[str, ...] = ()
@@ -208,7 +250,7 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         name="mcp_app",
         module_path="litellm.proxy.mcp_server.server",
         path_prefixes=("/mcp",),
-        register_fn=_mount_app("/mcp", attr_name="app"),
+        register_fn=_mount_app("/mcp", app_of=_module_app),
         persistent_swagger_stub=True,
     ),
     LazyFeature(
@@ -220,6 +262,11 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         name="codex_passthrough",
         module_path="litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints",
         path_prefixes=("/backend-api/codex/",),
+    ),
+    LazyFeature(
+        name="antigravity_subscription",
+        module_path="litellm.proxy.pass_through_endpoints.antigravity_subscription",
+        path_prefixes=("/antigravity/code-assist/",),
     ),
     LazyFeature(
         name="cursor_cli_passthrough",
@@ -252,7 +299,6 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
             "/openai_passthrough/",
             "/tinyfish/",
             "/transcribe",
-            "/typesafe/",
             "/eu_jev/",
             "/laya/",
             "/bespoke/",
@@ -267,6 +313,11 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         name="realtime",
         module_path="litellm.proxy.realtime_endpoints.endpoints",
         path_prefixes=("/openai/v1/realtime", "/v1/realtime", "/realtime"),
+    ),
+    LazyFeature(
+        name="live_sessions",
+        module_path="litellm.proxy.realtime_endpoints.live_endpoints",
+        path_prefixes=("/openai/v1/live", "/v1/live", "/live"),
     ),
     LazyFeature(
         name="anthropic_passthrough",
@@ -308,13 +359,13 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         name="claude_code_marketplace",
         module_path="litellm.proxy.anthropic_endpoints.claude_code_endpoints",
         path_prefixes=("/claude-code",),
-        register_fn=_include_router("claude_code_marketplace_router"),
+        register_fn=_include_router(_claude_code_marketplace_router),
     ),
     LazyFeature(
         name="scim",
         module_path="litellm.proxy.management_endpoints.scim.scim_v2",
         path_prefixes=("/scim",),
-        register_fn=_include_router("scim_router"),
+        register_fn=_include_router(_scim_router),
     ),
     LazyFeature(
         name="cloudzero",
@@ -362,13 +413,13 @@ class LazyFeatureMiddleware:
         self.app = app
         self._fastapi_app = fastapi_app
         self._features = features
-        # SERVER_ROOT_PATH is a process-startup env var, cache the normalized
-        # form once instead of recomputing per request. Lazy import to avoid
+        # SERVER_ROOT_PATH is a process-startup env var, cache it
+        # once instead of recomputing per request. Lazy import to avoid
         # pulling proxy.utils into this module's import graph at startup
         # (proxy_server imports both).
         from litellm.proxy.utils import get_server_root_path
 
-        self._root_path = get_server_root_path().rstrip("/")
+        self._root_path = get_server_root_path()
         # Loaded set / per-feature locks live on app.state so the warm endpoint
         # and the middleware share them — preventing duplicate registrations
         # when both paths fire for the same feature.
@@ -393,7 +444,7 @@ class LazyFeatureMiddleware:
             # resolves SERVER_ROOT_PATHS prefixes there per request. The
             # `+ "/"` boundary prevents false-positive matches (e.g. /apiv2
             # against root /api); a pre-stripped path is left alone.
-            root_path: Final = str(_scope_value(scope, "root_path")).rstrip("/") or self._root_path
+            root_path: Final = str(_scope_value(scope, "root_path")) or self._root_path
             if root_path and path.startswith(root_path + "/"):
                 path = path[len(root_path) :]  # rebind-ok: local strip after the boundary check above
             for feat in self._features:
@@ -409,12 +460,24 @@ def _scope_value(scope: Mapping[str, object], key: str) -> object:
     return scope.get(key, "")
 
 
+class _LazySlotsState(Protocol):
+    @property
+    def lazy_slots(self) -> Mapping[str, BaseRoute | None]: ...
+
+
+class _LazyRoutesState(Protocol):
+    @property
+    def lazy_routes(self) -> Mapping[str, tuple[BaseRoute, ...]]: ...
+
+
 def _lazy_slots(app: "FastAPI") -> Mapping[str, BaseRoute | None]:
-    return app.state.lazy_slots if hasattr(app.state, "lazy_slots") else MappingProxyType({})
+    state: Final = app.state
+    return state.lazy_slots if has_attributes(state, _LazySlotsState, "lazy_slots") else MappingProxyType({})
 
 
 def _lazy_routes(app: "FastAPI") -> Mapping[str, tuple[BaseRoute, ...]]:
-    return app.state.lazy_routes if hasattr(app.state, "lazy_routes") else MappingProxyType({})
+    state: Final = app.state
+    return state.lazy_routes if has_attributes(state, _LazyRoutesState, "lazy_routes") else MappingProxyType({})
 
 
 def reserve_lazy_slot(app: "FastAPI", name: str, features: tuple[LazyFeature, ...] = LAZY_FEATURES) -> None:
@@ -674,6 +737,22 @@ def loaded_lazy_modules(app: "FastAPI") -> frozenset[str]:
     return frozenset(m for m in loaded if isinstance(m, str))
 
 
+class _SnapshotLookup(Protocol):
+    def get(self, key: str, default: object = None, /) -> object: ...
+
+
+class _SnapshotEntries(Protocol):
+    def items(self) -> Iterable[tuple[object, object]]: ...
+
+
+def _snapshot_child(node: object, key: str, default: object) -> object:
+    return require_attributes(node, _SnapshotLookup, "get").get(key, default)
+
+
+def _snapshot_entries(node: object) -> Iterable[tuple[object, object]]:
+    return require_attributes(node, _SnapshotEntries, "items").items()
+
+
 def inject_lazy_stubs(
     schema: dict,
     loaded_modules: AbstractSet[str],
@@ -694,11 +773,13 @@ def inject_lazy_stubs(
             if feat.module_path in loaded_modules and not feat.persistent_swagger_stub:
                 continue
 
-            fragment = (snapshot or {}).get(feat.name)
+            fragment = require_attributes(snapshot, _SnapshotLookup, "get").get(feat.name) if snapshot else None
             if fragment:
-                for p, ops in fragment.get("paths", {}).items():
+                for p, ops in _snapshot_entries(_snapshot_child(fragment, "paths", {})):
                     paths.setdefault(p, ops)
-                for name, sch in fragment.get("components", {}).get("schemas", {}).items():
+                for name, sch in _snapshot_entries(
+                    _snapshot_child(_snapshot_child(fragment, "components", {}), "schemas", {})
+                ):
                     schemas.setdefault(name, sch)
                 continue
 

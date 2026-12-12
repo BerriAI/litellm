@@ -68,3 +68,51 @@ async def test_key_generate_authz_matrix(
         assert len(rows) == 1
     else:
         assert rows == [], f"{actor.value}: denied but row leaked"
+
+
+async def test_generated_key_rejects_requests_outside_its_allowlist(gateway_client, resources, actors):
+    admin = actors.keys[Actor.PROXY_ADMIN]
+    admin_headers = {"Authorization": f"Bearer {admin.cleartext}"}
+    allowed_ips = ["192.0.2.0/24"]
+    generated = await gateway_client.post(
+        "/key/generate",
+        headers=admin_headers,
+        json={"key_alias": resources.prefix, "allowed_ips": allowed_ips},
+    )
+    assert generated.status_code == 200, generated.text
+
+    key = generated.json()["key"]
+    key_headers = {"Authorization": f"Bearer {key}"}
+    response = await gateway_client.get("/key/info", headers=key_headers)
+    assert response.status_code == 403, response.text
+    cached_response = await gateway_client.get("/key/info", headers=key_headers)
+    assert cached_response.status_code == 403, cached_response.text
+    assert generated.json()["allowed_ips"] == allowed_ips
+
+    updated = await gateway_client.post(
+        "/key/update", headers=admin_headers, json={"key": key, "allowed_ips": ["127.0.0.0/8", "::1"]}
+    )
+    assert updated.status_code == 200, updated.text
+    allowed = await gateway_client.get("/key/info", headers=key_headers)
+    assert allowed.status_code == 200, allowed.text
+
+    regenerated = await gateway_client.post(
+        "/key/regenerate", headers=admin_headers, json={"key": key, "allowed_ips": allowed_ips}
+    )
+    assert regenerated.status_code == 200, regenerated.text
+    assert regenerated.json()["allowed_ips"] == allowed_ips
+    new_key = regenerated.json()["key"]
+    new_key_headers = {"Authorization": f"Bearer {new_key}"}
+    denied = await gateway_client.get("/key/info", headers=new_key_headers)
+    assert denied.status_code == 403, denied.text
+
+    invalid = await gateway_client.post(
+        "/key/update", headers=admin_headers, json={"key": new_key, "allowed_ips": ["192.0.2.1/33"]}
+    )
+    assert invalid.status_code == 400, invalid.text
+
+    cleared = await gateway_client.post("/key/update", headers=admin_headers, json={"key": new_key, "allowed_ips": []})
+    assert cleared.status_code == 200, cleared.text
+    unrestricted = await gateway_client.get("/key/info", headers=new_key_headers)
+    assert unrestricted.status_code == 200, unrestricted.text
+    assert unrestricted.json()["info"]["allowed_ips"] == []

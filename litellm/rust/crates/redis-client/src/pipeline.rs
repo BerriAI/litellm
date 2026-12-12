@@ -114,7 +114,7 @@ impl Pipeline {
         let widths: Vec<usize> = indices
             .iter()
             .map(|&index| {
-                let commands = self.ops[index].plan.pipelined();
+                let commands = self.ops[index].plan.pipeline_commands();
                 let width = commands.len();
                 for command in commands {
                     pipeline.add_command(command);

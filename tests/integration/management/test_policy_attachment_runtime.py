@@ -1014,12 +1014,10 @@ def test_policy_attachment_tag_scope_matches_only_tagged_requests(
             seconds=60,
         )
         expected_request_tags: Final = header_tags if tag_spelling == "header" else [tag]
-        persisted_caller_tags: Final = [
+        persisted_request_tags: Final = [
             request_tag for request_tag in spend_rows[0]["request_tags"] if not request_tag.startswith("User-Agent: ")
         ]
-        assert persisted_caller_tags == expected_request_tags, (
-            f"{tag_spelling} request tags should be persisted in caller order, excluding proxy-added User-Agent tags"
-        )
+        assert persisted_request_tags == expected_request_tags, spend_rows
         tagged_guardrail_requests: Final = guardrail.drain()
         assert len(tagged_guardrail_requests) == 1
         _assert_guardrail_request(tagged_guardrail_requests[0], _PROMPT, model, key, response=tagged)

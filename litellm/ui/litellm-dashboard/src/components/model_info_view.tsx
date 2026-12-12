@@ -15,6 +15,8 @@ import { usePtuCostAttributionEnabled } from "@/app/(dashboard)/hooks/uiSettings
 import { ArrowLeft, CheckIcon, CopyIcon, Info } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { copyToClipboard as utilCopyToClipboard } from "../utils/dataUtils";
 import { stripMaskedSecrets } from "../utils/maskedSecretUtils";
 import { editableModelExtraParams, parseModelExtraParams } from "../utils/modelEditParams";
@@ -49,7 +51,8 @@ import {
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { ModelPricingSummary } from "@/components/molecules/models/ModelPricingSummary";
 import UpdateModelCredentialsModal from "./update_model_credentials_modal";
-import ModelInfoEditForm, { type ModelEditSubmitValues, type TouchedPricingField } from "./ModelInfoEditForm";
+import ModelInfoEditForm from "./ModelInfoEditForm";
+import type { ModelEditSubmitValues, TouchedPricingField } from "./model-edit/schema";
 import { Tag } from "./tag_management/types";
 import { getDisplayModelName } from "./view_model/model_name_display";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -77,7 +80,8 @@ export default function ModelInfoView({
   onModelUpdate,
   modelAccessGroups,
 }: ModelInfoViewProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const controlPlane = useControlPlane();
   const queryClient = useQueryClient();
   const activityDateRange = useActivityDateRange();
   const [localModelData, setLocalModelData] = useState<any>(null);
@@ -129,16 +133,13 @@ export default function ModelInfoView({
     return "openai";
   };
 
-  const transformedModelData = useMemo(() => {
+  const modelData = useMemo(() => {
     if (!rawModelDataResponse?.data || rawModelDataResponse.data.length === 0) {
       return null;
     }
     const transformed = transformModelData(rawModelDataResponse, getProviderFromModel);
     return transformed.data[0] || null;
   }, [rawModelDataResponse, modelCostMapData]);
-
-  // Keep modelData variable name for backwards compatibility
-  const modelData = transformedModelData;
 
   const aliasForTeam = (teamId: string | null | undefined): string | null =>
     teams?.find((team) => team.team_id === teamId)?.team_alias || null;
@@ -254,7 +255,7 @@ export default function ModelInfoView({
       },
     };
     toast.info(t("modelInfoView.toasts.storingCredential"));
-    let credentialResponse = await credentialCreateCall(accessToken, credentialItem);
+    await credentialCreateCall(accessToken, credentialItem);
     toast.success(t("modelInfoView.toasts.credentialStored"));
   };
 
@@ -283,6 +284,7 @@ export default function ModelInfoView({
         max_retries: values.max_retries,
         timeout: values.timeout,
         stream_timeout: values.stream_timeout,
+        keepalive_timeout: values.keepalive_timeout === "" ? null : values.keepalive_timeout,
         tags: values.tags,
       };
 
@@ -563,15 +565,18 @@ export default function ModelInfoView({
         </div>
         <div className="flex gap-2">
           {(!isAnyAutoRouter || isComplexityRouterModel) && (
-            <Button
-              variant="outline"
-              onClick={handleTestConnection}
-              className="flex items-center gap-2"
-              data-testid="test-connection-button"
-            >
-              <RefreshIcon className="h-4 w-4" />
-              {t("modelInfoView.header.testConnection")}
-            </Button>
+            <ControlPlaneActionTooltip reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}>
+              <Button
+                variant="outline"
+                onClick={handleTestConnection}
+                disabled={Boolean(controlPlane)}
+                className="flex items-center gap-2"
+                data-testid="test-connection-button"
+              >
+                <RefreshIcon className="h-4 w-4" />
+                {t("modelInfoView.header.testConnection")}
+              </Button>
+            </ControlPlaneActionTooltip>
           )}
 
           {!isAnyAutoRouter && (
@@ -674,7 +679,7 @@ export default function ModelInfoView({
                 </svg>
                 {t("modelInfoView.audit.createdAt")}{" "}
                 {modelData.model_info.created_at
-                  ? new Date(modelData.model_info.created_at).toLocaleDateString("en-US", {
+                  ? new Date(modelData.model_info.created_at).toLocaleDateString(i18n.language, {
                       month: "short",
                       day: "numeric",
                       year: "numeric",

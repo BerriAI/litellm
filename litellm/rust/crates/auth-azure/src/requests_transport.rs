@@ -449,14 +449,14 @@ mod tests {
         let port = pki.token_endpoint().await;
         let transport = transport(vec![(variable.to_owned(), pki.ca.display().to_string())]);
 
-        let answer = post(
+        let posted = post(
             &transport,
             &format!("https://127.0.0.1:{port}/tenant/oauth2/v2.0/token"),
         )
         .await;
 
         assert_eq!(
-            answer.is_ok_and(|body| body.contains(SERVED_TOKEN)),
+            posted.is_ok_and(|body| body.contains(SERVED_TOKEN)),
             trusted
         );
     }
@@ -530,7 +530,7 @@ mod tests {
             .port();
         let proxy = match route {
             Route::Tunnel => Some(TunnelProxy::start(port).await.port),
-            Route::Proxy(behaviour) => Some(TunnelProxy::answering(behaviour).await.port),
+            Route::Proxy(behaviour) => Some(TunnelProxy::serving(behaviour).await.port),
             Route::ProxyRefused => Some(closed),
             _ => None,
         };

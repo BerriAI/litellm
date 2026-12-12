@@ -15,6 +15,7 @@ from codex.rollout import (
     rollout_final_messages,
     rollout_parent_thread,
     rollout_subagent,
+    rollout_turn_models,
 )
 
 THREAD_ID: Final = "01a18fea-b2e8-7ed2-a29b-1ce4d2b138c3"
@@ -65,6 +66,19 @@ class TestRolloutCompactions:
 
     def test_a_rollout_without_compactions_has_none(self) -> None:
         assert rollout_compactions(_rollout()) == ()
+
+
+def test_turn_models_are_the_models_each_turn_ran_on_in_order() -> None:
+    rollout: Final = "\n".join(
+        (
+            _line("turn_context", {"turn_id": "turn-1", "model": "first-model", "effort": "high"}),
+            _line("response_item", USER_PROMPT),
+            _line("compacted", REMOTE),
+            _line("turn_context", {"turn_id": "turn-2", "model": "second-model", "effort": "high"}),
+        )
+    )
+
+    assert rollout_turn_models(rollout) == ("first-model", "second-model")
 
 
 def _harness(home: Path) -> CodexHarness:

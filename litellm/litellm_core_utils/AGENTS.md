@@ -9,12 +9,12 @@
 ## get_model_cost_map.py
 
 - This module decides when to fetch and install. Fetching, parsing, integrity checks and alias expansion run in Rust
-- The install order is publish, `add_known_models`, router replay, then `model_cost_inputs.reapply`
+- The install order is publish, `install_known_models`, router replay, then `model_cost_inputs.reapply`
   - Registrations land by lookup in the published table, so they are written after publishing
 - Startup and `register_model(url)` fetch with `use_http_settings=False`, which reads env vars only like main's bare httpx. Reload passes `use_http_settings=True`, so Rust layers the configured HTTP settings on top
 - Startup falls back to the bundled map on any failure. Reload never falls back and keeps the current map
 - `register_model(url)` makes one attempt and registers nothing on failure
-- `utils._register_on_current_map` reruns the whole pass on the new table after `NativeTableSwapped`, and its last attempt passes `rows=None`, so no entry is lost
+- `utils._register_on_current_map` reruns the whole pass on the new table after `RustTableSwapped`, and its last attempt passes `rows=None`, so no entry is lost
 - Compat names exist only so code written against main keeps working. New code never calls them, and they never gain behavior of their own
   - `_finalize_model_cost_map`, use `model_cost_inputs.install`
   - `git_blob_id`, which Rust computes for `source_revision`
@@ -30,6 +30,7 @@
 - `publish`, `write` and `changed_in_place` are the only writers. Each moves `ModelCostVersion`
 - The version is `(id(table), len(table), writes)`, so replacing the dict or changing its size moves it without a writer
   - An in-place value edit does not, so code that edits rows in place calls `changed_in_place()`
+- `model_cost_version()` first applies `scheduled_pricing`: once per UTC hour and per table write it writes every due entry's prices onto its row, moves the version when a price moved and calls the `when_scheduled_prices_move` listeners (a router's own lru caches, which check through `ScheduleCheckedCache` before they answer)
 - Anything derived from the table is cached under the version (`@VersionCached`, `model_cost_version()`), never cleared by hand
 - Compat names exist only so code written against main keeps working. New code never calls them, and they never gain behavior of their own
   - `utils._invalidate_model_cost_lowercase_map` forwards to `changed_in_place`

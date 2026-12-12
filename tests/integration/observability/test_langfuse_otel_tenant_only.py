@@ -123,7 +123,7 @@ def test_a_tenant_langfuse_project_gets_user_session_and_tags_without_operator_k
             "/v1/chat/completions",
             body,
             key=key,
-            headers={"traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01"},
+            headers={"traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01", "User-Agent": "python-httpx/1"},
         )
         assert response.status_code == 200, response.text
 
@@ -137,7 +137,13 @@ def test_a_tenant_langfuse_project_gets_user_session_and_tags_without_operator_k
     assert [
         {name: span["attributes"].get(name) for name in ("user.id", "session.id", "langfuse.trace.tags")}
         for span in tenant
-    ] == [{"user.id": "user-42", "session.id": session, "langfuse.trace.tags": TAGS}], [s["name"] for s in tenant]
+    ] == [
+        {
+            "user.id": "user-42",
+            "session.id": session,
+            "langfuse.trace.tags": TAGS,
+        }
+    ], [s["name"] for s in tenant]
     assert "langfuse.observation.metadata" in tenant[0]["attributes"], sorted(tenant[0]["attributes"])
     assert (f"lf-tenant-only-{trace_id}" in json.dumps(tenant[0]["attributes"])) == (capture == "span_only"), sorted(
         tenant[0]["attributes"]

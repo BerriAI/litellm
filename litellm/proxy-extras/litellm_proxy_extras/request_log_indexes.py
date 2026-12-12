@@ -2,7 +2,7 @@
 by the migration job, or by a serving proxy that ran the migrations itself (in the
 background, once it serves).
 
-A migration cannot build them: a plain `CREATE INDEX` blocks spend-log inserts for the
+A migration cannot build them: a plain `CREATE INDEX` blocks writes to the indexed table for the
 whole build, and `CREATE INDEX CONCURRENTLY` is refused on a partitioned parent
 (litellm/scripts/db/partition_spend_logs.sql). `REQUEST_LOG_INDEXES` is the one list to extend;
 names match what Prisma derives from the `@@index` declarations in schema.prisma, so an
@@ -75,6 +75,19 @@ REQUEST_LOG_INDEXES: Final = (
         "LiteLLM_EndUserTable",
         "LiteLLM_EndUserTable_restricted_idx",
         '("user_id") WHERE ' + END_USER_RESTRICTED_PREDICATE,
+    ),
+    RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_session_id_idx", '("session_id")'),
+    RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_startTime_request_id_idx", '("startTime", "request_id")'),
+    RequestLogIndex(
+        "LiteLLM_SpendLogToolIndex",
+        "LiteLLM_SpendLogToolIndex_tool_name_start_time_idx",
+        '("tool_name", "start_time")',
+    ),
+    RequestLogIndex("LiteLLM_SpendLogToolIndex", "LiteLLM_SpendLogToolIndex_start_time_idx", '("start_time")'),
+    RequestLogIndex(
+        "LiteLLM_SpendLogDelivery",
+        "LiteLLM_SpendLogDelivery_retry_due_idx",
+        '("next_attempt_at", "delivery_id") WHERE ((state = \'pending\'::"AccountingDeliveryState") AND (attempts > 0))',
     ),
 )
 
@@ -175,7 +188,7 @@ def _without_comments(statement: str) -> str:
 def _connect(database_url: str) -> "psycopg.Connection[tuple[object, ...]]":
     import psycopg
 
-    return psycopg.connect(database_url, connect_timeout=10, autocommit=True)
+    return psycopg.connect(database_url, connect_timeout=10, autocommit=True, client_encoding="utf8")
 
 
 def ensure_request_log_indexes(
@@ -192,6 +205,7 @@ def ensure_request_log_indexes(
     since it is an optional dependency and no rerun on this node can change that. Never raises."""
     try:
         import psycopg
+        from psycopg import sql
     except ImportError as exc:
         logger.warning(
             "psycopg could not be imported (%s), skipping the request-log index build. %s",
@@ -203,6 +217,7 @@ def ensure_request_log_indexes(
     try:
         with connect(database_url) as connection:
             connection.execute("SET statement_timeout = 0")
+            connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
             results: Final = tuple(_ensure_index(connection, schema, index) for index in indexes)
     except psycopg.Error as exc:
         logger.warning("Could not build the request-log indexes, leaving them for the next index build: %s", exc)

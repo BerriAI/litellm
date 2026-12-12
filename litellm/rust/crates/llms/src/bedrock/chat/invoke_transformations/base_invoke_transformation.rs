@@ -1,4 +1,4 @@
-use litellm_python_compat::{json as python_json, repr};
+use litellm_python_compat::json as python_json;
 use serde_json::{Map, Value};
 
 use crate::Error;
@@ -11,10 +11,6 @@ const GUARDRAIL_TRACE_HEADER: &str = "X-Amzn-Bedrock-Trace";
 const GUARDRAIL_CONFIG_EXPECTED_FORMAT: &str = "{'guardrailIdentifier': str, 'guardrailVersion': str, 'trace': 'enabled'|'disabled'|'enabled_full'}";
 const GUARDRAIL_TRACE_VALUES: [&str; 3] = ["enabled", "disabled", "enabled_full"];
 
-fn python_repr(value: &Value) -> String {
-    repr::to_str(&python_json::from_json(value.clone()))
-}
-
 fn validation_error(location: &str, message: &str, kind: &str, input: &Value) -> String {
     let location = if location.is_empty() {
         String::new()
@@ -23,7 +19,7 @@ fn validation_error(location: &str, message: &str, kind: &str, input: &Value) ->
     };
     format!(
         "1 validation error for GuardrailConfigBlock{location}\n  {message} [type={kind}, input_value={}, input_type={}]",
-        python_repr(input),
+        python_json::loaded_str(input),
         python_json::type_name(input)
     )
 }
@@ -74,20 +70,20 @@ pub(crate) fn bedrock_invoke_guardrail_headers(
     let Value::Object(config) = raw else {
         return Err(guardrail_error(format!(
             "Invalid guardrailConfig={}. Expected format: {GUARDRAIL_CONFIG_EXPECTED_FORMAT}. Error: {}",
-            python_repr(raw),
+            python_json::loaded_str(raw),
             validation_error("", "Input should be a valid dictionary", "dict_type", raw)
         )));
     };
     if let Some(violation) = guardrail_violation(config) {
         return Err(guardrail_error(format!(
             "Invalid guardrailConfig={}. Expected format: {GUARDRAIL_CONFIG_EXPECTED_FORMAT}. Error: {violation}",
-            python_repr(raw)
+            python_json::loaded_str(raw)
         )));
     }
     let Some(identifier) = config.get("guardrailIdentifier").and_then(Value::as_str) else {
         return Err(guardrail_error(format!(
             "guardrailConfig={} is missing 'guardrailIdentifier'. Expected format: {GUARDRAIL_CONFIG_EXPECTED_FORMAT}",
-            python_repr(raw)
+            python_json::loaded_str(raw)
         )));
     };
     Ok([
@@ -166,7 +162,7 @@ mod tests {
         assert!(
             body.starts_with(&format!(
                 "Invalid guardrailConfig={}. Expected format: ",
-                python_repr(&raw)
+                python_json::loaded_str(&raw)
             )),
             "{body}"
         );

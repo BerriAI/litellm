@@ -11,10 +11,11 @@ from pydantic import TypeAdapter
 
 import litellm
 import litellm.proxy.proxy_server as ps
+from litellm._internal_context import nested_tool_call_failure
+from litellm.cost.shared.finalization import FinalizedCost, finalize_cost
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.integrations.custom_logger_v2.rust import RustLogger
-from litellm.litellm_core_utils.llm_cost_calc.finalization import FinalizedCost, finalize_cost
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
@@ -32,8 +33,8 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
 )
 from litellm.proxy.spend_tracking.native_budgets import reservation_inputs
 from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spend_log_success_input
-from litellm.proxy.utils import PrismaClient
-from litellm.rust_bridge._native import DatabaseEndpoint, NativeDatabase, NativeSpendCounters, RustSpendLogWriter
+from litellm.proxy.utils import BilledFailedAttempt, PrismaClient
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustSpendLogWriter, SpendCounters
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
 
@@ -74,7 +75,7 @@ class Proxy:
 @pytest_asyncio.fixture(loop_scope="function")
 async def proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Proxy]:
     monkeypatch.setattr(PrismaClient, "spend_log_queue_bytes", 0)
-    database: Final = await NativeDatabase.connect(
+    database: Final = await RustDatabase.connect(
         ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
         await DatabaseEndpoint.resolve(_UNREACHABLE, 1),
         None,
@@ -83,7 +84,7 @@ async def proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Proxy]:
     writer: Final = await install_rust_spend_log_writer(client, database, {"use_spend_logs_ledger": True})  # pyright: ignore[reportArgumentType]  # the fake stands in for the Prisma client
     assert writer is not None
     handle: Final = ps.spend_counter_store.handle
-    assert isinstance(handle, NativeSpendCounters)
+    assert isinstance(handle, SpendCounters)
     after_write: Final = AfterWrite([])
     monkeypatch.setattr(ps, "prisma_client", client)
     monkeypatch.setattr(ps, "general_settings", {"use_spend_logs_ledger": True})
@@ -175,6 +176,21 @@ async def test_a_failure_writes_the_released_reservation_back(proxy: Proxy) -> N
 
 
 @pytest.mark.asyncio
+async def test_a_failed_tool_call_inside_the_request_keeps_the_requests_reservation_held(proxy: Proxy) -> None:
+    auth: Final = _auth(budget_reservation={"reserved_cost": 0.5, "entries": []})
+
+    with nested_tool_call_failure():
+        await bill_failure_in_rust(
+            auth, ValueError("tool failed"), {"model": "MCP: add", "call_type": "call_mcp_tool", "metadata": {}}
+        )
+    assert auth.budget_reservation is not None
+    assert auth.budget_reservation.get("finalized") is None
+
+    await bill_failure_in_rust(auth, ValueError("request failed"), {"model": "gpt-4o", "metadata": {}})
+    assert auth.budget_reservation.get("finalized") is True
+
+
+@pytest.mark.asyncio
 async def test_a_rejected_websocket_frame_queues_a_failure_row(proxy: Proxy) -> None:
     await bill_failure_in_rust(
         _auth(), ValueError("guardrail refused the frame"), {"model": "gpt-4o", "call_type": "aresponses"}
@@ -227,6 +243,70 @@ async def test_a_stored_failure_body_shows_the_failure_stamps_and_released_reser
     assert stored["status"] == "failure"
     assert stored["error_information"]["error_class"] == "ValueError"
     assert stored["user_api_key_budget_reservation"]["finalized"] is True
+
+
+_FAILED_ATTEMPT_USAGE: Final = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+
+
+def _recovered_stream_failure() -> Mapping[str, object]:
+    return {"combined_usage_object": _FAILED_ATTEMPT_USAGE, "response_cost": 0.125}
+
+
+def _guardrail_only_failure(cost_in_spend: bool) -> Mapping[str, object]:
+    entry: Final = {"guardrail_name": "priced", "guardrail_cost": 0.3, "guardrail_cost_in_spend": cost_in_spend}
+    return {"litellm_metadata": {"standard_logging_guardrail_information": [entry]}}
+
+
+def _retry_only_failure() -> Mapping[str, object]:
+    return {
+        "combined_usage_object": _FAILED_ATTEMPT_USAGE,
+        "response_cost": 0.0,
+        "billed_failed_attempts": (
+            BilledFailedAttempt(
+                attempted_retries=0, deployment_id=None, usage=_FAILED_ATTEMPT_USAGE, response_cost=0.25
+            ),
+        ),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable_error_logs", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "charges"),
+    [
+        pytest.param(_recovered_stream_failure(), (0.125,), id="recovered-stream"),
+        pytest.param(_retry_only_failure(), (0.0, 0.25), id="retry-only"),
+        pytest.param(_guardrail_only_failure(cost_in_spend=True), (0.3,), id="guardrail-only"),
+        pytest.param(_guardrail_only_failure(cost_in_spend=False), (0.0,), id="report-only-guardrail"),
+        pytest.param({"combined_usage_object": _FAILED_ATTEMPT_USAGE, "response_cost": 0.0}, (0.0,), id="no-cost"),
+    ],
+)
+async def test_an_unfinalized_failure_keeps_its_ledger_charge_and_logs_only_while_error_logs_are_on(
+    proxy: Proxy,
+    monkeypatch: pytest.MonkeyPatch,
+    disable_error_logs: bool,
+    failure: Mapping[str, object],
+    charges: tuple[float, ...],
+) -> None:
+    monkeypatch.setattr(
+        ps, "general_settings", {"use_spend_logs_ledger": True, "disable_error_logs": disable_error_logs}
+    )
+
+    await bill_failure_in_rust(
+        _auth(),
+        ValueError("the stream broke"),
+        {"model": "gpt-4o", "metadata": {}, "litellm_call_id": "call-1", **failure},
+    )
+
+    expected: Final = () if disable_error_logs and not any(charge > 0 for charge in charges) else charges
+    rows: Final = [_SETTINGS.validate_json(row) for row in proxy.writer.dequeue(100)]
+    assert [_SETTINGS.validate_python(row["accounting_payload"])["spend"] for row in rows] == pytest.approx(
+        list(expected)
+    )
+    assert len({row["request_id"] for row in rows}) == len(rows)
+    assert all(row["accounting_log_disabled"] is disable_error_logs for row in rows)
+    assert all(("status" in row) is not disable_error_logs for row in rows)
+    assert all(("metadata" in row) is not disable_error_logs for row in rows)
 
 
 @pytest.mark.parametrize(
@@ -351,6 +431,38 @@ async def _settled_row(proxy: Proxy, metadata: Mapping[str, object]) -> Mapping[
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("customer_id", ["customer-1", None])
+async def test_a_grouped_completion_charges_its_app_and_group_with_or_without_a_customer(
+    proxy: Proxy, customer_id: str | None
+) -> None:
+    from litellm.accounting.delivery_projection import entity_transactions
+    from litellm.accounting.projection import project
+
+    row: Final = await _settled_row(
+        proxy,
+        {
+            **_KEYED,
+            "user_api_key_app_id": "app-1",
+            "user_api_key_app_group_id": "group-1",
+            **({"user_api_key_customer_org_id": customer_id} if customer_id else {}),
+        },
+    )
+    accounting: Final = _SETTINGS.validate_python(row["accounting_payload"])
+    totals: Final = entity_transactions(project(accounting))
+    cost: Final = row["spend"]
+
+    assert isinstance(cost, float) and cost > 0
+    assert _metadata(row)["user_api_key_app_group_id"] == "group-1"
+    assert totals["app_group_list_transactions"] == {"group-1": cost}
+    assert totals["app_list_transactions"] == {"app-1": cost}
+    assert totals["app_group_customer_org_list_transactions"] == (
+        {f"group-1:{customer_id}": cost} if customer_id else {}
+    )
+    assert totals["app_customer_org_list_transactions"] == ({f"app-1:{customer_id}": cost} if customer_id else {})
+    assert totals["customer_org_list_transactions"] == ({customer_id: cost} if customer_id else {})
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("margin", [0.1, 1])
 async def test_a_customer_success_is_charged_the_surcharge_main_applies(
     proxy: Proxy, monkeypatch: pytest.MonkeyPatch, margin: float
@@ -423,6 +535,18 @@ async def test_a_billed_customer_failure_row_is_charged_the_surcharge_main_appli
     expected: Final = snapshotless_cost_with_customer_margin(2.0, 0.5)
     assert rows[0]["spend"] == expected.amount == 3.0
     assert _metadata(rows[0])["cost_breakdown"] == expected.logging_breakdown()
+
+
+@pytest.mark.asyncio
+async def test_a_billed_failure_row_raises_the_spend_counters_through_the_proxy(proxy: Proxy) -> None:
+    await bill_failure_in_rust(
+        _auth(),
+        ValueError("the stream broke"),
+        {"model": "gpt-4o", "metadata": {}, "response_cost": 2.0, "combined_usage_object": litellm.Usage()},
+    )
+
+    assert len(await proxy.rows()) == 1
+    assert ps.spend_counter_store.handle.get_local("spend:user:user-1") == 2.0
 
 
 def _attempt(outcome: Outcome, metadata: Mapping[str, object]) -> HookArgs:

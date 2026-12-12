@@ -45,7 +45,7 @@ impl<'de> Visitor<'de> for FiniteF64 {
 
 #[cfg(test)]
 mod tests {
-    use litellm_python_compat::pydantic::LaxI64;
+    use litellm_python_compat::pydantic::ValidatedI64;
 
     use crate::serde_compat::FiniteF64;
 
@@ -57,7 +57,7 @@ mod tests {
     #[serde_as]
     #[derive(Debug, Deserialize, Serialize, PartialEq)]
     struct Numbers {
-        #[serde_as(deserialize_as = "Option<Vec<LaxI64>>")]
+        #[serde_as(deserialize_as = "Option<Vec<ValidatedI64>>")]
         integers: Option<Vec<i64>>,
         #[serde_as(deserialize_as = "Option<FiniteF64>")]
         float: Option<f64>,

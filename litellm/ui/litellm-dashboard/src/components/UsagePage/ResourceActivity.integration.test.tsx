@@ -78,6 +78,27 @@ describe("ResourceActivity", () => {
     expect(screen.getByLabelText("Start date")).toHaveValue("2026-01-02");
   });
 
+  it.each([
+    { firstDayTimedRequests: 0, markers: 1 },
+    { firstDayTimedRequests: 1, markers: 0 },
+  ])(
+    "shows $markers response-time markers when the first day has $firstDayTimedRequests timed requests",
+    async ({ firstDayTimedRequests, markers }) => {
+      const day = response.results[0];
+      vi.mocked(networking.dailyActivityAggregatedCall).mockResolvedValue({
+        metadata: { ...response.metadata, total_timed_requests: firstDayTimedRequests + 1 },
+        results: [
+          { ...day, metrics: { ...day.metrics, timed_requests: firstDayTimedRequests, total_response_time_ms: 0 } },
+          { ...day, date: "2026-11-02", metrics: { ...day.metrics, timed_requests: 1, total_response_time_ms: 0 } },
+        ],
+      });
+      render(<ResourceActivity scope="model" id="example-model" />);
+
+      const title = await screen.findByRole("heading", { name: "Avg Response Time per day" });
+      expect(title.closest("section")?.querySelectorAll("circle.recharts-line-dot")).toHaveLength(markers);
+    },
+  );
+
   it.each(["team", "user"] as const)("shows the returned model breakdown for a %s", async (scope) => {
     vi.mocked(networking.dailyActivityAggregatedCall).mockResolvedValue({
       ...response,

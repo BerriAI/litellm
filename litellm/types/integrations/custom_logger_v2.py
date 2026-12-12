@@ -16,10 +16,12 @@ from pydantic import (
 )
 from pydantic import Field as Member
 
+from litellm.types.llms.base_model import LiteLLMBaseModel
+
 _LOGGER: Final = logging.getLogger("LiteLLM")
 
-RecordT: Final = TypeVar("RecordT", bound=BaseModel)
-ValueT: Final = TypeVar("ValueT")
+RecordT = TypeVar("RecordT", bound=BaseModel)
+ValueT = TypeVar("ValueT")
 
 
 I64: TypeAlias = Annotated[int, Member(ge=-(2**63), le=2**63 - 1)]
@@ -41,7 +43,7 @@ Formatted: TypeAlias = Annotated[str, PlainValidator(str)]
 _I128_BOUND: Final = 2**127
 
 
-class Strict(BaseModel):
+class Strict(LiteLLMBaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 

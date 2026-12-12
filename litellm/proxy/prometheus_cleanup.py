@@ -9,12 +9,59 @@ from __future__ import annotations
 import glob
 import os
 import re
+import tempfile
+from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Final
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import print_startup_message, verbose_proxy_logger
 from litellm.constants import PROMETHEUS_ADMITTED_SERIES_FILE_PREFIX
 
 _LIVE_GAUGE_PID: Final = re.compile(r"gauge_live[a-z]*_(\d+)\.db$")
+
+
+def prometheus_callback_configured(litellm_settings: Mapping[str, object] | None) -> bool:
+    """Whether config.yaml's ``litellm_settings`` names prometheus in any of its callback lists."""
+    if litellm_settings is None:
+        return False
+    configured: Final = tuple(
+        litellm_settings.get(key) for key in ("callbacks", "success_callback", "failure_callback")
+    )
+    return any(
+        setting == "prometheus"
+        if isinstance(setting, str)
+        else isinstance(setting, Sequence) and "prometheus" in setting
+        for setting in configured
+    )
+
+
+def configured_directory(environ: Mapping[str, str]) -> str | None:
+    """The multiprocess directory the operator set, under either spelling ``prometheus_client`` honors."""
+    return environ.get("PROMETHEUS_MULTIPROC_DIR") or environ.get("prometheus_multiproc_dir") or None
+
+
+def _default_directory() -> str | None:
+    try:
+        return os.path.join(tempfile.gettempdir(), "litellm_prometheus_multiproc")
+    except FileNotFoundError:
+        return None
+
+
+def prepare_shared_directory(
+    environ: MutableMapping[str, str],  # mutable-ok: the directory is exported to every process started after this
+) -> str | None:
+    """Export the operator's multiprocess directory, or the auto-created one, as ``PROMETHEUS_MULTIPROC_DIR``,
+    create it and wipe it, so every process started after this writes its samples there from a clean slate.
+    Returns ``None`` and exports nothing when the operator set none and the host has no usable temp directory."""
+    configured: Final = configured_directory(environ)
+    directory: Final = configured or _default_directory()
+    if directory is None:
+        return None
+    environ["PROMETHEUS_MULTIPROC_DIR"] = directory  # rebind-ok: exported to every process started after this
+    os.makedirs(directory, exist_ok=True)
+    wipe_directory(directory)
+    action: Final = "Using existing" if configured else "Auto-created"
+    print_startup_message(f"LiteLLM: {action} PROMETHEUS_MULTIPROC_DIR={directory}")
+    return directory
 
 
 def wipe_directory(directory: str) -> None:

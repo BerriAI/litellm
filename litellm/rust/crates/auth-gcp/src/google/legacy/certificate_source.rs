@@ -61,7 +61,7 @@ pub(crate) struct CertificateLogin {
     environment: Arc<dyn GoogleEnvironment>,
 }
 
-fn malformed(message: &str) -> GoogleLoginFailure {
+fn malformed_error(message: &str) -> GoogleLoginFailure {
     GoogleLoginFailure::new(PythonException::Malformed, message)
 }
 
@@ -82,12 +82,12 @@ pub(crate) fn load(
         .filter(|location| !location.is_empty());
     let config_path = match (named, certificate.use_default_certificate_config) {
         (Some(_), Some(true)) => {
-            return Err(malformed(
+            return Err(malformed_error(
                 "certificate_config_location cannot be set when use_default_certificate_config is true.",
             ));
         }
         (None, None | Some(false)) => {
-            return Err(malformed(
+            return Err(malformed_error(
                 "use_default_certificate_config must be true when no certificate_config_location is set.",
             ));
         }
@@ -225,7 +225,7 @@ impl CertificateLogin {
 }
 
 impl CompatLogin for CertificateLogin {
-    async fn token(&self) -> Result<SecretValue, GoogleLoginFailure> {
+    async fn fetch_token(&self) -> Result<SecretValue, GoogleLoginFailure> {
         self.held.get_or_fetch(self.exchange()).await
     }
 }

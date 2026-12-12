@@ -13,7 +13,7 @@ use litellm_python_compat::truthy::json_truthy as truthy;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    host_index::{HostIndexes, python_str},
+    host_index::{HostIndexes, id_text},
     registry::{Deployment, Registry},
 };
 
@@ -218,7 +218,7 @@ impl<'a> Lookup<'a> {
                 Err(raw) => return vec![raw],
             }
         }
-        if let Some(held) = self.host.named(model_name) {
+        if let Some(held) = self.host.name_entry(model_name) {
             return match self.positions(held) {
                 Ok(positions) => rows(positions),
                 Err(raw) => vec![raw],
@@ -286,7 +286,7 @@ impl<'a> Lookup<'a> {
                 && !(exclude_team_models && view.info.get("team_id").is_some_and(truthy))
         };
         if let Some(name) = model_name {
-            let Some(held) = self.host.named(name) else {
+            let Some(held) = self.host.name_entry(name) else {
                 return Ok(Vec::new());
             };
             return Ok(self
@@ -294,7 +294,7 @@ impl<'a> Lookup<'a> {
                 .into_iter()
                 .map(|position| self.view(position))
                 .filter(kept)
-                .map(|view| python_str(&view.info["id"]))
+                .map(|view| id_text(&view.info["id"]))
                 .collect());
         }
         let mut ids = Vec::new();
@@ -448,7 +448,7 @@ impl<'a> Lookup<'a> {
             .route(name, None)
             .unwrap_or_default()
             .iter()
-            .filter_map(|entry| entry.get("model_info")?.get("id").map(python_str))
+            .filter_map(|entry| entry.get("model_info")?.get("id").map(id_text))
             .filter_map(|id| self.deployments.iter().find(|d| d.id == id).cloned())
             .collect()
     }
@@ -474,7 +474,7 @@ impl<'a> Lookup<'a> {
                             .get("team_public_model_name")
                             .filter(|public| truthy(public))
                     {
-                        names.push(python_str(public));
+                        names.push(id_text(public));
                     }
                 }
                 None => names.push(view.name.to_owned()),
@@ -502,7 +502,7 @@ impl<'a> Lookup<'a> {
             }
             // `access_groups or []`, iterated: a list's items, a string's characters.
             let declared: Vec<String> = match view.info.get("access_groups") {
-                Some(Value::Array(items)) => items.iter().map(python_str).collect(),
+                Some(Value::Array(items)) => items.iter().map(id_text).collect(),
                 Some(Value::String(text)) => text.chars().map(String::from).collect(),
                 _ => continue,
             };
@@ -574,7 +574,11 @@ impl<'a> Lookup<'a> {
         team_id: Option<&str>,
     ) -> Result<Option<usize>, Row> {
         // `.get(name) or ()`: nothing held, or a falsy value, reads no position.
-        let Some(held) = self.host.named(model_group).filter(|held| truthy(held)) else {
+        let Some(held) = self
+            .host
+            .name_entry(model_group)
+            .filter(|held| truthy(held))
+        else {
             return Ok(None);
         };
         let Value::Array(items) = held else {
@@ -650,7 +654,7 @@ impl<'a> Lookup<'a> {
                 _ => self.row_view(row).expect("a readable row"),
             };
             if let Some(id) = view.info.get("id").filter(|id| !id.is_null()) {
-                let id = python_str(id);
+                let id = id_text(id);
                 if !ids.contains(&id) {
                     ids.push(id);
                 }

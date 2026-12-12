@@ -6,7 +6,7 @@ from typing import Final
 
 from litellm.types.proxy.spend_log_rows import NativeSpendLogRow
 
-_GOLDEN_ROWS: Final = Path(__file__).parents[4] / "litellm/rust/crates/callbacks-spend-log/tests/goldens/rows.jsonl"
+_GOLDEN_ROWS: Final = Path(__file__).parents[4] / "litellm/rust/crates/spend-log-row/tests/goldens/rows.jsonl"
 
 
 def test_every_golden_row_has_the_typed_columns_in_their_order() -> None:
