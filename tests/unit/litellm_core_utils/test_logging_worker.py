@@ -4,8 +4,10 @@ Tests for the LoggingWorker class to ensure graceful shutdown handling.
 
 import asyncio
 import contextvars
+import gc
 import io
 import logging
+import weakref
 from typing import Final
 from unittest.mock import AsyncMock, patch
 
@@ -516,6 +518,110 @@ class TestLoggingWorker:
 
         assert failures == []
         assert "slow" in fired
+
+    def test_loop_change_stops_the_worker_left_on_a_loop_that_stays_open(self):
+        worker = LoggingWorker(timeout=1.0, max_queue_size=10)
+        ran_on: Final[list[asyncio.AbstractEventLoop]] = []
+        destroyed_pending: Final[list[object]] = []
+
+        async def record_loop() -> None:
+            ran_on.append(asyncio.get_running_loop())
+
+        async def log_and_flush() -> None:
+            worker.ensure_initialized_and_enqueue(record_loop())
+            await worker.flush()
+
+        async def log_without_starting_a_worker() -> None:
+            worker._ensure_queue()
+            worker.enqueue(record_loop())
+
+        async def settle_other_tasks() -> None:
+            await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}), return_exceptions=True)
+
+        async def flush_and_stop() -> None:
+            await worker.flush()
+            await worker.stop()
+
+        first_loop: Final = asyncio.new_event_loop()
+        second_loop: Final = asyncio.new_event_loop()
+        first_loop.set_exception_handler(lambda _loop, context: destroyed_pending.append(context["message"]))
+        try:
+            first_loop.run_until_complete(log_and_flush())
+            second_loop.run_until_complete(log_without_starting_a_worker())
+            gc.collect()
+            first_loop.run_until_complete(asyncio.wait_for(settle_other_tasks(), timeout=5))
+            second_loop.run_until_complete(asyncio.wait_for(flush_and_stop(), timeout=5))
+        finally:
+            first_loop.close()
+            second_loop.close()
+
+        assert destroyed_pending == [], "the first loop's worker was dropped while still pending"
+        assert ran_on == [first_loop, second_loop], "each callback must run on the loop it was logged from"
+
+    def test_loop_change_does_not_interrupt_a_stopped_worker_that_is_finishing_its_queue(self):
+        worker = LoggingWorker(timeout=5.0, max_queue_size=10)
+        finished: Final[list[str]] = []
+
+        async def slow_callback() -> None:
+            await asyncio.sleep(0.05)
+            finished.append("slow callback")
+
+        async def stop_before_the_queue_is_cleared() -> None:
+            worker.start()
+            await asyncio.sleep(0)
+            worker.enqueue(slow_callback())
+            await worker.stop(timeout=0)
+            await asyncio.sleep(0.01)
+
+        async def log_on_another_loop() -> None:
+            worker._ensure_queue()
+
+        async def settle_other_tasks() -> None:
+            await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}), return_exceptions=True)
+
+        first_loop: Final = asyncio.new_event_loop()
+        second_loop: Final = asyncio.new_event_loop()
+        try:
+            first_loop.run_until_complete(stop_before_the_queue_is_cleared())
+            second_loop.run_until_complete(log_on_another_loop())
+            first_loop.run_until_complete(asyncio.wait_for(settle_other_tasks(), timeout=5))
+        finally:
+            first_loop.close()
+            second_loop.close()
+
+        assert finished == ["slow callback"], "the callback the stopped worker was running must still finish"
+
+    def test_worker_whose_loop_is_abandoned_while_finishing_its_queue_can_be_garbage_collected(self):
+        worker = LoggingWorker(timeout=5.0, max_queue_size=10)
+
+        async def never_finishes() -> None:
+            await asyncio.Event().wait()
+
+        async def stop_before_the_queue_is_cleared() -> weakref.ref[asyncio.Task[None]]:
+            worker.start()
+            await asyncio.sleep(0)
+            worker.enqueue(never_finishes())
+            await worker.stop(timeout=0)
+            await asyncio.sleep(0.01)
+            assert worker._worker_task is not None
+            return weakref.ref(worker._worker_task)
+
+        async def log_on_another_loop() -> None:
+            worker._ensure_queue()
+
+        abandoned_loop = asyncio.new_event_loop()
+        abandoned_loop.set_exception_handler(lambda _loop, _context: None)
+        second_loop: Final = asyncio.new_event_loop()
+        try:
+            abandoned_worker: Final = abandoned_loop.run_until_complete(stop_before_the_queue_is_cleared())
+            second_loop.run_until_complete(log_on_another_loop())
+        finally:
+            abandoned_loop.close()
+            second_loop.close()
+        del abandoned_loop
+        gc.collect()
+
+        assert abandoned_worker() is None, "the logging worker must not keep an abandoned loop's worker alive"
 
     @pytest.mark.parametrize("stranded", ["still_queued", "dequeued_never_started"])
     def test_flush_on_new_loop_drains_tasks_stranded_on_previous_loop(self, stranded):
