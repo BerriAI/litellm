@@ -4,7 +4,7 @@ import json
 import logging
 import sys
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
@@ -3101,6 +3101,124 @@ async def test_stream_auto_execute_bills_a_follow_up_cut_after_streamed_text_wit
     )
     assert failed["response_cost"] == pytest.approx(priced_with_its_own_margin - _FIXED_MARGIN)
     _assert_breakdown_agrees_with_the_billed_cost(failed)
+
+
+class _FailureSpendRows:
+    def __init__(self) -> None:
+        self.rows: tuple[Mapping[str, object], ...] = ()
+
+    async def update_database(self, **kwargs: object) -> bool:
+        self.rows = (*self.rows, kwargs)
+        return False
+
+
+class _ServedStreamTap(CustomLogger):
+    def __init__(self, raise_after: str | None = None) -> None:
+        super().__init__()
+        self._raise_after: Final = raise_after
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: object, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncGenerator[object, None]:
+        async for event in response:
+            yield event
+            if getattr(event, "type", None) == self._raise_after:
+                raise ValueError(f"raised after {self._raise_after}")
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_whose_follow_up_breaks_behind_the_proxy_writes_the_failed_rounds_spend_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import ProxyLogging
+
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (_streamed(_ROUND_ONE_BODY), httpx.Response(200, stream=_CutAfterStreamedText(), headers=SSE_HEADERS)),
+    )
+    failure_rows: Final = _FailureSpendRows()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_ServedStreamTap(), ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows))],
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-follow-up-cut-behind-the-proxy")
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/responses")
+
+    with _echo_tool_served("PING"):
+        stream: Final = await _open_stream_auto_execute(logging_obj)
+        ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+            stream, "aresponses", user_api_key_dict, logging_obj
+        )
+        frames: Final = proxy_server.async_data_generator(
+            stream, user_api_key_dict, request_data, responses_stream_errors=True, dispatched_call_type="aresponses"
+        )
+        async for _ in frames:
+            pass
+    await _settle(lambda: len(recorder.logged) > 0 and len(failure_rows.rows) > 0)
+
+    _assert_one_row_bills(recorder.logged, _ROUND_ONE_BODY)
+    assert len(recorder.failed) == 1
+    assert [row["response_cost"] for row in failure_rows.rows] == [recorder.failed[0]["response_cost"]]
+    assert recorder.failed[0]["response_cost"] > 0
+
+
+@pytest.mark.asyncio
+async def test_stream_auto_execute_whose_hook_raises_after_the_final_response_completes_writes_only_its_success_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.utils import ProxyLogging
+
+    _serve_responses(respx_mock, monkeypatch, (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY)))
+    failure_rows: Final = _FailureSpendRows()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _ServedStreamTap(raise_after="response.completed"),
+            ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows)),
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    recorder: Final = _RoundRecorder()
+    logging_obj: Final = _rounds_logging_obj(recorder, "mcp-stream-hook-raises-after-completion")
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/responses")
+
+    with _echo_tool_served("PING"):
+        stream: Final = await _open_stream_auto_execute(logging_obj)
+        ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+            stream, "aresponses", user_api_key_dict, logging_obj
+        )
+        frames: Final = proxy_server.async_data_generator(
+            stream, user_api_key_dict, request_data, responses_stream_errors=True, dispatched_call_type="aresponses"
+        )
+        async for _ in frames:
+            pass
+    await _settle(lambda: len(recorder.logged) > 0 and len(recorder.failed) > 0)
+
+    assert len(recorder.logged) == 1
+    assert (recorder.logged[0]["prompt_tokens"], recorder.logged[0]["completion_tokens"]) == (71 + 149, 19 + 5)
+    assert recorder.logged[0]["response_cost"] == pytest.approx(
+        _round_cost(_ROUND_ONE_BODY) + _round_cost(_ROUND_TWO_BODY)
+    )
+    assert failure_rows.rows == ()
 
 
 @pytest.mark.asyncio

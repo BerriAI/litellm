@@ -207,7 +207,6 @@ from litellm.litellm_core_utils.redact_messages import (
     recovered_provider_errors_for_logging,
     redact_message_input_output_from_logging,
     redacted_model_call_details_for_custom_logger,
-    redacted_response_obj_for_custom_logger,
     redacted_standard_logging_payload,
     should_redact_message_logging,
 )
@@ -803,6 +802,7 @@ class BilledRoundsDispatch:
 
     dispatch: Coroutine[object, object, None]
     spend: BilledRoundsSpend
+    earlier_rounds_only: bool = False
 
 
 def _fixed_margin(cost_breakdown: CostBreakdown | None) -> float:
@@ -4993,11 +4993,17 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             )
         elif isinstance(callback, CustomLogger):
-            prepared.details, prepared.result = callback.logging_hook(  # pyright: ignore[reportUnknownMemberType]  # logging_hook is typed with a bare dict
-                kwargs=before,
-                result=prepared.result,
-                call_type=self.call_type,
-            )
+            hook_kwargs: Final = redacted_model_call_details_for_custom_logger(before, callback)
+            if hook_kwargs is before:
+                prepared.details, prepared.result = callback.logging_hook(
+                    kwargs=before, result=prepared.result, call_type=self.call_type
+                )
+            else:
+                _ = callback.logging_hook(
+                    kwargs=hook_kwargs,
+                    result=fully_redacted_response_obj_for_custom_logger(prepared.result, callback),
+                    call_type=self.call_type,
+                )
         if not for_async_request:
             self.model_call_details = prepared.details
         return kwargs_patch(before, prepared.details)
@@ -5303,7 +5309,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         kwargs=redacted_model_call_details_for_custom_logger(
                             model_call_details=call_details, custom_logger=callback
                         ),
-                        response_obj=redacted_response_obj_for_custom_logger(result, callback),
+                        response_obj=fully_redacted_response_obj_for_custom_logger(result, callback),
                         start_time=start_time,
                         end_time=end_time,
                     )
@@ -5319,7 +5325,7 @@ class Logging(LiteLLMLoggingBaseClass):
                             ),
                             custom_logger=callback,
                         ),
-                        response_obj=redacted_response_obj_for_custom_logger(result, callback),
+                        response_obj=fully_redacted_response_obj_for_custom_logger(result, callback),
                         start_time=start_time,
                         end_time=end_time,
                     )

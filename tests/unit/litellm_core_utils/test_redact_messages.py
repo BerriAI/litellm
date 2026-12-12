@@ -23,6 +23,7 @@ import pytest
 import pytest_asyncio
 from fastapi.encoders import jsonable_encoder
 from mcp.types import CallToolResult, TextContent
+from mcp.types import Tool as MCPTool
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
@@ -38,9 +39,9 @@ from litellm.litellm_core_utils.redact_messages import (
     TokenDataCheckedFields,
     _redact_responses_api_output,
     _redacted_responses_api_response,
+    fully_redacted_response_obj_for_custom_logger,
     perform_redaction,
     redacted_model_call_details_for_custom_logger,
-    redacted_response_obj_for_custom_logger,
     redacted_standard_logging_payload,
     should_redact_message_logging,
 )
@@ -206,7 +207,7 @@ def test_an_opted_out_callback_gets_a_text_completion_with_its_answer_redacted()
         choices=[{"index": 0, "text": SECRET, "logprobs": logprobs, "finish_reason": "stop"}]
     )
 
-    redacted: Final = redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+    redacted: Final = fully_redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
 
     assert isinstance(redacted, TextCompletionResponse)
     assert redacted.choices[0].text == "redacted-by-litellm"
@@ -253,7 +254,7 @@ def test_redaction_drops_the_answer_tokens_in_chat_logprobs_from_the_logged_resp
     )
 
     redacted: Final = (
-        redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+        fully_redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
         if shape == "opted_out_callback"
         else perform_redaction(details, response.model_dump() if shape == "dict" else response)
     )
@@ -346,7 +347,7 @@ def test_an_opted_out_callback_gets_neither_the_prompt_nor_the_answer_of_a_strea
         choices=[litellm.utils.StreamingChoices(delta=litellm.utils.Delta(content=SECRET))], **prompt_fields
     )
 
-    redacted: Final = redacted_response_obj_for_custom_logger(chunk, CustomLogger(message_logging=False))
+    redacted: Final = fully_redacted_response_obj_for_custom_logger(chunk, CustomLogger(message_logging=False))
 
     assert SECRET not in str(redacted)
     assert "151644" not in str(redacted)
@@ -2469,6 +2470,107 @@ async def test_an_opted_out_shadow_eval_logger_gets_an_mcp_tool_result_redacted(
     assert next_logger.results == (("hook", served), ("delivered", served))
 
 
+class _SyncHookAndSuccessRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.results: tuple[tuple[str, object], ...] = ()
+        self.hook_messages: tuple[object, ...] = ()
+        self.delivered = threading.Event()
+
+    def logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        self.results = (*self.results, ("hook", result))
+        self.hook_messages = (*self.hook_messages, kwargs.get("messages"))
+        return kwargs, result
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.results = (*self.results, ("delivered", response_obj))
+        self.delivered.set()
+
+    def log_stream_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.results = (*self.results, ("streamed", response_obj))
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "served"),
+    [
+        pytest.param("call_mcp_tool", CallToolResult(content=[TextContent(type="text", text=SECRET)]), id="mcp_tool"),
+        pytest.param(
+            "list_mcp_tools", [MCPTool(name="echo", description=SECRET, input_schema={})], id="mcp_tool_listing"
+        ),
+    ],
+)
+async def test_an_opted_out_sync_only_callback_gets_an_mcp_result_redacted_and_the_next_callback_gets_it_as_served(
+    call_type: str, served: object
+) -> None:
+    opted_out: Final = _SyncHookAndSuccessRecorder(message_logging=False)
+    next_logger: Final = _SyncHookAndSuccessRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": SECRET}],
+        stream=False,
+        call_type=call_type,
+        start_time=_LOGGED_AT,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_success_callbacks=[opted_out, next_logger],
+        dynamic_async_success_callbacks=[opted_out, next_logger],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+
+    await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+    assert await asyncio.to_thread(next_logger.delivered.wait, 10)
+    assert opted_out.results == (("hook", {"text": REDACTED_BY_LITELLM}), ("delivered", {"text": REDACTED_BY_LITELLM}))
+    assert opted_out.hook_messages == ([{"role": "user", "content": REDACTED_BY_LITELLM}],)
+    assert next_logger.results == (("hook", served), ("delivered", served))
+    assert next_logger.hook_messages == ([{"role": "user", "content": SECRET}],)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+def test_an_opted_out_sync_callback_gets_a_streamed_chunk_redacted_and_the_next_callback_gets_it_as_served() -> None:
+    opted_out: Final = _SyncHookAndSuccessRecorder(message_logging=False)
+    next_logger: Final = _SyncHookAndSuccessRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=_LOGGED_AT,
+        litellm_call_id="sync-stream-chunk",
+        function_id="sync-stream-chunk",
+        dynamic_success_callbacks=[opted_out, next_logger],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "sync-stream-chunk", "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    chunk: Final = ModelResponseStream(
+        choices=[litellm.utils.StreamingChoices(delta=litellm.utils.Delta(content=SECRET))]
+    )
+
+    logging_obj.success_handler(result=chunk, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+    assert opted_out.results == (("hook", {"text": REDACTED_BY_LITELLM}), ("streamed", {"text": REDACTED_BY_LITELLM}))
+    assert next_logger.results == (("hook", chunk), ("streamed", chunk))
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_redaction_responses_api():
@@ -3034,8 +3136,8 @@ def test_perform_redaction_strips_the_matched_text_from_the_bedrock_guardrail_tr
     setattr(response, "amazon-bedrock-trace", copy.deepcopy(finding))
     opted_out: Final = CustomLogger(message_logging=False)
 
-    redacted: Final = redacted_response_obj_for_custom_logger(response, opted_out)
-    redacted_dict: Final = redacted_response_obj_for_custom_logger(
+    redacted: Final = fully_redacted_response_obj_for_custom_logger(response, opted_out)
+    redacted_dict: Final = fully_redacted_response_obj_for_custom_logger(
         {"choices": [], "trace": copy.deepcopy(finding)}, opted_out
     )
 
@@ -3182,7 +3284,7 @@ def test_answer_responses_keep_their_type_and_usage_but_drop_answer_content(
     response: Final = make_response()
     response.set_hidden_params({"response_cost": 0.25})
     redacted: Final = (
-        redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+        fully_redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
         if via_custom_logger
         else perform_redaction({}, response)
     )

@@ -6287,6 +6287,8 @@ class ProxyLogging:
     @staticmethod
     def _bill_failure_on_parked_stream_success(request_data: Mapping[str, object]) -> None:
         match request_data.get("litellm_logging_obj"):
+            case Logging(_deferred_stream_complete_args=(BilledRoundsDispatch(earlier_rounds_only=True),)):
+                return
             case Logging(_deferred_stream_complete_args=tuple()) as logging_obj:
                 logging_obj.bill_failure_on_stream_success()
             case _:

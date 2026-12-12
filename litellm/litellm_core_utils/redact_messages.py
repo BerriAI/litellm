@@ -149,15 +149,6 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
     }
 
 
-def redacted_response_obj_for_custom_logger(response_obj: object, custom_logger: CustomLogger) -> object:
-    is_redactable: Final = _is_redactable_response(response_obj) or isinstance(
-        response_obj, litellm.ModelResponseStream
-    )
-    if not _opted_out_of_message_logging(custom_logger) or not is_redactable:
-        return response_obj
-    return perform_redaction({}, response_obj)
-
-
 def fully_redacted_response_obj_for_custom_logger(response_obj: object, custom_logger: CustomLogger) -> object:
     return perform_redaction({}, response_obj) if _opted_out_of_message_logging(custom_logger) else response_obj
 
