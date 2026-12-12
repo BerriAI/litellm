@@ -457,14 +457,15 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             )
             mirror_rate_limit_response(self.bridge, state)
             return batch_outcome
-        lookups, ceiling = await _lookups(limiter, view, data, ctx)
+        limiter_ctx: Final = _limiter_call_context(ctx)
+        lookups, ceiling = await _lookups(limiter, view, data, limiter_ctx)
         stash.call_type = call_type
         stash.native_state = state
         try:
             return await self._hosted(
                 reads,
                 view,
-                ctx,
+                limiter_ctx,
                 {
                     **common,
                     "metadata": _auth_metadata(auth),
@@ -472,7 +473,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
                     "held_ptu_ceiling": None if stash.ptu_ceiling is None else dataclasses.asdict(stash.ptu_ceiling),
                 },
                 state,
-                _PreCallHost(limiter, data, ctx, auth),
+                _PreCallHost(limiter, data, limiter_ctx, auth),
             )
         finally:
             self._stash_descriptors(stash, state, ceiling)
@@ -518,6 +519,15 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         )
         if ceiling is not None and any(descriptor["key"] == PTU_TEAM_DESCRIPTOR_KEY for descriptor in descriptors):
             stash.ptu_ceiling = ceiling  # rebind-ok: the next pre_call line and settlement read the held ceiling
+
+
+def _limiter_call_context(ctx: CallContext[object]) -> CallContext[object]:
+    if ctx.call is None or ctx.call.kind.call_type != CallTypes.acreate_file.value or not ctx.call.target.model:
+        return ctx
+    return dataclasses.replace(
+        ctx,
+        call=dataclasses.replace(ctx.call, target=dataclasses.replace(ctx.call.target, model="")),
+    )
 
 
 def _fields(view: object, ctx: CallContext[object], reads: frozenset[Field]) -> Mapping[str, object]:
@@ -807,7 +817,11 @@ def _write_output_cap(
 ) -> bool:
     from litellm.proxy.hooks.parallel_request_limiter_v3 import write_implicit_output_cap
 
-    return cap is not None and write_implicit_output_cap(data, call_type, cap)
+    return (
+        cap is not None
+        and call_type != CallTypes.acreate_file.value
+        and write_implicit_output_cap(data, call_type, cap)
+    )
 
 
 async def _prepared_batch(

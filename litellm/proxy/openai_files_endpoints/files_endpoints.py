@@ -7,6 +7,7 @@
 
 import asyncio
 import functools
+import io
 import itertools
 import tempfile
 import traceback
@@ -37,22 +38,33 @@ from fastapi import (
     status,
 )
 from fastapi.exceptions import RequestValidationError
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
 from litellm import CreateFileRequest, get_secret_str
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import ANTHROPIC_DEFAULT_FILE_LIST_LIMIT
+from litellm.integrations.custom_guardrail import guardrail_entry_names
 from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model, should_replace_model_in_jsonl
 from litellm.litellm_core_utils.cloud_storage_security import (
     is_managed_cloud_storage_uri,
 )
-from litellm.litellm_core_utils.core_helpers import get_or_create_metadata_bucket, has_attributes, int_of
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    get_or_create_metadata_bucket,
+    has_attributes,
+    int_of,
+)
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileListModelScope
 from litellm.llms.base_llm.managed_resources.isolation import build_list_page
 from litellm.proxy._types import *
+from litellm.proxy.auth.auth_checks import (
+    get_team_object,
+    requests_guardrail_modification,
+    require_guardrail_modification_permission,
+)
 from litellm.proxy.auth.auth_utils import enforce_team_s3_bucket_allowlist
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
@@ -93,7 +105,9 @@ from litellm.proxy.openai_files_endpoints.batch_guardrails import (
     scan_batch_input_file,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
+    ProviderCredentialSelection,
     _is_base64_encoded_unified_file_id,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    apply_provider_credential_selection,
     apply_team_provider_credentials,
     authorize_model_for_key,
     batch_row_model_for_deployment,
@@ -103,6 +117,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     get_authorized_credentials_for_model,
     handle_model_based_routing,
     is_base64_encoded_unified_file_id,
+    model_less_provider_selection,
     prepare_data_with_credentials,
     provider_upload_model_id,
     router_default_drop_params,
@@ -372,6 +387,476 @@ async def _scan_batch_upload(
     return outcome
 
 
+MAX_FILE_UPLOAD_TARGET_MODELS: Final = 32
+MAX_FILE_UPLOAD_GUARDRAILS: Final = 32
+MAX_FILE_UPLOAD_GUARDRAIL_NAME_CHARS: Final = 128
+MAX_FILE_UPLOAD_GUARDRAILS_TOTAL_CHARS: Final = 2048
+_OBJECT_SEQUENCE_ADAPTER: Final = TypeAdapter(Sequence[object])
+_STR_MAPPING_ADAPTER: Final = TypeAdapter(Mapping[str, str])
+
+
+def _enforce_target_model_limit(targets: Sequence[str]) -> None:
+    if len(targets) > MAX_FILE_UPLOAD_TARGET_MODELS:
+        raise ProxyException(
+            message=(
+                f"target_model_names supports at most {MAX_FILE_UPLOAD_TARGET_MODELS} models per file upload; "
+                f"got {len(targets)}."
+            ),
+            type="invalid_request_error",
+            param="target_model_names",
+            code=400,
+        )
+
+
+async def _authorize_upload_selectors(
+    model: str | None,
+    target_model_names: Sequence[str],
+    llm_router: Router | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    selectors: Final = tuple(dict.fromkeys((*((model,) if model is not None else ()), *target_model_names)))
+    await asyncio.gather(
+        *(
+            authorize_model_for_key(model_id=selector, llm_router=llm_router, user_api_key_dict=user_api_key_dict)
+            for selector in selectors
+        )
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedProviderDestination:
+    selection: ProviderCredentialSelection | None
+
+
+async def _provider_selection_for_dispatch(
+    admitted_destination: AdmittedProviderDestination | None,
+    *,
+    pre_approved: bool,
+    llm_router: Router | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    custom_llm_provider: str,
+) -> ProviderCredentialSelection | None:
+    live_selection: Final = await model_less_provider_selection(llm_router, user_api_key_dict, custom_llm_provider)
+    if admitted_destination is None and not pre_approved:
+        return live_selection
+    if admitted_destination is not None and live_selection == admitted_destination.selection:
+        return live_selection
+    raise ProxyException(
+        message=(
+            "The provider deployment this upload would use changed after pre-call hooks approved it, because it "
+            "was removed, blocked, or had its credentials changed, or because a different deployment now applies; "
+            "retry the upload or pass the destination model explicitly in `model`."
+        ),
+        type="invalid_request_error",
+        param="model",
+        code=400,
+    )
+
+
+def _resolve_credential_upload_model_name(
+    selector: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    *,
+    use_team_credentials: bool = False,
+) -> str:
+    if llm_router is None:
+        return selector
+    registry: Final = llm_router.registry()
+    by_id: Final = registry.deployment(selector)
+    if by_id is not None:
+        return by_id.model_name
+    matched: Final = (
+        registry.credentials(selector, form="deployment", team_id=team_id)
+        if use_team_credentials
+        else registry.credentials(selector, form="deployment")
+    )
+    if matched is not None and "*" not in matched.model_name:
+        return matched.model_name
+    return selector
+
+
+def _raise_reserved_litellm_db_storage_error() -> NoReturn:
+    raise ProxyException(
+        message=(
+            f"target_storage={LITELLM_DB_STORAGE_BACKEND_NAME} is not a storage a caller can pick: LiteLLM "
+            "chooses it on its own for the batch input files of a model whose batches it runs itself, so "
+            "upload with purpose=batch and name that model instead of target_storage"
+        ),
+        type="invalid_request_error",
+        param="target_storage",
+        code=400,
+    )
+
+
+def _resolve_router_upload_model_name(
+    selector: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    *,
+    is_executed_batch_target: bool = False,
+) -> str:
+    if llm_router is None:
+        return selector
+    if is_executed_batch_target:
+        return _resolve_credential_upload_model_name(
+            selector,
+            llm_router,
+            team_id,
+            use_team_credentials=True,
+        )
+    registry: Final = llm_router.registry()
+    by_id: Final = registry.deployment(selector)
+    if by_id is not None:
+        return by_id.model_name
+    routed: Final = registry.resolve(selector, kind="group")
+    routed_by_id: Final = registry.deployment(routed)
+    if routed_by_id is not None:
+        return routed_by_id.model_name
+    matched: Final = registry.credentials(routed, form="deployment", team_id=team_id)
+    if matched is not None and "*" not in matched.model_name:
+        return matched.model_name
+    return routed
+
+
+async def _upload_team_object(user_api_key_dict: UserAPIKeyAuth) -> LiteLLM_TeamTable | None:
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    team_id: Final = user_api_key_dict.team_id
+    team_meta: Final = as_str_mapping(user_api_key_dict.team_metadata)
+    team_from_key: Final = (
+        LiteLLM_TeamTable(
+            team_id=team_id or "",
+            metadata=dict(team_meta) if team_meta is not None else None,
+        )
+        if team_id is not None or team_meta is not None
+        else None
+    )
+    if team_id is None or team_id == UI_TEAM_ID:
+        return team_from_key if team_meta is not None else None
+    if prisma_client is None:
+        return team_from_key
+    try:
+        return await get_team_object(
+            team_id=team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return team_from_key
+        raise
+
+
+async def _enforce_multipart_guardrail_permissions(
+    raw_metadata: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    if not raw_metadata:
+        return
+    if (
+        "policies" in raw_metadata
+        or "guardrail_config" in raw_metadata
+        or requests_guardrail_modification({"litellm_metadata": raw_metadata})
+    ):
+        require_guardrail_modification_permission(await _upload_team_object(user_api_key_dict))
+
+
+def _raise_multipart_guardrail_bounds_error() -> NoReturn:
+    raise ProxyException(
+        message=(
+            f"Multipart litellm_metadata[guardrails] supports at most {MAX_FILE_UPLOAD_GUARDRAILS} "
+            f"guardrail names ({MAX_FILE_UPLOAD_GUARDRAILS_TOTAL_CHARS} characters total)."
+        ),
+        type="invalid_request_error",
+        param="litellm_metadata",
+        code=400,
+    )
+
+
+def _validate_multipart_guardrail_bounds(names: tuple[str, ...]) -> Sequence[str] | None:
+    if not names:
+        return None
+    total_chars: Final = sum(len(name) for name in names)
+    if (
+        len(names) > MAX_FILE_UPLOAD_GUARDRAILS
+        or total_chars > MAX_FILE_UPLOAD_GUARDRAILS_TOTAL_CHARS
+        or any(len(name) > MAX_FILE_UPLOAD_GUARDRAIL_NAME_CHARS for name in names)
+    ):
+        _raise_multipart_guardrail_bounds_error()
+    return list(names)
+
+
+def _sanitize_multipart_guardrails(raw_guardrails: object) -> Sequence[str] | None:
+    if isinstance(raw_guardrails, str):
+        if len(raw_guardrails) > MAX_FILE_UPLOAD_GUARDRAILS_TOTAL_CHARS:
+            _raise_multipart_guardrail_bounds_error()
+        names: Final = tuple(part.strip() for part in raw_guardrails.split(","))
+        cleaned: Final = tuple(dict.fromkeys(name for name in names if name))
+        return _validate_multipart_guardrail_bounds(cleaned)
+    mapping_guardrails: Final = as_str_mapping(raw_guardrails)
+    if mapping_guardrails is not None:
+        if not mapping_guardrails:
+            return None
+        if len(mapping_guardrails) > MAX_FILE_UPLOAD_GUARDRAILS:
+            _raise_multipart_guardrail_bounds_error()
+        try:
+            indexed: Final = _STR_MAPPING_ADAPTER.validate_python(mapping_guardrails, strict=True)
+        except ValidationError as exc:
+            raise ProxyException(
+                message="Multipart litellm_metadata[guardrails] only accepts guardrail names, not guardrail settings.",
+                type="invalid_request_error",
+                param="litellm_metadata",
+                code=400,
+            ) from exc
+        if not all(key.isdigit() and len(key) <= 6 for key in indexed):
+            raise ProxyException(
+                message="Multipart litellm_metadata[guardrails] only accepts guardrail names, not guardrail settings.",
+                type="invalid_request_error",
+                param="litellm_metadata",
+                code=400,
+            )
+        ordered: Final = tuple(indexed[key].strip() for key in sorted(indexed, key=int))
+        deduped: Final = tuple(dict.fromkeys(name for name in ordered if name))
+        return _validate_multipart_guardrail_bounds(deduped)
+    raise ProxyException(
+        message="Multipart litellm_metadata[guardrails] only accepts guardrail names, not guardrail settings.",
+        type="invalid_request_error",
+        param="litellm_metadata",
+        code=400,
+    )
+
+
+def _sanitize_multipart_litellm_metadata(
+    raw_metadata: Mapping[str, object] | None,
+) -> Mapping[str, object] | None:
+    if not raw_metadata:
+        return raw_metadata
+    if "guardrail_config" in raw_metadata:
+        raise ProxyException(
+            message="Multipart litellm_metadata[guardrails] only accepts guardrail names, not guardrail settings.",
+            type="invalid_request_error",
+            param="litellm_metadata",
+            code=400,
+        )
+    if "guardrails" not in raw_metadata:
+        return raw_metadata
+    without_guardrails: Final = {key: value for key, value in raw_metadata.items() if key != "guardrails"}
+    guardrail_names: Final = _sanitize_multipart_guardrails(raw_metadata.get("guardrails"))
+    if guardrail_names is not None:
+        return {**without_guardrails, "guardrails": list(guardrail_names)}
+    return without_guardrails
+
+
+def _normalized_guardrail_entry(entry: object) -> object | None:
+    if isinstance(entry, str):
+        return entry if entry else None
+    mapping_entry: Final = as_str_mapping(entry)
+    if mapping_entry is None:
+        return None
+    entry_dict: Final = dict(mapping_entry)
+    try:
+        return entry_dict if guardrail_entry_names(entry_dict) else None
+    except ValidationError:
+        return None
+
+
+def _validated_guardrail_entries(raw_entries: object) -> tuple[object, ...]:
+    if raw_entries is None or isinstance(raw_entries, (bytes, bytearray)):
+        return ()
+    if isinstance(raw_entries, str):
+        return (raw_entries,) if raw_entries else ()
+    if as_str_mapping(raw_entries) is not None:
+        return ()
+    try:
+        candidates: Final = _OBJECT_SEQUENCE_ADAPTER.validate_python(raw_entries, strict=True)
+    except ValidationError:
+        return ()
+    normalized: Final = tuple(_normalized_guardrail_entry(item) for item in candidates)
+    return tuple(item for item in normalized if item is not None)
+
+
+def _settings_names_for_entry(entry: object) -> frozenset[str]:
+    mapping_entry: Final = as_str_mapping(entry)
+    if mapping_entry is None:
+        return frozenset()
+    return frozenset(guardrail_entry_names(dict(mapping_entry)))
+
+
+def _merge_validated_guardrail_lists(
+    primary_entries: tuple[object, ...],
+    secondary_entries: tuple[object, ...],
+) -> Sequence[object]:
+    all_entries: Final = (*primary_entries, *secondary_entries)
+    if not all_entries:
+        return ()
+    settings_per_entry: Final = tuple(_settings_names_for_entry(entry) for entry in all_entries)
+    named_with_settings: Final = frozenset[str]().union(*settings_per_entry)
+    seen_plain: Final = set[str]()
+    seen_settings: Final = set[str]()
+    merged: Final = list[object]()
+    for entry, entry_settings in zip(all_entries, settings_per_entry):
+        if isinstance(entry, str):
+            if entry in named_with_settings or entry in seen_plain:
+                continue
+            seen_plain.add(entry)
+            merged.append(entry)
+        elif entry_settings and not (entry_settings <= seen_settings):
+            seen_settings.update(entry_settings)
+            merged.append(entry)
+    return tuple(merged)
+
+
+def _merge_upload_request_metadata(
+    litellm_meta: Mapping[str, object] | None,
+    hook_meta: Mapping[str, object] | None,
+) -> Mapping[str, object]:
+    if not litellm_meta and not hook_meta:
+        return EMPTY_MAPPING
+    primary: Final = litellm_meta or EMPTY_MAPPING
+    secondary: Final = hook_meta or EMPTY_MAPPING
+    merged: Final = {**secondary, **primary}
+    combined_guardrails: Final = _merge_validated_guardrail_lists(
+        _validated_guardrail_entries(primary.get("guardrails")),
+        _validated_guardrail_entries(secondary.get("guardrails")),
+    )
+    if combined_guardrails:
+        return {**merged, "guardrails": list(combined_guardrails)}
+    if "guardrails" in merged:
+        return {key: value for key, value in merged.items() if key != "guardrails"}
+    return merged
+
+
+def _selector_field_changed(
+    request_view: Mapping[str, object],
+    *,
+    field_name: str,
+    expected_value: str | None,
+) -> bool:
+    has_field: Final = field_name in request_view
+    actual_value: Final = request_view.get(field_name)
+    if expected_value is None:
+        return has_field and actual_value is not None
+    return (not has_field) or actual_value != expected_value
+
+
+def _target_list_field_changed(
+    request_view: Mapping[str, object],
+    *,
+    field_name: str,
+    expected_values: tuple[str, ...],
+) -> bool:
+    has_field: Final = field_name in request_view
+    actual_values: Final = request_view.get(field_name)
+    expected_list: Final = list(expected_values)
+    if not expected_values:
+        return has_field and actual_values is not None and actual_values != expected_list
+    return (not has_field) or actual_values != expected_list
+
+
+def _verify_hook_selectors_unchanged(
+    raw_data: object,
+    *,
+    expected_model: str | None,
+    expected_requested_model: str | None,
+    expected_targets: tuple[str, ...],
+    expected_requested_targets: tuple[str, ...],
+    expected_target_storage: str | None,
+) -> Mapping[str, object]:
+    request_view: Final = as_str_mapping(raw_data)
+    if request_view is None:
+        return EMPTY_MAPPING
+    if _selector_field_changed(request_view, field_name="model", expected_value=expected_model) or (
+        _selector_field_changed(request_view, field_name="requested_model", expected_value=expected_requested_model)
+    ):
+        raise ProxyException(
+            message=(
+                "Pre-call hooks on /v1/files cannot rewrite `model` or `requested_model`; "
+                "return an error or raise an exception to reject the upload instead."
+            ),
+            type="invalid_request_error",
+            param="model",
+            code=400,
+        )
+
+    if _target_list_field_changed(
+        request_view, field_name="target_model_names", expected_values=expected_targets
+    ) or _target_list_field_changed(
+        request_view, field_name="requested_target_model_names", expected_values=expected_requested_targets
+    ):
+        raise ProxyException(
+            message=(
+                "Pre-call hooks on /v1/files cannot rewrite `target_model_names` or `requested_target_model_names`; "
+                "return an error or raise an exception to reject the upload instead."
+            ),
+            type="invalid_request_error",
+            param="target_model_names",
+            code=400,
+        )
+
+    if _selector_field_changed(request_view, field_name="target_storage", expected_value=expected_target_storage):
+        raise ProxyException(
+            message=(
+                "Pre-call hooks on /v1/files cannot rewrite `target_storage`; "
+                "return an error or raise an exception to reject the upload instead."
+            ),
+            type="invalid_request_error",
+            param="target_storage",
+            code=400,
+        )
+
+    return _merge_upload_request_metadata(
+        as_str_mapping(request_view.get("litellm_metadata")),
+        as_str_mapping(request_view.get("metadata")),
+    )
+
+
+_FIRST_RECORD_CHUNK_BYTES: Final = 64 * 1024
+_MAX_FIRST_RECORD_BYTES: Final = 2 * 1024 * 1024
+_MAX_FIRST_RECORD_SCAN_BYTES: Final = _MAX_FIRST_RECORD_BYTES * 8
+
+
+@dataclass(frozen=True, slots=True)
+class _FirstRecordScanLimitExceeded:
+    pass
+
+
+_FIRST_RECORD_SCAN_LIMIT_EXCEEDED: Final = _FirstRecordScanLimitExceeded()
+
+
+def _first_nonblank_line_from_stream(
+    stream: BinaryIO,
+) -> bytes | _FirstRecordScanLimitExceeded | None:
+    stream.seek(0)
+    try:
+        pending: Final = bytearray()
+        scanned_bytes = 0
+        while True:
+            part = stream.readline(_FIRST_RECORD_CHUNK_BYTES)
+            if not part:
+                return bytes(pending) if pending.strip() else None
+            scanned_bytes += len(part)
+            if scanned_bytes > _MAX_FIRST_RECORD_SCAN_BYTES or len(pending) + len(part) > _MAX_FIRST_RECORD_BYTES:
+                return _FIRST_RECORD_SCAN_LIMIT_EXCEEDED
+            pending.extend(part)
+            if part.endswith(b"\n"):
+                if pending.strip():
+                    return bytes(pending)
+                pending.clear()
+    finally:
+        stream.seek(0)
+
+
+def _first_nonblank_line(
+    file_source: bytes | bytearray | BinaryIO,
+) -> bytes | _FirstRecordScanLimitExceeded | None:
+    if isinstance(file_source, (bytes, bytearray)):
+        return _first_nonblank_line_from_stream(io.BytesIO(file_source))
+    return _first_nonblank_line_from_stream(file_source)
+
+
 def get_first_json_object(file_source: bytes | BinaryIO) -> dict | None:
     """
     The first record, used to pick a deployment when batch load balancing is on.
@@ -382,15 +867,31 @@ def get_first_json_object(file_source: bytes | BinaryIO) -> dict | None:
     difference makes this return None, which silently sends the batch to the default provider.
     """
     try:
-        if isinstance(file_source, (bytes, bytearray)):
-            first_record: bytes | None = next((line for line in file_source.splitlines() if line.strip()), None)
-        else:
-            # lazily, so a batch file that can be gigabytes is not read past its first record
-            file_source.seek(0)
-            first_record = next((line for line in file_source if line.strip()), None)
-            file_source.seek(0)
-        return None if first_record is None else json.loads(first_record.strip())
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError, ValueError):
+        first_record: Final = _first_nonblank_line(file_source)
+        if not isinstance(first_record, bytes):
+            return None
+        return json.loads(first_record)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, OSError, ValueError):
+        return None
+
+
+def _read_first_json_object_strict(file_source: bytes | BinaryIO) -> Mapping[str, object] | None:
+    first_record: Final = _first_nonblank_line(file_source)
+    if isinstance(first_record, _FirstRecordScanLimitExceeded):
+        raise ProxyException(
+            message=(
+                "Batch upload first record exceeds the model-inference scan limit; "
+                "pass an explicit `model` or `target_model_names` parameter for this upload."
+            ),
+            type="invalid_request_error",
+            param="model",
+            code=400,
+        )
+    if first_record is None:
+        return None
+    try:
+        return as_str_mapping(_JSON_VALUE_ADAPTER.validate_python(json.loads(first_record)))
+    except (ValidationError, json.JSONDecodeError, UnicodeDecodeError, RecursionError, OSError, ValueError):
         return None
 
 
@@ -404,6 +905,19 @@ def get_model_from_json_obj(json_object: Mapping[str, object]) -> str | None:
     """
     body: Final = json_object.get("body")
     return body.get("model") if isinstance(body, dict) else None
+
+
+def _extract_legacy_batch_router_model(
+    file_source: bytes | BinaryIO,
+    llm_router: Router | None,
+) -> tuple[str | None, bool]:
+    json_obj: Final = _read_first_json_object_strict(file_source)
+    if json_obj is None:
+        return None, False
+    candidate_model: Final = get_model_from_json_obj(json_object=json_obj)
+    if not isinstance(candidate_model, str) or not is_known_model(model=candidate_model, llm_router=llm_router):
+        return None, False
+    return candidate_model, True
 
 
 def _rewrite_alias_rows_to_deployment_model(
@@ -478,6 +992,10 @@ async def route_create_file(
     custom_llm_provider: str,
     model: str | None = None,
     target_storage: str | None = "default",
+    *,
+    approved_model: str | None = None,
+    approved_targets: tuple[str, ...] | None = None,
+    admitted_provider_destination: AdmittedProviderDestination | None = None,
 ) -> OpenAIFileObject:
     """
     Route file creation request to the appropriate provider.
@@ -488,20 +1006,18 @@ async def route_create_file(
     3. If target_model_names_list -> managed files (requires DB, supports loadbalancing)
     4. If enable_loadbalancing_on_batch_endpoints -> deprecated loadbalancing
     5. Else -> use custom_llm_provider with files_settings
+
+    Callers that already authorized the selectors and showed the destination to pre-call hooks pass
+    `approved_targets`, plus `admitted_provider_destination` for a provider-only upload. The provider
+    branch then forwards only if the live router still selects that exact deployment with the same
+    credentials, and rejects the upload otherwise.
     """
 
     explicit_storage: Final = target_storage if target_storage and target_storage != "default" else None
     if explicit_storage == LITELLM_DB_STORAGE_BACKEND_NAME:
-        raise ProxyException(
-            message=(
-                f"target_storage={LITELLM_DB_STORAGE_BACKEND_NAME} is not a storage a caller can pick: LiteLLM "
-                "chooses it on its own for the batch input files of a model whose batches it runs itself, so "
-                "upload with purpose=batch and name that model instead of target_storage"
-            ),
-            type="invalid_request_error",
-            param="target_storage",
-            code=400,
-        )
+        _raise_reserved_litellm_db_storage_error()
+    if approved_targets is None:
+        await _authorize_upload_selectors(model, target_model_names_list, llm_router, user_api_key_dict)
     executed_model: Final = await _litellm_executed_batch_input_model(
         llm_router, purpose, model, target_model_names_list, user_api_key_dict, explicit_storage
     )
@@ -527,6 +1043,22 @@ async def route_create_file(
 
     # NEW: Handle model-based routing (no DB required)
     if model is not None:
+        actual_model: Final = _resolve_credential_upload_model_name(
+            model,
+            llm_router,
+            user_api_key_dict.team_id,
+            use_team_credentials=False,
+        )
+        if approved_model is not None and actual_model != approved_model:
+            raise ProxyException(
+                message=(
+                    f"Model '{model}' resolved to '{actual_model}' after upstream Files API capability check, "
+                    f"which differs from hook-evaluated destination '{approved_model}'."
+                ),
+                type="invalid_request_error",
+                param="model",
+                code=400,
+            )
         # Get credentials from model_list via router
         credentials: Final = await get_authorized_credentials_for_model(
             llm_router=llm_router,
@@ -574,6 +1106,28 @@ async def route_create_file(
     # Handle managed files (supports loadbalancing via llm_router.acreate_file)
     # Priority: Check for managed files BEFORE deprecated loadbalancing
     if target_model_names_list:
+        if approved_targets is not None:
+            actual_targets: Final = tuple(
+                dict.fromkeys(
+                    _resolve_router_upload_model_name(
+                        target,
+                        llm_router,
+                        user_api_key_dict.team_id,
+                        is_executed_batch_target=False,
+                    )
+                    for target in target_model_names_list
+                )
+            )
+            if actual_targets != approved_targets:
+                raise ProxyException(
+                    message=(
+                        "Target model routing destination changed after upstream Files API capability check; "
+                        "pass the destination model group explicitly in `target_model_names`."
+                    ),
+                    type="invalid_request_error",
+                    param="target_model_names",
+                    code=400,
+                )
         managed_files_obj: Final = proxy_logging_obj.get_proxy_hook("managed_files")
         if managed_files_obj is None:
             raise ProxyException(
@@ -605,7 +1159,10 @@ async def route_create_file(
             user_api_key_dict=user_api_key_dict,
         )
     # EXISTING: Deprecated loadbalancing approach (for backwards compatibility when not using managed files)
-    if litellm.enable_loadbalancing_on_batch_endpoints is True and is_router_model and router_model is not None:
+    use_legacy_batch_loadbalancing: Final = (
+        purpose == "batch" and litellm.enable_loadbalancing_on_batch_endpoints is True
+    )
+    if use_legacy_batch_loadbalancing and is_router_model and router_model is not None:
         loadbalanced_file: Final = await _deprecated_loadbalanced_create_file(
             llm_router=llm_router,
             router_model=router_model,
@@ -614,11 +1171,16 @@ async def route_create_file(
         return await _with_recorded_owner(
             loadbalanced_file, loadbalanced_file.id, router_model, proxy_logging_obj, user_api_key_dict
         )
-    await apply_team_provider_credentials(
-        data=cast(dict, _create_file_request),  # cast-ok: TypedDict is a plain dict at runtime; merged in place
+    provider_selection: Final = await _provider_selection_for_dispatch(
+        admitted_provider_destination,
+        pre_approved=approved_targets is not None,
         llm_router=llm_router,
         user_api_key_dict=user_api_key_dict,
         custom_llm_provider=custom_llm_provider,
+    )
+    apply_provider_credential_selection(
+        data=cast(dict, _create_file_request),  # cast-ok: TypedDict is a plain dict at runtime; merged in place
+        selection=provider_selection,
         keep_request_buckets=True,
     )
     llm_provider_config: Final = get_files_provider_config(custom_llm_provider=custom_llm_provider)
@@ -698,6 +1260,14 @@ async def create_file(
 
     Supports Identical Params as: https://platform.openai.com/docs/api-reference/files/create
 
+    Pre-call hooks (`call_type="acreate_file"`) receive `purpose`, `file`, explicit
+    `target_storage` overrides, destination-resolved `model` and `target_model_names`, and the
+    raw caller selectors in `requested_model` and `requested_target_model_names`. A provider-only
+    upload that forwards with a configured deployment's credentials exposes that deployment's
+    model name in `model`. Selectors and `target_storage` are read-only in upload hooks: hooks may
+    inspect them and return an error or raise an exception to reject the upload, while mutating
+    them is rejected with HTTP 400.
+
     Example Curl
     ```
     curl http://localhost:4000/v1/files \
@@ -747,8 +1317,9 @@ async def create_file(
 
         # Extract file creation parameters using utility function
         request_body: Final = await read_request_body(request=request) or {}
+        validated_request_body: Final = _REQUEST_BODY_ADAPTER.validate_python(request_body)
         enforce_team_s3_bucket_allowlist(
-            request_body=_REQUEST_BODY_ADAPTER.validate_python(request_body),
+            request_body=validated_request_body,
             general_settings=general_settings_view(),
             llm_router=llm_router,
             team_metadata=user_api_key_dict.team_metadata,
@@ -765,7 +1336,9 @@ async def create_file(
         target_model_names_list: Final = file_params.target_model_names
         model_param: Final = file_params.model
 
+        _enforce_target_model_limit(target_model_names_list)
         validate_managed_files_requirement(target_model_names=target_model_names_list, model=model_param)
+        await _authorize_upload_selectors(model_param, target_model_names_list, llm_router, user_api_key_dict)
 
         # Prepare the data for forwarding
 
@@ -822,8 +1395,10 @@ async def create_file(
         expires_after: FileExpiresAfter | None = None
         form_data_raw: Final = await request.form()
         form_data_dict: Final[Mapping[str, object]] = dict(form_data_raw)
-        extracted_litellm_metadata: Final[Mapping[str, object] | None] = extract_nested_form_metadata(
-            form_data=form_data_dict, prefix="litellm_metadata["
+        raw_litellm_metadata: Final = extract_nested_form_metadata(form_data=form_data_dict, prefix="litellm_metadata[")
+        await _enforce_multipart_guardrail_permissions(raw_litellm_metadata, user_api_key_dict)
+        extracted_litellm_metadata: Final[Mapping[str, object] | None] = _sanitize_multipart_litellm_metadata(
+            raw_litellm_metadata
         )
         expires_after_anchor: Final = form_data_raw.get("expires_after[anchor]")
         expires_after_seconds_str: Final = form_data_raw.get("expires_after[seconds]")
@@ -910,19 +1485,136 @@ async def create_file(
             "content_type": file.content_type,
             "size": file.size,
         }
+        explicit_storage: Final = target_storage if target_storage and target_storage != "default" else None
+        if explicit_storage == LITELLM_DB_STORAGE_BACKEND_NAME:
+            _raise_reserved_litellm_db_storage_error()
+        expected_hook_targets: Final = tuple(target_model_names_list)
+        uses_legacy_batch_router: Final = (
+            purpose == "batch"
+            and litellm.enable_loadbalancing_on_batch_endpoints is True
+            and model_param is None
+            and not expected_hook_targets
+            and explicit_storage is None
+        )
+        legacy_router_target: Final = (
+            await asyncio.to_thread(_extract_legacy_batch_router_model, file_source, llm_router)
+            if uses_legacy_batch_router
+            else (None, False)
+        )
+        router_model: Final = legacy_router_target[0]
+        is_router_model: Final = legacy_router_target[1]
+        if is_router_model and router_model is not None:
+            await authorize_model_for_key(
+                model_id=router_model,
+                llm_router=llm_router,
+                user_api_key_dict=user_api_key_dict,
+            )
+        hook_requested_model: Final = (
+            model_param if model_param is not None else (router_model if is_router_model else None)
+        )
+        uses_provider_route: Final = (
+            explicit_storage is None and model_param is None and not expected_hook_targets and not is_router_model
+        )
+        provider_selection: Final = (
+            await model_less_provider_selection(llm_router, user_api_key_dict, custom_llm_provider)
+            if uses_provider_route
+            else None
+        )
+        uses_executed_batch_storage: Final = purpose == "batch" and explicit_storage is None
+        expected_resolved_targets: Final = (
+            tuple(
+                dict.fromkeys(
+                    _resolve_router_upload_model_name(
+                        target,
+                        llm_router,
+                        user_api_key_dict.team_id,
+                        is_executed_batch_target=(
+                            uses_executed_batch_storage
+                            and model_param is None
+                            and llm_router is not None
+                            and _names_a_litellm_executed_provider(llm_router, target, user_api_key_dict.team_id)
+                        ),
+                    )
+                    for target in expected_hook_targets
+                )
+            )
+            if expected_hook_targets
+            else ()
+        )
+        expected_resolved_model: Final = (
+            None
+            if explicit_storage is not None
+            else (
+                _resolve_credential_upload_model_name(
+                    model_param,
+                    llm_router,
+                    user_api_key_dict.team_id,
+                    use_team_credentials=(
+                        uses_executed_batch_storage
+                        and llm_router is not None
+                        and _names_a_litellm_executed_provider(llm_router, model_param, user_api_key_dict.team_id)
+                    ),
+                )
+                if model_param is not None
+                else (
+                    _resolve_router_upload_model_name(hook_requested_model, llm_router, user_api_key_dict.team_id)
+                    if hook_requested_model is not None
+                    else (provider_selection.model_name if provider_selection is not None else None)
+                )
+            )
+        )
         data["purpose"] = purpose
         data["file"] = uploaded_file_info
+        if explicit_storage is not None:
+            data["target_storage"] = explicit_storage
+        if expected_hook_targets:
+            data["target_model_names"] = list(expected_resolved_targets)
+            data["requested_target_model_names"] = list(expected_hook_targets)
+        if expected_resolved_model is not None:
+            data["model"] = expected_resolved_model
+        if hook_requested_model is not None:
+            data["requested_model"] = hook_requested_model
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
             call_type="acreate_file",
         )
         data = hooked_data if hooked_data is not None else data
-        data.pop("purpose", None)
-        data.pop("file", None)
+        request_metadata: Final = _verify_hook_selectors_unchanged(
+            data,
+            expected_model=expected_resolved_model,
+            expected_requested_model=hook_requested_model,
+            expected_targets=expected_resolved_targets,
+            expected_requested_targets=expected_hook_targets,
+            expected_target_storage=explicit_storage,
+        )
+        for hook_key in (
+            (
+                "purpose",
+                "file",
+                "target_storage",
+                "target_model_names",
+                "requested_target_model_names",
+                "model",
+                "requested_model",
+            )
+            if passthrough
+            else (
+                "purpose",
+                "file",
+                "target_storage",
+                "target_model_names",
+                "requested_target_model_names",
+                "model",
+                "requested_model",
+                "passthrough",
+            )
+        ):
+            data.pop(hook_key, None)
+        if passthrough:
+            data["passthrough"] = True
 
         # /v1/files stores its proxy metadata under litellm_metadata, not metadata
-        request_metadata: Final = data.get("metadata") or data.get("litellm_metadata") or EMPTY_MAPPING
         scan_result: Final = await _scan_batch_upload(
             file_source=file_source,
             purpose=purpose,
@@ -953,16 +1645,21 @@ async def create_file(
         )
         if upload_source is not file_source:
             spools.append(upload_source)
+            if uses_legacy_batch_router:
+                surviving_router_target: Final = await asyncio.to_thread(
+                    _extract_legacy_batch_router_model, upload_source, llm_router
+                )
+                if surviving_router_target != legacy_router_target:
+                    raise ProxyException(
+                        message=(
+                            "Batch guardrail filtering changed the upload route derived from the first surviving "
+                            "record; pass an explicit `model` or `target_model_names` parameter for this upload."
+                        ),
+                        type="invalid_request_error",
+                        param="model",
+                        code=400,
+                    )
         file_data: Final = (file.filename, upload_source, file.content_type)
-
-        ## check if model is a loadbalanced model
-        router_model: str | None = None
-        is_router_model = False
-        if litellm.enable_loadbalancing_on_batch_endpoints is True:
-            json_obj: Final = get_first_json_object(upload_source)
-            if json_obj:
-                router_model = get_model_from_json_obj(json_object=json_obj)
-                is_router_model = is_known_model(model=router_model, llm_router=llm_router)
 
         # Apply team-level file expiry enforcement
         team_metadata: Final = user_api_key_dict.team_metadata or {}
@@ -1008,6 +1705,11 @@ async def create_file(
             custom_llm_provider=custom_llm_provider,
             model=model_param,
             target_storage=target_storage,
+            approved_model=expected_resolved_model,
+            approved_targets=expected_resolved_targets,
+            admitted_provider_destination=(
+                AdmittedProviderDestination(provider_selection) if uses_provider_route else None
+            ),
         )
 
         if response is None:

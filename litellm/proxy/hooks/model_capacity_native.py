@@ -759,6 +759,8 @@ class NativeDynamicRateLimiter(RustLogger):
     ) -> Patch | Abort | None:
         if hook is Hook.post_call_failure and reporting_nested_tool_call_failure():
             return None
+        if ctx.call is not None and ctx.call.kind.call_type == CallTypes.acreate_file.value:
+            return None
         data: Final = as_str_mapping(getattr(view, Field.deprecated_kwargs.value, None))
         stash: Final = _request_stash(hook, data)
         auth: Final = (REQUEST_AUTH.get() or auth_from_request(data)) if hook is not Hook.attempt_ended else None

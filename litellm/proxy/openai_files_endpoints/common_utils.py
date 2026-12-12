@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
     from litellm.router import Router
     from litellm.router_api import RouterRegistry
+    from litellm.types.router import Deployment
     from litellm.types.utils import LiteLLMBatch
 
 
@@ -131,6 +132,13 @@ class ManagedResourceAccessChecker(Protocol):
 class TeamProviderDeployment:
     deployment_id: str
     public_model_name: str
+    credentials: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderCredentialSelection:
+    deployment_id: str
+    model_name: str
     credentials: Mapping[str, object]
 
 
@@ -601,15 +609,29 @@ async def model_less_provider_credentials(
     deployment for the provider, any deployment the caller is granted for it
     answers. None means the caller falls back to environment credentials.
     """
+    selection: Final = await model_less_provider_selection(llm_router, user_api_key_dict, custom_llm_provider)
+    return None if selection is None else selection.credentials
+
+
+async def model_less_provider_selection(
+    llm_router: Optional["Router"],
+    user_api_key_dict: "UserAPIKeyAuth",
+    custom_llm_provider: str,
+) -> ProviderCredentialSelection | None:
+    """The model whose credentials ``model_less_provider_credentials`` returns, alongside those credentials."""
     if llm_router is None:
         return None
     team_deployments: Final = _team_provider_deployments(llm_router, user_api_key_dict, custom_llm_provider)
     if not team_deployments:
-        return _accessible_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
+        return _accessible_provider_selection(llm_router, user_api_key_dict, custom_llm_provider)
     team_deployment: Final = await _model_less_pick(
         team_deployments, custom_llm_provider, llm_router, user_api_key_dict
     )
-    return None if team_deployment is None else team_deployment.credentials
+    if team_deployment is None:
+        return None
+    return ProviderCredentialSelection(
+        team_deployment.deployment_id, team_deployment.public_model_name, team_deployment.credentials
+    )
 
 
 async def team_deployment_as_the_caller_reaches_it(
@@ -935,6 +957,26 @@ def _provider_credentials(
     return MappingProxyType({key: value for key, value in credentials.items() if key != "model"})
 
 
+def _selector_model_name(selector: str, deployment: "Deployment") -> str:
+    if selector == deployment.model_info.id or "*" not in deployment.model_name:
+        return deployment.model_name
+    return selector
+
+
+def _provider_selection(
+    registry: "RouterRegistry", model_id: str, team_id: str | None, custom_llm_provider: str
+) -> ProviderCredentialSelection | None:
+    credentials: Final = _provider_credentials(registry, model_id, team_id, custom_llm_provider)
+    if credentials is None:
+        return None
+    deployment: Final = registry.credentials(model_id, form="deployment", team_id=team_id)
+    if deployment is None:
+        return None
+    return ProviderCredentialSelection(
+        deployment.model_info.id or model_id, _selector_model_name(model_id, deployment), credentials
+    )
+
+
 def _team_provider_deployments(
     llm_router: "Router",
     user_api_key_dict: "UserAPIKeyAuth",
@@ -997,11 +1039,11 @@ def _team_provider_deployments(
     )
 
 
-def _accessible_provider_credentials(
+def _accessible_provider_selection(
     llm_router: "Router",
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
-) -> Mapping[str, object] | None:
+) -> ProviderCredentialSelection | None:
     from litellm.proxy._types import SpecialModelNames
     from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
     from litellm.proxy.auth.model_checks import get_complete_model_list
@@ -1043,9 +1085,9 @@ def _accessible_provider_credentials(
     )
     return next(
         (
-            credentials
+            selection
             for model_id in dict.fromkeys(itertools.chain(granted_models, deployments_granted_by_wildcard))
-            if (credentials := _provider_credentials(registry, model_id, team_id, custom_llm_provider)) is not None
+            if (selection := _provider_selection(registry, model_id, team_id, custom_llm_provider)) is not None
         ),
         None,
     )
@@ -1108,12 +1150,24 @@ async def apply_team_provider_credentials(
     ``forward_llm_provider_auth_headers``) replaces the deployment's, and the
     request's ``api_base`` replaces the deployment's only alongside that key.
     """
-    credentials: Final = await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
-    if credentials is None:
+    apply_provider_credential_selection(
+        data=data,
+        selection=await model_less_provider_selection(llm_router, user_api_key_dict, custom_llm_provider),
+        keep_request_buckets=keep_request_buckets,
+    )
+
+
+def apply_provider_credential_selection(
+    data: dict,  # mutable-ok: same in-place merge contract as apply_team_provider_credentials
+    selection: ProviderCredentialSelection | None,
+    *,
+    keep_request_buckets: bool = False,
+) -> None:
+    if selection is None:
         return
     prepare_data_with_credentials(
         data=data,
-        credentials={**credentials, **explicit_request_credentials(data)},
+        credentials={**selection.credentials, **explicit_request_credentials(data)},
         keep_request_buckets=keep_request_buckets,
     )
 
@@ -1447,7 +1501,7 @@ class FileCreationParams:
     target_model_names: list[str] = field(default_factory=list)
     model: str | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Normalize and validate parameters after initialization."""
         if self.target_model_names is None:
             self.target_model_names = []
@@ -1456,8 +1510,14 @@ class FileCreationParams:
         if not self.target_storage:
             self.target_storage = "default"
 
-        # Strip whitespace from model names
-        self.target_model_names = [name.strip() for name in self.target_model_names if name.strip()]
+        if isinstance(self.model, str):
+            self.model = self.model.strip() or None
+        else:
+            self.model = None
+
+        # Strip whitespace and deduplicate model names while preserving order
+        stripped_targets: Final = tuple(name.strip() for name in self.target_model_names)
+        self.target_model_names = list(dict.fromkeys(name for name in stripped_targets if name))
 
 
 async def extract_file_creation_params(
@@ -1674,7 +1734,14 @@ async def authorize_managed_resource_id(
     )
 
 
-def _extract_model_param(request: "Request", request_body: dict) -> str | None:
+def _non_empty_trimmed_str(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped: Final = value.strip()
+    return stripped or None
+
+
+def _extract_model_param(request: "Request", request_body: Mapping[str, object]) -> str | None:
     """
     Extract model parameter from request.
 
@@ -1683,7 +1750,11 @@ def _extract_model_param(request: "Request", request_body: dict) -> str | None:
     2. Query parameter (?model=)
     3. Header (x-litellm-model)
     """
-    return request_body.get("model") or request.query_params.get("model") or request.headers.get("x-litellm-model")
+    return (
+        _non_empty_trimmed_str(request_body.get("model"))
+        or _non_empty_trimmed_str(request.query_params.get("model"))
+        or _non_empty_trimmed_str(request.headers.get("x-litellm-model"))
+    )
 
 
 # ============================================================================
