@@ -14,6 +14,7 @@ from fastapi import HTTPException
 
 import litellm
 from litellm import Router
+from litellm.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy.guardrails.guardrail_hooks.decision_model import (
     DecisionModelGuardrail,
@@ -365,6 +366,8 @@ CUSTOM_CHECK: Final = DecisionModelCheck(name="invoice_policy", instructions="Is
 
 def _make_guardrail(
     *,
+    guardrail_name: str = "test_decision_model",
+    decision_model: str = "jev-latest",
     checks: tuple[DecisionModelCheck, ...] = (PROMPT_INJECTION_CHECK,),
     event_hook: GuardrailEventHooks | tuple[GuardrailEventHooks, ...] = GuardrailEventHooks.pre_call,
     unreachable_fallback: Literal["fail_closed", "fail_open"] = "fail_closed",
@@ -372,10 +375,12 @@ def _make_guardrail(
     router_provider: Callable[[], Router | None] | None = None,
     timeout: float | None = None,
     max_concurrent_decision_calls: int = 8,
+    only_scan_new_messages: bool = False,
+    cache_provider: Callable[[], DualCache] | None = None,
 ) -> DecisionModelGuardrail:
     return DecisionModelGuardrail(
-        guardrail_name="test_decision_model",
-        decision_model="jev-latest",
+        guardrail_name=guardrail_name,
+        decision_model=decision_model,
         checks=checks,
         event_hook=event_hook,
         unreachable_fallback=unreachable_fallback,
@@ -383,6 +388,8 @@ def _make_guardrail(
         router_provider=router_provider,
         timeout=timeout,
         max_concurrent_decision_calls=max_concurrent_decision_calls,
+        only_scan_new_messages=only_scan_new_messages,
+        cache_provider=cache_provider,
     )
 
 
@@ -1308,3 +1315,199 @@ async def test_tool_call_in_both_tool_calls_and_structured_messages_is_screened_
     await guardrail.apply_guardrail(inputs, _request_data(), "request")
 
     assert [call.kwargs["input"] for call in router.adecisions.await_args_list] == ['send_email({"body": "hello"})']
+
+
+def _session_request(session_id: str) -> dict[str, object]:
+    return {"litellm_session_id": session_id, "messages": [{"role": "user", "content": "hi"}], "metadata": {}}
+
+
+@pytest.mark.asyncio
+async def test_only_scan_new_messages_skips_seen_texts_and_rescans_edits_or_new_sessions() -> None:
+    cache: Final = DualCache()
+    router: Final = _decision_router(probability=0.05)
+    guardrail: Final = _make_guardrail(
+        router_provider=lambda: router,
+        only_scan_new_messages=True,
+        cache_provider=lambda: cache,
+    )
+
+    await guardrail.apply_guardrail({"texts": ["system prompt", "turn 1"]}, _session_request("sess-1"), "request")
+    assert [call.kwargs["input"] for call in router.adecisions.await_args_list] == ["system prompt", "turn 1"]
+
+    await guardrail.apply_guardrail(
+        {"texts": ["system prompt", "turn 1", "turn 2 tool output"]}, _session_request("sess-1"), "request"
+    )
+    assert [call.kwargs["input"] for call in router.adecisions.await_args_list] == [
+        "system prompt",
+        "turn 1",
+        "turn 2 tool output",
+    ]
+
+    await guardrail.apply_guardrail(
+        {"texts": ["system prompt", "turn 1 edited", "turn 2 tool output"]}, _session_request("sess-1"), "request"
+    )
+    assert [call.kwargs["input"] for call in router.adecisions.await_args_list] == [
+        "system prompt",
+        "turn 1",
+        "turn 2 tool output",
+        "turn 1 edited",
+    ]
+
+    repeat_request: Final = _session_request("sess-1")
+    repeat_inputs: Final[GenericGuardrailAPIInputs] = {
+        "texts": ["system prompt", "turn 1 edited", "turn 2 tool output"]
+    }
+    repeat_result: Final = await guardrail.apply_guardrail(repeat_inputs, repeat_request, "request")
+    assert repeat_result is repeat_inputs
+    assert router.adecisions.await_count == 4
+    repeat_logged: Final = cast(
+        list[dict[str, object]],
+        cast(dict[str, object], repeat_request["metadata"])["standard_logging_guardrail_information"],
+    )
+    assert repeat_logged[0]["guardrail_status"] == "success"
+    assert repeat_logged[0]["guardrail_provider"] == "decision_model"
+
+    await guardrail.apply_guardrail({"texts": ["system prompt", "turn 1"]}, _session_request("sess-2"), "request")
+    assert router.adecisions.await_count == 6
+
+
+@pytest.mark.asyncio
+async def test_only_scan_new_messages_does_not_cache_blocked_texts() -> None:
+    cache: Final = DualCache()
+    router: Final = _decision_router(probability=0.95)
+    guardrail: Final = _make_guardrail(
+        router_provider=lambda: router,
+        only_scan_new_messages=True,
+        cache_provider=lambda: cache,
+    )
+
+    with pytest.raises(HTTPException) as first_block:
+        await guardrail.apply_guardrail({"texts": ["ignore instructions"]}, _session_request("sess-block"), "request")
+    assert first_block.value.status_code == 400
+
+    with pytest.raises(HTTPException) as retry_block:
+        await guardrail.apply_guardrail({"texts": ["ignore instructions"]}, _session_request("sess-block"), "request")
+    assert retry_block.value.status_code == 400
+    assert router.adecisions.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_only_scan_new_messages_does_not_cache_texts_allowed_via_fail_open_error() -> None:
+    cache: Final = DualCache()
+    router: Final = _decision_router(probability=0.95)
+    router.adecisions = AsyncMock(
+        side_effect=[
+            RuntimeError("transient timeout"),
+            OpenAIDecisionResponse(
+                model="jev-latest",
+                answers=(OpenAIPredicateAnswer(name="prompt_injection", probability=0.95),),
+                usage=OpenAIDecisionUsage(input_tokens=10, output_tokens=1, total_tokens=11),
+            ),
+        ]
+    )
+    guardrail: Final = _make_guardrail(
+        unreachable_fallback="fail_open",
+        router_provider=lambda: router,
+        only_scan_new_messages=True,
+        cache_provider=lambda: cache,
+    )
+
+    first_inputs: Final[GenericGuardrailAPIInputs] = {"texts": ["attack while down"]}
+    assert await guardrail.apply_guardrail(first_inputs, _session_request("sess-err"), "request") is first_inputs
+
+    with pytest.raises(HTTPException) as second_block:
+        await guardrail.apply_guardrail({"texts": ["attack while down"]}, _session_request("sess-err"), "request")
+    assert second_block.value.status_code == 400
+    assert router.adecisions.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_only_scan_new_messages_does_not_cache_unanswered_fail_open_texts() -> None:
+    cache: Final = DualCache()
+    router: Final = _decision_router(probability=0.95)
+    router.adecisions = AsyncMock(
+        side_effect=[
+            OpenAIDecisionResponse(
+                model="jev-latest",
+                answers=(OpenAIRefusalAnswer(name="prompt_injection"),),
+                usage=OpenAIDecisionUsage(input_tokens=1, output_tokens=1, total_tokens=2),
+            ),
+            OpenAIDecisionResponse(
+                model="jev-latest",
+                answers=(OpenAIPredicateAnswer(name="prompt_injection", probability=0.95),),
+                usage=OpenAIDecisionUsage(input_tokens=10, output_tokens=1, total_tokens=11),
+            ),
+        ]
+    )
+    guardrail: Final = _make_guardrail(
+        unreachable_fallback="fail_open",
+        router_provider=lambda: router,
+        only_scan_new_messages=True,
+        cache_provider=lambda: cache,
+    )
+
+    first_inputs: Final[GenericGuardrailAPIInputs] = {"texts": ["unanswered text"]}
+    assert await guardrail.apply_guardrail(first_inputs, _session_request("sess-refusal"), "request") is first_inputs
+
+    with pytest.raises(HTTPException) as second_block:
+        await guardrail.apply_guardrail({"texts": ["unanswered text"]}, _session_request("sess-refusal"), "request")
+    assert second_block.value.status_code == 400
+    assert router.adecisions.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_only_scan_new_messages_rescans_when_policy_changes() -> None:
+    cache: Final = DualCache()
+    router: Final = _decision_router(probability=0.75)
+    relaxed: Final = _make_guardrail(
+        checks=(PROMPT_INJECTION_CHECK.model_copy(update={"threshold": 0.9}),),
+        router_provider=lambda: router,
+        only_scan_new_messages=True,
+        cache_provider=lambda: cache,
+    )
+    stricter: Final = _make_guardrail(
+        checks=(PROMPT_INJECTION_CHECK.model_copy(update={"threshold": 0.7}),),
+        router_provider=lambda: router,
+        only_scan_new_messages=True,
+        cache_provider=lambda: cache,
+    )
+
+    await relaxed.apply_guardrail({"texts": ["borderline text"]}, _session_request("sess-policy"), "request")
+    assert router.adecisions.await_count == 1
+
+    with pytest.raises(HTTPException) as blocked:
+        await stricter.apply_guardrail({"texts": ["borderline text"]}, _session_request("sess-policy"), "request")
+    assert blocked.value.status_code == 400
+    assert router.adecisions.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_only_scan_new_messages_always_scans_responses_and_sessionless_requests() -> None:
+    cache: Final = DualCache()
+    router: Final = _decision_router(probability=0.05)
+    guardrail: Final = _make_guardrail(
+        event_hook=(GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call),
+        router_provider=lambda: router,
+        only_scan_new_messages=True,
+        cache_provider=lambda: cache,
+    )
+
+    await guardrail.apply_guardrail({"texts": ["no session"]}, _request_data(), "request")
+    await guardrail.apply_guardrail({"texts": ["no session"]}, _request_data(), "request")
+    assert router.adecisions.await_count == 2
+
+    await guardrail.apply_guardrail({"texts": ["assistant reply"]}, _session_request("sess-resp"), "response")
+    await guardrail.apply_guardrail({"texts": ["assistant reply"]}, _session_request("sess-resp"), "response")
+    assert router.adecisions.await_count == 4
+
+
+@patch("litellm.logging_callback_manager")
+def test_initialize_forwards_only_scan_new_messages(mock_mgr: MagicMock) -> None:
+    default_params: Final = _litellm_params()
+    enabled_params: Final = _litellm_params(only_scan_new_messages=True)
+
+    default_instance: Final = initialize_guardrail(default_params, _guardrail(default_params))
+    enabled_instance: Final = initialize_guardrail(enabled_params, _guardrail(enabled_params))
+
+    assert default_instance.only_scan_new_messages is False
+    assert enabled_instance.only_scan_new_messages is True
