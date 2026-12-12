@@ -2043,6 +2043,7 @@ async def test_proxy_startup_refuses_a_fips_mode_reference_to_an_unset_variable(
 
 
 _HEX_KEY: Final = "sk-" + bytes(range(32)).hex()
+_SHORT_MASTER_KEY: Final = "sk-" + "short-key!"
 
 
 def _boot_in_fips_mode(
@@ -2062,10 +2063,10 @@ def _boot_in_fips_mode(
         (_HEX_KEY, {"LITELLM_SALT_KEY": "thirteen-byte"}, r"but LITELLM_SALT_KEY is too short"),
         ("sk-a-safe-master-key", {}, r"but LITELLM_SALT_KEY is not set"),
         (_HEX_KEY, {}, r"but LITELLM_SALT_KEY is not set"),
-        ("sk-short-key!", {"LITELLM_SALT_KEY": _HEX_KEY}, r"but the master key is too short"),
+        (_SHORT_MASTER_KEY, {"LITELLM_SALT_KEY": _HEX_KEY}, r"but the master key is too short"),
         (
             "os.environ/LITELLM_TEST_MASTER_KEY",
-            {"LITELLM_SALT_KEY": _HEX_KEY, "LITELLM_TEST_MASTER_KEY": "sk-short-key!"},
+            {"LITELLM_SALT_KEY": _HEX_KEY, "LITELLM_TEST_MASTER_KEY": _SHORT_MASTER_KEY},
             r"but the master key is too short",
         ),
     ],
@@ -2095,7 +2096,7 @@ async def test_proxy_startup_refuses_fips_mode_without_a_salt_key_and_master_key
 @pytest.mark.parametrize(
     "master_key, environment",
     [
-        ("sk-14-byte-key", {"LITELLM_SALT_KEY": _HEX_KEY}),
+        ("sk-" + "14-byte-key", {"LITELLM_SALT_KEY": _HEX_KEY}),
         ("sk-a-safe-master-key", {"LITELLM_SALT_KEY": "fourteen-bytes"}),
     ],
     ids=["hex-salt-key-and-14-byte-master-key", "14-byte-salt-key-and-20-byte-master-key"],

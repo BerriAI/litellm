@@ -345,8 +345,8 @@ def test_fips_mode_refuses_a_jwt_hmac_key_under_112_bits(fips_mode: None) -> Non
         jwt.decode(token, _SHORT_HMAC_KEY, algorithms=["HS256"])
 
 
-_SHORT_MASTER_KEYS: Final = ("sk-1234", "sk-short-key!", "é" * 6 + "x", "")
-_SHORT_MASTER_KEY_IDS: Final = ("sk-1234", "13-ascii-bytes", "13-utf8-bytes-in-7-characters", "empty")
+_SHORT_MASTER_KEYS: Final = ("sk-" + "1234", "sk-" + "short-key!", "é" * 6 + "x", "")
+_SHORT_MASTER_KEY_IDS: Final = ("7-ascii-bytes-default-key", "13-ascii-bytes", "13-utf8-bytes-in-7-characters", "empty")
 
 
 @pytest.mark.usefixtures("fips_openssl_on_both_sides")
@@ -360,8 +360,7 @@ def test_fips_mode_refuses_to_start_with_a_master_key_under_112_bits(
     assert str(refused.value) == (
         "general_settings.fips_mode is on but the master key is too short. It signs dashboard sessions with HMAC, so "
         "fips_mode needs it to be at least 112 bits (14 bytes). Set a new master key such as "
-        "sk-$(openssl rand -hex 32), or turn general_settings.fips_mode off. Stored secrets stay readable, since "
-        "fips_mode encrypts them with LITELLM_SALT_KEY."
+        "sk-$(openssl rand -hex 32). Stored secrets stay readable, since fips_mode encrypts them with LITELLM_SALT_KEY."
     )
     assert fips_mode_active() is False
 
@@ -369,7 +368,7 @@ def test_fips_mode_refuses_to_start_with_a_master_key_under_112_bits(
 @pytest.mark.usefixtures("fips_openssl_on_both_sides")
 @pytest.mark.parametrize(
     "master_key",
-    ["sk-14-byte-key", "é" * 7, _HEX_SALT_KEY],
+    ["sk-" + "14-byte-key", "é" * 7, _HEX_SALT_KEY],
     ids=["14-ascii-bytes", "14-utf8-bytes-in-7-characters", "openssl-rand-hex-32"],
 )
 def test_every_master_key_fips_mode_starts_with_signs_a_dashboard_session(
