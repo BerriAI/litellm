@@ -9,7 +9,7 @@ description: >-
   source as before.
 
   The restored `rust-bridge-dist` directory holds the editable litellm wheel, the
-  litellm-proxy gateway wheel, and `litellm/rust_bridge/_native.abi3.so`.
+  litellm-proxy gateway wheel, and `litellm/rust_bridge/_rust.abi3.so`.
 
 inputs:
   stale-cost-map:

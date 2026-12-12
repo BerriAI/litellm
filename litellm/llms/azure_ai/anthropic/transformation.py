@@ -94,7 +94,7 @@ class AzureAnthropicConfig(AnthropicConfig):
         # Convert dict to GenericLiteLLMParams if needed
         if isinstance(litellm_params, dict):
             # Ensure api_key is included if provided
-            if api_key and "api_key" not in litellm_params:
+            if api_key and not litellm_params.get("api_key"):
                 litellm_params = {**litellm_params, "api_key": api_key}
             litellm_params_obj = GenericLiteLLMParams(**litellm_params)
         else:
@@ -108,7 +108,9 @@ class AzureAnthropicConfig(AnthropicConfig):
             raise promotion_error
 
         # Use Azure authentication logic
-        headers = BaseAzureLLM.base_validate_azure_environment(headers=headers, litellm_params=litellm_params_obj)
+        headers = BaseAzureLLM.base_validate_azure_environment(
+            headers=headers, litellm_params=litellm_params_obj, prefer_deployment_entra=True
+        )
 
         # Get tools and other anthropic-specific setup
         tools: Final = optional_params.get("tools")

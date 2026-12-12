@@ -15,6 +15,7 @@ import httpx
 from pydantic import ConfigDict, Field, JsonValue, StrictInt, TypeAdapter, ValidationError
 
 import litellm
+from litellm._internal_context import unsent_transform
 from litellm.caching.dual_cache import DualCache
 from litellm.exceptions import AuthenticationError, ServiceUnavailableError
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
@@ -721,22 +722,24 @@ def prepare_native_baseline_body(request: Mapping[str, object], model: str) -> M
             tools=_MESSAGES.validate_python(owned.get("tools") or []),
         )
         drop_paths: Final = TypeAdapter(tuple[str, ...]).validate_python(owned.get("additional_drop_params") or ())
+        drop_params: Final = owned.get("drop_params") is True
         options: Final = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
             {**owned, "system": system},
             model=resolved_model,
             custom_llm_provider="anthropic",
-            drop_params=owned.get("drop_params") is True,
+            drop_params=drop_params,
             additional_drop_params=drop_paths,
         )
         filtered: Final = reduce(delete_nested_value, drop_paths, dict(options))
         config: Final = _BaselineAnthropicMessagesConfig()
-        body: Final = config.transform_anthropic_messages_request(
-            model=resolved_model,
-            messages=strip_provider_specific_fields_from_anthropic_messages(messages),
-            anthropic_messages_optional_request_params=filtered,
-            litellm_params=GenericLiteLLMParams(),
-            headers=config.finalize_messages_headers({}, dict(filtered), list(messages)),  # pyright: ignore[reportUnknownMemberType]  # the shared helper takes and returns bare dicts
-        )
+        with unsent_transform():
+            body: Final = config.transform_anthropic_messages_request(
+                model=resolved_model,
+                messages=strip_provider_specific_fields_from_anthropic_messages(messages),
+                anthropic_messages_optional_request_params=filtered,
+                litellm_params=GenericLiteLLMParams(drop_params=drop_params),
+                headers=config.finalize_messages_headers({}, dict(filtered), list(messages)),  # pyright: ignore[reportUnknownMemberType]  # the shared helper takes and returns bare dicts
+            )
         return MappingProxyType(_JSON_OBJECT.validate_python(body))
     except Exception:  # noqa: BLE001  # an unsupported hypothetical request is unavailable, never an inference failure
         return None

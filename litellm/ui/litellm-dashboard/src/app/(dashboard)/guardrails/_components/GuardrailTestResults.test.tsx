@@ -54,4 +54,17 @@ describe("GuardrailTestResults", () => {
     // Verify output text is visible again
     expect(screen.getByText("This is a very long response text that should be collapsible")).toBeInTheDocument();
   });
+
+  it("should say the input passed when the guardrail returned no text", () => {
+    render(
+      <GuardrailTestResults
+        results={[{ guardrailName: "image-guardrail", response_text: "", latency: 250 }]}
+        errors={null}
+      />,
+    );
+
+    expect(screen.getByText("Passed. The guardrail returned no text.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Output Text")).not.toBeInTheDocument();
+  });
 });

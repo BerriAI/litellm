@@ -129,7 +129,7 @@ async fn publishes_received(server: &RedisDeployment) -> u64 {
         .sum()
 }
 
-// main published through redis-py's pub/sub client, which the breaker does not wrap, so an
+// Python published through redis-py's pub/sub client, which the breaker does not wrap, so an
 // invalidation went out the moment Redis was back instead of waiting out the recovery timeout
 #[rstest]
 #[tokio::test]
@@ -151,8 +151,8 @@ async fn an_open_breaker_neither_refuses_nor_counts_a_publish(
         Duration::from_millis(300),
         Some(breaker.clone()),
     );
-    breaker.failed(Failure::Hard, Instant::now());
-    breaker.failed(Failure::Hard, Instant::now());
+    breaker.record_failure(Failure::Hard, Instant::now());
+    breaker.record_failure(Failure::Hard, Instant::now());
 
     let alone = client.publish(CHANNEL, &[b"payload".to_vec()]).await;
     let pipelined = client

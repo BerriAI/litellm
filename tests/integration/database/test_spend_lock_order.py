@@ -32,6 +32,9 @@ _CHARGES: Final = DBSpendUpdateTransactions(
     tag_list_transactions={"tag": 1.0},
     agent_list_transactions={},
     model_access_group_list_transactions={"group": 1.0},
+    customer_org_list_transactions=None,
+    customer_team_list_transactions=None,
+    customer_member_list_transactions=None,
 )
 _SEED: Final = (
     "INSERT INTO \"LiteLLM_BudgetTable\" (budget_id, created_by, updated_by) VALUES ('budget', 't', 't')",
@@ -81,15 +84,18 @@ async def ledger(database: str) -> AsyncIterator[Prisma]:
         await client.disconnect()
 
 
-async def _apply_charges(client: Prisma) -> None:
+async def _apply_charges(client: Prisma, updates: DBSpendUpdateTransactions = _CHARGES) -> None:
     async with client.tx() as transaction:
-        await DBSpendUpdateWriter().apply_accounting_entities(client, None, transaction, _CHARGES)
+        await DBSpendUpdateWriter().apply_accounting_entities(client, None, transaction, updates)
 
 
-async def _ledger_waits_for_a_lock(url: str) -> None:
+async def _ledger_waits_for_a_lock(url: str, blocker: int) -> None:
     with psycopg.connect(url, autocommit=True) as observer:
         for _ in range(200):
-            if observer.execute("SELECT 1 FROM pg_locks WHERE NOT granted").fetchone():
+            if observer.execute(
+                "SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                (blocker,),
+            ).fetchone():
                 return
             await asyncio.sleep(0.05)
     raise AssertionError("the ledger never waited on the other writer")
@@ -155,10 +161,49 @@ async def test_charges_wait_for_a_concurrent_writer_instead_of_deadlocking(
         writer.execute("SET lock_timeout = '10s'")
         first(writer)
         charges: Final = asyncio.create_task(_apply_charges(ledger))
-        await _ledger_waits_for_a_lock(database)
+        await _ledger_waits_for_a_lock(database, writer.info.backend_pid)
         await asyncio.to_thread(rest, writer)
         writer.commit()
     await asyncio.wait_for(charges, timeout=20)
+
+    assert _spend(database) == (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_deleting_a_customer_organization_does_not_deadlock_with_accounting(database: str, ledger: Prisma) -> None:
+    with psycopg.connect(database) as seed:
+        seed.execute(
+            'INSERT INTO "LiteLLM_CustomerOrganizationTable" (customer_org_id, created_by, updated_by) '
+            "VALUES (%s, %s, %s)",
+            ("customer", "t", "t"),
+        )
+        seed.execute(
+            'INSERT INTO "LiteLLM_AppTable" (app_id, alias, created_by, updated_by) VALUES (%s, %s, %s, %s)',
+            ("app", "app", "t", "t"),
+        )
+        seed.execute(
+            'INSERT INTO "LiteLLM_AppCustomerOrgTable" (app_id, customer_org_id) VALUES (%s, %s)',
+            ("app", "customer"),
+        )
+    charges: Final[DBSpendUpdateTransactions] = {
+        **_CHARGES,
+        "customer_org_list_transactions": {"customer": 1.0},
+        "app_customer_org_list_transactions": {"app:customer": 1.0},
+    }
+    async with asyncio.TaskGroup() as tasks:
+        with psycopg.connect(database) as deleting:
+            deleting.execute(
+                'SELECT 1 FROM "LiteLLM_CustomerOrganizationTable" WHERE customer_org_id = %s FOR UPDATE',
+                ("customer",),
+            )
+            _ = tasks.create_task(_apply_charges(ledger, charges))
+            await _ledger_waits_for_a_lock(database, deleting.info.backend_pid)
+            deleted: Final = await asyncio.to_thread(
+                deleting.execute,
+                'DELETE FROM "LiteLLM_CustomerOrganizationTable" WHERE customer_org_id = %s',
+                ("customer",),
+            )
+            assert deleted.rowcount == 1
 
     assert _spend(database) == (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 
@@ -186,7 +231,7 @@ async def test_a_model_rename_waits_for_a_roster_change_instead_of_deadlocking(d
         _roster_first(writer)
         writer.execute("SELECT 1 FROM \"LiteLLM_UserTable\" WHERE user_id = 'user' FOR UPDATE")
         rename: Final = asyncio.create_task(_rename(ledger))
-        await _ledger_waits_for_a_lock(database)
+        await _ledger_waits_for_a_lock(database, writer.info.backend_pid)
         await asyncio.to_thread(_roster_rest, writer)
         writer.commit()
     await asyncio.wait_for(rename, timeout=20)

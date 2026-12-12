@@ -39,6 +39,8 @@ _service_target: Final[ContextVar[str | None]] = ContextVar("service_target", de
 
 _mirrored_call: Final[ContextVar[bool]] = ContextVar("mirrored_call", default=False)
 
+_unsent_transform: Final[ContextVar[bool]] = ContextVar("unsent_transform", default=False)
+
 _resent_on: Final[ContextVar[Callable[[Exception], bool] | None]] = ContextVar("resent_on", default=None)
 
 _nested_tool_call_failure: Final[ContextVar[bool]] = ContextVar("nested_tool_call_failure", default=False)
@@ -152,6 +154,20 @@ def in_mirrored_call() -> bool:
 
 
 @contextmanager
+def unsent_transform() -> Generator[None]:
+    """A request transform whose messages are never sent, so a drop it makes in them is not reported."""
+    token: Final = _unsent_transform.set(True)
+    try:
+        yield
+    finally:
+        _restore(_unsent_transform, token)
+
+
+def in_unsent_transform() -> bool:
+    return _unsent_transform.get()
+
+
+@contextmanager
 def resent_on(rejection: Callable[[Exception], bool]) -> Generator[None]:
     """An attempt its caller sends again when it fails with ``rejection``. That failure is not the request's
     outcome, so it is neither logged as the request's failure nor retried, and its budget reservation and rate-limit
@@ -190,6 +206,15 @@ def set_request_parent_otel_span(span: Span) -> None:
 
 def current_request_parent_otel_span() -> Span | None:
     return _request_parent_otel_span.get()
+
+
+@contextmanager
+def without_request_parent_otel_span() -> Generator[None]:
+    token: Final = _request_parent_otel_span.set(None)
+    try:
+        yield
+    finally:
+        _restore(_request_parent_otel_span, token)
 
 
 @contextmanager

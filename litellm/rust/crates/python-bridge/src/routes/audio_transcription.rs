@@ -5,7 +5,7 @@ use litellm_inference_transcription::{
 use pyo3::prelude::*;
 use serde_json::{Map, Value};
 
-use super::NativeCall;
+use super::RustCall;
 
 use crate::{
     errors::route_error_to_pyerr,
@@ -42,8 +42,8 @@ async fn execute(
 }
 
 #[pyfunction]
-pub(crate) fn transcription(py: Python<'_>, call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
-    let arguments = call.resolved()?;
+pub(crate) fn transcription(py: Python<'_>, call: RustCall<'_>) -> PyResult<Py<PyAny>> {
+    let arguments = call.effective_args()?;
     let audio: Value =
         litellm_host_python::from_py_argument(&required_field(&arguments, "audio")?)?;
     let options = value_route_options(&arguments)?;
@@ -61,9 +61,9 @@ pub(crate) fn transcription(py: Python<'_>, call: NativeCall<'_>) -> PyResult<Py
 #[pyfunction]
 pub(crate) fn atranscription<'py>(
     py: Python<'py>,
-    call: NativeCall<'py>,
+    call: RustCall<'py>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let arguments = call.resolved()?;
+    let arguments = call.effective_args()?;
     let audio: Value =
         litellm_host_python::from_py_argument(&required_field(&arguments, "audio")?)?;
     let options = value_route_options(&arguments)?;

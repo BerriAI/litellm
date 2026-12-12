@@ -9,6 +9,7 @@ gate, and the backward-compatibility guarantees that let legacy XSalsa20-Poly130
 import _hashlib
 import base64
 import hmac
+import os
 import re
 from collections.abc import Callable
 from traceback import walk_tb
@@ -29,6 +30,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value,
     encrypt_value_helper,
 )
+from litellm.proxy.common_utils.fips import enforce_fips_mode
 
 
 def _use_aes(monkeypatch):
@@ -442,3 +444,46 @@ def test_fips_mode_refuses_to_encrypt_on_an_openssl_without_a_fips_provider(monk
     monkeypatch.setattr(encrypt_decrypt_utils, "_fips_at_rest_key", lambda signing_key: key)
     with pytest.raises(ValueError, match="OpenSSL could not run AES-256-GCM"):
         encrypt_value_helper("sk-secret-value")
+
+
+def _kbkdf_key(label: bytes, context: bytes) -> bytes:
+    fixed_input: Final = (1).to_bytes(4, "big") + label + b"\x00" + context + (256).to_bytes(4, "big")
+    return hmac.digest(_FIPS_SALT_KEY.encode(), fixed_input, "sha256")
+
+
+def _sealed_bearer_token(token: str, prefix: str) -> bytes:
+    encoded: Final = token.removeprefix(prefix)
+    return base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+
+
+@_needs_shared_openssl
+@pytest.mark.usefixtures("fips_mode")
+@pytest.mark.parametrize("value", ["session", "", "ключ-🔑" * 50])
+def test_fips_mode_seals_bearer_tokens_under_a_kbkdf_key_for_their_kind_with_a_nonce_from_openssl(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    monkeypatch.setattr(os, "urandom", bytes)
+    first: Final = encrypt_bearer_token(value, prefix="kind_a_")
+    second: Final = encrypt_bearer_token(value, prefix="kind_a_")
+    sealed: Final = _sealed_bearer_token(first, "kind_a_")
+    key: Final = _kbkdf_key(b"litellm-bearer-token:aes-256-gcm:", b"kind_a_")
+    assert AESGCM(key).decrypt(sealed[:12], sealed[12:], None).decode() == value
+    assert sealed[:12] not in (bytes(12), _sealed_bearer_token(second, "kind_a_")[:12])
+    assert decrypt_bearer_token(first, prefix="kind_a_") == value
+    assert decrypt_bearer_token("kind_b_" + first.removeprefix("kind_a_"), prefix="kind_b_") is None
+
+
+@_needs_shared_openssl
+def test_bearer_tokens_open_only_under_the_fips_mode_setting_that_minted_them(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    standard: Final = encrypt_bearer_token("session", prefix="kind_a_")
+    request.getfixturevalue("fips_mode")
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    fips: Final = encrypt_bearer_token("session", prefix="kind_a_")
+    assert decrypt_bearer_token(standard, prefix="kind_a_") is None
+    enforce_fips_mode({})
+    assert decrypt_bearer_token(fips, prefix="kind_a_") is None
+    assert decrypt_bearer_token(standard, prefix="kind_a_") == "session"

@@ -31,19 +31,12 @@ use pyo3::{
 };
 
 use crate::execution::{run_async_value, run_sync_value};
-use crate::redis::{
-    client::NativeRedisClient,
-    events::{EventLoop, RedisCall, ReportContext},
-};
+use crate::redis::{client::PyRedisClient, events::RedisCall};
 
 /// The labels `RedisCache` reports for this operation, in the caller's context so its
 /// `service_target` reaches the service event, dispatched on the loop the caller runs on.
 fn call(py: Python<'_>, call_type: &'static str) -> PyResult<RedisCall> {
-    Ok(RedisCall {
-        context: ReportContext::of_caller(py)?,
-        event_loop: EventLoop::running(py),
-        call_type,
-    })
+    RedisCall::caller(py, Some(call_type))
 }
 
 pub(crate) fn targeted_call(
@@ -65,7 +58,7 @@ pub(crate) fn relabel(tag: &CallTag, call_type: &'static str) -> CallTag {
         Some(call) => RedisCall {
             context: call.context.clone(),
             event_loop: call.event_loop.clone(),
-            call_type,
+            call_type: Some(call_type),
         }
         .tag(),
         None => Arc::clone(tag),
@@ -128,7 +121,7 @@ fn python_clock(clock: Py<PyAny>) -> Clock {
     })
 }
 
-fn remote(client: &NativeRedisClient) -> Remote {
+fn remote(client: &PyRedisClient) -> Remote {
     Remote {
         client: client.client.clone(),
         default_ttl: client.default_ttl,
@@ -139,13 +132,13 @@ type Resolve = Pin<Box<dyn Future<Output = PyResult<Py<PyAny>>> + Send>>;
 
 /// A Redis call declared on a request's batch. `resolve` flushes that batch if it has not gone
 /// out and answers the call, once.
-#[pyclass(frozen, name = "NativePending")]
-pub(crate) struct NativePending {
+#[pyclass(frozen, name = "RustPending")]
+pub(crate) struct RustPending {
     resolve: Mutex<Option<Resolve>>,
     call_type: &'static str,
 }
 
-impl NativePending {
+impl RustPending {
     pub(crate) fn new<T, E: 'static>(
         call_type: &'static str,
         error: fn(E) -> PyErr,
@@ -166,7 +159,7 @@ impl NativePending {
 }
 
 #[pymethods]
-impl NativePending {
+impl RustPending {
     fn resolve<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let resolve = self
             .resolve
@@ -179,13 +172,13 @@ impl NativePending {
 }
 
 pyo3::create_exception!(
-    _native,
-    NativeRedisStoreError,
+    _rust,
+    RedisStoreError,
     pyo3::exceptions::PyException,
     "A native Redis store operation failed. Args are (kind, message), kind spelled as litellm-redis-store's ErrorKind."
 );
 
-/// What every native store raises, its kind telling a caller which failures it may drop.
+/// What every Rust store raises, its kind telling a caller which failures it may drop.
 fn kind_error(error: Error) -> PyErr {
     store_error(&error)
 }
@@ -193,21 +186,21 @@ fn kind_error(error: Error) -> PyErr {
 /// [`kind_error`] for an error the caller keeps.
 pub(crate) fn store_error(error: &Error) -> PyErr {
     let kind: &'static str = error.kind().into();
-    NativeRedisStoreError::new_err((kind, litellm_error::Report::new(error).to_string()))
+    RedisStoreError::new_err((kind, litellm_error::Report::new(error).to_string()))
 }
 
-/// A store op declared on the batch the caller's `NativeSend` picked, answered as `reply` shapes it.
+/// A store op declared on the batch the caller's `RustSend` picked, answered as `reply` shapes it.
 fn pending<T, R>(
     call_type: &'static str,
     error: fn(Error) -> PyErr,
     declared: Pending<T>,
     reply: fn(T) -> R,
-) -> NativePending
+) -> RustPending
 where
     T: Send + 'static,
     R: for<'a> IntoPyObject<'a> + Send + 'static,
 {
-    NativePending::new(call_type, error, async move { declared.await.map(reply) })
+    RustPending::new(call_type, error, async move { declared.await.map(reply) })
 }
 
 /// A Python `int` or `float` across the bridge, keeping which one it is.

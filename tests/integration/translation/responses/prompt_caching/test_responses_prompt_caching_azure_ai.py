@@ -108,7 +108,7 @@ CLAUDE_HAIKU_5_5_CACHE_HIT_TEST_CASE: Final = replace(
             "output_tokens": 175,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 75, "text_tokens": 100},
             "total_tokens": 1052,
-            "cost": None,
+            "cost": 9.662999999999999e-05,
         },
         "provider_specific_fields": {
             "citations": None,
@@ -192,7 +192,7 @@ CLAUDE_FABLE_5_1_CACHE_HIT_TEST_CASE: Final = replace(
             "output_tokens": 119,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 0, "text_tokens": 119},
             "total_tokens": 996,
-            "cost": None,
+            "cost": 0.00620825,
         },
         "provider_specific_fields": {"citations": None, "thinking_blocks": None},
     },

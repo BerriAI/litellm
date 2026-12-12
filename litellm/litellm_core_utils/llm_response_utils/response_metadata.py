@@ -8,10 +8,18 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import LITELLM_DETAILED_TIMING
-from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs, process_response_headers
+from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
+    get_litellm_metadata_from_kwargs,
+    process_response_headers,
+    stamp_litellm_bill_on_usage,
+)
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.logging_utils import LiteLLMLoggingObject
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
+    CallTypes,
     EmbeddingResponse,
     HiddenParams,
     ModelResponse,
@@ -159,6 +167,15 @@ def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject
     return _origin(called)
 
 
+def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> None:
+    if (
+        isinstance(result, CustomStreamWrapper)
+        and cache_hit is not True
+        and result.hidden_params.get("response_cost") is None
+    ):
+        result.defer_response_cost_to_stream_end()
+
+
 class ResponseMetadata:
     """
     Handles setting and managing `_hidden_params`, `response_time_ms`, and `litellm_overhead_time_ms` for LiteLLM responses
@@ -187,6 +204,7 @@ class ResponseMetadata:
         otherwise price the cached response as a fresh call.
         """
 
+        _defer_fresh_stream_cost(self.result, cache_hit)
         ## ADD OTHER HIDDEN PARAMS
         model_info: Final = kwargs.get("model_info", {}) or {}
         model_id: Final = model_info.get("id", None)
@@ -297,6 +315,34 @@ class ResponseMetadata:
             self.result._hidden_params = self._hidden_params
 
 
+_RESPONSES_CALL_TYPES: Final = frozenset(
+    call_type.value
+    for call_type in (
+        CallTypes.responses,
+        CallTypes.aresponses,
+        CallTypes.compact_responses,
+        CallTypes.acompact_responses,
+        CallTypes.get_responses,
+        CallTypes.aget_responses,
+        CallTypes.cancel_responses,
+        CallTypes.acancel_responses,
+    )
+)
+
+
+def _stamp_responses_usage_cost(result: object) -> None:
+    """A non-streaming Responses body carries in ``usage.cost`` the bill its response-cost header reports, the way
+    the streamed terminal event does."""
+    if not isinstance(result, ResponsesAPIResponse) or UPSTREAM_USAGE_COST in result.hidden_params:
+        return
+    usage: Final = result.usage
+    bill: Final[object] = result.hidden_params.get("response_cost")
+    if not isinstance(usage, ResponseAPIUsage) or isinstance(bill, bool) or not isinstance(bill, (int, float)):
+        return
+    if bill > 0 or isinstance(usage.cost, (int, float)):
+        stamp_litellm_bill_on_usage(result, usage, float(bill))
+
+
 def update_response_metadata(
     result: object,
     logging_obj: LiteLLMLoggingObject,
@@ -332,6 +378,8 @@ def update_response_metadata(
     metadata.set_timing_metrics(start_time, end_time, logging_obj, include_overhead)
     metadata.set_hidden_params(logging_obj, model, kwargs, cache_hit=cache_hit)
     metadata.apply()
+    if logging_obj.stream is not True and logging_obj.call_type in _RESPONSES_CALL_TYPES:
+        _stamp_responses_usage_cost(result)
     if logging_obj.stream is True:
         # the response assembled from the chunks never inherits the stream wrapper's
         # ``_hidden_params``, so the logging payload reads the timing from the logging object

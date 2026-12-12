@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from litellm.proxy.deps.database import get_database
 from litellm.proxy.health_endpoints._health_endpoints import router
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     InFlightRequestsMiddleware,
@@ -30,6 +31,7 @@ def _reset():
 def client():
     app = FastAPI()
     app.include_router(router)
+    app.dependency_overrides[get_database] = lambda: None
     app.add_middleware(InFlightRequestsMiddleware)
     return TestClient(app)
 

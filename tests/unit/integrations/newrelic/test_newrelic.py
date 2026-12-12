@@ -736,6 +736,20 @@ class TestExplicitNoneValues:
         # No request messages, but response message should still be extracted
         assert any(m.get("is_response") for m in messages)
 
+    def test_a_logged_message_that_is_not_a_mapping_is_skipped_and_the_rest_keep_their_order(self):
+        logged: Final = make_slo(
+            messages=["redacted", {"role": "system", "content": "be brief"}, None, {"role": "user", "content": "Hi"}]
+        )
+
+        messages: Final = self.logger._extract_all_messages(
+            make_kwargs(), make_response(), response_model="gpt-4", vendor="openai", standard_logging_object=logged
+        )
+
+        assert [(m["role"], m["sequence"], m.get("content")) for m in messages if not m.get("is_response")] == [
+            ("system", 0, "be brief"),
+            ("user", 1, "Hi"),
+        ]
+
     def test_extract_messages_choices_none(self):
         kwargs = make_kwargs(messages=[{"role": "user", "content": "Hi"}])
         response = make_response()

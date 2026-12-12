@@ -847,3 +847,60 @@ def test_stream_event_dict_reads_still_miss_absent_keys():
     assert "sequence_number" not in event
     with pytest.raises(KeyError):
         event["sequence_number"]
+
+
+@pytest.mark.parametrize(
+    ("name", "module_name", "attribute"),
+    (
+        ("AssistantEventHandler", "openai.lib.streaming._assistants", "AssistantEventHandler"),
+        ("AssistantStreamManager", "openai.lib.streaming._assistants", "AssistantStreamManager"),
+        ("AsyncAssistantEventHandler", "openai.lib.streaming._assistants", "AsyncAssistantEventHandler"),
+        ("AsyncAssistantStreamManager", "openai.lib.streaming._assistants", "AsyncAssistantStreamManager"),
+        ("Assistant", "openai.types.beta.assistant", "Assistant"),
+        ("AssistantToolParam", "openai.types.beta.assistant_tool_param", "AssistantToolParam"),
+        ("OpenAICreateThreadParamsMessage", "openai.types.beta.thread_create_params", "Message"),
+        ("OpenAIMessage", "openai.types.beta.threads.message", "Message"),
+        ("MessageContent", "openai.types.beta.threads.message_content", "MessageContent"),
+        ("Run", "openai.types.beta.threads.run", "Run"),
+    ),
+)
+def test_assistants_sdk_types_stay_importable_from_openai_types(name: str, module_name: str, attribute: str) -> None:
+    from importlib import import_module
+
+    from litellm.types.llms import openai as openai_types
+
+    assert getattr(openai_types, name) is getattr(import_module(module_name), attribute)
+
+
+def test_unknown_openai_types_attribute_raises_attribute_error() -> None:
+    from litellm.types.llms import openai as openai_types
+
+    with pytest.raises(AttributeError, match="not_an_openai_type"):
+        getattr(openai_types, "not_an_openai_type")
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    (
+        "litellm",
+        "litellm.assistants.main",
+        "litellm.assistants.utils",
+        "litellm.llms.azure.assistants",
+        "litellm.llms.azure.files.handler",
+        "litellm.llms.azure.responses.transformation",
+        "litellm.llms.openai.openai",
+        "litellm.llms.openai.responses.transformation",
+    ),
+)
+def test_assistants_sdk_types_stay_importable_from_modules_that_re_exported_them(module_name: str) -> None:
+    from importlib import import_module
+
+    from openai.types.beta.assistant import Assistant
+    from openai.types.beta.threads.message import Message
+    from openai.types.beta.threads.run import Run
+
+    module = import_module(module_name)
+
+    assert module.Assistant is Assistant
+    assert module.OpenAIMessage is Message
+    assert module.Run is Run

@@ -1,9 +1,12 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { VectorStore } from "./types";
 import VectorStoreSelector from "./VectorStoreSelector";
 
 const mockVectorStoreListCall = vi.fn();
+
+vi.mock("@/contexts/ControlPlaneContext", () => ({ useControlPlane: vi.fn(() => null) }));
 
 vi.mock("../networking", () => ({
   vectorStoreListCall: (...args: unknown[]) => mockVectorStoreListCall(...args),
@@ -116,6 +119,14 @@ describe("VectorStoreSelector", () => {
     mockVectorStoreListCall.mockResolvedValue({
       data: mockVectorStores,
     });
+  });
+
+  it("shows an unavailable selector without requesting vector stores in control-plane mode", () => {
+    vi.mocked(useControlPlane).mockReturnValueOnce({} as NonNullable<ReturnType<typeof useControlPlane>>);
+    renderComponent();
+    expect(getSelectElement()).toHaveAttribute("data-disabled", "true");
+    expect(screen.getByText("This action isn't available through the control plane yet.")).toBeVisible();
+    expect(mockVectorStoreListCall).not.toHaveBeenCalled();
   });
 
   describe("Rendering", () => {

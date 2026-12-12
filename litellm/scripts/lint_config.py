@@ -261,9 +261,14 @@ def _model_info_findings(
     yield from _type_findings(RouterModelInfo, model_info, info_path)
     for key, value in model_info.items():
         seen: Final = types.get(key, frozenset())
-        if not seen or not seen <= {int, float} or value is None:
-            continue
         if isinstance(value, str) and value.startswith(_ENV_PREFIX):
+            continue
+        if seen == {bool} and key not in RouterModelInfo.model_fields:
+            if not isinstance(value, bool):
+                shown = "null, remove the key to leave it unset" if value is None else repr(value)
+                yield Finding("warning", (*info_path, key), f"unexpected value: expected true or false, got {shown}")
+            continue
+        if not seen or not seen <= {int, float} or value is None:
             continue
         number: Final = _number(value, parse_text=key in RouterModelInfo.model_fields)
         if number is None:
