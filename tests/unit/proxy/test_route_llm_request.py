@@ -1704,9 +1704,30 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
         ),
         (
             "avideo_edit",
-            {"extra_body": ["x"]},
+            {"extra_body": '{"custom_llm_provider": "openai"}'},
             "extra_body",
-            "/videos/edits: Invalid type for 'extra_body': expected an object, but got an array instead.",
+            "/videos/edits: Invalid type for 'extra_body': expected an object, but got a string instead.",
+        ),
+        (
+            "acompletion",
+            {
+                "messages": [{"role": "user", "content": "Hello"}],
+                "tools": [{"type": {}, "function": {"name": "f", "parameters": {"type": "object"}}}],
+            },
+            "tools[0].type",
+            "/chat/completions: Invalid type for 'tools[0].type': expected a string, but got an object instead.",
+        ),
+        (
+            "aresponses",
+            {"input": "Hello", "tools": [{"type": "web_search"}, {"type": ["function"], "name": "f"}]},
+            "tools[1].type",
+            "/responses: Invalid type for 'tools[1].type': expected a string, but got an array instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 16, "tools": [None]},
+            "tools[0]",
+            "anthropic_messages: Invalid type for 'tools[0]': expected an object, but got null instead.",
         ),
     ],
 )
@@ -1739,16 +1760,35 @@ def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
         ("acompletion", {"user_config": {"model_list": []}}),
         ("aembedding", {"extra_body": {"input_type": "query"}}),
         ("acompletion", {"extra_body": None}),
-        ("avideo_create_character", {"extra_body": '{"custom_llm_provider": "openai"}'}),
-        ("avideo_edit", {"extra_body": '{"custom_llm_provider": "openai"}'}),
-        ("avideo_extension", {"extra_body": '{"custom_llm_provider": "openai"}'}),
-        ("avideo_generation", {"extra_body": '{"seed": 7}'}),
-        ("aimage_edit", {"extra_body": '{"quality": "high"}'}),
-        ("atranscription", {"extra_body": '{"prompt": "Hello"}'}),
+        ("acompletion", {"tools": None}),
+        ("acompletion", {"tools": [{"type": "function", "function": {"name": "f"}}]}),
+        ("acompletion", {"tools": [{"function": {"name": "f"}}]}),
+        ("aresponses", {"input": "Hello", "tools": [{"type": "web_search"}, {"type": "function", "name": "f"}]}),
+        ("anthropic_messages", {"messages": [], "max_tokens": 16, "tools": [{"name": "f", "input_schema": {}}]}),
     ],
 )
 def test_well_typed_or_unchecked_body_passes_the_type_check(route_type: str, data: dict[str, object]) -> None:
     assert raise_if_body_param_mistyped(route_type, {"model": "gpt-4o", **data}) is None
+
+
+@pytest.mark.parametrize(
+    ("route_type", "extra_body"),
+    [
+        ("aupload_container_file", '{"purpose": "assistants"}'),
+        ("avideo_generation", '{"seed": 7}'),
+        ("aimage_edit", '{"quality": "high"}'),
+        ("atranscription", '{"prompt": "Hello"}'),
+    ],
+)
+def test_form_body_accepts_extra_body_sent_as_a_form_field(route_type: str, extra_body: str) -> None:
+    assert raise_if_body_param_mistyped(route_type, {"extra_body": extra_body}, form_body=True) is None
+
+
+def test_form_body_still_rejects_a_non_object_user_config() -> None:
+    with pytest.raises(ProxyMistypedBodyParamError) as exc_info:
+        raise_if_body_param_mistyped("aupload_container_file", {"user_config": "x"}, form_body=True)
+
+    assert exc_info.value.param == "user_config"
 
 
 def test_create_interaction_without_input_or_continuation_token_names_input() -> None:

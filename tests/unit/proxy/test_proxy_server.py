@@ -847,6 +847,12 @@ def client_side_credentials_client(
         pytest.param(
             "/v1/chat/completions", {"messages": list(_USER_HI), "extra_body": ["x"]}, "extra_body", id="extra-body"
         ),
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": list(_USER_HI), "tools": [{"type": {}, "function": {"name": "f"}}]},
+            "tools[0].type",
+            id="tool-type",
+        ),
     ],
 )
 def test_mistyped_caller_input_is_a_400_naming_the_field_before_any_provider_call(
@@ -894,6 +900,40 @@ def test_well_shaped_caller_input_reaches_the_provider(
     assert response.status_code == 200, response.text
     assert upstream.called
 
+
+
+def test_container_file_upload_accepts_extra_body_sent_as_a_form_field(
+    client_no_auth: TestClient, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai-key")
+    monkeypatch.setitem(
+        litellm.proxy.proxy_server.app.dependency_overrides,
+        litellm.proxy.proxy_server.user_api_key_auth,
+        lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*/containers/cntr_1/files$").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "cfile_1",
+                    "object": "container.file",
+                    "container_id": "cntr_1",
+                    "bytes": 3,
+                    "created_at": 1,
+                    "path": "/mnt/data/a.txt",
+                    "source": "user",
+                },
+            )
+        )
+        response: Final = client_no_auth.post(
+            "/v1/containers/cntr_1/files",
+            files={"file": ("a.txt", b"abc", "text/plain")},
+            data={"extra_body": '{"purpose": "assistants"}'},
+        )
+
+    assert response.status_code == 200, response.text
+    assert upstream.called
 
 def test_get_settings_request_timeout(client_no_auth):
     """

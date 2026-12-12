@@ -183,7 +183,9 @@ from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_bod
 from litellm.proxy.common_utils.http_parsing_utils import (
     get_client_requested_model,
     get_tags_from_request_body,
+    is_form_content_type,
     resolve_inference_model,
+    safe_get_request_headers,
 )
 from litellm.proxy.common_utils.openai_error_payload import (
     LITELLM_CALL_ID_HEADER,
@@ -3876,7 +3878,11 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         self.data["litellm_logging_obj"] = logging_obj
-        raise_if_body_param_mistyped(route_type, _REQUEST_FIELDS.validate_python(self.data))
+        raise_if_body_param_mistyped(
+            route_type,
+            _REQUEST_FIELDS.validate_python(self.data),
+            form_body=is_form_content_type(safe_get_request_headers(request).get("content-type", "")),
+        )
 
         # Merge model-level guardrails before pre_call_hook so DB/UI-configured
         # guardrails actually execute on pre_call. Without this, guardrails set

@@ -363,9 +363,11 @@ class BodyParamShape:
     description: str
     null_allowed: bool = True
     items: "BodyParamShape | None" = None
+    fields: "Mapping[str, BodyParamShape]" = MappingProxyType({})
 
 
 _OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object")
+_STRING: Final = BodyParamShape(accepted=(str,), description="a string")
 _ITEM_OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object", null_allowed=False)
 _ARRAY_OF_OBJECTS: Final = BodyParamShape(accepted=(list,), description="an array", items=_ITEM_OBJECT)
 _REQUIRED_ARRAY_OF_OBJECTS: Final = BodyParamShape(
@@ -375,37 +377,29 @@ _REQUIRED_ARRAY_OF_OBJECTS: Final = BodyParamShape(
 _RESPONSES_INPUT: Final = BodyParamShape(
     accepted=(str, list, Mapping), description="a string or an array", items=_ITEM_OBJECT
 )
-_OBJECT_OR_JSON_FORM_FIELD: Final = BodyParamShape(accepted=(Mapping, str), description="an object")
+_TOOLS: Final = BodyParamShape(
+    accepted=(list,),
+    description="an array",
+    items=BodyParamShape(
+        accepted=(Mapping,),
+        description="an object",
+        null_allowed=False,
+        fields=MappingProxyType({"type": _STRING}),
+    ),
+)
 
 _EVERY_ROUTE_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
     {"user_config": _OBJECT, "extra_body": _OBJECT}
 )
-
-_MULTIPART_ROUTE_TYPES: Final = frozenset(
-    {
-        "acreate_skill",
-        "adecisions",
-        "aextraction",
-        "aimage_edit",
-        "aocr",
-        "asystemone",
-        "atranscription",
-        "avideo_create_character",
-        "avideo_edit",
-        "avideo_extension",
-        "avideo_generation",
-    }
-)
-_MULTIPART_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
-    {"extra_body": _OBJECT_OR_JSON_FORM_FIELD}
+_FORM_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
+    {"extra_body": BodyParamShape(accepted=(Mapping, str), description="an object")}
 )
 
 BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
     {
-        "acompletion": MappingProxyType({"messages": _ARRAY_OF_OBJECTS}),
-        "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY_OF_OBJECTS}),
-        "aresponses": MappingProxyType({"input": _RESPONSES_INPUT}),
-        **{route_type: _MULTIPART_BODY_PARAM_SHAPES for route_type in _MULTIPART_ROUTE_TYPES},
+        "acompletion": MappingProxyType({"messages": _ARRAY_OF_OBJECTS, "tools": _TOOLS}),
+        "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY_OF_OBJECTS, "tools": _TOOLS}),
+        "aresponses": MappingProxyType({"input": _RESPONSES_INPUT, "tools": _TOOLS}),
     }
 )
 
@@ -461,10 +455,31 @@ def _first_mistyped_item(param: str, value: object, item_shape: BodyParamShape |
     if item_shape is None or not isinstance(value, list):
         return None
     return next(
-        (
-            _MistypedBodyParam(param=f"{param}[{index}]", expected=item_shape.description, received=item)
-            for index, item in enumerate(_BODY_ITEMS.validate_python(value))
-            if not _fits(item, item_shape)
+        filter(
+            None,
+            (
+                _mistyped_body_param(f"{param}[{index}]", item, item_shape)
+                for index, item in enumerate(_BODY_ITEMS.validate_python(value))
+            ),
+        ),
+        None,
+    )
+
+
+def _first_mistyped_field(
+    param: str, value: object, field_shapes: Mapping[str, BodyParamShape]
+) -> _MistypedBodyParam | None:
+    if not isinstance(value, Mapping):
+        return None
+    fields: Final = JSON_OBJECT_ADAPTER.validate_python(value)
+    return next(
+        filter(
+            None,
+            (
+                _mistyped_body_param(f"{param}.{field}", fields[field], shape)
+                for field, shape in field_shapes.items()
+                if field in fields
+            ),
         ),
         None,
     )
@@ -473,12 +488,16 @@ def _first_mistyped_item(param: str, value: object, item_shape: BodyParamShape |
 def _mistyped_body_param(param: str, value: object, shape: BodyParamShape) -> _MistypedBodyParam | None:
     if not _fits(value, shape):
         return _MistypedBodyParam(param=param, expected=shape.description, received=value)
-    return _first_mistyped_item(param, value, shape.items)
+    return _first_mistyped_item(param, value, shape.items) or _first_mistyped_field(param, value, shape.fields)
 
 
-def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object]) -> None:
+def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object], *, form_body: bool = False) -> None:
     shapes: Final = MappingProxyType(
-        {**_EVERY_ROUTE_BODY_PARAM_SHAPES, **BODY_PARAM_SHAPES_BY_ROUTE.get(route_type, MappingProxyType({}))}
+        {
+            **_EVERY_ROUTE_BODY_PARAM_SHAPES,
+            **BODY_PARAM_SHAPES_BY_ROUTE.get(route_type, MappingProxyType({})),
+            **(_FORM_BODY_PARAM_SHAPES if form_body else MappingProxyType({})),
+        }
     )
     mistyped: Final = next(
         filter(
