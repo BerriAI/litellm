@@ -4,7 +4,7 @@ customer's config the way the proxy does and scripts the service at the HTTP bou
 """
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from functools import reduce
@@ -26,7 +26,15 @@ from litellm.proxy.guardrails.guardrail_endpoints import get_provider_specific_p
 from litellm.proxy.guardrails.guardrail_hooks.realmlabs.realmlabs import RealmLabsGuardrail
 from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from litellm.proxy.utils import ProxyLogging
-from litellm.types.utils import CallTypesLiteral, Choices, Message, ModelResponse
+from litellm.types.utils import (
+    CallTypesLiteral,
+    Choices,
+    Delta,
+    Message,
+    ModelResponse,
+    ModelResponseStream,
+    StreamingChoices,
+)
 
 CUSTOMER_CONFIG: Final = r"""
 guardrail_name: realmguard
@@ -197,9 +205,16 @@ async def test_guardrail_settings_endpoint_offers_the_realmlabs_form() -> None:
     assert {name: field["type"] for name, field in form.items() if name != "ui_friendly_name"} == {
         "api_base": "string",
         "api_key": "string",
-        "additional_provider_specific_params": "dict",
+        "additional_provider_specific_params": "object",
         "unreachable_fallback": "select",
         "fail_on_error": "boolean",
+        "optional_params": "nested",
+    }
+    assert {name: field["type"] for name, field in form["optional_params"]["fields"].items()} == {
+        "streaming_transform_mode": "select",
+        "streaming_buffer_until_moderated": "boolean",
+        "streaming_end_of_stream_only": "boolean",
+        "streaming_sampling_rate": "number",
     }
 
 
@@ -256,6 +271,74 @@ litellm_params:
     }
 
 
+CONFIG_WITHOUT_APP_SETTINGS: Final = """
+guardrail_name: realmguard
+litellm_params:
+  guardrail: realmlabs
+  mode: [pre_call, post_call]
+  api_base: https://realmguard.realmlabs.ai/api/integrations/v1/litellm
+"""
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(CONFIG_WITHOUT_APP_SETTINGS, id="no_app_settings"),
+        pytest.param(
+            CONFIG_WITHOUT_APP_SETTINGS + "  additional_provider_specific_params: {app_id: " + APP_ID + "}\n",
+            id="old_app_id_key",
+        ),
+    ],
+)
+async def test_config_that_names_no_app_refuses_the_request_without_asking_the_service(config: str) -> None:
+    service: Final = _RealmLabsService()
+    _customer_guardrail(service.respond, config)
+
+    with pytest.raises(GuardrailRaisedException, match=r"^Guardrail 'realmguard' has no realm_app_id for this request"):
+        await CHAT.pre_call(CHAT.request("Is invoice 8841 paid?"))
+
+    assert service.checks == ()
+
+
+async def test_app_the_client_names_in_a_forwarded_header_is_enough_to_ask_the_service() -> None:
+    service: Final = _RealmLabsService()
+    _customer_guardrail(service.respond, CONFIG_WITHOUT_APP_SETTINGS + "  extra_headers: [x-realm-appid]\n")
+
+    await CHAT.pre_call(CHAT.request("Is invoice 8841 paid?"))
+
+    [check] = service.checks
+    assert check["request_headers"] == {"x-realm-appid": APP_ID, "x-request-id": "[present]"}
+
+
+@pytest.mark.parametrize(
+    ("config", "extra_body", "asked_for"),
+    [
+        pytest.param(CONFIG_WITHOUT_APP_SETTINGS, {"realm_app_id": APP_ID}, {"realm_app_id": APP_ID}, id="caller_app"),
+        pytest.param(CUSTOMER_CONFIG, None, None, id="null_extra_body"),
+    ],
+)
+async def test_request_level_settings_reach_the_service(
+    monkeypatch: pytest.MonkeyPatch,
+    config: str,
+    extra_body: Mapping[str, object] | None,
+    asked_for: Mapping[str, object] | None,
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    service: Final = _RealmLabsService()
+    _customer_guardrail(service.respond, config)
+
+    await CHAT.pre_call(
+        {**CHAT.request("Is invoice 8841 paid?"), "guardrails": [{"realmguard": {"extra_body": extra_body}}]}
+    )
+
+    [check] = service.checks
+    expected: Final = asked_for or {
+        "realm_app_id": APP_ID,
+        "patterns": [{"name": "employee_id", "regex": r"EMP-\d{6}", "action": "redact"}],
+    }
+    assert check["additional_provider_specific_params"] == expected
+
+
 @pytest.mark.parametrize("respond", [_never_answers])
 async def test_failed_check_blocks_the_request(respond: Callable[[httpx.Request], httpx.Response]) -> None:
     _customer_guardrail(respond)
@@ -279,3 +362,48 @@ async def test_reply_reaches_the_client_with_the_text_the_service_answered() -> 
 async def test_prompt_the_service_blocks_never_reaches_the_model() -> None:
     with pytest.raises(GuardrailRaisedException, match=r"^Blocked by policy: forbidden number$"):
         await CHAT.pre_call(CHAT.request("Count on from fifteen, sixteen, seventeen."))
+
+
+async def _streamed_reply(*texts: str) -> AsyncIterator[ModelResponseStream]:
+    for text in texts:
+        yield ModelResponseStream(
+            choices=[StreamingChoices(index=0, delta=Delta(content=text, role="assistant"), finish_reason=None)]
+        )
+    yield ModelResponseStream(
+        choices=[StreamingChoices(index=0, delta=Delta(content="", role="assistant"), finish_reason="stop")]
+    )
+
+
+@pytest.mark.parametrize(
+    "streaming_setting",
+    [
+        pytest.param("  streaming_transform_mode: incremental_diff\n", id="in_litellm_params"),
+        pytest.param("  optional_params:\n    streaming_transform_mode: incremental_diff\n", id="in_optional_params"),
+    ],
+)
+async def test_streamed_reply_reaches_the_client_redacted_when_the_config_asks_for_it(streaming_setting: str) -> None:
+    _customer_guardrail(_RealmLabsService().respond, CUSTOMER_CONFIG + streaming_setting)
+
+    streamed: Final = [
+        chunk
+        async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=_streamed_reply("The receipt was sent to ", "alex@example.com."),
+            user_api_key_dict=CHAT.caller(),
+            request_data=CHAT.request("Where did the receipt go?"),
+        )
+    ]
+
+    chunks: Final = TypeAdapter(list[ModelResponseStream]).validate_python(streamed)
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "The receipt was sent to [email]."
+
+
+async def test_streamed_reply_the_service_blocks_shows_the_client_nothing_when_the_config_buffers() -> None:
+    _customer_guardrail(_RealmLabsService().respond, CUSTOMER_CONFIG + "  streaming_buffer_until_moderated: true\n")
+    stream: Final = ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+        response=_streamed_reply("Counting on: fifteen, sixteen, ", "seventeen."),
+        user_api_key_dict=CHAT.caller(),
+        request_data=CHAT.request("Count on from fifteen."),
+    )
+
+    with pytest.raises(Exception, match="Blocked by policy: forbidden number"):
+        await anext(stream)

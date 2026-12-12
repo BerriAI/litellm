@@ -1,11 +1,45 @@
+from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
+
+from litellm.types.llms.base import LiteLLMBaseModel
 
 from .base import GuardrailConfigModel
 
 
-class RealmLabsGuardrailConfigModel(GuardrailConfigModel):  # pyright: ignore[reportMissingTypeArgument]  # parameterizing adds an optional_params field to the UI form
+class RealmLabsGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    streaming_transform_mode: Literal["block_only", "incremental_diff"] | None = Field(
+        default=None,
+        description=(
+            "How Realm Labs redactions reach a streamed reply. block_only (default when unset) streams the model's "
+            "chunks and only a block ends the stream, so redactions are dropped. incremental_diff withholds the raw "
+            "chunks and streams the redacted text instead, on /v1/chat/completions only."
+        ),
+    )
+    streaming_buffer_until_moderated: bool | None = Field(
+        default=None,
+        description="When True, withhold streamed chunks until the Realm Labs check passes.",
+    )
+    streaming_end_of_stream_only: bool | None = Field(
+        default=None,
+        description=(
+            "If True, check the assembled reply once at end of stream instead of every streaming_sampling_rate chunks."
+        ),
+    )
+    streaming_sampling_rate: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "When streaming_end_of_stream_only is False, check the streamed reply every Nth chunk. Defaults to 5 "
+            "when unset."
+        ),
+    )
+
+
+class RealmLabsGuardrailConfigModel(GuardrailConfigModel[RealmLabsGuardrailConfigModelOptionalParams]):
     """Configuration parameters for the Realm Labs guardrail."""
 
     api_base: str = Field(
@@ -19,8 +53,9 @@ class RealmLabsGuardrailConfigModel(GuardrailConfigModel):  # pyright: ignore[re
         default=None,
         description="API key sent to the Realm Labs service in the x-api-key header.",
     )
-    additional_provider_specific_params: dict[str, object] | None = Field(  # mutable-ok: the UI derives "dict" from it
+    additional_provider_specific_params: Mapping[str, object] | None = Field(
         default=None,
+        json_schema_extra={"ui_type": "object"},
         description=(
             "Values sent to the Realm Labs service with every check, such as realm_app_id (the Realm Labs "
             "application whose policies apply) and patterns."

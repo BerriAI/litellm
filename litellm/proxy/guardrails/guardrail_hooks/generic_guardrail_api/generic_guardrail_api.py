@@ -82,7 +82,7 @@ _HOP_BY_HOP_HEADERS: Final = frozenset(
 )
 
 # Placeholder for headers that exist but are not on the allowlist (we don't expose their value).
-_HEADER_PRESENT_PLACEHOLDER: Final = "[present]"
+HEADER_PRESENT_PLACEHOLDER: Final = "[present]"
 
 _AFTER_CONNECT_FAILURES: Final = (
     httpx.ReadTimeout,
@@ -176,7 +176,7 @@ def _sanitize_inbound_headers(
             except Exception:
                 continue
         else:
-            sanitized[key] = _HEADER_PRESENT_PLACEHOLDER
+            sanitized[key] = HEADER_PRESENT_PLACEHOLDER
 
     return sanitized or None
 
