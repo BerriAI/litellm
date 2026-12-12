@@ -691,6 +691,27 @@ async def test_fleet_model_rechecks_after_a_lost_create_reply_and_repairs_region
 
 
 @pytest.mark.asyncio
+async def test_define_fleet_model_rejects_existing_id_without_retiring_targets(services: Services) -> None:
+    await asyncio.to_thread(migrate, services.url)
+    edge: Final = _RegionalModels()
+    async with _fleet_replica(_fleet_settings(services), edge) as client:
+        saved: Final = await client.put(_MODEL, params={"create_only": "true"}, json=_MODEL_BODY)
+        assert saved.status_code == 200, saved.text
+        await _wait_model(client, saved.json()["revision"], ("applied", "applied"))
+        before: Final = await client.get(f"{_MODEL}/desired")
+        assert before.status_code == 200, before.text
+        duplicate: Final = await client.put(
+            _MODEL, params={"create_only": "true"}, json={**_MODEL_BODY, "model_name": "other", "dataplanes": ["east"]}
+        )
+        assert duplicate.status_code == 409, duplicate.text
+        assert duplicate.json()["type"] == "urn:litellm:error:fleet-model-id-exists"
+        after: Final = await client.get(f"{_MODEL}/desired")
+        assert after.status_code == 200, after.text
+        assert after.json() == before.json()
+        assert set(edge.rows) == {("east.test", "fleet-example"), ("west.test", "fleet-example")}
+
+
+@pytest.mark.asyncio
 async def test_fleet_model_release_keeps_the_deployment_and_delete_removes_the_rest(services: Services) -> None:
     await asyncio.to_thread(migrate, services.url)
     edge: Final = _RegionalModels()

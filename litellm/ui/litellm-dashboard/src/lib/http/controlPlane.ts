@@ -1,6 +1,7 @@
 import type { components } from "./controlPlaneSchema";
 
 type Schema = components["schemas"];
+export type FleetKeyUpdate = Omit<Schema["FleetKeyPut"], "models"> & Partial<Pick<Schema["FleetKeyPut"], "models">>;
 export type ControlPlanePrincipal = Schema["PrincipalResponse"];
 export type ControlPlaneDataplane = Schema["DataplaneResponse"];
 export type ControlPlaneDataplaneInput = Schema["DataplaneSpec"];
@@ -57,6 +58,7 @@ export class ControlPlaneError extends Error {
   constructor(
     public readonly status: number,
     message: string,
+    public readonly problemType?: string,
   ) {
     super(`${status}: ${message}`);
   }
@@ -93,7 +95,8 @@ export function controlPlaneApi(prefix: string, accessToken?: string, onSessionE
       }
       const error: unknown = await response.json().catch(() => null);
       const detail = isRecord(error) && typeof error.detail === "string" ? error.detail : response.statusText;
-      throw new ControlPlaneError(response.status, detail || "Request failed");
+      const problemType = isRecord(error) && typeof error.type === "string" ? error.type : undefined;
+      throw new ControlPlaneError(response.status, detail || "Request failed", problemType);
     }
     return response.status === 204 ? (undefined as T) : response.json();
   }
@@ -105,6 +108,27 @@ export function controlPlaneApi(prefix: string, accessToken?: string, onSessionE
     dataplanes: () => request<Schema["DataplaneListResponse"]>("/dataplanes"),
     health: (id: string) => request<Schema["DataplaneHealthResponse"]>(`/dataplanes/${segment(id)}/health`),
     models: () => request<Schema["FleetModelsResponse"]>("/fleet/models"),
+    managedModels: () => request<Schema["FleetModelSummary"][]>("/fleet/models/managed"),
+    modelDesired: (id: string) => request<Schema["FleetModelDetail"]>(`/fleet/models/${segment(id)}/desired`),
+    modelStatus: (id: string) => request<Schema["FleetModelStatus"]>(`/fleet/models/${segment(id)}/status`),
+    saveModel: (id: string, data: Schema["FleetModelPut"]) =>
+      request<Schema["ManagedFleetModel"]>(`/fleet/models/${segment(id)}`, "PUT", data),
+    defineModel: (id: string, data: Schema["FleetModelPut"]) =>
+      request<Schema["ManagedFleetModel"]>(
+        `/fleet/models/${segment(id)}`,
+        "PUT",
+        data,
+        new URLSearchParams({ create_only: "true" }),
+      ),
+    adoptModel: (data: Schema["FleetModelAdoption"]) =>
+      request<Schema["ManagedFleetModel"]>("/fleet/models/adopt", "POST", data),
+    managedKeys: () => request<Schema["FleetKeySummary"][]>("/fleet/keys"),
+    keyDesired: (id: string) => request<Schema["FleetKeyDetail"]>(`/fleet/keys/${segment(id)}/desired`),
+    keyStatus: (id: string) => request<Schema["FleetKeyStatus"]>(`/fleet/keys/${segment(id)}/status`),
+    saveKey: (id: string, data: FleetKeyUpdate) =>
+      request<Schema["ManagedFleetKey"]>(`/fleet/keys/${segment(id)}`, "PUT", data),
+    adoptKey: (data: Schema["FleetKeyAdoption"]) =>
+      request<Schema["ManagedFleetKey"]>("/fleet/keys/adopt", "POST", data),
     teams: () => request<Schema["FleetTeamsResponse"]>("/fleet/teams"),
     usageSummary: (query?: URLSearchParams) =>
       request<Schema["UsageSummaryResponse"]>("/usage/summary", "GET", undefined, query),

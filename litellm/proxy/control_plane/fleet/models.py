@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from litellm.proxy.control_plane.audit.log import AuditLog
 from litellm.proxy.control_plane.auth.rbac import Principal
-from litellm.proxy.control_plane.common.exceptions import error_body
+from litellm.proxy.control_plane.common.exceptions import ControlPlaneException, error_body
 from litellm.proxy.control_plane.common.fanout import Failure, Fanout
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, RetryPolicy
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
@@ -183,9 +183,15 @@ class FleetModels:
     def build(cls, runtime: RuntimeConfig, client: DataplaneClient, fanout: Fanout, audit: AuditLog) -> "FleetModels":
         return cls(FleetService(ModelKind(), runtime, client, fanout, audit))
 
-    async def put(self, model_id: str, data: FleetModelPut, principal: Principal) -> ManagedFleetModel:
+    async def put(
+        self, model_id: str, data: FleetModelPut, principal: Principal, *, create_only: bool = False
+    ) -> ManagedFleetModel:
         desired: Final = FleetModelConfig.model_validate(data.model_dump(exclude={"dataplanes"}, exclude_unset=True))
         async with self.service.revise(model_id, data.dataplanes, principal, creates=True) as revising:
+            if create_only and revising.linked:
+                raise ControlPlaneException(
+                    error_body("fleet-model-id-exists", "Conflict", 409, "This fleet model ID already exists.")
+                )
             linked: Final = {target.dataplane_id: target for target in revising.linked}
             destinations: Final = tuple(
                 (
