@@ -1748,6 +1748,17 @@ def _routed_attempt_identity(
     )
 
 
+def _final_attempt_identity(
+    litellm_params: Mapping[str, object] | None, deployment_id: str | None
+) -> tuple[str | None, int | None]:
+    client_seen: Final = _client_seen_record(litellm_params)
+    return (
+        _attempt_identity(client_seen)
+        if client_seen is not None
+        else _routed_attempt_identity(litellm_params, deployment_id)
+    )
+
+
 def _billed_earlier_attempts(
     model_call_details: Mapping[str, object],
     litellm_params: Mapping[str, object] | None,
@@ -1765,12 +1776,7 @@ def _billed_earlier_attempts(
     input rate (else the cost map's rate for the record's own ``base_model`` or model, which a
     fallback hop can make a different model). Only the exception class survives on the record, so a
     connect timeout is billed too; any other failure class is not."""
-    client_seen: Final = _client_seen_record(litellm_params)
-    final_identity: Final = (
-        _attempt_identity(client_seen)
-        if client_seen is not None
-        else _routed_attempt_identity(litellm_params, deployment_id)
-    )
+    final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
         _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
         for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity))
@@ -2370,14 +2376,13 @@ def _proxy_only_error_log_fields(
     )
 
 
-def _attribution_to_the_fallback_that_answered_without_an_image(
-    request_data: Mapping[str, object], standard_logging_object: object, client_seen: Mapping[str, object] | None
+def _attribution_to_the_deployment_that_answered(
+    request_data: Mapping[str, object], standard_logging_object: object, answered_id: str | None
 ) -> Mapping[str, object]:
     from litellm.proxy.hooks.proxy_track_cost_callback import deployment_attribution
     from litellm.proxy.proxy_server import llm_router
 
     logged: Final = _as_str_mapping(standard_logging_object)
-    answered_id: Final = None if client_seen is None else _record_deployment_id(client_seen)
     if llm_router is None or answered_id is None:
         return _EMPTY_LIFT
     if not logged or answered_id == logged.get("model_id"):
@@ -2468,11 +2473,15 @@ def _failure_fields_to_lift(
             _logging_obj.cost_allowance_allocation if isinstance(_logging_obj, Logging) else None,
         ),
     )
+    _lifted_cost: Final = None if _usage_to_lift is None else _usage_to_lift[1]
     _attribution: Final = (
-        _attribution_to_the_fallback_that_answered_without_an_image(
-            request_data, _model_call_details.get("standard_logging_object"), _client_seen
+        _attribution_to_the_deployment_that_answered(
+            request_data,
+            _model_call_details.get("standard_logging_object"),
+            _final_attempt_identity(_litellm_params, _deployment_id)[0],
         )
-        if answered_without_an_image
+        if (answered_without_an_image and _client_seen is not None)
+        or (isinstance(_lifted_cost, int | float) and _lifted_cost > 0)
         else _EMPTY_LIFT
     )
     return MappingProxyType({**{key: value for key, value in _entries if value is not None}, **_attribution})

@@ -1510,3 +1510,116 @@ async def test_a_fallback_refusal_the_client_gets_is_logged_on_the_fallback_depl
         seen["standard_logging_object"]["model_group"],
         seen["metadata"]["model_info"]["id"],
     ) == (*logged_deployment, logged_deployment[0])
+
+
+@pytest.mark.parametrize(
+    "routed_model_info, first_logged, expected",
+    [
+        pytest.param(
+            {"id": "dep-answered"},
+            ("dep-timed-out", "haiku-slow"),
+            ("dep-answered", "haiku-main"),
+            id="fallback-answered-then-blocked",
+        ),
+        pytest.param(
+            {"id": "dep-request-scoped", "original_model_id": "dep-answered"},
+            ("dep-request-scoped", "haiku-main"),
+            ("dep-request-scoped", "haiku-main"),
+            id="request-scoped-client-credentials",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_billed_failure_row_is_logged_on_the_deployment_that_answered(
+    proxy_logging, make_user_api_key_auth, monkeypatch, routed_model_info, first_logged, expected
+):
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy import proxy_server
+    from litellm.types.utils import Usage
+
+    recorded: list[dict] = []
+
+    class _RecordingLogger(CustomLogger):
+        async def async_post_call_failure_hook(
+            self, request_data, original_exception, user_api_key_dict, traceback_str=None
+        ):
+            recorded.append(dict(request_data))
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": group,
+                    "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "test-key"},
+                    "model_info": {"id": deployment_id},
+                }
+                for group, deployment_id in (("haiku-slow", "dep-timed-out"), ("haiku-main", "dep-answered"))
+            ]
+        ),
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "dep-answered",
+        {
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 5e-06,
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+        },
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_RecordingLogger()])
+    proxy_logging.alert_types = []
+    logging_obj = Logging(
+        model=first_logged[1],
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="call-billed-failure",
+        function_id="fn-billed-failure",
+    )
+    logging_obj.update_environment_variables(
+        model="anthropic/claude-haiku-5-5",
+        user="",
+        optional_params={},
+        litellm_params=get_litellm_params(metadata={"model_info": routed_model_info, "model_group": "haiku-main"}),
+    )
+    logging_obj.model_call_details.update(
+        {
+            "standard_logging_object": {
+                "id": "call-billed-failure",
+                "status": "failure",
+                "model_id": first_logged[0],
+                "model_group": first_logged[1],
+                "model": "anthropic/claude-haiku-5-5",
+                "custom_llm_provider": "anthropic",
+            },
+            "has_logged_async_failure": True,
+            "has_logged_sync_failure": True,
+            "combined_usage_object": Usage(prompt_tokens=20, completion_tokens=500, total_tokens=520),
+            "response_cost": 0.0004,
+        }
+    )
+
+    await proxy_logging.post_call_failure_hook(
+        request_data={
+            "model": first_logged[1],
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"model_info": {"id": first_logged[0]}, "model_group": first_logged[1]},
+            "litellm_logging_obj": logging_obj,
+        },
+        original_exception=HTTPException(status_code=400, detail="blocked after the provider answered"),
+        user_api_key_dict=make_user_api_key_auth(request_route="/v1/chat/completions"),
+        route="/v1/chat/completions",
+    )
+
+    (seen,) = recorded
+    assert (
+        seen["standard_logging_object"]["model_id"],
+        seen["standard_logging_object"]["model_group"],
+        seen["metadata"]["model_info"]["id"],
+        seen["metadata"]["model_group"],
+    ) == (*expected, *expected)
