@@ -26,7 +26,7 @@ from pydantic import JsonValue, TypeAdapter
 from litellm.litellm_core_utils.prompt_templates.factory import get_dummy_thought_signature
 
 _BACKEND: Final = "gemini-2.5-flash"
-_API_KEY: Final = "synthetic-gemini-key"
+_API_KEY: Final = "<API_KEY>"
 _CONFIG_MODEL: Final = "gemini-recovered-4xx-chaos"
 _FOREIGN_SIGNATURE: Final = base64.b64encode(b"foreign-chaos-thought-signature").decode()
 _PLACEHOLDER: Final = get_dummy_thought_signature()
@@ -355,9 +355,29 @@ async def test_sink_outage_mid_burst_recovers_and_keeps_serving_recovered_4xx(
                     lambda vals: {str(ev["litellm_call_id"]) for ev in vals} == expected_up_ids,
                     30,
                 )
-                seen_up_ids: Final = [str(ev["litellm_call_id"]) for ev in events]
+                sentinel_calls: Final = _calls(4, ("chat", "messages"), lambda index: index % 2 == 0)
+                sentinel_served: Final = await _burst(base_url, key, _CONFIG_MODEL, sentinel_calls)
+                for item in sentinel_served:
+                    _assert_recovered_ok(item)
+                sentinel_ids: Final = {item.headers["x-litellm-call-id"] for item in sentinel_served}
+                await asyncio.to_thread(
+                    eventually,
+                    lambda: {
+                        str(ev["litellm_call_id"])
+                        for ev in _drain_sink_events(recovered_sink, batches)
+                        if ev.get("litellm_call_id") in sentinel_ids
+                    },
+                    lambda ids: ids == sentinel_ids,
+                    30,
+                )
+                post_drain_events: Final = tuple(
+                    ev
+                    for ev in _drain_sink_events(recovered_sink, batches)
+                    if ev.get("litellm_call_id") in expected_up_ids
+                )
+                seen_up_ids: Final = [str(ev["litellm_call_id"]) for ev in post_drain_events]
                 assert len(seen_up_ids) == len(expected_up_ids) == 12, seen_up_ids
-                for ev in events:
+                for ev in post_drain_events:
                     recovered: Final = ev.get("recovered_provider_errors")
                     assert isinstance(recovered, list) and len(recovered) == 1, ev
                     assert recovered[0]["trigger"] == "thought_signature_placeholder"
@@ -388,13 +408,24 @@ async def test_slow_sink_during_concurrent_burst_has_no_deadlock_or_duplicate_up
     gateway: Gateway, tmp_path: Path
 ) -> None:
     calls: Final = _calls(12, ("chat", "messages", "responses"), lambda index: index % 2 == 0)
+    seed_calls: Final = calls[:4]
+    blocked_calls: Final = calls[4:]
     release_sink: Final = threading.Event()
     first_batch_arrived: Final = threading.Event()
+    sink_lock: Final = threading.Lock()
+    sink_state: Final[dict[str, int]] = {"in_flight": 0, "completed": 0}  # mutable-ok: tracks active/finished sink calls
 
     def slow_sink(_: Request) -> Reply:
-        first_batch_arrived.set()
-        assert release_sink.wait(timeout=60), "Slow sink barrier was never released"
-        return Reply()
+        with sink_lock:
+            sink_state["in_flight"] += 1
+        try:
+            first_batch_arrived.set()
+            assert release_sink.wait(timeout=60), "Slow sink barrier was never released"
+            return Reply()
+        finally:
+            with sink_lock:
+                sink_state["in_flight"] -= 1
+                sink_state["completed"] += 1
 
     with wire_server(_recovering_upstream) as upstream, wire_server(slow_sink) as sink:
         config_path: Final = _chaos_config(upstream, tmp_path, with_generic_api=True)
@@ -406,21 +437,36 @@ async def test_slow_sink_during_concurrent_burst_has_no_deadlock_or_duplicate_up
             workers=2,
             client_timeout=60,
         ) as owned:
+            base_url: Final = str(owned.gateway.client.base_url)
+            key: Final = owned.gateway.key
             try:
-                served: Final = await _burst(
-                    str(owned.gateway.client.base_url), owned.gateway.key, _CONFIG_MODEL, calls
-                )
-                assert len(served) == 12
-                for item in served:
+                seed_served: Final = await _burst(base_url, key, _CONFIG_MODEL, seed_calls)
+                assert len(seed_served) == 4
+                for item in seed_served:
                     _assert_recovered_ok(item)
 
                 await asyncio.to_thread(eventually, first_batch_arrived.is_set, lambda flag: flag, 20)
+                with sink_lock:
+                    assert sink_state["in_flight"] > 0, sink_state
+                assert not release_sink.is_set()
+
+                blocked_served: Final = await _burst(base_url, key, _CONFIG_MODEL, blocked_calls)
+                assert len(blocked_served) == 8
+                for item in blocked_served:
+                    _assert_recovered_ok(item)
+                served: Final = (*seed_served, *blocked_served)
             finally:
                 release_sink.set()
 
+            await asyncio.to_thread(
+                eventually,
+                lambda: sink_state["in_flight"],
+                lambda active: active == 0,
+                30,
+            )
             expected_call_ids: Final = {item.headers["x-litellm-call-id"] for item in served}
             batches: Final[list[Request]] = []  # mutable-ok: accumulates drained sink requests
-            events: Final = await asyncio.to_thread(
+            await asyncio.to_thread(
                 eventually,
                 lambda: tuple(
                     ev
@@ -430,9 +476,35 @@ async def test_slow_sink_during_concurrent_burst_has_no_deadlock_or_duplicate_up
                 lambda vals: {str(ev["litellm_call_id"]) for ev in vals} == expected_call_ids,
                 30,
             )
-            delivered_ids: Final = [str(ev["litellm_call_id"]) for ev in events]
+            sentinel_calls: Final = _calls(4, ("chat", "messages"), lambda index: index % 2 == 0)
+            sentinel_served: Final = await _burst(base_url, key, _CONFIG_MODEL, sentinel_calls)
+            for item in sentinel_served:
+                _assert_recovered_ok(item)
+            sentinel_ids: Final = {item.headers["x-litellm-call-id"] for item in sentinel_served}
+            await asyncio.to_thread(
+                eventually,
+                lambda: {
+                    str(ev["litellm_call_id"])
+                    for ev in _drain_sink_events(sink, batches)
+                    if ev.get("litellm_call_id") in sentinel_ids
+                },
+                lambda ids: ids == sentinel_ids,
+                30,
+            )
+            await asyncio.to_thread(
+                eventually,
+                lambda: sink_state["in_flight"],
+                lambda active: active == 0,
+                30,
+            )
+            post_drain_events: Final = tuple(
+                ev
+                for ev in _drain_sink_events(sink, batches)
+                if ev.get("litellm_call_id") in expected_call_ids
+            )
+            delivered_ids: Final = [str(ev["litellm_call_id"]) for ev in post_drain_events]
             assert len(delivered_ids) == len(expected_call_ids) == 12, delivered_ids
-            for ev in events:
+            for ev in post_drain_events:
                 recovered: Final = ev.get("recovered_provider_errors")
                 assert isinstance(recovered, list) and len(recovered) == 1, ev
                 assert recovered[0]["trigger"] == "thought_signature_placeholder"
@@ -476,13 +548,14 @@ async def test_worker_sigkill_mid_burst_keeps_serving_recovered_4xx_and_recovers
                 held_by: Final = MappingProxyType({pid: _open_upstream_connections(pid, wire.url) for pid in workers})
                 assert sum(held_by.values()) == 20, held_by
                 victim_pid, survivor_pid = sorted(workers, key=held_by.__getitem__)
+                assert held_by[victim_pid] > 0 and held_by[survivor_pid] > 0, held_by
                 with owned.replacing_worker(victim_pid) as kill:
                     kill.freeze()
                     await asyncio.to_thread(kill)
                     release.set()
                     served: Final = await burst
                     assert held_by[survivor_pid] >= 10, held_by
-                    assert len(served) == held_by[survivor_pid], (held_by, len(served))
+                    assert len(served) == held_by[survivor_pid] < 20, (held_by, len(served))
                     for item in served:
                         _assert_recovered_ok(item)
             finally:

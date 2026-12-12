@@ -1,14 +1,19 @@
 import base64
 import json
+import re
+import threading
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
+from urllib.parse import urlsplit
 
 import anthropic
 import httpx
 import openai
+import psutil
 import pytest
 import yaml
 from cryptography.hazmat.primitives import serialization
@@ -25,7 +30,8 @@ from litellm.utils import get_prompt_cache_min_tokens
 pytestmark: Final = pytest.mark.shares_worker_state
 
 _BACKEND: Final = "gemini-2.5-flash"
-_API_KEY: Final = "synthetic-gemini-key"
+_API_KEY: Final = "<API_KEY>"
+_STARTED_WORKER: Final = re.compile(r"Started server process \[(\d+)\]")
 _PROJECT: Final = "scripted-project"
 _LOCATION: Final = "us-central1"
 _MODEL_PATH: Final = f"/v1/projects/{_PROJECT}/locations/{_LOCATION}/publishers/google/models/{_BACKEND}"
@@ -1385,8 +1391,16 @@ def test_callback_modes_deliver_recovered_4xx_only_to_success_callback(
     marker: Final = f"mode-{mode}-{uuid.uuid4().hex[:8]}"
     response_id: Final = f"resp-{marker}"
     answer: Final = f"Mode answer {marker}"
+    release_sentinels: Final = threading.Event()
+    sentinel_tag: Final = f"sentinel-fail-{marker}"
 
     def upstream(request: Request) -> Reply:
+        if sentinel_tag.encode() in request.body:
+            assert release_sentinels.wait(timeout=30), "Sentinel barrier was never released"
+            return Reply(
+                status=401,
+                body=b'{"error":{"code":401,"message":"Sentinel failure.","status":"UNAUTHENTICATED"}}',
+            )
         body: Final = _JSON_OBJECT.validate_json(request.body)
         if any(sig != _PLACEHOLDER for sig in _part_signatures(body)):
             return _rejected_signature_reply("Corrupted thought signature.")
@@ -1427,14 +1441,58 @@ def test_callback_modes_deliver_recovered_4xx_only_to_success_callback(
                 assert isinstance(recovered, list) and len(recovered) == 1, event
                 assert recovered[0]["trigger"] == "thought_signature_placeholder"
             else:
-                fail_resp: Final = owned.gateway.request(
-                    "POST",
-                    "/v1/chat/completions",
-                    {"model": "nonexistent-sentinel-model", "messages": [{"role": "user", "content": "sentinel"}]},
+                workers: Final = eventually(
+                    lambda: tuple(int(pid) for pid in _STARTED_WORKER.findall(owned.log.read_text())),
+                    lambda pids: len(pids) == 2,
+                    seconds=30,
                 )
-                assert fail_resp.status_code in (400, 404), fail_resp.text
-                sentinel_call_id: Final = fail_resp.headers.get("x-litellm-call-id")
-                if sentinel_call_id:
+                upstream_port: Final = urlsplit(provider.url).port
+                assert upstream_port is not None
+
+                def open_to_provider(pid: int) -> int:
+                    return sum(
+                        1
+                        for conn in psutil.Process(pid).net_connections(kind="inet")
+                        if conn.raddr and conn.raddr.port == upstream_port
+                    )
+
+                def send_sentinel(idx: int) -> httpx.Response:
+                    with httpx.Client(
+                        base_url=str(owned.gateway.client.base_url),
+                        headers={"Authorization": f"Bearer {owned.gateway.key}"},
+                        timeout=60,
+                        trust_env=False,
+                    ) as client:
+                        return client.post(
+                            "/v1/chat/completions",
+                            json={
+                                "model": model,
+                                "messages": [{"role": "user", "content": f"{sentinel_tag}-{idx}"}],
+                                "cache": {"no-cache": True},
+                            },
+                        )
+
+                with ThreadPoolExecutor(max_workers=12) as pool:
+                    futures: Final = [pool.submit(send_sentinel, idx) for idx in range(12)]
+                    try:
+                        worker_counts: Final = eventually(
+                            lambda: {pid: open_to_provider(pid) for pid in workers},
+                            lambda counts: sum(counts.values()) == 12,
+                            seconds=30,
+                        )
+                        assert all(count > 0 for count in worker_counts.values()), worker_counts
+                    finally:
+                        release_sentinels.set()
+                    sentinel_responses: Final = [fut.result() for fut in futures]
+
+                sentinel_call_ids: Final[list[str]] = []  # mutable-ok: collects sentinel call ids from both workers
+                for fail_resp in sentinel_responses:
+                    assert fail_resp.status_code == 401, fail_resp.text
+                    sentinel_call_id: Final = fail_resp.headers.get("x-litellm-call-id")
+                    assert sentinel_call_id, dict(fail_resp.headers)
+                    sentinel_call_ids.append(sentinel_call_id)
+
+                for sentinel_call_id in sentinel_call_ids:
                     _wait_generic_event(collector, sentinel_call_id)
                 all_events: Final = collector.drain_events()
                 assert all(e.get("litellm_call_id") != call_id for e in all_events), all_events
