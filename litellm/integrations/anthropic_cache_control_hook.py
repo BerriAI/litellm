@@ -40,8 +40,8 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
 )
 from litellm.llms.anthropic.common_utils import (
     is_claude_code_one_shot_subagent_request,
+    rebuilt_server_tool_use_ids,
     supports_anthropic_cache_control,
-    tool_call_is_rebuilt_as_server_tool_use,
 )
 from litellm.types.integrations.anthropic_cache_control_hook import (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
@@ -605,13 +605,12 @@ def _tool_call_carries_cache_breakpoint(tool_call: object, client_tool_call_ids:
 
 
 def _server_tool_call_ids_without_a_kept_result(message: object) -> Iterator[str]:
-    provider_specific_fields: Final = _attribute_or_key(message, "provider_specific_fields")
+    rebuilt_ids: Final = rebuilt_server_tool_use_ids(_attribute_or_key(message, "provider_specific_fields"))
     tool_calls: Final = _as_object_list(_attribute_or_key(message, "tool_calls")) or ()
     return (
         tool_call_id
         for tool_call in tool_calls
-        if (tool_call_id := _server_tool_call_id(tool_call)) is not None
-        and not tool_call_is_rebuilt_as_server_tool_use(tool_call_id, provider_specific_fields)
+        if (tool_call_id := _server_tool_call_id(tool_call)) is not None and tool_call_id not in rebuilt_ids
     )
 
 

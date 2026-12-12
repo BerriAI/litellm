@@ -1335,6 +1335,52 @@ class TestToolResultItemsReachTextsGuardrails:
         assert guardrail.seen_texts == []
         assert result == request
 
+    @pytest.mark.asyncio
+    async def test_resent_code_run_command_and_logs_are_scanned_and_rewritten_in_place(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        plot: Final = {"type": "image", "url": "https://example.com/plot.png"}
+        code_run: Final = {
+            "type": "code_interpreter_call",
+            "id": "srvtoolu_run",
+            "code": "print(SECRET)",
+            "status": "completed",
+            "container_id": "container_1",
+            "outputs": [{"type": "logs", "logs": "SECRET printed"}, plot],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "claude-opus-5-5", "input": [{"role": "user", "content": "Run it"}, copy.deepcopy(code_run)]},
+            guardrail,
+        )
+
+        assert guardrail.seen_texts == [["Run it", "print(SECRET)", "SECRET printed"]]
+        assert result["input"][1] == {
+            **code_run,
+            "code": "print(SECRET) [GUARDRAILED]",
+            "outputs": [{"type": "logs", "logs": "SECRET printed [GUARDRAILED]"}, plot],
+        }
+
+    @pytest.mark.asyncio
+    async def test_skip_tool_message_keeps_a_resent_code_run_out_of_texts(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        guardrail.skip_tool_message_in_guardrail = True
+        code_run: Final = {
+            "type": "code_interpreter_call",
+            "id": "srvtoolu_run",
+            "code": "print(SECRET)",
+            "status": "completed",
+            "container_id": "container_1",
+            "outputs": [{"type": "logs", "logs": "SECRET printed"}],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "claude-opus-5-5", "input": [{"role": "user", "content": "Run it"}, copy.deepcopy(code_run)]},
+            guardrail,
+        )
+
+        assert guardrail.seen_texts == [["Run it"]]
+        assert result["input"][1] == code_run
+
 
 class TestOpenAIResponsesHandlerOutputProcessing:
     """Test output processing functionality"""

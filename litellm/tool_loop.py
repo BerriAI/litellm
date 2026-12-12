@@ -112,14 +112,10 @@ def _function_tool_calls(message: Message) -> tuple[ChatCompletionMessageToolCal
 def _client_tool_calls(
     message: Message, tool_calls: tuple[ChatCompletionMessageToolCall, ...]
 ) -> tuple[ChatCompletionMessageToolCall, ...]:
-    from litellm.llms.anthropic.common_utils import tool_call_is_rebuilt_as_server_tool_use
+    from litellm.llms.anthropic.common_utils import rebuilt_server_tool_use_ids
 
-    provider_specific_fields: Final = getattr(message, "provider_specific_fields", None)
-    return tuple(
-        tool_call
-        for tool_call in tool_calls
-        if not tool_call_is_rebuilt_as_server_tool_use(tool_call.id, provider_specific_fields)
-    )
+    rebuilt_ids: Final = rebuilt_server_tool_use_ids(getattr(message, "provider_specific_fields", None))
+    return tuple(tool_call for tool_call in tool_calls if tool_call.id not in rebuilt_ids)
 
 
 def _refuse_tool_calls_the_choice_excludes(
