@@ -4,9 +4,13 @@
 //! type. Delete this module, and [`super::token`] once the certificate source is gone too, when
 //! the SDK adds one.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime},
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use litellm_credential_refresh::{Policy, Standing};
 use litellm_secret_value::SecretValue;
 use serde::Deserialize;
 use time::{OffsetDateTime, PrimitiveDateTime, macros::format_description};
@@ -19,7 +23,7 @@ use crate::google::{
 
 const CANNOT_REFRESH: &str = "The external account authorized user credentials need refresh_token, token_url, client_id and client_secret to refresh.";
 /// `google.auth._helpers.REFRESH_THRESHOLD`: a token this close to its expiry is not valid.
-const REFRESH_THRESHOLD: time::Duration = time::Duration::seconds(225);
+const VALID: Policy = Policy::before_expiry(Duration::from_secs(225));
 
 /// A workforce identity user's file, as `Credentials.from_info` reads it.
 #[derive(Clone, Default, Deserialize, PartialEq, veil::Redact)]
@@ -96,8 +100,9 @@ pub(crate) fn load(
         }
         _ => None,
     };
+    let now = SystemTime::now();
     let valid_token = info.token.is_some()
-        && expiry.is_none_or(|expiry| OffsetDateTime::now_utc() < expiry - REFRESH_THRESHOLD);
+        && VALID.standing(now, expiry.map(SystemTime::from), now) == Standing::Fresh;
     if refresh.is_none() && !valid_token {
         return Err(unloadable());
     }
@@ -117,7 +122,7 @@ impl ExternalAuthorizedUser {
     /// `sts.Client.refresh_token`: the refresh grant, with HTTP basic client authentication.
     async fn refresh(&self, refresh: &Refresh) -> Result<SecretValue, GoogleLoginFailure> {
         self.held
-            .get_or_fetch(async {
+            .get_or_fetch(|| async {
                 let refresh_token = self
                     .lock_rotated()
                     .clone()

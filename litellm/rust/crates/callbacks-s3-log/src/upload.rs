@@ -237,12 +237,11 @@ impl Uploader {
             .map_err(|error| error.to_string())
     }
 
-    async fn forget_credentials(&self) {
+    fn forget_credentials(&self) {
         let environment = Arc::clone(&self.environment);
         let lookup = move |name: &str| environment(name);
         self.auth
-            .invalidate_credentials(self.settings.auth.clone(), &lookup)
-            .await;
+            .invalidate_credentials(self.settings.auth.clone(), &lookup);
     }
 
     async fn attempt(
@@ -323,7 +322,7 @@ impl Uploader {
                 break attempt;
             };
             if matches!(&attempt, Attempt::Reply(reply) if reply.status == 403) {
-                self.forget_credentials().await;
+                self.forget_credentials();
             }
             let wait = (self.backoff)(attempt_number);
             if in_flush {

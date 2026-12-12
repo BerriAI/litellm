@@ -8,9 +8,10 @@ use std::{
     fmt,
     future::Future,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
+use litellm_credential_refresh::{Expires, Holder, Policy};
 use litellm_env::Lookup;
 use litellm_secret_value::SecretValue;
 use litellm_secrets_types::{
@@ -20,7 +21,6 @@ use litellm_secrets_types::{
 
 use rustify::errors::ClientError as RustifyClientError;
 use serde_json::Value;
-use tokio::sync::Mutex;
 use vaultrs::{
     api,
     api::kv2::requests::SetSecretRequestOptions,
@@ -35,11 +35,19 @@ use crate::{Error, HashicorpVaultConfig, TlsCertAuth, cert_login::CertLoginReque
 pub use raw::{HttpFailure, LoginFailure, RawOperationError};
 
 const CACHE_CAPACITY: u64 = 200;
+/// A login token is used for its whole lease and replaced once the lease ends.
+const LOGIN: Policy = Policy::at_expiry();
 
 #[derive(Clone)]
 struct CachedClient {
     client: Arc<VaultClient>,
-    expires_at: Option<Instant>,
+    expires_at: Option<SystemTime>,
+}
+
+impl Expires for CachedClient {
+    fn expires_at(&self) -> Option<SystemTime> {
+        self.expires_at
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -59,7 +67,7 @@ struct CacheKey {
 pub struct HashicorpVault {
     config: HashicorpVaultConfig,
     cache: SecretCache<CacheKey, SecretValue>,
-    auth_client: Arc<Mutex<Option<CachedClient>>>,
+    auth_client: Holder<(), CachedClient>,
 }
 
 impl fmt::Debug for HashicorpVault {
@@ -92,7 +100,7 @@ impl HashicorpVault {
         Ok(Self {
             config,
             cache,
-            auth_client: Arc::new(Mutex::new(None)),
+            auth_client: Holder::new(LOGIN, 1),
         })
     }
 

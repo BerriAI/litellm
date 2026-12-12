@@ -1,0 +1,6 @@
+- Dev-only crate holding the conformance suite every credential holder runs. Never a dependency outside `[dev-dependencies]`
+- Same shape as `cache-testing`: `check` panics with the violated rule, and an adopter's test is one `#[rstest]` function with a `Case` per `#[values]` entry
+- An adopter drives its real refresh path, such as `AwsAuthService::resolve_credentials`, over the `Script` and the supplied clock, so the suite proves the wiring and not only the shared holder
+- A policy that never goes `Stale` (`Policy::at_expiry`) runs every case except the `Stale*` ones, which panic for it
+- Times are whole seconds, so an adopter that carries an expiry as seconds (a JWT `exp`, a lease duration) loses nothing
+- A new rule for all holders gets a new `Case`, and every adopter's `#[values]` list picks it up

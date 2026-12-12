@@ -22,6 +22,8 @@ pub enum Error {
     OidcHttp(#[source] litellm_http::Error),
     #[error("OIDC provider returned HTTP {0}")]
     OidcStatus(u16),
+    #[error("OIDC provider returned a token that has already expired")]
+    ExpiredOidcToken,
     #[error("OIDC response is invalid")]
     OidcResponse(#[source] litellm_http::Error),
     #[error("OIDC file path must be absolute and within the credential allowlist")]

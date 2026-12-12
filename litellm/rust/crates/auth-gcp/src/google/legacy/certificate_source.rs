@@ -226,6 +226,6 @@ impl CertificateLogin {
 
 impl CompatLogin for CertificateLogin {
     async fn fetch_token(&self) -> Result<SecretValue, GoogleLoginFailure> {
-        self.held.get_or_fetch(self.exchange()).await
+        self.held.get_or_fetch(|| self.exchange()).await
     }
 }

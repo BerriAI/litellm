@@ -3558,6 +3558,8 @@ dependencies = [
  "chrono",
  "futures-util",
  "litellm-auth-types",
+ "litellm-credential-refresh",
+ "litellm-credential-refresh-testing",
  "litellm-error",
  "litellm-http",
  "litellm-llms-types",
@@ -3619,6 +3621,8 @@ dependencies = [
  "http 1.4.2",
  "litellm-auth-aws",
  "litellm-auth-types",
+ "litellm-credential-refresh",
+ "litellm-credential-refresh-testing",
  "litellm-env",
  "litellm-error",
  "litellm-http",
@@ -3673,6 +3677,7 @@ dependencies = [
 name = "litellm-auth-types"
 version = "0.1.0"
 dependencies = [
+ "litellm-credential-refresh",
  "litellm-error",
  "litellm-secret-value",
  "rstest",
@@ -4157,6 +4162,33 @@ dependencies = [
  "serde_with",
  "strum",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "litellm-credential-refresh"
+version = "0.1.0"
+dependencies = [
+ "aws-credential-types",
+ "litellm-credential-refresh-testing",
+ "litellm-error",
+ "moka",
+ "parking_lot",
+ "rstest",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "litellm-credential-refresh-testing"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "litellm-credential-refresh",
+ "parking_lot",
+ "strum",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -5076,6 +5108,8 @@ dependencies = [
  "litellm-auth-types",
  "litellm-call-scope",
  "litellm-circuit-breaker",
+ "litellm-credential-refresh",
+ "litellm-credential-refresh-testing",
  "litellm-env",
  "litellm-error",
  "litellm-http",
@@ -5278,6 +5312,8 @@ dependencies = [
  "futures-util",
  "google-cloud-auth",
  "google-cloud-kms-v1",
+ "litellm-credential-refresh",
+ "litellm-credential-refresh-testing",
  "litellm-env",
  "litellm-error",
  "litellm-http",
@@ -5289,7 +5325,7 @@ dependencies = [
  "litellm-secrets-google",
  "litellm-secrets-hashicorp",
  "litellm-secrets-types",
- "moka",
+ "parking_lot",
  "reqwest",
  "rstest",
  "serde",
@@ -5405,6 +5441,8 @@ dependencies = [
 name = "litellm-secrets-hashicorp"
 version = "0.1.0"
 dependencies = [
+ "litellm-credential-refresh",
+ "litellm-credential-refresh-testing",
  "litellm-env",
  "litellm-error",
  "litellm-http",
