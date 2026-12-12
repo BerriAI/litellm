@@ -921,6 +921,8 @@ _REDACTED_REQUEST_FIELDS: Final = (
     "query_image",
     "images",
     "retried_request_body",
+    "fetch_url",
+    "url",
     *RETRIEVAL_QUERY_PARAMS,
 )
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
