@@ -244,14 +244,25 @@ def a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) ->
     Returned as an object, not a serialized string: the A2A endpoint owns wire
     framing and serializes whatever the stream yields.
     """
-    detail: Final = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+    detail: Final = as_str_mapping(exc.detail) or {"message": str(exc.detail)}
+    nested_error: Final = as_str_mapping(detail.get("error"))
+    fields: Final = (
+        detail
+        if nested_error is None
+        else {**nested_error, **{key: value for key, value in detail.items() if key != "error"}}
+    )
+    candidates: Final = (
+        (detail.get("error"), detail.get("message"))
+        if nested_error is None
+        else (nested_error.get("message"), detail.get("message"))
+    )
     return {
         "jsonrpc": "2.0",
         "id": request_id,
         "error": {
             "code": -32000 if exc.status_code < 500 else -32603,
-            "message": detail.get("error", detail.get("message", str(exc.detail))),
-            "data": {k: v for k, v in detail.items() if k not in ("error", "message")},
+            "message": next((value for value in candidates if isinstance(value, str)), str(exc.detail)),
+            "data": {k: v for k, v in fields.items() if k not in ("error", "message")},
         },
     }
 
