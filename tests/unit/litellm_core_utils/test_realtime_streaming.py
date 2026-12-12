@@ -28,6 +28,7 @@ from litellm.constants import (
     REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
     REALTIME_SESSION_REFUSAL_KEY,
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
@@ -1112,6 +1113,7 @@ async def test_a_non_string_transcript_fails_the_session_when_a_transcript_guard
     monkeypatch.setattr(litellm, "callbacks", [_transcription_guardrail()])
     client_ws: Final = MagicMock()
     client_ws.send_text = AsyncMock()
+    client_ws.close = AsyncMock()
     transcript_event: Final = json.dumps(
         {"type": "conversation.item.input_audio_transcription.completed", "transcript": transcript, "item_id": "i"}
     )
@@ -1129,7 +1131,8 @@ async def test_a_non_string_transcript_fails_the_session_when_a_transcript_guard
 
     assert close.code == 1011
     sent_types: Final = [json.loads(call.args[0])["type"] for call in client_ws.send_text.call_args_list]
-    assert sent_types == ["conversation.item.input_audio_transcription.completed"]
+    assert sent_types == ["conversation.item.input_audio_transcription.completed", "error"]
+    assert client_ws.close.await_args.kwargs["code"] == 1011
     backend_ws.send.assert_not_called()
 
 
@@ -8709,15 +8712,21 @@ def _finished_response(response_id: str, status: str, input_tokens: int, output_
 
 
 class _OpenAIRealtimeBackend:
-    def __init__(self, frames: Sequence[str], answers_to_cancel: Mapping[str, Sequence[str]]) -> None:
-        self._frames: Final[asyncio.Queue[str]] = asyncio.Queue()
+    def __init__(self, frames: Sequence[str], answers_to_cancel: Mapping[str, Sequence[str | Exception]]) -> None:
+        self._frames: Final[asyncio.Queue[str | Exception]] = asyncio.Queue()
         self._answers_to_cancel: Final = answers_to_cancel
         self.cancelled: tuple[str, ...] = ()
         for frame in frames:
             self._frames.put_nowait(frame)
 
+    def deliver(self, frame: str) -> None:
+        self._frames.put_nowait(frame)
+
     async def recv(self, decode: bool | None = None) -> str:
-        return await self._frames.get()
+        frame: Final = await self._frames.get()
+        if isinstance(frame, Exception):
+            raise frame
+        return frame
 
     async def send(self, message: str) -> None:
         event: Final = json.loads(message)
@@ -8774,6 +8783,8 @@ class _ClientSendingMidResponse:
         self._message: Final = message
         self._response_streaming: Final = asyncio.Event()
         self._sent: Final = asyncio.Event()
+        self.closed: Final = asyncio.Event()
+        self.close_codes: tuple[int, ...] = ()
 
     async def send_text(self, text: str) -> None:
         if json.loads(text)["type"] == "response.output_text.delta":
@@ -8787,7 +8798,19 @@ class _ClientSendingMidResponse:
         return self._message
 
     async def close(self, code: int = 1000, reason: str | None = None) -> None:
-        return None
+        self.close_codes = (*self.close_codes, code)
+        self.closed.set()
+
+
+@dataclass(slots=True)
+class _ParallelSlotTurnLimiter(_ScriptedTurnLimiter):
+    release_error: Exception | None = None
+    charges_when_released: tuple[int, ...] = ()
+
+    async def release_realtime_session_slot(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        self.charges_when_released = (*self.charges_when_released, len(self.charges))
+        if self.release_error is not None:
+            raise self.release_error
 
 
 @dataclass(frozen=True, slots=True)
@@ -8809,10 +8832,12 @@ def _hung_up_session(
     listens_only: bool = False,
     open_response_usage_wait_seconds: float = 5.0,
     usage_meter: XAIRealtimeUsageMeter | None = None,
+    limiter: _ScriptedTurnLimiter | None = None,
 ) -> _HungUpSession:
     logging: Final = _RecordingLogging()
+    logging.model_call_details["litellm_call_id"] = "call-hung-up"
     worker: Final = _InlineLoggingWorker()
-    limiter: Final = _ScriptedTurnLimiter()
+    session_limiter: Final = _ScriptedTurnLimiter() if limiter is None else limiter
     streaming: Final = RealTimeStreaming(
         client,
         backend,
@@ -8820,16 +8845,39 @@ def _hung_up_session(
         model="gpt-realtime",
         logging_worker=worker,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
-        turn_limiters=lambda: (limiter,),
+        turn_limiters=lambda: (session_limiter,),
         listens_only=listens_only,
         open_response_usage_wait_seconds=open_response_usage_wait_seconds,
         event_normalizer=None if usage_meter is None else XAIRealtimeNormalizer(),
         usage_meter=usage_meter,
     )
-    return _HungUpSession(relay=_RelaySession(streaming=streaming, logging=logging, worker=worker), limiter=limiter)
+    return _HungUpSession(
+        relay=_RelaySession(streaming=streaming, logging=logging, worker=worker), limiter=session_limiter
+    )
 
 
 _STREAMING_RESPONSE: Final = (_response_created("resp_1"), *(_text_delta("resp_1") for _ in range(3)))
+
+
+async def _client_closed_while_waiting_on_usage(
+    session: _HungUpSession, backend: _OpenAIRealtimeBackend, client_closed: asyncio.Event, usage_frame: str
+) -> bool:
+    relay_run: Final = asyncio.ensure_future(session.relay.run())
+    await asyncio.wait_for(client_closed.wait(), timeout=1)
+    still_waiting: Final = not relay_run.done()
+    backend.deliver(usage_frame)
+    await relay_run
+    return still_waiting
+
+
+async def _warnings_while_running(session: _HungUpSession, caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            await session.relay.run()
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+    return tuple(dict.fromkeys(record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING))
 
 
 @pytest.mark.asyncio
@@ -8877,15 +8925,39 @@ async def test_a_response_started_while_the_hung_up_session_drains_is_cancelled_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("release_error", [None, RuntimeError("redis down")], ids=["released", "release_failed"])
+async def test_a_hung_up_session_frees_its_parallel_slot_before_waiting_on_the_cut_off_usage(
+    release_error: Exception | None,
+):
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE, {"resp_1": (_finished_response("resp_1", "cancelled", 133, 49),)}
+    )
+    limiter: Final = _ParallelSlotTurnLimiter(release_error=release_error)
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False), limiter=limiter
+    )
+
+    await session.relay.run()
+
+    assert limiter.charges_when_released == (0,)
+    assert session.billed_usage().total_tokens == 182
+    assert (REALTIME_SESSION_SLOT_RELEASED_KEY in session.relay.logging.model_call_details) is (release_error is None)
+
+
+@pytest.mark.asyncio
 async def test_a_client_hanging_up_between_responses_ends_the_session_without_a_cancel():
     backend: Final = _OpenAIRealtimeBackend(
         (_response_created("resp_1"), _text_delta("resp_1"), _finished_response("resp_1", "completed", 133, 583)), {}
     )
-    session: Final = _hung_up_session(backend, _ClientHangingUp("response.done", 1, relay_notices_first=False))
+    limiter: Final = _ParallelSlotTurnLimiter()
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.done", 1, relay_notices_first=False), limiter=limiter
+    )
 
     await session.relay.run()
 
     assert backend.cancelled == ()
+    assert limiter.charges_when_released == ()
     assert session.billed_usage().total_tokens == 716
 
 
@@ -8900,20 +8972,50 @@ async def test_a_hung_up_session_is_logged_once_the_usage_wait_passes_when_the_b
         open_response_usage_wait_seconds=0.1,
     )
 
-    verbose_logger.addHandler(caplog.handler)
-    try:
-        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
-            ended, _ = await asyncio.wait((asyncio.ensure_future(session.relay.run()),), timeout=3)
-    finally:
-        verbose_logger.removeHandler(caplog.handler)
+    warnings: Final = await _warnings_while_running(session, caplog)
 
-    assert ended, "the hung-up session waited on the cancelled response forever"
     assert backend.cancelled == ("resp_1",)
     assert session.billed_usage().total_tokens == 0
-    assert any(
-        record.levelno == logging.WARNING and "usage of 1 cut-off responses" in record.getMessage()
-        for record in caplog.records
+    assert [warning for warning in warnings if "call-hung-up (gpt-realtime)" in warning] == [
+        "Realtime session call-hung-up (gpt-realtime): the provider did not report usage for 1 cut-off response(s)"
+        " within 0.1 s, so the session is logged without it"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_provider_closing_before_it_reports_the_cut_off_usage_logs_the_session_at_once_with_a_warning(
+    caplog: pytest.LogCaptureFixture,
+):
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {"resp_1": (ConnectionClosed(None, None),)})
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False)
     )
+
+    warnings: Final = await _warnings_while_running(session, caplog)
+
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 0
+    assert [warning.split(":")[0] for warning in warnings if "closed the connection before reporting" in warning] == [
+        "Realtime session call-hung-up (gpt-realtime)"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_zero_usage_wait_ends_a_hung_up_session_without_a_cancel_or_a_warning(
+    caplog: pytest.LogCaptureFixture,
+):
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {})
+    session: Final = _hung_up_session(
+        backend,
+        _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False),
+        open_response_usage_wait_seconds=0,
+    )
+
+    warnings: Final = await _warnings_while_running(session, caplog)
+
+    assert backend.cancelled == ()
+    assert session.billed_usage().total_tokens == 0
+    assert warnings == ()
 
 
 @pytest.mark.asyncio
@@ -8957,25 +9059,35 @@ async def test_an_xai_session_hung_up_mid_response_ends_at_once_without_cancelli
 
 
 @pytest.mark.asyncio
-async def test_an_internal_error_forwarding_a_client_message_mid_response_ends_the_session_without_waiting_on_it():
+async def test_an_internal_error_forwarding_a_client_message_mid_response_closes_the_client_then_bills_the_response():
     backend: Final = _BackendFailingOnClientMessages(_STREAMING_RESPONSE, {})
     client: Final = _ClientSendingMidResponse(json.dumps({"type": "input_audio_buffer.commit"}))
     session: Final = _hung_up_session(backend, client)
 
-    await session.relay.run()
+    closed_while_waiting: Final = await _client_closed_while_waiting_on_usage(
+        session, backend, client.closed, _finished_response("resp_1", "cancelled", 133, 49)
+    )
 
-    assert backend.cancelled == ()
-    assert len(session.relay.logging.logged_sessions) == 1
+    assert closed_while_waiting
+    assert client.close_codes == (1011,)
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 182
 
 
 @pytest.mark.asyncio
-async def test_an_internal_relay_error_mid_response_closes_the_client_at_once_without_waiting_on_the_response():
+async def test_an_internal_relay_error_mid_response_closes_the_client_at_once_then_bills_the_response():
     backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {})
     client_ws: Final = _client_ws_that_never_sends()
     client_ws.send_text = AsyncMock(side_effect=[None, RuntimeError("relay bug"), None])
+    client_closed: Final = asyncio.Event()
+    client_ws.close = AsyncMock(side_effect=lambda **_: client_closed.set())
     session: Final = _hung_up_session(backend, client_ws)
 
-    await session.relay.run()
+    closed_while_waiting: Final = await _client_closed_while_waiting_on_usage(
+        session, backend, client_closed, _finished_response("resp_1", "cancelled", 133, 49)
+    )
 
-    assert backend.cancelled == ()
-    assert client_ws.close.await_args.kwargs["code"] == 1011
+    assert closed_while_waiting
+    assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 182

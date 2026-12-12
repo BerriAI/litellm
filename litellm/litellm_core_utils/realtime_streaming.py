@@ -27,6 +27,7 @@ from litellm.constants import (
     REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
     REALTIME_SESSION_REFUSAL_KEY,
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
@@ -127,6 +128,12 @@ OVER_TOKEN_LIMIT_CLOSE: Final = BackendClose(
     code=REALTIME_OVER_TOKEN_LIMIT_CLOSE_CODE,
     reason="session ended at its token rate limit",
     ended_by_token_limit=True,
+)
+UPSTREAM_RELAY_FAILED_CLOSE: Final = BackendClose(
+    code=1011, reason="proxy failed while relaying the upstream websocket"
+)
+CLIENT_MESSAGE_RELAY_FAILED_CLOSE: Final = BackendClose(
+    code=1011, reason="proxy failed while relaying a client message"
 )
 
 
@@ -596,7 +603,8 @@ class RealTimeStreaming:
             turn_limiters, user_api_key_dict, logging_obj.model_call_details, model
         )
         self._ended_over_token_limit: bool = False
-        self._client_hung_up: bool = False
+        self._client_exit: ClientLoopExit | None = None
+        self._client_closed: bool = False
         self._refused_response_ids: frozenset[str] = frozenset()
         self._refused_item_ids: frozenset[str] = frozenset()
         self._over_limit_usage_wait: asyncio.Task[None] | None = None
@@ -2286,24 +2294,46 @@ class RealTimeStreaming:
         while self._open_response_ids:
             await self._record_open_response_end()
 
+    async def _release_parallel_slot_before_usage_wait(self) -> None:
+        if self._turn_limits is None or not await self._turn_limits.release_session_slot():
+            return
+        self.logging_obj.model_call_details[REALTIME_SESSION_SLOT_RELEASED_KEY] = True
+
+    @property
+    def _waits_for_cut_off_usage(self) -> bool:
+        return not self._listens_only and self._usage_meter is None and self._open_response_usage_wait_seconds > 0
+
     async def _settle_open_responses(self) -> None:
         import websockets
 
-        if self._listens_only or self._usage_meter is not None or not self._open_response_ids:
+        if not self._open_response_ids or not self._waits_for_cut_off_usage:
             return
+        await self._release_parallel_slot_before_usage_wait()
         try:
             await asyncio.wait_for(self._cancel_and_record_open_responses(), self._open_response_usage_wait_seconds)
-        except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed) as e:
+        except asyncio.TimeoutError:
             verbose_logger.warning(
-                "Realtime: the provider did not report the usage of %d cut-off responses within %s s, "
-                "so the session is logged without it: %r",
+                "Realtime session %s (%s): the provider did not report usage for %d cut-off response(s) within %s s, "
+                "so the session is logged without it",
+                self.logging_obj.model_call_details.get("litellm_call_id"),
+                self.model,
                 len(self._open_response_ids),
                 self._open_response_usage_wait_seconds,
+            )
+        except websockets.exceptions.ConnectionClosed as e:
+            verbose_logger.warning(
+                "Realtime session %s (%s): the provider closed the connection before reporting usage for %d "
+                "cut-off response(s), so the session is logged without it: %r",
+                self.logging_obj.model_call_details.get("litellm_call_id"),
+                self.model,
+                len(self._open_response_ids),
                 e,
             )
 
     async def _settle_open_responses_then_end_session(self, transport_refusal: Exception | None) -> None:
         try:
+            if self._client_exit is ClientLoopExit.RELAY_FAILED:
+                await self._close_client(CLIENT_MESSAGE_RELAY_FAILED_CLOSE)
             await self._settle_open_responses()
         finally:
             await self._end_backend_session(transport_refusal)
@@ -2333,18 +2363,17 @@ class RealTimeStreaming:
         except asyncio.CancelledError:
             await (
                 self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
-                if self._client_hung_up
+                if self._client_exit in (ClientLoopExit.CLIENT_DISCONNECTED, ClientLoopExit.RELAY_FAILED)
                 else self._end_backend_session(self._refusal_before_relay_ended())
             )
             raise
         except Exception as e:
             verbose_logger.exception("Error in backend to client send messages: %s", e)
-            await (
-                self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
-                if isinstance(e, WebSocketDisconnect)
-                else self._end_backend_session(self._refusal_before_relay_ended())
-            )
-            return BackendClose(code=1011, reason="proxy failed while relaying the upstream websocket")
+            if not isinstance(e, WebSocketDisconnect):
+                self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
+                await self._close_client(UPSTREAM_RELAY_FAILED_CLOSE)
+            await self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
+            return UPSTREAM_RELAY_FAILED_CLOSE
 
     def _backend_refused_session(self, close: BackendClose) -> bool:
         heard_nothing: Final = self._listens_only and self._is_translation_session and not self._backend_sent_frames
@@ -2880,7 +2909,7 @@ class RealTimeStreaming:
                 await forward_task
                 return
             client_exit: Final = client_task.result() if client_task.done() else None
-            self._client_hung_up = client_exit is ClientLoopExit.CLIENT_DISCONNECTED
+            self._client_exit = client_exit
             if client_exit is ClientLoopExit.RELAY_FAILED and self.logging_obj:
                 self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
             if client_exit in (ClientLoopExit.CLIENT_DISCONNECTED, ClientLoopExit.RELAY_FAILED):
@@ -2895,6 +2924,9 @@ class RealTimeStreaming:
             await asyncio.gather(forward_task, client_task, return_exceptions=True)
 
     async def _close_client(self, close: BackendClose) -> None:
+        if self._client_closed:
+            return
+        self._client_closed = True
         redacted_message: Final = redact_internal_details_from_client_message(close.message)
         redacted_reason: Final = redact_internal_details_from_client_message(close.reason)
         try:

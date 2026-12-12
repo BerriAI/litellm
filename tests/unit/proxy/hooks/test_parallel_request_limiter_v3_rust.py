@@ -4806,6 +4806,37 @@ async def test_release_max_parallel_requests_on_disconnect_v3():
 
 
 @pytest.mark.asyncio
+async def test_a_realtime_slot_freed_at_hang_up_admits_a_reconnect_the_hung_up_sessions_log_cannot_free_v3():
+    api_key: Final = hash_token("sk-realtime-hang-up")
+    cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(cache))
+    auth: Final = UserAPIKeyAuth(api_key=api_key, max_parallel_requests=1)
+    hung_up: Final = contextvars.Context()
+
+    async def admit() -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth, cache=cache, data={"model": "gpt-realtime"}, call_type="_arealtime"
+        )
+
+    async def log_session() -> None:
+        await handler.async_log_success_event(
+            kwargs={"standard_logging_object": {"metadata": {"user_api_key_hash": api_key}}},
+            response_obj=ModelResponse(usage=Usage(prompt_tokens=133, completion_tokens=49, total_tokens=182)),
+            start_time=datetime.now(),
+            end_time=datetime.now(),
+        )
+
+    await asyncio.create_task(admit(), context=hung_up)
+    await asyncio.create_task(handler.release_realtime_session_slot(auth), context=hung_up)
+    await asyncio.create_task(admit(), context=contextvars.Context())
+    await asyncio.create_task(log_session(), context=hung_up)
+
+    with pytest.raises(HTTPException) as refused:
+        await asyncio.create_task(admit(), context=contextvars.Context())
+    assert refused.value.status_code == 429
+
+
+@pytest.mark.asyncio
 async def test_release_on_disconnect_works_when_key_config_changed_v3():
     """
     The disconnect release must be driven by the stashed acquisition, not the

@@ -14,6 +14,7 @@ from litellm.caching.caching import DualCache
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
 from litellm.interactions.background_cost_polling import rebuild_logging_obj
@@ -437,6 +438,41 @@ async def test_websocket_turn_callbacks_keep_the_sockets_slot_until_the_disconne
     await handler.async_release_max_parallel_requests_on_disconnect(UserAPIKeyAuth(api_key=api_key))
     after_disconnect = await handler.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None)
     assert after_disconnect["current_requests"] == 0, after_disconnect
+
+
+@pytest.mark.asyncio
+async def test_a_realtime_slot_freed_at_hang_up_stays_free_for_the_reconnect_when_the_session_logs_its_usage():
+    api_key: Final = hash_token("sk-realtime-hang-up")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    auth: Final = UserAPIKeyAuth(api_key=api_key, max_parallel_requests=1)
+
+    async def admit() -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth, cache=DualCache(), data={"model": "gpt-realtime"}, call_type="_arealtime"
+        )
+
+    await admit()
+    await handler.release_realtime_session_slot(auth)
+    await admit()
+    await handler.async_log_success_event(
+        kwargs={
+            "call_type": CallTypes.arealtime.value,
+            "litellm_params": {"metadata": {"user_api_key": api_key, "user_api_key_model_max_budget": {}}},
+            REALTIME_SESSION_SLOT_RELEASED_KEY: True,
+        },
+        response_obj=ModelResponse(usage=Usage(prompt_tokens=133, completion_tokens=49, total_tokens=182)),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+    minute: Final = await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    )
+    assert (minute["current_requests"], minute["current_tpm"]) == (1, 182), minute
+    with pytest.raises(ProxyRateLimitError):
+        await admit()
 
 
 @pytest.mark.asyncio
