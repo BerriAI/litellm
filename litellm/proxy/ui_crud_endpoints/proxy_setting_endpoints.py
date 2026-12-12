@@ -65,7 +65,7 @@ from litellm.proxy.spend_tracking.ptu_feature_flag import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
     is_ptu_cost_attribution_enabled,
 )
-from litellm.proxy.utils import CONFIG_PARAMS_TARGET, invalidate_config_param
+from litellm.proxy.utils import CONFIG_PARAMS_TARGET, evict_config_param, invalidate_config_param
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
@@ -90,6 +90,7 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_ALLOWED_IPS: Final = TypeAdapter(tuple[str, ...])
 
 
 JsonSchemaItems: Final = TypedDict(
@@ -757,10 +758,7 @@ async def get_allowed_ips():
 
 def _store_allowed_ips(general_settings: MutableMapping[str, object], allowed_ips: Sequence[str]) -> None:
     try:
-        if allowed_ips:
-            general_settings["allowed_ips"] = list(allowed_ips)
-        else:
-            general_settings.pop("allowed_ips", None)
+        general_settings["allowed_ips"] = list(allowed_ips)
     except ConfigOwnedKeyError as owned:
         raise HTTPException(
             status_code=400,
@@ -855,30 +853,31 @@ async def delete_allowed_ip(
         raise HTTPException(status_code=404, detail="IP address not found")
     _store_allowed_ips(general_settings, tuple(ip for ip in _allowed_ips if ip != ip_address.ip))
 
-    # Load existing config
+    await evict_config_param("general_settings")
     config: Final = await proxy_config.get_config()
     verbose_proxy_logger.debug("Loaded config: %s", config)
     if "general_settings" not in config:
         config["general_settings"] = {}
 
-    if "allowed_ips" not in config["general_settings"]:
-        config["general_settings"]["allowed_ips"] = []
-
-    before_allowed_ips: Final = list(config["general_settings"]["allowed_ips"])
-    if ip_address.ip in config["general_settings"]["allowed_ips"]:
-        config["general_settings"]["allowed_ips"].remove(ip_address.ip)
-    after_allowed_ips: Final = list(config["general_settings"]["allowed_ips"])
-    if not after_allowed_ips:
-        del config["general_settings"]["allowed_ips"]
+    before_allowed_ips: Final = _ALLOWED_IPS.validate_python(config["general_settings"].get("allowed_ips") or ())
+    after_allowed_ips: Final = tuple(ip for ip in before_allowed_ips if ip != ip_address.ip)
+    if after_allowed_ips:
+        config["general_settings"]["allowed_ips"] = list(after_allowed_ips)
+    else:
+        config["general_settings"].pop("allowed_ips", None)
 
     await proxy_config.save_config(new_config=config)
+    if after_allowed_ips:
+        _store_allowed_ips(general_settings, after_allowed_ips)
+    else:
+        general_settings.pop("allowed_ips", None)
 
     asyncio.create_task(
         create_config_audit_log(
             param_name="general_settings",
             action="deleted",
-            before_value={"allowed_ips": before_allowed_ips},
-            after_value={"allowed_ips": after_allowed_ips},
+            before_value={"allowed_ips": list(before_allowed_ips)},
+            after_value={"allowed_ips": list(after_allowed_ips)},
             user_api_key_dict=user_api_key_dict,
         )
     )

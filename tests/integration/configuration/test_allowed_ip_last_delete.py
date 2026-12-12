@@ -1,11 +1,11 @@
 import json
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Final
 
 import pytest
-from integration._support.client import Gateway, JsonValue, held, object_value
+from integration._support.client import Gateway, JsonValue, eventually, held, object_value
 from integration._support.database import read_rows, scratch_database
 from integration._support.process import owned_proxy
 
@@ -14,6 +14,7 @@ OTHER_IP: Final = "198.51.100.7"
 WORKER_SYNC_SECONDS: Final = 60
 HOLD_SECONDS: Final = 15
 GATED_ROUTES: Final = ("/get/allowed_ips", "/v1/models", "/key/list")
+WORKER_PROBES: Final = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,13 +23,15 @@ class Rig:
     database_url: str
 
 
-@pytest.fixture(params=(1, 2), ids=("one-worker", "two-workers"))
-def rig(gateway: Gateway, tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Rig]:
+@pytest.fixture(scope="module", params=(1, 2), ids=("one-worker", "two-workers"))
+def rig(
+    session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> Iterator[Rig]:
     with (
         scratch_database() as database_url,
         owned_proxy(
-            gateway,
-            tmp_path,
+            session_gateway,
+            tmp_path_factory.mktemp("allowed-ip-last-delete"),
             {"DATABASE_URL": database_url, "STORE_MODEL_IN_DB": "True"},
             remove_environment=("DATABASE_URL_READ_REPLICA",),
             workers=request.param,
@@ -37,17 +40,34 @@ def rig(gateway: Gateway, tmp_path: Path, request: pytest.FixtureRequest) -> Ite
         yield Rig(proxy, database_url)
 
 
+def _status(proxy: Gateway, route: str) -> tuple[str, int, str]:
+    response: Final = proxy.request("GET", route, headers={"connection": "close"})
+    return route, response.status_code, response.text
+
+
 def _statuses(proxy: Gateway) -> tuple[tuple[str, int, str], ...]:
-    return tuple(
-        (route, response.status_code, response.text)
-        for route in GATED_ROUTES
-        for response in (proxy.request("GET", route),)
-    )
+    return tuple(_status(proxy, route) for route in GATED_ROUTES)
 
 
 def _allowlist(proxy: Gateway) -> tuple[int, JsonValue]:
     response: Final = proxy.request("GET", "/get/allowed_ips")
     return response.status_code, (response.json().get("data") if response.status_code == 200 else response.text)
+
+
+def _allowlist_on_a_worker(proxy: Gateway) -> tuple[str, JsonValue]:
+    response: Final = proxy.request(
+        "GET",
+        "/health/integration-general-setting",
+        params={"name": "allowed_ips"},
+        headers={"connection": "close"},
+    )
+    assert response.status_code == 200, response.text
+    return response.headers["x-integration-worker-pid"], object_value(response.json())["value"]
+
+
+def _allowlists_by_worker(proxy: Gateway) -> tuple[tuple[str, JsonValue], ...]:
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return tuple(pool.map(lambda _: _allowlist_on_a_worker(proxy), range(WORKER_PROBES)))
 
 
 def _stored_general_settings(database_url: str) -> Mapping[str, JsonValue]:
@@ -62,11 +82,12 @@ def _stored_general_settings(database_url: str) -> Mapping[str, JsonValue]:
 
 
 def _listed_on_every_worker(proxy: Gateway, expected: list[str] | None) -> None:
-    held(
-        lambda: _allowlist(proxy),
-        lambda observed: observed == (200, expected),
-        holding=HOLD_SECONDS,
-        seconds=WORKER_SYNC_SECONDS + HOLD_SECONDS,
+    eventually(
+        lambda: _allowlists_by_worker(proxy),
+        lambda answers: (
+            len({pid for pid, _ in answers}) >= proxy.workers and all(value == expected for _, value in answers)
+        ),
+        seconds=WORKER_SYNC_SECONDS,
     )
 
 
@@ -89,8 +110,9 @@ def test_allowlist_is_lifted_only_when_its_last_address_is_removed(rig: Rig) -> 
 
     assert removed.status_code == 200, removed.text
     assert removed.json() == {"message": f"IP {CALLER_IP} deleted successfully", "status": "success"}
-    _answered_on_every_worker(rig.proxy, 200)
     _listed_on_every_worker(rig.proxy, None)
+    _answered_on_every_worker(rig.proxy, 200)
+    assert _allowlist(rig.proxy) == (200, None)
     assert "allowed_ips" not in _stored_general_settings(rig.database_url)
 
     assert rig.proxy.post("/add/allowed_ip", {"ip": CALLER_IP})["status"] == "success"
@@ -99,6 +121,7 @@ def test_allowlist_is_lifted_only_when_its_last_address_is_removed(rig: Rig) -> 
     _listed_on_every_worker(rig.proxy, [CALLER_IP, OTHER_IP])
     assert rig.proxy.post("/delete/allowed_ip", {"ip": CALLER_IP})["status"] == "success"
 
+    _listed_on_every_worker(rig.proxy, [OTHER_IP])
     refused: Final = _answered_on_every_worker(rig.proxy, 403)
     assert all(f"IP address {CALLER_IP} not allowed" in text for _, _, text in refused), refused
     assert _stored_general_settings(rig.database_url)["allowed_ips"] == [OTHER_IP]
