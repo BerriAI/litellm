@@ -2891,6 +2891,32 @@ def test_media_models_resolve_to_each_deployment_base_model():
     assert _resolve_media_models(router, "unknown", None) == ("unknown",)
 
 
+@pytest.mark.parametrize(
+    ("litellm_params", "model_info", "expected"),
+    [
+        ({"model": "voyage-multimodal-3.5", "custom_llm_provider": "voyage"}, {}, "voyage/voyage-multimodal-3.5"),
+        ({"model": "voyage/voyage-multimodal-3.5", "custom_llm_provider": "voyage"}, {}, "voyage/voyage-multimodal-3.5"),
+        ({"model": "litellm_proxy/photos", "custom_llm_provider": "litellm_proxy"}, {"base_model": "gpt-4o"}, "gpt-4o"),
+    ],
+    ids=["bare_model_with_provider", "prefixed_model_with_provider", "base_model_kept_as_set"],
+)
+def test_media_models_carry_the_deployment_provider_only_when_the_model_lacks_it(
+    litellm_params: dict[str, str], model_info: dict[str, str], expected: str
+) -> None:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _resolve_media_models
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "photos",
+                "litellm_params": {**litellm_params, "api_key": "k"},
+                "model_info": {"id": "p1", **model_info},
+            }
+        ]
+    )
+    assert _resolve_media_models(router, "photos", None) == (expected,)
+
+
 @pytest.mark.asyncio
 async def test_success_tpm_accounting_moves_the_charge_to_the_model_group_that_served_a_fallback() -> None:
     cache: Final = DualCache()

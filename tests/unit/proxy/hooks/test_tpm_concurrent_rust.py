@@ -2618,6 +2618,30 @@ async def test_project_token_limit_reserves_a_voyage_content_part_as_media(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
+async def test_project_token_limit_reserves_a_voyage_photo_as_media_when_the_provider_is_set_apart(
+    limit_field: str,
+) -> None:
+    from litellm import Router
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _resolve_media_models
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "photos",
+                "litellm_params": {"model": "voyage-multimodal-3.5", "custom_llm_provider": "voyage", "api_key": "k"},
+            }
+        ]
+    )
+    await _assert_reserved_as_media(
+        limit_field,
+        _resolve_media_models(router, "photos", None),
+        {"input": _voyage_content("image_base64")},
+        minimum=_VOYAGE_SQUARE_PHOTO_TOKENS,
+    )
+
+
+@pytest.mark.asyncio
 async def test_project_token_limit_counts_a_voyage_content_image_as_text_on_a_backend_that_reads_it_as_text() -> None:
     handler, cache, auth, request = _project_limited_embedding_call("model_tpm_limit", (_EMBEDDING_MODEL,))
 

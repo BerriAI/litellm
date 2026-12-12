@@ -364,10 +364,23 @@ def model_limit_borrowers(user_api_key_dict: UserAPIKeyAuth, model: RateLimitedM
     return tuple(borrower for borrower in candidates if borrower.limits != NO_BORROWING)
 
 
+def _media_model_of(entry: Mapping[str, object]) -> str:
+    from litellm.router_rust.surface.registry import cost_map_backend_model
+    from litellm.types.router import Deployment
+
+    deployment: Final = Deployment.model_validate(entry)
+    backend: Final = cost_map_backend_model(deployment)
+    provider: Final = deployment.litellm_params.custom_llm_provider
+    if not provider or backend != deployment.litellm_params.model or backend.startswith(f"{provider}/"):
+        return backend
+    return f"{provider}/{backend}"
+
+
 def _resolve_media_models(router: "Router | None", model: str, team_id: str | None) -> tuple[str, ...]:
     if router is None:
         return (model,)
-    return tuple(dict.fromkeys(router.registry().names(model, kind="litellm_base_models", team_id=team_id))) or (model,)
+    listed: Final = router.registry().deployments(model, team_id=team_id) or ()
+    return tuple(dict.fromkeys(media_model for entry in listed if (media_model := _media_model_of(entry)))) or (model,)
 
 
 def _media_models(
