@@ -5,7 +5,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
-from typing import Final
+from typing import Final, Literal
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -7434,11 +7434,25 @@ class TestSSOReadinessEndpoint:
                 "microsoft",
                 ["MICROSOFT_CLIENT_SECRET", "MICROSOFT_TENANT"],
             ),
+            (
+                {
+                    "MICROSOFT_CLIENT_ID": "test-microsoft-client-id",
+                    "MICROSOFT_CLIENT_SECRET": "",
+                    "MICROSOFT_TENANT": "test-tenant",
+                },
+                503,
+                "microsoft",
+                ["MICROSOFT_CLIENT_SECRET"],
+            ),
         ],
     )
     async def test_sso_readiness_microsoft_configurations(
-        self, env_vars, expected_status, expected_provider, expected_missing_vars
-    ):
+        self,
+        env_vars: dict[str, str],
+        expected_status: int,
+        expected_provider: str,
+        expected_missing_vars: list[str],
+    ) -> None:
         """Test Microsoft SSO readiness with both fully configured and missing variables"""
         from fastapi.testclient import TestClient
 
@@ -12044,6 +12058,43 @@ async def test_sso_sign_in_with_custom_values_missing_user_id_finds_the_existing
     )
 
     assert getattr(user, "user_id", None) == "idp-new"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["redirect", "callback"])
+async def test_microsoft_sso_rejects_an_empty_environment_secret(stage: Literal["redirect", "callback"]) -> None:
+    redirect_url: Final = "http://localhost:4000/sso/callback"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/sso/callback",
+            "query_string": b"code=test-code",
+            "headers": [],
+            "scheme": "http",
+            "server": ("localhost", 4000),
+        }
+    )
+    login: Final = (
+        SSOAuthenticationHandler.get_sso_login_redirect(
+            redirect_url=redirect_url, microsoft_client_id="ms-cid", retention_enabled=False
+        )
+        if stage == "redirect"
+        else MicrosoftSSOHandler.get_microsoft_callback_response(
+            request=request, microsoft_client_id="ms-cid", redirect_url=redirect_url
+        )
+    )
+    with (
+        patch.dict(os.environ, {"MICROSOFT_CLIENT_SECRET": "", "MICROSOFT_TENANT": "test-tenant"}, clear=True),
+        patch(
+            "fastapi_sso.sso.base.SSOBase.verify_and_process",
+            side_effect=AssertionError("An empty Microsoft secret must be rejected before contacting Entra"),
+        ),
+        pytest.raises(ProxyException) as rejected,
+    ):
+        await login
+
+    assert (rejected.value.param, str(rejected.value.code)) == ("MICROSOFT_CLIENT_SECRET", "500")
 
 
 @pytest.mark.asyncio
