@@ -157,8 +157,7 @@ def _fips_key(signing_key: str, label: bytes, context: bytes) -> bytes:
     key: Final = key_derivation_key(signing_key)
     if key is None:
         raise ValueError(
-            f"With fips_mode on, the salt key must be {KEY_DERIVATION_KEY_RULE}, such as "
-            "sk-$(openssl rand -hex 32)"
+            f"With fips_mode on, the salt key must be {KEY_DERIVATION_KEY_RULE}, such as sk-$(openssl rand -hex 32)"
         )
     return _kbkdf_hmac_sha256(key, label, context)
 
