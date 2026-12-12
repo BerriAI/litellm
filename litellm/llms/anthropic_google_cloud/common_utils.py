@@ -2,12 +2,12 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Protocol, TypeVar
+from urllib.parse import urlsplit, urlunsplit
 
 import litellm
 from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.clientside_credential_handler import DISABLE_WORKLOAD_IDENTITY_PARAM
-from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.vertex_ai.vertex_llm_base import GoogleProjectNotResolvedError, VertexBase
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
@@ -160,7 +160,12 @@ class AnthropicGoogleCloudAuth:
         return deployment.invoke_base(project, model)
 
     def messages_url(self, api_base: str | None, deployment: GoogleCloudDeployment, model: str) -> str:
-        return ensure_api_route(self.api_base(api_base, deployment, model), "v1/messages")
+        parts: Final = urlsplit(self.api_base(api_base, deployment, model))
+        path: Final = parts.path.rstrip("/")
+        if path.endswith("/v1/messages"):
+            return urlunsplit(parts._replace(path=path))
+        suffix: Final = "/messages" if path.endswith("/v1") else "/v1/messages"
+        return urlunsplit(parts._replace(path=path + suffix))
 
 
 def _refuse_minting_for_client_api_base(deployment: GoogleCloudDeployment, model: str) -> None:

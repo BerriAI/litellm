@@ -72,8 +72,13 @@ async def test_async_auth_mints_the_google_token_off_the_blocking_path() -> None
 
 
 @pytest.mark.asyncio
-async def test_messages_go_to_the_base_url_env_without_a_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "https://claude-proxy.internal.example/invoke")
+@pytest.mark.parametrize("suffix", ["", "/v1", "/v1/messages/"], ids=["invoke", "versioned", "full-route"])
+@pytest.mark.parametrize("query", ["", "?tenant=qa"], ids=["without-query", "with-query"])
+async def test_messages_go_to_the_base_url_env_without_a_workspace(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, query: str
+) -> None:
+    api_base: Final = f"https://claude-proxy.internal.example/invoke{suffix}{query}"
+    monkeypatch.setenv("ANTHROPIC_GOOGLE_CLOUD_BASE_URL", api_base)
     gateway: Final = Gateway()
 
     await litellm.anthropic.messages.acreate(
@@ -85,7 +90,7 @@ async def test_messages_go_to_the_base_url_env_without_a_workspace(monkeypatch: 
     )
 
     (sent,) = gateway.sent
-    assert sent.url == "https://claude-proxy.internal.example/invoke/v1/messages"
+    assert sent.url == f"https://claude-proxy.internal.example/invoke/v1/messages{query}"
 
 
 @pytest.mark.asyncio

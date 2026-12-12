@@ -148,14 +148,15 @@ async def test_a_streamed_tool_call_names_the_tool_the_caller_sent(run_async: bo
     assert names == [tool_name]
 
 
-def test_api_base_replaces_the_invoke_base_and_needs_no_workspace() -> None:
+@pytest.mark.parametrize("suffix", ["", "/v1/", "/v1/messages"], ids=["invoke", "versioned", "full-route"])
+def test_api_base_replaces_the_invoke_base_and_needs_no_workspace(suffix: str) -> None:
     gateway: Final = Gateway()
 
     litellm.completion(
         model=MODEL,
         messages=HELLO,
         api_key=GOOGLE_TOKEN,
-        api_base="https://claude-proxy.internal.example/invoke",
+        api_base=f"https://claude-proxy.internal.example/invoke{suffix}",
         client=gateway.sync_client(),
     )
 
