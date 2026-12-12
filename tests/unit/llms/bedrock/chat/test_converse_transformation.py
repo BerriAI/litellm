@@ -1004,6 +1004,22 @@ _STRING_PROPERTIES_FIELD_SCHEMA: Final = {
         "schema": {"type": "object", "properties": {"properties": {"type": "string"}}, "required": ["properties"]},
     },
 }
+
+
+def _noted_palette_schema(required: Sequence[str]) -> Mapping[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "noted_palette",
+            "schema": {
+                "type": "object",
+                "properties": {"properties": _PALETTE_DEFINITION, "note": {"type": "string"}},
+                "required": list(required),
+            },
+        },
+    }
+
+
 _NAMED_PALETTE_SCHEMA: Final = {
     "type": "json_schema",
     "json_schema": {
@@ -1122,7 +1138,7 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
             _schema_with_a_defined_properties_field(
                 {**_PALETTE_DEFINITION, "required": [], "additionalProperties": True}, {"$ref": "#/$defs/Inner"}
             ),
-            _TREE_ANSWER,
+            _NESTED_PALETTE_ANSWER,
         ),
         (
             _schema_with_a_defined_properties_field(
@@ -1130,8 +1146,27 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
             ),
             _TREE_ANSWER,
         ),
+        (
+            _schema_with_a_defined_properties_field({"type": "object", "properties": {}}, {"$ref": "#/$defs/Inner"}),
+            _TREE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field({"type": "object", "properties": {}}, {"$ref": "#/$defs/Inner"}),
+            _NESTED_PALETTE_ANSWER,
+        ),
         (_schema_with_a_defined_properties_field({}, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
         (_schema_with_a_defined_properties_field(_PALETTE_DEFINITION, {"$ref": "#/$defs/Missing"}), _TREE_ANSWER),
+        (_noted_palette_schema(["properties"]), _PALETTE_ANSWER),
+        (_noted_palette_schema([]), _PALETTE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(
+                {**_PALETTE_DEFINITION, "required": [], "patternProperties": {"^p": {"type": "string"}}},
+                {"$ref": "#/$defs/Inner"},
+            ),
+            _NESTED_PALETTE_ANSWER,
+        ),
+        (_schema_with_a_defined_properties_field(_PALETTE_DEFINITION, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (_STRING_PROPERTIES_FIELD_SCHEMA, {"properties": "tall"}),
     ],
     ids=[
         "properties_field",
@@ -1140,8 +1175,15 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
         "optional_properties_field_holding_a_properties_field",
         "properties_field_open_to_other_keys",
         "free_form_object_properties_field",
+        "object_properties_field_declaring_no_names",
+        "object_properties_field_declaring_no_names_holding_an_object",
         "untyped_properties_field",
         "properties_field_with_a_ref_it_does_not_define",
+        "properties_field_beside_an_optional_field",
+        "optional_properties_field_beside_an_optional_field",
+        "properties_field_with_pattern_keys",
+        "properties_field_whose_unwrapped_value_cannot_fit",
+        "string_properties_field",
     ],
 )
 def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_schema_declares(
@@ -1188,6 +1230,27 @@ def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_sch
             _PALETTE_ANSWER,
         ),
         (_STRING_PROPERTIES_FIELD_SCHEMA, {"properties": "tall"}),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "additionalProperties": False}, {"$ref": "#/$defs/Inner"}
+            ),
+            {"properties": {}},
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "properties": {}, "additionalProperties": False}, {"$ref": "#/$defs/Inner"}
+            ),
+            {"properties": {}},
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "additionalProperties": {"type": "string"}}, {"$ref": "#/$defs/Inner"}
+            ),
+            {"properties": {"color": "red"}},
+        ),
+        (_noted_palette_schema(["properties"]), {**_PALETTE_ANSWER, "note": "x"}),
+        (_noted_palette_schema([]), {"note": "x"}),
+        (_schema_with_a_defined_properties_field(_TREE_DEFINITION, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
     ],
     ids=[
         "inline_field",
@@ -1197,6 +1260,12 @@ def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_sch
         "one_of_field",
         "field_open_to_other_keys_that_requires_one",
         "string_field",
+        "closed_field_declaring_no_names",
+        "closed_field_with_an_empty_names_map",
+        "string_map_field",
+        "field_beside_an_optional_field",
+        "optional_field_beside_an_optional_field",
+        "field_holding_a_string_properties_field",
     ],
 )
 def test_bedrock_converse_json_schema_unwraps_a_second_properties_wrapper_around_a_properties_field(
@@ -1209,6 +1278,33 @@ def test_bedrock_converse_json_schema_unwraps_a_second_properties_wrapper_around
     choice: Final = response.choices[0]
     assert choice.message.tool_calls is None
     assert json.loads(choice.message.content) == answer
+
+
+@pytest.mark.parametrize(
+    ("value_schema", "value"),
+    [
+        ({"type": "integer"}, 5),
+        ({"type": "integer"}, 5.0),
+        ({"type": "number"}, 2.5),
+        ({"type": "boolean"}, True),
+        ({"type": "null"}, None),
+        ({"type": "array"}, [1]),
+    ],
+    ids=["integer", "integer_written_as_float", "number", "boolean", "null", "array"],
+)
+def test_bedrock_converse_json_schema_keeps_a_map_properties_field_holding_a_value_of_its_type(
+    value_schema: Mapping[str, object], value: object
+) -> None:
+    response_format: Final = _schema_with_a_defined_properties_field(
+        {"additionalProperties": value_schema}, {"$ref": "#/$defs/Inner"}
+    )
+    answer: Final = {"properties": {"properties": value}}
+
+    response: Final = _llama_json_schema_reply(
+        _json_tool_call_reply(answer, written_as_text=True), False, response_format=response_format
+    )
+
+    assert json.loads(response.choices[0].message.content) == answer
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])

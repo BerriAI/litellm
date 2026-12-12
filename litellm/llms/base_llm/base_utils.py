@@ -208,16 +208,57 @@ def convert_tool_response_to_message(
 _convert_tool_response_to_message = convert_tool_response_to_message
 
 
+def _json_types(value: object) -> frozenset[str]:
+    match value:
+        case bool():
+            return frozenset({"boolean"})
+        case int():
+            return frozenset({"integer", "number"})
+        case float():
+            return frozenset({"integer", "number"}) if value.is_integer() else frozenset({"number"})
+        case str():
+            return frozenset({"string"})
+        case None:
+            return frozenset({"null"})
+        case list():
+            return frozenset({"array"})
+        case _:
+            return frozenset({"object"})
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectShape:
+    required_names: frozenset[str]
+    value_types: Mapping[str, frozenset[str]]
+    undeclared_value_types: frozenset[str] | None
+
+    def holds(self, value: Mapping[str, object]) -> bool:
+        return self.required_names.issubset(value) and all(
+            self._holds_entry(key, entry) for key, entry in value.items()
+        )
+
+    def _holds_entry(self, key: str, entry: object) -> bool:
+        types: Final = self.value_types.get(key, self.undeclared_value_types)
+        return types is not None and (not types or not types.isdisjoint(_json_types(entry)))
+
+
+_ANY_OBJECT: Final = ObjectShape(frozenset(), MappingProxyType({}), frozenset())
+
+
 @dataclass(frozen=True, slots=True)
 class ResponseFormatSchema:
     declared_names: frozenset[str]
     required_names: frozenset[str] = frozenset()
     allows_undeclared_keys: bool = False
-    properties_field_accepts_a_properties_key: bool = True
+    shape: ObjectShape = _ANY_OBJECT
+    properties_field_shapes: tuple[ObjectShape, ...] = (_ANY_OBJECT,)
 
     @property
     def accepts_a_lone_undeclared_key(self) -> bool:
         return self.allows_undeclared_keys and not self.required_names
+
+    def properties_field_holds(self, value: Mapping[str, object]) -> bool:
+        return any(shape.holds(value) for shape in self.properties_field_shapes)
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -314,7 +355,8 @@ def response_format_schema(value: object) -> ResponseFormatSchema | None:
         declared_names=frozenset(properties) | required_names,
         required_names=required_names,
         allows_undeclared_keys=_allows_undeclared_keys(document),
-        properties_field_accepts_a_properties_key=_properties_field_accepts_a_properties_key(document, properties),
+        shape=_object_shape(document, document) or _ANY_OBJECT,
+        properties_field_shapes=_properties_field_shapes(document, properties),
     )
 
 
@@ -330,22 +372,39 @@ def _resolved_schema(document: Mapping[str, JsonValue], schema: object) -> Mappi
     return _local_definition(document, reference) if isinstance(reference, str) else written
 
 
-def _accepts_a_lone_properties_key(schema: Mapping[str, JsonValue] | None) -> bool:
+def _schema_types(schema: Mapping[str, JsonValue] | None) -> frozenset[str]:
+    schema_type: Final = None if schema is None else schema.get("type")
+    return _names([schema_type] if isinstance(schema_type, str) else schema_type)
+
+
+def _undeclared_value_types(schema: Mapping[str, JsonValue], declared_any: bool) -> frozenset[str] | None:
+    additional_properties: Final = schema.get("additionalProperties")
+    open_by_default: Final = additional_properties is None and not declared_any
+    if additional_properties is True or open_by_default or as_json_object(schema.get("patternProperties")):
+        return frozenset()
+    additional_schema: Final = as_json_object(additional_properties)
+    return None if additional_schema is None else _schema_types(additional_schema)
+
+
+def _object_shape(document: Mapping[str, JsonValue], schema: Mapping[str, JsonValue] | None) -> ObjectShape | None:
     if schema is None:
-        return True
-    if not _names(schema.get("required", ())) <= {"properties"}:
-        return False
-    declared: Final = as_json_object(schema.get("properties"))
-    if declared is not None:
-        return "properties" in declared or _allows_undeclared_keys(schema)
-    schema_type: Final = schema.get("type")
-    types: Final = _names([schema_type] if isinstance(schema_type, str) else schema_type)
-    return not types or "object" in types
+        return _ANY_OBJECT
+    types: Final = _schema_types(schema)
+    if types and "object" not in types:
+        return None
+    declared: Final = as_json_object(schema.get("properties")) or {}
+    return ObjectShape(
+        required_names=_names(schema.get("required", ())),
+        value_types=MappingProxyType(
+            {name: _schema_types(_resolved_schema(document, value)) for name, value in declared.items()}
+        ),
+        undeclared_value_types=_undeclared_value_types(schema, bool(declared)),
+    )
 
 
-def _properties_field_accepts_a_properties_key(
+def _properties_field_shapes(
     document: Mapping[str, JsonValue], properties: Mapping[str, JsonValue]
-) -> bool:
+) -> tuple[ObjectShape, ...]:
     field_schema: Final = _resolved_schema(document, properties.get("properties"))
     alternatives: Final = None if field_schema is None else field_schema.get("anyOf", field_schema.get("oneOf"))
     branches: Final = (
@@ -353,7 +412,8 @@ def _properties_field_accepts_a_properties_key(
         if isinstance(alternatives, list) and alternatives
         else (field_schema,)
     )
-    return any(_accepts_a_lone_properties_key(branch) for branch in branches)
+    shapes: Final = (_object_shape(document, branch) for branch in branches)
+    return tuple(shape for shape in shapes if shape is not None)
 
 
 RESPONSE_FORMAT_ENVELOPE_NAME_KEYS: Final = frozenset({"name", "tool_name"})
