@@ -5522,7 +5522,11 @@ def _db_managed_general_settings_keys() -> frozenset[str]:
 
 def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
     for name in fields:
-        if name in (REQUIRED_CUSTOMER_HEADERS_SETTING, "agentcore_caller_token_runtime_arns"):
+        if name in (
+            REQUIRED_CUSTOMER_HEADERS_SETTING,
+            "agentcore_caller_token_runtime_arns",
+            "fail_startup_on_invalid_guardrail",
+        ):
             raise HTTPException(
                 status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
             )

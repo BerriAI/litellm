@@ -4834,3 +4834,21 @@ def test_agentcore_runtime_allowlist_is_yaml_owned_and_cleared_on_reload() -> No
     assert config.agentcore_caller_token_runtime_arns == {arn}
     config._load_yaml_settings_stores({})
     assert not config.agentcore_caller_token_runtime_arns
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_fail_startup_on_invalid_guardrail_write_is_refused_when_the_yaml_leaves_it_unset(value: bool) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config: Final = ProxyConfig()
+    config._load_yaml_settings_stores({"general_settings": {}})
+    with pytest.raises(
+        HTTPException,
+        match=r"general_settings\.fail_startup_on_invalid_guardrail can only be set in the YAML config file",
+    ) as refused:
+        config.reject_config_owned_writes(
+            section_name="general_settings", changed_keys={"fail_startup_on_invalid_guardrail": value}
+        )
+    assert refused.value.status_code == 400
