@@ -743,3 +743,20 @@ async def test_azure_file_reads_ignore_an_http_handler_passed_as_the_client(
 
     assert file_ids == ("file-abc123",)
     assert [call.request.headers["api-key"] for call in azure_route.calls] == ["litellm-built-client-key"]
+
+
+@pytest.mark.parametrize(
+    "operation,call",
+    [
+        ("file_retrieve", lambda: litellm.file_retrieve(custom_llm_provider="groq", file_id="file-1")),
+        ("file_delete", lambda: litellm.file_delete(custom_llm_provider="groq", file_id="file-1")),
+        ("file_content", lambda: litellm.file_content(custom_llm_provider="groq", file_id="file-1")),
+    ],
+    ids=["file_retrieve", "file_delete", "file_content"],
+)
+def test_unsupported_provider_error_names_the_operation(operation, call):
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        call()
+
+    assert f"for '{operation}'" in str(exc_info.value)
+    assert exc_info.value.response.request.method == operation.upper()
