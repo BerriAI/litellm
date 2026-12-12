@@ -29,9 +29,10 @@ from litellm.router_utils.fallback_event_handlers import carry_superseded_attemp
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 
 
-def _make_streaming_response(chunks):
+def _make_streaming_response(chunks, *, content_type: str = ""):
     mock = MagicMock(spec=httpx.Response)
     mock.status_code = 200
+    mock.headers = httpx.Headers({"content-type": content_type})
 
     async def _aiter_bytes():
         for c in chunks:
@@ -384,6 +385,33 @@ async def test_chunk_processor_stamps_completion_start_time_on_cost_injection_pa
         litellm_mod.include_cost_in_streaming_usage = original
 
     mock_logging_obj.update_completion_start_time.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_chunk_processor_forwards_non_sse_messages_chunks_with_cost_injection_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks: Final = [b'{"text":"first"}\n', b'{"text":"second"}\n']
+    response: Final = _make_streaming_response(chunks, content_type="application/x-ndjson")
+    logging_obj: Final = _unarmed_logging_obj(model="claude-haiku-4-5")
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", True)
+
+    received: Final = [
+        chunk
+        async for chunk in PassThroughStreamingHandler.chunk_processor(
+            response=response,
+            request_body={"model": "claude-haiku-4-5"},
+            litellm_logging_obj=logging_obj,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime(2026, 1, 1),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+            route_streaming_logging=AsyncMock(),
+        )
+    ]
+    await asyncio.sleep(0)
+
+    assert received == chunks
 
 
 def _openai_passthrough_stream_chunks():

@@ -282,11 +282,16 @@ class PassThroughStreamingHandler:
         request_headers: Final = proxy_request_headers(
             as_str_mapping(litellm_logging_obj.model_call_details.get("litellm_params"))
         )
+        # Custom pass-through URLs ending in /v1/messages can also serve non-SSE streams.
+        response_headers: Final = as_str_mapping(attribute_or_none(response, "headers"))
+        content_type: Final = response_headers.get("content-type") if response_headers is not None else None
+        media_type: Final = content_type.partition(";")[0].strip().lower() if isinstance(content_type, str) else ""
         cost_injection_active: Final = (
             stream_cost_injection_requested(request_headers)
             and bool(model_name)
             and (
-                endpoint_type in (EndpointType.ANTHROPIC, EndpointType.OPENAI)
+                endpoint_type == EndpointType.OPENAI
+                or (endpoint_type == EndpointType.ANTHROPIC and media_type in ("", "text/event-stream"))
                 or (
                     endpoint_type == EndpointType.VERTEX_AI
                     and ("streamRawPredict" in url_route or "rawPredict" in url_route)
