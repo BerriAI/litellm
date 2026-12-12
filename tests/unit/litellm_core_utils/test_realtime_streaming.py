@@ -2,6 +2,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import logging
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -17,6 +18,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
 from litellm.constants import (
@@ -8888,7 +8890,9 @@ async def test_a_client_hanging_up_between_responses_ends_the_session_without_a_
 
 
 @pytest.mark.asyncio
-async def test_a_hung_up_session_is_logged_once_the_usage_wait_passes_when_the_backend_never_answers_the_cancel():
+async def test_a_hung_up_session_is_logged_once_the_usage_wait_passes_when_the_backend_never_answers_the_cancel(
+    caplog: pytest.LogCaptureFixture,
+):
     backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {})
     session: Final = _hung_up_session(
         backend,
@@ -8896,11 +8900,20 @@ async def test_a_hung_up_session_is_logged_once_the_usage_wait_passes_when_the_b
         open_response_usage_wait_seconds=0.1,
     )
 
-    ended, _ = await asyncio.wait((asyncio.ensure_future(session.relay.run()),), timeout=3)
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            ended, _ = await asyncio.wait((asyncio.ensure_future(session.relay.run()),), timeout=3)
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
 
     assert ended, "the hung-up session waited on the cancelled response forever"
     assert backend.cancelled == ("resp_1",)
     assert session.billed_usage().total_tokens == 0
+    assert any(
+        record.levelno == logging.WARNING and "usage of 1 cut-off responses" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio

@@ -2294,7 +2294,13 @@ class RealTimeStreaming:
         try:
             await asyncio.wait_for(self._cancel_and_record_open_responses(), self._open_response_usage_wait_seconds)
         except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed) as e:
-            verbose_logger.debug("Realtime: logging the session without the usage of responses still open: %s", e)
+            verbose_logger.warning(
+                "Realtime: the provider did not report the usage of %d cut-off responses within %s s, "
+                "so the session is logged without it: %r",
+                len(self._open_response_ids),
+                self._open_response_usage_wait_seconds,
+                e,
+            )
 
     async def _settle_open_responses_then_end_session(self, transport_refusal: Exception | None) -> None:
         try:
