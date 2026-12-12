@@ -21,6 +21,7 @@ external = [
 "litellm/caching/caching.py" = ["PLC0414"]
 "litellm/exceptions.py" = ["PLC0414"]
 "litellm/integrations/custom_logger.py" = ["PLC0414"]
+"litellm/litellm_core_utils/prompt_templates/factory.py" = ["PLC0414"]
 "litellm/litellm_core_utils/core_helpers.py" = ["PLC0414"]
 "litellm/llms/azure/common_utils.py" = ["PLC0414"]
 "litellm/llms/azure_ai/common_utils.py" = ["PLC0414"]

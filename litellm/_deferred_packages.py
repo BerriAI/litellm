@@ -12,9 +12,11 @@ import os
 import sys
 import threading
 from collections.abc import Iterator, Mapping
+from contextlib import suppress
 from functools import cached_property
 from importlib.abc import InspectLoader, Loader, MetaPathFinder
 from importlib.machinery import ModuleSpec, PathFinder
+from itertools import chain
 from types import ModuleType
 from typing import Final
 
@@ -32,6 +34,27 @@ def _relative_imports(init_source: str) -> Iterator[tuple[str, tuple[str, str]]]
             yield from ((alias.asname or alias.name, (node.module, alias.name)) for alias in node.names)
 
 
+def _sets_module(node: ast.AST) -> bool:
+    return isinstance(node, ast.Assign) and any(
+        isinstance(target, ast.Attribute) and target.attr == "__module__" for target in node.targets
+    )
+
+
+def _all_literal(node: ast.stmt) -> Iterator[str]:
+    if not isinstance(node, ast.Assign) or not isinstance(node.value, (ast.List, ast.Tuple)):
+        return
+    if any(isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets):
+        yield from (e.value for e in node.value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str))
+
+
+def _names_given_the_package_as_module(init_source: str) -> frozenset[str]:
+    """The `__all__` names of an `__init__` that sets `__module__` on its exports, as the OpenAI SDK does."""
+    tree: Final = ast.parse(init_source)
+    if not any(map(_sets_module, ast.walk(tree))):
+        return frozenset()
+    return frozenset(chain.from_iterable(map(_all_literal, tree.body)))
+
+
 class _PendingInit:
     def __init__(self, package: str, loader: Loader) -> None:
         self.loader: Final = loader
@@ -42,6 +65,11 @@ class _PendingInit:
         """Maps each name the package `__init__` re-exports with `from .module import name` to (module, name)."""
         source: Final = self.loader.get_source(self._package) if isinstance(self.loader, InspectLoader) else None
         return {name: origin for name, origin in _relative_imports(source or "") if origin[1] != "*"}
+
+    @cached_property
+    def names_given_the_package_as_module(self) -> frozenset[str]:
+        source: Final = self.loader.get_source(self._package) if isinstance(self.loader, InspectLoader) else None
+        return _names_given_the_package_as_module(source or "")
 
 
 class _DeferredPackage(ModuleType):
@@ -70,6 +98,13 @@ class _DeferredPackage(ModuleType):
         except ImportError:
             return _NEEDS_INIT
 
+    def _give_package_as_module(self, pending: _PendingInit, submodule: str) -> None:
+        loaded: Final = sys.modules[f"{self.__name__}.{submodule}"]
+        for exported in pending.names_given_the_package_as_module:
+            if (origin := pending.reexports.get(exported)) is not None and origin[0] == submodule:
+                with suppress(TypeError, AttributeError):
+                    getattr(loaded, origin[1]).__module__ = self.__name__
+
     def __getattr__(self, name: str) -> object:
         qualified: Final = f"{self.__name__}.{name}"
         if not name.startswith("__") and PathFinder.find_spec(qualified, self.__path__) is not None:
@@ -80,6 +115,8 @@ class _DeferredPackage(ModuleType):
         if origin is None and name.startswith("__") and name != "__all__":
             raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
         if origin is not None and (value := self._reexported(origin)) is not _NEEDS_INIT:
+            if pending is not None:
+                self._give_package_as_module(pending, origin[0])
             return self.__dict__.setdefault(name, value)
         self._run_init()
         if name not in self.__dict__:
