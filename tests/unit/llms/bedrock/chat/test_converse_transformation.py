@@ -1175,9 +1175,29 @@ def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_sch
             ),
             _PALETTE_ANSWER,
         ),
+        (
+            _schema_with_a_defined_properties_field(
+                _PALETTE_DEFINITION, {"oneOf": [{"$ref": "#/$defs/Inner"}, {"type": "null"}]}
+            ),
+            _PALETTE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {**_PALETTE_DEFINITION, "additionalProperties": True}, {"$ref": "#/$defs/Inner"}
+            ),
+            _PALETTE_ANSWER,
+        ),
         (_STRING_PROPERTIES_FIELD_SCHEMA, {"properties": "tall"}),
     ],
-    ids=["inline_field", "field_by_ref", "field_by_draft_7_ref", "optional_field", "string_field"],
+    ids=[
+        "inline_field",
+        "field_by_ref",
+        "field_by_draft_7_ref",
+        "optional_field",
+        "one_of_field",
+        "field_open_to_other_keys_that_requires_one",
+        "string_field",
+    ],
 )
 def test_bedrock_converse_json_schema_unwraps_a_second_properties_wrapper_around_a_properties_field(
     stream: bool, written_as_text: bool, response_format: Mapping[str, object], answer: Mapping[str, object]

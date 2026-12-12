@@ -330,9 +330,11 @@ def _resolved_schema(document: Mapping[str, JsonValue], schema: object) -> Mappi
     return _local_definition(document, reference) if isinstance(reference, str) else written
 
 
-def _accepts_a_properties_key(schema: Mapping[str, JsonValue] | None) -> bool:
+def _accepts_a_lone_properties_key(schema: Mapping[str, JsonValue] | None) -> bool:
     if schema is None:
         return True
+    if not _names(schema.get("required", ())) <= {"properties"}:
+        return False
     declared: Final = as_json_object(schema.get("properties"))
     if declared is not None:
         return "properties" in declared or _allows_undeclared_keys(schema)
@@ -345,13 +347,13 @@ def _properties_field_accepts_a_properties_key(
     document: Mapping[str, JsonValue], properties: Mapping[str, JsonValue]
 ) -> bool:
     field_schema: Final = _resolved_schema(document, properties.get("properties"))
-    alternatives: Final = None if field_schema is None else field_schema.get("anyOf")
+    alternatives: Final = None if field_schema is None else field_schema.get("anyOf", field_schema.get("oneOf"))
     branches: Final = (
         tuple(_resolved_schema(document, branch) for branch in alternatives)
         if isinstance(alternatives, list) and alternatives
         else (field_schema,)
     )
-    return any(_accepts_a_properties_key(branch) for branch in branches)
+    return any(_accepts_a_lone_properties_key(branch) for branch in branches)
 
 
 RESPONSE_FORMAT_ENVELOPE_NAME_KEYS: Final = frozenset({"name", "tool_name"})
