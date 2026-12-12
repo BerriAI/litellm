@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 import litellm
 from litellm.constants import LITELLM_TRUNCATED_PAYLOAD_FIELD, PREVIOUS_RESPONSE_IDS_METADATA_KEY, REDACTED_BY_LITELLM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.prompt_templates.factory import EMPTY_TEXT_PLACEHOLDER
+from litellm.litellm_core_utils.prompt_templates.factory import EMPTY_TEXT_PLACEHOLDER, encode_tool_call_id_with_signature
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.redact_messages import redacted_standard_logging_payload
 from litellm.litellm_core_utils.tool_fields import chat_member_name, truncate_tool_name
@@ -25,6 +25,7 @@ from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _get_proxy_server_request_for_spend_logs_payload,
 )
 from litellm.responses.litellm_completion_transformation import session_handler
+from litellm.responses.litellm_completion_transformation.custom_tools import responses_call_id
 from litellm.responses.litellm_completion_transformation.session_handler import (
     ResponsesSessionHandler,
     StoredTurns,
@@ -1343,6 +1344,20 @@ async def test_a_turn_after_a_compaction_item_keeps_the_stored_call_its_tool_out
     assert roles == ["user", "assistant", "tool", "assistant"]
     assert _tool_call_ids(session["messages"][1]) == ("call_1",)
     assert ("user", "Weather in Paris?") not in map(_role_and_content, session["messages"])
+
+
+@pytest.mark.asyncio
+async def test_a_turn_after_a_compaction_item_keeps_the_stored_gemini_call_its_short_call_id_answers():
+    signed_id: Final = encode_tool_call_id_with_signature("call_1", "Ab+/" * 50)
+    stored_call_turn: Final = json.loads(json.dumps(_WEATHER_CALL_TURN).replace('"call_1"', json.dumps(signed_id)))
+    short_id: Final = responses_call_id(signed_id)
+    answer: Final = json.loads(json.dumps(_compacted_weather_answer("resp_compacted")).replace("call_1", short_id))
+
+    session: Final = await _history_from_stored_turns((stored_call_turn, answer), "resp_compacted")
+
+    roles: Final = [_role_and_content(message)[0] for message in session["messages"]]
+    assert roles == ["user", "assistant", "tool", "assistant"]
+    assert _tool_call_ids(session["messages"][1]) == (signed_id,)
 
 
 @pytest.mark.asyncio

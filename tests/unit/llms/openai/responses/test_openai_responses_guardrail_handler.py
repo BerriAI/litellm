@@ -79,6 +79,11 @@ from litellm.responses.litellm_completion_transformation.transformation import (
 )
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.responses.litellm_completion_transformation.tool_search import build_tool_search_call
+from litellm.responses.litellm_completion_transformation.custom_tools import (
+    openai_shaped_tool_call_item_id,
+    responses_call_id,
+)
+from litellm.litellm_core_utils.prompt_templates.factory import encode_tool_call_id_with_signature
 from litellm.types.responses.main import (
     CustomToolCallOutputItem,
     build_web_search_call,
@@ -4049,6 +4054,88 @@ class TestStructuredMessagesWriteBack:
         developer = next(item for item in result["input"] if item.get("role") == "developer")
         assert developer["content"] == [{"type": "input_text", "text": "Always answer in French."}]
         assert _texts(next(item for item in result["input"] if item.get("role") == "user")) == [COMPRESSED_MARKER]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("call_type", "call_body", "output_type"),
+        [
+            ("function_call", {"arguments": '{"city": "Paris"}'}, "function_call_output"),
+            ("custom_tool_call", {"input": "Paris"}, "custom_tool_call_output"),
+        ],
+    )
+    async def test_full_conversion_keeps_the_gemini_thought_signature_a_call_item_id_carries(
+        self, call_type: str, call_body: dict[str, str], output_type: str
+    ):
+        signed_tool_id: Final = encode_tool_call_id_with_signature("call_7", "Ab+/" * 200)
+        signed_call: Final = {
+            "type": call_type,
+            "id": openai_shaped_tool_call_item_id(call_type, signed_tool_id),
+            "call_id": responses_call_id(signed_tool_id),
+            "name": "get_weather",
+            **call_body,
+        }
+        data: Final = {
+            "model": "gemini/gemini-3.5-flash",
+            "input": [
+                {"role": "user", "content": "memo " * 400},
+                signed_call,
+                {"type": output_type, "call_id": signed_call["call_id"], "output": "14C"},
+                {"role": "user", "content": "Thanks"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, DroppingRewriteGuardrail())
+
+        tool_call_types: Final = ("function_call", "custom_tool_call")
+        sent_calls: Final = [item for item in result["input"] if item.get("type") in tool_call_types]
+        assert [call["call_id"] for call in sent_calls] == [signed_call["call_id"]]
+        replayed: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=result["input"], responses_api_request={}, replay_reasoning=True
+        )
+        replayed_call_ids: Final = [
+            call["id"] for call in chain.from_iterable(message.get("tool_calls") or () for message in replayed)
+        ]
+        assert replayed_call_ids == [signed_tool_id]
+
+    @pytest.mark.asyncio
+    async def test_full_conversion_never_copies_one_signature_onto_calls_sharing_its_call_id(self):
+        signature: Final = "Ab+/" * 200
+        signed_tool_id: Final = encode_tool_call_id_with_signature("call_7", signature)
+        call_id: Final = responses_call_id(signed_tool_id)
+        unsigned_call: Final = {"type": "function_call", "call_id": call_id, "name": "get_weather", "arguments": "{}"}
+        signed_call: Final = {**unsigned_call, "id": openai_shaped_tool_call_item_id("function_call", signed_tool_id)}
+        data: Final = {
+            "model": "gemini/gemini-3.5-flash",
+            "input": [
+                {"role": "user", "content": "memo " * 400},
+                signed_call,
+                *[unsigned_call] * 39,
+                {"type": "function_call_output", "call_id": call_id, "output": "14C"},
+                {"role": "user", "content": "Thanks"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, DroppingRewriteGuardrail())
+
+        assert json.dumps(result["input"]).count(signature) <= 1
+
+    @pytest.mark.asyncio
+    async def test_full_conversion_puts_no_signed_id_back_on_a_tool_output(self):
+        signed_tool_id: Final = encode_tool_call_id_with_signature("call_7", "Ab+/" * 200)
+        call_id: Final = responses_call_id(signed_tool_id)
+        data: Final = {
+            "model": "gemini/gemini-3.5-flash",
+            "input": [
+                {"role": "user", "content": "memo " * 400},
+                {"type": "function_call", "call_id": call_id, "name": "get_weather", "arguments": "{}"},
+                {"type": "function_call_output", "id": signed_tool_id, "call_id": call_id, "output": "14C"},
+                {"role": "user", "content": "Thanks"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, DroppingRewriteGuardrail())
+
+        assert signed_tool_id not in json.dumps(result["input"])
 
     @pytest.mark.asyncio
     async def test_same_inputs_object_back_keeps_the_text_mapping(self):

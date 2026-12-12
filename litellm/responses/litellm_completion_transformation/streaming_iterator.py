@@ -34,6 +34,7 @@ from litellm.responses.litellm_completion_transformation.custom_tools import (
     extract_custom_tool_names,
     is_custom_tool_call,
     serialize_tool_call_arguments,
+    signed_tool_call_id,
 )
 from litellm.responses.litellm_completion_transformation.reasoning_items import mint_reasoning_item_id
 from litellm.responses.litellm_completion_transformation.tool_search import (
@@ -431,7 +432,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 return self._tool_search_output_index_by_call_id.get(str(getattr(item, "call_id", None)))
             case _:
                 call_id: Final = getattr(item, "call_id", None) or str(getattr(item, "id", "")).removeprefix("ws_")
-                return self._tool_output_index_by_call_id.get(str(call_id))
+                signed: Final = signed_tool_call_id(
+                    {key: getattr(item, key, None) for key in ("type", "id", "call_id")}
+                )
+                return self._tool_output_index_by_call_id.get(signed[1] if signed is not None else str(call_id))
 
     def _streamed_output_position(self, item: object) -> tuple[bool, int]:
         index: Final = self._streamed_output_index(item)
