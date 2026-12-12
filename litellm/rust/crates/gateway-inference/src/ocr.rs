@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
+
 use axum::{
     Json,
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
+use litellm_auth::InputSource;
 use litellm_inference_ocr::{
     OcrRoute,
     types::{LiteLLMOcrRequest, OcrConnectionInputs, OcrDocumentInput},
@@ -123,6 +126,7 @@ impl RouteAttempt for OcrAttempt<'_> {
             },
             None => decode_request_value::<OcrDocument>(self.document.clone(), "document")?.into(),
         };
+        let input_sources = request_input_sources(&self.options, attempt.params.as_deref());
         let call = LiteLLMOcrRequest::from_inputs(
             deployment.params.model.clone(),
             document,
@@ -137,6 +141,7 @@ impl RouteAttempt for OcrAttempt<'_> {
                     <Self as Endpoint>::is_streaming(&self.options),
                     None,
                 ),
+                input_sources,
                 ..Default::default()
             },
         )?;
@@ -153,6 +158,20 @@ impl RouteAttempt for OcrAttempt<'_> {
     }
 }
 
+fn request_input_sources(
+    options: &Map<String, Value>,
+    attempt_params: Option<&Map<String, Value>>,
+) -> BTreeMap<String, InputSource> {
+    options
+        .keys()
+        .filter(|name| {
+            !matches!(name.as_str(), "api_key" | "api_base" | "extra_headers")
+                && !attempt_params.is_some_and(|params| params.contains_key(name.as_str()))
+        })
+        .map(|name| (name.clone(), InputSource::Request))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -166,5 +185,32 @@ mod tests {
     fn an_ocr_call_always_runs_under_the_unary_timeout(#[case] body: Value) {
         let body: Map<String, Value> = serde_json::from_value(body).unwrap();
         assert!(!<OcrAttempt<'_> as Endpoint>::is_streaming(&body));
+    }
+
+    #[rstest]
+    #[case::caller_field_tagged(
+        json!({"vertex_credentials": "/etc/passwd", "api_key": "k"}),
+        None,
+        &["vertex_credentials"],
+    )]
+    #[case::fallback_override_untagged(
+        json!({"vertex_credentials": null, "vertex_project": "caller-proj"}),
+        Some(json!({"vertex_credentials": "/var/secrets/gcp.json"})),
+        &["vertex_project"],
+    )]
+    fn request_input_sources_tracks_caller_fields_except_fallback_overrides(
+        #[case] options: Value,
+        #[case] attempt_params: Option<Value>,
+        #[case] expected_keys: &[&str],
+    ) {
+        let options: Map<String, Value> = serde_json::from_value(options).unwrap();
+        let attempt_params: Option<Map<String, Value>> =
+            attempt_params.map(|v| serde_json::from_value(v).unwrap());
+        let sources = request_input_sources(&options, attempt_params.as_ref());
+        let expected: BTreeMap<String, InputSource> = expected_keys
+            .iter()
+            .map(|k| ((*k).to_string(), InputSource::Request))
+            .collect();
+        assert_eq!(sources, expected);
     }
 }
