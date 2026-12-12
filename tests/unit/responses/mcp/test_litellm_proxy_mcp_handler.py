@@ -17,6 +17,7 @@ from mcp.types import Tool as MCPTool
 from openai.types.responses.tool_param import Mcp
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -1812,7 +1813,11 @@ async def test_concurrent_bridge_calls_use_their_own_served_metadata(monkeypatch
     manager: Final = MCPServerManager()
     server: Final = MCPServer(server_id="bridge", name="bridge", transport=MCPTransport.http, url="http://upstream")
     manager.registry = {server.server_id: server}
-    user: Final = UserAPIKeyAuth(api_key="sk-bridge", user_id="bridge-user")
+    user: Final = UserAPIKeyAuth(
+        api_key=STUB_KEY,
+        user_id="bridge-user",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="op-bridge", mcp_servers=["bridge"]),
+    )
     upstream: Final = [
         MCPTool(
             name="echo",
@@ -1889,7 +1894,9 @@ TOOLSET_ROWS: Final = (
         tools=[{"server_id": "srv-1", "tool_name": "add"}, {"server_id": "srv-1", "tool_name": "calc-subtract"}],
     ),
     MCPToolset(
-        toolset_id="ts-subtract", toolset_name="subtract-toolset", tools=[{"server_id": "srv-1", "tool_name": "subtract"}]
+        toolset_id="ts-subtract",
+        toolset_name="subtract-toolset",
+        tools=[{"server_id": "srv-1", "tool_name": "subtract"}],
     ),
 )
 GATEWAY_SERVERS: Final = (
@@ -2027,7 +2034,11 @@ async def _calls_the_entries_run(
         monkeypatch, user, mcp_tools, _team_grants(*granted_toolsets), servers=servers
     )
     _deduplicated, tool_server_map = LiteLLM_Proxy_MCP_Handler._deduplicate_mcp_tools(tools, server_names)
-    tool_choice: Final = {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "mcp", "server_label": allowed_label}]}
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "mcp", "server_label": allowed_label}],
+    }
     gateway: Final = await LiteLLM_Proxy_MCP_Handler.gateway_tools(
         tool_choice, {**tool_server_map, **unresolvable_tools}, mcp_tools, user, _team_grants(*granted_toolsets)
     )
@@ -2047,10 +2058,10 @@ async def _calls_the_entries_run(
     ("labeled_server_urls", "allowed_label", "runs"),
     [
         ({"team": "litellm_proxy/mcp/team-toolset", "docs": "litellm_proxy/mcp/docs"}, "team", ("calc-add",)),
-        ({"team": "litellm_proxy/mcp/team-toolset", "docs": "litellm_proxy/mcp/docs"}, "docs", ("docs-lookup",)),
+        ({"team": "litellm_proxy/mcp/team-toolset", "docs": "litellm_proxy/mcp/docs"}, "docs", ()),
         ({"team": "litellm_proxy/mcp/team-toolset", "other": "litellm_proxy/mcp/other-toolset"}, "other", ()),
     ],
-    ids=["granted_toolset", "server_beside_a_toolset", "ungranted_toolset"],
+    ids=["granted_toolset", "server_beside_a_toolset_the_key_does_not_hold", "ungranted_toolset"],
 )
 async def test_an_mcp_entry_allows_only_the_tools_its_labels_toolset_or_server_serves(
     monkeypatch: pytest.MonkeyPatch,
