@@ -16,6 +16,10 @@ from litellm.litellm_core_utils.prompt_templates.factory import parse_mime_type
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     get_image_mime_type_from_url,
 )
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    drop_mid_conversation_system,
+    drops_mid_conversation_system,
+)
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_from_thinking,
 )
@@ -273,8 +277,13 @@ class HostedVLLMChatConfig(OpenAIGPTConfig):
         - video files from file_id or file_data to video_url
         - thinking_blocks and non-string reasoning_content on assistant messages
           are removed, and content lists are converted to strings for vLLM compatibility
+        - system messages after the leading run are removed when
+          LITELLM_DROP_MIDTURN_SYSTEM=true, for chat templates that reject them
         """
-        filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(messages)
+        kept_messages: Final = (
+            list(drop_mid_conversation_system(messages)) if drops_mid_conversation_system() else messages
+        )
+        filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(kept_messages)
         vllm_messages: Final = [self._vllm_message(message) for message in filled_messages]
         if is_async:
             return super()._transform_messages(vllm_messages, model, is_async=True)
