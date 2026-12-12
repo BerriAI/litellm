@@ -57,7 +57,7 @@ describe("TopAgents row navigation", () => {
 
   it("should reorder the list and its shares when another metric is selected", async () => {
     const user = userEvent.setup();
-    const costly = [rows[0], { ...rows[1], total_spend: 12, total_requests: 3 }];
+    const costly = [rows[0], { ...rows[1], total_spend: 12, total_requests: 4 }];
     render(<TopAgents rows={costly} daily={[]} loading={false} totalTokens={600} onOpenAgent={vi.fn()} />);
     const listed = () => screen.getAllByRole("listitem").map((item) => item.textContent);
 
@@ -74,8 +74,8 @@ describe("TopAgents row navigation", () => {
 
     await user.click(screen.getByRole("radio", { name: "Requests" }));
     expect(listed()).toEqual([
-      expect.stringMatching(/Claude Code.*75\.0%/),
-      expect.stringMatching(/Claude Desktop.*25\.0%/),
+      expect.stringMatching(/Claude Code.*80\.0%/),
+      expect.stringMatching(/Claude Desktop.*20\.0%/),
     ]);
 
     await user.click(screen.getByRole("radio", { name: "Tokens" }));
