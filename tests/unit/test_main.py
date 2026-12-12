@@ -16057,3 +16057,56 @@ def test_a_mocked_completion_still_logs_only_the_read_timeout(
     message: Final = response.choices[0].message
     assert tuple(call.function.name for call in message.tool_calls or ()) == tool_names
     assert logging_obj.litellm_params["timeout"] == 10.0
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_fallback_from_an_opted_in_deployment_is_billed_at_its_own_prices(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    audio: Final = {"file": ("speech.mp3", b"fake-audio-bytes", "audio/mpeg")}
+    proxy_logger, _ = litellm.utils.function_setup(
+        "atranscription",
+        litellm.utils.Rules(),
+        datetime(2026, 1, 1),
+        model="transcriber",
+        litellm_call_id="proxy-opened-transcription",
+        **audio,
+    )
+    respx_mock.post("http://limited.test/v1/audio/transcriptions").mock(
+        return_value=httpx.Response(429, json={"error": {"message": "slow down", "type": "rate_limit_error"}})
+    )
+    respx_mock.post("http://priced.test/v1/audio/transcriptions").mock(
+        return_value=httpx.Response(
+            200, json={"text": "hi", "duration": 3.0}, headers={"x-litellm-response-cost": "0.0137"}
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "transcriber",
+                "litellm_params": {
+                    "model": "openai/router-transcriber",
+                    "api_base": "http://limited.test/v1",
+                    "api_key": "test-key",
+                    "bill_provider_reported_cost": True,
+                },
+            },
+            {
+                "model_name": "priced-transcriber",
+                "litellm_params": {
+                    "model": "openai/router-transcriber",
+                    "api_base": "http://priced.test/v1",
+                    "api_key": "test-key",
+                    "input_cost_per_second": 1e-04,
+                },
+            },
+        ],
+        fallbacks=[{"transcriber": ["priced-transcriber"]}],
+        num_retries=0,
+    )
+
+    response: Final = await router.atranscription(model="transcriber", litellm_logging_obj=proxy_logger, **audio)
+
+    assert response._hidden_params["response_cost"] == pytest.approx(3.0 * 1e-04), response._hidden_params

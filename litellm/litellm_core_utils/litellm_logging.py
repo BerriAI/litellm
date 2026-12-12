@@ -160,6 +160,7 @@ from litellm.litellm_core_utils.classifier_logging import (
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
+    bills_provider_reported_cost,
     claude_subscription_covers_cost,
     claude_subscription_usage,
     decoded_json_object,
@@ -6689,7 +6690,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 set_response_cost_in_hidden_params(
                     result.response,
                     provider_reported_usage_cost(
-                        result.response.usage, self.model_call_details.get("custom_llm_provider")
+                        result.response.usage,
+                        self.model_call_details.get("custom_llm_provider"),
+                        bills_provider_reported_cost(self._litellm_params_view),
                     ),
                 )
                 transformed_usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
@@ -6789,7 +6792,9 @@ class Logging(LiteLLMLoggingBaseClass):
             return self._anthropic_messages_logged_response(result=served)
         if call_type != CallTypes.anthropic_messages.value:
             return served
-        if not reports_native_messages_cost(self.model_call_details.get("custom_llm_provider")):
+        if not reports_native_messages_cost(
+            self.model_call_details.get("custom_llm_provider"), bills_provider_reported_cost(self._litellm_params_view)
+        ):
             return self._served_with_requested_speed(result=served)
         return self._anthropic_messages_logged_response(result=served)
 
@@ -6860,6 +6865,7 @@ class Logging(LiteLLMLoggingBaseClass):
         reported_cost: Final = native_messages_reported_cost(
             served_body.get("usage") if served_body is not None else None,
             self.model_call_details.get("custom_llm_provider"),
+            bills_provider_reported_cost(self._litellm_params_view),
         )
         provider_response_id: Final = _provider_response_id(raw_body)
         bridged: Final = self.bridged_model_response
@@ -6915,7 +6921,12 @@ class Logging(LiteLLMLoggingBaseClass):
         upstream_id: Final = _provider_response_id(body)
         row: Final = reparsed if upstream_id is None else reparsed.model_copy(update={"id": upstream_id})
         set_response_cost_in_hidden_params(
-            row, native_messages_reported_cost(body.get("usage"), self.model_call_details.get("custom_llm_provider"))
+            row,
+            native_messages_reported_cost(
+                body.get("usage"),
+                self.model_call_details.get("custom_llm_provider"),
+                bills_provider_reported_cost(self._litellm_params_view),
+            ),
         )
         return row
 

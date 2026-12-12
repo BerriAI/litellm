@@ -5444,6 +5444,17 @@ class TestConfigBaseForHealthCheck:
         assert base["api_key"] == "sk-configured"
         assert base["api_base"] == "https://configured.example/v1"
 
+    @pytest.mark.parametrize("bill_provider_reported_cost", [True, False])
+    def test_billing_the_providers_reported_cost_is_not_a_connection_override(
+        self, bill_provider_reported_cost: bool
+    ) -> None:
+        base = self._base(
+            self.CONFIG,
+            {"model": "openai/gpt-4o", "bill_provider_reported_cost": bill_provider_reported_cost},
+            selected_by_id=False,
+        )
+        assert (base["api_key"], base["api_base"]) == (self.CONFIG["api_key"], self.CONFIG["api_base"])
+
     def test_pricing_field_alongside_a_real_override_still_drops_credentials(self):
         base = self._base(
             self.CONFIG,

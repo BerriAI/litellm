@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 from collections.abc import Callable, Mapping, Sequence
@@ -3165,3 +3166,101 @@ def test_anthropic_fallback_attempts_survive_stream_assembly():
 
     assert _refusal_cost([attempt]) == 0
     assert _refusal_cost([attempt, attempt]) > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reported_cost", ("0", "0.25"), ids=("zero", "positive"))
+async def test_an_opted_in_stream_carries_the_reported_cost_header_on_its_final_usage_chunk(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, reported_cost: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    frames: Final = (
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500}},
+    )
+    body: Final = "".join(
+        f"data: {json.dumps({'id': 'chatcmpl-reported', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'reported-model', **frame})}\n\n"
+        for frame in frames
+    )
+    respx_mock.post("http://reported-cost.test/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream", "x-litellm-response-cost": reported_cost},
+            content=f"{body}data: [DONE]\n\n".encode(),
+        )
+    )
+
+    stream: Final = await litellm.acompletion(
+        model="openai/reported-model",
+        api_base="http://reported-cost.test/v1",
+        api_key="test-key",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        stream_options={"include_usage": True},
+        input_cost_per_token=1e-06,
+        output_cost_per_token=2e-06,
+        bill_provider_reported_cost=True,
+    )
+    usage_chunks: Final = [chunk.usage async for chunk in stream if getattr(chunk, "usage", None) is not None]
+
+    assert usage_chunks[-1].cost == pytest.approx(float(reported_cost)), usage_chunks[-1]
+
+
+@pytest.mark.asyncio
+async def test_an_opted_in_perplexity_stream_reporting_a_negative_cost_shows_and_bills_its_token_prices(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _LoggedCost(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.response_cost: object = None
+
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, Mapping[str, object]], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            self.response_cost = kwargs["standard_logging_object"]["response_cost"]
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    frames: Final = (
+        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500, "cost": -0.25},
+        },
+    )
+    body: Final = "".join(
+        f"data: {json.dumps({'id': 'chatcmpl-negative', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'sonar', **frame})}\n\n"
+        for frame in frames
+    )
+    respx_mock.route(host="perplexity.test").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=f"{body}data: [DONE]\n\n".encode()
+        )
+    )
+    recorder: Final = _LoggedCost()
+
+    stream: Final = await litellm.acompletion(
+        model="perplexity/sonar",
+        api_base="http://perplexity.test",
+        api_key="test-key",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        stream_options={"include_usage": True},
+        input_cost_per_token=1e-06,
+        output_cost_per_token=2e-06,
+        bill_provider_reported_cost=True,
+        callbacks=[recorder],
+    )
+    usage_chunks: Final = [chunk.usage async for chunk in stream if getattr(chunk, "usage", None) is not None]
+    for _ in range(50):
+        if recorder.response_cost is not None:
+            break
+        await asyncio.sleep(0.05)
+
+    token_priced: Final = 1000 * 1e-06 + 500 * 2e-06
+    assert recorder.response_cost == pytest.approx(token_priced)
+    assert usage_chunks[-1].cost == pytest.approx(token_priced), usage_chunks[-1]

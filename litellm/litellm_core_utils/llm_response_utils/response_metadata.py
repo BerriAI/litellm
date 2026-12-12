@@ -9,7 +9,11 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import LITELLM_DETAILED_TIMING
 from litellm.litellm_core_utils.core_helpers import (
+    RESPONSE_COST_HEADER,
     UPSTREAM_USAGE_COST,
+    as_str_mapping,
+    billable_header_cost,
+    bills_provider_reported_cost,
     get_litellm_metadata_from_kwargs,
     process_response_headers,
     stamp_litellm_bill_on_usage,
@@ -330,7 +334,7 @@ _RESPONSES_CALL_TYPES: Final = frozenset(
 )
 
 
-def _stamp_responses_usage_cost(result: object) -> None:
+def _stamp_responses_usage_cost(result: object, logging_obj: LiteLLMLoggingObject) -> None:
     """A non-streaming Responses body carries in ``usage.cost`` the bill its response-cost header reports, the way
     the streamed terminal event does."""
     if not isinstance(result, ResponsesAPIResponse) or UPSTREAM_USAGE_COST in result.hidden_params:
@@ -339,8 +343,17 @@ def _stamp_responses_usage_cost(result: object) -> None:
     bill: Final[object] = result.hidden_params.get("response_cost")
     if not isinstance(usage, ResponseAPIUsage) or isinstance(bill, bool) or not isinstance(bill, (int, float)):
         return
-    if bill > 0 or isinstance(usage.cost, (int, float)):
+    if bill > 0 or isinstance(usage.cost, (int, float)) or _bills_a_reported_zero(result, logging_obj):
         stamp_litellm_bill_on_usage(result, usage, float(bill))
+
+
+def _bills_a_reported_zero(result: ResponsesAPIResponse, logging_obj: LiteLLMLoggingObject) -> bool:
+    headers: Final = as_str_mapping(result.hidden_params.get("additional_headers"))
+    return (
+        headers is not None
+        and bills_provider_reported_cost(getattr(logging_obj, "litellm_params", None))
+        and billable_header_cost(headers.get(RESPONSE_COST_HEADER)) == 0
+    )
 
 
 def update_response_metadata(
@@ -379,7 +392,7 @@ def update_response_metadata(
     metadata.set_hidden_params(logging_obj, model, kwargs, cache_hit=cache_hit)
     metadata.apply()
     if logging_obj.stream is not True and logging_obj.call_type in _RESPONSES_CALL_TYPES:
-        _stamp_responses_usage_cost(result)
+        _stamp_responses_usage_cost(result, logging_obj)
     if logging_obj.stream is True:
         # the response assembled from the chunks never inherits the stream wrapper's
         # ``_hidden_params``, so the logging payload reads the timing from the logging object

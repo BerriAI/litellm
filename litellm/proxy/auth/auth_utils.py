@@ -642,6 +642,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     # Deployment opt-in: a caller-supplied false would switch off identity
     # forwarding and let the caller choose the `user` Fireworks sees.
     "fireworks_forward_user_id",
+    "bill_provider_reported_cost",
     # SDK-only field; also rejected outright in is_request_body_safe.
     "model_list",
     "vertex_ai_credentials",

@@ -288,6 +288,7 @@ class CostOptions:
     base_model: str | None = None
     max_budget: float | None = None
     budget_duration: str | None = None
+    bill_provider_reported_cost: bool | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -17,7 +17,7 @@ The proxy and the SDK price a call from `Logging.response_cost_calculator` in `l
 `completion_cost` in `entry.py` runs these steps in order.
 
 1. A cache hit returns 0.
-2. When the caller set no prices of its own, a cost the provider stated in the `llm_provider-x-litellm-response-cost` response header is returned as is.
+2. When the caller set no prices of its own, or the deployment sets `bill_provider_reported_cost`, a cost the provider stated in the `llm_provider-x-litellm-response-cost` response header is returned as is. The setting is read off the logging object's `litellm_params`.
 3. The call type is inferred from the response when it was not passed (`infer_call_type` in `shared/response_usage.py`), and it defaults to `completion`.
 4. A Responses WebSocket session is priced per service tier and returns early.
 5. The usage block is read off the response, and an unbilled Anthropic refusal returns 0.
@@ -48,7 +48,7 @@ The A2A, MCP, and search routes price the call directly from the `CostRequest`. 
 
 `token_cost` in `chat/token_route.py` prices one candidate.
 
-1. A cost the provider reported in the usage block is used, after discount and margin, unless the caller set prices or the call is a rerank with a registered price.
+1. A cost the provider reported in the usage block is used, after discount and margin, unless the caller set prices or the call is a rerank with a registered price. A deployment that sets `bill_provider_reported_cost` uses it in both cases, and also for the providers billed from their own usage fields (xAI, Perplexity, OpenCode Go).
 2. Together AI models priced by size and unmapped Replicate models take their own paths.
 3. `cost_per_token` in `dispatch.py` returns the prompt and completion cost.
 4. Azure routing fees and built-in tool costs (`shared/tool_call_cost_tracking.py`) are added.

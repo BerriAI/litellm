@@ -14,11 +14,13 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
+from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
     as_str_mapping,
+    bills_provider_reported_cost,
     chunk_usage,
     finite_cost,
     provider_reported_usage_cost,
@@ -1611,7 +1613,11 @@ def _stream_builder_response_cost(
     if _logged_provider(logging_obj) == LlmProviders.OPENCODE_GO.value:
         # usage.opencode only survives on the chunks, the assembled Usage keeps declared fields
         reported: Final = (
-            provider_reported_usage_cost(chunk_usage(chunk), LlmProviders.OPENCODE_GO.value)
+            provider_reported_usage_cost(
+                chunk_usage(chunk),
+                LlmProviders.OPENCODE_GO.value,
+                bills_provider_reported_cost(getattr(logging_obj, "litellm_params", None)),
+            )
             for chunk in reversed(chunks)
         )
         return next((cost for cost in reported if cost is not None), None)
@@ -1669,8 +1675,8 @@ def _carry_upstream_usage_cost(response: ModelResponse, chunks: Sequence[object]
 def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
     if logging_obj is None:
         return
-    if _logged_provider(logging_obj) in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS and (
-        finite_cost(getattr(usage, "cost", None)) is not None
+    if _logged_provider(logging_obj) in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS and _keeps_its_reported_cost(
+        usage, logging_obj
     ):
         return
     computed_cost: Final = logging_obj.response_cost_calculator(result=response)
@@ -1679,9 +1685,23 @@ def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_ob
     if (
         computed_cost > 0
         or isinstance(getattr(usage, "cost", None), (int, float))
-        or logging_obj.is_usage_explicitly_free(response)
+        or _bills_an_explicit_zero(response, logging_obj)
     ):
         stamp_litellm_bill_on_usage(response, usage, float(computed_cost))
+
+
+def _keeps_its_reported_cost(usage: Usage, logging_obj: "Logging") -> bool:
+    reported: Final = finite_cost(getattr(usage, "cost", None))
+    if reported is None:
+        return False
+    return reported >= 0 or not bills_provider_reported_cost(getattr(logging_obj, "litellm_params", None))
+
+
+def _bills_an_explicit_zero(response: ModelResponse, logging_obj: "Logging") -> bool:
+    return logging_obj.is_usage_explicitly_free(response) or (
+        bills_provider_reported_cost(getattr(logging_obj, "litellm_params", None))
+        and get_response_cost_from_hidden_params(get_hidden_params(response) or {}) == 0
+    )
 
 
 def _field_of(value: object, name: str) -> object:

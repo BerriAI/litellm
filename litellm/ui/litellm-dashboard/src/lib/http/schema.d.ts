@@ -40259,6 +40259,11 @@ export interface components {
             azure_username?: string | null;
             /** Bedrock Tags */
             bedrock_tags?: unknown[] | null;
+            /**
+             * Bill Provider Reported Cost
+             * @description Bill each request at the cost the provider reports in the response's `usage.cost`, even when this deployment sets its own prices. A response without a reported cost is priced from the deployment's prices or the cost map.
+             */
+            bill_provider_reported_cost?: boolean | null;
             /** Bucket Name */
             bucket_name?: string | null;
             /** Budget Duration */
@@ -58268,6 +58273,11 @@ export interface components {
             azure_username?: string | null;
             /** Bedrock Tags */
             bedrock_tags?: unknown[] | null;
+            /**
+             * Bill Provider Reported Cost
+             * @description Bill each request at the cost the provider reports in the response's `usage.cost`, even when this deployment sets its own prices. A response without a reported cost is priced from the deployment's prices or the cost map.
+             */
+            bill_provider_reported_cost?: boolean | null;
             /** Bucket Name */
             bucket_name?: string | null;
             /** Budget Duration */

@@ -739,3 +739,72 @@ async def test_arerank_resolves_provider_without_api_base_that_is_not_a_string(
         await litellm.arerank(model="cohere/rerank-v4.0-pro", query="hello", documents=["hello"], api_base=123)
 
     assert resolved_api_bases[0] is None, resolved_api_bases
+
+
+class _BilledCost(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.response_cost: object = None
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, Mapping[str, object]], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.response_cost = kwargs["standard_logging_object"]["response_cost"]
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+async def test_a_rerank_fallback_from_an_opted_in_deployment_is_billed_at_its_own_prices(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    recorder: Final = _BilledCost()
+    proxy_logger, _ = litellm.utils.function_setup(
+        "arerank",
+        litellm.utils.Rules(),
+        datetime(2026, 1, 1),
+        model="rerank-router",
+        query="hello",
+        documents=["hello", "world"],
+        callbacks=[recorder],
+        litellm_call_id="proxy-opened-call",
+    )
+    respx_mock.post("http://limited.test/v2/rerank").mock(
+        return_value=httpx.Response(429, json={"message": "slow down"})
+    )
+    respx_mock.post("http://priced.test/v2/rerank").mock(
+        return_value=httpx.Response(200, json={**COHERE_RERANK_RESPONSE, "usage": {"cost": 0.0137}})
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "rerank-router",
+                "litellm_params": {
+                    "model": "cohere/rerank-router-model",
+                    "api_base": "http://limited.test",
+                    "api_key": "test-key",
+                    "bill_provider_reported_cost": True,
+                },
+            },
+            {
+                "model_name": "priced-fallback",
+                "litellm_params": {
+                    "model": "cohere/rerank-router-model",
+                    "api_base": "http://priced.test",
+                    "api_key": "test-key",
+                    "input_cost_per_query": 0.001,
+                },
+            },
+        ],
+        fallbacks=[{"rerank-router": ["priced-fallback"]}],
+        num_retries=0,
+    )
+
+    await router.arerank(
+        model="rerank-router", query="hello", documents=["hello", "world"], litellm_logging_obj=proxy_logger
+    )
+    await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    assert recorder.response_cost == pytest.approx(1 * 0.001)

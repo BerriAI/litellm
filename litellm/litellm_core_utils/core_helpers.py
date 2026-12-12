@@ -1308,12 +1308,27 @@ def finite_reported_cost(value: object) -> float | None:
     return cost
 
 
-def _reported_cost_value(value: object) -> float | None:
-    """A reported cost is a number, or a breakdown whose total lives under ``total_cost``."""
+def _reported_cost_value(value: object, refuses_negative: bool) -> float | None:
+    """A reported cost is a number, or a breakdown whose total lives under ``total_cost``. A deployment that bills its
+    provider's reported cost refuses a negative one."""
     raw: Final[object] = value
-    if isinstance(value, Mapping):
-        return finite_reported_cost(_usage_field(raw, "total_cost"))
-    return finite_reported_cost(value)
+    cost: Final = (
+        finite_reported_cost(_usage_field(raw, "total_cost"))
+        if isinstance(value, Mapping)
+        else finite_reported_cost(value)
+    )
+    return None if refuses_negative and cost is not None and cost < 0 else cost
+
+
+def billable_header_cost(value: object) -> float | None:
+    """A cost stated in a response header, as a number or numeric text, finite and not negative."""
+    if not isinstance(value, (str, int, float)):
+        return None
+    try:
+        cost: Final = float(value)
+    except ValueError:
+        return None
+    return cost if math.isfinite(cost) and cost >= 0 else None
 
 
 def response_cost_in_hidden_params(response: _CarriesHiddenParams) -> float | None:
@@ -1344,6 +1359,30 @@ def chunk_usage(chunk: object) -> object:
 
 PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode_go"})
 
+BILL_PROVIDER_REPORTED_COST: Final = "bill_provider_reported_cost"
+
+
+def opts_in_to_reported_cost(value: object) -> bool:
+    """Reads the setting the way the ``GenericLiteLLMParams`` bool field does, so a ``"true"`` from SDK kwargs, YAML
+    config or a database row counts on every path."""
+    if value is None:
+        return False
+    try:
+        return _LAX_BOOL.validate_python(value)
+    except ValidationError:
+        return False
+
+
+def bills_provider_reported_cost(litellm_params: object) -> bool:
+    params: Final = as_str_mapping(litellm_params)
+    return params is not None and opts_in_to_reported_cost(params.get(BILL_PROVIDER_REPORTED_COST))
+
+
+def reported_cost_setting(value: object) -> Mapping[str, bool]:
+    """The setting one attempt writes onto the call's logger, ``False`` included, so a retry or fallback on the same
+    logger never inherits an earlier deployment's opt-in."""
+    return MappingProxyType({BILL_PROVIDER_REPORTED_COST: opts_in_to_reported_cost(value)})
+
 
 UPSTREAM_USAGE_COST: Final = "upstream_usage_cost"
 
@@ -1368,17 +1407,22 @@ def stamp_litellm_bill_on_usage(response: object, usage: object, bill: float) ->
     setattr(usage, "cost", bill)
 
 
-def billed_usage_cost(response: object, custom_llm_provider: str | None) -> float | None:
+def billed_usage_cost(
+    response: object, custom_llm_provider: str | None, bill_provider_reported_cost: bool = False
+) -> float | None:
     """The charge an OpenAI-compatible upstream reports in ``usage.cost``, skipped for providers billed from their own
-    usage fields. Once litellm wrote its own bill into ``usage.cost`` (the stream builder and the Responses terminal
-    event do), the upstream's figure is read from ``upstream_usage_cost`` instead."""
-    if custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS:
+    usage fields unless the deployment bills the provider-reported cost. Once litellm wrote its own bill into
+    ``usage.cost`` (the stream builder and the Responses terminal event do), the upstream's figure is read from
+    ``upstream_usage_cost`` instead."""
+    if custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS and not bill_provider_reported_cost:
         return None
     hidden: Final = as_str_mapping(getattr(response, "_hidden_params", None))
     cost: Final = (
         _numeric(hidden[UPSTREAM_USAGE_COST])
         if hidden is not None and UPSTREAM_USAGE_COST in hidden
-        else provider_reported_usage_cost(_billed_usage_block(response), custom_llm_provider)
+        else provider_reported_usage_cost(
+            _billed_usage_block(response), custom_llm_provider, bill_provider_reported_cost
+        )
     )
     return cost if cost is not None and math.isfinite(cost) and cost >= 0 else None
 
@@ -1390,27 +1434,39 @@ def _billed_usage_block(response: object) -> object:
 _MESSAGES_REPORTED_COST_PROVIDERS: Final = frozenset({"opencode_go"})
 
 
-def reports_native_messages_cost(custom_llm_provider: object) -> bool:
+def reports_native_messages_cost(custom_llm_provider: object, bill_provider_reported_cost: bool = False) -> bool:
     """Whether a Messages upstream is one whose own reported cost litellm bills from instead of the price map."""
-    return isinstance(custom_llm_provider, str) and custom_llm_provider in _MESSAGES_REPORTED_COST_PROVIDERS
+    return bill_provider_reported_cost or (
+        isinstance(custom_llm_provider, str) and custom_llm_provider in _MESSAGES_REPORTED_COST_PROVIDERS
+    )
 
 
-def native_messages_reported_cost(usage: object, custom_llm_provider: object) -> float | None:
-    """Only a Messages upstream known to price its own responses is trusted, every other one keeps the price map."""
-    if not isinstance(custom_llm_provider, str) or not reports_native_messages_cost(custom_llm_provider):
+def native_messages_reported_cost(
+    usage: object, custom_llm_provider: object, bill_provider_reported_cost: bool = False
+) -> float | None:
+    """Only a Messages upstream known to price its own responses, or one whose deployment bills the provider-reported
+    cost, is trusted. Every other one keeps the price map."""
+    if not reports_native_messages_cost(custom_llm_provider, bill_provider_reported_cost):
         return None
-    return provider_reported_usage_cost(usage, custom_llm_provider)
+    return provider_reported_usage_cost(
+        usage,
+        custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+        bill_provider_reported_cost,
+    )
 
 
-def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None) -> float | None:
+def provider_reported_usage_cost(
+    usage: object, custom_llm_provider: str | None, bill_provider_reported_cost: bool = False
+) -> float | None:
     """The request cost a provider states on its usage block, as a number or a breakdown with ``total_cost``.
 
     OpenCode Go reports the model's list price (peak hours and long-context tiers included) under
-    ``usage.opencode.list_cost``, while its ``usage.cost`` is what hit the prepaid balance, 0 inside the plan.
+    ``usage.opencode.list_cost``, while its ``usage.cost`` is what hit the prepaid balance, 0 inside the plan. A
+    deployment that bills its provider's reported cost is billed ``usage.cost`` there too.
     """
-    if custom_llm_provider == "opencode_go":
-        return _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"))
-    return _reported_cost_value(_usage_field(usage, "cost"))
+    if custom_llm_provider == "opencode_go" and not bill_provider_reported_cost:
+        return _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"), refuses_negative=False)
+    return _reported_cost_value(_usage_field(usage, "cost"), refuses_negative=bill_provider_reported_cost)
 
 
 def set_response_cost_in_hidden_params(response: _CarriesHiddenParams, cost: float | None) -> None:

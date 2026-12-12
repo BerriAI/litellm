@@ -44,6 +44,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import exception_mapping_utils
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
+    bills_provider_reported_cost,
     drops_unsupported_params,
     normalize_drop_params,
     only,
@@ -1723,12 +1724,17 @@ def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
 
 def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:
     """What the Rust route prices the call with, or ``None`` for a call ``completion_cost`` prices another way: custom
-    pricing, a pricing provider override or an invoked Bedrock model id. The deployment facts come from this attempt's
+    pricing, a pricing provider override, a deployment that bills its provider's reported cost or an invoked Bedrock
+    model id. The deployment facts come from this attempt's
     routed request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
     fallback."""
     if not isinstance(logger, LiteLLMLoggingObj) or request.get("model_id") is not None:
         return None
-    if use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None:
+    if (
+        use_custom_pricing_for_model(litellm_params=request)
+        or router_pricing_provider(request) is not None
+        or bills_provider_reported_cost(request)
+    ):
         return None
     provider: Final = _resolved_provider(request)
     data_residency: Final = request.get("data_residency")

@@ -1360,6 +1360,11 @@ def _cost_with_upstream_headers(
     entry_point: str = "response_cost_calculator",
     **overrides: object,
 ) -> float:
+    _register_header_cost_chat(monkeypatch)
+    return _price_chat_response(entry_point, _header_cost_chat_response(additional_headers), **overrides)
+
+
+def _register_header_cost_chat(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
     litellm.register_model(
@@ -1372,7 +1377,6 @@ def _cost_with_upstream_headers(
             }
         }
     )
-    return _price_chat_response(entry_point, _header_cost_chat_response(additional_headers), **overrides)
 
 
 @pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
@@ -1449,6 +1453,147 @@ def test_upstream_cost_header_still_wins_when_a_base_model_is_set(
     )
 
     assert cost == 0.25
+
+
+_REPORTED_COST: Final = 0.25
+
+
+def _deployment_logging_obj(bill_provider_reported_cost: bool) -> Logging:
+    logging_obj: Final = Logging(
+        model="cc-header-cost-chat",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="completion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="bill-provider-reported-cost",
+        function_id="bill-provider-reported-cost",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"bill_provider_reported_cost": True} if bill_provider_reported_cost else {},
+        optional_params={},
+    )
+    return logging_obj
+
+
+def _chat_response_reporting(channel: Literal["usage", "header", "none"]) -> ModelResponse:
+    response: Final = ModelResponse(
+        model="cc-header-cost-chat",
+        choices=[Choices(message=Message(content="ok"))],
+        usage=Usage(
+            prompt_tokens=10,
+            completion_tokens=20,
+            total_tokens=30,
+            cost=_REPORTED_COST if channel == "usage" else None,
+        ),
+    )
+    response._hidden_params = {
+        "additional_headers": (
+            {"llm_provider-x-litellm-response-cost": str(_REPORTED_COST)} if channel == "header" else {}
+        )
+    }
+    return response
+
+
+@pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
+@pytest.mark.parametrize(
+    "deployment_prices",
+    (
+        MappingProxyType({"custom_pricing": True, **_PER_TOKEN_CALLER_PRICES}),
+        MappingProxyType({"custom_pricing": True, **_MODEL_INFO_CALLER_PRICES}),
+        MappingProxyType({"custom_pricing": True}),
+    ),
+    ids=("per-token", "model-info", "custom-pricing"),
+)
+@pytest.mark.parametrize("channel", ("usage", "header"))
+@pytest.mark.parametrize("bill_provider_reported_cost", (True, False), ids=("opted-in", "not-opted-in"))
+def test_only_an_opted_in_deployment_bills_the_reported_cost_over_its_own_prices(
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: str,
+    deployment_prices: Mapping[str, object],
+    channel: Literal["usage", "header"],
+    bill_provider_reported_cost: bool,
+) -> None:
+    _register_header_cost_chat(monkeypatch)
+    unreported: Final = _price_chat_response(
+        entry_point,
+        _chat_response_reporting("none"),
+        litellm_logging_obj=_deployment_logging_obj(bill_provider_reported_cost),
+        **deployment_prices,
+    )
+
+    cost: Final = _price_chat_response(
+        entry_point,
+        _chat_response_reporting(channel),
+        litellm_logging_obj=_deployment_logging_obj(bill_provider_reported_cost),
+        **deployment_prices,
+    )
+
+    assert 0 < unreported != _REPORTED_COST
+    assert cost == pytest.approx(_REPORTED_COST if bill_provider_reported_cost else unreported)
+
+
+@pytest.mark.parametrize("bill_provider_reported_cost", (True, False), ids=("opted-in", "not-opted-in"))
+def test_an_opted_in_deployment_bills_the_reported_usage_cost_over_its_base_model(
+    monkeypatch: pytest.MonkeyPatch, bill_provider_reported_cost: bool
+) -> None:
+    _register_header_cost_chat(monkeypatch)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "cc-base-model-chat",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.003, "output_cost_per_token": 0.003},
+    )
+
+    cost: Final = completion_cost(
+        completion_response=_chat_response_reporting("usage"),
+        model="cc-header-cost-chat",
+        custom_llm_provider="openai",
+        base_model="cc-base-model-chat",
+        litellm_logging_obj=_deployment_logging_obj(bill_provider_reported_cost),
+    )
+
+    assert cost == pytest.approx(_REPORTED_COST if bill_provider_reported_cost else 30 * 0.003)
+
+
+@pytest.mark.parametrize("bill_provider_reported_cost", (True, False), ids=("opted-in", "not-opted-in"))
+def test_an_opted_in_custom_priced_anthropic_call_bills_the_reported_usage_cost_over_the_rust_price(
+    bill_provider_reported_cost: bool,
+) -> None:
+    def priced(usage_cost: float | None) -> float:
+        return completion_cost(
+            completion_response=ModelResponse(
+                model="claude-haiku-5-5",
+                choices=[Choices(message=Message(content="ok"))],
+                usage=Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500, cost=usage_cost),
+            ),
+            model="claude-haiku-5-5",
+            custom_llm_provider="anthropic",
+            custom_pricing=True,
+            litellm_logging_obj=_deployment_logging_obj(bill_provider_reported_cost),
+        )
+
+    unreported: Final = priced(None)
+
+    assert 0 < unreported != _REPORTED_COST
+    assert priced(_REPORTED_COST) == pytest.approx(_REPORTED_COST if bill_provider_reported_cost else unreported)
+
+
+def test_an_opted_in_perplexity_call_reporting_a_negative_cost_is_billed_at_its_token_prices() -> None:
+    def priced(usage_cost: float | None) -> float:
+        return completion_cost(
+            completion_response=ModelResponse(
+                model="sonar",
+                choices=[Choices(message=Message(content="ok"))],
+                usage=Usage(prompt_tokens=10, completion_tokens=20, total_tokens=30, cost=usage_cost),
+            ),
+            model="perplexity/sonar",
+            custom_llm_provider="perplexity",
+            litellm_logging_obj=_deployment_logging_obj(True),
+        )
+
+    unreported: Final = priced(None)
+
+    assert unreported > 0
+    assert priced(-_REPORTED_COST) == pytest.approx(unreported)
 
 
 @pytest.mark.parametrize("entry_point", _ENTRY_POINTS)
@@ -3431,6 +3576,25 @@ def test_rerank_cost_bills_a_bare_name_registration_only_for_its_provider(
     )
 
     cost: Final = _rerank_cost(_provider_usage_rerank({"cost": 0.5}), f"cohere/{_SHARED_RERANKER}")
+
+    assert cost == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("bill_provider_reported_cost", "expected"),
+    ((True, 0.5), (False, _SEARCH_UNITS * 0.001)),
+    ids=("opted-in", "not-opted-in"),
+)
+def test_an_opted_in_rerank_deployment_bills_the_reported_cost_over_a_registered_price(
+    bill_provider_reported_cost: bool, expected: float, _priced_test_reranker: None
+) -> None:
+    _register_reranker(_SHARED_RERANKER, {"input_cost_per_query": 0.001})
+
+    cost: Final = _rerank_cost(
+        _provider_usage_rerank({"cost": 0.5}),
+        f"cohere/{_SHARED_RERANKER}",
+        litellm_logging_obj=_deployment_logging_obj(bill_provider_reported_cost),
+    )
 
     assert cost == pytest.approx(expected)
 

@@ -54,6 +54,7 @@ from litellm.litellm_core_utils.core_helpers import (
     drops_unsupported_params,
     has_attributes,
     normalize_drop_params,
+    reported_cost_setting,
     require_attributes,
     require_get,
     str_param,
@@ -2157,6 +2158,7 @@ def responses(
                 "data_residency": infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
                 "metadata": (kwargs["litellm_metadata"] if "litellm_metadata" in kwargs else kwargs.get("metadata")),
                 "provider_affinity_header": litellm_params.provider_affinity_header,
+                **reported_cost_setting(litellm_params.bill_provider_reported_cost),
             },
             custom_llm_provider=custom_llm_provider,
         )
@@ -3147,6 +3149,7 @@ def compact_responses(
                 "custom_llm_provider": custom_llm_provider,
                 "litellm_call_id": litellm_call_id,
                 "data_residency": infer_openai_data_residency(custom_llm_provider, litellm_params.api_base),
+                **reported_cost_setting(litellm_params.bill_provider_reported_cost),
             },
             custom_llm_provider=custom_llm_provider,
         )

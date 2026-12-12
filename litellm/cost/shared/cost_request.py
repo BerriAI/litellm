@@ -48,6 +48,7 @@ class CostRequest:
     custom_cost_per_token: CostPerToken | None
     custom_cost_per_second: float | None
     caller_set_prices: bool
+    bills_provider_reported_cost: bool
     explicit_pricing: bool
     custom_priced_request_model: str | None
     requested_model: str | None
@@ -66,6 +67,10 @@ class CostRequest:
     base_model: str | None
     invoked_model_id: str | None
     pricing_provider_override: str | None
+
+    @property
+    def reported_cost_applies(self) -> bool:
+        return self.bills_provider_reported_cost or not self.caller_set_prices
 
 
 @dataclass(frozen=True, slots=True)

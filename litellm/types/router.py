@@ -691,6 +691,14 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         default=None,
         description="Send the LiteLLM user id of the calling key as the `user` field on Fireworks AI chat, responses and messages requests.",
     )
+    bill_provider_reported_cost: bool | None = Field(
+        default=None,
+        description=(
+            "Bill each request at the cost the provider reports in the response's `usage.cost`, even when this "
+            "deployment sets its own prices. A response without a reported cost is priced from the deployment's "
+            "prices or the cost map."
+        ),
+    )
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
     merge_reasoning_content_in_choices: bool | None = False
     thought_signature_in_tool_call_id: Annotated[

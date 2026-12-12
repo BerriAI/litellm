@@ -7,7 +7,13 @@ from typing import Final, cast
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import CONTROL_OPTIONS_KEY, SESSION_ID_FROM_TRACE_ID_PARAM_KEY
-from litellm.litellm_core_utils.core_helpers import SupportsGet, normalize_drop_params, require_get
+from litellm.litellm_core_utils.core_helpers import (
+    BILL_PROVIDER_REPORTED_COST,
+    SupportsGet,
+    normalize_drop_params,
+    reported_cost_setting,
+    require_get,
+)
 from litellm.llms.openai.data_residency import infer_openai_data_residency
 from litellm.types.litellm_params import MAX_CONTROL_INT_DIGITS, ControlOptions
 from litellm.types.router import CustomPricingLiteLLMParams
@@ -119,7 +125,11 @@ OPTIONAL_KWARGS_KEYS: Final = (
 # Backward-compatible alias for existing imports/tests.
 _OPTIONAL_KWARGS_KEYS: Final = OPTIONAL_KWARGS_KEYS
 
-SUPPLEMENTAL_KWARGS_KEYS: Final = OPTIONAL_KWARGS_KEYS | {"provider_specific_header", "extra_headers"}
+SUPPLEMENTAL_KWARGS_KEYS: Final = OPTIONAL_KWARGS_KEYS | {
+    "provider_specific_header",
+    "extra_headers",
+    BILL_PROVIDER_REPORTED_COST,
+}
 
 _CONTROL_OPTIONS: Final = TypeAdapter(ControlOptions)
 _CONTROL_OPTION_NAMES: Final = tuple(field.name for field in fields(ControlOptions))
@@ -320,4 +330,4 @@ def get_litellm_params(
             if key in kwargs:
                 litellm_params[key] = kwargs[key]
 
-    return litellm_params
+    return {**litellm_params, **reported_cost_setting(kwargs.get(BILL_PROVIDER_REPORTED_COST))}

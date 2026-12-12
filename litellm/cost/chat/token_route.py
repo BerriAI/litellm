@@ -63,11 +63,7 @@ def token_cost(
     model_for_discount: Final = request.custom_priced_request_model or (
         model.removeprefix("ai21/") if resolved.candidate.is_catalog_fallback else model
     )
-    if (
-        not request.caller_set_prices
-        and (reported_cost := billed_usage_cost(request.completion_response, custom_llm_provider)) is not None
-        and not has_registered_rerank_price(request.call_type, model, custom_llm_provider)
-    ):
+    if (reported_cost := _billable_reported_cost(request, model, custom_llm_provider)) is not None:
         return adjusted_provider_billed_cost(
             reported_cost=reported_cost,
             custom_llm_provider=custom_llm_provider,
@@ -193,6 +189,16 @@ def token_cost(
         api_base=api_base,
         api_key=api_key,
     )
+
+
+def _billable_reported_cost(request: CostRequest, model: str, custom_llm_provider: str | None) -> float | None:
+    if not request.reported_cost_applies:
+        return None
+    if not request.bills_provider_reported_cost and has_registered_rerank_price(
+        request.call_type, model, custom_llm_provider
+    ):
+        return None
+    return billed_usage_cost(request.completion_response, custom_llm_provider, request.bills_provider_reported_cost)
 
 
 def _estimated_prompt_usage(

@@ -36,6 +36,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import pytest_asyncio
+import queue
 import respx
 from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
 from openai import AsyncOpenAI
@@ -6519,6 +6520,137 @@ async def test_native_messages_logs_subscription_cost_from_upstream_headers(
     )
 
 
+_NATIVE_REPORTED_COST: Final = 0.0137
+
+
+def _logger_the_proxy_opens(recorder: CustomLogger, stream: bool) -> LitellmLogging:
+    logger, _ = litellm.utils.function_setup(
+        "anthropic_messages",
+        litellm.utils.Rules(),
+        datetime_standard_logging(2026, 1, 1),
+        model="messages-router",
+        max_tokens=16,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        callbacks=[recorder],
+        litellm_call_id="proxy-opened-call",
+    )
+    return logger
+
+
+async def _billed_native_messages_call(
+    recorder: _SubscriptionUsageRecorder,
+    stream: bool,
+    reported_usage: Mapping[str, object],
+    proxy_opens_the_logger: bool = False,
+    **params: object,
+) -> object:
+    recorder.logged.clear()
+    caller: Final = (
+        {"litellm_logging_obj": _logger_the_proxy_opens(recorder, stream)}
+        if proxy_opens_the_logger
+        else {"callbacks": [recorder]}
+    )
+    reply: Final = {
+        "id": "msg_reported_cost",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 100, "output_tokens": 10, **reported_usage},
+    }
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                **reply,
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 100, "output_tokens": 0},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 10, **reported_usage},
+        },
+        {"type": "message_stop"},
+    )
+    body: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+    sent: Final[queue.SimpleQueue[bytes]] = queue.SimpleQueue()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.put(request.content)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream" if stream else "application/json"},
+            request=request,
+            content=body if stream else json.dumps(reply).encode(),
+        )
+
+    upstream: Final = AsyncHTTPHandler(transport=httpx.MockTransport(answer))
+    try:
+        result: Final = await litellm.anthropic.messages.acreate(
+            model="anthropic/claude-haiku-5-5",
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="test-key",
+            client=upstream,
+            stream=stream,
+            **caller,
+            **params,
+        )
+        if stream:
+            async for _ in result:
+                pass
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+    finally:
+        await upstream.close()
+    assert "bill_provider_reported_cost" not in json.loads(sent.get_nowait())
+    assert recorder.payload is not None
+    return recorder.payload["response_cost"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_opens_the_logger", (False, True), ids=("sdk", "proxy"))
+@pytest.mark.parametrize("stream", (False, True), ids=("message", "stream"))
+@pytest.mark.parametrize(
+    "reported_usage",
+    ({"cost": _NATIVE_REPORTED_COST}, {"cost": {"total_cost": _NATIVE_REPORTED_COST}}),
+    ids=("number", "breakdown"),
+)
+async def test_native_messages_bill_the_reported_usage_cost_when_the_deployment_opts_in(
+    proxy_opens_the_logger: bool, stream: bool, reported_usage: Mapping[str, object]
+) -> None:
+    cost: Final = await _billed_native_messages_call(
+        _SubscriptionUsageRecorder(), stream, reported_usage, proxy_opens_the_logger, bill_provider_reported_cost=True
+    )
+
+    assert cost == pytest.approx(_NATIVE_REPORTED_COST)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_opens_the_logger", (False, True), ids=("sdk", "proxy"))
+@pytest.mark.parametrize("stream", (False, True), ids=("message", "stream"))
+async def test_native_messages_without_the_setting_bill_the_same_whether_or_not_a_cost_is_reported(
+    proxy_opens_the_logger: bool, stream: bool
+) -> None:
+    recorder: Final = _SubscriptionUsageRecorder()
+    unreported: Final = await _billed_native_messages_call(recorder, stream, {}, proxy_opens_the_logger)
+
+    reported: Final = await _billed_native_messages_call(
+        recorder, stream, {"cost": _NATIVE_REPORTED_COST}, proxy_opens_the_logger
+    )
+
+    assert isinstance(unreported, float) and 0 < unreported != _NATIVE_REPORTED_COST
+    assert reported == pytest.approx(unreported)
+
+
 class _LoggedMessagesRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -9388,6 +9520,21 @@ def test_websearch_first_round_spend_row_bills_the_first_upstream_reported_cost(
     )
 
     assert first_row.hidden_params["additional_headers"][RESPONSE_COST_HEADER] == 0.25
+
+
+def test_an_opted_in_deployment_bills_the_first_rounds_reported_cost_on_its_spend_row() -> None:
+    first_round: Final = _upstream_messages_reply(
+        {"input_tokens": 100, "output_tokens": 10, "cost": 0.25}, "msg_first_round"
+    )
+    follow_up: Final = _upstream_messages_reply(
+        {"input_tokens": 300, "output_tokens": 30, "cost": 1.5}, "msg_follow_up"
+    )
+    logging_obj: Final = _logging_obj_answered_by(first_round, True, "anthropic")
+    logging_obj.litellm_params = {"bill_provider_reported_cost": True}
+
+    first_row: Final = logging_obj._anthropic_messages_logged_response(result=follow_up)
+
+    assert logging_obj.response_cost_calculator(result=first_row) == pytest.approx(0.25)
 
 
 @pytest.mark.parametrize(
@@ -16871,6 +17018,24 @@ def test_native_messages_body_carries_the_reported_list_cost_into_the_priced_res
     assert headers.get("llm_provider-x-litellm-response-cost") == expected_header
 
 
+@pytest.mark.parametrize(
+    ("bill_provider_reported_cost", "billed"), ((False, 0.00412), (True, 0.0137)), ids=("list-price", "usage-cost")
+)
+def test_an_opted_in_go_messages_body_is_billed_usage_cost_instead_of_the_list_price(
+    bill_provider_reported_cost: bool, billed: float
+) -> None:
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.model_call_details["custom_llm_provider"] = "opencode_go"
+    logging_obj.litellm_params = {"bill_provider_reported_cost": bill_provider_reported_cost}
+    usage: Final = {"input_tokens": 1200, "output_tokens": 300, "cost": 0.0137, "opencode": {"list_cost": 0.00412}}
+
+    cost: Final = logging_obj.response_cost_calculator(result={**_GO_PRICED_MESSAGE, "usage": usage})
+
+    assert cost == pytest.approx(billed)
+
+
 _NATIVE_PRICED_MESSAGE: Final = {
     "id": "msg_native",
     "type": "message",
@@ -16911,6 +17076,23 @@ def test_a_native_messages_body_without_content_is_priced_from_its_usage(served_
     without_content: Final = _native_anthropic_messages_logging_obj().response_cost_calculator(result=served_body)
 
     assert without_content == with_content
+
+
+def test_an_opted_in_native_messages_body_is_priced_as_its_spend_row_under_a_cost_margin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cost_margin_config", {"anthropic": 0.5})
+    logging_obj: Final = _native_anthropic_messages_logging_obj()
+    logging_obj.litellm_params = {"bill_provider_reported_cost": True}
+    body: Final = {**_NATIVE_PRICED_MESSAGE, "usage": {"input_tokens": 1200, "output_tokens": 300, "cost": 0.0137}}
+
+    served: Final = logging_obj.response_cost_calculator(result=body)
+    spend_row: Final = logging_obj.response_cost_calculator(
+        result=logging_obj._anthropic_messages_logged_response(body)
+    )
+
+    assert served is not None and served > 0
+    assert served == pytest.approx(spend_row)
 
 
 def _fast_mode_native_logging_obj(requested_speed: str | None) -> LitellmLogging:

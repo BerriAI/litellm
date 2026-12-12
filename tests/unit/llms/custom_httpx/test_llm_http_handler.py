@@ -9311,3 +9311,150 @@ async def test_a_switched_thread_replaying_sdk_output_objects_resends_without_th
         [{"type": "summary_text", "text": "I should read the file"}]
     ]
     assert not _carries_foreign_reasoning(resent)
+
+
+class _BilledCost(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.response_cost: object = None
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, Mapping[str, object]], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.response_cost = kwargs["standard_logging_object"]["response_cost"]
+        self.logged.set()
+
+
+def _reported_cost_reply(stream: bool) -> httpx.Response:
+    usage: Final = {"input_tokens": 100, "output_tokens": 10, "cost": 0.0137}
+    reply: Final = {
+        "id": "msg_reported_cost",
+        "type": "message",
+        "role": "assistant",
+        "model": "MiniMax-M3",
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": usage,
+    }
+    if not stream:
+        return httpx.Response(200, json=reply)
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {**reply, "content": [], "stop_reason": None, "usage": {"input_tokens": 100}},
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": usage},
+        {"type": "message_stop"},
+    )
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("message", "stream"))
+async def test_a_proxy_routed_messages_call_bills_the_reported_cost_of_an_opted_in_deployment(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _BilledCost()
+    proxy_logger, _ = litellm.utils.function_setup(
+        "anthropic_messages",
+        litellm.utils.Rules(),
+        datetime(2026, 1, 1),
+        model="messages-router",
+        max_tokens=16,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        callbacks=[recorder],
+        litellm_call_id="proxy-opened-call",
+    )
+    route: Final = respx_mock.post("http://minimax.test/v1/messages").mock(return_value=_reported_cost_reply(stream))
+
+    result: Final = await litellm.anthropic.messages.acreate(
+        model="minimax/MiniMax-M3",
+        api_base="http://minimax.test",
+        api_key="test-key",
+        max_tokens=16,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        litellm_logging_obj=proxy_logger,
+        bill_provider_reported_cost=True,
+    )
+    if stream:
+        async for _ in result:
+            pass
+    await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    assert route.called
+    assert recorder.response_cost == pytest.approx(0.0137)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", (False, True), ids=("message", "stream"))
+async def test_a_messages_fallback_from_an_opted_in_deployment_is_billed_at_its_own_prices(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _BilledCost()
+    proxy_logger, _ = litellm.utils.function_setup(
+        "anthropic_messages",
+        litellm.utils.Rules(),
+        datetime(2026, 1, 1),
+        model="messages-router",
+        max_tokens=16,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        callbacks=[recorder],
+        litellm_call_id="proxy-opened-call",
+    )
+    respx_mock.post("http://limited.test/v1/messages").mock(
+        return_value=httpx.Response(429, json={"type": "error", "error": {"type": "rate_limit_error", "message": "x"}})
+    )
+    respx_mock.post("http://priced.test/v1/messages").mock(return_value=_reported_cost_reply(stream))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "messages-router",
+                "litellm_params": {
+                    "model": "minimax/MiniMax-M3",
+                    "api_base": "http://limited.test",
+                    "api_key": "test-key",
+                    "bill_provider_reported_cost": True,
+                },
+            },
+            {
+                "model_name": "priced-fallback",
+                "litellm_params": {
+                    "model": "minimax/MiniMax-M3",
+                    "api_base": "http://priced.test",
+                    "api_key": "test-key",
+                    "input_cost_per_token": 1e-06,
+                    "output_cost_per_token": 2e-06,
+                },
+            },
+        ],
+        fallbacks=[{"messages-router": ["priced-fallback"]}],
+        num_retries=0,
+    )
+
+    result: Final = await router.aanthropic_messages(
+        model="messages-router",
+        max_tokens=16,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        litellm_logging_obj=proxy_logger,
+    )
+    if stream:
+        async for _ in result:
+            pass
+    await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+    assert recorder.response_cost == pytest.approx(100 * 1e-06 + 10 * 2e-06)
