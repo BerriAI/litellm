@@ -56,6 +56,7 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 )
 from litellm.responses.mcp.chat_completions_handler import _add_mcp_metadata_to_response
 from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.types.llms.openai import ChatCompletionToolCallChunk, ChatCompletionToolCallFunctionChunk
 from litellm.types.utils import (
     ChatCompletionTokenLogprob,
     ChoiceLogprobs,
@@ -11017,6 +11018,529 @@ async def test_openai_compatible_tool_stream_finish_reason(
             await client.close()
         else:
             client.close()
+
+
+_StreamTransport = Literal["sync", "async", "async_over_sync"]
+_STREAM_TRANSPORTS: Final[tuple[_StreamTransport, ...]] = ("sync", "async", "async_over_sync")
+_UPSTREAM_CHUNK_KINDS: Final = ("openai_sdk", "litellm")
+_LATE_ARGUMENTS: Final = '{"city": "Paris"}'
+
+
+def _upstream_chunk(
+    kind: str, choices: Sequence[Mapping[str, object]], usage: Mapping[str, int] | None = None
+) -> ChatCompletionChunk | ModelResponseStream:
+    fields: Final[dict[str, object]] = {
+        "id": "chatcmpl-late",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-6.2-sol",
+        "choices": choices,
+        **({"usage": usage} if usage else {}),
+    }
+    return ChatCompletionChunk.model_validate(fields) if kind == "openai_sdk" else ModelResponseStream(**fields)
+
+
+def _upstream_choice(delta: Mapping[str, object], finish_reason: str | None = None, index: int = 0) -> Mapping[str, object]:
+    return {"index": index, "delta": delta, "finish_reason": finish_reason}
+
+
+async def _stream_upstream_chunks(
+    logging_obj: Logging,
+    kind: str,
+    transport: _StreamTransport,
+    chunks: Sequence[ChatCompletionChunk | ModelResponseStream],
+    stream_options: ChatCompletionStreamOptionsParam | None = None,
+) -> tuple[CustomStreamWrapper, list[ModelResponseStream]]:
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=_as_async(iter(chunks)) if transport == "async" else iter(chunks),
+        model="gpt-6.2-sol",
+        logging_obj=logging_obj,
+        custom_llm_provider="openai" if kind == "openai_sdk" else "hosted_vllm",
+        stream_options=stream_options,
+    )
+    return wrapper, await _collect(wrapper, sync_mode=transport == "sync")
+
+
+def _chunk_finish_reasons(received: Sequence[ModelResponseStream]) -> list[str | None]:
+    return [chunk.choices[0].finish_reason if chunk.choices else None for chunk in received]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+@pytest.mark.parametrize("kind", _UPSTREAM_CHUNK_KINDS)
+async def test_tool_call_streamed_after_an_empty_finish_chunk_ends_with_one_tool_calls_finish(
+    logging_obj: Logging, kind: str, transport: _StreamTransport
+) -> None:
+    wrapper, received = await _stream_upstream_chunks(
+        logging_obj,
+        kind,
+        transport,
+        (
+            _upstream_chunk(kind, [_upstream_choice({"role": "assistant", "content": "Checking."})]),
+            _upstream_chunk(kind, [_upstream_choice({}, "stop")]),
+            _upstream_chunk(
+                kind,
+                [
+                    _upstream_choice(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": ""},
+                                }
+                            ]
+                        }
+                    )
+                ],
+            ),
+            _upstream_chunk(
+                kind, [_upstream_choice({"tool_calls": [{"index": 0, "function": {"arguments": _LATE_ARGUMENTS}}]})]
+            ),
+        ),
+    )
+
+    assembled: Final = litellm.stream_chunk_builder(received)
+    assert _chunk_finish_reasons(received) == [None] * (len(received) - 1) + ["tool_calls"], received
+    assert assembled.choices[0].message.content == "Checking."
+    assert [tool.model_dump() for tool in assembled.choices[0].message.tool_calls] == [
+        {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": _LATE_ARGUMENTS}}
+    ]
+    assert litellm.stream_chunk_builder(wrapper.chunks).choices[0].finish_reason == "tool_calls"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+@pytest.mark.parametrize("kind", _UPSTREAM_CHUNK_KINDS)
+@pytest.mark.parametrize(
+    "late_delta",
+    [
+        {"content": " Done."},
+        {"reasoning_content": "Thinking more"},
+        {"function_call": {"name": "get_weather", "arguments": _LATE_ARGUMENTS}},
+    ],
+    ids=["content", "reasoning_content", "function_call"],
+)
+async def test_output_streamed_after_an_empty_finish_chunk_reaches_the_caller_before_the_finish(
+    logging_obj: Logging, kind: str, transport: _StreamTransport, late_delta: Mapping[str, object]
+) -> None:
+    _, received = await _stream_upstream_chunks(
+        logging_obj,
+        kind,
+        transport,
+        (
+            _upstream_chunk(kind, [_upstream_choice({"role": "assistant", "content": "Checking."})]),
+            _upstream_chunk(kind, [_upstream_choice({}, "stop")]),
+            _upstream_chunk(kind, [_upstream_choice(late_delta)]),
+        ),
+    )
+
+    assert [chunk.choices[0].delta.model_dump(exclude_none=True, exclude={"role"}) for chunk in received] == [
+        {"content": "Checking."},
+        late_delta,
+        {},
+    ]
+    assert _chunk_finish_reasons(received) == [None, None, "stop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+@pytest.mark.parametrize("kind", _UPSTREAM_CHUNK_KINDS)
+async def test_finish_reason_sent_with_output_after_an_empty_finish_chunk_is_the_one_finish(
+    logging_obj: Logging, kind: str, transport: _StreamTransport
+) -> None:
+    _, received = await _stream_upstream_chunks(
+        logging_obj,
+        kind,
+        transport,
+        (
+            _upstream_chunk(kind, [_upstream_choice({"role": "assistant", "content": "Checking."})]),
+            _upstream_chunk(kind, [_upstream_choice({}, "stop")]),
+            _upstream_chunk(kind, [_upstream_choice({"content": " More"}, "length")]),
+        ),
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in received) == "Checking. More"
+    assert _chunk_finish_reasons(received) == [None] * (len(received) - 1) + ["length"], received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+@pytest.mark.parametrize("kind", _UPSTREAM_CHUNK_KINDS)
+async def test_content_sent_with_the_finish_keeps_its_place_ahead_of_later_content(
+    logging_obj: Logging, kind: str, transport: _StreamTransport
+) -> None:
+    _, received = await _stream_upstream_chunks(
+        logging_obj,
+        kind,
+        transport,
+        (
+            _upstream_chunk(kind, [_upstream_choice({"role": "assistant", "content": "Checking."})]),
+            _upstream_chunk(kind, [_upstream_choice({"content": " Done."}, "stop")]),
+            _upstream_chunk(kind, [_upstream_choice({"content": " More"})]),
+        ),
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in received) == "Checking. Done. More"
+    assert _chunk_finish_reasons(received) == [None] * (len(received) - 1) + ["stop"], received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+@pytest.mark.parametrize("kind", _UPSTREAM_CHUNK_KINDS)
+async def test_usage_chunk_after_an_empty_finish_chunk_still_follows_the_finish(
+    logging_obj: Logging, kind: str, transport: _StreamTransport
+) -> None:
+    _, received = await _stream_upstream_chunks(
+        logging_obj,
+        kind,
+        transport,
+        (
+            _upstream_chunk(kind, [_upstream_choice({"role": "assistant", "content": "Hi"})]),
+            _upstream_chunk(kind, [_upstream_choice({}, "stop")]),
+            _upstream_chunk(kind, [], usage={"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}),
+        ),
+        stream_options={"include_usage": True},
+    )
+
+    assert [
+        (finish_reason, getattr(getattr(chunk, "usage", None), "total_tokens", None))
+        for chunk, finish_reason in zip(received, _chunk_finish_reasons(received))
+    ] == [(None, None), ("stop", None), (None, 11)]
+
+
+_TOOL_CALL_START: Final = {
+    "tool_calls": [
+        {"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": ""}}
+    ]
+}
+_TOOL_CALL_ARGUMENTS: Final = {"tool_calls": [{"index": 0, "function": {"arguments": _LATE_ARGUMENTS}}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+@pytest.mark.parametrize("kind", _UPSTREAM_CHUNK_KINDS)
+async def test_choice_that_finishes_while_another_choice_streams_keeps_its_place(
+    logging_obj: Logging, kind: str, transport: _StreamTransport
+) -> None:
+    _, received = await _stream_upstream_chunks(
+        logging_obj,
+        kind,
+        transport,
+        (
+            _upstream_chunk(kind, [_upstream_choice({"role": "assistant", "content": "A"})]),
+            _upstream_chunk(kind, [_upstream_choice({"role": "assistant", "content": "B"}, index=1)]),
+            _upstream_chunk(kind, [_upstream_choice({}, "stop")]),
+            _upstream_chunk(kind, [_upstream_choice({"content": "C"}, index=1)]),
+            _upstream_chunk(kind, [_upstream_choice({}, "stop", index=1)]),
+        ),
+    )
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in received))
+    events: Final = [
+        (choice.index, choice.delta.content or choice.finish_reason)
+        for choice in choices
+        if choice.delta.content or choice.finish_reason
+    ]
+    assert events[:4] == [(0, "A"), (1, "B"), (0, "stop"), (1, "C")], received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+@pytest.mark.parametrize("kind", _UPSTREAM_CHUNK_KINDS)
+@pytest.mark.parametrize(
+    "between",
+    [
+        ({},),
+        ({"role": "assistant"},),
+        ({}, {"role": "assistant"}),
+    ],
+    ids=["empty", "role_only", "empty_then_role_only"],
+)
+async def test_tool_call_after_an_early_finish_and_empty_chunks_still_precedes_the_finish(
+    logging_obj: Logging, kind: str, transport: _StreamTransport, between: tuple[Mapping[str, object], ...]
+) -> None:
+    _, received = await _stream_upstream_chunks(
+        logging_obj,
+        kind,
+        transport,
+        (
+            _upstream_chunk(kind, [_upstream_choice({"role": "assistant", "content": "Checking."})]),
+            _upstream_chunk(kind, [_upstream_choice({}, "stop")]),
+            *(_upstream_chunk(kind, [_upstream_choice(delta)]) for delta in between),
+            _upstream_chunk(kind, [_upstream_choice(_TOOL_CALL_START)]),
+            _upstream_chunk(kind, [_upstream_choice(_TOOL_CALL_ARGUMENTS)]),
+        ),
+    )
+
+    assert _chunk_finish_reasons(received) == [None] * (len(received) - 1) + ["tool_calls"], received
+    assert litellm.stream_chunk_builder(received).choices[0].message.tool_calls[0].function.arguments == (
+        _LATE_ARGUMENTS
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+@pytest.mark.parametrize("kind", _UPSTREAM_CHUNK_KINDS)
+async def test_cut_off_tool_call_after_an_early_finish_ends_with_the_last_finish_reason(
+    logging_obj: Logging, kind: str, transport: _StreamTransport
+) -> None:
+    _, received = await _stream_upstream_chunks(
+        logging_obj,
+        kind,
+        transport,
+        (
+            _upstream_chunk(kind, [_upstream_choice({"role": "assistant", "content": "Checking."})]),
+            _upstream_chunk(kind, [_upstream_choice({}, "stop")]),
+            _upstream_chunk(kind, [_upstream_choice(_TOOL_CALL_START)]),
+            _upstream_chunk(kind, [_upstream_choice({}, "length")]),
+        ),
+    )
+
+    assert _chunk_finish_reasons(received) == [None] * (len(received) - 1) + ["length"], received
+
+
+def _sse_lines(choices: Sequence[Mapping[str, object]]) -> tuple[str, ...]:
+    chunks: Final = (
+        {"id": "chatcmpl-late", "object": "chat.completion.chunk", "created": 1, "model": "qwen3-coder", "choices": [c]}
+        for c in choices
+    )
+    return (*(f"data: {json.dumps(chunk)}" for chunk in chunks), "data: [DONE]")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("early_finish", "late_delta", "final_finish"),
+    [
+        ("length", {"content": " late"}, "length"),
+        ("content_filter", _TOOL_CALL_START, "content_filter"),
+        ("stop", _TOOL_CALL_START, "tool_calls"),
+    ],
+    ids=["length_then_text", "content_filter_then_tool", "stop_then_tool"],
+)
+async def test_backend_finish_reason_survives_output_streamed_after_it_on_a_raw_sse_stream(
+    logging_obj: Logging,
+    transport: Literal["sync", "async"],
+    early_finish: str,
+    late_delta: Mapping[str, object],
+    final_finish: str,
+) -> None:
+    lines: Final = _sse_lines(
+        (
+            _upstream_choice({"role": "assistant", "content": "Checking."}),
+            {**_upstream_choice({}, early_finish), "stop_reason": "END"},
+            _upstream_choice(late_delta),
+        )
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=OpenAIChatCompletionStreamingHandler(
+            streaming_response=_async_lines(lines) if transport == "async" else iter(lines),
+            sync_stream=transport != "async",
+        ),
+        model="qwen3-coder",
+        logging_obj=logging_obj,
+        custom_llm_provider="hosted_vllm",
+    )
+
+    received: Final = await _collect(wrapper, sync_mode=transport == "sync")
+
+    assert _chunk_finish_reasons(received) == [None] * (len(received) - 1) + [final_finish], received
+    assert received[-1].choices[0].model_dump().get("stop_reason") == "END"
+
+
+def _logprobs(token: str) -> Mapping[str, object]:
+    return {"content": [{"token": token, "logprob": -0.1, "bytes": None, "top_logprobs": []}], "refusal": None}
+
+
+def _choice_field_marks(chunk: ModelResponseStream, field: str) -> list[object]:
+    value: Final = chunk.choices[0].model_dump().get(field) if chunk.choices else None
+    if field == "logprobs":
+        return [token["token"] for token in (value or {}).get("content") or ()]
+    return list(value or ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+@pytest.mark.parametrize("kind", _UPSTREAM_CHUNK_KINDS)
+@pytest.mark.parametrize(
+    ("field", "values", "marks"),
+    [
+        (
+            "logprobs",
+            (_logprobs("Checking."), _logprobs("<|im_end|>"), _logprobs("<tool_call>")),
+            ["Checking.", "<|im_end|>", "<tool_call>"],
+        ),
+        ("token_ids", ([11], [2], [33]), [11, 2, 33]),
+    ],
+    ids=["logprobs", "token_ids"],
+)
+async def test_logprobs_or_token_ids_on_an_early_finish_chunk_keep_their_place(
+    logging_obj: Logging,
+    kind: str,
+    transport: _StreamTransport,
+    field: str,
+    values: tuple[object, object, object],
+    marks: list[object],
+) -> None:
+    _, received = await _stream_upstream_chunks(
+        logging_obj,
+        kind,
+        transport,
+        (
+            _upstream_chunk(kind, [{**_upstream_choice({"role": "assistant", "content": "Checking."}), field: values[0]}]),
+            _upstream_chunk(kind, [{**_upstream_choice({}, "stop"), field: values[1]}]),
+            _upstream_chunk(kind, [{**_upstream_choice(_TOOL_CALL_START), field: values[2]}]),
+        ),
+    )
+
+    assert list(itertools.chain.from_iterable(_choice_field_marks(chunk, field) for chunk in received)) == marks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+@pytest.mark.parametrize("kind", _UPSTREAM_CHUNK_KINDS)
+@pytest.mark.parametrize(
+    ("field", "payload"),
+    [
+        (
+            "annotations",
+            [
+                {
+                    "type": "url_citation",
+                    "url_citation": {
+                        "start_index": 0,
+                        "end_index": 9,
+                        "title": "Weather",
+                        "url": "https://example.com/weather",
+                    },
+                }
+            ],
+        ),
+        ("thinking_blocks", [{"type": "thinking", "thinking": "Look it up.", "signature": "sig"}]),
+        ("reasoning_details", [{"type": "reasoning.text", "text": "Look it up."}]),
+        ("provider_specific_fields", {"citations": ["https://example.com/weather"]}),
+    ],
+    ids=["annotations", "thinking_blocks", "reasoning_details", "provider_specific_fields"],
+)
+@pytest.mark.parametrize("final_finishes", [(), ("stop",)], ids=["stream_end", "final_stop"])
+async def test_payload_on_an_early_finish_chunk_keeps_its_place_before_later_text(
+    logging_obj: Logging,
+    kind: str,
+    transport: _StreamTransport,
+    field: str,
+    payload: object,
+    final_finishes: tuple[str, ...],
+) -> None:
+    _, received = await _stream_upstream_chunks(
+        logging_obj,
+        kind,
+        transport,
+        (
+            _upstream_chunk(kind, [_upstream_choice({"role": "assistant", "content": "Checking."})]),
+            _upstream_chunk(kind, [_upstream_choice({field: payload}, "stop")]),
+            _upstream_chunk(kind, [_upstream_choice({"content": " More"})]),
+            *(_upstream_chunk(kind, [_upstream_choice({}, reason)]) for reason in final_finishes),
+        ),
+    )
+
+    carriers: Final = [
+        position for position, chunk in enumerate(received) if getattr(chunk.choices[0].delta, field, None) == payload
+    ]
+    later_text: Final = [
+        position for position, chunk in enumerate(received) if chunk.choices[0].delta.content == " More"
+    ]
+    assert len(carriers) == 1 and len(later_text) == 1 and carriers[0] < later_text[0], received
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in received) == "Checking. More"
+    assert _chunk_finish_reasons(received) == [None] * (len(received) - 1) + ["stop"], received
+
+
+def _generic_chunk(
+    text: str = "", tool_use: ChatCompletionToolCallChunk | None = None, finish_reason: str = ""
+) -> GenericStreamingChunk:
+    return GenericStreamingChunk(
+        text=text,
+        tool_use=tool_use,
+        is_finished=bool(finish_reason),
+        finish_reason=finish_reason,
+        usage=None,
+        index=0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+@pytest.mark.parametrize(
+    ("trailing_finishes", "final_finish"), [((), "tool_calls"), (("length",), "length")], ids=["stream_end", "cut_off"]
+)
+async def test_tool_call_streamed_by_a_custom_handler_after_an_empty_finish_ends_with_one_finish(
+    logging_obj: Logging, transport: _StreamTransport, trailing_finishes: tuple[str, ...], final_finish: str
+) -> None:
+    chunks: Final = (
+        _generic_chunk(text="Checking."),
+        _generic_chunk(finish_reason="stop"),
+        _generic_chunk(
+            tool_use=ChatCompletionToolCallChunk(
+                index=0,
+                id="call_1",
+                type="function",
+                function=ChatCompletionToolCallFunctionChunk(name="get_weather", arguments=_LATE_ARGUMENTS),
+            )
+        ),
+        *(_generic_chunk(finish_reason=reason) for reason in trailing_finishes),
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=_as_async(iter(chunks)) if transport == "async" else iter(chunks),
+        model="my-model",
+        logging_obj=logging_obj,
+        custom_llm_provider="my-custom-llm",
+    )
+    received: Final = await _collect(wrapper, sync_mode=transport == "sync")
+
+    assert _chunk_finish_reasons(received) == [None] * (len(received) - 1) + [final_finish], received
+    assert litellm.stream_chunk_builder(received).choices[0].message.tool_calls[0].function.arguments == (
+        _LATE_ARGUMENTS
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _STREAM_TRANSPORTS)
+async def test_provider_fields_on_a_custom_handler_finish_keep_their_place_before_later_text(
+    logging_obj: Logging, transport: _StreamTransport
+) -> None:
+    provider_fields: Final = {"citations": ["https://example.com/weather"]}
+    chunks: Final = (
+        _generic_chunk(text="Checking."),
+        GenericStreamingChunk(
+            text="",
+            tool_use=None,
+            is_finished=True,
+            finish_reason="stop",
+            usage=None,
+            index=0,
+            provider_specific_fields=provider_fields,
+        ),
+        _generic_chunk(text=" More"),
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=_as_async(iter(chunks)) if transport == "async" else iter(chunks),
+        model="my-model",
+        logging_obj=logging_obj,
+        custom_llm_provider="my-custom-llm",
+    )
+    received: Final = await _collect(wrapper, sync_mode=transport == "sync")
+
+    carriers: Final = [
+        position
+        for position, chunk in enumerate(received)
+        if getattr(chunk.choices[0].delta, "provider_specific_fields", None) == provider_fields
+    ]
+    later_text: Final = [
+        position for position, chunk in enumerate(received) if chunk.choices[0].delta.content == " More"
+    ]
+    assert len(carriers) == 1 and len(later_text) == 1 and carriers[0] < later_text[0], received
+    assert _chunk_finish_reasons(received) == [None] * (len(received) - 1) + ["stop"], received
 
 
 def test_unit_test_custom_stream_wrapper_function_call():
