@@ -743,6 +743,19 @@ def test_a_gateway_timeout_says_a_create_may_exist_only_when_it_answered_a_write
     assert create_may_already_exist(openai.APIStatusError("Gateway Timeout", response=response, body=None)) is may_exist
 
 
+@pytest.mark.parametrize(("operation", "may_exist"), [("fetchPredictOperation", False), ("predictLongRunning", True)])
+def test_a_vertex_post_that_timed_out_says_a_create_may_exist_only_when_it_was_not_an_operation_lookup(
+    operation: str, may_exist: bool
+) -> None:
+    sent: Final = httpx.Request(
+        "POST",
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1"
+        f"/publishers/google/models/veo-3.1-lite-generate-001:{operation}",
+    )
+
+    assert create_may_already_exist(httpx.ReadTimeout("no answer in time", request=sent)) is may_exist
+
+
 def test_a_gateway_timeout_on_a_followed_redirect_says_the_create_may_exist() -> None:
     upload: Final = httpx.Response(303, request=httpx.Request("POST", "https://files.example.invalid/v1/files"))
     followed: Final = httpx.Response(

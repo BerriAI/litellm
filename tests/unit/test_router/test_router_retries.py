@@ -1157,6 +1157,43 @@ async def test_a_create_whose_answer_says_it_may_exist_is_sent_once(
     assert create_route.call_count == 1
 
 
+@pytest.mark.parametrize(
+    "answer, expected_posts",
+    [
+        pytest.param(httpx.Response(408, json={"error": {"message": "the request did not arrive in time"}}), 3, id="408"),
+        pytest.param(
+            httpx.Response(504, headers={"x-should-retry": "true"}, json={"error": {"message": "try again"}}),
+            3,
+            id="504-should-retry",
+        ),
+        pytest.param(
+            httpx.Response(500, headers={"x-should-retry": "false"}, json={"error": {"message": "do not resend"}}),
+            1,
+            id="500-should-not-retry",
+        ),
+        pytest.param(httpx.Response(504, json={"error": {"message": "the gateway gave up waiting"}}), 1, id="504"),
+    ],
+)
+@pytest.mark.parametrize("create", ("video", "remix", "edit", "extension", "character", "container"))
+async def test_a_video_or_container_create_is_resent_only_when_the_providers_answer_says_it_was_not_created(
+    create: str,
+    answer: httpx.Response,
+    expected_posts: int,
+    request: pytest.FixtureRequest,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _patch_asyncio_sleep(monkeypatch)
+    api_base: Final = f"https://router-{request.node.callspec.id}.test"
+    create_route: Final = respx_mock.post(url__startswith=api_base).mock(return_value=answer)
+
+    with pytest.raises(openai.APIError):
+        await _create(_batch_router((api_base,), num_retries=2), create)
+
+    assert create_route.call_count == expected_posts
+
+
 @pytest.mark.parametrize("create", ["batch", "file"])
 async def test_a_create_the_provider_rejected_with_should_retry_false_still_falls_back(
     create: str,

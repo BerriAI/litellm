@@ -116,13 +116,14 @@ _CAUSES_THAT_CANNOT_HAVE_CREATED_ANYTHING: Final = (
     httpx.UnsupportedProtocol,
 )
 _METHODS_THAT_CREATE_NOTHING: Final = frozenset({"GET", "HEAD", "OPTIONS"})
+_LOOKUPS_SENT_AS_POST: Final = (":fetchPredictOperation",)
 _STATUSES_THE_SDK_RETRIES: Final = frozenset({408, 409, 429})
 _REQUEST_TIMEOUT: Final = 408
 _GATEWAY_TIMEOUT: Final = 504
 _LONGEST_CAUSE_CHAIN: Final = 10
 _WIRE_FAILURES: Final = (httpx.TransportError, httpx.HTTPStatusError, openai.APIStatusError)
 _LITELLM_WRAPPERS: Final = (openai.APIError, BaseLLMException)
-_ERRORS_LITELLM_WRAPS_IMPLICITLY: Final = (BaseLLMException, Timeout, httpx.TransportError)
+_ERRORS_LITELLM_WRAPS_IMPLICITLY: Final = (BaseLLMException, Timeout, httpx.TransportError, httpx.HTTPStatusError)
 
 
 def _cannot_have_created(error: openai.APIError) -> bool:
@@ -202,7 +203,9 @@ def _failed_on_a_read(failure: BaseException) -> bool:
     if not isinstance(failure, _WIRE_FAILURES):
         return False
     request: Final = _request_it_sent(failure)
-    return request is not None and request.method in _METHODS_THAT_CREATE_NOTHING
+    return request is not None and (
+        request.method in _METHODS_THAT_CREATE_NOTHING or request.url.path.endswith(_LOOKUPS_SENT_AS_POST)
+    )
 
 
 CreatedResource: TypeAlias = Literal["file", "batch", "video", "character", "container"]
