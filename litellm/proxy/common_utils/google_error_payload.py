@@ -42,15 +42,13 @@ def _upstream_error_envelope(body: bytes) -> Mapping[str, JsonValue] | None:
     return unwrapped if isinstance(unwrapped, dict) and isinstance(unwrapped.get("error"), dict) else None
 
 
-def google_late_error_frames(error: Mapping[str, object]) -> tuple[bytes, bytes]:
-    # @google/genai before 2.32 only raises ApiError for an error that is a bare JSON chunk, the way Google
-    # itself answers a failed stream, and yields a `data:` error frame as an empty chunk. SSE parsers
-    # ignore the bare line and read the `data:` frame.
-    encoded: Final = json.dumps(error).encode()
-    return encoded + b"\n\n", b"data: " + encoded + b"\n\n"
+def google_late_error_chunk(error: Mapping[str, object]) -> bytes:
+    # A bare JSON chunk with no `data:` prefix, the way Google itself answers a failed stream.
+    # @google/genai before 2.32 only raises ApiError for that, and yields a `data:` error frame as an empty chunk.
+    return json.dumps(error).encode() + b"\n\n"
 
 
-def google_late_error_frames_from_body(status_code: int, body: bytes) -> tuple[bytes, bytes]:
-    return google_late_error_frames(
+def google_late_error_chunk_from_body(status_code: int, body: bytes) -> bytes:
+    return google_late_error_chunk(
         _upstream_error_envelope(body) or google_error_body(status_code, body.decode(errors="replace"))
     )
