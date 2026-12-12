@@ -1090,6 +1090,25 @@ async def test_a_pod_stuck_in_a_drain_past_its_lock_does_not_stop_the_next_pod_a
 
 
 @pytest.mark.asyncio
+async def test_a_flush_that_outlived_its_lock_does_not_end_the_lock_a_later_flush_of_the_same_pod_took(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    _insert(delivery_database, (_row("a"), _row("b")))
+    outlived: Final = _draining(delivery_client, "pod")
+    assert (await outlived.apply_pending(_charge_total, batch_size=1)).applied == 1
+    _expire_drain_lock(delivery_database)
+    later: Final = _draining(delivery_client, "pod")
+    assert (await later.apply_pending(_charge_total, batch_size=1)).applied == 1
+
+    await outlived.release_drain_lock()
+
+    assert _drain_lock(delivery_database) == ("pod", 60, True)
+    await later.release_drain_lock()
+    assert _drain_lock(delivery_database) == ("pod", 0, False), "the flush that took the lock still ends it"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("drain_deadline", "transactions", "applied"),
     [(None, 5, 3), (100.0, 1, 0)],
