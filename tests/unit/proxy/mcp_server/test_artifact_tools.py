@@ -109,7 +109,7 @@ async def test_a_markdown_page_that_exceeds_the_utf8_byte_limit_is_refused(prism
 
 
 @pytest.mark.asyncio
-async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(prisma, monkeypatch):
+async def test_tools_keep_the_same_schemas_and_require_activation_to_access_artifacts(prisma, monkeypatch):
     definitions = await artifact_tool_definitions(OWNER_KEY)
     assert all("litellm_tool_target" in tool.input_schema["required"] for tool in definitions)
     assert all(
@@ -123,19 +123,17 @@ async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(pr
         "litellm_share_artifact",
     ]
 
-    monkeypatch.setattr(
-        proxy_server,
-        "general_settings",
-        {"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}},
-    )
-    assert await artifact_tool_definitions(OWNER_KEY) == ()
-    assert (
-        await _call_gateway_tool(
-            "litellm_publish_artifact", {"format": "html", "content": "<p>x</p>", "title": "Report"}, OWNER_KEY
-        )
-    ).is_error
-
+    published = await _publish()
     monkeypatch.setattr(proxy_server, "general_settings", {})
+    assert await artifact_tool_definitions(OWNER_KEY) == definitions
+    for tool in definitions:
+        result = await _call_gateway_tool(tool.name, {"artifact_id": published["artifact_id"]}, OWNER_KEY)
+        assert result.is_error
+        assert _text(result) == "Artifacts are not enabled on your gateway. Ask your gateway admin to turn them on."
+    assert stored_pages(prisma) == ["<p>v1</p>"]
+
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", True)
+    assert published["artifact_id"] in _text(await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY))
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     assert await artifact_tool_definitions(OWNER_KEY) == ()
     assert (
@@ -143,6 +141,22 @@ async def test_tools_are_listed_and_callable_only_while_artifacts_are_enabled(pr
             "litellm_publish_artifact", {"format": "html", "content": "<p>x</p>", "title": "Report"}, OWNER_KEY
         )
     ).is_error
+
+
+@pytest.mark.asyncio
+async def test_calls_follow_the_saved_switch_even_when_the_workers_cached_value_disagrees(prisma, monkeypatch):
+    from litellm.proxy.config_resolvers import SettingsStore
+
+    settings = SettingsStore("general_settings")
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    saved = prisma.writer_db.litellm_uisettings.ui_settings
+    for enabled in (True, False):
+        settings.apply_db_row("ui_settings", {"artifacts_enabled": not enabled})
+        saved["artifacts_enabled"] = enabled
+        result = await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)
+        assert result.is_error is not enabled
+        if not enabled:
+            assert "Ask your gateway admin to turn them on" in _text(result)
 
 
 @pytest.mark.asyncio
@@ -1080,7 +1094,7 @@ async def test_native_rate_limit_refuses_the_call_before_storage(prisma, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_builtin_artifacts_server_registers_when_enabled_and_hides_when_disabled(prisma, monkeypatch):
+async def test_builtin_artifacts_server_is_discoverable_with_a_database_regardless_of_activation(prisma, monkeypatch):
     from litellm.proxy.mcp_server.artifact_tools import (
         ARTIFACTS_MCP_ID,
         ARTIFACTS_MCP_NAME,
@@ -1095,7 +1109,7 @@ async def test_builtin_artifacts_server_registers_when_enabled_and_hides_when_di
     assert registered.url is None
 
     monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
-    assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) is None
+    assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) == registered
 
     monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", True)
     monkeypatch.setattr(proxy_server, "prisma_client", None)
