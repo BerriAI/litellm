@@ -10,6 +10,13 @@ import os
 from typing import Final
 
 
+def _contains(base: str, path: str) -> bool:
+    try:
+        return os.path.commonpath((base, path)) == base
+    except ValueError:
+        return False
+
+
 def safe_join(base_dir: str, *parts: str) -> str:
     """
     Join path components and verify the result stays within base_dir.
@@ -33,7 +40,7 @@ def safe_join(base_dir: str, *parts: str) -> str:
             raise ValueError("Path contains null byte")
     base: Final = os.path.realpath(base_dir)
     resolved: Final = os.path.realpath(os.path.join(base, *parts))
-    if not (resolved.startswith(base + os.sep) or resolved == base):
+    if not _contains(base, resolved):
         raise ValueError(f"Path {resolved!r} escapes base directory {base!r}")
     return resolved
 
@@ -50,7 +57,7 @@ def is_within(path: str, base_dir: str) -> bool:
     """True when path, with symlinks resolved, is base_dir or sits inside it."""
     base: Final = os.path.realpath(base_dir)
     resolved: Final = os.path.realpath(path)
-    return resolved.startswith(base + os.sep) or resolved == base
+    return _contains(base, resolved)
 
 
 def join_within(base_dir: str, *parts: str) -> str | None:
@@ -65,7 +72,7 @@ def join_within(base_dir: str, *parts: str) -> str | None:
             return None
     base: Final = os.path.normpath(os.path.abspath(base_dir))
     joined: Final = os.path.normpath(os.path.join(base, *parts))
-    if not joined.startswith(base + os.sep):
+    if not _contains(base, joined):
         return None
     return joined
 
