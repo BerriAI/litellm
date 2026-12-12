@@ -7211,3 +7211,260 @@ def test_chat_route_passthrough_keeps_defer_loading_on_the_deferred_tool():
         "mcp__weather__get_forecast": True,
     }
     assert not any("defer_loading" in tool["function"]["parameters"] for tool in tools)
+
+
+
+_CONVERSE_EFFORT_MODEL: Final = "us.anthropic.claude-opus-4-7"
+_CONVERSE_NO_EFFORT_MODEL: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+_CONVERSE_URL: Final = r".*bedrock-runtime.*/converse$"
+_CONVERSE_REPLY: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "Paris"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12},
+}
+_CITY_FORMAT: Final = {
+    "type": "json_schema",
+    "schema": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+        "additionalProperties": False,
+    },
+}
+
+
+@pytest.fixture
+def _converse_route(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> respx.Route:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fake")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fake")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return respx_mock.post(url__regex=_CONVERSE_URL).mock(return_value=httpx.Response(200, json=_CONVERSE_REPLY))
+
+
+def _sent_converse_fields(route: respx.Route) -> Mapping[str, object]:
+    return json.loads(route.calls.last.request.read()).get("additionalModelRequestFields", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output_config",
+    [
+        pytest.param({"effort": "high"}, id="effort_only"),
+        pytest.param({"effort": "high", "format": _CITY_FORMAT}, id="effort_and_format"),
+    ],
+)
+async def test_bedrock_converse_claude_gets_the_effort_without_a_thinking_block(
+    _converse_route: respx.Route, output_config: Mapping[str, object]
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config=output_config,
+    )
+
+    sent: Final = _sent_converse_fields(_converse_route)
+    assert sent["output_config"] == {"effort": "high"}
+    assert "thinking" not in sent
+
+
+_TASK_BUDGET: Final = {"type": "tokens", "total": 20000}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output_config", "sent_output_config"),
+    [
+        pytest.param({"effort": "low", "task_budget": _TASK_BUDGET}, {"effort": "low"}, id="effort_and_task_budget"),
+        pytest.param({"task_budget": _TASK_BUDGET}, None, id="task_budget_only"),
+    ],
+)
+async def test_bedrock_converse_claude_without_a_thinking_block_gets_only_the_effort_from_output_config(
+    _converse_route: respx.Route,
+    output_config: Mapping[str, object],
+    sent_output_config: Mapping[str, object] | None,
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config=output_config,
+        drop_params=True,
+    )
+
+    assert _sent_converse_fields(_converse_route).get("output_config") == sent_output_config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [_CONVERSE_NO_EFFORT_MODEL, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"])
+@pytest.mark.parametrize("drop_params_source", ["none", "request", "global"])
+async def test_bedrock_converse_claude_without_effort_support_gets_no_effort_without_a_thinking_block(
+    _converse_route: respx.Route, monkeypatch: pytest.MonkeyPatch, model: str, drop_params_source: str
+) -> None:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    assert not AnthropicConfig.model_supports_effort_param(model, "bedrock"), (
+        "precondition from model_prices_and_context_window.json: Claude Haiku 4.5 and Sonnet 4.5 take no effort "
+        "(2026-12-10)"
+    )
+    if drop_params_source == "global":
+        monkeypatch.setattr(litellm, "drop_params", True)
+
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{model}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        thinking=None,
+        output_config={"effort": "high"},
+        **({"drop_params": True} if drop_params_source == "request" else {}),
+    )
+
+    assert "output_config" not in _sent_converse_fields(_converse_route)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("requested", "sent"), [("medium", "high"), ("low", "low"), ("high", "high")])
+async def test_bedrock_converse_claude_gets_the_effort_rounded_onto_the_deployment_declared_levels(
+    _converse_route: respx.Route, requested: str, sent: str
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config={"effort": requested, "format": _CITY_FORMAT},
+        model_info={"reasoning_effort_levels": ["low", "high"]},
+    )
+
+    assert _sent_converse_fields(_converse_route)["output_config"] == {"effort": sent}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "client_effort", "drop_params"),
+    [
+        pytest.param(_CONVERSE_EFFORT_MODEL, "high", False, id="opus_high"),
+        pytest.param("us.anthropic.claude-sonnet-4-6", "xhigh", False, id="sonnet46_xhigh"),
+        pytest.param("us.anthropic.claude-sonnet-4-6", "xhigh", True, id="sonnet46_xhigh_drop_params"),
+    ],
+)
+async def test_bedrock_converse_claude_keeps_the_deployment_pinned_effort_over_a_client_effort_without_thinking(
+    _converse_route: respx.Route, model: str, client_effort: str, drop_params: bool
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{model}",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config={"effort": client_effort, "format": _CITY_FORMAT},
+        reasoning_effort="low",
+        drop_params=drop_params,
+    )
+
+    assert _sent_converse_fields(_converse_route)["output_config"] == {"effort": "low"}
+
+
+_APPLICATION_INFERENCE_PROFILE: Final = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcdef123456"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thinking", "drop_params", "deployment_kwargs", "forwards_effort"),
+    [
+        pytest.param(None, False, {}, False, id="no_thinking"),
+        pytest.param(None, True, {}, False, id="no_thinking_drop_params"),
+        pytest.param({"type": "enabled", "budget_tokens": 1024}, False, {}, True, id="thinking"),
+        pytest.param({"type": "enabled", "budget_tokens": 1024}, True, {}, True, id="thinking_drop_params"),
+        pytest.param(
+            None, True, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_drop_params_base_model"
+        ),
+        pytest.param(
+            None,
+            True,
+            {"model_info": {"base_model": _CONVERSE_EFFORT_MODEL}},
+            True,
+            id="no_thinking_drop_params_model_info_base_model",
+        ),
+        pytest.param(None, False, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_base_model"),
+        pytest.param(
+            None, False, {"base_model": _CONVERSE_NO_EFFORT_MODEL}, False, id="no_thinking_base_model_without_effort"
+        ),
+    ],
+)
+async def test_bedrock_application_inference_profile_gets_the_effort_without_thinking_only_when_its_base_model_takes_it(
+    _converse_route: respx.Route,
+    thinking: Mapping[str, object] | None,
+    drop_params: bool,
+    deployment_kwargs: Mapping[str, object],
+    forwards_effort: bool,
+) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=f"bedrock/converse/{_APPLICATION_INFERENCE_PROFILE}",
+        max_tokens=2048,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config={"effort": "high", "format": _CITY_FORMAT},
+        drop_params=drop_params,
+        **({"thinking": thinking} if thinking else {}),
+        **deployment_kwargs,
+    )
+
+    sent: Final = _sent_converse_fields(_converse_route)
+    assert sent.get("output_config") == ({"effort": "high"} if forwards_effort else None)
+
+
+@pytest.mark.asyncio
+async def test_a_bedrock_arn_behind_another_provider_gets_no_effort_without_a_thinking_block(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    next_hop: Final = respx_mock.post("http://next-hop.test/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-next-hop",
+                "object": "chat.completion",
+                "created": 0,
+                "model": _APPLICATION_INFERENCE_PROFILE,
+                "choices": [
+                    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Paris"}}
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+            },
+        )
+    )
+
+    await litellm.anthropic.messages.acreate(
+        model=f"litellm_proxy/{_APPLICATION_INFERENCE_PROFILE}",
+        api_base="http://next-hop.test",
+        api_key="sk-next-hop",
+        max_tokens=64,
+        messages=[{"role": "user", "content": "Name the capital of France."}],
+        output_config={"effort": "low"},
+    )
+
+    assert "output_config" not in json.loads(next_hop.calls.last.request.read())
+
+
+@pytest.mark.parametrize(
+    "output_config",
+    [pytest.param(None, id="null"), pytest.param({"format": _CITY_FORMAT}, id="format_only")],
+)
+def test_bedrock_converse_claude_without_an_effort_gets_no_output_config(
+    output_config: Mapping[str, object] | None,
+) -> None:
+    from litellm.types.llms.anthropic import AnthropicMessagesRequest
+
+    openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        anthropic_message_request=AnthropicMessagesRequest(
+            model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
+            max_tokens=64,
+            messages=[{"role": "user", "content": "Name the capital of France."}],
+            output_config=output_config,
+        ),
+        custom_llm_provider="bedrock",
+    )
+
+    assert "output_config" not in openai_request

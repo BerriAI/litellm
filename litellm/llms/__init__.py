@@ -98,7 +98,7 @@ def get_cost_for_web_search_request(
 
         return cost_per_web_search_request_vertex_ai(usage=usage, model_info=model_info)
     elif custom_llm_provider == "azure_ai":
-        from litellm.cost.shared.utils import get_web_search_requests_from_usage
+        from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
 
         azure_ai_model_key: Final[str] = model_info.get("key", "") if model_info else ""
         if "claude" not in azure_ai_model_key.lower() and get_web_search_requests_from_usage(usage) is None:

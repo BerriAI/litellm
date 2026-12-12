@@ -3,6 +3,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, act, fireEvent } from "@testing-library/react";
 import OAuthFormFields from "./OAuthFormFields";
 import { McpFormHarness as WithForm } from "./McpFormTestHarness";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+
+vi.mock("@/contexts/ControlPlaneContext", () => ({ useControlPlane: vi.fn(() => null) }));
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
@@ -71,6 +74,20 @@ describe("OAuthFormFields", () => {
   });
 
   describe("interactive mode (isM2M=false)", () => {
+    it("keeps OAuth authorization visible but disabled in control-plane mode", () => {
+      vi.mocked(useControlPlane).mockReturnValueOnce({} as NonNullable<ReturnType<typeof useControlPlane>>);
+      render(
+        <WithForm>
+          <OAuthFormFields
+            isM2M={false}
+            oauthFlow={{ startOAuthFlow: vi.fn(), status: "idle", error: null, tokenResponse: null }}
+          />
+        </WithForm>,
+      );
+
+      expect(screen.getByRole("button", { name: "Authorize & Fetch Token" })).toBeDisabled();
+    });
+
     it("renders Token Validation Rules field", () => {
       render(
         <WithForm>

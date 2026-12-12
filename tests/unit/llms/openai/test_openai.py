@@ -276,7 +276,6 @@ async def test_acompletion_never_sends_the_openai_admin_key_for_a_deployment_wit
     assert all(authorization is None for authorization in sent), sent
 
 
-
 class _SearchingChatGate(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -517,6 +516,124 @@ async def test_acompletion_raises_a_422_without_resending_when_drop_params_is_of
 
     assert outbound.get_nowait()["user"] == "end-user-1"
     assert outbound.empty()
+
+
+def _rejecting_every_request(
+    outbound: asyncio.Queue[dict[str, object]], status_code: int, message: str
+) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        outbound.put_nowait(json.loads(request.content))
+        return httpx.Response(status_code, json={"error": {"message": message}})
+
+    return httpx.MockTransport(respond)
+
+
+_REJECTIONS_ECHOING_THE_REQUEST: Final = (
+    "still unprocessable",
+    "input: check the rate limit docs",
+    "input: Request too large for one page",
+    "input: the Request timed out yesterday",
+    "input: The server had an error processing your request.",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("message", _REJECTIONS_ECHOING_THE_REQUEST)
+async def test_acompletion_raises_the_422_when_the_resend_is_also_rejected(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, message: str
+):
+    monkeypatch.setattr(litellm, "drop_params", True)
+    outbound: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    async with httpx.AsyncClient(transport=_rejecting_every_request(outbound, 422, message)) as http_client:
+        with pytest.raises(litellm.BadRequestError, match=message) as rejected:
+            await asyncio.wait_for(
+                litellm.acompletion(
+                    model="openai/gpt-5.6",
+                    api_key="transport-only",
+                    client=AsyncOpenAI(api_key="transport-only", http_client=http_client),
+                    messages=[{"role": "user", "content": "hi"}],
+                    stream=stream,
+                    num_retries=0,
+                    max_retries=0,
+                ),
+                timeout=10,
+            )
+
+    assert rejected.value.status_code == 422
+    assert outbound.qsize() == 2
+
+
+@pytest.mark.parametrize(
+    ("status_code", "message"),
+    [
+        *((422, message) for message in _REJECTIONS_ECHOING_THE_REQUEST),
+        (400, "Conversation roles must alternate user/assistant"),
+    ],
+)
+def test_completion_raises_the_upstream_error_when_the_resend_is_also_rejected(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, message: str
+):
+    monkeypatch.setattr(litellm, "drop_params", True)
+    outbound: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    with httpx.Client(transport=_rejecting_every_request(outbound, status_code, message)) as http_client:
+        with pytest.raises(litellm.BadRequestError, match=message) as rejected:
+            litellm.completion(
+                model="openai/gpt-5.6",
+                api_key="transport-only",
+                client=OpenAI(api_key="transport-only", http_client=http_client),
+                messages=[{"role": "user", "content": "hi"}],
+                num_retries=0,
+                max_retries=0,
+            )
+
+    assert rejected.value.status_code == status_code
+    assert outbound.qsize() == 2
+
+
+@pytest.mark.parametrize(
+    ("model", "message"),
+    [
+        ("litellm_proxy/gpt-5.6", "input: litellm.RateLimitError: slow down"),
+        ("azure/o_series/gpt-5.6", "input: Internal server error"),
+        ("azure/o_series/gpt-5.6", "input: Connection error"),
+        ("azure/o_series/gpt-5.6", "input: DeploymentNotFound"),
+        ("inferenceapis/gpt-5.6", "input: maximum context length"),
+    ],
+)
+def test_completion_does_not_take_the_error_class_from_the_text_of_a_twice_rejected_request(
+    monkeypatch: pytest.MonkeyPatch, model: str, message: str
+):
+    monkeypatch.setattr(litellm, "drop_params", True)
+    outbound: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+    client_class: Final = AzureOpenAI if model.startswith("azure/") else OpenAI
+
+    with httpx.Client(transport=_rejecting_every_request(outbound, 422, message)) as http_client:
+        client: Final = client_class(
+            api_key="transport-only",
+            base_url="http://upstream.invalid/v1",
+            http_client=http_client,
+            **({"api_version": "2025-04-01-preview"} if client_class is AzureOpenAI else {}),
+        )
+        with pytest.raises(litellm.BadRequestError, match=message) as rejected:
+            litellm.completion(
+                model=model,
+                api_key="transport-only",
+                api_base="http://upstream.invalid/v1",
+                api_version="2025-04-01-preview",
+                client=client,
+                messages=[{"role": "user", "content": "hi"}],
+                num_retries=0,
+                max_retries=0,
+            )
+
+    assert type(rejected.value) is litellm.BadRequestError
+    assert rejected.value.status_code == 422
+    assert outbound.qsize() == 2
+    assert rejected.value.status_code == 422
+    assert outbound.qsize() == 2
 
 
 @pytest.mark.asyncio
@@ -947,9 +1064,7 @@ def test_mapped_error_keeps_the_upstream_body_without_the_provider_credentials(
         max_retries=0,
         http_client=httpx.Client(
             transport=httpx.MockTransport(
-                lambda _request: httpx.Response(
-                    status_code, content=body, headers={"content-type": "application/json"}
-                )
+                lambda _request: httpx.Response(status_code, content=body, headers={"content-type": "application/json"})
             )
         ),
     )
@@ -2321,9 +2436,7 @@ async def test_openai_prediction_param_mock():
 
     client = AsyncOpenAI(api_key="fake-api-key")
 
-    with patch.object(
-        client, "post"
-    ) as mock_client:
+    with patch.object(client, "post") as mock_client:
         try:
             await litellm.acompletion(
                 model="gpt-4o-mini",
@@ -2466,9 +2579,7 @@ async def test_openai_safety_identifier_parameter():
     litellm.set_verbose = True
     client = AsyncOpenAI(api_key="fake-api-key")
 
-    with patch.object(
-        client, "post"
-    ) as mock_client:
+    with patch.object(client, "post") as mock_client:
         try:
             await litellm.acompletion(
                 model="openai/gpt-4o",
@@ -2495,9 +2606,7 @@ def test_openai_safety_identifier_parameter_sync():
     litellm.set_verbose = True
     client = OpenAI(api_key="fake-api-key")
 
-    with patch.object(
-        client, "post"
-    ) as mock_client:
+    with patch.object(client, "post") as mock_client:
         try:
             litellm.completion(
                 model="openai/gpt-4o",
@@ -2525,9 +2634,7 @@ async def test_openai_service_tier_parameter():
     litellm.set_verbose = True
     client = AsyncOpenAI(api_key="fake-api-key")
 
-    with patch.object(
-        client, "post"
-    ) as mock_client:
+    with patch.object(client, "post") as mock_client:
         try:
             await litellm.acompletion(
                 model="openai/gpt-4o",
@@ -2544,9 +2651,7 @@ async def test_openai_service_tier_parameter():
         # Verify the request contains the service_tier parameter
         assert "service_tier" in request_body, "service_tier should be in request body"
         # Verify service_tier is correctly sent to the API
-        assert (
-            request_body["service_tier"] == "priority"
-        ), "service_tier should be 'priority'"
+        assert request_body["service_tier"] == "priority", "service_tier should be 'priority'"
 
 
 def test_openai_service_tier_parameter_sync():
@@ -2556,9 +2661,7 @@ def test_openai_service_tier_parameter_sync():
     litellm.set_verbose = True
     client = OpenAI(api_key="fake-api-key")
 
-    with patch.object(
-        client, "post"
-    ) as mock_client:
+    with patch.object(client, "post") as mock_client:
         try:
             litellm.completion(
                 model="openai/gpt-4o",
@@ -2575,9 +2678,7 @@ def test_openai_service_tier_parameter_sync():
         # Verify the request contains the service_tier parameter
         assert "service_tier" in request_body, "service_tier should be in request body"
         # Verify service_tier is correctly sent to the API
-        assert (
-            request_body["service_tier"] == "priority"
-        ), "service_tier should be 'priority'"
+        assert request_body["service_tier"] == "priority", "service_tier should be 'priority'"
 
 
 def test_responses_gpt54_with_xhigh_reasoning():
@@ -2804,7 +2905,12 @@ def _developer_message_after_a_user_turn() -> list[dict[str, str]]:
     ("custom_llm_provider", "api_base", "declared", "expected_roles"),
     [
         ("openai", "https://api.openai.com/v1", False, ["system", "user", "assistant", "system", "user"]),
-        ("azure_ai", "https://example.services.ai.azure.com/models", None, ["system", "user", "assistant", "system", "user"]),
+        (
+            "azure_ai",
+            "https://example.services.ai.azure.com/models",
+            None,
+            ["system", "user", "assistant", "system", "user"],
+        ),
         ("azure_ai", "https://example.services.ai.azure.com/models", False, ["system", "user", "assistant", "user"]),
     ],
 )
@@ -2852,7 +2958,9 @@ class _ChatCompletionOnlyAgenticLoop(CustomLogger):
         kwargs: dict,
     ) -> ModelResponse:
         return ModelResponse(
-            choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "order shipped"}}]
+            choices=[
+                {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "order shipped"}}
+            ]
         )
 
 
