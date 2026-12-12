@@ -222,7 +222,7 @@ async def _registered_toolsets(
             if not is_zero_cost_mcp_tool_call(_MCP_CALL_ROUTE, payload):
                 raise HTTPException(403, "Metered MCP tools are not supported in Chat")
             native_auth: Final = auth.model_copy(update={"request_route": _MCP_CALL_ROUTE, "budget_reservation": None})
-            return await mcp.call_tool_rest_api(
+            return await mcp.call_tool_without_response_headers(
                 _request_with_body(request, payload, route=_MCP_CALL_ROUTE), native_auth
             )
 

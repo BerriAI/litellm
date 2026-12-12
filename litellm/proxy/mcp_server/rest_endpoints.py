@@ -1,7 +1,7 @@
 import asyncio
 import importlib
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
@@ -13,13 +13,13 @@ from uuid import uuid4
 import anyio
 import httpx
 import httpx2
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import Headers
 from typing_extensions import Never, ReadOnly
 
 from litellm._logging import verbose_logger
-from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_TOOL_LISTING_TIMEOUT
+from litellm.constants import MCP_CLIENT_TIMEOUT, MCP_TOOL_LISTING_TIMEOUT, UNSAFE_PROXY_RESPONSE_HEADERS
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.exceptions import (
     BlockedPiiEntityError,
@@ -79,12 +79,14 @@ if TYPE_CHECKING:
     from mcp.types import CallToolResult, InputRequiredResult
 
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
     from litellm.proxy.mcp_server.db import OAuthCredentialPayload
     from litellm.proxy.utils import ProxyLogging
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     safe_get_request_headers,
 )
+from litellm.proxy.common_utils.openai_error_payload import sendable_headers
 from litellm.types.mcp import MCPAuth
 from litellm.types.utils import CallTypes, StandardLoggingMCPToolCall
 
@@ -239,6 +241,16 @@ def _known_connection_error_message(exc: BaseException, url: str | None, timeout
             "Check that the endpoint supports MCP initialization and tool listing, and check the upstream server logs."
         )
     return None
+
+
+def _relayable_callback_headers(returned: Iterable[tuple[object, object]]) -> Mapping[str, str]:
+    return sendable_headers(
+        {
+            name: value
+            for name, value in returned
+            if isinstance(name, str) and name.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
+        }
+    )
 
 
 if MCP_AVAILABLE:
@@ -1405,17 +1417,60 @@ if MCP_AVAILABLE:
     @catalog_operation(global_manager)
     async def call_tool_rest_api(
         request: Request,
+        response: Response,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     ) -> "CallToolResult":
         """
         REST API to call a specific MCP tool with the provided arguments
         """
+        from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+        from litellm.proxy.proxy_server import proxy_logging_obj
+
+        processor: Final = ProxyBaseLLMRequestProcessing(data={})
+
+        async def callback_headers(result: object) -> Mapping[str, str]:
+            headers: Final = await proxy_logging_obj.post_call_response_headers_hook(
+                data=processor.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the processor holds a bare dict
+                user_api_key_dict=user_api_key_dict,
+                response=result,
+                request_headers=dict(request.headers),
+            )
+            return _relayable_callback_headers(headers.items())
+
+        try:
+            result: Final = await _call_tool_rest(request, user_api_key_dict, processor)
+        except HTTPException as e:
+            failure_headers: Final = await callback_headers(None)
+            if not failure_headers:
+                raise
+            existing_headers: Final = Headers(e.headers or {})
+            raise HTTPException(
+                status_code=e.status_code,
+                detail=e.detail,
+                headers={
+                    **{name: value for name, value in failure_headers.items() if name not in existing_headers},
+                    **(e.headers or {}),
+                },
+            ) from e
+        response.headers.update(await callback_headers(result))
+        return result
+
+    @catalog_operation(global_manager)
+    async def call_tool_without_response_headers(
+        request: Request, user_api_key_dict: UserAPIKeyAuth
+    ) -> "CallToolResult":
+        from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+        return await _call_tool_rest(request, user_api_key_dict, ProxyBaseLLMRequestProcessing(data={}))
+
+    async def _call_tool_rest(
+        request: Request,
+        user_api_key_dict: UserAPIKeyAuth,
+        proxy_base_llm_response_processor: "ProxyBaseLLMRequestProcessing",
+    ) -> "CallToolResult":
         from fastapi import HTTPException
 
         from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
-        from litellm.proxy.common_request_processing import (
-            ProxyBaseLLMRequestProcessing,
-        )
         from litellm.proxy.proxy_server import (
             general_settings,
             proxy_config,
@@ -1430,6 +1485,7 @@ if MCP_AVAILABLE:
             tool_name: Final[str | None] = body.get("name")
             decoded_body: Final = _DECODED_JSON.validate_python(body)
             data = decoded_body if is_str_keyed_dict(decoded_body) else {**unpackable_mapping(decoded_body)}
+            proxy_base_llm_response_processor.data = data  # rebind-ok: the endpoint reads it for response headers
             tool_arguments: Final[object] = data.get("arguments") or {}
 
             from litellm.proxy.mcp_server.tool_search import VIRTUAL_TOOL_NAMES
@@ -1468,7 +1524,6 @@ if MCP_AVAILABLE:
                 "model_group": f"MCP: {tool_name}",
             }
             data["metadata"] = model_metadata
-            proxy_base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
             _request_start_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the tool start time below
             try:
                 (
