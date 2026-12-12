@@ -203,6 +203,18 @@ class EncryptedContentAffinityCheck(CustomLogger):
             if model_id:
                 return model_id
 
+        content: Final = item.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict):
+                    block_encrypted: Final = block.get("encrypted_content")
+                    if block_encrypted and isinstance(block_encrypted, str):
+                        block_model_id: Final = (
+                            EncryptedContentAffinityCheck._model_id_from_wrapped_encrypted_content(block_encrypted)
+                        )
+                        if block_model_id:
+                            return block_model_id
+
         return None
 
     @staticmethod
