@@ -178,7 +178,7 @@ def native_search_gateway_factory(
             "azure_ai",
             "/azure/indexes/stream-fallback-azure_ai/docs/search?api-version=2024-07-01",
             {"search": "hello"},
-            "/indexes/stream-fallback-azure_ai/docs/search?api-version=2024-07-01",
+            "/indexes/physical-index/docs/search?api-version=2024-07-01",
         ),
         (
             "milvus",
@@ -239,13 +239,13 @@ def test_native_search_reuses_alias_and_returns_backup_body(
             "POST",
             "/azure/indexes/stream-fallback-azure_ai/docs/index",
             {"value": [{"id": "1"}]},
-            "/primary/indexes/stream-fallback-azure_ai/docs/index",
+            "/primary/indexes/physical-index/docs/index",
         ),
         (
             "GET",
             "/azure/indexes/stream-fallback-azure_ai/docs/search",
             None,
-            "/primary/indexes/stream-fallback-azure_ai/docs/search",
+            "/primary/indexes/physical-index/docs/search",
         ),
         ("GET", "/opensearch/stream-fallback-opensearch/_count", None, "/primary/physical-index/_count"),
         ("GET", "/opensearch/stream-fallback-opensearch/_doc/1", None, "/primary/physical-index/_doc/1"),
@@ -276,7 +276,7 @@ def test_ordinary_native_search_uses_config_and_db_stores_without_fallbacks(
     gateway, wire = native_search_gateway
     alias: Final = f"ordinary-{source}-{provider}"
     path, body, expected_path = {
-        "azure_ai": (f"/azure/indexes/{alias}/docs/search", {"search": "hi"}, f"/indexes/{alias}/docs/search"),
+        "azure_ai": (f"/azure/indexes/{alias}/docs/search", {"search": "hi"}, "/indexes/physical-index/docs/search"),
         "milvus": (
             "/milvus/v2/vectordb/entities/search",
             {"collectionName": alias, "data": [[1.0]]},
@@ -313,7 +313,7 @@ def test_all_cooled_native_stores_return_retry_after_without_upstream_calls(
         (
             "azure_ai",
             "/azure/indexes/get-fallback-azure_ai/docs?search=hello&api-version=2024-07-01",
-            "/indexes/get-fallback-azure_ai/docs?search=hello&api-version=2024-07-01",
+            "/indexes/physical-index/docs?search=hello&api-version=2024-07-01",
         ),
         (
             "opensearch",
