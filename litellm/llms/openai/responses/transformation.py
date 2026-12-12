@@ -56,6 +56,7 @@ from litellm.llms.openai.responses.instruction_items import (
     has_instruction_items,
     system_first_input_and_params,
 )
+from litellm.responses.additional_tools import hoist_additional_tools
 from litellm.responses.litellm_completion_transformation.custom_tools import TOOL_CALL_ITEM_ID_PREFIX_BY_TYPE
 from litellm.responses.litellm_completion_transformation.reasoning_items import is_litellm_minted_reasoning_item
 from litellm.responses.litellm_completion_transformation.tool_search import (
@@ -117,6 +118,16 @@ _PROVIDERS_VALIDATING_TOOL_CALL_ITEM_IDS: Final = frozenset({LlmProviders.AZURE,
 _PROVIDERS_REPLAYING_ONLY_THEIR_OWN_REASONING: Final = frozenset(
     {LlmProviders.AZURE, LlmProviders.BEDROCK, LlmProviders.BEDROCK_MANTLE, LlmProviders.OPENAI}
 )
+_PROVIDERS_SUPPORTING_ADDITIONAL_TOOLS_INPUT_ITEM: Final = frozenset(
+    {
+        LlmProviders.AZURE,
+        LlmProviders.AZURE_AI,
+        LlmProviders.BEDROCK,
+        LlmProviders.CHATGPT,
+        LlmProviders.GITHUB_COPILOT,
+        LlmProviders.LITELLM_PROXY,
+    }
+)
 _ROLES_READING_PROMPT_CACHE_BREAKPOINTS: Final = frozenset({"system", "developer", "user"})
 _PART_TYPES_READING_PROMPT_CACHE_BREAKPOINTS: Final = frozenset({"input_text", "input_image", "input_file"})
 _INPUT_PART_LIST_KEYS: Final = frozenset({"content", "output"})
@@ -146,6 +157,7 @@ _PROVIDERS_WITH_STRICT_COMPACT_PARAMS: Final = frozenset(
 )
 _INPUT_ITEM: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _CONTENT_PARTS: Final[TypeAdapter[Sequence[Mapping[str, object]]]] = TypeAdapter(Sequence[Mapping[str, object]])
+_RAW_TOOL_ITEMS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
 class _DeploymentHost(BaseModel):
@@ -697,18 +709,23 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         request_params: Final = cast(  # cast-ok: the base signature leaves the params bag untyped
             "Mapping[str, object]", response_api_optional_request_params
         )
-        placement: Final = self._system_item_placement(model, input, request_params, litellm_params)
+        hoisted_input, hoisted_tools = self._hoist_additional_tools_if_needed(
+            input=input,
+            tools=request_params.get("tools"),
+            litellm_params=litellm_params,
+        )
+        placement: Final = self._system_item_placement(model, hoisted_input, request_params, litellm_params)
         placed: Final = (
             None
             if placement is None
-            else system_first_input_and_params(self._validate_input_param(input), request_params, placement)
+            else system_first_input_and_params(self._validate_input_param(hoisted_input), request_params, placement)
         )
-        placed_input: Final = input if placed is None else placed[0]
+        placed_input: Final = hoisted_input if placed is None else placed[0]
         placed_params: Final = request_params if placed is None else placed[1]
         replay_safe_input, sanitized_tools = self._prepared_input_and_tools(
             model=model,
             input=placed_input,
-            tools=response_api_optional_request_params.get("tools"),
+            tools=hoisted_tools,
             litellm_params=litellm_params,
             prompt_cache_options=request_params.get("prompt_cache_options"),
         )
@@ -786,6 +803,39 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             return {}
         return {"prompt_cache_options": {**options, "comparison_response_id": original_response_id}}
 
+    def _supports_additional_tools_input_item(self, litellm_params: GenericLiteLLMParams) -> bool:
+        return (
+            self.custom_llm_provider in _PROVIDERS_SUPPORTING_ADDITIONAL_TOOLS_INPUT_ITEM
+            or self._targets_openai_api(litellm_params)
+        )
+
+    def _hoist_additional_tools_if_needed(
+        self,
+        input: str | ResponseInputParam,
+        tools: object,
+        litellm_params: GenericLiteLLMParams,
+    ) -> tuple[str | ResponseInputParam, Sequence[ALL_RESPONSES_API_TOOL_PARAMS] | None]:
+        typed_tools: Final = cast(  # cast-ok: the base signature leaves the params bag untyped
+            "Sequence[ALL_RESPONSES_API_TOOL_PARAMS] | None", tools
+        )
+        if self._supports_additional_tools_input_item(litellm_params):
+            return input, typed_tools
+        if tools is not None and (
+            not isinstance(tools, (list, tuple))
+            or not all(isinstance(item, Mapping) for item in _RAW_TOOL_ITEMS.validate_python(tools))
+        ):
+            return input, typed_tools
+        hoisted: Final = hoist_additional_tools(
+            input,
+            typed_tools,
+            drop_params=drops_params(litellm_params),
+        )
+        if tools is None and not hoisted.tools:
+            return hoisted.input, None
+        if not hoisted.hoisted and tools is not None:
+            return hoisted.input, typed_tools
+        return hoisted.input, list(hoisted.tools)
+
     def _prepared_input_and_tools(
         self,
         model: str,
@@ -797,19 +847,24 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         validated_input: Final = self._validate_input_param(
             self._drop_bridge_minted_reasoning_items(input), drop_params=drops_params(litellm_params)
         )
+        hoisted_input, hoisted_tools = self._hoist_additional_tools_if_needed(
+            input=validated_input,
+            tools=tools,
+            litellm_params=litellm_params,
+        )
         reads_breakpoints: Final = self._reads_prompt_cache_breakpoints(
             model=model, litellm_params=litellm_params, prompt_cache_options=prompt_cache_options
         )
         marker_safe_input: Final = self._input_with_wire_safe_prompt_cache_breakpoints(
-            model=model, input=validated_input, litellm_params=litellm_params, reads_breakpoints=reads_breakpoints
+            model=model, input=hoisted_input, litellm_params=litellm_params, reads_breakpoints=reads_breakpoints
         )
         maps_anthropic_tool_search: Final = self._targets_openai_api(litellm_params) and any(
-            is_anthropic_tool_search_chat_tool(tool) for tool in tools or ()
+            is_anthropic_tool_search_chat_tool(tool) for tool in hoisted_tools or ()
         )
         mapped_tools: Final = (
-            self._tools_for_openai_tool_search(model=model, tools=tools, litellm_params=litellm_params)
+            self._tools_for_openai_tool_search(model=model, tools=hoisted_tools, litellm_params=litellm_params)
             if maps_anthropic_tool_search
-            else tools
+            else hoisted_tools
         )
         stripped_input, stripped_tools = self.remove_cache_control_flag_from_input_and_tools(
             model=model,
