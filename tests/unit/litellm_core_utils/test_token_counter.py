@@ -44,6 +44,7 @@ from litellm.litellm_core_utils.token_counter import (
     _get_tiktoken_count_function,
     _resolve_exact_count,
     calculate_img_tokens,
+    deployment_input_tokens,
     estimate_image_tokens,
     estimate_media_block_tokens,
     has_only_text_content,
@@ -4041,6 +4042,23 @@ def test_image_estimate_uses_model_resolution_and_detail(
 )
 def test_voyage_image_estimate_follows_voyage_pixel_billing(data: str, expected: int) -> None:
     assert estimate_image_tokens(("voyage/voyage-multimodal-3.5",), data) == expected
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        {"model": "voyage/voyage-multimodal-3.5"},
+        {"model": "voyage-multimodal-3.5", "custom_llm_provider": "voyage"},
+    ],
+    ids=["prefixed_model", "bare_model_with_provider"],
+)
+def test_routing_counts_a_voyage_photo_by_its_pixels_however_the_deployment_names_its_provider(
+    litellm_params: dict[str, str],
+) -> None:
+    deployment: Final = {"model_name": "photos", "litellm_params": {**litellm_params, "api_key": "k"}}
+    photo: Final = [{"content": [{"type": "image_base64", "image_base64": _png_data_url(1024, 768)}]}]
+    counted: Final = deployment_input_tokens(None, photo, (deployment,))(deployment)
+    assert 1405 <= counted < 1405 + 50
 
 
 @pytest.mark.parametrize(

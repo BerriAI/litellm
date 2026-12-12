@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
 )
 from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models
 from litellm.litellm_core_utils.internal_call_metadata import SOCKET_TURN_TPM_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -364,23 +365,11 @@ def model_limit_borrowers(user_api_key_dict: UserAPIKeyAuth, model: RateLimitedM
     return tuple(borrower for borrower in candidates if borrower.limits != NO_BORROWING)
 
 
-def _media_model_of(entry: Mapping[str, object]) -> str:
-    from litellm.router_rust.surface.registry import cost_map_backend_model
-    from litellm.types.router import Deployment
-
-    deployment: Final = Deployment.model_validate(entry)
-    backend: Final = cost_map_backend_model(deployment)
-    provider: Final = deployment.litellm_params.custom_llm_provider
-    if not provider or backend != deployment.litellm_params.model or backend.startswith(f"{provider}/"):
-        return backend
-    return f"{provider}/{backend}"
-
-
 def _resolve_media_models(router: "Router | None", model: str, team_id: str | None) -> tuple[str, ...]:
     if router is None:
         return (model,)
     listed: Final = router.registry().deployments(model, team_id=team_id) or ()
-    return tuple(dict.fromkeys(media_model for entry in listed if (media_model := _media_model_of(entry)))) or (model,)
+    return tuple(dict.fromkeys(filter(None, deployment_backend_models(listed)))) or (model,)
 
 
 def _media_models(
