@@ -1177,15 +1177,18 @@ class _SplitBacklog(_RetryBacklog):
         return applied
 
 
-class _RefreshRecordingWriter(DBSpendUpdateWriter):
-    refreshed: tuple[int, ...] = ()
+def _refresh_recording_writer(
+    refreshed: list[int],
+) -> DBSpendUpdateWriter:  # mutable-ok: the test reads what was refreshed
+    class RefreshRecordingWriter(DBSpendUpdateWriter):
+        @staticmethod
+        async def invalidate_accounting_entities(
+            contributions: tuple[Contribution, ...], proxy_logging_obj: ProxyLogging
+        ) -> None:
+            refreshed.append(len(contributions))
+            await DBSpendUpdateWriter.invalidate_accounting_entities(contributions, proxy_logging_obj)
 
-    @staticmethod
-    async def invalidate_accounting_entities(
-        contributions: tuple[Contribution, ...], proxy_logging_obj: ProxyLogging
-    ) -> None:
-        _RefreshRecordingWriter.refreshed = (*_RefreshRecordingWriter.refreshed, len(contributions))
-        await DBSpendUpdateWriter.invalidate_accounting_entities(contributions, proxy_logging_obj)
+    return RefreshRecordingWriter(accounting_clock=lambda: 0.0)
 
 
 @pytest.mark.asyncio
@@ -1194,19 +1197,19 @@ async def test_a_retry_split_that_crosses_the_drain_time_limit_still_refreshes_c
 ) -> None:
     monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "4")
     monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_DRAIN_TIMEOUT_SECONDS", "30")
-    monkeypatch.setattr(_RefreshRecordingWriter, "refreshed", ())
+    refreshed: Final[list[int]] = []  # mutable-ok: filled by the writer as each committed batch is refreshed
     ledger: Final = _SplitBacklog("r1", "r2", "bad", "r4")
     monkeypatch.setattr("litellm.accounting.worker.time", SimpleNamespace(monotonic=lambda: ledger.now))
 
     await flush_accounting_deliveries(
-        _RefreshRecordingWriter(accounting_clock=lambda: 0.0),
+        _refresh_recording_writer(refreshed),
         _database_over(ledger),
         ProxyLogging(user_api_key_cache=UserApiKeyCache()),
     )
 
     assert ledger.acknowledged == (("r1", "r2"),), "the first half committed before the time limit passed"
     assert ledger.pending == ("bad", "r4"), "the second half is not started past the time limit"
-    assert len(_RefreshRecordingWriter.refreshed) == 1, "the committed half reached the cache refresh"
+    assert len(refreshed) == 1, "the committed half reached the cache refresh"
 
 
 @pytest.mark.asyncio
