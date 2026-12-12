@@ -1,7 +1,7 @@
 """Artifact JSON routes and the write-only file transfer for an MCP publish."""
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from typing import TYPE_CHECKING, Annotated, Final, Literal, NoReturn, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
@@ -141,7 +141,7 @@ async def open_public_artifact(artifact_id: str) -> OpenedArtifact:
     return await _opened(prisma_client, settings, None, artifact_id)
 
 
-async def _bounded_body(request: Request, limit: int) -> AsyncIterator[bytes]:
+async def _bounded_body(request: Request, limit: int) -> AsyncGenerator[bytes, None]:
     received = 0  # rebind-ok: enforce the total while streaming, even without Content-Length
     async for chunk in request.stream():
         received += len(chunk)

@@ -53,6 +53,10 @@ def test_only_the_reserving_key_can_publish_the_uploaded_report_once(tmp_path: P
         png = (Path(__file__).resolve().parents[2] / "white_100x100.png").read_bytes()
         files = [("report.html", page), ("images/chart.png", png)]
         manifest = [{"name": name, "size": len(data), "sha256": sha256(data).hexdigest()} for name, data in files]
+        unreserved = gateway.client.post(
+            "/public/artifact/upload", params={"upload_id": "0" * 32}, files={"files": files[0]}
+        )
+        assert unreserved.status_code == 404
         reserved = caller.call(_TOOL, {**_TARGET, "files": manifest})
         assert reserved.ok and reserved.text
         upload = json.loads(reserved.text)
