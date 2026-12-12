@@ -958,6 +958,43 @@ class TestStructuredMessagesInResponse:
         assert guardrailed_inputs["texts"] == ["found", "my ssn is [SSN]"]
 
     @pytest.mark.asyncio
+    async def test_rows_echoed_without_speech_metadata_leave_the_rewrite_to_texts(
+        self, raw_rows_guardrail, mock_request_data_input
+    ):
+        original_rows = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "my ssn is 123-45-6789", "speech_metadata": {"style": "calm"}}
+                ],
+            }
+        ]
+
+        def echo_without_speech_metadata_and_redact_texts(url, json, headers, **_kwargs):
+            answer = MagicMock()
+            answer.json.return_value = {
+                "action": "GUARDRAIL_INTERVENED",
+                "texts": [text.replace("123-45-6789", "[SSN]") for text in json["texts"]],
+                "structured_messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "my ssn is 123-45-6789"}]}
+                ],
+            }
+            answer.raise_for_status = MagicMock()
+            return answer
+
+        with patch.object(
+            raw_rows_guardrail.async_handler, "post", side_effect=echo_without_speech_metadata_and_redact_texts
+        ):
+            guardrailed_inputs = await raw_rows_guardrail.apply_guardrail(
+                inputs={"texts": ["calm", "my ssn is 123-45-6789"], "structured_messages": original_rows},
+                request_data=mock_request_data_input,
+                input_type="request",
+            )
+
+        assert "structured_messages" not in guardrailed_inputs
+        assert guardrailed_inputs["texts"] == ["calm", "my ssn is [SSN]"]
+
+    @pytest.mark.asyncio
     async def test_a_row_rewrite_echoes_the_other_rows_back_as_their_original_rows(
         self, raw_rows_guardrail, mock_request_data_input
     ):

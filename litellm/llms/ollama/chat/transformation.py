@@ -10,6 +10,7 @@ from typing_extensions import TypedDict
 
 import litellm
 from litellm._uuid import uuid
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import (
     decoded_json_object,
@@ -22,6 +23,7 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
     sum_of,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     extract_images_from_message,
@@ -40,6 +42,7 @@ from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
     salvage_concatenated_tool_arguments,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE
+from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
@@ -57,7 +60,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
-from ..common_utils import OllamaError, ollama_think
+from ..common_utils import OllamaError, ollama_think, reject_input_audio
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -358,6 +361,7 @@ class OllamaChatConfig(BaseConfig):
         function_name: Final = optional_params.pop("function_name", None)
         litellm_params["function_name"] = function_name
         tools: Final = optional_params.pop("tools", None)
+        reject_input_audio("ollama_chat", messages, litellm_params)
 
         split_ids_by_message: Final = split_tool_use_ids_per_message(
             messages, concatenated_argument_object_count, str, "_"
@@ -512,7 +516,13 @@ class OllamaChatConfig(BaseConfig):
                 model_response.choices[0].finish_reason = "tool_calls"
         model_response.created = int(time.time())
         model_response.model = "ollama_chat/" + model
-        prompt_tokens: Final = response_fields.get("prompt_eval_count", litellm.token_counter(messages=messages))
+        set_hidden_param(model_response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "ollama_chat/")
+        prompt_eval_count: Final = response_fields.get("prompt_eval_count")
+        prompt_tokens: Final = (
+            prompt_eval_count
+            if prompt_eval_count is not None
+            else litellm.token_counter(messages=without_input_audio(messages))
+        )
         completion_tokens: Final = response_fields.get(
             "eval_count",
             litellm.token_counter(text=response_json["message"]["content"]),

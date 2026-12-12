@@ -33,6 +33,10 @@ use crate::region::{session_region, sts_endpoint_region};
 
 const CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(600);
 const EXPIRY_BUFFER: Duration = Duration::from_secs(60);
+/// How long credentials inside `EXPIRY_BUFFER` are reused before the provider is asked again.
+/// Container providers such as EKS Pod Identity keep serving the same credentials until shortly
+/// before they expire, so asking on every request in that window only adds load.
+const NEAR_EXPIRY_RECHECK: Duration = Duration::from_secs(5);
 
 pub type WebIdentityTokenFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<SecretValue>, litellm_error::Source>> + Send + 'a>>;
@@ -97,11 +101,13 @@ impl Expiry<AwsAuthConfig, Credentials> for CredentialExpiry {
         _: std::time::Instant,
     ) -> Option<Duration> {
         Some(credentials.expiry().map_or(CREDENTIAL_CACHE_TTL, |expiry| {
-            expiry
-                .duration_since(SystemTime::now())
-                .unwrap_or_default()
-                .saturating_sub(EXPIRY_BUFFER)
-                .min(CREDENTIAL_CACHE_TTL)
+            let remaining = expiry.duration_since(SystemTime::now()).unwrap_or_default();
+            match remaining.checked_sub(EXPIRY_BUFFER) {
+                Some(until_buffer) if !until_buffer.is_zero() => {
+                    until_buffer.min(CREDENTIAL_CACHE_TTL)
+                }
+                _ => remaining.min(NEAR_EXPIRY_RECHECK),
+            }
         }))
     }
 }
@@ -470,13 +476,19 @@ impl AwsAuthService {
         resolved: &AwsAuthConfig,
         flow: &AwsAuthFlow,
     ) -> Result<Credentials, Error> {
-        let cached = self.cached_credentials(resolved, flow).await?;
+        let (cached, fetched_now) = self.cached_credentials(resolved, flow).await?;
         if fresh(&cached) {
             return Ok(cached);
         }
+        // A cached entry inside the buffer is one the provider handed out no fresher within the
+        // last NEAR_EXPIRY_RECHECK, since that is how long CredentialExpiry keeps it, so asking
+        // again now would only get the same credentials back.
+        if !fetched_now && unexpired(&cached) {
+            return Ok(cached);
+        }
         self.credentials.invalidate(resolved).await;
-        let refetched = self.cached_credentials(resolved, flow).await?;
-        if fresh(&refetched) {
+        let (refetched, _) = self.cached_credentials(resolved, flow).await?;
+        if unexpired(&refetched) {
             return Ok(refetched);
         }
         self.credentials.invalidate(resolved).await;
@@ -487,9 +499,11 @@ impl AwsAuthService {
         &self,
         resolved: &AwsAuthConfig,
         flow: &AwsAuthFlow,
-    ) -> Result<Credentials, Error> {
-        self.credentials
-            .try_get_with(resolved.clone(), async {
+    ) -> Result<(Credentials, bool), Error> {
+        let entry = self
+            .credentials
+            .entry(resolved.clone())
+            .or_try_insert_with(async {
                 let provider = self
                     .providers
                     .try_get_with(
@@ -504,7 +518,9 @@ impl AwsAuthService {
                     .map_err(Error::credentials(flow.credential_flow()))
             })
             .await
-            .map_err(|error| (*error).clone())
+            .map_err(|error| (*error).clone())?;
+        let fetched_now = entry.is_fresh();
+        Ok((entry.into_value(), fetched_now))
     }
 }
 
@@ -532,6 +548,12 @@ fn fresh(credentials: &Credentials) -> bool {
     credentials
         .expiry()
         .is_none_or(|expiry| expiry > SystemTime::now() + EXPIRY_BUFFER)
+}
+
+fn unexpired(credentials: &Credentials) -> bool {
+    credentials
+        .expiry()
+        .is_none_or(|expiry| expiry > SystemTime::now())
 }
 
 impl AwsAuthFlow {
@@ -1880,6 +1902,85 @@ mod tests {
         );
         assert!(session.is_some() || matches!(result, Err(Error::ExpiredCredentials)));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn near_expiry_credentials_are_used_when_the_refetch_is_no_fresher() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let auth = AwsAuthService::new(Arc::new(CountingLoader {
+            loads: Arc::new(AtomicUsize::new(0)),
+            calls: calls.clone(),
+            short_lifetime: Duration::from_secs(30),
+            short_calls: usize::MAX,
+        }));
+        let config = AwsAuthConfig {
+            access_key_id: Some("identity".into()),
+            ..Default::default()
+        };
+        let credentials = auth
+            .resolve_credentials(config, &no_env)
+            .await
+            .expect("unexpired credentials inside the refresh buffer");
+        assert_eq!(credentials.session_token(), Some("session-1"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn requests_inside_the_buffer_reuse_a_no_fresher_refetch_instead_of_asking_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let auth = AwsAuthService::new(Arc::new(CountingLoader {
+            loads: Arc::new(AtomicUsize::new(0)),
+            calls: calls.clone(),
+            short_lifetime: Duration::from_secs(30),
+            short_calls: usize::MAX,
+        }));
+        let config = AwsAuthConfig {
+            access_key_id: Some("identity".into()),
+            ..Default::default()
+        };
+        for _ in 0..10 {
+            let credentials = auth
+                .resolve_credentials(config.clone(), &no_env)
+                .await
+                .expect("unexpired credentials inside the refresh buffer");
+            assert_eq!(credentials.session_token(), Some("session-1"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[rstest::rstest]
+    #[case::fresh_until_the_buffer(Some(600), Duration::from_secs(540))]
+    #[case::capped_at_the_cache_ttl(Some(3600), CREDENTIAL_CACHE_TTL)]
+    #[case::inside_the_buffer_rechecked(Some(30), NEAR_EXPIRY_RECHECK)]
+    #[case::expiring_before_the_recheck(Some(3), Duration::from_secs(3))]
+    #[case::already_expired(Some(0), Duration::ZERO)]
+    #[case::no_expiry(None, CREDENTIAL_CACHE_TTL)]
+    fn credentials_are_cached_until_the_buffer_and_rechecked_inside_it(
+        #[case] remaining_seconds: Option<u64>,
+        #[case] expected: Duration,
+    ) {
+        let credentials = Credentials::new(
+            "ak",
+            "sk",
+            None,
+            remaining_seconds.map(|seconds| SystemTime::now() + Duration::from_secs(seconds)),
+            "test",
+        );
+        let ttl = CredentialExpiry
+            .expire_after_create(
+                &AwsAuthConfig::default(),
+                &credentials,
+                std::time::Instant::now(),
+            )
+            .expect("a TTL");
+        assert!(
+            ttl <= expected && expected - ttl < Duration::from_secs(1),
+            "{ttl:?} vs {expected:?}"
+        );
     }
 
     #[rstest::rstest]

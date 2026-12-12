@@ -265,7 +265,15 @@ def _top_api_keys_sql(pg_table: str, where_clause: str, *, sentinel_param: int, 
         """
 
 
-def build_aggregated_sql(scope: DailyActivityScope, *, api_key_limit: int) -> SqlQuery:
+def _aggregate_page_filter(page_dates: tuple[str, str] | None, *, next_param: int) -> str:
+    if page_dates is None:
+        return ""
+    return f" AND date >= ${next_param} AND date <= ${next_param + 1}"
+
+
+def build_aggregated_sql(
+    scope: DailyActivityScope, *, api_key_limit: int, page_dates: tuple[str, str] | None = None
+) -> SqlQuery:
     pg_table: Final = PRISMA_TO_PG_TABLE[scope.table]
     where_clause, where_params = build_where_clause(scope)
     _validate_api_key_limit(api_key_limit)
@@ -275,7 +283,30 @@ def build_aggregated_sql(scope: DailyActivityScope, *, api_key_limit: int) -> Sq
         pg_table, where_clause, sentinel_param=sentinel_param, limit_param=top_keys_limit_param
     )
     metric_select: Final = _rollup_metric_select(scope.table)
+    page_filter: Final = _aggregate_page_filter(page_dates, next_param=top_keys_limit_param + 1)
+    grand_total_group: Final = ", ()" if page_dates is None else ""
+    page_metadata_columns: Final = (
+        ", NULL::text AS first_date, NULL::text AS last_date" if page_dates is not None else ""
+    )
+    grand_total_query: Final = (
+        ""
+        if page_dates is None
+        else f"""
+        UNION ALL
+        (SELECT NULL::text AS date, NULL::text AS api_key, NULL::text AS model,
+                NULL::text AS model_group, NULL::text AS custom_llm_provider,
+                NULL::text AS mcp_namespaced_tool_name, NULL::text AS endpoint,
+                127 AS group_level, (SELECT MAX(distinct_api_keys) FROM top_api_keys) AS distinct_api_keys,
+                {metric_select}, MIN(date) AS first_date, MAX(date) AS last_date
+         FROM "{pg_table}"
+         WHERE {where_clause})
+        """
+    )
+    top_keys_cte: Final = f"WITH top_api_keys AS ({top_api_keys})"
+    leading_cte: Final = top_keys_cte if page_dates is not None else ""
+    inner_cte: Final = top_keys_cte if page_dates is None else ""
     sql: Final = f"""
+        {leading_cte}
         (SELECT
             date,
             NULL::text AS api_key,
@@ -288,22 +319,19 @@ def build_aggregated_sql(scope: DailyActivityScope, *, api_key_limit: int) -> Sq
                 | GROUPING({_MODEL_EXPR}, {_MODEL_GROUP_EXPR},
                            custom_llm_provider, mcp_namespaced_tool_name,
                            endpoint) AS group_level,
-            NULL::bigint AS distinct_api_keys,{metric_select}
+            NULL::bigint AS distinct_api_keys,{metric_select}{page_metadata_columns}
         FROM "{pg_table}"
-        WHERE {where_clause}
+        WHERE {where_clause}{page_filter}
         GROUP BY GROUPING SETS (
             (date),
             (date, {_MODEL_EXPR}),
             (date, {_MODEL_GROUP_EXPR}),
             (date, custom_llm_provider),
             (date, mcp_namespaced_tool_name),
-            (date, endpoint),
-            ()
+            (date, endpoint){grand_total_group}
         ))
         UNION ALL
-        (WITH top_api_keys AS (
-            {top_api_keys}
-        )
+        ({inner_cte}
         SELECT
             date,
             api_key,
@@ -315,9 +343,9 @@ def build_aggregated_sql(scope: DailyActivityScope, *, api_key_limit: int) -> Sq
             GROUPING(date, api_key, {_MODEL_EXPR}, {_MODEL_GROUP_EXPR},
                      custom_llm_provider, mcp_namespaced_tool_name,
                      endpoint) AS group_level,
-            MAX(top_api_keys.distinct_api_keys) AS distinct_api_keys,{metric_select}
+            MAX(top_api_keys.distinct_api_keys) AS distinct_api_keys,{metric_select}{page_metadata_columns}
         FROM "{pg_table}" JOIN top_api_keys USING (api_key)
-        WHERE {where_clause}
+        WHERE {where_clause}{page_filter}
         GROUP BY GROUPING SETS (
             (date, api_key),
             (date, {_MODEL_EXPR}, api_key),
@@ -326,14 +354,17 @@ def build_aggregated_sql(scope: DailyActivityScope, *, api_key_limit: int) -> Sq
             (date, mcp_namespaced_tool_name, api_key),
             (date, endpoint, api_key)
         ))
+        {grand_total_query}
     """
     return SqlQuery(
         sql=sql,
-        params=(*where_params, PTU_SENTINEL_API_KEY, api_key_limit),
+        params=(*where_params, PTU_SENTINEL_API_KEY, api_key_limit, *(page_dates or ())),
     )
 
 
-def build_entity_rollup_sql(scope: DailyActivityScope, *, api_key_limit: int) -> SqlQuery:
+def build_entity_rollup_sql(
+    scope: DailyActivityScope, *, api_key_limit: int, page_dates: tuple[str, str] | None = None
+) -> SqlQuery:
     pg_table: Final = PRISMA_TO_PG_TABLE[scope.table]
     where_clause, where_params = build_where_clause(scope)
     _validate_api_key_limit(api_key_limit)
@@ -343,6 +374,7 @@ def build_entity_rollup_sql(scope: DailyActivityScope, *, api_key_limit: int) ->
         pg_table, where_clause, sentinel_param=sentinel_param, limit_param=top_keys_limit_param
     )
     metric_select: Final = _rollup_metric_select(scope.table)
+    page_filter: Final = _aggregate_page_filter(page_dates, next_param=top_keys_limit_param + 1)
     sql: Final = f"""
         WITH top_api_keys AS (
             {top_api_keys}
@@ -361,7 +393,7 @@ def build_entity_rollup_sql(scope: DailyActivityScope, *, api_key_limit: int) ->
                     NULL::text AS api_key,
                     1 AS api_key_rolled,{metric_select}
              FROM "{pg_table}"
-             WHERE {where_clause}
+             WHERE {where_clause}{page_filter}
              GROUP BY date, COALESCE("{scope.entity_id_field}", '')
          ) e
          LEFT JOIN entity_api_keys k ON k.entity_id = e.entity_id)
@@ -372,10 +404,10 @@ def build_entity_rollup_sql(scope: DailyActivityScope, *, api_key_limit: int) ->
                 0 AS api_key_rolled,{metric_select},
                 NULL::bigint AS distinct_api_keys
          FROM "{pg_table}" JOIN top_api_keys USING (api_key)
-         WHERE {where_clause}
+         WHERE {where_clause}{page_filter}
          GROUP BY date, COALESCE("{scope.entity_id_field}", ''), api_key)
     """
-    return SqlQuery(sql=sql, params=(*where_params, PTU_SENTINEL_API_KEY, api_key_limit))
+    return SqlQuery(sql=sql, params=(*where_params, PTU_SENTINEL_API_KEY, api_key_limit, *(page_dates or ())))
 
 
 def build_guardrail_spend_sql(scope: DailyActivityScope) -> SqlQuery:
