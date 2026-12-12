@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use litellm_host_python::{from_py_argument, release_gil, to_py};
 use litellm_repositories::SpendLogRepository;
-use litellm_spend_log_writer::legacy::{self, LegacyCharge};
+use litellm_spend_log_row::legacy::{self, LegacyCharge};
 use litellm_spend_log_writer::{
     FlushError, PgLedgerStore, QueuedSpendLog, Retention, SpendLogFlusher, SpendLogWriter,
     WriterSettings,
@@ -92,27 +92,35 @@ impl RustSpendLogWriter {
 
 #[pymethods]
 impl RustSpendLogWriter {
+    /// One request's daily row, built from the request as its spend log records it and the
+    /// columns Python priced. Every daily table holds these columns.
     #[staticmethod]
-    #[pyo3(signature = (*, caller_request, successful, duration_ms))]
-    fn legacy_daily_counts(
+    #[pyo3(signature = (*, request, pricing))]
+    fn legacy_daily_row(
         py: Python<'_>,
-        caller_request: bool,
-        successful: bool,
-        duration_ms: Option<i64>,
+        request: &Bound<'_, PyAny>,
+        pricing: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
         to_py(
             py,
-            &legacy::DailyCounts::new(caller_request, successful, duration_ms),
+            &legacy::DailyRow::new(from_py_argument(request)?, from_py_argument(pricing)?),
         )
     }
 
+    /// The queued balance updates summed per entity. An entity type no balance is kept for is
+    /// refused, so a new one cannot lose its spend here.
     #[staticmethod]
-    fn legacy_balances(updates: Vec<(String, String, f64)>) -> legacy::Balances {
-        legacy::balances(
-            updates
-                .into_iter()
-                .filter_map(|(kind, id, amount)| Some((kind.parse().ok()?, id, amount))),
-        )
+    fn legacy_balances(updates: Vec<(String, String, f64)>) -> PyResult<legacy::Balances> {
+        let updates = updates
+            .into_iter()
+            .map(|(kind, id, amount)| match kind.parse() {
+                Ok(entity) => Ok((entity, id, amount)),
+                Err(_) => Err(PyValueError::new_err(format!(
+                    "no balance is kept for entity type {kind:?}"
+                ))),
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(legacy::balances(updates))
     }
 
     /// The balance postings and keyed daily rows of one request's legacy charge, as the proxy's

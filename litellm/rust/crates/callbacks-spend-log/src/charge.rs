@@ -14,9 +14,13 @@ use litellm_python_compat::scalar::python_value;
 use litellm_redis_store::{RequestRedis, spend_counters::SpendCounter};
 use litellm_spend_log_row::{
     LedgerColumns, LedgerInput, RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder,
-    SpendLogStatus, hash_token, is_sha256_hex, strip_bearer,
+    SpendLogStatus, hash_token, is_sha256_hex,
+    legacy::{BalanceTargets, DailyPricing, LegacyInput},
+    strip_bearer,
 };
-use litellm_spend_log_writer::{LedgerStore, QueuedSpendLog, Retention};
+use litellm_spend_log_writer::{
+    Accounting, AccountingKind, LedgerStore, QueuedSpendLog, Retention,
+};
 use serde_json::{Value as Json, json};
 
 use crate::{
@@ -714,6 +718,22 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             "proxy_budget_name".to_owned(),
             settings.proxy_budget_name.clone(),
         ));
+        let targets = match self.accounting {
+            AccountingKind::Ledger => None,
+            AccountingKind::Legacy => Some(BalanceTargets {
+                api_key: persistable_api_key(token.as_deref(), &row.api_key),
+                user: identity.user_id.clone(),
+                proxy_budget_name: settings.proxy_budget_name.clone(),
+                end_user: identity.end_user_id.clone(),
+                team_id: identity.team_id.clone(),
+                organization_id: identity.org_id.clone(),
+                member_user: identity.user_id.clone(),
+                project_id: identity.project_id.clone(),
+                agent_id: row.agent_id.clone(),
+                tags: serde_json::from_str(&row.request_tags)?,
+                model_access_groups: accounting.model_access_groups.clone(),
+            }),
+        };
         let charges = billable.is_some_and(|cost| cost != 0.0);
         let columns = row.ledger_columns(&LedgerInput {
             billable_cost: billable,
@@ -744,10 +764,19 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         {
             row.request_id.clone_from(delivery_id);
         }
+        let settled_by = match targets {
+            None => Accounting::Ledger,
+            Some(targets) => Accounting::Legacy(Box::new(row.legacy_charge(LegacyInput {
+                spend: columns.spend,
+                targets,
+                pricing: DailyPricing::default(),
+            }))),
+        };
         let recorded = self
             .record(
                 row,
                 columns,
+                settled_by,
                 keep,
                 accounting.chains_through_db,
                 settings.retention().as_ref(),
@@ -782,6 +811,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         &self,
         row: SpendLogRow,
         columns: LedgerColumns,
+        settled_by: Accounting,
         keep: bool,
         chains_through_db: bool,
         retention: Option<&Retention>,
@@ -789,7 +819,7 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         if row.settles_once() {
             return self.claim(row, columns, keep, retention).await;
         }
-        let entry = QueuedSpendLog::new(row, Some(columns), keep)?;
+        let entry = QueuedSpendLog::new(row, Some(columns), keep)?.settled_by(settled_by);
         self.writer.enqueue(vec![entry], false);
         if chains_through_db {
             self.writer.request_flush();

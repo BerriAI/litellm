@@ -44,7 +44,7 @@ use litellm_callbacks::{
 use litellm_callbacks_budgets::Budgets;
 use litellm_redaction::TokenRedactor;
 use litellm_redis_store::RequestRedis;
-use litellm_spend_log_writer::{LedgerStore, SpendLogWriter};
+use litellm_spend_log_writer::{AccountingKind, LedgerStore, SpendLogWriter};
 
 pub use hook_input::SpendLogInput;
 
@@ -109,6 +109,7 @@ pub struct SpendLogCallback<S> {
     writer: Arc<SpendLogWriter<S>>,
     budgets: Arc<Budgets>,
     tokens: Arc<TokenRedactor>,
+    accounting: AccountingKind,
 }
 
 impl<S: LedgerStore + 'static> SpendLogCallback<S> {
@@ -118,7 +119,14 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
             writer: parts.writer,
             budgets: parts.budgets,
             tokens: parts.tokens,
+            accounting: AccountingKind::Ledger,
         }
+    }
+
+    /// The callback queueing each row settled by `accounting`, for the writer that delivers it.
+    #[must_use]
+    pub fn settling_by(self, accounting: AccountingKind) -> Self {
+        Self { accounting, ..self }
     }
 
     pub fn writer(&self) -> &Arc<SpendLogWriter<S>> {

@@ -94,8 +94,6 @@ from litellm.proxy.spend_tracking.customer_cache_cost import recorded_customer_c
 from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
 from litellm.proxy.spend_tracking.savings import (
     compute_savings_spend,
-    extract_cache_creation_tokens,
-    extract_cache_read_tokens,
     marks_gateway_injection,
 )
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
@@ -602,17 +600,14 @@ def _is_billed_retry_attempt(metadata: SpendLogsMetadata) -> bool:
     return BILLED_RETRY_ATTEMPT_METADATA_KEY in metadata and metadata[BILLED_RETRY_ATTEMPT_METADATA_KEY] is True
 
 
-def _timed_request_duration_ms(
-    payload: Mapping[str, object],
-    request_status: Literal["success", "failure"],
-    is_internal_call: bool,
-) -> int | None:
-    if is_internal_call or request_status != "success":
-        return None
-    duration_ms: Final = payload.get("request_duration_ms")
-    if not isinstance(duration_ms, int) or duration_ms < 0:
-        return None
-    return duration_ms
+def _isoformat_text(value: object) -> str | None:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value if isinstance(value, str) else None
+
+
+def _whole_number(value: object) -> int | None:
+    return value if isinstance(value, int) else None
 
 
 _ENTITY_SPEND_MODELS: Final[Mapping[_EntitySpendTable, str]] = MappingProxyType(
@@ -3538,12 +3533,8 @@ class DBSpendUpdateWriter:
         verbose_proxy_logger.debug("Logged request status: %s", request_status)
         _metadata: Final = _parse_spend_log_metadata(payload)
         usage_obj: Final = _metadata.get("usage_object", {}) or {}
-        if isinstance(payload["startTime"], datetime):
-            start_time: Final = payload["startTime"].isoformat()
-            date = start_time.split("T")[0]
-        elif isinstance(payload["startTime"], str):
-            date = payload["startTime"].split("T")[0]
-        else:
+        start_time: Final = _isoformat_text(payload["startTime"])
+        if start_time is None:
             verbose_proxy_logger.debug(
                 "Invalid start time: %s, skipping from daily_user_spend_transactions", payload["startTime"]
             )
@@ -3552,9 +3543,18 @@ class DBSpendUpdateWriter:
             call_type: Final = payload.get("call_type", None)
             endpoint: Final = spend_endpoint(call_type, _metadata) if call_type else None
 
-            is_internal_call: Final = bool(_metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY))
-            caller_request: Final = not is_internal_call and not _is_billed_retry_attempt(_metadata)
-            cache_read_input_tokens: Final = extract_cache_read_tokens(usage_obj)
+            # Internal sub-calls (auto-router classifier, shadow eval's shadow and
+            # judge) bill real spend and tokens to the key, but they are not
+            # requests the caller made: counting them inflates request-volume
+            # readers, and an auto-router savings figure computed on a shadow
+            # duplicate credits savings for traffic no user sent.
+            origin: Final = (
+                "internal"
+                if _metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY)
+                else "billed_retry"
+                if _is_billed_retry_attempt(_metadata)
+                else "caller"
+            )
             compression_saved_tokens: Final = extract_compression_saved_tokens(_metadata)
             cost_breakdown: Final = _metadata.get("cost_breakdown")
             savings_spend: Final = compute_savings_spend(
@@ -3571,42 +3571,36 @@ class DBSpendUpdateWriter:
                 recorded_autorouter_savings_estimate=_metadata.get("autorouter_savings_estimate"),
                 billed_at=payload.get("endTime"),
             )
-            timed_duration_ms: Final = _timed_request_duration_ms(payload, request_status, is_internal_call)
 
-            daily_transaction: Final = BaseDailySpendTransaction(
-                date=date,
-                api_key=payload["api_key"],
-                model=payload.get("model", None),
-                model_group=payload.get("model_group", None),
-                mcp_namespaced_tool_name=payload.get("mcp_namespaced_tool_name", None),
-                custom_llm_provider=payload.get("custom_llm_provider", None),
-                endpoint=endpoint,
-                prompt_tokens=payload["prompt_tokens"],
-                completion_tokens=payload["completion_tokens"],
-                spend=payload["spend"],
-                # Internal sub-calls (auto-router classifier, shadow eval's shadow and
-                # judge) bill real spend and tokens to the key, but they are not
-                # requests the caller made: counting them inflates request-volume
-                # readers, and an auto-router savings figure computed on a shadow
-                # duplicate credits savings for traffic no user sent.
-                cache_read_input_tokens=cache_read_input_tokens,
-                cache_creation_input_tokens=extract_cache_creation_tokens(usage_obj),
-                compression_saved_tokens=compression_saved_tokens,
-                compression_savings_spend=savings_spend.compression,
-                prompt_caching_savings_spend=savings_spend.prompt_caching,
-                gateway_injected_caching_savings_spend=savings_spend.gateway_injected_caching,
-                autorouter_savings_spend=0.0 if is_internal_call else savings_spend.autorouter,
-                guardrail_spend=guardrail_share_of_spend(
-                    _metadata,
-                    payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
-                ),
-                customer_margin_spend=customer_margin_share_of_spend(
-                    _metadata,
-                    payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
-                ),
-                **RustSpendLogWriter.legacy_daily_counts(
-                    caller_request=caller_request, successful=request_status == "success", duration_ms=timed_duration_ms
-                ),
+            daily_transaction: Final = RustSpendLogWriter.legacy_daily_row(
+                request={
+                    "start_time": start_time,
+                    "api_key": payload["api_key"],
+                    "model": payload.get("model", None),
+                    "model_group": payload.get("model_group", None),
+                    "mcp_namespaced_tool_name": payload.get("mcp_namespaced_tool_name", None),
+                    "custom_llm_provider": payload.get("custom_llm_provider", None),
+                    "prompt_tokens": payload["prompt_tokens"],
+                    "completion_tokens": payload["completion_tokens"],
+                    "spend": payload["spend"],
+                    "usage": usage_obj,
+                    "origin": origin,
+                    "status": request_status,
+                    "request_duration_ms": _whole_number(payload.get("request_duration_ms")),
+                },
+                pricing={
+                    "endpoint": endpoint,
+                    "compression_saved_tokens": compression_saved_tokens,
+                    "savings": savings_spend._asdict(),
+                    "guardrail_spend": guardrail_share_of_spend(
+                        _metadata,
+                        payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
+                    ),
+                    "customer_margin_spend": customer_margin_share_of_spend(
+                        _metadata,
+                        payload["spend"],  # pyright: ignore[reportUnknownArgumentType]  # legacy dict | SpendLogsPayload union
+                    ),
+                },
             )
             if type != "customer_member":
                 return daily_transaction

@@ -2333,12 +2333,38 @@ class RustDatabase:
     def health_check(self) -> Future[None]: ...
     def close(self) -> Future[None]: ...
 
-class _LegacyDailyCounts(TypedDict):
-    api_requests: ReadOnly[int]
-    successful_requests: ReadOnly[int]
-    failed_requests: ReadOnly[int]
-    total_response_time_ms: ReadOnly[int]
-    timed_requests: ReadOnly[int]
+class _LegacyCacheUsage(TypedDict, total=False):
+    cache_read_input_tokens: ReadOnly[int | None]
+    cache_creation_input_tokens: ReadOnly[int | None]
+    prompt_tokens_details: ReadOnly[Mapping[str, object] | None]
+
+class _LegacyDailyRequest(TypedDict):
+    start_time: ReadOnly[str]
+    api_key: ReadOnly[str]
+    model: ReadOnly[str | None]
+    model_group: ReadOnly[str | None]
+    mcp_namespaced_tool_name: ReadOnly[str | None]
+    custom_llm_provider: ReadOnly[str | None]
+    prompt_tokens: ReadOnly[int]
+    completion_tokens: ReadOnly[int]
+    spend: ReadOnly[float]
+    usage: ReadOnly[_LegacyCacheUsage | Mapping[str, object]]
+    origin: ReadOnly[Literal["caller", "billed_retry", "internal"]]
+    status: ReadOnly[Literal["success", "failure"]]
+    request_duration_ms: ReadOnly[int | None]
+
+class _LegacySavings(TypedDict):
+    compression: ReadOnly[float]
+    prompt_caching: ReadOnly[float]
+    autorouter: ReadOnly[float]
+    gateway_injected_caching: ReadOnly[float]
+
+class _LegacyDailyPricing(TypedDict):
+    endpoint: ReadOnly[str | None]
+    compression_saved_tokens: ReadOnly[int]
+    savings: ReadOnly[_LegacySavings]
+    guardrail_spend: ReadOnly[float]
+    customer_margin_spend: ReadOnly[float]
 
 class _LegacyDailyCharge(TypedDict):
     row: ReadOnly[BaseDailySpendTransaction]
@@ -2351,9 +2377,9 @@ class _LegacyEntries(TypedDict):
 @final
 class RustSpendLogWriter:
     @staticmethod
-    def legacy_daily_counts(
-        *, caller_request: bool, successful: bool, duration_ms: int | None
-    ) -> _LegacyDailyCounts: ...
+    def legacy_daily_row(
+        *, request: _LegacyDailyRequest, pricing: _LegacyDailyPricing
+    ) -> BaseDailySpendTransaction: ...
     @staticmethod
     def legacy_balances(updates: Sequence[tuple[str, str, float]]) -> DBSpendUpdateTransactions: ...
     @staticmethod

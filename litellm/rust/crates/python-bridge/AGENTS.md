@@ -147,3 +147,9 @@ GIL handling to `litellm-host-python`.
 - `cargo test --workspace` must compile this crate.
 - Python tests must cover bridge disabled, bridge enabled, and module-missing
   fallback behavior for every exposed route.
+
+## Spend log writer
+
+- `src/spend_log_writer.rs` is the Python proxy's door to `spend-log-writer` and to the legacy charge format in `spend-log-row`. It converts Python values into those crates' typed inputs (`DailyRequest`, `DailyPricing`, `BalanceTargets`, `DailyCharge`) and their answers back, and holds no column, key, or count rule
+- Python prices what only it can (endpoint, savings, guardrail share, customer margin) and passes it in. Everything else about a daily row is derived in `spend-log-row`, so do not add a parameter that lets Python set a derived column
+- Input the format has no place for raises `ValueError`: an unknown field, daily table, or balance entity. Never filter it out here

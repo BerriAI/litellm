@@ -1,7 +1,8 @@
 //! Shared spend accounting for the Python proxy and Rust gateway.
 //!
-//! [`ledger`] writes spend logs and pending deliveries together in Postgres.
-//! [`legacy`] builds balance postings and attributes daily spend to each billed entity.
+//! [`ledger`] writes spend logs and pending deliveries together in Postgres. A queued entry's
+//! [`Accounting`] says whether that settles it, or it carries the request as the legacy writer's
+//! queues hold it for a producer that delivers there.
 //!
 //! The byte-bounded queue holds typed [`QueuedSpendLog`] entries. The Rust callback queues a
 //! [`SpendLogRow`](litellm_spend_log_row::SpendLogRow) directly, and Python rows are parsed on
@@ -19,11 +20,9 @@
 //! | `entry` | [`QueuedSpendLog`]: a queued row and its ledger [`Charge`], sized as `json.dumps` writes it |
 //! | `queue` | [`SpendLogQueue`]: the byte budget and the overflow that keeps charges |
 //! | [`ledger`] | [`SpendLogFlusher`], [`PgLedgerStore`], and metadata [`Retention`] |
-//! | [`legacy`] | Balance aggregates, daily row keys, and request counts |
 
 mod entry;
 pub mod ledger;
-pub mod legacy;
 mod queue;
 #[cfg(test)]
 mod test_support;
@@ -36,7 +35,7 @@ use std::{
 use litellm_spend_log_row::SpendLogStatus;
 use tokio::sync::Mutex;
 
-pub use entry::{Charge, EntryError, QueuedSpendLog, RejectedRow};
+pub use entry::{Accounting, AccountingKind, Charge, EntryError, QueuedSpendLog, RejectedRow};
 pub use ledger::{LedgerStore, PgLedgerStore, Retention, RowError, SpendLogFlusher};
 pub use queue::SpendLogQueue;
 

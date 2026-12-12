@@ -360,3 +360,21 @@ async def test_queue_size_reduction_with_large_volume(monkeypatch, spend_queue):
     )
     assert aggregated["user_list_transactions"]["user1"] == 200 * 0.5
     assert aggregated["key_list_transactions"]["key1"] == 300 * 1.0
+
+
+@pytest.mark.parametrize(
+    "entity_type", tuple(kind for kind in Litellm_EntityType if kind is not Litellm_EntityType.PROXY)
+)
+def test_every_entity_type_with_a_balance_keeps_its_queued_spend(entity_type: Litellm_EntityType) -> None:
+    transactions: Final = SpendUpdateQueue().get_aggregated_db_spend_update_transactions(
+        [SpendUpdateQueueItem(entity_type=entity_type, entity_id="entity", response_cost=0.5)]
+    )
+
+    assert [balances for balances in transactions.values() if balances] == [{"entity": 0.5}]
+
+
+def test_an_entity_type_without_a_balance_is_refused_instead_of_dropped() -> None:
+    with pytest.raises(ValueError, match="proxy"):
+        SpendUpdateQueue().get_aggregated_db_spend_update_transactions(
+            [SpendUpdateQueueItem(entity_type=Litellm_EntityType.PROXY, entity_id="proxy", response_cost=0.5)]
+        )
