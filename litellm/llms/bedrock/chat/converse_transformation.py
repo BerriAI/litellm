@@ -35,6 +35,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     drops_unsupported_params,
     filter_exceptions_from_params,
@@ -718,6 +719,36 @@ class AmazonConverseConfig(BaseConfig):
             rendered = convert_content_list_to_str(message).strip()
             return rendered or "<non-text tool result omitted>"
 
+        def _normalize_search_result_content(raw_content: object) -> object:
+            items: Final = as_object_list(raw_content)
+            if items is None:
+                return raw_content
+            return [
+                {"type": "text", **parsed}
+                if (parsed := as_str_mapping(block)) is not None and "text" in parsed and "type" not in parsed
+                else block
+                for block in items
+            ]
+
+        def _search_result_parts(message: AllMessageValues) -> tuple[Mapping[str, object], ...]:
+            search_results: Final = as_object_list(message_field(message, "search_results"))
+            if search_results is None:
+                return ()
+            raw_parts: Final[tuple[Mapping[str, object], ...]] = tuple(
+                {
+                    "type": "search_result",
+                    **parsed,
+                    **({"content": _normalize_search_result_content(parsed["content"])} if "content" in parsed else {}),
+                }
+                for result in search_results
+                if (parsed := as_str_mapping(result)) is not None
+            )
+            cache_control: Final[object] = message_field(message, "cache_control")
+            if raw_parts and cache_control is not None and "cache_control" not in raw_parts[-1]:
+                last_with_cache: Final[Mapping[str, object]] = {**raw_parts[-1], "cache_control": cache_control}
+                return (*raw_parts[:-1], last_with_cache)
+            return raw_parts
+
         def _rewrite(message: AllMessageValues) -> AllMessageValues:
             role = message.get("role")
             tool_calls = message.get("tool_calls")
@@ -733,6 +764,12 @@ class AmazonConverseConfig(BaseConfig):
                 text: Final = "\n".join(part for part in (base_text, *call_texts) if part)
                 return ChatCompletionAssistantMessage(role="assistant", content=text)
             if role in ("tool", "function"):
+                search_result_parts: Final = _search_result_parts(message)
+                if search_result_parts:
+                    return cast(  # cast-ok: Bedrock user turns carry search_result parts, which OpenAI content omits
+                        AllMessageValues,
+                        {"role": "user", "content": list(search_result_parts)},
+                    )
                 tool_call_id = message.get("tool_call_id")
                 name = message.get("name")
                 label = f"tool result for {tool_call_id or name or 'unknown'}"

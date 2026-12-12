@@ -8998,9 +8998,7 @@ def test_bedrock_json_mode_omits_whitespace_only_preamble():
 
 
 def test_bedrock_json_mode_preamble_preserves_reasoning_content_fields():
-    reasoning_content: Final = {
-        "reasoningText": {"text": "The answer is 42.", "signature": "signature-1"}
-    }
+    reasoning_content: Final = {"reasoningText": {"text": "The answer is 42.", "signature": "signature-1"}}
     preamble: Final = "Here is the result. "
     result: Final = _transform_json_mode_content_blocks(
         [
@@ -10270,6 +10268,247 @@ def test_transform_request_flag_on_is_default(monkeypatch):
     )
 
     _assert_no_structured_tool_blocks(result)
+
+
+def _search_result_tool_history_messages(search_results=None):
+    return [
+        {"role": "user", "content": "What is XX?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "tooluse_1",
+                    "type": "function",
+                    "function": {"name": "RAGRequest", "arguments": '{"query": "What is XX?"}'},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "tooluse_1",
+            "content": "XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.",
+            "search_results": (
+                [
+                    {
+                        "source": "https://www.xx.com/about",
+                        "title": "About XX",
+                        "content": [
+                            {"text": "XX makes calls to Bedrock via LiteLLM."},
+                            {"text": "It uses passthrough APIs."},
+                        ],
+                        "citations": {"enabled": True},
+                    }
+                ]
+                if search_results is None
+                else search_results
+            ),
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("optional_params", [{}, {"tools": []}, {"tools": None}, {"stream": True}])
+async def test_transform_request_preserves_tool_search_results_without_tools(optional_params):
+    config = AmazonConverseConfig()
+    model = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    messages = _search_result_tool_history_messages()
+
+    sync_result = config._transform_request(
+        model=model,
+        messages=copy.deepcopy(messages),
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+    async_result = await config.async_transform_request(
+        model=model,
+        messages=copy.deepcopy(messages),
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+
+    expected_messages = [
+        {"role": "user", "content": [{"text": "What is XX?"}]},
+        {"role": "assistant", "content": [{"text": '[tool call tooluse_1: RAGRequest({"query": "What is XX?"})]'}]},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "searchResult": {
+                        "source": "https://www.xx.com/about",
+                        "title": "About XX",
+                        "content": [
+                            {"text": "XX makes calls to Bedrock via LiteLLM."},
+                            {"text": "It uses passthrough APIs."},
+                        ],
+                        "citations": {"enabled": True},
+                    }
+                }
+            ],
+        },
+    ]
+    assert sync_result["messages"] == expected_messages
+    assert async_result["messages"] == expected_messages
+    assert "toolConfig" not in sync_result
+    assert "toolConfig" not in async_result
+
+
+def test_transform_request_without_tools_preserves_search_results_alongside_plain_tool_result():
+    config = AmazonConverseConfig()
+    messages = [
+        *_search_result_tool_history_messages(),
+        {"role": "tool", "tool_call_id": "tooluse_2", "content": "Secondary plain result"},
+    ]
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "toolConfig" not in result
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {"text": "[tool result for tooluse_2: Secondary plain result]"},
+        ],
+    }
+
+
+def test_transform_request_without_tools_falls_back_to_text_when_search_results_empty():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages(search_results=[])
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "toolConfig" not in result
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {"text": "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.]"}
+        ],
+    }
+
+
+def test_transform_request_without_tools_preserves_cache_control_on_search_result_tool_message():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+    messages[2]["cache_control"] = {"type": "ephemeral"}
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {"cachePoint": {"type": "default"}},
+        ],
+    }
+
+
+def test_transform_request_without_tools_preserves_search_results_with_guardrail_config():
+    config = AmazonConverseConfig()
+    messages = [
+        *_search_result_tool_history_messages(),
+        {"role": "user", "content": "Summarize briefly."},
+    ]
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {"guardContent": {"text": {"text": "Summarize briefly."}}},
+        ],
+    }
+
+
+def test_chat_messages_as_sent_preserves_search_results_without_tools():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+
+    sent = config.chat_messages_as_sent(
+        messages=messages,
+        tools=None,
+        chat_params={},
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        model_info=None,
+        litellm_params={},
+    )
+
+    assert sent == (
+        {"role": "user", "content": "What is XX?"},
+        {"role": "assistant", "content": '[tool call tooluse_1: RAGRequest({"query": "What is XX?"})]'},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "search_result",
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"type": "text", "text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"type": "text", "text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            ],
+        },
+    )
 
 
 def _agentic_messages_with_ttl(ttl_target: str):

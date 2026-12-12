@@ -220,6 +220,7 @@ class ContentBlock(TypedDict, total=False):
     image: ImageBlock
     video: VideoBlock
     document: DocumentBlock
+    searchResult: ReadOnly[SearchResultBlock]
     toolResult: ToolResultBlock
     toolUse: ToolUseBlock
     cachePoint: CachePointBlock
