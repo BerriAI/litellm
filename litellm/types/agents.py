@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictInt, field_validator
+from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel, LiteLLMPydanticObjectBase
@@ -182,6 +183,7 @@ class AgentObjectPermission(TypedDict, total=False):
     mcp_tool_permissions: dict[str, list[str]] | None
     models: list[str] | None
     agents: list[str] | None
+    mcp_auth_profiles: ReadOnly[SkipJsonSchema[object]]  # kept, not typed, so any sent value is refused alike
 
 
 class AgentKillSwitchBearerAuth(LiteLLMBaseModel):

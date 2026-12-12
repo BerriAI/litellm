@@ -1,11 +1,20 @@
-from collections.abc import Sequence
+import typing
+from collections.abc import Mapping, Sequence
 from typing import Any  # noqa: TID251  # metadata and models stay Any so existing callers keep type-checking
 
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, ModelWrapValidatorHandler, PrivateAttr, field_validator, model_validator
+from typing_extensions import Self
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.budget import BudgetLimitList
 from litellm.types.mcp import MCPToolSearchEmbeddingModel, MCPToolSearchRanking
 from litellm.types.utils import LiteLLMPydanticObjectBase
+
+MCP_AUTH_PROFILES_FIELD: typing.Final = "mcp_auth_profiles"
+
+
+def carries_auth_profile_grants(fields: Mapping[str, object]) -> bool:
+    return fields.get(MCP_AUTH_PROFILES_FIELD) is not None
 
 
 class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
@@ -24,6 +33,21 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
     mcp_tool_search_embedding_model: MCPToolSearchEmbeddingModel | None = None
     skills: list[str] | None = None
     apps: Sequence[str] | None = None
+    _sends_auth_profile_grants: bool = PrivateAttr(default=False)
+
+    @property
+    def sends_auth_profile_grants(self) -> bool:
+        return self._sends_auth_profile_grants
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _set_aside_auth_profile_grants(cls, data: object, handler: ModelWrapValidatorHandler[Self]) -> Self:
+        fields: typing.Final = as_str_mapping(data)
+        if fields is None or MCP_AUTH_PROFILES_FIELD not in fields:
+            return handler(data)
+        permission: typing.Final = handler({k: v for k, v in fields.items() if k != MCP_AUTH_PROFILES_FIELD})
+        permission._sends_auth_profile_grants = carries_auth_profile_grants(fields)
+        return permission
 
 
 class GenerateRequestBase(LiteLLMPydanticObjectBase):
