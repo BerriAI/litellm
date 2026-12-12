@@ -355,7 +355,8 @@ async def test_transport_read_timeout_raises_litellm_timeout(prefix):
             pass
 
     assert exc_info.value.status_code == 408
-    assert "Request timed out. Error_str: ReadTimeout" in str(exc_info.value)
+    assert "Request timed out. Error_str: Stream read timed out" in str(exc_info.value)
+    assert str(exc_info.value).endswith("Transport error: ReadTimeout")
     assert exc_info.value.__cause__ is stall
     _assert_failure_logged_once(logging_obj, stall)
 
@@ -371,7 +372,8 @@ def test_sync_transport_read_timeout_raises_litellm_timeout(prefix):
             pass
 
     assert exc_info.value.status_code == 408
-    assert "Request timed out. Error_str: ReadTimeout" in str(exc_info.value)
+    assert "Request timed out. Error_str: Stream read timed out" in str(exc_info.value)
+    assert str(exc_info.value).endswith("Transport error: ReadTimeout")
 
 
 @pytest.mark.asyncio
