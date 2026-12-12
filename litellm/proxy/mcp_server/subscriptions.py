@@ -298,6 +298,9 @@ async def subscription_capabilities(context: OperationContext) -> tuple[frozense
 
     declared: Final = tuple(await asyncio.gather(*(probe(target) for target in targets)))
     return versions, ServerCapabilities(
+        extensions=declared[0].extensions
+        if len(declared) == 1 and len(context.mcp_servers or ()) == 1 and configured == {"2026-07-28"}
+        else None,
         tools=ToolsCapability(list_changed=True)
         if all(item.tools and item.tools.list_changed for item in declared)
         else None,

@@ -591,7 +591,7 @@ if MCP_AVAILABLE:
     )
     from mcp_types.methods import CLIENT_REQUESTS, SPEC_CLIENT_METHODS
 
-    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server import operations, skills
     from litellm.proxy.mcp_server.auth_profile_selection import resolve_effective_servers
     from litellm.proxy.mcp_server.contracts import OperationContext
     from litellm.proxy.mcp_server.interactions import InteractionOperation
@@ -1167,6 +1167,12 @@ if MCP_AVAILABLE:
                 ReadResourceRequest(params=params), context
             )
 
+    async def skill_request(
+        ctx: ServerRequestContext, params: PaginatedRequestParams | skills.GetSkillParams
+    ) -> skills.SkillList | skills.SkillResult:
+        async with _legacy_operation_context(ctx, trace=False) as context:
+            return await skills.forward(context, params)
+
     async def discover(ctx: ServerRequestContext, params: RequestParams) -> DiscoverResult:
         async with _legacy_operation_context(ctx, trace=False) as context:
             return await operations.GatewayOperations().execute(DiscoverRequest(params=params), context)
@@ -1261,6 +1267,8 @@ if MCP_AVAILABLE:
 
     server.add_request_handler("subscriptions/listen", SubscriptionsListenRequestParams, listen_subscriptions)
 
+    server.add_request_handler("skills/list", PaginatedRequestParams, skill_request)
+    server.add_request_handler("skills/get", skills.GetSkillParams, skill_request)
     server.add_request_handler("server/discover", RequestParams, discover)
     server.add_request_handler("tools/list", PaginatedRequestParams, handle_list_tools)
     server.add_request_handler("tools/call", CallToolRequestParams, mcp_server_tool_call)

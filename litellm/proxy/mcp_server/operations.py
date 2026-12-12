@@ -92,6 +92,7 @@ from litellm.proxy.mcp_server.byok_credential_cache import (
     get_cached_byok_credential,
 )
 from litellm.proxy.mcp_server.capabilities import (
+    SKILLS,
     build_discovery,
     configured_versions,
     disabled_capabilities,
@@ -4563,7 +4564,10 @@ class GatewayOperations:
                     transport=MCPTransport.http,
                     authorized_operations=enabled_gateway_operations(disabled),
                     upstream_versions=upstream_versions,
+                    upstream_extensions=frozenset(notifications.extensions or ()),
+                    client_extensions=frozenset({SKILLS}) if "resources" not in disabled else frozenset(),
                     capabilities=ServerCapabilities(
+                        extensions=notifications.extensions,
                         tools=notifications.tools
                         or (
                             ToolsCapability()
