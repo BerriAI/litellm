@@ -213,7 +213,7 @@ class ResponseFormatSchema:
     declared_names: frozenset[str]
     required_names: frozenset[str] = frozenset()
     allows_undeclared_keys: bool = False
-    properties_field_names: frozenset[str] | None = None
+    properties_field_accepts_a_properties_key: bool = True
 
     @property
     def accepts_a_lone_undeclared_key(self) -> bool:
@@ -314,7 +314,7 @@ def response_format_schema(value: object) -> ResponseFormatSchema | None:
         declared_names=frozenset(properties) | required_names,
         required_names=required_names,
         allows_undeclared_keys=_allows_undeclared_keys(document),
-        properties_field_names=_properties_field_names(document, properties),
+        properties_field_accepts_a_properties_key=_properties_field_accepts_a_properties_key(document, properties),
     )
 
 
@@ -324,16 +324,34 @@ def _local_definition(document: Mapping[str, JsonValue], reference: str) -> Mapp
     return None if definitions is None else as_json_object(definitions.get(name))
 
 
-def _properties_field_names(
-    document: Mapping[str, JsonValue], properties: Mapping[str, JsonValue]
-) -> frozenset[str] | None:
-    written: Final = as_json_object(properties.get("properties"))
+def _resolved_schema(document: Mapping[str, JsonValue], schema: object) -> Mapping[str, JsonValue] | None:
+    written: Final = as_json_object(schema)
     reference: Final = None if written is None else written.get("$ref")
-    field_schema: Final = _local_definition(document, reference) if isinstance(reference, str) else written
-    field_properties: Final = None if field_schema is None else as_json_object(field_schema.get("properties"))
-    if field_schema is None or field_properties is None:
-        return None
-    return frozenset(field_properties) | _names(field_schema.get("required", ()))
+    return _local_definition(document, reference) if isinstance(reference, str) else written
+
+
+def _accepts_a_properties_key(schema: Mapping[str, JsonValue] | None) -> bool:
+    if schema is None:
+        return True
+    declared: Final = as_json_object(schema.get("properties"))
+    if declared is not None:
+        return "properties" in declared or _allows_undeclared_keys(schema)
+    schema_type: Final = schema.get("type")
+    types: Final = _names([schema_type] if isinstance(schema_type, str) else schema_type)
+    return not types or "object" in types
+
+
+def _properties_field_accepts_a_properties_key(
+    document: Mapping[str, JsonValue], properties: Mapping[str, JsonValue]
+) -> bool:
+    field_schema: Final = _resolved_schema(document, properties.get("properties"))
+    alternatives: Final = None if field_schema is None else field_schema.get("anyOf")
+    branches: Final = (
+        tuple(_resolved_schema(document, branch) for branch in alternatives)
+        if isinstance(alternatives, list) and alternatives
+        else (field_schema,)
+    )
+    return any(_accepts_a_properties_key(branch) for branch in branches)
 
 
 RESPONSE_FORMAT_ENVELOPE_NAME_KEYS: Final = frozenset({"name", "tool_name"})

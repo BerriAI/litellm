@@ -268,8 +268,7 @@ def _answers_with_its_properties_field(schema: ResponseFormatSchema | None, wrap
         return False
     inner: Final = as_json_object(wrapped)
     wraps_again: Final = inner is not None and _wraps_only_properties(inner)
-    field_names: Final = schema.properties_field_names
-    return not wraps_again or field_names is None or "properties" in field_names
+    return not wraps_again or schema.properties_field_accepts_a_properties_key
 
 
 CLAUDE_ON_BEDROCK_INVOKE_REMEDY: Final = " This model runs tool search on Bedrock through `bedrock/invoke/<model>`."
@@ -3635,7 +3634,7 @@ class AmazonConverseConfig(BaseConfig):
 
         If the JSON has a single "properties" key, extract its value unless that lone key already answers the
         response schema (it declares a "properties" field, requires nothing else, and the value is not a second
-        "properties" wrapper that the field's readable schema leaves out). Otherwise, return the original string.
+        "properties" wrapper that the field's schema cannot hold). Otherwise, return the original string.
 
         Args:
             json_str: JSON string to unwrap
