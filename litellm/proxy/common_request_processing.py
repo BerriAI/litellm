@@ -1992,7 +1992,14 @@ def _headers_the_failure_carries(failure: Exception) -> Mapping[str, object]:
         if has_attributes(failure, _CarriesProviderResponseHeaders, "litellm_response_headers")
         else None
     )
-    return get_response_headers(dict(provider_headers)) if provider_headers else {}
+    if not provider_headers:
+        return {}
+    client_status_code: Final = (
+        failure.response.status_code
+        if isinstance(failure, httpx.HTTPStatusError)
+        else attribute_of(failure, "status_code")
+    )
+    return get_response_headers(dict(provider_headers), rate_limited=client_status_code == 429)
 
 
 def _relayed_failure_headers(failure: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
