@@ -2208,3 +2208,126 @@ class TestStoredResponseLifecycle:
         )
         assert request.headers["authorization"] == " ".join(("Bearer", api_key))
         assert "x-amz-date" not in request.headers
+
+
+def _schema_with_oversized_max_length() -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {
+            "body": {"type": "string", "maxLength": 20_000},
+            "maxLength": {"type": "integer"},
+            "items": {"type": "array", "items": {"type": "string", "maxLength": 15_000}},
+            "short": {"type": "string", "maxLength": 200},
+        },
+        "$defs": {"Note": {"type": "string", "maxLength": 12_000}},
+    }
+
+
+_SCHEMA_WITH_CAPPED_MAX_LENGTH: Final = {
+    "type": "object",
+    "properties": {
+        "body": {"type": "string", "maxLength": 10_000},
+        "maxLength": {"type": "integer"},
+        "items": {"type": "array", "items": {"type": "string", "maxLength": 10_000}},
+        "short": {"type": "string", "maxLength": 200},
+    },
+    "$defs": {"Note": {"type": "string", "maxLength": 10_000}},
+}
+
+
+class TestBedrockMantleResponsesMaxLength:
+    def _params(self) -> dict[str, object]:
+        return {
+            "tools": [
+                {"type": "function", "name": "write", "parameters": _schema_with_oversized_max_length()},
+                {
+                    "type": "namespace",
+                    "name": "mcp",
+                    "tools": [{"type": "function", "name": "edit", "parameters": _schema_with_oversized_max_length()}],
+                },
+            ],
+            "text": {"format": {"type": "json_schema", "name": "reply", "schema": _schema_with_oversized_max_length()}},
+        }
+
+    @pytest.mark.parametrize("model", ["openai.gpt-6.2-sol", "openai.gpt-oss-120b", "google.gemma-4-31b"])
+    def test_caps_max_length_in_tools_namespace_tools_and_text_format(self, model: str) -> None:
+        body: Final = BedrockMantleResponsesAPIConfig().transform_responses_api_request(
+            model=model,
+            input="hello",
+            response_api_optional_request_params=self._params(),
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert body["tools"][0]["parameters"] == _SCHEMA_WITH_CAPPED_MAX_LENGTH
+        assert body["tools"][1]["tools"][0]["parameters"] == _SCHEMA_WITH_CAPPED_MAX_LENGTH
+        assert body["text"]["format"]["schema"] == _SCHEMA_WITH_CAPPED_MAX_LENGTH
+
+    def test_gemma_4_applies_both_keyword_drop_and_max_length_cap(self) -> None:
+        schema: Final = {
+            "type": "object",
+            "properties": {
+                "answers": {"type": "object", "propertyNames": {"type": "string"}},
+                "body": {"type": "string", "maxLength": 20_000},
+            },
+        }
+        body: Final = BedrockMantleResponsesAPIConfig().transform_responses_api_request(
+            model="google.gemma-4-31b",
+            input="hello",
+            response_api_optional_request_params={"tools": [{"type": "function", "name": "ask", "parameters": schema}]},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert body["tools"][0]["parameters"] == {
+            "type": "object",
+            "properties": {
+                "answers": {"type": "object"},
+                "body": {"type": "string", "maxLength": 10_000},
+            },
+        }
+
+    def test_hoisted_tools_and_extra_body_cap_max_length(self) -> None:
+        cfg: Final = BedrockMantleResponsesAPIConfig()
+        body: Final = cfg.transform_responses_api_request(
+            model="openai.gpt-6.2-sol",
+            input=[
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [{"type": "function", "name": "write", "parameters": _schema_with_oversized_max_length()}],
+                },
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            ],
+            response_api_optional_request_params={},
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+        merged: Final = cfg.transform_extra_body(
+            extra_body=self._params(), request={}, model="openai.gpt-6.2-sol", litellm_params=GenericLiteLLMParams()
+        )
+
+        assert body["tools"][0]["parameters"] == _SCHEMA_WITH_CAPPED_MAX_LENGTH
+        assert merged["tools"][0]["parameters"] == _SCHEMA_WITH_CAPPED_MAX_LENGTH
+        assert merged["text"]["format"]["schema"] == _SCHEMA_WITH_CAPPED_MAX_LENGTH
+
+    @pytest.mark.parametrize(
+        "schema, warnings", [(_schema_with_oversized_max_length(), 1), (_SCHEMA_WITH_CAPPED_MAX_LENGTH, 0)]
+    )
+    def test_warns_once_only_when_max_length_is_capped(
+        self, schema: dict[str, object], warnings: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            BedrockMantleResponsesAPIConfig().transform_responses_api_request(
+                model="openai.gpt-6.2-sol",
+                input="hello",
+                response_api_optional_request_params={
+                    "tools": [{"type": "function", "name": "write", "parameters": schema}]
+                },
+                litellm_params=GenericLiteLLMParams(),
+                headers={},
+            )
+
+        assert [record.levelno for record in caplog.records if "maxLength above 10000" in record.getMessage()] == [
+            logging.WARNING
+        ] * warnings
