@@ -832,6 +832,7 @@ class Logging(LiteLLMLoggingBaseClass):
         # once that response is priced, the same way a non-streamed response is logged
         self.client_facing_stream_model: str | None = None
         self.bridged_tool_names: Mapping[str, str] = {}
+        self.streams_responses_into_chat: bool = False
         self.zero_cost_warned: bool = False
         self.llm_caching_handler: LLMCachingHandler | None = None
 
@@ -4902,6 +4903,11 @@ class Logging(LiteLLMLoggingBaseClass):
         The Anthropic shape served to the caller has no field for reasoning tokens, so the spend
         row is built from this response rather than re-parsed from the served body."""
         self.bridged_model_response = response
+
+    def record_responses_stream_bridged_to_chat(self) -> None:
+        """A chat stream wrapper counts the chunks of this Responses stream, so a failed response bills a count
+        the provider left missing from the streamed output, as the wrapper's recount did before."""
+        self.streams_responses_into_chat = True
 
     def record_bridged_tool_names(self, full_names_by_sent_name: Mapping[str, str]) -> None:
         self.bridged_tool_names = dict(full_names_by_sent_name)

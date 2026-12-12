@@ -21,6 +21,7 @@ Pydantic ValidationError (previously typed as Optional[str]).
 
 import asyncio
 import json
+import threading
 from collections.abc import Mapping
 from datetime import datetime
 from importlib import import_module
@@ -594,12 +595,16 @@ class _FailureRecorder(CustomLogger):
 
 class _CountingEstimator:
     def __init__(self) -> None:
-        self.calls = 0
+        self.threads: tuple[int, ...] = ()
+
+    @property
+    def calls(self) -> int:
+        return len(self.threads)
 
     def __call__(
         self, model: str, request_input: object, request: Mapping[str, object], generated_text: str
     ) -> ResponseAPIUsage | None:
-        self.calls += 1
+        self.threads = (*self.threads, threading.get_ident())
         return _estimate_usage_safely(model, request_input, request, generated_text)
 
 
@@ -611,26 +616,13 @@ async def _first_failure_row(recorder: _FailureRecorder) -> StandardLoggingPaylo
     pytest.fail("the failed stream logged no failure row")
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "usage, billed_tokens",
-    [
-        pytest.param({"input_tokens": 15, "output_tokens": None, "total_tokens": None}, (15, 0, 15), id="null_output"),
-        pytest.param(
-            {"input_tokens": 15, "output_tokens": None, "total_tokens": 20}, (15, 5, 20), id="null_output_with_total"
-        ),
-        pytest.param({"input_tokens": 15, "output_tokens": 0, "total_tokens": None}, (15, 0, 15), id="zero_output"),
-        pytest.param(
-            {"input_tokens": 15, "output_tokens": 0, "total_tokens": 15}, (15, 0, 15), id="zero_output_with_total"
-        ),
-    ],
-)
-async def test_failed_stream_bills_its_reported_counts_and_never_estimates_a_missing_one(
-    usage: Mapping[str, object], billed_tokens: tuple[int, int, int]
-) -> None:
-    streamed_text: Final = "The answer was cut off before"
+_FAILED_STREAM_TEXT: Final = "The answer was cut off before"
+
+
+async def _failed_stream_row(
+    usage: Mapping[str, object], estimator: _CountingEstimator, *, bridged_to_chat: bool
+) -> StandardLoggingPayload:
     recorder: Final = _FailureRecorder()
-    estimator: Final = _CountingEstimator()
     logging_obj: Final = LiteLLMLoggingObj(
         model="gpt-5.6",
         messages=[],
@@ -644,13 +636,15 @@ async def test_failed_stream_bills_its_reported_counts_and_never_estimates_a_mis
     logging_obj.update_environment_variables(
         model="gpt-5.6", optional_params={}, litellm_params=get_litellm_params(custom_llm_provider="openai")
     )
+    if bridged_to_chat:
+        logging_obj.record_responses_stream_bridged_to_chat()
     delta: Final = {
         "type": "response.output_text.delta",
         "sequence_number": 1,
         "item_id": "msg_failed_null_output",
         "output_index": 0,
         "content_index": 0,
-        "delta": streamed_text,
+        "delta": _FAILED_STREAM_TEXT,
     }
     failed: Final = {
         "type": "response.failed",
@@ -685,8 +679,10 @@ async def test_failed_stream_bills_its_reported_counts_and_never_estimates_a_mis
         async for _event in iterator:
             pass
 
-    row: Final = await _first_failure_row(recorder)
-    assert estimator.calls == 0
+    return await _first_failure_row(recorder)
+
+
+def _assert_row_bills(row: StandardLoggingPayload, billed_tokens: tuple[int, int, int]) -> None:
     assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == billed_tokens
     prompt_cost, completion_cost = litellm.cost_per_token(
         model="gpt-5.6",
@@ -695,6 +691,60 @@ async def test_failed_stream_bills_its_reported_counts_and_never_estimates_a_mis
         custom_llm_provider="openai",
     )
     assert row["response_cost"] == pytest.approx(prompt_cost + completion_cost)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "usage, billed_tokens",
+    [
+        pytest.param({"input_tokens": 15, "output_tokens": None, "total_tokens": None}, (15, 0, 15), id="null_output"),
+        pytest.param(
+            {"input_tokens": 15, "output_tokens": None, "total_tokens": 20}, (15, 5, 20), id="null_output_with_total"
+        ),
+        pytest.param({"input_tokens": 15, "output_tokens": 0, "total_tokens": None}, (15, 0, 15), id="zero_output"),
+        pytest.param(
+            {"input_tokens": 15, "output_tokens": 0, "total_tokens": 15}, (15, 0, 15), id="zero_output_with_total"
+        ),
+    ],
+)
+async def test_failed_stream_bills_its_reported_counts_and_never_estimates_a_missing_one(
+    usage: Mapping[str, object], billed_tokens: tuple[int, int, int]
+) -> None:
+    estimator: Final = _CountingEstimator()
+
+    row: Final = await _failed_stream_row(usage, estimator, bridged_to_chat=False)
+
+    assert estimator.calls == 0
+    _assert_row_bills(row, billed_tokens)
+
+
+@pytest.mark.asyncio
+async def test_failed_stream_bridged_to_chat_fills_a_missing_count_from_its_streamed_output_off_the_event_loop() -> (
+    None
+):
+    streamed_output: Final = litellm.token_counter(model="gpt-5.6", text=_FAILED_STREAM_TEXT, count_response_tokens=True)
+    estimator: Final = _CountingEstimator()
+
+    row: Final = await _failed_stream_row(
+        {"input_tokens": 15, "output_tokens": None, "total_tokens": None}, estimator, bridged_to_chat=True
+    )
+
+    assert streamed_output > 0
+    _assert_row_bills(row, (15, streamed_output, 15 + streamed_output))
+    assert estimator.calls == 1
+    assert threading.get_ident() not in estimator.threads
+
+
+@pytest.mark.asyncio
+async def test_failed_stream_bridged_to_chat_still_fills_a_missing_count_from_the_reported_total_first() -> None:
+    estimator: Final = _CountingEstimator()
+
+    row: Final = await _failed_stream_row(
+        {"input_tokens": 15, "output_tokens": None, "total_tokens": 20}, estimator, bridged_to_chat=True
+    )
+
+    assert estimator.calls == 0
+    _assert_row_bills(row, (15, 5, 20))
 
 
 def test_handle_logging_failed_response_without_usage_skips_recording():

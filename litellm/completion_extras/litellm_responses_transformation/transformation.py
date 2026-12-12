@@ -1436,6 +1436,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         # Ensure stream is properly set in the request
         if stream:
             responses_api_request["stream"] = True
+            litellm_logging_obj.record_responses_stream_bridged_to_chat()
 
         # Convert back to responses API format for the actual request
 

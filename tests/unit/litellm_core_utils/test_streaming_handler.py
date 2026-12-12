@@ -8713,10 +8713,10 @@ def _responses_stream_that_fails(usage: Mapping[str, object]) -> httpx.Response:
     "usage",
     [
         pytest.param({"input_tokens": 15, "output_tokens": None, "total_tokens": None}, id="output_count_missing"),
-        pytest.param({"input_tokens": 15, "output_tokens": 2, "total_tokens": 17}, id="counted"),
+        pytest.param({"input_tokens": 15, "output_tokens": 7, "total_tokens": 22}, id="counted"),
     ],
 )
-async def test_a_chat_stream_bridged_to_a_failed_response_bills_its_failure_row_what_its_callback_logged(
+async def test_a_chat_stream_bridged_to_a_failed_response_bills_the_same_streamed_output_on_its_row_and_callback(
     usage: Mapping[str, object], respx_mock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.proxy.utils import _failure_fields_to_lift
@@ -8742,7 +8742,16 @@ async def test_a_chat_stream_bridged_to_a_failed_response_bills_its_failure_row_
     row: Final = _failure_fields_to_lift({"litellm_logging_obj": stream.logging_obj})
     row_usage: Final = row["combined_usage_object"]
 
+    streamed_output: Final = litellm.token_counter(model="gpt-5.6", text="hello there", count_response_tokens=True)
+    reported_output: Final = usage["output_tokens"]
+    billed_output: Final = reported_output if isinstance(reported_output, int) else streamed_output
+    prompt_cost, completion_cost = litellm.cost_per_token(
+        model="gpt-5.6", prompt_tokens=15, completion_tokens=billed_output, custom_llm_provider="openai"
+    )
+
+    assert streamed_output > 0
     assert recorder.billed == (
         (row_usage.prompt_tokens, row_usage.completion_tokens, pytest.approx(row["response_cost"])),
     )
-    assert row_usage.prompt_tokens == usage["input_tokens"]
+    assert (row_usage.prompt_tokens, row_usage.completion_tokens) == (usage["input_tokens"], billed_output)
+    assert row["response_cost"] == pytest.approx(prompt_cost + completion_cost)

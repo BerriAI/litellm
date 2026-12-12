@@ -456,9 +456,18 @@ class BaseResponsesAPIStreamingIterator:
         event: Final = self._read_chunk(chunk)
         if event is None:
             return None
-        if _terminal_usage_needs_estimate(event):
+        if _terminal_usage_needs_estimate(event) or self._failed_usage_needs_streamed_count(event):
             _ = await offload_token_count(lambda: self._usage_estimate)()
         return self._settle_terminal_event(event)
+
+    def _failed_usage_needs_streamed_count(self, event: ResponsesAPIStreamingResponse) -> bool:
+        failed: Final = _event_field(event, "type") == ResponsesAPIStreamEvents.RESPONSE_FAILED
+        usage: Final = _event_field(_event_field(event, "response"), "usage")
+        return (
+            failed
+            and self.logging_obj.streams_responses_into_chat
+            and ResponseAPILoggingUtils.usage_counts_need_estimate(usage)
+        )
 
     def _read_chunk(self, chunk: str) -> ResponsesAPIStreamingResponse | None:
         if not chunk:
@@ -712,7 +721,8 @@ class BaseResponsesAPIStreamingIterator:
 
     def _usage_estimate_for_fill(self) -> ResponseAPIUsage:
         no_usage: Final = ResponseAPIUsage(input_tokens=0, output_tokens=0, total_tokens=0)
-        if getattr(self.completed_response, "type", None) == ResponsesAPIStreamEvents.RESPONSE_FAILED:
+        failed: Final = _event_field(self.completed_response, "type") == ResponsesAPIStreamEvents.RESPONSE_FAILED
+        if failed and not self.logging_obj.streams_responses_into_chat:
             return no_usage
         return self._usage_estimate or no_usage
 
