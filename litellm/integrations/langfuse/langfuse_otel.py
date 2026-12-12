@@ -25,6 +25,7 @@ from litellm.integrations.arize import _utils
 from litellm.integrations.langfuse.langfuse_otel_attributes import (
     LangfuseLLMObsOTELAttributes,
     serialize_langfuse_datetime,
+    truncate_langfuse_attribute,
 )
 from litellm.integrations.opentelemetry import (
     ESTIMATED_INPUT_TOKENS_ATTRIBUTE,
@@ -472,7 +473,8 @@ class LangfuseOtelLogger(OpenTelemetry):
         joins_existing_trace: Final = metadata.get("existing_trace_id") is not None or not _starts_its_own_trace(
             span, kwargs
         )
-        input_json: Final = safe_dumps(kwargs.get("messages")) if kwargs.get("messages") else None
+        raw_input_json: Final = safe_dumps(kwargs.get("messages")) if kwargs.get("messages") else None
+        input_json: Final = truncate_langfuse_attribute(raw_input_json) if raw_input_json is not None else None
         if input_json is not None:
             safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_INPUT.value, input_json)
 
@@ -484,7 +486,8 @@ class LangfuseOtelLogger(OpenTelemetry):
                 serialize_langfuse_datetime(completion_start_time),
             )
 
-        output_json: Final = LangfuseOtelLogger._observation_output(response_obj)
+        raw_output_json: Final = LangfuseOtelLogger._observation_output(response_obj)
+        output_json: Final = truncate_langfuse_attribute(raw_output_json) if raw_output_json is not None else None
         if output_json is not None:
             safe_set_attribute(span, LangfuseSpanAttributes.OBSERVATION_OUTPUT.value, output_json)
 
