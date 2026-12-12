@@ -181,7 +181,11 @@ from litellm.proxy.common_utils.callback_utils import (
 )
 from litellm.proxy.common_utils.customer_budget_headers import customer_budget_headers
 from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_body_call_id, with_call_id
-from litellm.proxy.common_utils.google_error_payload import google_error_body, google_sse_error_frame
+from litellm.proxy.common_utils.google_error_payload import (
+    google_error_body,
+    google_late_error_frames,
+    google_late_error_frames_from_body,
+)
 from litellm.proxy.common_utils.http_parsing_utils import (
     get_client_requested_model,
     get_tags_from_request_body,
@@ -2050,15 +2054,18 @@ def _responses_late_body_frames(produced: object) -> tuple[bytes, ...]:
 
 def _google_late_failure_frames(exc: Exception) -> tuple[str, ...]:
     error_status: Final = error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
-    return (f"data: {json.dumps(google_error_body(error_status, proxy_exception_from_route_error(exc).message))}\n\n",)
+    return tuple(
+        frame.decode()
+        for frame in google_late_error_frames(
+            google_error_body(error_status, proxy_exception_from_route_error(exc).message)
+        )
+    )
 
 
 def _google_late_body_frames(produced: object) -> tuple[bytes, ...]:
-    return (
-        google_sse_error_frame(
-            require_attributes(produced, _CarriesStatusCode, "status_code").status_code,
-            bytes(require_attributes(produced, _RenderedBody, "body").body),
-        ),
+    return google_late_error_frames_from_body(
+        require_attributes(produced, _CarriesStatusCode, "status_code").status_code,
+        bytes(require_attributes(produced, _RenderedBody, "body").body),
     )
 
 

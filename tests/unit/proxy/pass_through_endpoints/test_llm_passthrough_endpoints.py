@@ -305,7 +305,7 @@ async def _quota_error_array_after_keepalive(request: httpx.Request) -> httpx.Re
         (_quota_error_array_after_keepalive, _GOOGLE_QUOTA_ERROR["error"]),
     ],
 )
-async def test_gemini_stream_ends_an_upstream_failure_after_keepalive_pings_with_one_google_error_frame(
+async def test_gemini_stream_ends_an_upstream_failure_after_keepalive_pings_with_a_google_error_every_client_reads(
     upstream_failure: Callable[[httpx.Request], Awaitable[httpx.Response]],
     expected_error: Mapping[str, object],
     respx_mock: respx.MockRouter,
@@ -327,12 +327,12 @@ async def test_gemini_stream_ends_an_upstream_failure_after_keepalive_pings_with
 
     after_pings: Final = [chunk for chunk in collected if chunk != b": ping\n\n"]
     assert collected[0] == b": ping\n\n", collected
-    assert len(after_pings) == 1, after_pings
-    frame: Final = after_pings[0].decode()
-    assert frame.startswith("data: ") and frame.endswith("\n\n") and frame.count("\n") == 2, frame
-    error: Final = json.loads(frame.removeprefix("data: "))["error"]
-    assert {key: error[key] for key in expected_error} == expected_error, frame
-    assert isinstance(error["message"], str) and error["message"], frame
+    bare_chunk, data_frame = (chunk.decode() for chunk in after_pings)
+    assert data_frame == f"data: {bare_chunk}", after_pings
+    assert bare_chunk.endswith("\n\n") and bare_chunk.count("\n") == 2, bare_chunk
+    error: Final = json.loads(bare_chunk)["error"]
+    assert {key: error[key] for key in expected_error} == expected_error, bare_chunk
+    assert isinstance(error["message"], str) and error["message"], bare_chunk
 
 
 class _DenyingFileAccessGuard:
@@ -1099,7 +1099,7 @@ def test_vertex_gemini_pass_through_forwards_the_body_untouched_with_the_setting
 
 
 @pytest.mark.usefixtures("search_team_caller")
-def test_vertex_gemini_stream_ends_an_upstream_error_after_keepalive_pings_with_one_google_error_frame(
+def test_vertex_gemini_stream_ends_an_upstream_error_after_keepalive_pings_with_a_google_error_every_client_reads(
     vertex_proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
@@ -1115,7 +1115,11 @@ def test_vertex_gemini_stream_ends_an_upstream_error_after_keepalive_pings_with_
 
     frames: Final = response.text.split("\n\n")
     assert frames[0] == ": ping", response.text
-    assert [frame for frame in frames if frame != ": ping"] == [f"data: {json.dumps(_GOOGLE_QUOTA_ERROR)}", ""], frames
+    assert [frame for frame in frames if frame != ": ping"] == [
+        json.dumps(_GOOGLE_QUOTA_ERROR),
+        f"data: {json.dumps(_GOOGLE_QUOTA_ERROR)}",
+        "",
+    ], frames
 
 
 @pytest.mark.usefixtures("search_team_caller")
