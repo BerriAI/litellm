@@ -47,7 +47,7 @@ from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP
 from litellm.litellm_core_utils import logging_utils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features
-from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -13744,6 +13744,46 @@ def test_update_metadata_with_tags_in_header_with_tags(mock_request):
     result = _update_metadata_with_tags_in_header(request=request, metadata=metadata)
 
     assert result == {"existing": "value", "tags": ["tag1", "tag2", "tag3"]}
+
+
+def _request_with_headers(*headers: tuple[bytes, bytes]) -> Request:
+    return Request({"type": "http", "method": "POST", "path": "/anthropic/v1/messages", "headers": list(headers)})
+
+
+@pytest.mark.parametrize(
+    ("headers", "rejected"),
+    [
+        (((b"tags", b"project-b"),), True),
+        (((b"tags", b""), (b"tags", b"project-b")), True),
+        (((b"tags", b"litellm:spoofed"), (b"tags", b"project-b")), True),
+        (((b"tags", b"litellm:spoofed"),), False),
+        (((b"tags", b" , "),), False),
+        ((), False),
+    ],
+    ids=["single", "empty_then_tag", "system_then_tag", "system_only", "blank_members", "no_header"],
+)
+def test_reject_clientside_metadata_tags_rejects_the_pass_through_tags_header(monkeypatch, headers, rejected):
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"reject_clientside_metadata_tags": True}
+    )
+    request = _request_with_headers(*headers)
+
+    if not rejected:
+        assert "project-b" not in (_update_metadata_with_tags_in_header(request=request, metadata={}).get("tags") or [])
+        return
+
+    with pytest.raises(ProxyException) as exc_info:
+        _update_metadata_with_tags_in_header(request=request, metadata={})
+
+    assert (exc_info.value.type, exc_info.value.code) == (ProxyErrorTypes.bad_request_error, "400")
+
+
+def test_pass_through_tags_header_is_still_charged_when_reject_clientside_metadata_tags_is_off(monkeypatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+
+    result = _update_metadata_with_tags_in_header(request=_request_with_headers((b"tags", b"project-b")), metadata={})
+
+    assert result == {"tags": ["project-b"]}
 
 
 def test_pass_through_metadata_drops_reserved_tags_and_keeps_the_verified_ai_tool_tags(mock_request):
