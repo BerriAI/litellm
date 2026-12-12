@@ -301,6 +301,10 @@ def message_with_commentary(message: Mapping[str, object], text: str) -> Mapping
     return {**message, "provider_specific_fields": {**kept, "commentary": text}}
 
 
+def plain_message(message: Mapping[str, object]) -> Mapping[str, object]:
+    return message.model_dump(exclude_unset=True) if isinstance(message, BaseModel) else message
+
+
 def _commentary_rows(message: AllMessageValues) -> tuple[AllMessageValues, ...]:
     note: Final = message_commentary(message)
     if note is None:
@@ -308,7 +312,7 @@ def _commentary_rows(message: AllMessageValues) -> tuple[AllMessageValues, ...]:
     fields: Final = _mapping_or_none(_row_field(message, "provider_specific_fields")) or {}
     note_row: Final = {"role": _row_field(message, "role"), "content": note}
     answer_row: Final = {
-        **message,
+        **plain_message(message),
         "provider_specific_fields": {key: value for key, value in fields.items() if key not in COMMENTARY_FIELDS},
     }
     return (

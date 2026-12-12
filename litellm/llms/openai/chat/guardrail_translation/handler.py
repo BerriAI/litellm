@@ -17,7 +17,7 @@ This pattern can be replicated for other message formats (e.g., Anthropic).
 import json
 import time
 import uuid
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Union, cast
@@ -61,6 +61,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     message_commentary,
     message_speech_styles,
     openai_tool_name,
+    plain_message,
     role_out_of_guardrail_scope,
     scoped_structured_message_indices,
     stream_item_field,
@@ -1626,10 +1627,6 @@ def _chat_sse_chunk(payload: _BlockedChunk) -> bytes:
     return f"data: {json.dumps(payload)}\n\n".encode()
 
 
-def _as_plain_message(message: Mapping[str, object]) -> Mapping[str, object]:
-    return message.model_dump(exclude_unset=True) if isinstance(message, BaseModel) else message
-
-
 def _replayed_note(message: Mapping[str, object]) -> str | None:
     return message_commentary(message) if message.get("role") == "assistant" else None
 
@@ -1639,7 +1636,7 @@ def _guardrail_rows(message: Mapping[str, object]) -> Iterator[tuple[Mapping[str
     if commentary is None:
         yield message, False
         return
-    plain: Final = _as_plain_message(message)
+    plain: Final = plain_message(message)
     fields: Final = as_str_mapping(plain.get("provider_specific_fields")) or {}
     yield {"role": "assistant", "content": commentary}, True
     yield {**plain, "provider_specific_fields": {k: v for k, v in fields.items() if k != "commentary"}}, False
@@ -1658,10 +1655,21 @@ def _written_back(original: Mapping[str, object], restored: object) -> object:
 
 
 def _mirror_onto(original: Mapping[str, object], restored: object) -> None:
+    fields: Final = as_str_mapping(restored) or {}
+    dropped: Final = plain_message(original).keys() - fields.keys()
     target: Final = assignable(original)
-    for key, value in (as_str_mapping(restored) or {}).items():
+    for key, value in fields.items():
         if original.get(key) != value:
             target[key] = value
+    for key in dropped:
+        _drop_key(original, key)
+
+
+def _drop_key(message: Mapping[str, object], key: str) -> None:
+    if isinstance(message, BaseModel):
+        delattr(message, key)
+    elif isinstance(message, MutableMapping):
+        del message[key]
 
 
 def _choice_has_content_to_scan(choice: Choices | StreamingChoices) -> bool:

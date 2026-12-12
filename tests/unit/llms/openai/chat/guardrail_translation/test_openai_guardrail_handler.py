@@ -6,7 +6,7 @@ with guardrail transformations, including tool calls.
 """
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Final, Literal, Optional
 
 import pytest
@@ -2206,6 +2206,37 @@ async def test_replayed_commentary_masked_when_history_holds_litellm_messages() 
     ]
     assert [(message["content"], message_commentary(message)) for message in data["messages"]] == masked
     assert [(message["content"], message_commentary(message)) for message in history] == masked
+
+
+class _NameDropper(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        rows: Final = inputs.get("structured_messages") or []
+        return {**inputs, "structured_messages": [{k: v for k, v in row.items() if k != "name"} for row in rows]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_noted", [dict, Message])
+async def test_key_a_guardrail_drops_is_removed_from_the_callers_noted_message(
+    make_noted: Callable[..., Mapping[str, object]],
+) -> None:
+    noted: Final = make_noted(
+        role="assistant", content="2", name="helper_bot", provider_specific_fields={"commentary": "Noting"}
+    )
+    data: Final = {"messages": [{"role": "user", "content": "Hi"}, noted]}
+
+    await OpenAIChatCompletionsHandler().process_input_messages(data, _NameDropper(guardrail_name="name-dropper"))
+
+    assert [(m.get("name"), m["content"], message_commentary(m)) for m in data["messages"]] == [
+        (None, "Hi", None),
+        (None, "2", "Noting"),
+    ]
+    assert noted.get("name") is None
 
 
 class _StructuredHistoryRewriter(CustomGuardrail):
