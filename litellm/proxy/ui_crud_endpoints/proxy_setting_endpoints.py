@@ -859,18 +859,20 @@ async def delete_allowed_ip(
     if "general_settings" not in config:
         config["general_settings"] = {}
 
-    before_allowed_ips: Final = _ALLOWED_IPS.validate_python(config["general_settings"].get("allowed_ips") or ())
+    before_allowed_ips: Final = _ALLOWED_IPS.validate_python(
+        _as_settings_section(config["general_settings"]).get("allowed_ips") or ()
+    )
     after_allowed_ips: Final = tuple(ip for ip in before_allowed_ips if ip != ip_address.ip)
     if after_allowed_ips:
         config["general_settings"]["allowed_ips"] = list(after_allowed_ips)
-    else:
-        config["general_settings"].pop("allowed_ips", None)
+    elif "allowed_ips" in config["general_settings"]:
+        del config["general_settings"]["allowed_ips"]
 
     await proxy_config.save_config(new_config=config)
     if after_allowed_ips:
-        _store_allowed_ips(general_settings, after_allowed_ips)
-    else:
-        general_settings.pop("allowed_ips", None)
+        general_settings["allowed_ips"] = list(after_allowed_ips)
+    elif "allowed_ips" in general_settings:
+        del general_settings["allowed_ips"]
 
     asyncio.create_task(
         create_config_audit_log(
