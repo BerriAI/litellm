@@ -175,6 +175,20 @@ describe("MCP client authentication", () => {
   });
 
   it.each([
+    [false, "choose Submit MCP Server"],
+    [true, "/mcp-servers/?preset="],
+  ] as const)(
+    "gives the user a working route for requesting or adding a server (can add presets: %s)",
+    async (canAddPreset, route) => {
+      renderWithProviders(<MCPConnect accessToken={null} canAddPreset={canAddPreset} />);
+      await userEvent.click(within(activePanel()).getByText("View setup prompt"));
+      const prompt = within(activePanel()).getByRole("textbox", { name: "View setup prompt" }) as HTMLTextAreaElement;
+      expect(prompt.value).toContain(route);
+      if (!canAddPreset) expect(prompt.value).not.toContain("?preset=");
+    },
+  );
+
+  it.each([
     ["Codex CLI", "codex mcp add", "--bearer-token-env-var LITELLM_MCP_KEY"],
     ["Claude Code", "claude mcp add", "--header 'Authorization: Bearer ${LITELLM_MCP_KEY}'"],
   ])("includes the selected toolset and key in the %s command and setup prompt", async (client, command, auth) => {

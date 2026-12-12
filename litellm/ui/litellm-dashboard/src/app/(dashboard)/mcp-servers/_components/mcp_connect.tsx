@@ -190,12 +190,18 @@ function mcpEndpoint(baseUrl: string, toolset: string | null) {
 }
 
 interface MCPConnectProps {
+  canAddPreset?: boolean;
   toolsets?: readonly { toolset_name: string }[];
   accessToken: string | null;
   currentServerAccessGroups?: string[];
 }
 
-const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAccessGroups = [], toolsets = [] }) => {
+const MCPConnect: React.FC<MCPConnectProps> = ({
+  accessToken,
+  currentServerAccessGroups = [],
+  toolsets = [],
+  canAddPreset = false,
+}) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const docBaseUrl = useProxySettings(accessToken).LITELLM_UI_API_DOC_BASE_URL;
@@ -219,7 +225,8 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
     const absolute = (path: string) => new URL(uiHref(path), window.location.origin).href;
     return buildAgentSetupPrompt(agent, endpoint, {
       connections: absolute("connect/"),
-      catalog: absolute("mcp-servers/") + "?preset=",
+      servers: absolute("mcp-servers/"),
+      canAddPreset,
     });
   };
   const copyPrompt = async (agent: AgentClient) => {

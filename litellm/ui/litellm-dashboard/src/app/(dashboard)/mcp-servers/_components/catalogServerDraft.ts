@@ -17,12 +17,12 @@ export function catalogServerDraft(server: DiscoverableMCPServer): MountedFormVa
     draft.auth_type = server.auth_type || null;
     if (server.upstream_resource) draft.credentials = { upstream_resource: server.upstream_resource };
   }
-  if (server.command) {
+  if (server.command || server.transport === "stdio") {
     const variables = server.env_vars ?? [];
     draft.stdio_config = JSON.stringify(
       {
-        command: server.command,
-        args: server.args,
+        command: server.command || "<Command to start your MCP server>",
+        args: server.args ?? [],
         ...(variables.length > 0 && {
           env: Object.fromEntries(variables.map((v) => [v.name, `<${v.description || v.name}>`])),
         }),

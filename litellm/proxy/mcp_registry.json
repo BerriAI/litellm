@@ -591,6 +591,53 @@
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "<Allowed directory>"],
       "env_vars": []
+    },
+    {
+      "name": "discord",
+      "args": [],
+      "env_vars": [
+        {"name": "DISCORD_BOT_TOKEN", "description": "Discord Bot Token", "secret": true}
+      ]
+    },
+    {
+      "name": "mysql",
+      "args": [],
+      "env_vars": [
+        {"name": "MYSQL_HOST", "description": "MySQL host", "secret": false},
+        {"name": "MYSQL_USER", "description": "MySQL username", "secret": false},
+        {"name": "MYSQL_PASSWORD", "description": "MySQL password", "secret": true},
+        {"name": "MYSQL_DATABASE", "description": "MySQL database name", "secret": false}
+      ]
+    },
+    {
+      "name": "obsidian",
+      "args": [],
+      "env_vars": [
+        {"name": "OBSIDIAN_VAULT_PATH", "description": "Path to Obsidian vault directory", "secret": false}
+      ]
+    },
+    {
+      "name": "browserbase",
+      "command": "npx",
+      "args": ["-y", "@browserbasehq/mcp@3.0.0"],
+      "env_vars": [
+        {"name": "BROWSERBASE_API_KEY", "description": "Browserbase API Key", "secret": true},
+        {"name": "BROWSERBASE_PROJECT_ID", "description": "Browserbase Project ID", "secret": false},
+        {"name": "GEMINI_API_KEY", "description": "Gemini API key for the default Browserbase model", "secret": true}
+      ]
+    },
+    {
+      "name": "docker",
+      "args": [],
+      "env_vars": []
+    },
+    {
+      "name": "shopify",
+      "args": [],
+      "env_vars": [
+        {"name": "SHOPIFY_ACCESS_TOKEN", "description": "Shopify Admin API Access Token", "secret": true},
+        {"name": "SHOPIFY_STORE_URL", "description": "Shopify Store URL (e.g., mystore.myshopify.com)", "secret": false}
+      ]
     }
   ]
 }

@@ -64,7 +64,8 @@ class TestMCPRegistryFile:
         names: Final = {server["name"] for server in registry["servers"]}
         for launcher in registry["stdio_launchers"]:
             assert launcher["name"] in names
-            assert launcher["command"]
+            if launcher["args"]:
+                assert launcher["command"]
 
     def test_http_servers_provide_an_endpoint_or_deployment_instructions(self, registry_path):
         with open(registry_path, "r") as f:

@@ -41,7 +41,7 @@ export function agentConfiguration(client: AgentClient, endpoint: string) {
 export function buildAgentSetupPrompt(
   client: AgentClient,
   endpoint: string,
-  { connections, catalog }: { connections: string; catalog: string },
+  { connections, servers, canAddPreset }: { connections: string; servers: string; canAddPreset: boolean },
 ) {
   const instructions = {
     http: "Set up the MCP client I’m using with this Streamable HTTP endpoint.",
@@ -57,6 +57,8 @@ export function buildAgentSetupPrompt(
     "Help me reload the client, list my tools and try one read-only call. If a provider needs my sign-in, send me to " +
       connections +
       ".",
-    "If I need a new server, open " + catalog + " followed by its URL-encoded name.",
+    canAddPreset
+      ? "If I need a new server, open " + servers + "?preset= followed by its URL-encoded name."
+      : "If I need a new server, open " + servers + " and choose Submit MCP Server to request it.",
   ].join("\n\n");
 }

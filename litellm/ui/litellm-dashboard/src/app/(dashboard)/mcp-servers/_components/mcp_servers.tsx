@@ -1,4 +1,6 @@
-import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
+import { isAdminRole, isProxyAdminTierRole } from "@/utils/roles";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
 import type { ParseKeys } from "i18next";
@@ -28,13 +30,10 @@ import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers"
 import { useMCPServerHealth } from "@/app/(dashboard)/hooks/mcpServers/useMCPServerHealth";
 import { toast } from "@/lib/toast";
 import { deleteMCPServer } from "@/components/networking";
-import { MCPSubmissionsTab } from "./MCPSubmissionsTab";
-import { MCPGatewaySessionsTab } from "./MCPGatewaySessionsTab";
+import { MCPManagementTabPanels } from "./MCPManagementTabPanels";
 import { MCPToolsetsTab } from "./MCPToolsetsTab";
 import CreateMCPServer from "./CreateMCPServer";
 import ImportMCPServers from "./ImportMCPServers";
-import MCPConnect from "./mcp_connect";
-import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
 import MCPServerCard from "./MCPServerCard";
 import { serverTitle } from "@/components/mcp_tools/MCPServerIdentity";
 import { useMcpStdioEnabled } from "./StdioAvailability";
@@ -46,9 +45,6 @@ import type {
   MCPUserEnvVarsStatus,
   Team,
 } from "@/components/mcp_tools/types";
-import MCPSemanticFilterSettings from "@/components/Settings/AdminSettings/MCPSemanticFilterSettings/MCPSemanticFilterSettings";
-import MCPToolSearchSettings from "@/components/Settings/AdminSettings/MCPToolSearchSettings/MCPToolSearchSettings";
-import MCPNetworkSettings from "./MCPNetworkSettings";
 import MCPDiscovery from "./mcp_discovery";
 import { ByokCredentialModal } from "@/components/mcp_tools/ByokCredentialModal";
 import UserEnvVarsModal from "./UserEnvVarsModal";
@@ -179,6 +175,8 @@ const TAB_LABELS: Record<McpPageTab, ParseKeys> = {
 
 const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, isViewOnly = false }) => {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
+  const writeDenied = Boolean(controlPlane && !controlPlane.canWrite);
   const { data: mcpServers, isLoading: isLoadingServers, refetch } = useMCPServers();
 
   // Fetch health status for all servers
@@ -243,14 +241,13 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
   const isInternalUser = userRole === "Internal User";
 
   const stdioEnabled = useMcpStdioEnabled();
-  const { data: toolsets } = useMCPToolsets();
 
   // Single bulk fetch of this user's per-server env-var status. Drives the
   // red "N user fields missing" footer on each card with no per-row request.
   const { data: envVarStatuses, refetch: refetchEnvVarStatus } = useQuery<MCPUserEnvVarsStatus[]>({
     queryKey: ["mcpUserEnvVarStatus"],
     queryFn: () => listMCPUserEnvVarStatus(accessToken!),
-    enabled: !!accessToken,
+    enabled: !controlPlane && !!accessToken,
   });
 
   // Per-server list of per-user fields this user still needs to fill in.
@@ -272,7 +269,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
     () => (envVarsDeepLinkId ? serversWithHealth.find((s) => s.server_id === envVarsDeepLinkId) ?? null : null),
     [envVarsDeepLinkId, serversWithHealth],
   );
-  const activeEnvVarsServer = envVarsModalServer ?? deepLinkServer;
+  const activeEnvVarsServer = controlPlane ? null : envVarsModalServer ?? deepLinkServer;
 
   // Get unique teams from all servers
   const uniqueTeams = React.useMemo(() => {
@@ -392,10 +389,9 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
     setModalVisible(true);
   };
 
-  const handleCreateSuccess = async (created: MCPServer) => {
+  const handleCreateSuccess = () => {
     setModalVisible(false);
-    await refetch();
-    if (isAdmin && created?.server_id) openServer(created.server_id);
+    void refetch();
   };
 
   const handleBack = React.useCallback(() => {
@@ -406,6 +402,78 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
   if (!accessToken || !userRole || !userID) {
     return <div className="p-6 text-center text-muted-foreground">{t("mcpServers.servers.missingAuth")}</div>;
   }
+
+  const renderHeader = () => (
+    <PageHeader>
+      <PageHeaderTitle>
+        <Server />
+        {t("mcpServers.servers.header.title")}
+        {filteredServers.length > 0 && <Badge variant="secondary">{filteredServers.length}</Badge>}
+      </PageHeaderTitle>
+      <PageHeaderDescription>{t("mcpServers.servers.header.subtitle")}</PageHeaderDescription>
+      <PageHeaderControls className="flex-wrap">
+        {controlPlane ? (
+          <ControlPlaneActionTooltip reason={t("controlPlane.actionUnavailable")}>
+            <Button variant="outline" disabled>
+              <Plug />
+              {t("mcpServers.servers.header.myConnections")}
+            </Button>
+          </ControlPlaneActionTooltip>
+        ) : (
+          <Link href={uiHref("connect")} className={buttonVariants({ variant: "outline", className: "shrink-0" })}>
+            <Plug />
+            {t("mcpServers.servers.header.myConnections")}
+          </Link>
+        )}
+        {isAdmin || controlPlane ? (
+          <>
+            <ControlPlaneActionTooltip
+              reason={writeDenied ? t("controlPlane.requiresScope", { scope: "proxy:write" }) : undefined}
+            >
+              <Button
+                className="shrink-0"
+                variant="secondary"
+                disabled={writeDenied}
+                onClick={() => setImportVisible(true)}
+              >
+                {t("mcpServers.servers.header.importFromJson")}
+              </Button>
+            </ControlPlaneActionTooltip>
+            <ControlPlaneActionTooltip
+              reason={writeDenied ? t("controlPlane.requiresScope", { scope: "proxy:write" }) : undefined}
+            >
+              <Button
+                className="shrink-0"
+                disabled={writeDenied}
+                onClick={() => (controlPlane ? setModalVisible(true) : setDiscoveryVisible(true))}
+              >
+                {t("mcpServers.servers.header.addServer")}
+              </Button>
+            </ControlPlaneActionTooltip>
+          </>
+        ) : (
+          <>
+            <Button variant="outline" onClick={() => setTab("connect")}>
+              <Plug />
+              {t("mcpServers.agentSetup.connectClient")}
+            </Button>
+            <Button
+              className="shrink-0"
+              onClick={() => {
+                setPrefillData(null);
+                setModalVisible(true);
+              }}
+              variant="secondary"
+            >
+              {t("mcpServers.servers.header.submitServer")}
+            </Button>
+          </>
+        )}
+      </PageHeaderControls>
+    </PageHeader>
+  );
+
+  const availableTabs = controlPlane ? (["servers", "connect", "toolsets"] as const) : visibleTabs;
 
   return (
     <TooltipProvider>
@@ -428,49 +496,9 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           existingServers={mcpServers}
           prefillData={prefillData}
           stdioEnabled={stdioEnabled}
-          onBackToDiscovery={backToDiscovery}
+          onBackToDiscovery={controlPlane ? undefined : backToDiscovery}
         />
-        <PageHeader>
-          <PageHeaderTitle>
-            <Server />
-            {t("mcpServers.servers.header.title")}
-            {filteredServers.length > 0 && <Badge variant="secondary">{filteredServers.length}</Badge>}
-          </PageHeaderTitle>
-          <PageHeaderDescription>{t("mcpServers.servers.header.subtitle")}</PageHeaderDescription>
-          <PageHeaderControls className="flex-wrap">
-            <Link href={uiHref("connect")} className={buttonVariants({ variant: "outline" })}>
-              <Plug />
-              {t("mcpServers.servers.header.myConnections")}
-            </Link>
-            {isAdmin ? (
-              <>
-                <Button className="shrink-0" variant="secondary" onClick={() => setImportVisible(true)}>
-                  {t("mcpServers.servers.header.importFromJson")}
-                </Button>
-                <Button className="shrink-0" onClick={() => setDiscoveryVisible(true)}>
-                  {t("mcpServers.servers.header.addServer")}
-                </Button>
-              </>
-            ) : (
-              <>
-                <Button variant="outline" onClick={() => setTab("connect")}>
-                  <Plug />
-                  {t("mcpServers.agentSetup.connectClient")}
-                </Button>
-                <Button
-                  className="shrink-0"
-                  onClick={() => {
-                    setPrefillData(null);
-                    setModalVisible(true);
-                  }}
-                  variant="secondary"
-                >
-                  {t("mcpServers.servers.header.submitServer")}
-                </Button>
-              </>
-            )}
-          </PageHeaderControls>
-        </PageHeader>
+        {renderHeader()}
         <ImportMCPServers
           accessToken={accessToken}
           open={isImportVisible}
@@ -478,17 +506,27 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           onImported={() => refetch()}
         />
         <MCPDiscovery
-          isVisible={isAdmin && (isDiscoveryVisible || preset !== null)}
+          isVisible={!controlPlane && isAdmin && (isDiscoveryVisible || preset !== null)}
           initialQuery={preset ?? ""}
           onClose={closeDiscovery}
           onSelectServer={openSetup}
           onCustomServer={() => openSetup(null)}
           accessToken={accessToken}
         />
-        <Tabs value={tab} onValueChange={setTab} className="w-full gap-6">
+        <Tabs
+          value={controlPlane && tab !== "toolsets" ? "servers" : tab}
+          onValueChange={setTab}
+          className="w-full gap-6"
+        >
           <TabsList variant="line" className="h-auto w-full justify-start overflow-x-auto rounded-none border-b p-0">
-            {visibleTabs.map((id) => (
-              <TabsTrigger key={id} value={id} className="flex-none rounded-none px-3 py-2">
+            {availableTabs.map((id) => (
+              <TabsTrigger
+                key={id}
+                value={id}
+                className="flex-none rounded-none px-3 py-2"
+                disabled={Boolean(controlPlane) && id === "connect"}
+                title={controlPlane && id === "connect" ? t("controlPlane.actionUnavailable") : undefined}
+              >
                 {t(TAB_LABELS[id])}
               </TabsTrigger>
             ))}
@@ -635,9 +673,9 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                           onRecheckHealth={
                             recheckServerHealth ? () => recheckServerHealth(server.server_id) : undefined
                           }
-                          onByokConnect={server.is_byok ? () => setByokModalServer(server) : undefined}
+                          onByokConnect={!controlPlane && server.is_byok ? () => setByokModalServer(server) : undefined}
                           onOpenFillFields={() => setEnvVarsModalServer(server)}
-                          onDelete={isAdmin ? () => handleDelete(server.server_id) : undefined}
+                          onDelete={isAdmin && !isViewOnly ? () => handleDelete(server.server_id) : undefined}
                           stdioEnabled={stdioEnabled}
                         />
                       ))}
@@ -647,52 +685,12 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
               </div>
             )}
           </TabsContent>
-          <TabsContent value="toolsets" keepMounted>
-            <MCPToolsetsTab accessToken={accessToken} userRole={userRole} />
-          </TabsContent>
-          <TabsContent value="connect" keepMounted>
-            <MCPConnect accessToken={accessToken} toolsets={toolsets} />
-          </TabsContent>
-          {isAdmin && (
-            <>
-              <TabsContent
-                aria-label={t("mcpServers.servers.tabs.semanticFilter")}
-                value="semantic-filter"
-                className="max-w-4xl"
-                keepMounted
-              >
-                <MCPSemanticFilterSettings accessToken={accessToken} />
-              </TabsContent>
-
-              <TabsContent
-                aria-label={t("mcpServers.servers.tabs.toolSearch")}
-                value="tool-search"
-                className="max-w-4xl"
-                keepMounted
-              >
-                <MCPToolSearchSettings accessToken={accessToken} />
-              </TabsContent>
-
-              <TabsContent
-                aria-label={t("mcpServers.servers.tabs.networkSettings")}
-                value="network-settings"
-                keepMounted
-              >
-                <MCPNetworkSettings accessToken={accessToken} />
-              </TabsContent>
-
-              <TabsContent value="submitted" keepMounted>
-                <MCPSubmissionsTab accessToken={accessToken} />
-              </TabsContent>
-            </>
-          )}
-          {canViewLiveConnections && (
-            <TabsContent value="connections">
-              <MCPGatewaySessionsTab
-                accessToken={accessToken}
-                canTerminate={isProxyAdminRole(userRole) && !isViewOnly}
-              />
+          {controlPlane ? (
+            <TabsContent value="toolsets">
+              <MCPToolsetsTab accessToken={accessToken} userRole={userRole} />
             </TabsContent>
+          ) : (
+            <MCPManagementTabPanels accessToken={accessToken} userRole={userRole} isViewOnly={isViewOnly} />
           )}
         </Tabs>
 

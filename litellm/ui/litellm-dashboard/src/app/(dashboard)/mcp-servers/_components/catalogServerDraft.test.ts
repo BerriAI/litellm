@@ -32,7 +32,8 @@ describe("bundled discovery presets", () => {
     const preset = servers.find((entry) => entry.name === server.name)!;
     const draft = catalogServerDraft({ ...preset, ...server, transport: "stdio" });
     const config = JSON.parse(String(draft.stdio_config));
-    expect(config.command).toBe(server.command);
+    if (server.command) expect(config.command).toBe(server.command);
+    else expect(config.command).toMatch(/^<.+>$/);
     expect(config.args).toEqual(server.args);
     expect(Object.keys(config.env ?? {})).toEqual((server.env_vars ?? []).map((variable) => variable.name));
   });

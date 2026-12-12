@@ -24,6 +24,8 @@ import {
   textControl,
 } from "./mcpFieldRules";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 
 interface OAuthFlowStatus {
   startOAuthFlow: () => void;
@@ -88,6 +90,7 @@ function OAuthSignIn({
   providerName,
 }: Pick<OAuthFormFieldsProps, "isEditing" | "providerName"> & { oauthFlow: OAuthFlowStatus }) {
   const { t } = useTranslation();
+  const unavailableReason = useControlPlane() ? t("controlPlane.actionUnavailable") : undefined;
   const authorizeLabel = () => {
     if (oauthFlow.status === "authorizing") return t("mcpServers.oauthFormFields.interactive.authorize.authorizing");
     if (oauthFlow.status === "exchanging") return t("mcpServers.oauthFormFields.interactive.authorize.exchanging");
@@ -102,14 +105,16 @@ function OAuthSignIn({
           ? t("mcpServers.oauthFormFields.interactive.authorize.description")
           : t("mcpServers.createMcpServer.signInDescription")}
       </p>
-      <Button
-        type="button"
-        variant="outline"
-        onClick={oauthFlow.startOAuthFlow}
-        disabled={oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"}
-      >
-        {authorizeLabel()}
-      </Button>
+      <ControlPlaneActionTooltip reason={unavailableReason}>
+        <Button
+          type="button"
+          variant="outline"
+          onClick={oauthFlow.startOAuthFlow}
+          disabled={!!unavailableReason || oauthFlow.status === "authorizing" || oauthFlow.status === "exchanging"}
+        >
+          {authorizeLabel()}
+        </Button>
+      </ControlPlaneActionTooltip>
       {oauthFlow.error && <p className="text-sm text-destructive">{oauthFlow.error}</p>}
       {oauthFlow.status === "success" && oauthFlow.tokenResponse?.access_token && (
         <p className="text-sm text-success">

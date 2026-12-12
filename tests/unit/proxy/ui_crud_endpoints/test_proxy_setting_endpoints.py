@@ -55,6 +55,40 @@ async def test_unrelated_settings_patch_keeps_the_admins_latest_privacy_choice(m
 
 
 @pytest.mark.asyncio
+async def test_admin_can_enable_artifacts_without_storing_models_in_the_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.artifacts.service import load_artifact_settings
+    from litellm.proxy.config_resolvers import SettingsStore
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import update_ui_settings
+
+    prisma: Final = _ui_settings_prisma()
+    prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+    prisma.db.litellm_uisettings.upsert = AsyncMock()
+    settings: Final = SettingsStore("general_settings")
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    with pytest.raises(HTTPException) as denied:
+        await update_ui_settings({"artifacts_enabled": True}, UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER))
+    assert denied.value.status_code == 403
+    with pytest.raises(HTTPException):
+        await update_ui_settings({"artifacts_enabled": True, "disable_aria": True}, admin)
+    assert load_artifact_settings(settings) is None
+
+    await update_ui_settings({"artifacts_enabled": True}, admin)
+
+    stored: Final = json.loads(prisma.db.litellm_uisettings.upsert.await_args.kwargs["data"]["create"]["ui_settings"])
+    assert stored == {"artifacts_enabled": True}
+    assert load_artifact_settings(settings) is not None
+
+
+@pytest.mark.asyncio
 async def test_sso_settings_without_prisma_reports_database_not_connected(monkeypatch: pytest.MonkeyPatch) -> None:
     import runpy
     import sys

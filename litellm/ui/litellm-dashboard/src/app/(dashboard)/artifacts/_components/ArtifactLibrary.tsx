@@ -1,10 +1,11 @@
 "use client";
 
-import { ArrowRight, Compass, MoreHorizontal, RefreshCw, Search, Settings2 } from "lucide-react";
+import { ArrowRight, Compass, Info, MoreHorizontal, RefreshCw, Search, Settings2 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { DateCell, UserPopoverCell } from "@/components/shared/table_cells";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
@@ -23,7 +24,6 @@ import { artifactViewerHref, sharedLabel } from "../utils";
 import { ArtifactActions } from "./ArtifactActions";
 import { ArtifactCover } from "./ArtifactCover";
 import { ArtifactsEmptyState } from "./ArtifactsTable";
-import styles from "./explore.module.css";
 
 export const libraryViews = ["all", "shared"] as const;
 type LibraryView = (typeof libraryViews)[number];
@@ -34,6 +34,7 @@ export function ArtifactLibrary({
   search,
   onSearch,
   isAdmin,
+  recommendObjectStorage,
   onRefresh,
   refreshing,
   children,
@@ -43,6 +44,7 @@ export function ArtifactLibrary({
   search: string;
   onSearch: (value: string) => void;
   isAdmin: boolean;
+  recommendObjectStorage: boolean;
   onRefresh: () => void;
   refreshing: boolean;
   children: ReactNode;
@@ -51,26 +53,38 @@ export function ArtifactLibrary({
   return (
     <>
       <h1 className="text-3xl font-semibold tracking-tight">{t("artifacts.view.title")}</h1>
+      {isAdmin && recommendObjectStorage && (
+        <Alert role="note">
+          <Info aria-hidden="true" />
+          <AlertDescription>
+            {t("artifacts.browse.storageRecommendation")}{" "}
+            <a href="https://docs.litellm.ai/docs/mcp_artifacts#storage" target="_blank" rel="noreferrer">
+              {t("artifacts.browse.storageSetup")}
+            </a>
+          </AlertDescription>
+        </Alert>
+      )}
       <a
         href={uiHref("artifacts/explore")}
-        aria-label={t("artifacts.browse.explore")}
+        aria-labelledby="artifacts-explore-title artifacts-explore-action"
         aria-describedby="artifacts-explore-description"
-        className={cn(
-          styles.exploreEntry,
-          "group flex items-center gap-4 rounded-xl px-5 py-4 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:px-6",
-        )}
+        className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 rounded-lg border border-info/20 bg-info/10 px-4 py-3.5 transition-colors hover:bg-info/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:px-5"
       >
-        <Compass className="size-8 shrink-0" strokeWidth={1.5} aria-hidden="true" />
-        <div className="min-w-0">
-          <span className="block text-xl font-semibold tracking-tight">{t("artifacts.browse.explore")}</span>
-          <span id="artifacts-explore-description" className="text-sm text-blue-100">
-            {t("artifacts.browse.exploreHint")}
-          </span>
+        <div className="flex min-w-0 items-center gap-3">
+          <Compass className="size-6 shrink-0 text-info" aria-hidden="true" />
+          <div>
+            <span id="artifacts-explore-title" className="block text-lg leading-6 font-semibold">
+              {t("artifacts.browse.explore")}
+            </span>
+            <span id="artifacts-explore-description" className="block text-sm text-muted-foreground">
+              {t("artifacts.browse.exploreHint")}
+            </span>
+          </div>
         </div>
-        <ArrowRight
-          className="ml-auto size-5 shrink-0 motion-safe:transition-transform motion-safe:group-hover:translate-x-1"
-          aria-hidden="true"
-        />
+        <span id="artifacts-explore-action" className={buttonVariants({ size: "sm" })}>
+          {t("artifacts.browse.openGallery")}
+          <ArrowRight aria-hidden="true" />
+        </span>
       </a>
 
       <Tabs value={filter} onValueChange={(value) => onFilter(value === "shared" ? "shared" : "all")} className="gap-4">

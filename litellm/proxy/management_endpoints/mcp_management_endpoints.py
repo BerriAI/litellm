@@ -3487,7 +3487,7 @@ if MCP_AVAILABLE:
 
     class _StdioLauncher(TypedDict):
         name: ReadOnly[str]
-        command: ReadOnly[str]
+        command: ReadOnly[NotRequired[str]]
         args: ReadOnly[Sequence[str]]
         env_vars: ReadOnly[Sequence[Mapping[str, object]]]
 

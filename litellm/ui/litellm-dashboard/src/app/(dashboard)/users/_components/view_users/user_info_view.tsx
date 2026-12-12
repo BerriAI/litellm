@@ -9,6 +9,8 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import {
   userGetInfoV2,
   UserInfoV2Response,
@@ -94,6 +96,7 @@ export default function UserInfoView({
   startInEditMode = false,
 }: UserInfoViewProps) {
   const { t, i18n: locale } = useTranslation();
+  const controlPlane = useControlPlane();
   const { premiumUser, userId: signedInUserId } = useAuthorized();
   const canViewAutoRouterUsage = hasProxyWideSpendView(userRole);
   const canViewUserUsage = canViewAutoRouterUsage || (Boolean(userId.trim()) && userId === signedInUserId);
@@ -430,6 +433,12 @@ export default function UserInfoView({
   };
 
   const roleId = userData.user_role;
+  const copyUserIdButtonClass = `left-2 z-raised transition-all duration-200 ${
+    copiedStates["user-id"]
+      ? "text-success bg-success/10 border-success/20"
+      : "text-muted-foreground hover:text-foreground hover:bg-accent"
+  }`;
+
   return (
     <div>
       <div className="flex justify-between items-center mb-6">
@@ -445,11 +454,7 @@ export default function UserInfoView({
               variant="ghost"
               size="icon-xs"
               onClick={() => copyToClipboard(userData.user_id, "user-id")}
-              className={`left-2 z-raised transition-all duration-200 ${
-                copiedStates["user-id"]
-                  ? "text-success bg-success/10 border-success/20"
-                  : "text-muted-foreground hover:text-foreground hover:bg-accent"
-              }`}
+              className={copyUserIdButtonClass}
             >
               {copiedStates["user-id"] ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
             </Button>
@@ -457,10 +462,12 @@ export default function UserInfoView({
         </div>
         {userRole && rolesWithWriteAccess.includes(userRole) && (
           <div className="flex items-center space-x-2">
-            <Button variant="secondary" onClick={handleResetPassword} className="flex items-center">
-              <RefreshCw />
-              {t("users.userInfo.actions.resetPassword")}
-            </Button>
+            <ControlPlaneActionTooltip reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}>
+              <Button variant="secondary" onClick={handleResetPassword} disabled={Boolean(controlPlane)}>
+                <RefreshCw />
+                {t("users.userInfo.actions.resetPassword")}
+              </Button>
+            </ControlPlaneActionTooltip>
             <Button
               variant="secondary"
               onClick={() => setIsDeleteModalOpen(true)}
@@ -648,11 +655,7 @@ export default function UserInfoView({
                       variant="ghost"
                       size="icon-xs"
                       onClick={() => copyToClipboard(userData.user_id, "user-id")}
-                      className={`left-2 z-raised transition-all duration-200 ${
-                        copiedStates["user-id"]
-                          ? "text-success bg-success/10 border-success/20"
-                          : "text-muted-foreground hover:text-foreground hover:bg-accent"
-                      }`}
+                      className={copyUserIdButtonClass}
                     >
                       {copiedStates["user-id"] ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
                     </Button>

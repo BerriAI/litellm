@@ -1,6 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { toast } from "@/lib/toast";
+import { registerControlPlaneProxy } from "@/lib/http/controlPlaneProxy";
 import { MAX_BULK_TEAM_MEMBER_BUDGET_UPDATES } from "./memberBudgetReset";
 import { useMemberBudgetReset, type MemberBudgetResetGateway } from "./useMemberBudgetReset";
 
@@ -79,6 +80,38 @@ describe("useMemberBudgetReset", () => {
     expect(gateway.resetMemberBudgets.mock.calls[0][1]).toHaveLength(MAX_BULK_TEAM_MEMBER_BUDGET_UPDATES);
     expect(gateway.resetMemberBudgets.mock.calls[1][1]).toEqual([`u-${MAX_BULK_TEAM_MEMBER_BUDGET_UPDATES}`]);
     expect(result.current.state.phase).toBe("idle");
+  });
+
+  it.each(["team save", "first member batch"])("does not reset members after a switch during %s", async (step) => {
+    const gateway = buildGateway();
+    const teamSave = Promise.withResolvers<void>();
+    const firstBatch = Promise.withResolvers<{ success: boolean; user_id: string }[]>();
+    if (step === "team save") gateway.saveTeam.mockReturnValueOnce(teamSave.promise);
+    else gateway.resetMemberBudgets.mockReturnValueOnce(firstBatch.promise);
+    const session = { prefix: "/api/v1", token: "test", canRead: true, canWrite: true, expire: () => {} };
+    const disconnectEast = registerControlPlaneProxy({ ...session, dataplane: "east" });
+    try {
+      const { result } = renderReset(gateway);
+      const userIds = Array.from({ length: MAX_BULK_TEAM_MEMBER_BUDGET_UPDATES + 1 }, (_, i) => `u-${i}`);
+      act(() => result.current.prompt(pendingFor(userIds)));
+      const reset = result.current.reset;
+      await act(async () => {
+        const completion = reset();
+        await Promise.resolve();
+        const disconnectWest = registerControlPlaneProxy({ ...session, dataplane: "west" });
+        try {
+          teamSave.resolve();
+          firstBatch.resolve([]);
+          await completion;
+        } finally {
+          disconnectWest();
+        }
+      });
+      expect(gateway.resetMemberBudgets).toHaveBeenCalledTimes(step === "team save" ? 0 : 1);
+      expect(toast.error).toHaveBeenCalledWith("The dataplane changed. Remaining changes were not submitted.");
+    } finally {
+      disconnectEast();
+    }
   });
 
   it("resets against the team carried by the pending update", async () => {
