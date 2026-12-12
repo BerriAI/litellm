@@ -5261,6 +5261,53 @@ async def test_reject_clientside_metadata_tags_covers_every_field_the_spend_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_values", "rejected"),
+    [
+        ((b"custom-tag",), True),
+        ((b"", b"custom-tag"), True),
+        ((b"litellm:spoofed", b"custom-tag"), True),
+        ((b"litellm:spoofed",), False),
+        ((b" , ",), False),
+    ],
+    ids=["single", "empty_then_tag", "system_then_tag", "system_only", "blank_members"],
+)
+async def test_reject_clientside_metadata_tags_reads_every_x_litellm_tags_header_value(
+    header_values: tuple[bytes, ...], rejected: bool
+):
+    from litellm.proxy.auth.auth_checks import common_checks
+
+    async def admitted() -> bool:
+        return await common_checks(
+            request_body={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "test"}]},
+            team_object=None,
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={"reject_clientside_metadata_tags": True},
+            route="/chat/completions",
+            llm_router=None,
+            proxy_logging_obj=MagicMock(),
+            valid_token=UserAPIKeyAuth(token="test-token", models=["gpt-3.5-turbo"]),
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/chat/completions",
+                    "headers": [(b"x-litellm-tags", value) for value in header_values],
+                }
+            ),
+        )
+
+    if not rejected:
+        assert await admitted() is True
+        return
+    with pytest.raises(ProxyException) as exc_info:
+        await admitted()
+    assert (exc_info.value.type, exc_info.value.code) == (ProxyErrorTypes.bad_request_error, "400")
+
+
+@pytest.mark.asyncio
 async def test_reject_clientside_metadata_tags_enabled_without_tags():
     """Test that common_checks allows request when reject_clientside_metadata_tags is True but no metadata.tags is present."""
     from fastapi import Request

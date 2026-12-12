@@ -918,6 +918,11 @@ def _has_caller_tag(tags: Iterable[object]) -> bool:
     return any(not is_system_tag(tag) for tag in tags)
 
 
+def request_header_tags(request: Request | None) -> str:
+    headers: Final[object] = getattr(request, "headers", None)
+    return ",".join(headers.getlist("x-litellm-tags")) if isinstance(headers, Headers) else ""
+
+
 def client_sent_tags(request_data: Mapping[str, object], header_tags: str = "") -> bool:
     root_tags: Final = request_data.get("tags")
     return (
@@ -3323,7 +3328,7 @@ class LiteLLMProxyRequestSetup:
             raise unbudgeted_tag
         if isinstance(unbudgeted_tag, str):
             raise mapping_rejection(f"Mapped tag {unbudgeted_tag} requires an existing tag budget")
-        client_has_tags: Final = client_sent_tags(request_data, request.headers.get("x-litellm-tags", ""))
+        client_has_tags: Final = client_sent_tags(request_data, request_header_tags(request))
         mapped_tags: Final = tuple(tag for tag, _ in mapped)
         request.state.litellm_baggage_client_metadata_tags = client_has_tags  # rebind-ok: request input flag
         request.state.litellm_baggage_mapped_tags = mapped_tags  # rebind-ok: per-request immutable mapped tags

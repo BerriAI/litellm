@@ -913,14 +913,14 @@ def _reject_clientside_metadata_tags_check(
     if not general_settings.get("reject_clientside_metadata_tags", False):
         return
 
-    from litellm.proxy.litellm_pre_call_utils import client_sent_tags
+    from litellm.proxy.litellm_pre_call_utils import client_sent_tags, request_header_tags
 
     original_client_tags: Final = (
         getattr(request.state, "litellm_baggage_client_metadata_tags", None) if request is not None else None
     )
     has_client_tags: Final = (
         original_client_tags if isinstance(original_client_tags, bool) else client_sent_tags(request_body)
-    )
+    ) or client_sent_tags({}, request_header_tags(request))
     if RouteChecks.runs_inference_checks(route=route) and has_client_tags:
         raise ProxyException(
             message=f"Client-side 'metadata.tags' not allowed in request. 'reject_clientside_metadata_tags'={general_settings['reject_clientside_metadata_tags']}. Tags can only be set via key or team metadata, or by configured request_tag_mappings.",
