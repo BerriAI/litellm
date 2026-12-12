@@ -2527,7 +2527,6 @@ describe("TeamInfoView - the exact bytes the update call sends", () => {
     metadata: {
       allowed_passthrough_routes: [],
       guardrails: [],
-      opted_out_global_guardrails: [],
       disable_global_guardrails: false,
       soft_budget_alerting_emails: [],
     },
@@ -2552,6 +2551,7 @@ describe("TeamInfoView - the exact bytes the update call sends", () => {
     const payload = await save(user);
 
     expect(payload.metadata).not.toHaveProperty("require_trace_id");
+    expect(payload.metadata).not.toHaveProperty("opted_out_global_guardrails");
     expect(payload).toStrictEqual({
       ...alwaysSent,
       object_permission: mcpPermissions,
@@ -3113,6 +3113,80 @@ describe("TeamInfoView - the exact bytes the update call sends", () => {
         guardrails: ["opt-in"],
         opted_out_global_guardrails: [],
         disable_global_guardrails: false,
+      }),
+    );
+  });
+
+  it("omits opted_out_global_guardrails when saving an unrelated edit on a kill-switch team", async () => {
+    const user = userEvent.setup({ delay: null });
+    testQueryClient.clear();
+    vi.mocked(networking.getGuardrailsList).mockResolvedValue({
+      guardrails: [
+        { guardrail_name: "always-on", litellm_params: { default_on: true } },
+        { guardrail_name: "opt-in", litellm_params: { default_on: false } },
+      ],
+    });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        models: ["gpt-4"],
+        metadata: { guardrails: ["opt-in"], disable_global_guardrails: true },
+      }),
+    );
+    vi.mocked(networking.teamUpdateCall).mockResolvedValue({ data: {}, team_id: "123" } as any);
+
+    renderWithProviders(<TeamInfoView {...props} premiumUser={true} />);
+    await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    const nameInput = await screen.findByLabelText("Team Name");
+    fireEvent.change(nameInput, { target: { value: "Renamed Team" } });
+
+    const payload = await save(user);
+
+    expect(payload.team_alias).toBe("Renamed Team");
+    expect(payload.metadata).not.toHaveProperty("opted_out_global_guardrails");
+    expect(payload.metadata).toStrictEqual(
+      expect.objectContaining({
+        guardrails: ["opt-in"],
+        disable_global_guardrails: true,
+      }),
+    );
+  });
+
+  it("preserves stored opted_out_global_guardrails without expanding them on an unrelated kill-switch edit", async () => {
+    const user = userEvent.setup({ delay: null });
+    testQueryClient.clear();
+    vi.mocked(networking.getGuardrailsList).mockResolvedValue({
+      guardrails: [
+        { guardrail_name: "always-on-1", litellm_params: { default_on: true } },
+        { guardrail_name: "always-on-2", litellm_params: { default_on: true } },
+      ],
+    });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        models: ["gpt-4"],
+        metadata: {
+          guardrails: [],
+          disable_global_guardrails: true,
+          opted_out_global_guardrails: ["always-on-1"],
+        },
+      }),
+    );
+    vi.mocked(networking.teamUpdateCall).mockResolvedValue({ data: {}, team_id: "123" } as any);
+
+    renderWithProviders(<TeamInfoView {...props} premiumUser={true} />);
+    await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    const nameInput = await screen.findByLabelText("Team Name");
+    fireEvent.change(nameInput, { target: { value: "Renamed Team 2" } });
+
+    const payload = await save(user);
+
+    expect(payload.metadata).toStrictEqual(
+      expect.objectContaining({
+        opted_out_global_guardrails: ["always-on-1"],
+        disable_global_guardrails: true,
       }),
     );
   });

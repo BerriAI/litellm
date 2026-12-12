@@ -6925,7 +6925,20 @@ async def test_new_user_refuses_an_org_admin_opting_the_new_key_out_of_default_g
 
 
 @pytest.mark.asyncio
-async def test_new_user_keeps_accepting_the_disable_flag_from_an_org_admin(mocker: MockerFixture) -> None:
+@pytest.mark.parametrize(
+    ("role", "auto_create_key", "allowed"),
+    [
+        (LitellmUserRoles.ORG_ADMIN, True, False),
+        (LitellmUserRoles.ORG_ADMIN, False, True),
+        (LitellmUserRoles.PROXY_ADMIN, True, True),
+    ],
+)
+async def test_new_user_enforces_disable_global_guardrails_caller_permission(
+    mocker: MockerFixture,
+    role: LitellmUserRoles,
+    auto_create_key: bool,
+    allowed: bool,
+) -> None:
     from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
 
     _prisma_for_user_creation(mocker)
@@ -6934,14 +6947,23 @@ async def test_new_user_keeps_accepting_the_disable_flag_from_an_org_admin(mocke
         new=mocker.AsyncMock(return_value={"user_id": "new-user", "key": "test-new-user-token", "expires": None}),
     )
 
-    response: Final = await new_user(
-        data=NewUserRequest(metadata={"disable_global_guardrails": True}),
-        user_api_key_dict=UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN),
+    request: Final = NewUserRequest(
+        auto_create_key=auto_create_key,
+        metadata={"disable_global_guardrails": True},
     )
+    caller: Final = UserAPIKeyAuth(user_id="caller-1", user_role=role)
 
-    assert response.user_id == "new-user"
-    generate_key_helper.assert_awaited_once()
-    assert generate_key_helper.call_args.kwargs["metadata"] == {"disable_global_guardrails": True}
+    if allowed:
+        response: Final = await new_user(data=request, user_api_key_dict=caller)
+        assert response.user_id == "new-user"
+        generate_key_helper.assert_awaited_once()
+        assert generate_key_helper.call_args.kwargs["metadata"] == {"disable_global_guardrails": True}
+    else:
+        with pytest.raises(ProxyException) as exc_info:
+            await new_user(data=request, user_api_key_dict=caller)
+        assert str(exc_info.value.code) == "403"
+        assert "disable_global_guardrails" in str(exc_info.value.message)
+        generate_key_helper.assert_not_awaited()
 
 
 def test_build_user_info_response_strips_team_callback_config_and_keeps_other_metadata() -> None:

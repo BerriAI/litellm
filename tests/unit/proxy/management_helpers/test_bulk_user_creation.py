@@ -696,12 +696,22 @@ async def test_only_proxy_admin_opts_a_created_key_out_of_default_guardrails() -
 
 
 @pytest.mark.asyncio
-async def test_bulk_create_keeps_accepting_the_disable_flag_from_an_org_admin() -> None:
+async def test_only_proxy_admin_disables_global_guardrails_on_bulk_created_key() -> None:
+    metadata: Final = {"disable_global_guardrails": True}
     generate_key: Final = AsyncMock(return_value={"token": "test-u1-token"})
-    row: Final = {"user_id": "u1", "auto_create_key": True, "metadata": {"disable_global_guardrails": True}}
+    rows: Final = [
+        {"user_id": "u1", "auto_create_key": True, "metadata": metadata},
+        {"user_id": "u2", "auto_create_key": False, "metadata": metadata},
+    ]
 
-    response: Final = await _run(_FakePrisma(), [row], caller=ORG_ADMIN, generate_key=generate_key)
+    response: Final = await _run(_FakePrisma(), rows, caller=ORG_ADMIN, generate_key=generate_key)
 
-    assert [r.key for r in response.data] == ["test-u1-token"]
+    assert [r.success for r in response.data] == [False, True]
+    assert "Only proxy admins can set `disable_global_guardrails` on a key." in (response.data[0].error or "")
+    assert generate_key.await_count == 0
+
+    admin_response: Final = await _run(_FakePrisma(), rows[:1], caller=ADMIN, generate_key=generate_key)
+
+    assert [r.key for r in admin_response.data] == ["test-u1-token"]
 
 
