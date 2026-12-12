@@ -15,6 +15,7 @@ import {
   formatCompact,
   formatCompactUsd,
   formatMetricValue,
+  rankValue,
   seriesBy,
   type UsageMetric,
 } from "./overviewData";
@@ -180,14 +181,13 @@ export default function TopAgents({
   const { t, i18n } = useTranslation();
   const [metric, setMetric] = useState<UsageMetric>("tokens");
   const allAgents = useMemo(() => topAgents(rows ?? []), [rows]);
-  const agents = useMemo(
-    () =>
-      [
-        ...allAgents.filter((agent) => agent.kind === "agent"),
-        ...allAgents.filter((agent) => agent.kind === "sdk"),
-      ].slice(0, ROWS),
-    [allAgents],
-  );
+  const agents = useMemo(() => {
+    const ranked = [...allAgents].sort((a, b) => rankValue(b, metric) - rankValue(a, metric));
+    return [
+      ...ranked.filter((agent) => agent.kind === "agent"),
+      ...ranked.filter((agent) => agent.kind === "sdk"),
+    ].slice(0, ROWS);
+  }, [allAgents, metric]);
   const otherLabel = t("usage.overview.otherSeries");
   const series = useMemo(
     () => seriesBy(agentDailyData(daily), "models", metric, { top: CHART_SERIES, otherLabel, language: i18n.language }),
