@@ -37,7 +37,7 @@ from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, SEMANTIC_CACHE_POLICY_KEY
-from litellm.exceptions import MissingResponsesMessageRoleError, UnknownPreviousResponseError
+from litellm.exceptions import MissingResponsesMessageRoleError, Timeout, UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
@@ -77,8 +77,12 @@ from litellm.litellm_core_utils.routing_groups import validate_routing_strategy
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.litellm_core_utils.total_deadline import (
     TotalTimeoutNotApplicable,
+    async_total_deadline,
     current_total_deadline,
     enforce_total_timeout_scope,
+    sync_total_timeout_keyword,
+    under_total_deadline,
+    within_total_timeout,
 )
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.deployment_health import DeploymentHealthStore
@@ -298,6 +302,7 @@ from litellm.router_utils.kubernetes_pod_discovery import (
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     cache_read_tokens,
+    io_token_refund_failure,
     release_io_token_reservation,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
@@ -545,6 +550,7 @@ _DELETABLE_ATTRIBUTES: Final = frozenset({"model_group_alias", "num_retries", "s
 # Calls whose pick least-busy does not hold (`picks_reserve(False)`): a batch cancel makes no
 # call that logs a start.
 _UNRESERVED_OPS: Final = frozenset({"acancel_batch"})
+_TOTAL_TIMEOUT_SYNC_ENDPOINTS: Final = frozenset({"completion", "responses"})
 _IN_PASS_THROUGH_CALL: Final[ContextVar[bool]] = ContextVar("router_in_pass_through_call", default=False)
 
 
@@ -3200,7 +3206,8 @@ class RustCore(
             caller_key_origin=caller_key_origin,
         )
         try:
-            return await self._run_steps(driver, call)
+            with under_total_deadline(async_total_deadline()):
+                return await self._run_steps(driver, call)
         except BaseException:
             driver.clear_errors()
             driver.close_route_phase()
@@ -3251,10 +3258,16 @@ class RustCore(
     ) -> object:
         # The sync routed calls pick with `picks_reserve(True)` inside `owning_picks`.
         with (
-            request_parent_otel_span(get_parent_otel_span_from_kwargs(request)),
-            owning_picks(self._selectors.reservations, call_id_of(CALL_IDENTITY.validate_python(request))),
+            under_total_deadline(None),
+            (
+                sync_total_timeout_keyword(request, self._resolved.default_litellm_params, self._host.monotonic)
+                if plan.endpoint in _TOTAL_TIMEOUT_SYNC_ENDPOINTS
+                else contextlib.nullcontext(request)
+            ) as routed,
+            request_parent_otel_span(get_parent_otel_span_from_kwargs(routed)),
+            owning_picks(self._selectors.reservations, call_id_of(CALL_IDENTITY.validate_python(routed))),
         ):
-            call, prepared = self._start(plan, request, overrides)
+            call, prepared = self._start(plan, routed, overrides)
             with picks_reserve(plan.endpoint not in _UNRESERVED_OPS):
                 driver, step = self._run_sync(plan, call, prepared, fresh=True)
             if step["kind"] == "failed":
@@ -3300,8 +3313,12 @@ class RustCore(
                 driver.log_outcomes_sync()
             match step["kind"]:
                 case "attempt":
-                    outcome = driver.attempt_sync(step)
+                    if isinstance(attempted := driver.attempt_sync(step), BaseException):
+                        raise attempted
+                    outcome = attempted
                 case "sleep":
+                    if _outlasts_total_timeout(_sleep_seconds(step)):
+                        raise _total_timeout_error(driver)
                     self._host.sleep_sync(_sleep_seconds(step))
                     outcome = None
                 case "allow_fallback":
@@ -4231,10 +4248,36 @@ def _origin_level(origin: Mapping[str, object]) -> int:
 def _error_outlasting_total_timeout(driver: "_Driver", seconds: float) -> BaseException | None:
     """The error a retry would have answered when its backoff outlasts the request's total_timeout: the
     call ends with it now, rather than with a timeout after waiting out the rest of the budget."""
+    return driver.last_error if _outlasts_total_timeout(seconds) else None
+
+
+def _outlasts_total_timeout(seconds: float) -> bool:
     deadline: Final = current_total_deadline()
-    if deadline is None or deadline.allows_wait(seconds):
-        return None
-    return driver.last_error
+    return deadline is not None and not deadline.allows_wait(seconds)
+
+
+def _total_timeout_error(driver: "_Driver") -> BaseException:
+    if driver.last_error is not None:
+        return driver.last_error
+    if driver.stream_failure is not None:
+        return driver.stream_failure
+    model: Final = driver.requested_model
+    return Timeout(
+        "the request used up its total_timeout before its first attempt",
+        model if isinstance(model, str) else None,
+        None,
+    )
+
+
+def _total_timeout_spent() -> bool:
+    deadline: Final = current_total_deadline()
+    return deadline is not None and deadline.remaining() == 0
+
+
+def _cut_off_by_total_timeout(error: BaseException) -> bool:
+    """A sync attempt waits on its provider no longer than its total_timeout has left, so a timeout once that time is
+    gone is the caller's budget running out, never the deployment's failure, as the proxy cancels that attempt."""
+    return isinstance(error, Timeout) and _total_timeout_spent()
 
 
 def _sleep_seconds(step: Mapping[str, object]) -> float:
@@ -4814,6 +4857,7 @@ class _Driver:
             (stream_failure,) if stream_failure else ()
         )
         self._first_base_attempt_error: BaseException | None = stream_failure[1] if stream_failure else None
+        self._stream_failure: Final = stream_failure[1] if stream_failure else None
         self._ending_error: BaseException | None = None
         self._answer_without_an_image: BaseException | None = None
         self._attempt_errors: Final[dict[tuple[int, str], BaseException]] = {}  # mutable-ok: filled as the call runs
@@ -5461,6 +5505,14 @@ class _Driver:
         return self._last_error
 
     @property
+    def stream_failure(self) -> BaseException | None:
+        return self._stream_failure
+
+    @property
+    def requested_model(self) -> object:
+        return self._request.get("model")
+
+    @property
     def raises_stream_origin(self) -> bool:
         return self._raises_stream_origin
 
@@ -5496,6 +5548,7 @@ class _Driver:
             pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),
             caller_key_origin=self._caller_key_origin,
+            total_deadline=current_total_deadline(),
         )
 
     def _is_create_that_may_already_exist(self, error: BaseException) -> bool:
@@ -6044,7 +6097,11 @@ class _Driver:
                 sent=stream.request,
             )
 
-    def attempt_sync(self, step: Mapping[str, object]) -> Mapping[str, object]:
+    def _given_up_to_total_timeout(self, call: AttemptCall) -> BaseException:
+        self._core._endpoints.counters.retract_start(self._plan, call)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        return _total_timeout_error(self)
+
+    def attempt_sync(self, step: Mapping[str, object]) -> Mapping[str, object] | BaseException:
         resolved, lease = self._resolve_pods_sync(step, RoutedAttempt().attempt_id)
         try:
             return self._routed_attempt_sync(resolved, lease)
@@ -6052,7 +6109,9 @@ class _Driver:
             if lease is not None and not lease.transferred:
                 lease.close()
 
-    def _routed_attempt_sync(self, step: Mapping[str, object], lease: PodAttemptLease | None) -> Mapping[str, object]:
+    def _routed_attempt_sync(
+        self, step: Mapping[str, object], lease: PodAttemptLease | None
+    ) -> Mapping[str, object] | BaseException:
         deployment: Mapping[str, object] = as_str_mapping(step.get("deployment")) or {}  # rebind-ok: see attempt
         # A guardrail configuration error is terminal and never a provider attempt failure.
         _validate_deployment_guardrails(deployment)
@@ -6068,15 +6127,21 @@ class _Driver:
             if call.refused is not None:
                 log_refused_call_sync(call, call.refused)
                 raise call.refused
+            if _total_timeout_spent():
+                return self._given_up_to_total_timeout(call)
             try:
                 self._core._endpoints.sync_pre_call_checks(self._plan, deployment, self._request)  # pyright: ignore[reportPrivateUsage]  # see above
             except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
                 # The sync path records no outcome for a refused pre-call check: no cooldown.
                 return {**self._failed(step, deployment, call, refused), "recorded": True}
+            bounded: Final = within_total_timeout(call.kwargs)
+            if bounded is None:
+                io_token_refund_failure(self._core._usage, call.kwargs)  # pyright: ignore[reportPrivateUsage]  # see above
+                return self._given_up_to_total_timeout(call)
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
-            answered: Final = self._core._host.invoke(call.host_op)(**call.kwargs)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
+            answered: Final = self._core._host.invoke(call.host_op)(**bounded)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
             if inspect.isawaitable(answered):
@@ -6101,7 +6166,11 @@ class _Driver:
         except Exception as error:  # noqa: BLE001  # see attempt
             self.discard_pending_pod_stream_sync()
             failed: Final = self._failed(step, deployment, call, error)
-            return {**failed, "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call)}
+            return {
+                **failed,
+                "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call),
+                **({"outside_deployment": True} if _cut_off_by_total_timeout(error) else {}),
+            }
         return self._succeeded(call, response, "", stream)
 
     async def select(self, step: Mapping[str, object]) -> object:

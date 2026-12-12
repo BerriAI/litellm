@@ -5,6 +5,7 @@ Backoff values carry litellm's random jitter (up to ``JITTER`` seconds), so slee
 inside ``[base, base + JITTER)`` rather than exactly.
 """
 
+import asyncio
 from collections.abc import Callable, Mapping
 from typing import Final
 
@@ -14,12 +15,14 @@ import pytest
 import litellm
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, INITIAL_RETRY_DELAY, JITTER
 from litellm.exceptions import UnresolvablePreviousResponseError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutNotApplicable, total_deadline
 from litellm.responses.litellm_completion_transformation.transformation import _redacted_history_error
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import ChangeSet
 from litellm.router_core import RouterCore
-from litellm.types.router import AllowedFailsPolicy, RetryPolicy
+from litellm.types.router import AllowedFailsPolicy, CustomRoutingStrategyBase, RetryPolicy
+from tests.unit.test_router.core.retries_health_helpers import attempt_sync
 from tests.unit.test_router.core.scripted_host import (
     Call,
     ScriptedHost,
@@ -508,6 +511,291 @@ async def test_a_streaming_attempt_under_a_header_total_timeout_runs_unbounded(
 
     assert isinstance(failure, litellm.RateLimitError)
     assert len(host.calls_to("acompletion")) == 4
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "expected_calls"),
+    [
+        ({"total_timeout": 5}, 1),
+        ({"total_timeout": 100}, 4),
+        ({"total_timeout": None}, 4),
+        ({"total_timeout": 5, "stream": True}, 4),
+    ],
+    ids=["first_backoff_outlasts_the_budget", "every_backoff_fits_the_budget", "none_is_unbounded", "a_stream_is_unbounded"],
+)
+def test_a_sync_retry_runs_only_while_its_backoff_fits_the_total_timeout_keyword_which_is_never_sent(
+    make_core: MakeCore, host: ScriptedHost, request_fields: Mapping[str, object], expected_calls: int
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3)
+    host.answer("openai/a", lambda **_: rate_limited(retry_after="6"))
+
+    failure: Final = attempt_sync(core, **request_fields)
+
+    assert isinstance(failure, litellm.RateLimitError)
+    calls: Final = host.calls_to("completion")
+    assert len(calls) == expected_calls
+    assert [call for call in calls if "total_timeout" in call.kwargs] == []
+
+
+@pytest.mark.parametrize("total_timeout", [None, 5])
+def test_a_sync_call_that_answers_under_a_total_timeout_keyword_returns_the_answer_without_sending_it(
+    make_core: MakeCore, host: ScriptedHost, total_timeout: float | None
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")])
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+
+    response: Final = attempt_sync(core, total_timeout=total_timeout)
+
+    assert isinstance(response, litellm.ModelResponse)
+    assert [call for call in host.calls_to("completion") if "total_timeout" in call.kwargs] == []
+
+
+@pytest.mark.parametrize("total_timeout", [0, -1, "ten", float("inf")])
+def test_a_sync_call_given_an_invalid_total_timeout_keyword_is_refused_before_the_provider_is_called(
+    make_core: MakeCore, host: ScriptedHost, total_timeout: object
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3)
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+
+    refused: Final = attempt_sync(core, total_timeout=total_timeout)
+
+    assert isinstance(refused, litellm.BadRequestError)
+    assert "total_timeout" in str(refused)
+    assert host.calls_to("completion") == []
+
+
+class _SlowSetup(CustomLogger):
+    def __init__(self, host: ScriptedHost) -> None:
+        super().__init__()
+        self._host: Final = host
+
+    def pre_call_check(self, deployment: dict[str, object]) -> dict[str, object] | None:
+        self._host.sleep_sync(10)
+        return None
+
+
+def test_a_sync_call_whose_total_timeout_runs_out_while_its_first_attempt_is_set_up_times_out_without_calling_the_provider(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.lists["callbacks"].append(_SlowSetup(host))
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3)
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+
+    outcome: Final = attempt_sync(core, total_timeout=5)
+
+    assert isinstance(outcome, litellm.Timeout)
+    assert "total_timeout" in str(outcome)
+    assert host.calls_to("completion") == []
+
+
+def test_a_sync_call_whose_total_timeout_runs_out_after_its_token_reservation_hands_the_tokens_back(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "a", otpm=150)], optional_pre_call_checks=["enforce_model_rate_limits"]
+    )
+    host.lists["callbacks"].append(_SlowSetup(host))
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+
+    timed_out: Final = attempt_sync(core, max_tokens=100, total_timeout=5)
+    answered: Final = attempt_sync(core, max_tokens=100)
+
+    assert isinstance(timed_out, litellm.Timeout)
+    assert isinstance(answered, litellm.ModelResponse)
+
+
+class _SlowPick(CustomRoutingStrategyBase):
+    def __init__(self, host: ScriptedHost, picked: Mapping[str, object]) -> None:
+        self._host: Final = host
+        self._picked: Final = picked
+
+    async def async_get_available_deployment(self, *args: object, **kwargs: object) -> Mapping[str, object]:  # kwargs-ok: any pick
+        return self._picked
+
+    def get_available_deployment(self, *args: object, **kwargs: object) -> Mapping[str, object]:  # kwargs-ok: any pick
+        self._host.sleep_sync(10)
+        return self._picked
+
+
+def test_sync_calls_whose_total_timeout_runs_out_before_their_attempt_leave_the_deployment_rpm_unused(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    picked: Final = deployment("g", "a", rpm=2)
+    core: Final = make_core(model_list=[picked], optional_pre_call_checks=["enforce_model_rate_limits"])
+    core.register_plugin(_SlowPick(host, picked))
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+
+    timed_out: Final = [attempt_sync(core, total_timeout=5) for _ in range(2)]
+    answered: Final = attempt_sync(core)
+
+    assert [type(outcome) for outcome in timed_out] == [litellm.Timeout, litellm.Timeout]
+    assert isinstance(answered, litellm.ModelResponse)
+
+
+@pytest.mark.parametrize(
+    "slow_down",
+    [
+        lambda core, host, picked: core.register_plugin(_SlowPick(host, picked)),
+        lambda core, host, picked: host.lists["callbacks"].append(_SlowSetup(host)),
+    ],
+    ids=["pick", "pre_call_check"],
+)
+def test_a_sync_responses_call_whose_total_timeout_runs_out_before_its_attempt_counts_no_call(
+    make_core: MakeCore, host: ScriptedHost, slow_down: Callable[[RouterCore, ScriptedHost, Mapping[str, object]], None]
+) -> None:
+    picked: Final = deployment("g", "a")
+    core: Final = make_core(model_list=[picked])
+    slow_down(core, host, picked)
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+
+    with pytest.raises(litellm.Timeout):
+        core.responses(model="g", input="hi", total_timeout=5)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    assert host.calls_to("responses") == []
+    assert sum(core.total_calls.values()) == 0  # pyright: ignore[reportAttributeAccessIssue]  # a public counter
+
+
+def test_a_router_call_made_from_inside_a_sync_call_whose_total_timeout_ran_out_still_reaches_its_provider(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("judge", "b")])
+
+    def answer_then_judge(**_: object) -> litellm.ModelResponse:
+        host.sleep_sync(10)
+        _ = attempt_sync(core, model="judge")
+        return litellm.ModelResponse()
+
+    host.answer("openai/a", answer_then_judge)
+
+    answered: Final = attempt_sync(core, total_timeout=5)
+
+    assert isinstance(answered, litellm.ModelResponse)
+    assert [call.model for call in host.calls_to("completion")] == ["openai/a", "openai/b"]
+
+
+@pytest.mark.parametrize("judge_request", [{}, {"stream": True}], ids=["completion", "stream"])
+def test_an_async_router_call_made_from_inside_a_sync_call_whose_total_timeout_ran_out_runs_unbounded(
+    make_core: MakeCore, host: ScriptedHost, judge_request: Mapping[str, object]
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("judge", "b")], num_retries=3)
+
+    def answer_then_judge(**_: object) -> litellm.ModelResponse:
+        host.sleep_sync(10)
+        _ = asyncio.run(attempt(core, model="judge", **judge_request))
+        return litellm.ModelResponse()
+
+    host.answer("openai/a", answer_then_judge)
+    host.answer("openai/b", lambda **_: rate_limited(retry_after="6"))
+
+    answered: Final = attempt_sync(core, total_timeout=5)
+
+    assert isinstance(answered, litellm.ModelResponse)
+    assert len(host.calls_to("acompletion")) == 4
+
+
+def test_a_sync_call_the_router_streams_by_default_runs_unbounded_under_a_total_timeout_keyword(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3, default_litellm_params={"stream": True})
+    host.answer("openai/a", lambda **_: rate_limited(retry_after="6"))
+
+    failure: Final = attempt_sync(core, total_timeout=5)
+
+    assert isinstance(failure, litellm.RateLimitError)
+    assert len(host.calls_to("completion")) == 4
+
+
+@pytest.mark.parametrize(("budget", "attempts"), [(5, 1), (100, 4)])
+def test_a_sync_attempt_to_a_deployment_that_streams_by_its_own_params_keeps_its_timeout_but_retries_only_in_budget(
+    make_core: MakeCore, host: ScriptedHost, budget: float, attempts: int
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a", stream=True, timeout=600)], num_retries=3)
+    host.answer("openai/a", lambda **_: rate_limited(retry_after="6"))
+
+    failure: Final = attempt_sync(core, total_timeout=budget)
+
+    assert isinstance(failure, litellm.RateLimitError)
+    assert [sent.kwargs["timeout"] for sent in host.calls_to("completion")] == [600] * attempts
+
+
+@pytest.mark.parametrize(
+    ("op", "call", "expected_calls", "keyword_sent"),
+    [
+        ("responses", lambda core: core.responses(model="g", input="hi", total_timeout=5), 1, False),
+        ("embedding", lambda core: core.embedding(model="g", input=["a"], total_timeout=5), 4, True),
+    ],
+    ids=["responses_is_bounded_like_the_proxy_route", "embedding_leaves_the_keyword_alone_like_the_proxy_route"],
+)
+def test_a_sync_endpoint_acts_on_a_total_timeout_keyword_only_where_the_proxy_accepts_one(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    op: str,
+    call: Callable[[RouterCore], object],
+    expected_calls: int,
+    keyword_sent: bool,
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3)
+    host.answer("openai/a", lambda **_: rate_limited(retry_after="6"))
+
+    with pytest.raises(litellm.RateLimitError):
+        call(core)
+
+    calls: Final = host.calls_to(op)
+    assert len(calls) == expected_calls
+    assert [("total_timeout" in sent.kwargs) for sent in calls] == [keyword_sent] * expected_calls
+
+
+@pytest.mark.parametrize("configured", [30, 3, None])
+def test_each_sync_attempt_waits_on_its_provider_no_longer_than_the_total_timeout_has_left(
+    make_core: MakeCore, host: ScriptedHost, configured: float | None
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")], num_retries=3)
+    host.answer("openai/a", lambda **_: rate_limited(retry_after="6"))
+
+    _ = attempt_sync(core, timeout=configured, total_timeout=20)
+
+    calls: Final = host.calls_to("completion")
+    left: Final = [20 - sum(host.sleeps[:turn]) for turn in range(len(calls))]
+    limits: Final = [seconds if configured is None else min(configured, seconds) for seconds in left]
+    assert len(calls) >= 2
+    assert all(limit <= sent.kwargs["timeout"] < limit + 1 for sent, limit in zip(calls, limits, strict=True))
+
+
+def test_a_sync_attempt_keeps_an_httpx_timeout_under_a_total_timeout_keyword(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a")])
+    host.answer("openai/a", lambda **_: litellm.ModelResponse())
+    configured: Final = httpx.Timeout(30, connect=5)
+
+    _ = attempt_sync(core, timeout=configured, total_timeout=20)
+
+    assert [sent.kwargs["timeout"] for sent in host.calls_to("completion")] == [configured]
+
+
+def _fails_after(host: ScriptedHost, seconds: float, error: ErrorBuilder) -> Callable[..., Exception]:
+    def answer(**_: object) -> Exception:
+        host.sleep_sync(seconds)
+        return error()
+
+    return answer
+
+
+@pytest.mark.parametrize(
+    ("total_timeout", "error", "cools_down"),
+    [(5, timeout, False), (30, timeout, True), (None, timeout, True), (5, server_error, True)],
+    ids=["the_budget_ran_out", "the_budget_had_time_left", "no_budget", "a_server_error_once_the_budget_ran_out"],
+)
+def test_a_sync_attempt_that_times_out_only_once_its_total_timeout_ran_out_never_cools_the_deployment_down(
+    make_core: MakeCore, host: ScriptedHost, total_timeout: float | None, error: ErrorBuilder, cools_down: bool
+) -> None:
+    core: Final = make_core(model_list=two_deployments(), num_retries=0, allowed_fails=0)
+    host.answer("*", _fails_after(host, 10, error))
+
+    outcome: Final = attempt_sync(core, total_timeout=total_timeout)
+
+    assert type(outcome) is type(error())
+    assert set(cooled_down(core, ["a", "b"])) == (set(host.deployments_called("completion")) if cools_down else set())
 
 
 @pytest.mark.asyncio

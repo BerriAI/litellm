@@ -88,6 +88,7 @@ from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hid
 from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, StreamCompleted, StreamEnd, StreamFailed
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import chunk_has_reported_usage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.litellm_core_utils.total_deadline import TotalDeadline, under_total_deadline
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.custom_httpx.stream_close import (
@@ -175,6 +176,8 @@ class StreamAttempt:
     counted_cached_tokens: int = 0
     # The provider the walk that opened this stream first sent the caller's key to, for a recovery walk to keep.
     caller_key_origin: str | None = None
+    # The sync call's total_timeout, which still decides whether a fallback starts after the call has returned.
+    total_deadline: TotalDeadline | None = None
     outcome_reported: bool = False
     # The background recording of the stream's failure, which a same-group retry waits for so it
     # picks with the failed deployment already cooled down.
@@ -244,11 +247,15 @@ class StreamAttempt:
             caller_key_origin=self.caller_key_origin,
         )
 
+    def total_timeout_spent(self) -> bool:
+        return self.total_deadline is not None and self.total_deadline.remaining() == 0
+
     def fallback_sync(self, trigger: BaseException) -> object:
         self.close_pod_lease()
-        return self.core.recover_stream_sync(
-            "fallback", self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
-        )
+        with under_total_deadline(self.total_deadline):
+            return self.core.recover_stream_sync(
+                "fallback", self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
+            )
 
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
@@ -1466,6 +1473,7 @@ def wrap_chat_stream_sync(
             ):
                 _raise_original_mid_stream_error(e)
             trigger: Final = _fallback_trigger(e, (litellm_exceptions.ContextWindowExceededError,))
+            skipped_for_total_timeout: Final = attempt.total_timeout_spent()
             try:
                 close_model_response()
                 fallback_response = attempt.fallback_sync(trigger)  # rebind-ok: rebound as the stream advances
@@ -1488,7 +1496,8 @@ def wrap_chat_stream_sync(
                 else:
                     yield None
             except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
-                verbose_router_logger.error("Fallback also failed: %s", fallback_error)
+                if not skipped_for_total_timeout:
+                    verbose_router_logger.error("Fallback also failed: %s", fallback_error)
                 _raise_fallback_failure(fallback_error)
         finally:
             close_model_response()

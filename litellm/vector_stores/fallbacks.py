@@ -21,7 +21,7 @@ from litellm._logging import verbose_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.litellm_core_utils.total_deadline import current_total_deadline
+from litellm.litellm_core_utils.total_deadline import async_total_deadline
 
 FALLBACK_PLAN_KWARG: Final = "_vector_store_fallback_plan"
 SERVED_BY_HEADER: Final = "x-litellm-vector-store-id"
@@ -250,7 +250,7 @@ async def _next(
     clock: Callable[[], float],
     sent_fallbacks: int,
 ) -> Attempt[_Value]:
-    deadline: Final = current_total_deadline()
+    deadline: Final = async_total_deadline()
     if deadline is not None and not deadline.allows_wait(0):
         return Failed(
             remaining[0],
