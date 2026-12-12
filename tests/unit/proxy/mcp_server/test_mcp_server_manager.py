@@ -25,9 +25,6 @@ from fastapi import HTTPException
 from mcp import ClientSession, MCPError, ReadResourceResult, Resource
 from mcp.server.context import ServerRequestContext
 from mcp.types import (
-    CallToolRequestParams as MCPCallToolRequestParams,
-)
-from mcp.types import (
     INVALID_PARAMS,
     URL_ELICITATION_REQUIRED,
     CallToolResult,
@@ -41,6 +38,9 @@ from mcp.types import (
     ResourceTemplate,
     TextContent,
     TextResourceContents,
+)
+from mcp.types import (
+    CallToolRequestParams as MCPCallToolRequestParams,
 )
 from mcp.types import Tool as MCPTool
 from pydantic import AnyUrl, TypeAdapter
@@ -71,6 +71,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth import auth_checks
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server import discoverable_endpoints
+from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server
 from litellm.proxy.mcp_server.auth_profiles import parse_auth_profiles
 from litellm.proxy.mcp_server.exceptions import (
@@ -116,9 +117,9 @@ from litellm.types.mcp_server.mcp_server_manager import (
 )
 from tests._support.mcp_auth_profiles import (
     MINTED_PROFILE_TOKEN,
+    TICKETS_PROFILES,
     ProfileUpstream,
     RecordingTokenEndpoint,
-    TICKETS_PROFILES,
     TokenRequest,
     caller_granted,
     install_profile_manager,
@@ -19493,6 +19494,7 @@ def _catalog_database(monkeypatch, read_rows, read_revision=None):
     )
     client.writer_db = client.db
     monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
 
 
 @pytest.mark.asyncio
@@ -19505,7 +19507,9 @@ async def test_catalog_pins_one_snapshot_and_next_operation_reads_current_rows(m
         read_rows.return_value = [_catalog_row("updated")]
         async with manager.catalog.operation():
             assert await manager.catalog.resolve("initial") is initial
-            assert tuple((await manager.catalog.list()).values()) == (initial,)
+            listed = await manager.catalog.list()
+            assert set(listed) == {"catalog-server", ARTIFACTS_MCP_ID}
+            assert listed["catalog-server"] is initial
         read_rows.assert_awaited_once()
     async with manager.catalog.operation():
         assert manager.get_mcp_server_by_id("catalog-server").name == "updated"
@@ -19526,7 +19530,7 @@ async def test_catalog_database_failure_keeps_registry_but_rejects_operation(mon
             pytest.fail("An unverified database snapshot must not execute")
     assert exc.value.status_code == 503
     assert exc.value.detail == "MCP server configuration could not be refreshed"
-    assert manager.registry == dict(snapshot)
+    assert manager.registry == {"catalog-server": snapshot["catalog-server"]}
     assert manager.catalog.current() is None
 
 
@@ -19561,7 +19565,7 @@ async def test_catalog_coalesces_waiters_only_behind_a_read_started_after_their_
     results = await asyncio.gather(first, *followers, return_exceptions=True)
     if failed:
         assert all(isinstance(result, HTTPException) and result.status_code == 503 for result in results)
-        assert manager.registry == dict(previous)
+        assert manager.registry == {"catalog-server": previous["catalog-server"]}
     else:
         assert results[0]["catalog-server"].name == "initial"
         assert all(result["catalog-server"].name == "updated" for result in results[1:])
@@ -19664,7 +19668,7 @@ async def test_catalog_cancellation_releases_refresh_lock(monkeypatch):
     read_rows.side_effect = None
     read_rows.return_value = [_catalog_row()]
     snapshot = await asyncio.wait_for(manager.catalog.list(), timeout=1)
-    assert tuple(snapshot) == ("catalog-server",)
+    assert set(snapshot) == {"catalog-server", ARTIFACTS_MCP_ID}
     assert manager.catalog.current() is None
 
 
@@ -19716,7 +19720,8 @@ async def test_catalog_delete_drops_derived_tool_mapping(monkeypatch):
     await manager.catalog.list()
     manager.tool_name_to_mcp_server_name_mapping = {"initial-echo": "initial"}
     read_rows.return_value = []
-    assert not await manager.catalog.list()
+    assert set(await manager.catalog.list()) == {ARTIFACTS_MCP_ID}
+    assert "initial-echo" not in manager.tool_name_to_mcp_server_name_mapping
 
 
 @pytest.mark.asyncio

@@ -74,10 +74,13 @@ from litellm.proxy.discovery_endpoints.skill_hub_mutations import (
 )
 from litellm.proxy.discovery_endpoints.skill_import import (
     MAX_IMPORT_BYTES,
+    GitHubSkillSource,
     SkillImportError,
-    fetch_skill_source,
-    parse_skill_source,
-    select_imported_skill,
+    canonical_import_source,
+    import_skill_archive_with_source,
+    parse_skill_sources,
+    read_import_source,
+    resolve_refresh_sources,
 )
 from litellm.proxy.discovery_endpoints.skill_scanning import require_scanner, run_scan, running_scan
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
@@ -89,6 +92,7 @@ from litellm.types.proxy.claude_code_endpoints import (
 from litellm.types.proxy.discovery_endpoints.agent_skills_endpoints import AgentSkillsIndexEntry
 from litellm.types.proxy.skill_hub import (
     ImportSkillRequest,
+    RefreshSkillRequest,
     SkillHubAgentSkill,
     SkillHubList,
     SkillHubMetadata,
@@ -103,6 +107,7 @@ from litellm.types.proxy.skill_hub import (
     SkillHubUpload,
     SkillHubVersion,
     SkillHubVersions,
+    SkillImportSource,
     SkillSortField,
 )
 from litellm.types.proxy.skill_scanning import SkillScanReport
@@ -163,6 +168,9 @@ def _skill_response(request: Request, plugin: PluginListItem, download_count: in
         security_scan_passed=plugin.security_scan_passed,
         visibility="public" if plugin.enabled else "private",
         source=_portable_source(request, plugin.name) if portable else plugin.source,
+        import_source=(
+            SkillImportSource.model_validate(plugin.import_source) if portable and plugin.import_source else None
+        ),
         download_url=(
             _download_url(request, plugin.name) if portable else plugin.source.get("url") if local_archive else None
         ),
@@ -266,6 +274,7 @@ async def get_skill(
 def skill_metadata_response(request: Request, metadata: PluginArchiveMetadata) -> SkillHubSkill:
     manifest: Final = MANIFEST_FIELDS.validate_json(metadata.manifest_json or "{}")
     review: Final = read_plugin_review(manifest)
+    import_source: Final = read_import_source(manifest)
     return _skill_response(
         request,
         PluginListItem.model_validate(
@@ -276,6 +285,7 @@ def skill_metadata_response(request: Request, metadata: PluginArchiveMetadata) -
                 "version": metadata.version,
                 "source": dict(metadata.source),
                 "has_agent_skill_metadata": metadata.has_agent_skill_metadata,
+                "import_source": import_source.model_dump(exclude_none=True) if import_source is not None else None,
                 "enabled": metadata.enabled,
                 "created_at": metadata.created_at.isoformat() if metadata.created_at is not None else None,
                 "created_by": metadata.created_by,
@@ -503,7 +513,7 @@ async def import_skill(
     caller: Annotated[UserAPIKeyAuth, Depends(archive_writer)],
     client: Annotated[httpx.AsyncClient, Depends(import_http_client)],
 ) -> SkillHubMutationResponse:
-    """Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot."""
+    """Register a source reference, or import a GitHub, GitLab, skills.sh, or self-hosted Git URL as a cached copy."""
     if isinstance(body, SkillHubRegistration):
         return await _register_reference(
             request,
@@ -513,20 +523,93 @@ async def import_skill(
             RegisterPluginRequest.model_validate(body.model_dump()),
         )
     store: Final = _require_store(uploads)
-    archive: Final = await import_archive(body, client)
-    return await _publish(request, store, submissions, caller, archive, body.version, body.url, body.metadata)
+    archive, parsed_source = await _import_archive_with_source(body, client)
+    selected_skill: Final = (
+        body.skill
+        if body.skill is not None
+        else None
+        if parsed_source.path is not None or parsed_source.skill is not None
+        else archive.declared_name
+    )
+    canonical: Final = canonical_import_source(parsed_source)
+    import_source: Final = (
+        canonical.model_copy(update={"skill": selected_skill})
+        if selected_skill is not None and canonical.skill is None
+        else canonical
+    )
+    return await _publish(
+        request, store, submissions, caller, archive, body.version, body.url, body.metadata, import_source
+    )
+
+
+@router.post("/{name}/refresh", response_model=SkillHubMutationResponse)
+async def refresh_skill(
+    request: Request,
+    name: str,
+    uploads: PluginUploadRepositoryDep,
+    submissions: SkillSubmissionRepositoryDep,
+    caller: Annotated[UserAPIKeyAuth, Depends(archive_writer)],
+    client: Annotated[httpx.AsyncClient, Depends(import_http_client)],
+    body: RefreshSkillRequest | None = None,
+) -> SkillHubMutationResponse:
+    """Re-fetch a cached skill from its stored remote Git source and publish a new version when changed."""
+    request_body: Final = body or RefreshSkillRequest()
+    existing: Final = await write_target(name, True, uploads, caller, request_body.expected_updated_at)
+    if isinstance(existing, SkillMutationError):
+        raise HTTPException(existing.status, existing.message)
+    if existing is None:
+        raise HTTPException(404, "Skill not found")
+    stored_source: Final = (
+        read_import_source(existing.manifest) if has_agent_skill_metadata(existing.manifest) else None
+    )
+    if stored_source is None:
+        raise HTTPException(409, "This skill was not imported from a remote Git source and cannot be refreshed")
+    resolved: Final = resolve_refresh_sources(stored_source, request_body.ref, request_body.git_host)
+    if isinstance(resolved, SkillImportError):
+        raise HTTPException(resolved.status, resolved.message)
+    parsed_sources, updated_source = resolved
+    imported: Final = await import_skill_archive_with_source(parsed_sources, client, request_body.access_token)
+    if isinstance(imported, SkillImportError):
+        raise HTTPException(imported.status, imported.message)
+    archive, matched_source = imported
+    persisted_source: Final = (
+        canonical_import_source(matched_source)
+        if updated_source.url != stored_source.url or len(parsed_sources) > 1
+        else updated_source
+    )
+    declared: Final = SkillHubAgentSkill.model_validate(existing.manifest["agent_skill"])
+    if archive.declared_name != declared.name:
+        raise HTTPException(422, "Refreshed SKILL.md must declare the existing skill name and a description")
+    if archive.digest == declared.digest and request_body.version is None and persisted_source == stored_source:
+        return await get_skill(request, name, uploads, caller)
+    publication: Final = await _prepare_agent_skill_replacement(
+        request,
+        archive,
+        declared,
+        existing,
+        request_body.version,
+        caller.user_id,
+        persisted_source,
+    )
+    return await _mutate(request, publication, existing, _require_store(uploads), submissions, caller)
+
+
+async def _import_archive_with_source(
+    body: ImportSkillRequest, client: httpx.AsyncClient
+) -> tuple[SkillArchive, GitHubSkillSource]:
+    sources: Final = parse_skill_sources(
+        body.url, skill=body.skill, ref=body.ref, path=body.path, git_host=body.git_host
+    )
+    if isinstance(sources, SkillImportError):
+        raise HTTPException(sources.status, sources.message)
+    result: Final = await import_skill_archive_with_source(sources, client, body.access_token)
+    if isinstance(result, SkillImportError):
+        raise HTTPException(result.status, result.message)
+    return result
 
 
 async def import_archive(body: ImportSkillRequest, client: httpx.AsyncClient) -> SkillArchive:
-    source: Final = parse_skill_source(body.url, skill=body.skill, ref=body.ref, path=body.path)
-    if isinstance(source, SkillImportError):
-        raise HTTPException(source.status, source.message)
-    content: Final = await fetch_skill_source(source, client)
-    if isinstance(content, SkillImportError):
-        raise HTTPException(content.status, content.message)
-    archive: Final = await asyncio.to_thread(select_imported_skill, content, source)
-    if isinstance(archive, SkillImportError):
-        raise HTTPException(archive.status, archive.message)
+    archive, _ = await _import_archive_with_source(body, client)
     return archive
 
 
@@ -593,6 +676,7 @@ async def _publish(
     version: str | None,
     origin: str | None,
     metadata: SkillHubUpload | None = None,
+    import_source: SkillImportSource | None = None,
 ) -> SkillHubMutationResponse:
     existing: Final = await write_target(
         metadata.name if metadata else archive.declared_name or "", False, store, caller
@@ -600,7 +684,13 @@ async def _publish(
     if isinstance(existing, SkillMutationError):
         raise HTTPException(existing.status, existing.message)
     publication: Final = await prepare_skill_publication(
-        request, archive, _creation_version(version, metadata), origin, caller.user_id, metadata
+        request,
+        archive,
+        _creation_version(version, metadata),
+        origin,
+        caller.user_id,
+        metadata,
+        import_source,
     )
     return await _mutate(request, publication, existing, store, submissions, caller)
 
@@ -666,6 +756,44 @@ async def replace_skill_archive(
     return await _mutate(request, publication, existing, _require_store(uploads), submissions, caller)
 
 
+async def _prepare_agent_skill_replacement(
+    request: Request,
+    archive: SkillArchive,
+    declared: SkillHubAgentSkill | None,
+    existing: PluginSnapshot | SkillProposal,
+    version: str | None,
+    created_by: str | None,
+    import_source: SkillImportSource | None = None,
+) -> PluginPublication:
+    metadata: Final = SkillHubUpload.model_validate(
+        {
+            "name": existing.name,
+            "version": version,
+            **(
+                {"description": existing.description}
+                if declared is None or existing.description != declared.description
+                else {}
+            ),
+        }
+    )
+    prepared: Final = await prepare_skill_publication(
+        request,
+        archive,
+        version,
+        import_source.url if import_source is not None else None,
+        created_by,
+        metadata,
+        import_source,
+    )
+    return replace(
+        prepared,
+        manifest={
+            **{key: value for key, value in existing.manifest.items() if key != "description"},
+            **prepared.manifest,
+        },
+    )
+
+
 async def prepare_skill_replacement(
     request: Request,
     content: bytes,
@@ -681,22 +809,24 @@ async def prepare_skill_replacement(
     )
     if declared is not None and (archive is None or archive.declared_name != declared.name):
         raise HTTPException(422, "Replacement SKILL.md must declare the existing skill name and a description")
+    if archive is not None:
+        return await _prepare_agent_skill_replacement(
+            request,
+            archive,
+            declared,
+            existing,
+            version,
+            created_by,
+            read_import_source(existing.manifest),
+        )
     metadata: Final = SkillHubUpload.model_validate(
         {
             "name": existing.name,
             "version": version,
-            **(
-                {"description": existing.description}
-                if declared is None or existing.description != declared.description
-                else {}
-            ),
+            "description": existing.description,
         }
     )
-    prepared: Final = (
-        await _prepare_legacy_upload(request, content, metadata, version, created_by)
-        if archive is None
-        else await prepare_skill_publication(request, archive, version, None, created_by, metadata)
-    )
+    prepared: Final = await _prepare_legacy_upload(request, content, metadata, version, created_by)
     return replace(
         prepared,
         manifest={
@@ -709,6 +839,7 @@ async def prepare_skill_replacement(
 def skill_publication_response(
     request: Request, publication: PluginPublication, published: PublishedPlugin
 ) -> SkillHubSkill:
+    import_source: Final = read_import_source(publication.manifest)
     return _skill_response(
         request,
         PluginListItem.model_validate(
@@ -720,6 +851,7 @@ def skill_publication_response(
                 "version": published.version,
                 "enabled": published.enabled,
                 "has_agent_skill_metadata": has_agent_skill_metadata(publication.manifest),
+                "import_source": import_source.model_dump(exclude_none=True) if import_source is not None else None,
                 "created_at": published.created_at.isoformat() if published.created_at is not None else None,
                 "created_by": published.created_by,
                 "approved_by": published.review.approved_by if published.review else None,
@@ -744,6 +876,7 @@ async def prepare_skill_publication(
     origin: str | None,
     created_by: str | None,
     metadata: SkillHubUpload | None = None,
+    import_source: SkillImportSource | None = None,
 ) -> PluginPublication:
     name: Final = metadata.name if metadata is not None else archive.declared_name
     if name is None:
@@ -780,7 +913,8 @@ async def prepare_skill_publication(
             "name": archive.declared_name,
             "description": archive.declared_description,
             "digest": archive.digest,
-            "origin": origin,
+            "origin": import_source.url if import_source is not None else origin,
+            **({"import_source": import_source.model_dump(exclude_none=True)} if import_source is not None else {}),
         },
     }
     return PluginPublication(

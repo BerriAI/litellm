@@ -2,8 +2,10 @@
 Project repository for database operations on LiteLLM_ProjectTable.
 """
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Final, Protocol
+
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.repositories import rust_database
@@ -14,6 +16,47 @@ from litellm.rust_bridge._rust import RustProjectRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
+
+_MODEL_SPEND: Final = """
+WITH project_keys AS (
+    SELECT token FROM "LiteLLM_VerificationToken" WHERE project_id = $1
+    UNION
+    SELECT token FROM "LiteLLM_DeletedVerificationToken"
+    WHERE project_id = $1
+    AND team_id IS NOT DISTINCT FROM (SELECT team_id FROM "LiteLLM_ProjectTable" WHERE project_id = $1)
+)
+SELECT daily.model AS model, SUM(daily.spend) AS spend
+FROM "LiteLLM_DailyUserSpend" AS daily
+WHERE daily.api_key IN (
+    SELECT token FROM project_keys
+    UNION
+    SELECT token FROM "LiteLLM_DeprecatedVerificationToken"
+    WHERE active_token_id IN (SELECT token FROM project_keys)
+)
+AND daily.spend > 0
+AND daily.model <> ''
+GROUP BY daily.model
+"""
+
+
+class _ModelSpendRow(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    model: str
+    spend: float
+
+
+_MODEL_SPEND_ROWS: Final = TypeAdapter(tuple[_ModelSpendRow, ...])
+
+
+class _RawQueries(Protocol):
+    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
+
+
+async def project_model_spend(database: _RawQueries, project_id: str) -> Mapping[str, float]:
+    """Spend per model across every key the project owns or owned, from the daily spend rollup."""
+    rows: Final = _MODEL_SPEND_ROWS.validate_python(await database.query_raw(_MODEL_SPEND, project_id))
+    return {row.model: row.spend for row in rows}
 
 
 class _ProjectTable(PrismaTableRepository["prisma_models.LiteLLM_ProjectTable"]):
