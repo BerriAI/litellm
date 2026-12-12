@@ -1176,45 +1176,93 @@ def _count_messages(
         use_default_image_token_count (bool): When True, will NOT make a GET request to the image URL and instead return the default image dimensions.
         default_token_count (Optional[int]): The default number of tokens to return for a message block, if an error occurs.
     """
-    num_tokens = 0
-    if len(messages) == 0:
-        return num_tokens
-    for message in messages:
-        num_tokens += params.tokens_per_message
-        for key, value in message.items():
-            if value is None:
-                pass
-            elif key in ("tool_calls", "function_call"):
-                num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
-            elif key == "tool_call_id" and isinstance(value, str):
-                num_tokens += params.count_function(value.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0])
-            elif isinstance(value, str):
-                num_tokens += params.count_function(value)
-                if key == "name":
-                    num_tokens += params.tokens_per_name
-            elif key == "content" and isinstance(value, list):
-                num_tokens += _count_content_list(
-                    params.count_function,
-                    value,
-                    use_default_image_token_count,
-                    default_token_count,
-                    params.pdf_pricing,
-                    media_models=params.media_models,
-                )
-            elif key == "provider_specific_fields":
-                num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
-            elif key == "search_results" and isinstance(value, list):
-                from litellm.litellm_core_utils.prompt_templates.common_utils import (
-                    extract_search_results_text,
-                )
+    last_assistant_index: Final = _last_assistant_index(messages)
+    preserves_thinking: Final = _model_preserves_historical_thinking(params)
+    return sum(
+        params.tokens_per_message
+        + _count_message_fields(
+            params,
+            message,
+            use_default_image_token_count,
+            default_token_count,
+            # Thinking blocks on earlier assistant turns never reach the model: the
+            # Anthropic API strips them from context and does not bill them (only the
+            # latest assistant turn's thinking survives a tool-use loop) — except on
+            # models flagged supports_thinking_cache_preservation, which keep and
+            # bill historical thinking, so every turn counts there. This covers only
+            # thinking/redacted_thinking content blocks; reasoning_content strings
+            # still count on every turn, because OpenAI-compatible providers may keep
+            # them in the prompt (e.g. Fireworks with reasoning_history="preserved").
+            counts_reasoning=preserves_thinking
+            or _message_role(message) != "assistant"
+            or index == last_assistant_index,
+        )
+        for index, message in enumerate(messages)
+    )
 
-                search_results_text = extract_search_results_text(value)
-                if search_results_text:
-                    num_tokens += params.count_function(search_results_text)
-            else:
-                # Skip unsupported keys instead of raising an error
-                continue
+
+def _model_preserves_historical_thinking(params: _MessageCountParams) -> bool:
+    from litellm.utils import supports_thinking_cache_preservation
+
+    return supports_thinking_cache_preservation(
+        params._model  # pyright: ignore[reportPrivateUsage]  # same-module helper of _MessageCountParams
+    )
+
+
+def _count_message_fields(
+    params: _MessageCountParams,
+    message: AllMessageValues,
+    use_default_image_token_count: bool,
+    default_token_count: int | None,
+    *,
+    counts_reasoning: bool,
+) -> int:
+    num_tokens = 0
+    for key, value in message.items():
+        if value is None:
+            pass
+        elif key in ("tool_calls", "function_call"):
+            num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
+        elif key == "tool_call_id" and isinstance(value, str):
+            num_tokens += params.count_function(value.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0])
+        elif isinstance(value, str):
+            num_tokens += params.count_function(value)
+            if key == "name":
+                num_tokens += params.tokens_per_name
+        elif key == "content" and isinstance(value, list):
+            num_tokens += _count_content_list(
+                params.count_function,
+                value,
+                use_default_image_token_count,
+                default_token_count,
+                params.pdf_pricing,
+                media_models=params.media_models,
+                counts_reasoning=counts_reasoning,
+            )
+        elif key == "provider_specific_fields":
+            num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
+        elif key == "search_results" and isinstance(value, list):
+            from litellm.litellm_core_utils.prompt_templates.common_utils import (
+                extract_search_results_text,
+            )
+
+            search_results_text = extract_search_results_text(value)
+            if search_results_text:
+                num_tokens += params.count_function(search_results_text)
+        else:
+            # Skip unsupported keys instead of raising an error
+            continue
     return num_tokens
+
+
+def _message_role(message: Mapping[str, object]) -> object:
+    return message.get("role")
+
+
+def _last_assistant_index(messages: Sequence[AllMessageValues]) -> int | None:
+    return next(
+        (index for index in range(len(messages) - 1, -1, -1) if _message_role(messages[index]) == "assistant"), None
+    )
 
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
@@ -2366,6 +2414,12 @@ def has_only_text_content(messages: Sequence[object]) -> bool:
     return all(_has_only_text_content(message) for message in messages)
 
 
+def _counted_block_text(block: Mapping[str, object], block_type: str, counts_reasoning: bool) -> str:
+    if not counts_reasoning and block_type in ("thinking", "redacted_thinking"):
+        return ""
+    return str(block.get(_TEXT_FIELD_BY_BLOCK_TYPE[block_type]) or "")
+
+
 def _count_content_list(
     count_function: TokenCounterFunction,
     content_list: str
@@ -2384,15 +2438,21 @@ def _count_content_list(
     pdf_pricing: PdfPagePricing = "claude",
     *,
     media_models: Sequence[str] = (),
+    counts_reasoning: bool = True,
 ) -> int:
-    """Recursively count tokens from a list of content blocks."""
+    """Recursively count tokens from a list of content blocks.
+
+    ``counts_reasoning=False`` skips ``thinking`` / ``redacted_thinking`` blocks: the
+    caller knows this content belongs to an earlier assistant turn whose reasoning the
+    provider strips before the prompt is built.
+    """
     try:
         num_tokens = 0
         for c in content_list:
             if isinstance(c, str):
                 num_tokens += count_function(c)
             elif c["type"] in _TEXT_FIELD_BY_BLOCK_TYPE:
-                block_text = str(c.get(_TEXT_FIELD_BY_BLOCK_TYPE[c["type"]]) or "")
+                block_text = _counted_block_text(c, c["type"], counts_reasoning)
                 if block_text:
                     num_tokens += count_function(block_text)
             elif c["type"] == "image_url":
