@@ -45,7 +45,6 @@ from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
-from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypesLiteral, ModelInfo, PromptTokensDetailsWrapper, Usage
 from litellm.types.vector_stores import VectorStoreSearchResponse
@@ -457,7 +456,7 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
                 custom_llm_provider=call.custom_llm_provider,
                 number_of_queries=call.number_of_queries or 1,
                 optional_params=(getattr(call.response, "_hidden_params", None) if call.response else None),
-                search_response=call.response if isinstance(call.response, SearchResponse) else None,
+                search_response=call.response,
             )
         case _:
             return None
