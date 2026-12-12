@@ -338,7 +338,7 @@ def _select_kept_indices_for_budget(
             )
             truncated_overrides[idx] = truncated
             kept_indices.add(idx)
-            current_tokens += truncated_tokens
+            current_tokens += max(truncated_tokens, remaining)
 
     return kept_indices, truncated_overrides
 
