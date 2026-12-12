@@ -14,6 +14,7 @@ from litellm.cost.shared.token_details import (
     whole_token_count,
 )
 from litellm.cost.shared.uplifts import get_provider_specific_geo_multiplier, get_provider_specific_speed_multiplier
+from litellm.rust_bridge._rust import RustQuote
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CostPerToken,
@@ -157,6 +158,58 @@ def generic_cost_per_token(
         call_context(service_tier, data_residency, vertex_location, current_time),
     )
     return priced.prompt_cost, priced.completion_cost
+
+
+@dataclass(frozen=True, slots=True)
+class TokenRates:
+    input_rate: float
+    output_rate: float
+    cache_read_rate: float
+    cache_creation_rate: float
+    billed_reasoning_rate: float
+
+
+def _highest_token_rates(quotes: tuple[RustQuote, ...]) -> TokenRates:
+    return TokenRates(
+        input_rate=max(quote.input * quote.uplift for quote in quotes),
+        output_rate=max(quote.output * quote.uplift for quote in quotes),
+        cache_read_rate=max(quote.cache_read * quote.uplift for quote in quotes),
+        cache_creation_rate=max(quote.cache_write * quote.uplift for quote in quotes),
+        billed_reasoning_rate=max(quote.reasoning * quote.uplift for quote in quotes),
+    )
+
+
+def resolve_token_rates(
+    model_info: ModelInfo,
+    usage: Usage,
+    custom_llm_provider: str | None,
+    service_tier: str | None = None,
+    data_residency: str | None = None,
+    vertex_location: str | None = None,
+    current_time: datetime | None = None,
+) -> TokenRates:
+    """The highest per-token rates a request with this usage can be billed at.
+
+    Reads the same native quote generic_cost_per_token bills from (tiered_pricing tables,
+    *_above_Nk_tokens thresholds, service-tier rates, the uplift of the regional or FedRAMP OpenAI
+    host or non-global Vertex location the request is sent to, and the provider's threshold inclusivity),
+    so a caller that only knows the token counts ahead of the request, such as budget reservation,
+    prices them the way the finished request will be. One of those can still move between the
+    estimate and the bill: an off-peak window open right now can close before the response lands,
+    so each rate is the highest of the off-peak and standard-hours candidates rather than the one
+    in force right now.
+    """
+    standard_hours_info: Final[ModelInfo] = {**model_info, "off_peak_pricing": None}
+    off_peak_variants: Final = (
+        (model_info,) if model_info.get("off_peak_pricing") is None else (model_info, standard_hours_info)
+    )
+    call: Final = call_context(service_tier, data_residency, vertex_location, current_time)
+    return _highest_token_rates(
+        tuple(
+            prices_for(info, custom_llm_provider).quote(whole_token_count(usage.prompt_tokens), call)
+            for info in off_peak_variants
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
