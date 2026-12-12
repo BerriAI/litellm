@@ -135467,5 +135467,12 @@
         "supports_response_schema": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true
+    },
+    "replicate/google/gemini-transcribe-1": {
+        "input_cost_per_token": 1.25e-06,
+        "litellm_provider": "replicate",
+        "mode": "audio_transcription",
+        "output_cost_per_token": 7.5e-06,
+        "source": "https://replicate.com/google/gemini-transcribe-1"
     }
 }
