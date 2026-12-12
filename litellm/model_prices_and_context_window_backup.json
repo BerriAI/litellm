@@ -16833,7 +16833,9 @@
             "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
             "litellm_provider": "bedrock"
         },
-        "supports_tool_schema_defs": true
+        "supports_tool_schema_defs": true,
+        "input_cost_per_token_batches": 1.8e-06,
+        "output_cost_per_token_batches": 9e-06
     },
     "bedrock/us-gov-east-1/meta.llama3-70b-instruct-v1:0": {
         "input_cost_per_token": 2.65e-06,
@@ -17005,7 +17007,9 @@
             "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
             "litellm_provider": "bedrock"
         },
-        "supports_tool_schema_defs": true
+        "supports_tool_schema_defs": true,
+        "input_cost_per_token_batches": 1.8e-06,
+        "output_cost_per_token_batches": 9e-06
     },
     "bedrock/us-gov-west-1/meta.llama3-70b-instruct-v1:0": {
         "successor_model": "meta.llama2-70b-chat-v1",
@@ -19288,7 +19292,9 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/deepseek-v4-flash-0731": {
         "cache_read_input_token_cost": 4.4e-08,
@@ -19545,7 +19551,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-flash-2025-07-28": {
         "litellm_provider": "dashscope",
@@ -19573,7 +19581,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3.7-flash": {
         "litellm_provider": "dashscope",
@@ -19751,7 +19761,9 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_video_input": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3.5-flash-2026-02-23": {
         "input_cost_per_token": 1e-07,
@@ -19765,7 +19777,9 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_video_input": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-max": {
         "cache_read_input_token_cost": 3.2e-07,
@@ -19779,7 +19793,9 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": false,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-plus": {
         "litellm_provider": "dashscope",
@@ -19816,7 +19832,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-plus-2025-12-01": {
         "litellm_provider": "dashscope",
@@ -19844,7 +19862,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-plus-2025-01-25": {
         "input_cost_per_token": 4e-07,
@@ -19856,7 +19876,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-plus-2025-04-28": {
         "input_cost_per_token": 4e-07,
@@ -19869,7 +19891,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-plus-2025-07-14": {
         "input_cost_per_token": 4e-07,
@@ -19882,7 +19906,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-plus-2025-07-28": {
         "litellm_provider": "dashscope",
@@ -19912,7 +19938,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-plus-2025-09-11": {
         "litellm_provider": "dashscope",
@@ -19942,7 +19970,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-plus-latest": {
         "litellm_provider": "dashscope",
@@ -19972,7 +20002,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-turbo": {
         "input_cost_per_token": 5e-08,
@@ -19985,7 +20017,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-turbo-2024-11-01": {
         "input_cost_per_token": 5e-08,
@@ -19997,7 +20031,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2026-05-13",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-turbo-2025-04-28": {
         "input_cost_per_token": 5e-08,
@@ -20010,7 +20046,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2026-05-13",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-turbo-latest": {
         "input_cost_per_token": 5e-08,
@@ -20023,7 +20061,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2026-05-13",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-30b-a3b": {
         "litellm_provider": "dashscope",
@@ -20033,7 +20073,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-coder-flash": {
         "litellm_provider": "dashscope",
@@ -20090,7 +20132,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-coder-flash-2025-07-28": {
         "litellm_provider": "dashscope",
@@ -20134,7 +20178,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-coder-plus": {
         "litellm_provider": "dashscope",
@@ -20182,7 +20228,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-coder-plus-2025-07-22": {
         "litellm_provider": "dashscope",
@@ -20226,7 +20274,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-max-preview": {
         "litellm_provider": "dashscope",
@@ -20262,7 +20312,9 @@
                     252000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-max": {
         "litellm_provider": "dashscope",
@@ -20298,7 +20350,9 @@
                     252000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-max-2026-01-23": {
         "litellm_provider": "dashscope",
@@ -20334,7 +20388,9 @@
                     252000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-next-80b-a3b-instruct": {
         "input_cost_per_token": 1.5e-07,
@@ -20345,7 +20401,9 @@
         "output_cost_per_token": 1.2e-06,
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-next-80b-a3b-thinking": {
         "input_cost_per_token": 1.5e-07,
@@ -20357,7 +20415,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-vl-235b-a22b-instruct": {
         "input_cost_per_token": 4e-07,
@@ -20369,7 +20429,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-vl-235b-a22b-thinking": {
         "input_cost_per_token": 4e-07,
@@ -20382,7 +20444,9 @@
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-vl-32b-instruct": {
         "input_cost_per_token": 1.6e-07,
@@ -20394,7 +20458,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supports_function_calling": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-vl-32b-thinking": {
         "input_cost_per_token": 1.6e-07,
@@ -20407,7 +20473,9 @@
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_tool_choice": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3-vl-plus": {
         "litellm_provider": "dashscope",
@@ -20454,7 +20522,9 @@
                     256000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3.5-plus": {
         "litellm_provider": "dashscope",
@@ -20488,7 +20558,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2027-01-19",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3.5-plus-2026-04-20": {
         "litellm_provider": "dashscope",
@@ -20523,7 +20595,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2027-01-19",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3.5-plus-2026-02-15": {
         "litellm_provider": "dashscope",
@@ -20553,7 +20627,9 @@
                     1000000.0
                 ]
             }
-        ]
+        ],
+        "deprecation_date": "2027-01-19",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen3.7-max": {
         "cache_creation_input_token_cost": 3.125e-06,
@@ -20835,7 +20911,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supports_function_calling": true,
         "supports_reasoning": true,
-        "supports_tool_choice": true
+        "supports_tool_choice": true,
+        "deprecation_date": "2026-10-10",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-image-2.0": {
         "litellm_provider": "dashscope",
@@ -20883,7 +20961,9 @@
         "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
         "supported_endpoints": [
             "/v1/audio/speech"
-        ]
+        ],
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/qwen-audio-3.1-tts-flash": {
         "input_cost_per_token": 2.3e-07,
@@ -21071,7 +21151,9 @@
         },
         "metadata": {
             "comment": "HappyHorse 1.0 text-to-video. No 480P tier. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier."
-        }
+        },
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/happyhorse-1.0-i2v": {
         "litellm_provider": "dashscope",
@@ -21095,7 +21177,9 @@
         },
         "metadata": {
             "comment": "HappyHorse 1.0 image-to-video from a first frame. No 480P tier. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier."
-        }
+        },
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/happyhorse-1.0-r2v": {
         "litellm_provider": "dashscope",
@@ -21119,7 +21203,9 @@
         },
         "metadata": {
             "comment": "HappyHorse 1.0 reference-to-video. No 480P tier. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier."
-        }
+        },
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/wan2.7-t2v": {
         "litellm_provider": "dashscope",
@@ -21143,7 +21229,9 @@
         },
         "metadata": {
             "comment": "Wan 2.7 text-to-video. No 480P tier. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier."
-        }
+        },
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "dashscope/wan2.7-i2v": {
         "litellm_provider": "dashscope",
@@ -21195,7 +21283,9 @@
         },
         "metadata": {
             "comment": "Wan 2.7 reference-to-video. No 480P tier. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier."
-        }
+        },
+        "deprecation_date": "2027-03-01",
+        "deprecation_source": "https://www.alibabacloud.com/help/en/model-studio/model-depreciation"
     },
     "qwencloud/deepseek-v4-flash": {
         "cache_read_input_token_cost": 4e-08,
@@ -41989,7 +42079,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "gpt-astra-latest": {
-        "alias_of": "gpt-6.2-astra"
+        "alias_of": "gpt-6.3-astra"
     },
     "gpt-6-sol": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -47125,7 +47215,7 @@
         "supports_function_calling": true,
         "supports_tool_choice": false
     },
-        "meta/muse-ember-1.0": {
+    "meta/muse-ember-1.0": {
             "cache_read_input_token_cost": 4e-09,
             "cache_read_input_token_cost_above_200k_tokens": 1.2e-08,
             "input_cost_per_token": 1e-07,
@@ -48668,6 +48758,7 @@
         "source": "https://docs.mistral.ai/models/zai-glm-5-3",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
+        "supports_logprobs": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -48689,6 +48780,7 @@
         "source": "https://docs.mistral.ai/models/zai-glm-5-3-flash",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
+        "supports_logprobs": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -48711,6 +48803,7 @@
         "source": "https://docs.mistral.ai/models/zai-glm-5-4",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
+        "supports_logprobs": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -48733,6 +48826,7 @@
         "source": "https://docs.mistral.ai/models/zai-glm-5-3",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
+        "supports_logprobs": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -48754,10 +48848,14 @@
         "source": "https://docs.mistral.ai/models/zai-glm-5-3",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
+        "supports_logprobs": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_tool_choice": true
+    },
+    "mistral/glm-5-latest-short": {
+        "alias_of": "mistral/zai-glm-5-3"
     },
     "mistral/glm-5-latest": {
         "cache_read_input_token_cost": 1.4e-07,
@@ -48769,6 +48867,7 @@
         "source": "https://docs.mistral.ai/models/zai-glm-5-3",
         "supports_assistant_prefill": true,
         "supports_function_calling": true,
+        "supports_logprobs": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true
     },
@@ -55292,6 +55391,8 @@
         ]
     },
     "stability.sd3-5-large-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_generation",
@@ -55310,12 +55411,16 @@
         "output_cost_per_image": 0.04
     },
     "stability.stable-conservative-upscale-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.4
     },
     "us.stability.stable-conservative-upscale-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55323,12 +55428,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-creative-upscale-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.6
     },
     "us.stability.stable-creative-upscale-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55336,12 +55445,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-fast-upscale-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.03
     },
     "us.stability.stable-fast-upscale-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55349,12 +55462,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-outpaint-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.06
     },
     "us.stability.stable-outpaint-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55362,12 +55479,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-image-control-sketch-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.07
     },
     "us.stability.stable-image-control-sketch-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55375,12 +55496,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-image-control-structure-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.07
     },
     "us.stability.stable-image-control-structure-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55388,12 +55513,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-image-erase-object-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.07
     },
     "us.stability.stable-image-erase-object-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55401,12 +55530,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-image-inpaint-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.07
     },
     "us.stability.stable-image-inpaint-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55414,12 +55547,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-image-remove-background-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.07
     },
     "us.stability.stable-image-remove-background-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55427,12 +55564,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-image-search-recolor-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.07
     },
     "us.stability.stable-image-search-recolor-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55440,12 +55581,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-image-search-replace-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.07
     },
     "us.stability.stable-image-search-replace-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55453,12 +55598,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-image-style-guide-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.07
     },
     "us.stability.stable-image-style-guide-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55466,12 +55615,16 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-style-transfer-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
         "output_cost_per_image": 0.08
     },
     "us.stability.stable-style-transfer-v1:0": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_edit",
@@ -55479,6 +55632,8 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "stability.stable-image-core-v1:1": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_generation",
@@ -55491,6 +55646,8 @@
         "output_cost_per_image": 0.14
     },
     "stability.stable-image-ultra-v1:1": {
+        "deprecation_date": "2027-05-09",
+        "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
         "litellm_provider": "bedrock",
         "max_input_tokens": 77,
         "mode": "image_generation",
@@ -56746,7 +56903,9 @@
             "model": "anthropic.claude-sonnet-4-5-20250929-v1:0",
             "litellm_provider": "bedrock"
         },
-        "supports_tool_schema_defs": true
+        "supports_tool_schema_defs": true,
+        "input_cost_per_token_batches": 1.8e-06,
+        "output_cost_per_token_batches": 9e-06
     },
     "us-gov.anthropic.claude-sonnet-5": {
         "bedrock_converse_supports_strict_tools": false,
@@ -62681,6 +62840,29 @@
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
+    "zai/glm-5.4": {
+        "cache_creation_input_token_cost": 0,
+        "cache_read_input_token_cost": 2.6e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "zai",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "source": "https://docs.z.ai/guides/overview/pricing",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_video_input": true,
+        "supports_vision": true
+    },
     "zai/glm-latest": {
         "alias_of": "zai/glm-5.3"
     },
@@ -68181,7 +68363,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "global.openai.gpt-5.6-sol": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -68218,7 +68401,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "us.openai.gpt-daybreak-blue-5.6-sol": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -68530,7 +68714,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "global.openai.gpt-5.6-cyber": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -68562,7 +68747,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "us.openai.gpt-5.6-terra": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -68599,7 +68785,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "us-gov.openai.gpt-5.6-terra": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -68636,7 +68823,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "global.openai.gpt-5.6-terra": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -68673,7 +68861,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "us.openai.gpt-5.6-luna": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -68710,7 +68899,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "us-gov.openai.gpt-5.6-luna": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -68747,7 +68937,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "us.openai.gpt-5.4": {
         "input_cost_per_token": 2.75e-06,
@@ -68779,7 +68970,8 @@
         "supports_sampling_params": false,
         "supported_endpoints": [
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "us-gov.openai.gpt-5.4": {
         "input_cost_per_token": 3.375e-06,
@@ -68808,7 +69000,8 @@
         "supports_sampling_params": false,
         "supported_endpoints": [
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "global.openai.gpt-5.4": {
         "input_cost_per_token": 2.5e-06,
@@ -68840,7 +69033,8 @@
         "supports_sampling_params": false,
         "supported_endpoints": [
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "us.openai.gpt-5.5": {
         "input_cost_per_token": 5.5e-06,
@@ -68872,7 +69066,8 @@
         "supports_sampling_params": false,
         "supported_endpoints": [
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "global.openai.gpt-5.5": {
         "input_cost_per_token": 5e-06,
@@ -68904,7 +69099,8 @@
         "supports_sampling_params": false,
         "supported_endpoints": [
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "global.openai.gpt-5.6-luna": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -68941,7 +69137,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "bedrock_mantle/openai.gpt-6-astra": {
         "input_cost_per_token": 1.1e-05,
@@ -69122,7 +69319,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "us.openai.gpt-6-sol": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -69161,7 +69359,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "us.openai.gpt-6-luna": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -69200,7 +69399,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "global.openai.gpt-6-astra": {
         "supports_bedrock_runtime_chat_completions_response_format": true,
@@ -69247,7 +69447,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "bedrock/gpt-astra-latest": {
         "alias_of": "global.openai.gpt-6.2-astra"
@@ -69323,7 +69524,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "openai.gpt-6-luna": {
         "input_cost_per_token": 1e-07,
@@ -69396,7 +69598,8 @@
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
-        ]
+        ],
+        "supports_web_search": true
     },
     "bedrock/gpt-luna-latest": {
         "alias_of": "global.openai.gpt-6-luna"
@@ -73761,6 +73964,7 @@
         "supports_audio_input": true,
         "tpm": 800000,
         "rpm": 2000,
+        "successor_model": "gemini/gemini-transcribe-1",
         "supports_function_calling": false
     },
     "gemini/gemini-3.5-transcribe-live": {
@@ -73784,6 +73988,7 @@
         "supports_audio_input": true,
         "tpm": 250000,
         "rpm": 10,
+        "successor_model": "gemini/gemini-transcribe-live-1",
         "supports_function_calling": false
     },
     "vertex_ai/gemini-3.5-transcribe-preview": {
@@ -74281,8 +74486,6 @@
     "fireworks_ai/nemotron-lightning-3p5-30b-a3b": {
         "cache_read_input_token_cost": 1e-08,
         "cache_read_input_token_cost_priority": 1.25e-08,
-        "deprecation_date": "2026-11-07",
-        "deprecation_source": "https://docs.fireworks.ai/api-reference/list-models.md",
         "input_cost_per_token": 5e-08,
         "input_cost_per_token_priority": 6.25e-08,
         "litellm_provider": "fireworks_ai",
@@ -74292,7 +74495,6 @@
         "output_cost_per_token": 2e-07,
         "output_cost_per_token_priority": 2.5e-07,
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
-        "successor_model": "Nemotron Super VL",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -74302,8 +74504,6 @@
     "fireworks_ai/nemotron-3-ultra-nvfp4": {
         "cache_read_input_token_cost": 1.2e-07,
         "cache_read_input_token_cost_priority": 1.5e-07,
-        "deprecation_date": "2026-11-07",
-        "deprecation_source": "https://docs.fireworks.ai/api-reference/list-models.md",
         "input_cost_per_token": 6e-07,
         "input_cost_per_token_priority": 7.5e-07,
         "litellm_provider": "fireworks_ai",
@@ -74313,7 +74513,6 @@
         "output_cost_per_token": 2.4e-06,
         "output_cost_per_token_priority": 3e-06,
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
-        "successor_model": "Nemotron Super VL",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
         "supports_reasoning": true,
@@ -74362,8 +74561,6 @@
     "fireworks_ai/accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b": {
         "cache_read_input_token_cost": 1e-08,
         "cache_read_input_token_cost_priority": 1.25e-08,
-        "deprecation_date": "2026-11-07",
-        "deprecation_source": "https://docs.fireworks.ai/api-reference/list-models.md",
         "input_cost_per_token": 5e-08,
         "input_cost_per_token_priority": 6.25e-08,
         "litellm_provider": "fireworks_ai",
@@ -74373,7 +74570,6 @@
         "output_cost_per_token": 2e-07,
         "output_cost_per_token_priority": 2.5e-07,
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
-        "successor_model": "Nemotron Super VL",
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -74383,8 +74579,6 @@
     "fireworks_ai/accounts/fireworks/models/nemotron-3-ultra-nvfp4": {
         "cache_read_input_token_cost": 1.2e-07,
         "cache_read_input_token_cost_priority": 1.5e-07,
-        "deprecation_date": "2026-11-07",
-        "deprecation_source": "https://docs.fireworks.ai/api-reference/list-models.md",
         "input_cost_per_token": 6e-07,
         "input_cost_per_token_priority": 7.5e-07,
         "litellm_provider": "fireworks_ai",
@@ -74394,7 +74588,6 @@
         "output_cost_per_token": 2.4e-06,
         "output_cost_per_token_priority": 3e-06,
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
-        "successor_model": "Nemotron Super VL",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
         "supports_reasoning": true,
@@ -76694,7 +76887,7 @@
         "source": "https://deepinfra.com/tencent/Hy4-preview"
     },
     "gemini/gemini-omni-1.1-flash": {
-        "deprecation_date": "2026-12-03",
+        "deprecation_date": "2026-12-10",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "input_cost_per_audio_token": 1.5e-06,
         "input_cost_per_token": 1.5e-06,
@@ -77718,8 +77911,6 @@
     "fireworks_ai/accounts/fireworks/routers/glm-5p3-flash-us": {
         "cache_read_input_token_cost": 4.5e-08,
         "cache_read_input_token_cost_priority": 5.625e-08,
-        "deprecation_date": "2026-11-07",
-        "deprecation_source": "https://docs.fireworks.ai/changelog.md",
         "input_cost_per_token": 2.25e-07,
         "input_cost_per_token_priority": 2.8125e-07,
         "litellm_provider": "fireworks_ai",
@@ -77729,7 +77920,6 @@
         "output_cost_per_token": 7.5e-07,
         "output_cost_per_token_priority": 9.375e-07,
         "source": "https://docs.fireworks.ai/changelog.md",
-        "successor_model": "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash-1017-us",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
         "supports_response_schema": true,
@@ -77758,8 +77948,6 @@
     "fireworks_ai/glm-5p3-flash-us": {
         "cache_read_input_token_cost": 4.5e-08,
         "cache_read_input_token_cost_priority": 5.625e-08,
-        "deprecation_date": "2026-11-07",
-        "deprecation_source": "https://docs.fireworks.ai/changelog.md",
         "input_cost_per_token": 2.25e-07,
         "input_cost_per_token_priority": 2.8125e-07,
         "litellm_provider": "fireworks_ai",
@@ -77769,7 +77957,6 @@
         "output_cost_per_token": 7.5e-07,
         "output_cost_per_token_priority": 9.375e-07,
         "source": "https://docs.fireworks.ai/changelog.md",
-        "successor_model": "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash-1017-us",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
         "supports_response_schema": true,
@@ -78248,7 +78435,7 @@
         "supports_reasoning": true,
         "supports_tool_choice": true,
         "successor_model": "azure_ai/deepseek-v4.1-flash-1017",
-        "deprecation_date": "2026-12-15",
+        "deprecation_date": "2027-03-06",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
         "source": "https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/deepseek-v4-1-flash-is-coming-to-microsoft-foundry/4556431"
     },
@@ -89081,7 +89268,8 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_sampling_params": false,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_web_search": true
     },
     "bedrock/gpt-sol-latest": {
         "alias_of": "global.openai.gpt-6.2-sol"
@@ -89182,7 +89370,8 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_sampling_params": false,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_web_search": true
     },
     "vertex_ai/gemini-3.8-flash-tts": {
         "input_cost_per_token": 5e-07,
@@ -89575,7 +89764,7 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
-"claude-haiku-5-5": {
+    "claude-haiku-5-5": {
         "supports_low_reasoning_effort": true,
         "input_cost_per_token_above_100k_tokens_batches": 2.5e-07,
         "output_cost_per_token_above_100k_tokens_batches": 1.25e-06,
@@ -91543,7 +91732,8 @@
                 "input_cost_per_token": 1.0000000000000001e-07,
                 "output_cost_per_token": 5e-07,
                 "cache_read_input_token_cost": 1e-08,
-                "cache_creation_input_token_cost": 1.25e-07
+                "cache_creation_input_token_cost": 1.25e-07,
+                "cache_creation_input_token_cost_above_12hr": 2.5e-07
             },
             {
                 "range": [
@@ -91553,10 +91743,12 @@
                 "input_cost_per_token": 2.0000000000000002e-07,
                 "output_cost_per_token": 7.5e-07,
                 "cache_read_input_token_cost": 2e-08,
-                "cache_creation_input_token_cost": 2.5e-07
+                "cache_creation_input_token_cost": 2.5e-07,
+                "cache_creation_input_token_cost_above_12hr": 5e-07
             }
         ],
-        "source": "https://opencode.ai/v2/docs/console/go/"
+        "source": "https://opencode.ai/v2/docs/console/go/",
+        "cache_creation_input_token_cost_above_12hr": 2.5e-07
     },
     "opencode_go/gpt-5.6-luna": {
         "litellm_provider": "opencode_go",
@@ -91582,7 +91774,8 @@
                 "input_cost_per_token": 2.0000000000000002e-07,
                 "output_cost_per_token": 1.2e-06,
                 "cache_read_input_token_cost": 2e-08,
-                "cache_creation_input_token_cost": 2.5e-07
+                "cache_creation_input_token_cost": 2.5e-07,
+                "cache_creation_input_token_cost_above_12hr": 5e-07
             },
             {
                 "range": [
@@ -91592,10 +91785,12 @@
                 "input_cost_per_token": 4.0000000000000003e-07,
                 "output_cost_per_token": 1.8000000000000001e-06,
                 "cache_read_input_token_cost": 4e-08,
-                "cache_creation_input_token_cost": 5e-07
+                "cache_creation_input_token_cost": 5e-07,
+                "cache_creation_input_token_cost_above_12hr": 1e-06
             }
         ],
-        "source": "https://opencode.ai/v2/docs/console/go/"
+        "source": "https://opencode.ai/v2/docs/console/go/",
+        "cache_creation_input_token_cost_above_12hr": 5e-07
     },
     "opencode_go/claude-haiku-5-5": {
         "litellm_provider": "opencode_go",
@@ -91685,22 +91880,6 @@
         "supports_vision": false,
         "source": "https://opencode.ai/v2/docs/console/go/"
     },
-    "opencode_go/glm-5.2": {
-        "litellm_provider": "opencode_go",
-        "mode": "chat",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ],
-        "input_cost_per_token": 1.4e-06,
-        "output_cost_per_token": 4.4e-06,
-        "cache_read_input_token_cost": 2.6e-07,
-        "max_output_tokens": 131072,
-        "max_input_tokens": 1000000,
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_vision": false,
-        "source": "https://opencode.ai/v2/docs/console/go/"
-    },
     "opencode_go/kimi-k3.1-pro": {
         "litellm_provider": "opencode_go",
         "mode": "chat",
@@ -91709,9 +91888,9 @@
         ],
         "input_cost_per_token": 2e-06,
         "output_cost_per_token": 1e-05,
-        "cache_read_input_token_cost": 2.0000000000000002e-07,
+        "cache_read_input_token_cost": 2e-07,
         "cache_creation_input_token_cost": 2e-06,
-        "max_output_tokens": 131072,
+        "max_output_tokens": 1048576,
         "max_input_tokens": 1048576,
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -91728,43 +91907,11 @@
         "output_cost_per_token": 1.5e-05,
         "cache_read_input_token_cost": 3e-07,
         "cache_creation_input_token_cost": 3e-06,
-        "max_output_tokens": 131072,
+        "max_output_tokens": 1048576,
         "max_input_tokens": 1048576,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_vision": true,
-        "source": "https://opencode.ai/v2/docs/console/go/"
-    },
-    "opencode_go/kimi-k2.7-code": {
-        "litellm_provider": "opencode_go",
-        "mode": "chat",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ],
-        "input_cost_per_token": 9.499999999999999e-07,
-        "output_cost_per_token": 4e-06,
-        "cache_read_input_token_cost": 1.9e-07,
-        "max_output_tokens": 262144,
-        "max_input_tokens": 262144,
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_vision": true,
-        "source": "https://opencode.ai/v2/docs/console/go/"
-    },
-    "opencode_go/longcat-2.0": {
-        "litellm_provider": "opencode_go",
-        "mode": "chat",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ],
-        "input_cost_per_token": 3e-07,
-        "output_cost_per_token": 1.2e-06,
-        "cache_read_input_token_cost": 6e-09,
-        "max_output_tokens": 131072,
-        "max_input_tokens": 1000000,
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_vision": false,
         "source": "https://opencode.ai/v2/docs/console/go/"
     },
     "opencode_go/deepseek-v4.1-flash": {
@@ -91781,7 +91928,35 @@
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_vision": true,
-        "source": "https://opencode.ai/v2/docs/console/go/"
+        "source": "https://opencode.ai/v2/docs/console/go/",
+        "off_peak_pricing": {
+            "input_cost_per_token": 1.5e-07,
+            "output_cost_per_token": 6e-07,
+            "cache_read_input_token_cost": 3e-09,
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-01:00",
+                        "04:00-06:00",
+                        "10:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        }
     },
     "opencode_go/deepseek-v4-pro": {
         "litellm_provider": "opencode_go",
@@ -91797,7 +91972,35 @@
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_vision": false,
-        "source": "https://opencode.ai/v2/docs/console/go/"
+        "source": "https://opencode.ai/v2/docs/console/go/",
+        "off_peak_pricing": {
+            "input_cost_per_token": 6.6e-07,
+            "output_cost_per_token": 1.98e-06,
+            "cache_read_input_token_cost": 2.2e-08,
+            "windows": [
+                {
+                    "hours_utc": [
+                        "00:00-01:00",
+                        "04:00-06:00",
+                        "10:00-00:00"
+                    ],
+                    "weekdays": [
+                        1,
+                        2,
+                        3,
+                        4,
+                        5
+                    ]
+                },
+                {
+                    "hours_utc": "00:00-00:00",
+                    "weekdays": [
+                        6,
+                        7
+                    ]
+                }
+            ]
+        }
     },
     "opencode_go/mimo-v2.6-flash": {
         "litellm_provider": "opencode_go",
@@ -91831,38 +92034,6 @@
         "supports_vision": true,
         "source": "https://opencode.ai/v2/docs/console/go/"
     },
-    "opencode_go/mimo-v2.5": {
-        "litellm_provider": "opencode_go",
-        "mode": "chat",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ],
-        "input_cost_per_token": 1.4e-07,
-        "output_cost_per_token": 2.8e-07,
-        "cache_read_input_token_cost": 2.8e-09,
-        "max_output_tokens": 128000,
-        "max_input_tokens": 1000000,
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_vision": true,
-        "source": "https://opencode.ai/v2/docs/console/go/"
-    },
-    "opencode_go/mimo-v2.5-pro": {
-        "litellm_provider": "opencode_go",
-        "mode": "chat",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ],
-        "input_cost_per_token": 4.35e-07,
-        "output_cost_per_token": 8.7e-07,
-        "cache_read_input_token_cost": 3.625e-09,
-        "max_output_tokens": 128000,
-        "max_input_tokens": 1048576,
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_vision": false,
-        "source": "https://opencode.ai/v2/docs/console/go/"
-    },
     "opencode_go/minimax-m3.1-flash": {
         "litellm_provider": "opencode_go",
         "mode": "chat",
@@ -91872,7 +92043,7 @@
         "input_cost_per_token": 1.5e-07,
         "output_cost_per_token": 6e-07,
         "cache_read_input_token_cost": 1.5e-08,
-        "max_output_tokens": 512000,
+        "max_output_tokens": 524288,
         "max_input_tokens": 1000000,
         "supports_function_calling": true,
         "supports_reasoning": true,
@@ -91893,7 +92064,27 @@
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_vision": true,
-        "source": "https://opencode.ai/v2/docs/console/go/"
+        "source": "https://opencode.ai/v2/docs/console/go/",
+        "tiered_pricing": [
+            {
+                "range": [
+                    0,
+                    512000
+                ],
+                "input_cost_per_token": 3e-07,
+                "output_cost_per_token": 1.2e-06,
+                "cache_read_input_token_cost": 6e-08
+            },
+            {
+                "range": [
+                    512000,
+                    1000000
+                ],
+                "input_cost_per_token": 6e-07,
+                "output_cost_per_token": 2.4e-06,
+                "cache_read_input_token_cost": 1.2e-07
+            }
+        ]
     },
     "opencode_go/muse-spark-1.3-contributor": {
         "litellm_provider": "opencode_go",
@@ -91998,86 +92189,6 @@
                 "cache_creation_input_token_cost": 1.5e-06
             }
         ],
-        "source": "https://opencode.ai/v2/docs/console/go/"
-    },
-    "opencode_go/hy4-preview": {
-        "litellm_provider": "opencode_go",
-        "mode": "chat",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ],
-        "input_cost_per_token": 8.34e-07,
-        "output_cost_per_token": 2.501e-06,
-        "cache_read_input_token_cost": 4.2000000000000006e-08,
-        "max_output_tokens": 64000,
-        "max_input_tokens": 1024000,
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_vision": false,
-        "source": "https://opencode.ai/v2/docs/console/go/"
-    },
-    "opencode_go/hy3": {
-        "litellm_provider": "opencode_go",
-        "mode": "chat",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ],
-        "input_cost_per_token": 1.4e-07,
-        "output_cost_per_token": 5.8e-07,
-        "cache_read_input_token_cost": 3.5e-08,
-        "max_output_tokens": 128000,
-        "max_input_tokens": 192000,
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_vision": false,
-        "source": "https://opencode.ai/v2/docs/console/go/"
-    },
-    "opencode_go/longcat-2.5-preview-free": {
-        "litellm_provider": "opencode_go",
-        "mode": "chat",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ],
-        "input_cost_per_token": 0,
-        "output_cost_per_token": 0,
-        "cache_read_input_token_cost": 0,
-        "max_output_tokens": 131072,
-        "max_input_tokens": 1000000,
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_vision": true,
-        "source": "https://opencode.ai/v2/docs/console/go/"
-    },
-    "opencode_go/step-5-preview": {
-        "litellm_provider": "opencode_go",
-        "mode": "chat",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ],
-        "input_cost_per_token": 1e-06,
-        "output_cost_per_token": 2.7e-06,
-        "cache_read_input_token_cost": 1.0000000000000001e-07,
-        "max_output_tokens": 65536,
-        "max_input_tokens": 1000000,
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_vision": true,
-        "source": "https://opencode.ai/v2/docs/console/go/"
-    },
-    "opencode_go/beam-free": {
-        "litellm_provider": "opencode_go",
-        "mode": "chat",
-        "supported_endpoints": [
-            "/v1/chat/completions"
-        ],
-        "input_cost_per_token": 0,
-        "output_cost_per_token": 0,
-        "cache_read_input_token_cost": 0,
-        "max_output_tokens": 131072,
-        "max_input_tokens": 1048576,
-        "supports_function_calling": true,
-        "supports_reasoning": true,
-        "supports_vision": false,
         "source": "https://opencode.ai/v2/docs/console/go/"
     },
     "bedrock/claude_platform/claude-fable-5": {
@@ -92841,7 +92952,8 @@
         "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_web_search": true
     },
     "bedrock/gpt-terra-latest": {
         "alias_of": "global.openai.gpt-6.1-terra"
@@ -92883,7 +92995,8 @@
         "supports_sampling_params": false,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_xhigh_reasoning_effort": true
+        "supports_xhigh_reasoning_effort": true,
+        "supports_web_search": true
     },
     "baseten/decision-models/baseten-elephant-9b-latest": {
         "input_cost_per_token": 3.5e-08,
@@ -99628,8 +99741,8 @@
     },
     "azure_ai/cohere-rerank-v5-pro": {
         "successor_model": "azure_ai/cohere-rerank-v4.0-pro",
-        "deprecation_date": "2027-02-12",
-        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
+        "deprecation_date": "2027-08-10",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
         "input_cost_per_token": 5e-08,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 32768,
@@ -99640,8 +99753,8 @@
     },
     "azure_ai/cohere-rerank-v5-fast": {
         "successor_model": "azure_ai/cohere-rerank-v4.0-fast",
-        "deprecation_date": "2027-02-12",
-        "deprecation_source": "https://management.azure.com/subscriptions/{subscriptionId}/providers/Microsoft.CognitiveServices/locations/eastus/models?api-version=2024-10-01",
+        "deprecation_date": "2027-08-10",
+        "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
         "input_cost_per_token": 2e-08,
         "litellm_provider": "azure_ai",
         "max_input_tokens": 32768,
@@ -108205,10 +108318,9 @@
     },
     "fal_ai/krea/v3/edit": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"fal bills krea/v3/edit at $0.025 per megapixel, rounding each image up to the nearest megapixel. The per-pixel rate is used when Fal reports the output size, and the flat per-image price prices the default 1 MP output like the sibling flux entries"},
+        "metadata": {"comment":"per image at the default image_size auto (about 2048x2048) with one 1K reference image, which the page prices at $0.06 above 1K plus $0.02 per 1K reference image and fal billed as 3.2 x-fal-billable-units at the pricing API unit price $0.025 on 2026-12-10; a 1K output is $0.03, a reference image above 1K is $0.07, high reasoning adds $0.02, and ultra reasoning adds $0.20; the row stays on a flat per-image price because the /fal_ai pass-through, the only LiteLLM route that reaches this endpoint, rejects a billable-unit row while krea/v3 rows carry different unit rates"},
         "mode": "image_generation",
-        "output_cost_per_image": 0.025,
-        "output_cost_per_pixel": 2.384185791015625e-08,
+        "output_cost_per_image": 0.08,
         "source": "https://fal.ai/models/krea/v3/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -108218,10 +108330,9 @@
     },
     "fal_ai/krea/v3/text-to-image": {
         "litellm_provider": "fal_ai",
-        "metadata": {"notes":"fal bills krea/v3/text-to-image at $0.025 per megapixel, rounding each image up to the nearest megapixel. The per-pixel rate is used when Fal reports the output size, and the flat per-image price prices the default 1 MP output like the sibling flux entries"},
+        "metadata": {"comment":"per image at the default image_size auto (about 2048x2048), which the page prices at $0.06 above 1K and fal billed as 2.4 x-fal-billable-units at the pricing API unit price $0.025 on 2026-12-10; a 1K image is $0.03 (1.2 units) and high reasoning adds $0.02; the row stays on a flat per-image price because the /fal_ai pass-through, the only LiteLLM route that reaches this endpoint, rejects a billable-unit row while krea/v3 rows carry different unit rates"},
         "mode": "image_generation",
-        "output_cost_per_image": 0.025,
-        "output_cost_per_pixel": 2.384185791015625e-08,
+        "output_cost_per_image": 0.06,
         "source": "https://fal.ai/models/krea/v3/text-to-image",
         "supported_endpoints": [
             "/v1/images/generations"
@@ -108288,12 +108399,12 @@
     },
     "fal_ai/minimax/h3-max-turbo/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 768p rate"},
+        "metadata": {"comment":"per second of generated video by resolution, $0.025 at 480p, $0.04 at 768p, and $0.08 at 1080p on the page, and fal billed 2.5 x-fal-billable-units for 5 seconds at 480P and 4.0 at 768P at the pricing API unit price $0.05 on 2026-12-11; output_cost_per_second is the default resolution 768p rate; reference tokens beyond the included 4,096 cost $0.024 per 1K and are not tracked"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.08,
-        "output_cost_per_second_1080p": 0.16,
-        "output_cost_per_second_480p": 0.05,
-        "output_cost_per_second_768p": 0.08,
+        "output_cost_per_second": 0.04,
+        "output_cost_per_second_1080p": 0.08,
+        "output_cost_per_second_480p": 0.025,
+        "output_cost_per_second_768p": 0.04,
         "source": "https://fal.ai/models/minimax/h3-max-turbo/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -108906,13 +109017,13 @@
     },
     "fal_ai/fal-ai/vidu/q4/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.045"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills; fal charges x-fal-billable-units times the pricing API unit price $0.0035, and one second is 9 units at 540p, 16 at 720p and 1080p, 32 at 2K, and 64 at 4K; all five tiers measured on image-to-video against the usage API on 2026-12-10, and 720p on reference-to-video; the page lists $0.045, $0.095, $0.12, $0.19, and $0.39 per second with a 30% promotion it says ended 2026-11-30; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.0315"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.095,
-        "output_cost_per_second_1080p": 0.12,
-        "output_cost_per_second_2k": 0.19,
-        "output_cost_per_second_4k": 0.39,
-        "output_cost_per_second_720p": 0.095,
+        "output_cost_per_second": 0.056,
+        "output_cost_per_second_1080p": 0.056,
+        "output_cost_per_second_2k": 0.112,
+        "output_cost_per_second_4k": 0.224,
+        "output_cost_per_second_720p": 0.056,
         "source": "https://fal.ai/models/fal-ai/vidu/q4/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -108927,13 +109038,13 @@
     },
     "fal_ai/fal-ai/vidu/q4/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.045"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills; fal charges x-fal-billable-units times the pricing API unit price $0.0035, and one second is 9 units at 540p, 16 at 720p and 1080p, 32 at 2K, and 64 at 4K; all five tiers measured on image-to-video against the usage API on 2026-12-10, and 720p on reference-to-video; the page lists $0.045, $0.095, $0.12, $0.19, and $0.39 per second with a 30% promotion it says ended 2026-11-30; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.0315"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.095,
-        "output_cost_per_second_1080p": 0.12,
-        "output_cost_per_second_2k": 0.19,
-        "output_cost_per_second_4k": 0.39,
-        "output_cost_per_second_720p": 0.095,
+        "output_cost_per_second": 0.056,
+        "output_cost_per_second_1080p": 0.056,
+        "output_cost_per_second_2k": 0.112,
+        "output_cost_per_second_4k": 0.224,
+        "output_cost_per_second_720p": 0.056,
         "source": "https://fal.ai/models/fal-ai/vidu/q4/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -109414,10 +109525,10 @@
     "replicate/alibaba/wan-3": {
         "litellm_provider": "replicate",
         "mode": "video_generation",
-        "output_cost_per_second": 0.14,
-        "output_cost_per_second_1080p": 0.14,
-        "output_cost_per_second_480p": 0.035,
-        "output_cost_per_second_720p": 0.07,
+        "output_cost_per_second": 0.2,
+        "output_cost_per_second_1080p": 0.2,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_720p": 0.1,
         "source": "https://replicate.com/alibaba/wan-3"
     },
     "replicate/alibaba/wan-3-prime": {
@@ -110717,12 +110828,12 @@
     "replicate/prunaai/p-video-2-pro-replace": {
         "litellm_provider": "replicate",
         "mode": "video_generation",
-        "output_cost_per_second": 0.05,
-        "output_cost_per_second_1080p": 0.06,
-        "output_cost_per_second_2k": 0.07,
-        "output_cost_per_second_480p": 0.025,
-        "output_cost_per_second_4k": 0.09,
-        "output_cost_per_second_768p": 0.05,
+        "output_cost_per_second": 0.1,
+        "output_cost_per_second_1080p": 0.12,
+        "output_cost_per_second_2k": 0.14,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_4k": 0.18,
+        "output_cost_per_second_768p": 0.1,
         "source": "https://replicate.com/prunaai/p-video-2-pro-replace"
     },
     "replicate/prunaai/p-video-animate": {
@@ -113179,11 +113290,12 @@
     },
     "fal_ai/bytedance/seedream/v5.5/text-to-image": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per image at the default image_size auto_2K; 1K and 1.5K outputs are $0.03 and custom dimensions are $0.03 up to and including 2,610,000 pixels and $0.0405 above, so 1.5K has no catalog field"},
+        "metadata": {"comment":"per image at the default image_size auto_2K; 1K and 1.5K outputs are $0.03, 2K is $0.0525 and 4K is $0.1185, and custom dimensions are $0.03 up to and including 2,601,123 pixels, $0.0525 up to and including 4,624,220 pixels and $0.1185 above, so 1.5K has no catalog field"},
         "mode": "image_generation",
-        "output_cost_per_image": 0.0405,
+        "output_cost_per_image": 0.0525,
         "output_cost_per_image_1K": 0.03,
-        "output_cost_per_image_2K": 0.0405,
+        "output_cost_per_image_2K": 0.0525,
+        "output_cost_per_image_4K": 0.1185,
         "source": "https://fal.ai/models/bytedance/seedream/v5.5/text-to-image",
         "supported_endpoints": [
             "/v1/images/generations"
@@ -113191,11 +113303,12 @@
     },
     "fal_ai/bytedance/seedream/v5.5/edit": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per output image with one input image at the default image_size auto_2K ($0.0405 per output plus $0.012 per input image per output); 1K and 1.5K outputs are $0.03 plus the input fee and each additional input image adds $0.012 per output, which is not modeled"},
+        "metadata": {"comment":"per output image with one input image at the default image_size auto_2K ($0.0525 per output plus $0.012 per input image per output); 1K and 1.5K outputs are $0.03 and 4K outputs are $0.1185 plus the input fee, and each additional input image adds $0.012 per output, which is not modeled"},
         "mode": "image_generation",
-        "output_cost_per_image": 0.0525,
+        "output_cost_per_image": 0.0645,
         "output_cost_per_image_1K": 0.042,
-        "output_cost_per_image_2K": 0.0525,
+        "output_cost_per_image_2K": 0.0645,
+        "output_cost_per_image_4K": 0.1305,
         "source": "https://fal.ai/models/bytedance/seedream/v5.5/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -114818,6 +114931,87 @@
         "supports_reasoning": true,
         "supports_video_input": false,
         "supports_vision": false
+    },
+    "gpt-6.3-astra": {
+        "cache_creation_input_token_cost": 1e-05,
+        "cache_creation_input_token_cost_above_12hr": 2e-05,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens": 4e-05,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_batches": 2e-05,
+        "cache_creation_input_token_cost_above_12hr_above_272k_tokens_priority": 8e-05,
+        "cache_creation_input_token_cost_above_12hr_batches": 1e-05,
+        "cache_creation_input_token_cost_above_12hr_priority": 4e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 2e-05,
+        "cache_creation_input_token_cost_above_272k_tokens_batches": 1e-05,
+        "cache_creation_input_token_cost_above_272k_tokens_priority": 4e-05,
+        "cache_creation_input_token_cost_batches": 5e-06,
+        "cache_creation_input_token_cost_priority": 2e-05,
+        "cache_read_input_token_cost": 4e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
+        "cache_read_input_token_cost_above_272k_tokens_batches": 4e-07,
+        "cache_read_input_token_cost_above_272k_tokens_priority": 1.6e-06,
+        "cache_read_input_token_cost_batches": 2e-07,
+        "cache_read_input_token_cost_priority": 8e-07,
+        "fedramp_uplift_multiplier": 1.1,
+        "input_cost_per_token": 8e-06,
+        "input_cost_per_token_above_272k_tokens": 1.6e-05,
+        "input_cost_per_token_above_272k_tokens_batches": 8e-06,
+        "input_cost_per_token_above_272k_tokens_priority": 3.2e-05,
+        "input_cost_per_token_batches": 4e-06,
+        "input_cost_per_token_priority": 1.6e-05,
+        "litellm_provider": "openai",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 4e-05,
+        "output_cost_per_token_above_272k_tokens": 6e-05,
+        "output_cost_per_token_above_272k_tokens_batches": 3e-05,
+        "output_cost_per_token_above_272k_tokens_priority": 0.00012,
+        "output_cost_per_token_batches": 2e-05,
+        "output_cost_per_token_priority": 8e-05,
+        "reasoning_contexts": [
+            "auto",
+            "current_turn",
+            "all_turns"
+        ],
+        "reasoning_modes": [
+            "standard"
+        ],
+        "regional_processing_uplift_multiplier_eu": 1.1,
+        "regional_processing_uplift_multiplier_us": 1.1,
+        "search_context_cost_per_query": {"search_context_size_high":0.01,"search_context_size_low":0.01,"search_context_size_medium":0.01},
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/batch",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true,
+        "supports_computer_use": true,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_native_streaming": true,
+        "supports_none_reasoning_effort": false,
+        "supports_parallel_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_prompt_cache_breakpoint": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_tool_search": true,
+        "supports_vision": true,
+        "supports_web_search": true,
+        "supports_xhigh_reasoning_effort": true
     },
     "gpt-6.2-astra": {
         "cache_creation_input_token_cost": 1e-05,
@@ -133600,18 +133794,18 @@
         "supports_vision": true
     },
     "databricks/databricks-kimi-k3-1-pro-fast": {
-        "cache_creation_input_token_cost": 1.99997e-06,
-        "cache_read_input_token_cost": 1.9999e-07,
-        "input_cost_per_token": 1.99997e-06,
-        "input_dbu_cost_per_token": 2.8571e-05,
+        "cache_creation_input_token_cost": 3.99994e-06,
+        "cache_read_input_token_cost": 3.9998e-07,
+        "input_cost_per_token": 3.99994e-06,
+        "input_dbu_cost_per_token": 5.7142e-05,
         "litellm_provider": "databricks",
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
-        "metadata": {"notes":"Databricks publishes no rate for the Kimi K3.1 Pro Fast endpoint yet, so the rates are those of databricks-kimi-k3-1-pro, which serves the same model. Input/output cost per token is dbu cost * $0.070. Billing reads the per-token dollar fields; the '*_dbu_cost_per_token' fields are kept for reference."},
+        "metadata": {"notes":"Input/output cost per token is dbu cost * $0.070. Billing reads the per-token dollar fields; the '*_dbu_cost_per_token' fields are the published Databricks rates, kept for reference."},
         "mode": "chat",
-        "output_cost_per_token": 9.99999e-06,
-        "output_dbu_cost_per_token": 0.000142857,
-        "source": "https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/supported-models",
+        "output_cost_per_token": 1.999998e-05,
+        "output_dbu_cost_per_token": 0.000285714,
+        "source": "https://www.databricks.com/product/pricing/foundation-model-serving",
         "supported_modalities": [
             "text",
             "image"
@@ -134119,21 +134313,14 @@
     },
     "fal_ai/alibaba/happy-wan/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2026-12-13 (UTC) per the page; the regular rates of $0.05 (480p), $0.10 (720p) and $0.20 (1080p) per second apply from 2026-12-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2027-01-13 (UTC) per the page; the regular rates of $0.05 (480p), $0.10 (720p) and $0.20 (1080p) per second apply from 2027-01-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
         "mode": "video_generation",
         "output_cost_per_second": 0.1,
         "output_cost_per_second_1080p": 0.1,
         "output_cost_per_second_480p": 0.025,
         "output_cost_per_second_720p": 0.05,
         "scheduled_pricing": [
-            {
-                "effective_at": "2026-12-14T00:00:00Z",
-                "output_cost_per_second": 0.2,
-                "output_cost_per_second_1080p": 0.2,
-                "output_cost_per_second_480p": 0.05,
-                "output_cost_per_second_720p": 0.1,
-                "source": "https://fal.ai/models/alibaba/happy-wan/text-to-video"
-            }
+            {"effective_at":"2027-01-14T00:00:00Z","output_cost_per_second":0.2,"output_cost_per_second_1080p":0.2,"output_cost_per_second_480p":0.05,"output_cost_per_second_720p":0.1,"source":"https://fal.ai/models/alibaba/happy-wan/text-to-video"}
         ],
         "source": "https://fal.ai/models/alibaba/happy-wan/text-to-video",
         "supported_endpoints": [
@@ -134148,21 +134335,14 @@
     },
     "fal_ai/alibaba/happy-wan/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2026-12-13 (UTC) per the page; the regular rates of $0.05 (480p), $0.10 (720p) and $0.20 (1080p) per second apply from 2026-12-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2027-01-13 (UTC) per the page; the regular rates of $0.05 (480p), $0.10 (720p) and $0.20 (1080p) per second apply from 2027-01-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
         "mode": "video_generation",
         "output_cost_per_second": 0.1,
         "output_cost_per_second_1080p": 0.1,
         "output_cost_per_second_480p": 0.025,
         "output_cost_per_second_720p": 0.05,
         "scheduled_pricing": [
-            {
-                "effective_at": "2026-12-14T00:00:00Z",
-                "output_cost_per_second": 0.2,
-                "output_cost_per_second_1080p": 0.2,
-                "output_cost_per_second_480p": 0.05,
-                "output_cost_per_second_720p": 0.1,
-                "source": "https://fal.ai/models/alibaba/happy-wan/image-to-video"
-            }
+            {"effective_at":"2027-01-14T00:00:00Z","output_cost_per_second":0.2,"output_cost_per_second_1080p":0.2,"output_cost_per_second_480p":0.05,"output_cost_per_second_720p":0.1,"source":"https://fal.ai/models/alibaba/happy-wan/image-to-video"}
         ],
         "source": "https://fal.ai/models/alibaba/happy-wan/image-to-video",
         "supported_endpoints": [
@@ -134171,6 +134351,45 @@
         "supported_modalities": [
             "text",
             "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/alibaba/happy-wan/prime/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2027-01-13 (UTC) per the page; the regular rates of $0.068 (480p), $0.14 (720p) and $0.28 (1080p) per second apply from 2027-01-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.14,
+        "output_cost_per_second_1080p": 0.14,
+        "output_cost_per_second_480p": 0.034,
+        "output_cost_per_second_720p": 0.07,
+        "source": "https://fal.ai/models/alibaba/happy-wan/prime/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/alibaba/happy-wan/prime/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2027-01-13 (UTC) per the page; the regular rates of $0.068 (480p), $0.14 (720p) and $0.28 (1080p) per second apply from 2027-01-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.14,
+        "output_cost_per_second_1080p": 0.14,
+        "output_cost_per_second_480p": 0.034,
+        "output_cost_per_second_720p": 0.07,
+        "source": "https://fal.ai/models/alibaba/happy-wan/prime/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
         ],
         "supported_output_modalities": [
             "video"
@@ -134631,13 +134850,17 @@
     },
     "fal_ai/blackforestlabs/flux-3.1/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.12, $0.22, $0.28, and $0.41 per second at 720p, 1080p, 1440p, and 4K); fal charges x-fal-billable-units times the pricing API unit price $0.06, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.12, $0.22, $0.28, and $0.41 per second at 720p, 1080p, 1440p, and 4K); the page lists these rates with a limited-time 50% off until 2026-12-23 08:00 UTC, then 25% off until 2027-01-06 08:00 UTC, then the page rate; fal charges x-fal-billable-units times the pricing API unit price $0.06, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; scheduled_pricing moves the row to 25% off the page rate on 2026-12-23 08:00 UTC and to the page rate on 2027-01-06 08:00 UTC, as the page states (ruling fal-ai-promotional-rates-apply-until-promotion-ends)"},
         "mode": "video_generation",
         "output_cost_per_second": 0.06,
         "output_cost_per_second_1080p": 0.11,
         "output_cost_per_second_2k": 0.14,
         "output_cost_per_second_4k": 0.205,
         "output_cost_per_second_720p": 0.06,
+        "scheduled_pricing": [
+            {"effective_at":"2026-12-23T08:00:00Z","output_cost_per_second":0.09,"output_cost_per_second_720p":0.09,"output_cost_per_second_1080p":0.165,"output_cost_per_second_2k":0.21,"output_cost_per_second_4k":0.3075,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/text-to-video"},
+            {"effective_at":"2027-01-06T08:00:00Z","output_cost_per_second":0.12,"output_cost_per_second_720p":0.12,"output_cost_per_second_1080p":0.22,"output_cost_per_second_2k":0.28,"output_cost_per_second_4k":0.41,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/text-to-video"}
+        ],
         "source": "https://fal.ai/models/blackforestlabs/flux-3.1/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -134651,13 +134874,17 @@
     },
     "fal_ai/blackforestlabs/flux-3.1/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.12, $0.22, $0.28, and $0.41 per second at 720p, 1080p, 1440p, and 4K); fal charges x-fal-billable-units times the pricing API unit price $0.06, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.12, $0.22, $0.28, and $0.41 per second at 720p, 1080p, 1440p, and 4K); the page lists these rates with a limited-time 50% off until 2026-12-23 08:00 UTC, then 25% off until 2027-01-06 08:00 UTC, then the page rate; fal charges x-fal-billable-units times the pricing API unit price $0.06, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; scheduled_pricing moves the row to 25% off the page rate on 2026-12-23 08:00 UTC and to the page rate on 2027-01-06 08:00 UTC, as the page states (ruling fal-ai-promotional-rates-apply-until-promotion-ends)"},
         "mode": "video_generation",
         "output_cost_per_second": 0.06,
         "output_cost_per_second_1080p": 0.11,
         "output_cost_per_second_2k": 0.14,
         "output_cost_per_second_4k": 0.205,
         "output_cost_per_second_720p": 0.06,
+        "scheduled_pricing": [
+            {"effective_at":"2026-12-23T08:00:00Z","output_cost_per_second":0.09,"output_cost_per_second_720p":0.09,"output_cost_per_second_1080p":0.165,"output_cost_per_second_2k":0.21,"output_cost_per_second_4k":0.3075,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/image-to-video"},
+            {"effective_at":"2027-01-06T08:00:00Z","output_cost_per_second":0.12,"output_cost_per_second_720p":0.12,"output_cost_per_second_1080p":0.22,"output_cost_per_second_2k":0.28,"output_cost_per_second_4k":0.41,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/image-to-video"}
+        ],
         "source": "https://fal.ai/models/blackforestlabs/flux-3.1/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -134672,13 +134899,17 @@
     },
     "fal_ai/blackforestlabs/flux-3.1/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.13, $0.23, $0.30, and $0.44 per second at 720p, 1080p, 1440p, and 4K); fal charges x-fal-billable-units times the pricing API unit price $0.065, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.13, $0.23, $0.30, and $0.44 per second at 720p, 1080p, 1440p, and 4K); the page lists these rates with a limited-time 50% off until 2026-12-23 08:00 UTC, then 25% off until 2027-01-06 08:00 UTC, then the page rate; fal charges x-fal-billable-units times the pricing API unit price $0.065, and one second is 1 unit at 720p; 720p and 1080p measured against the usage API on 2026-12-09, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; scheduled_pricing moves the row to 25% off the page rate on 2026-12-23 08:00 UTC and to the page rate on 2027-01-06 08:00 UTC, as the page states (ruling fal-ai-promotional-rates-apply-until-promotion-ends)"},
         "mode": "video_generation",
         "output_cost_per_second": 0.065,
         "output_cost_per_second_1080p": 0.115,
         "output_cost_per_second_2k": 0.15,
         "output_cost_per_second_4k": 0.22,
         "output_cost_per_second_720p": 0.065,
+        "scheduled_pricing": [
+            {"effective_at":"2026-12-23T08:00:00Z","output_cost_per_second":0.0975,"output_cost_per_second_720p":0.0975,"output_cost_per_second_1080p":0.1725,"output_cost_per_second_2k":0.225,"output_cost_per_second_4k":0.33,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/reference-to-video"},
+            {"effective_at":"2027-01-06T08:00:00Z","output_cost_per_second":0.13,"output_cost_per_second_720p":0.13,"output_cost_per_second_1080p":0.23,"output_cost_per_second_2k":0.3,"output_cost_per_second_4k":0.44,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/reference-to-video"}
+        ],
         "source": "https://fal.ai/models/blackforestlabs/flux-3.1/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -134731,7 +134962,7 @@
     },
     "fal_ai/alibaba/happy-wan/us/prime/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate, live on 2026-12-10 (fal charged $0.17 for a 5 second 480p video); the page prints the promotion end as January 14, 2026 at 00:00 UTC, a date already past, so the page is re-read from 2026-12-14 (the end date its sibling Prime pages printed on 2026-12-07); the regular rates of $0.068 (480p), $0.14 (720p) and $0.28 (1080p) per second apply once the promotion ends (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2027-01-13 (UTC) per the page; the regular rates of $0.068 (480p), $0.14 (720p) and $0.28 (1080p) per second apply from 2027-01-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
         "mode": "video_generation",
         "output_cost_per_second": 0.14,
         "output_cost_per_second_1080p": 0.14,
@@ -134750,7 +134981,7 @@
     },
     "fal_ai/alibaba/happy-wan/us/prime/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate, live on 2026-12-10 (fal charged $0.17 for a 5 second 480p video); the page prints the promotion end as January 14, 2026 at 00:00 UTC, a date already past, so the page is re-read from 2026-12-14 (the end date its sibling Prime pages printed on 2026-12-07); the regular rates of $0.068 (480p), $0.14 (720p) and $0.28 (1080p) per second apply once the promotion ends (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate; promotional 50% off rate through 2027-01-13 (UTC) per the page; the regular rates of $0.068 (480p), $0.14 (720p) and $0.28 (1080p) per second apply from 2027-01-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10)"},
         "mode": "video_generation",
         "output_cost_per_second": 0.14,
         "output_cost_per_second_1080p": 0.14,
@@ -135022,5 +135253,407 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "sarvam/qwen38-27b": {
+        "cache_read_input_token_cost": 5.319148936e-08,
+        "input_cost_per_token": 1.914893617e-07,
+        "litellm_provider": "sarvam",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 262144,
+        "mode": "chat",
+        "output_cost_per_token": 2.446808511e-06,
+        "source": "https://www.sarvam.ai/token-factory/pricing",
+        "supports_audio_input": false,
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_video_input": false,
+        "supports_vision": true
+    },
+    "opencode_go/glm-5.4": {
+        "litellm_provider": "opencode_go",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 1.4e-06,
+        "output_cost_per_token": 4.4e-06,
+        "cache_read_input_token_cost": 2.6e-07,
+        "max_output_tokens": 131072,
+        "max_input_tokens": 1000000,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_vision": true,
+        "source": "https://opencode.ai/v2/docs/console/go/"
+    },
+    "opencode_go/hy4": {
+        "litellm_provider": "opencode_go",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 8.34e-07,
+        "output_cost_per_token": 2.501e-06,
+        "cache_read_input_token_cost": 4.2e-08,
+        "max_output_tokens": 65536,
+        "max_input_tokens": 983040,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_vision": true,
+        "source": "https://opencode.ai/v2/docs/console/go/"
+    },
+    "opencode_go/hy4-flash": {
+        "litellm_provider": "opencode_go",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 7e-08,
+        "output_cost_per_token": 2.81e-07,
+        "cache_read_input_token_cost": 3e-09,
+        "max_output_tokens": 65536,
+        "max_input_tokens": 983040,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_vision": true,
+        "source": "https://opencode.ai/v2/docs/console/go/"
+    },
+    "opencode_go/longcat-2.5": {
+        "litellm_provider": "opencode_go",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 3e-07,
+        "output_cost_per_token": 1.2e-06,
+        "cache_read_input_token_cost": 6e-09,
+        "cache_creation_input_token_cost": 0.0,
+        "max_output_tokens": 262144,
+        "max_input_tokens": 1000000,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_vision": true,
+        "source": "https://opencode.ai/v2/docs/console/go/"
+    },
+    "opencode_go/minimax-m4": {
+        "litellm_provider": "opencode_go",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 8e-07,
+        "output_cost_per_token": 3.1e-06,
+        "cache_read_input_token_cost": 5e-08,
+        "max_output_tokens": 262144,
+        "max_input_tokens": 1000000,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_vision": true,
+        "source": "https://opencode.ai/v2/docs/console/go/"
+    },
+    "opencode_go/subq-savant-1.4-free": {
+        "input_cost_per_token": 0,
+        "litellm_provider": "opencode_go",
+        "max_input_tokens": 4194304,
+        "max_output_tokens": 4194304,
+        "mode": "responses",
+        "output_cost_per_token": 0,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://opencode.ai/inference/go/v1/models",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "supports_function_calling": true,
+        "supports_pdf_input": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
+    "opencode_go/step-5": {
+        "litellm_provider": "opencode_go",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ],
+        "input_cost_per_token": 1e-06,
+        "output_cost_per_token": 2.7e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "max_output_tokens": 65536,
+        "max_input_tokens": 1000000,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+        ],
+        "supports_response_schema": true,
+        "supports_video_input": true,
+        "supports_vision": true,
+        "source": "https://opencode.ai/zen/go/v1/models"
+    },
+    "opencode_go/qwen4-max": {
+        "litellm_provider": "opencode_go",
+        "mode": "chat",
+        "supported_endpoints": [
+            "/v1/messages"
+        ],
+        "input_cost_per_token": 1.5e-06,
+        "output_cost_per_token": 4.5e-06,
+        "cache_read_input_token_cost": 7.5e-08,
+        "cache_creation_input_token_cost": 1.875e-06,
+        "cache_creation_input_token_cost_above_1hr": 3e-06,
+        "max_output_tokens": 262144,
+        "max_input_tokens": 1000000,
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_vision": true,
+        "source": "https://opencode.ai/v2/docs/console/go/"
+    },
+    "gemini/gemini-transcribe-1": {
+        "input_cost_per_audio_token": 1.25e-06,
+        "input_cost_per_token": 1.25e-06,
+        "litellm_provider": "gemini",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 262144,
+        "mode": "audio_transcription",
+        "output_cost_per_token": 7.5e-06,
+        "rpm": 150,
+        "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-transcribe-1",
+        "supported_endpoints": [
+            "/v1/audio/transcriptions"
+        ],
+        "supported_modalities": [
+            "text",
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true,
+        "supports_function_calling": false,
+        "supports_prompt_caching": false,
+        "tpm": 1000000
+    },
+    "gemini/gemini-transcribe-live-1": {
+        "input_cost_per_audio_token": 2.5e-06,
+        "input_cost_per_token": 2.5e-06,
+        "litellm_provider": "gemini",
+        "max_input_tokens": 32768,
+        "max_output_tokens": 8192,
+        "mode": "audio_transcription",
+        "output_cost_per_token": 1.5e-05,
+        "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-transcribe-live-1",
+        "supported_endpoints": [
+            "/v1/realtime"
+        ],
+        "supported_modalities": [
+            "audio"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_audio_input": true,
+        "supports_function_calling": false,
+        "supports_prompt_caching": false,
+        "tpm": 200000
+    },
+    "fal_ai/blackforestlabs/flux-3.1/fast/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.10, $0.20, $0.26, and $0.39 per second at 720p, 1080p, 1440p, and 4K); the page lists these rates with a limited-time 50% off until 2026-12-23 08:00 UTC, then 25% off until 2027-01-06 08:00 UTC, then the page rate; fal charges x-fal-billable-units times the pricing API unit price $0.05, and one second is 1 unit at 720p; 720p and 1080p measured from x-fal-billable-units on 2026-12-10, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; scheduled_pricing moves the row to 25% off the page rate on 2026-12-23 08:00 UTC and to the page rate on 2027-01-06 08:00 UTC, as the page states (ruling fal-ai-promotional-rates-apply-until-promotion-ends)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.05,
+        "output_cost_per_second_1080p": 0.1,
+        "output_cost_per_second_2k": 0.13,
+        "output_cost_per_second_4k": 0.195,
+        "output_cost_per_second_720p": 0.05,
+        "scheduled_pricing": [
+            {"effective_at":"2026-12-23T08:00:00Z","output_cost_per_second":0.075,"output_cost_per_second_720p":0.075,"output_cost_per_second_1080p":0.15,"output_cost_per_second_2k":0.195,"output_cost_per_second_4k":0.2925,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/fast/text-to-video"},
+            {"effective_at":"2027-01-06T08:00:00Z","output_cost_per_second":0.1,"output_cost_per_second_720p":0.1,"output_cost_per_second_1080p":0.2,"output_cost_per_second_2k":0.26,"output_cost_per_second_4k":0.39,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/fast/text-to-video"}
+        ],
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/fast/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/blackforestlabs/flux-3.1/fast/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.10, $0.20, $0.26, and $0.39 per second at 720p, 1080p, 1440p, and 4K); the page lists these rates with a limited-time 50% off until 2026-12-23 08:00 UTC, then 25% off until 2027-01-06 08:00 UTC, then the page rate; fal charges x-fal-billable-units times the pricing API unit price $0.05, and one second is 1 unit at 720p; 720p and 1080p measured from x-fal-billable-units on 2026-12-10, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; scheduled_pricing moves the row to 25% off the page rate on 2026-12-23 08:00 UTC and to the page rate on 2027-01-06 08:00 UTC, as the page states (ruling fal-ai-promotional-rates-apply-until-promotion-ends)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.05,
+        "output_cost_per_second_1080p": 0.1,
+        "output_cost_per_second_2k": 0.13,
+        "output_cost_per_second_4k": 0.195,
+        "output_cost_per_second_720p": 0.05,
+        "scheduled_pricing": [
+            {"effective_at":"2026-12-23T08:00:00Z","output_cost_per_second":0.075,"output_cost_per_second_720p":0.075,"output_cost_per_second_1080p":0.15,"output_cost_per_second_2k":0.195,"output_cost_per_second_4k":0.2925,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/fast/image-to-video"},
+            {"effective_at":"2027-01-06T08:00:00Z","output_cost_per_second":0.1,"output_cost_per_second_720p":0.1,"output_cost_per_second_1080p":0.2,"output_cost_per_second_2k":0.26,"output_cost_per_second_4k":0.39,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/fast/image-to-video"}
+        ],
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/fast/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/blackforestlabs/flux-3.1/fast/reference-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills, which is half the page rate ($0.11, $0.21, $0.28, and $0.42 per second at 720p, 1080p, 1440p, and 4K); the page lists these rates with a limited-time 50% off until 2026-12-23 08:00 UTC, then 25% off until 2027-01-06 08:00 UTC, then the page rate; fal charges x-fal-billable-units times the pricing API unit price $0.055, and one second is 1 unit at 720p; 720p and 1080p measured from x-fal-billable-units on 2026-12-10, 1440p and 4K derived from the same ratio; output_cost_per_second is the default resolution 720p rate; output_cost_per_second_2k is the 1440p rate; scheduled_pricing moves the row to 25% off the page rate on 2026-12-23 08:00 UTC and to the page rate on 2027-01-06 08:00 UTC, as the page states (ruling fal-ai-promotional-rates-apply-until-promotion-ends)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.055,
+        "output_cost_per_second_1080p": 0.105,
+        "output_cost_per_second_2k": 0.14,
+        "output_cost_per_second_4k": 0.21,
+        "output_cost_per_second_720p": 0.055,
+        "scheduled_pricing": [
+            {"effective_at":"2026-12-23T08:00:00Z","output_cost_per_second":0.0825,"output_cost_per_second_720p":0.0825,"output_cost_per_second_1080p":0.1575,"output_cost_per_second_2k":0.21,"output_cost_per_second_4k":0.315,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/fast/reference-to-video"},
+            {"effective_at":"2027-01-06T08:00:00Z","output_cost_per_second":0.11,"output_cost_per_second_720p":0.11,"output_cost_per_second_1080p":0.21,"output_cost_per_second_2k":0.28,"output_cost_per_second_4k":0.42,"source":"https://fal.ai/models/blackforestlabs/flux-3.1/fast/reference-to-video"}
+        ],
+        "source": "https://fal.ai/models/blackforestlabs/flux-3.1/fast/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017-spot": {
+        "cache_read_input_token_cost": 4e-09,
+        "input_cost_per_token": 2e-07,
+        "litellm_provider": "together_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 8e-07,
+        "source": "https://api.together.ai/v1/models",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "global.openai.gpt-6.3-astra": {
+        "cache_creation_input_token_cost": 1e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 2e-05,
+        "cache_read_input_token_cost": 4e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
+        "input_cost_per_token": 8e-06,
+        "input_cost_per_token_above_272k_tokens": 1.6e-05,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 4e-05,
+        "output_cost_per_token_above_272k_tokens": 6e-05,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_bedrock_converse_tool_result_images": false,
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_openai_prompt_cache_breakpoint": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_sampling_params": false,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true
+    },
+    "us.openai.gpt-6.3-astra": {
+        "cache_creation_input_token_cost": 1.1e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 2.2e-05,
+        "cache_read_input_token_cost": 4.4e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 8.8e-07,
+        "input_cost_per_token": 8.8e-06,
+        "input_cost_per_token_above_272k_tokens": 1.76e-05,
+        "litellm_provider": "bedrock_converse",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-05,
+        "output_cost_per_token_above_272k_tokens": 6.6e-05,
+        "source": "https://developers.openai.com/api/docs/pricing",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_bedrock_converse_tool_result_images": false,
+        "supports_bedrock_runtime_chat_completions_response_format": true,
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_openai_prompt_cache_breakpoint": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_sampling_params": false,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true
+    },
+    "chatgpt/gpt-6.3-astra": {
+        "litellm_provider": "chatgpt",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "responses",
+        "source": "https://learn.chatgpt.com/docs/models",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true
     }
 }

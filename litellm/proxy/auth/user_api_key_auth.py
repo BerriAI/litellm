@@ -207,7 +207,6 @@ from litellm.proxy.litellm_pre_call_utils import (
     configured_proxy_auth_header,
     pre_call_served_model,
     request_served_model,
-    sanitize_for_log,
 )
 from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.proxy.spend_tracking.carried_budget_state import (
@@ -2076,7 +2075,7 @@ async def _preflight_failure_request_data(
     from litellm.proxy.litellm_pre_call_utils import (
         _drop_client_session_metadata,  # pyright: ignore[reportPrivateUsage]  # share the post-body rule for proxy-set session keys
         get_chain_id_from_headers,
-        key_and_team_logging_fields,
+        refused_request_logging_fields,
     )
     from litellm.proxy.proxy_server import proxy_config
     from litellm.proxy.utils import (
@@ -2096,7 +2095,7 @@ async def _preflight_failure_request_data(
         **({"metadata": _preflight_failure_trace_metadata(request, body, chain_id)} if chain_id else {}),
         "litellm_call_id": resolve_litellm_call_id(request.headers.get("x-litellm-call-id")),
         "call_type": call_type,
-        **key_and_team_logging_fields(user_api_key_dict=cached_key, proxy_config=proxy_config),
+        **refused_request_logging_fields(user_api_key_dict=cached_key, proxy_config=proxy_config),
     }
 
 
@@ -3352,6 +3351,13 @@ async def run_centralized_common_checks(
             request_data=tag_target,
             user_api_key_dict=user_api_key_auth_obj,
         )
+    await LiteLLMProxyRequestSetup.apply_ai_tool_budget_tags_pre_auth(
+        request=request,
+        request_data=request_data,
+        user_api_key_dict=user_api_key_auth_obj,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    )
 
     bind_admission_counter_keys(user_api_key_auth_obj, end_user_id=end_user_id)
     bind_committed_admission_counters(user_api_key_auth_obj, end_user_id=end_user_id)
@@ -4379,15 +4385,8 @@ async def enforce_key_and_fallback_model_access(
     await _normalize_claude_model(request_data, valid_token, request, route)
     await _resolve_router_settings_model_group_alias(request_data, valid_token, request, route)
     _resolve_codex_native_chatgpt_model(request_data, valid_token, request, route)
-    config: Final = valid_token.config
 
-    if config != {}:
-        model_list: Final = config.get("model_list", [])
-        new_model_list: Final = model_list
-        verbose_proxy_logger.debug("new llm router model list %s", sanitize_for_log(new_model_list))
-    elif isinstance(valid_token.models, list) and "all-team-models" in valid_token.models:
-        pass
-    else:
+    if not (isinstance(valid_token.models, list) and "all-team-models" in valid_token.models):
         model: Final = get_model_from_request_context(
             request_data=request_data,
             route=route,

@@ -545,6 +545,7 @@ _OAUTH_STATE_REDIS_COOKIE_PREFIX: Final = "redis:"
 _OAUTH_STATE_REDIS_COOKIE_SEPARATOR: Final = "."
 _OAUTH_STATE_REDIS_VALUE_PREFIX: Final = "redis_v1:"
 _OAUTH_STATE_REDIS_MAX_BYTES: Final = 128 * 1024
+_CALLBACK_REDIRECT_URL_WARN_BYTES: Final = 8 * 1024
 
 
 def _oauth_state_cookie_name(relay_state: str) -> str:
@@ -601,7 +602,9 @@ def _refuse_a_cookie_the_browser_drops(request: Request, relay_state: str, encod
     if _browser_drops_cookie(request, relay_state, encoded_state):
         verbose_logger.warning(
             "mcp oauth: refusing to authorize server %s, since its sealed state passes the browser's %d-byte "
-            "cookie limit even at the narrowest scope",
+            "cookie limit even at the narrowest scope; configure Redis "
+            "(general_settings.coordination_redis, a Redis litellm_settings.cache, or REDIS_* env vars) "
+            "to store oversized OAuth state",
             server_id,
             _BROWSER_COOKIE_BYTES,
         )
@@ -704,6 +707,11 @@ async def _stash_oauth_state_in_redis(relay_state: str, encoded_state: str) -> s
     if not written:
         verbose_logger.warning("mcp oauth state: redis write returned no confirmation, falling back to cookie")
         return None
+    verbose_logger.info(
+        "mcp oauth state: stored %d-byte sealed state in Redis (ttl=%ds)",
+        sealed_bytes,
+        _OAUTH_STATE_COOKIE_TTL_SECONDS,
+    )
     return f"{_OAUTH_STATE_REDIS_COOKIE_PREFIX}{browser_nonce}{_OAUTH_STATE_REDIS_COOKIE_SEPARATOR}{signature}"
 
 
@@ -720,7 +728,17 @@ async def _store_oauth_state(
     redis_cookie: Final = await _stash_oauth_state_in_redis(relay_state, widest_state)
     if redis_cookie is not None:
         return widest_scope, redis_cookie
-    return _widest_scope_whose_state_fits_a_cookie(request, relay_state, scope_choices, seal_state)
+    selected_scope, selected_state = _widest_scope_whose_state_fits_a_cookie(
+        request, relay_state, scope_choices, seal_state
+    )
+    if selected_scope != widest_scope:
+        verbose_logger.warning(
+            "mcp oauth state: oversized state exceeded the %d-byte browser cookie limit and could not be stored in Redis; "
+            "narrowed requested scopes to fit in a cookie (configure general_settings.coordination_redis, "
+            "a Redis litellm_settings.cache, or REDIS_* env vars to preserve full scopes in Redis)",
+            _BROWSER_COOKIE_BYTES,
+        )
+    return selected_scope, selected_state
 
 
 def _resolve_encoded_oauth_state(request: Request, state: str) -> str:
@@ -1294,7 +1312,11 @@ async def _managed_authorization_scope(
     kept_scope: Final = (
         None
         if prior_grant is None or asks_for_wildcard(scope)
-        else " ".join(name for name in prior_scopes if not requestable or requestable.issuperset(name.split(",")))
+        else " ".join(
+            name
+            for name in prior_scopes
+            if not requestable or name in requestable or requestable.issuperset(name.split(","))
+        )
     )
     refused_scope: Final = " ".join(prior_grant.get("needs_scopes") or ()) if prior_grant is not None else None
     merged_scope: Final = union_scopes(union_scopes(kept_scope, refused_scope), scope)
@@ -3180,6 +3202,16 @@ async def callback(
         )
         params = {"code": returned_code, "state": original_state}
         complete_returned_url = _append_query_params(redirect_uri, params)
+        redirect_url_bytes: Final = len(complete_returned_url.encode())
+        if redirect_url_bytes > _CALLBACK_REDIRECT_URL_WARN_BYTES:
+            scope_count: Final = len(managed_scope.split()) if isinstance(managed_scope, str) else 0
+            verbose_logger.warning(
+                "mcp oauth callback: redirect URL is %d bytes (%d scopes), exceeding %d bytes; "
+                "reverse proxies with tight URI or header limits (for example nginx large_client_header_buffers) may reject it",
+                redirect_url_bytes,
+                scope_count,
+                _CALLBACK_REDIRECT_URL_WARN_BYTES,
+            )
         response = RedirectResponse(url=complete_returned_url, status_code=302)
         _clear_oauth_state_cookie(response, request, state)
         return response

@@ -139,3 +139,9 @@ def get_optional_params_image_gen(
         if k not in default_params:
             optional_params[k] = passed_params[k]
     return optional_params
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

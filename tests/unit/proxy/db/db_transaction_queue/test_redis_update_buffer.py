@@ -11,7 +11,11 @@ from redis.exceptions import RedisError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.redis_cache import RedisCache
-from litellm.constants import REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY
+from litellm.constants import (
+    REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY,
+    REDIS_SPEND_LOGS_BUFFER_KEY,
+    REDIS_UPDATE_BUFFER_KEY,
+)
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
@@ -23,6 +27,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     build_window_spend_transaction,
 )
 from litellm.proxy.proxy_server import ProxyStartupEvent
+from litellm.types.services import ServiceTypes
 
 
 def _daily_tag_spend_update_transactions() -> dict[str, DailyTagSpendTransaction]:
@@ -57,7 +62,7 @@ def _daily_tag_spend_update_transactions() -> dict[str, DailyTagSpendTransaction
 async def test_daily_tag_spend_restored_to_in_memory_queue_on_rpush_failure(
     redis_update_buffer: RedisUpdateBuffer, mock_redis_cache: AsyncMock
 ):
-    mock_redis_cache.async_rpush = AsyncMock(side_effect=ConnectionError("redis went away"))
+    mock_redis_cache.async_rpush_and_trim = AsyncMock(side_effect=ConnectionError("redis went away"))
     queue: Final = DailySpendUpdateQueue()
     original_transactions: Final = _daily_tag_spend_update_transactions()
     await queue.add_update(original_transactions)
@@ -71,19 +76,19 @@ async def test_daily_tag_spend_restored_to_in_memory_queue_on_rpush_failure(
 async def test_daily_tag_spend_restored_after_rpush_failure_is_pushed_once_on_next_tick(
     redis_update_buffer: RedisUpdateBuffer, mock_redis_cache: AsyncMock
 ):
-    mock_redis_cache.async_rpush = AsyncMock(side_effect=ConnectionError("redis went away"))
+    mock_redis_cache.async_rpush_and_trim = AsyncMock(side_effect=ConnectionError("redis went away"))
     queue: Final = DailySpendUpdateQueue()
     original_transactions: Final = _daily_tag_spend_update_transactions()
     await queue.add_update(original_transactions)
 
     await redis_update_buffer.store_in_memory_daily_tag_spend_updates_in_redis(queue)
-    mock_redis_cache.async_rpush = AsyncMock(return_value=1)
+    mock_redis_cache.async_rpush_and_trim = AsyncMock(return_value=1)
 
     await redis_update_buffer.store_in_memory_daily_tag_spend_updates_in_redis(queue)
 
-    mock_redis_cache.async_rpush.assert_called_once()
-    redis_key: Final = mock_redis_cache.async_rpush.call_args.kwargs["key"]
-    values: Final = mock_redis_cache.async_rpush.call_args.kwargs["values"]
+    mock_redis_cache.async_rpush_and_trim.assert_called_once()
+    redis_key: Final = mock_redis_cache.async_rpush_and_trim.call_args.kwargs["key"]
+    values: Final = mock_redis_cache.async_rpush_and_trim.call_args.kwargs["values"]
     assert redis_key == REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY
     assert json.loads(values[0]) == json.loads(safe_dumps(original_transactions))
     assert await queue.flush_and_get_aggregated_daily_spend_update_transactions() == {}
@@ -895,15 +900,18 @@ async def test_store_in_memory_spend_updates_restores_budget_window_spend_on_rpu
 class _ListRedis:
     def __init__(self) -> None:
         self.rows: list[str] = []
+        self.ttls: dict[str, int | None] = {}
 
     async def async_rpush(self, key: str, values: list[str]) -> int:
         self.rows.extend(values)
         return len(self.rows)
 
-    async def async_rpush_and_trim(self, key: str, values: list[str], max_len: int) -> int:
+    async def async_rpush_and_trim(self, key: str, values: list[str], max_len: int, ttl: int | None = None) -> int:
         self.rows.extend(values)
         pushed_len = len(self.rows)
-        del self.rows[:-max_len]
+        if max_len > 0:
+            del self.rows[:-max_len]
+        self.ttls[key] = ttl
         return pushed_len
 
     async def async_lpop(self, key: str, count: int | None = None, **kwargs: object) -> list[str] | None:
@@ -973,6 +981,93 @@ async def test_store_spend_logs_in_redis_is_off_unless_transaction_buffering_is_
 
 
 @pytest.mark.asyncio
+async def test_store_in_memory_spend_updates_skips_all_empty_spend_payload(
+    redis_update_buffer: RedisUpdateBuffer, mock_redis_cache: AsyncMock
+):
+    mock_redis_cache.async_rpush_pipeline = AsyncMock(return_value=[])
+    await redis_update_buffer.store_in_memory_spend_updates_in_redis(
+        spend_update_queue=SpendUpdateQueue(),
+        daily_spend_update_queue=DailySpendUpdateQueue(),
+        daily_team_spend_update_queue=DailySpendUpdateQueue(),
+        daily_org_spend_update_queue=DailySpendUpdateQueue(),
+        daily_end_user_spend_update_queue=DailySpendUpdateQueue(),
+        daily_agent_spend_update_queue=DailySpendUpdateQueue(),
+        daily_customer_member_spend_update_queue=DailySpendUpdateQueue(),
+    )
+    mock_redis_cache.async_rpush_pipeline.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_store_in_memory_spend_updates_caps_expires_warns_and_bounds_gauge(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    redis_update_buffer: RedisUpdateBuffer,
+    mock_redis_cache: AsyncMock,
+):
+    from litellm.proxy.db.db_transaction_queue import redis_update_buffer as buf_mod
+
+    monkeypatch.setattr(buf_mod, "REDIS_TRANSACTION_BUFFER_MAX_LEN", 2)
+    monkeypatch.setattr(buf_mod, "REDIS_TRANSACTION_BUFFER_TTL_SECONDS", 3600)
+    mock_redis_cache.async_rpush_pipeline = AsyncMock(return_value=[4])
+    emitted: list[tuple[ServiceTypes, int]] = []
+
+    async def record_event(service: ServiceTypes, queue_size: int) -> None:
+        emitted.append((service, queue_size))
+
+    monkeypatch.setattr(redis_update_buffer, "_emit_new_item_added_to_redis_buffer_event", record_event)
+
+    spend_queue: Final = await _spend_queue_with_one_update()
+    with caplog.at_level("WARNING", logger="LiteLLM Proxy"):
+        await redis_update_buffer.store_in_memory_spend_updates_in_redis(
+            spend_update_queue=spend_queue,
+            daily_spend_update_queue=DailySpendUpdateQueue(),
+            daily_team_spend_update_queue=DailySpendUpdateQueue(),
+            daily_org_spend_update_queue=DailySpendUpdateQueue(),
+            daily_end_user_spend_update_queue=DailySpendUpdateQueue(),
+            daily_agent_spend_update_queue=DailySpendUpdateQueue(),
+            daily_customer_member_spend_update_queue=DailySpendUpdateQueue(),
+        )
+
+    rpush_list = mock_redis_cache.async_rpush_pipeline.call_args.kwargs["rpush_list"]
+    assert len(rpush_list) == 1
+    assert rpush_list[0]["max_len"] == 2
+    assert rpush_list[0]["ttl"] == 3600
+    assert emitted == [(ServiceTypes.REDIS_SPEND_UPDATE_QUEUE, 2)]
+    assert any(
+        REDIS_UPDATE_BUFFER_KEY in record.message and "dropped 2 oldest" in record.message
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_spend_logs_and_daily_tag_pass_positive_ttl_and_emit_gauges(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    redis = _ListRedis()
+    buffer = RedisUpdateBuffer(redis_cache=redis)
+    buffer.should_commit_spend_updates_to_redis = MagicMock(return_value=True)
+    emitted: list[tuple[ServiceTypes, int]] = []
+
+    async def record_event(service: ServiceTypes, queue_size: int) -> None:
+        emitted.append((service, queue_size))
+
+    monkeypatch.setattr(buffer, "_emit_new_item_added_to_redis_buffer_event", record_event)
+
+    assert await buffer.store_spend_logs_in_redis([{"request_id": "a"}, {"request_id": "b"}], max_rows=2) is True
+    assert redis.ttls[REDIS_SPEND_LOGS_BUFFER_KEY] is not None
+    assert redis.ttls[REDIS_SPEND_LOGS_BUFFER_KEY] > 0
+
+    tag_queue = await _daily_queue_with_one_update()
+    await buffer.store_in_memory_daily_tag_spend_updates_in_redis(tag_queue)
+    assert redis.ttls[REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY] is not None
+    assert redis.ttls[REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY] > 0
+    assert emitted == [
+        (ServiceTypes.REDIS_SPEND_LOGS_QUEUE, 2),
+        (ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE, 3),
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [ConnectionError("redis down"), RedisError("redis down")])
 async def test_tool_discoveries_go_back_on_the_queue_when_the_redis_push_fails(failure: Exception):
     redis_cache = MagicMock()
@@ -999,3 +1094,62 @@ async def test_buffer_without_redis_installed_skips_redis_work_when_no_cache_is_
     await buffer.store_tool_discoveries_in_redis(queue)
 
     assert queue.flush() == [{"tool_name": "get_weather", "origin": "user_defined", "call_count": 1}]
+
+
+@pytest.mark.asyncio
+async def test_daily_tag_spend_drain_clears_queue_size_gauge(monkeypatch):
+    import asyncio
+
+    from litellm.proxy.db.db_transaction_queue import redis_update_buffer as rub
+
+    emitted: list[tuple[ServiceTypes, int]] = []
+
+    async def fake_hook(service, duration, call_type, event_metadata=None, **kwargs):
+        if event_metadata and "gauge_value" in event_metadata:
+            emitted.append((service, event_metadata["gauge_value"]))
+
+    monkeypatch.setattr(rub.service_logger_obj, "async_service_success_hook", fake_hook)
+
+    redis_cache = MagicMock()
+    redis_cache.async_lpop = AsyncMock(side_effect=[[_parked_daily_batch(0.0042)], None])
+    buffer = RedisUpdateBuffer(redis_cache=redis_cache)
+
+    drained = await buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer()
+    empty = await buffer.get_all_daily_tag_spend_update_transactions_from_redis_buffer()
+    await asyncio.sleep(0)
+
+    assert drained is not None
+    assert empty is None
+    assert emitted == [
+        (ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE, 0),
+        (ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE, 0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_spend_logs_gauge_refreshes_to_zero_on_non_draining_worker(monkeypatch):
+    from litellm.proxy.db.db_transaction_queue import redis_update_buffer as rub
+
+    emitted: list[tuple[ServiceTypes, int]] = []
+
+    async def fake_hook(service, duration, call_type, event_metadata=None, **kwargs):
+        if event_metadata and "gauge_value" in event_metadata:
+            emitted.append((service, event_metadata["gauge_value"]))
+
+    monkeypatch.setattr(rub.service_logger_obj, "async_service_success_hook", fake_hook)
+
+    redis_cache = MagicMock()
+    redis_cache.async_rpush_and_trim = AsyncMock(return_value=2)
+    redis_cache.async_llen_pipeline = AsyncMock(return_value=(0,))
+    buffer = RedisUpdateBuffer(redis_cache=redis_cache)
+    monkeypatch.setattr(buffer, "should_commit_spend_updates_to_redis", lambda: True)
+
+    assert await buffer.store_spend_logs_in_redis(rows=[{"request_id": "r1"}, {"request_id": "r2"}]) is True
+    assert await buffer.store_spend_logs_in_redis(rows=[]) is False
+    assert await buffer.store_spend_logs_in_redis(rows=[]) is False
+
+    assert emitted == [
+        (ServiceTypes.REDIS_SPEND_LOGS_QUEUE, 2),
+        (ServiceTypes.REDIS_SPEND_LOGS_QUEUE, 0),
+    ]
+    redis_cache.async_llen_pipeline.assert_awaited_once_with([REDIS_SPEND_LOGS_BUFFER_KEY])

@@ -72,6 +72,7 @@ def _provider_fields() -> dict[str, object]:
         "reasoning_content": SECRET,
         "reasoning": SECRET,
         "reasoning_text": SECRET,
+        "json_mode_preamble_text": SECRET,
         "reasoning_details": [{"type": "reasoning.text", "text": SECRET, "index": 0, "format": "unknown"}],
         "thinking_blocks": [{"type": "thinking", "thinking": SECRET}],
         "reasoningContentBlocks": [{"reasoningText": {"text": SECRET}}],

@@ -21,7 +21,12 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.exceptions import UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
+    as_object_list,
+    as_str_mapping,
+    drops_unsupported_params,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
@@ -56,7 +61,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolChoiceObjectParam,
 )
 from litellm.types.utils import ModelResponse, ModelResponseStream
-from litellm.utils import convert_to_model_response_object, supports_reasoning
+from litellm.utils import convert_to_model_response_object, supports_factory, supports_reasoning
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
@@ -101,7 +106,12 @@ _PROVIDER_DEFAULT_EFFORT: Final = "default"
 _SENT_AS_IS: Final = frozenset(
     ("temperature", "top_p", "stop", "response_format", "parallel_tool_calls", "prompt_cache_key")
 )
-_SENT_AS_IS_WHEN_SUPPORTED: Final = frozenset(("presence_penalty", "frequency_penalty", "n"))
+_MISTRAL_API_ONLY_PARAMS: Final = ("prompt_cache_key", "prediction")
+_LOGPROBS_PARAMS: Final = ("logprobs", "top_logprobs")
+_MAX_TOP_LOGPROBS: Final = 20
+_SENT_AS_IS_WHEN_SUPPORTED: Final = frozenset(
+    ("presence_penalty", "frequency_penalty", "n", "logprobs", "top_logprobs", "prediction")
+)
 _ACCEPTED_MESSAGE_FIELDS: Final = MappingProxyType(
     {
         "system": frozenset(("role", "content")),
@@ -136,6 +146,25 @@ def _public_reasoning_level(result: str | UnsupportedParamsError | None) -> str 
             return result
         case _:
             assert_never(result)
+
+
+def _returns_logprobs(model: str) -> bool:
+    return supports_factory(model.removeprefix("mistral/"), "mistral", "supports_logprobs")
+
+
+def _unusable_logprobs_params(params: Mapping[str, object]) -> tuple[str, ...]:
+    logprobs: Final = params.get("logprobs")
+    top_logprobs: Final = params.get("top_logprobs")
+    is_top_logprobs_usable: Final = (
+        logprobs is True
+        and isinstance(top_logprobs, int)
+        and not isinstance(top_logprobs, bool)
+        and 0 <= top_logprobs <= _MAX_TOP_LOGPROBS
+    )
+    return (
+        *(("logprobs",) if "logprobs" in params and not isinstance(logprobs, bool) else ()),
+        *(("top_logprobs",) if "top_logprobs" in params and not is_top_logprobs_usable else ()),
+    )
 
 
 class MistralConfig(OpenAIGPTConfig):
@@ -211,7 +240,8 @@ class MistralConfig(OpenAIGPTConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
         is_magistral: Final = "magistral" in model.lower()
         accepts_reasoning_effort: Final = self.accepts_reasoning(model)
-        accepts_prompt_cache_key: Final = self.custom_llm_provider == "mistral"
+        is_mistral_api: Final = self.custom_llm_provider == "mistral"
+        returns_logprobs: Final = is_mistral_api and _returns_logprobs(model)
         return [
             "stream",
             "temperature",
@@ -226,7 +256,8 @@ class MistralConfig(OpenAIGPTConfig):
             "parallel_tool_calls",
             *(("thinking",) if is_magistral else ()),
             *(("reasoning_effort",) if accepts_reasoning_effort else ()),
-            *(("prompt_cache_key",) if accepts_prompt_cache_key else ()),
+            *(_MISTRAL_API_ONLY_PARAMS if is_mistral_api else ()),
+            *(_LOGPROBS_PARAMS if returns_logprobs else ()),
         ]
 
     @staticmethod
@@ -270,9 +301,23 @@ class MistralConfig(OpenAIGPTConfig):
         optional_params: dict[str, object],
         model: str,
         drop_params: bool,
+        allowed_openai_params: Sequence[str] = (),
     ) -> dict[str, object]:
         requested: Final = _MISTRAL_REASONING_EFFORT_PARAMS.validate_python(non_default_params)
-        supported_params: Final = frozenset(self.get_supported_openai_params(model))
+        params: Final = cast(Mapping[str, object], non_default_params)  # cast-ok: untyped request params
+        unusable_logprobs: Final = (
+            tuple(param for param in _unusable_logprobs_params(params) if param not in allowed_openai_params)
+            if self.custom_llm_provider == "mistral"
+            else ()
+        )
+        if unusable_logprobs and not drops_unsupported_params(drop_params):
+            raise self._unusable_logprobs_error(model, unusable_logprobs)
+        supported_params: Final = frozenset(
+            (
+                *self.get_supported_openai_params(model),
+                *(_LOGPROBS_PARAMS if self.custom_llm_provider == "mistral" else ()),
+            )
+        ).difference(unusable_logprobs)
         reasoning_level: Final = (
             _public_reasoning_level(self._reasoning_level_to_send(model, requested, drop_params))
             if "reasoning_effort" in requested
@@ -320,6 +365,18 @@ class MistralConfig(OpenAIGPTConfig):
             if param in _SENT_AS_IS or (param in _SENT_AS_IS_WHEN_SUPPORTED and param in supported_params):
                 optional_params[param] = value
         return optional_params
+
+    def _unusable_logprobs_error(self, model: str, unusable: tuple[str, ...]) -> UnsupportedParamsError:
+        return UnsupportedParamsError(
+            message=(
+                f"{self.custom_llm_provider} does not support parameters: {list(unusable)}, for model={model}, "
+                "since Mistral takes a boolean logprobs, and a top_logprobs from 0 to "
+                f"{_MAX_TOP_LOGPROBS} only with logprobs=true. "
+                "To drop these, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+            ),
+            llm_provider=self.custom_llm_provider,
+            model=model,
+        )
 
     def _reasoning_level_to_send(
         self, model: str, requested: MistralReasoningEffortParams, drop_params: bool

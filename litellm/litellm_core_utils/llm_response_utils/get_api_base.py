@@ -28,6 +28,14 @@ def _github_app_api_base(params: LiteLLM_Params) -> str | None:
     return github_app.api_base if github_app is not None else None
 
 
+def configured_api_base(params: LiteLLM_Params) -> str | None:
+    if params.api_base:
+        return params.api_base
+    extra_params: Final = params.model_extra
+    base_url_alias: Final = extra_params.get("base_url") if extra_params is not None else None
+    return base_url_alias if isinstance(base_url_alias, str) and base_url_alias else params.api_base
+
+
 def _api_base_without_login(provider: str) -> str | None:
     if provider == "github_copilot":
         return litellm.GithubCopilotConfig().api_base_without_login()
@@ -85,12 +93,9 @@ def get_api_base(model: str, optional_params: object) -> str | None:
     github_app_api_base: Final = _github_app_api_base(_optional_params) if declared == "github_copilot" else None
     if github_app_api_base is not None:
         return github_app_api_base
-    if _optional_params.api_base is not None:
-        return _optional_params.api_base
-    extra_params: Final = _optional_params.model_extra
-    base_url_alias: Final = extra_params.get("base_url") if extra_params is not None else None
-    if isinstance(base_url_alias, str) and base_url_alias:
-        return base_url_alias
+    deployment_api_base: Final = configured_api_base(_optional_params)
+    if deployment_api_base is not None:
+        return deployment_api_base
 
     if declared is not None:
         return _api_base_without_login(declared)
