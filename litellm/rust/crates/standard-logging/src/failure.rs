@@ -161,7 +161,7 @@ impl ExceptionClass {
     }
 
     /// The class Python names `name`, `Exception` for a class this table does not hold.
-    pub fn named(name: &str) -> Self {
+    pub fn from_name(name: &str) -> Self {
         name.parse().unwrap_or(Self::Exception)
     }
 }
@@ -820,7 +820,7 @@ mod tests {
     #[case::known("RouterRateLimitError", ExceptionClass::RouterRateLimit)]
     #[case::unknown("SomethingElse", ExceptionClass::Exception)]
     fn a_class_is_found_by_its_python_name(#[case] name: &str, #[case] expected: ExceptionClass) {
-        assert_eq!(ExceptionClass::named(name), expected);
+        assert_eq!(ExceptionClass::from_name(name), expected);
     }
 
     #[rstest]

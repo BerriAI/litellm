@@ -24,7 +24,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import anyio.lowlevel
 import httpx
-import orjson
+import meteorjson
 import pytest
 import respx
 from fastapi import HTTPException, Request, Response
@@ -374,6 +374,26 @@ def test_audio_transcription_over_the_file_size_cap_is_rejected_as_a_bad_request
     assert error["param"] == "file"
 
 
+
+def test_audio_speech_answers_only_its_own_call_id_when_the_raised_error_carries_one(
+    client, auth_as, patched_speech_error, monkeypatch
+):
+    async def _busy(*args, **kwargs):
+        raise HTTPException(
+            status_code=429, detail="busy", headers={"Retry-After": "3", "X-Litellm-Call-Id": "raised-call-id"}
+        )
+
+    monkeypatch.setattr(proxy_server, "route_request", _busy)
+    with auth_as():
+        response = client.post(
+            "/v1/audio/speech",
+            json={"model": "tts-1", "input": "Hi", "voice": "alloy"},
+            headers={"x-litellm-call-id": "speech-call-1"},
+        )
+    assert response.status_code == 429, response.text
+    assert response.headers.get_list("x-litellm-call-id") == ["speech-call-1"]
+    assert response.headers.get("retry-after") == "3"
+
 def test_audio_speech_tag_routing_denial_is_typed_as_a_proxy_auth_error(
     client, auth_as, patched_speech_error, monkeypatch
 ):
@@ -615,7 +635,7 @@ async def test_audio_speech_chunk_generator_forwards_an_unread_upstream_stream()
 
 
 def _speech_request(payload: Mapping[str, str | bool]) -> Request:
-    body: Final = orjson.dumps(payload)
+    body: Final = meteorjson.dumps(payload)
 
     async def _receive() -> Message:
         return {"type": "http.request", "body": body, "more_body": False}

@@ -22,6 +22,8 @@ BASELINE_TEAM_MEMBER_PERMISSIONS: Final = [
 
 DEFAULT_TEAM_MEMBER_PERMISSIONS: Final = BASELINE_TEAM_MEMBER_PERMISSIONS
 
+_KNOWN_KEY_MANAGEMENT_ROUTES: Final = frozenset(route.value for route in KeyManagementRoutes)
+
 
 class _TeamAssignedKey(Protocol):
     @property
@@ -42,10 +44,14 @@ class TeamMemberPermissionChecks:
           DEFAULT_TEAM_MEMBER_PERMISSIONS.
         """
         if team_table.team_member_permissions is not None and isinstance(team_table.team_member_permissions, list):
-            permissions: Final = {KeyManagementRoutes(permission) for permission in team_table.team_member_permissions}
-            # Always include baseline permissions
-            permissions.update(BASELINE_TEAM_MEMBER_PERMISSIONS)
-            return list(permissions)
+            return list(
+                frozenset(
+                    KeyManagementRoutes(permission)
+                    for permission in team_table.team_member_permissions
+                    if permission in _KNOWN_KEY_MANAGEMENT_ROUTES
+                )
+                | frozenset(BASELINE_TEAM_MEMBER_PERMISSIONS)
+            )
 
         return DEFAULT_TEAM_MEMBER_PERMISSIONS
 

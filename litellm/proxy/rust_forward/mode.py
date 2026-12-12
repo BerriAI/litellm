@@ -34,6 +34,7 @@ class Mode(Enum):
 class Supervised:
     listener: PrivateListener
     trusted_proxies: str
+    prometheus_multiproc_dir: str | None = None
 
 
 RustForwardMode: TypeAlias = Mode | Supervised
@@ -128,6 +129,18 @@ def uvicorn_flags(mode: RustForwardMode) -> tuple[str, ...]:
             return (*_uvicorn_listener_flags(listener), "--no-proxy-headers")
         case Mode.DISABLED | Mode.SUPERVISOR:
             return ()
+        case _:
+            assert_never(mode)
+
+
+def prepared_prometheus_multiproc_dir(mode: RustForwardMode) -> str | None:
+    """The ``PROMETHEUS_MULTIPROC_DIR`` the supervisor created and wiped before starting this child and Rust, which
+    the child must neither wipe again nor drop, since Rust writes its samples there for the child's scrape."""
+    match mode:
+        case Supervised(prometheus_multiproc_dir=prepared):
+            return prepared
+        case Mode.DISABLED | Mode.SUPERVISOR:
+            return None
         case _:
             assert_never(mode)
 

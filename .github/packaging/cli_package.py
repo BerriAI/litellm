@@ -12,6 +12,7 @@ from zipfile import ZipFile, ZipInfo
 
 PACKAGE_DIR: Final = "litellm/cli"
 PACKAGE_NAME: Final = "litellm_cli"
+SOURCE_ALIAS: Final = f".data/platlib/{PACKAGE_NAME}/__init__.py"
 
 
 def editable_support(source: Path) -> tuple[tuple[str, bytes], ...]:
@@ -65,7 +66,9 @@ def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
         entries: Final = tuple(
             (_info(info), archive.read(info))
             for info in archive.infolist()
-            if info != records[0] and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
+            if info != records[0]
+            and not info.filename.endswith(SOURCE_ALIAS)
+            and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
         )
     additions: Final = () if source is None else tuple((ZipInfo(name), data) for name, data in editable_support(source))
     contents: Final = (*entries, *additions)

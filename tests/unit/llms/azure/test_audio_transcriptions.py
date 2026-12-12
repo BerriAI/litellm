@@ -9,7 +9,7 @@ import respx
 from openai import AsyncAzureOpenAI, AzureOpenAI
 
 import litellm
-from litellm.cost_calculator import completion_cost
+from litellm.cost.entry import completion_cost
 from litellm.litellm_core_utils.audio_utils.utils import calculate_request_duration
 
 AUDIO_FILE: Final = Path(__file__).parents[3] / "gettysburg.wav"
@@ -53,9 +53,9 @@ async def test_azure_transcribe_model_mapping():
     Test that Azure transcription models are correctly mapped and not hardcoded to whisper-1.
     This test validates that the request body contains the correct model parameter.
     """
-    from unittest.mock import AsyncMock, patch, MagicMock
-    from openai import AsyncAzureOpenAI
+    from unittest.mock import AsyncMock, MagicMock, patch
 
+    from openai import AsyncAzureOpenAI
     from pydantic import BaseModel as PydanticBaseModel
 
     class MockTranscriptionResponse(PydanticBaseModel):

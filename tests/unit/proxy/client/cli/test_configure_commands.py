@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Final, Literal
+from unittest.mock import patch
+from uuid import uuid4
 
 import click
 import pytest
@@ -16,6 +18,7 @@ from click.testing import CliRunner
 from InquirerPy.base.control import Choice
 from pydantic import JsonValue, TypeAdapter
 
+from litellm.litellm_core_utils.cli_token_utils import CliTokenRecord, save_cli_token
 from litellm.proxy.client.cli import cli
 from litellm.proxy.client.cli.commands import claude_settings as claude_settings_module
 from litellm.proxy.client.cli.commands import configure as configure_module
@@ -27,10 +30,10 @@ VALID_KEY = "sk-virtual-key"
 LISTED_MODELS = ("claude-auto", "gpt-5.6-luna")
 
 
-def _mock_models():
+def _mock_models(listed=LISTED_MODELS):
     responses.get(
         f"{PROXY}/v1/models",
-        json={"data": [{"id": model, "object": "model"} for model in LISTED_MODELS]},
+        json={"data": [{"id": model, "object": "model"} for model in listed]},
         match=[responses.matchers.header_matcher({"Authorization": f"Bearer {VALID_KEY}"})],
     )
     responses.get(f"{PROXY}/v1/models", status=401)
@@ -102,6 +105,95 @@ def lite_up_backup(monkeypatch, tmp_path):
 
 def _configure(runner, *args):
     return runner.invoke(cli, ["--base-url", PROXY, "configure", "claude", *args])
+
+
+@responses.activate
+def test_disabled_antigravity_subscription_keeps_google_sign_in_without_launching_or_changing_settings(
+    runner, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    settings = tmp_path / ".gemini" / "antigravity-cli" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    original = '{"auth":{"type":"oauth-personal"}}'
+    settings.write_text(original)
+    gateway = "https://subscription.example.test"
+    responses.get(f"{gateway}/antigravity/code-assist/status", status=404)
+    with patch("subprocess.run") as run:
+        result = runner.invoke(
+            cli, ["configure", "antigravity", "--gateway-url", gateway], input=f"subscription\n{uuid4().hex}\n"
+        )
+    assert result.exit_code == 1, result.output
+    assert "Antigravity subscription routing is not enabled on this proxy." in result.output
+    assert settings.read_text() == original
+    run.assert_not_called()
+
+
+def test_antigravity_gateway_prompts_for_key_without_echo_and_launches_with_native_protocol(runner, monkeypatch):
+    gateway = "https://gateway.example.com/llm"
+    key = uuid4().hex
+    monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
+    monkeypatch.setenv("CLOUD_CODE_URL", "http://127.0.0.1:12345/subscription")
+    with patch("subprocess.run", return_value=SimpleNamespace(returncode=0)) as run:
+        result = runner.invoke(
+            cli,
+            ["--base-url", f"{gateway}/v1", "configure", "antigravity", "--model", "gemini-team", "--", "-p", "hi"],
+            input=f"gateway\n{key}\n",
+        )
+    assert result.exit_code == 0, result.output
+    assert key not in result.output
+    assert "subscription quota is not used" in result.output
+    assert run.call_args.args == (("agy", "-p", "hi"),)
+    assert "CLOUD_CODE_URL" not in run.call_args.kwargs["env"]
+    assert {
+        name: value
+        for name, value in run.call_args.kwargs["env"].items()
+        if name.startswith("AGY_LLM_GATEWAY_")
+        and name
+        in ("AGY_LLM_GATEWAY_URL", "AGY_LLM_GATEWAY_API_KEY", "AGY_LLM_GATEWAY_WIRE_PROTOCOL", "AGY_LLM_GATEWAY_MODELS")
+    } == {
+        "AGY_LLM_GATEWAY_URL": gateway,
+        "AGY_LLM_GATEWAY_API_KEY": key,
+        "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
+        "AGY_LLM_GATEWAY_MODELS": "gemini-team",
+    }
+
+
+def test_antigravity_gateway_does_not_send_the_inherited_login_to_a_different_gateway(runner, monkeypatch):
+    gateway = "https://gateway.example.com"
+    stored_key = uuid4().hex
+    new_key = uuid4().hex
+    monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
+    with patch("subprocess.run", return_value=SimpleNamespace(returncode=0)) as run:
+        result = runner.invoke(
+            configure_group,
+            ["antigravity", "--auth", "gateway", "--gateway-url", gateway, "--model", "gemini-team"],
+            obj={"base_url": "https://original.example.com", "api_key": stored_key, "api_key_from_token_file": True},
+            input=f"{new_key}\n",
+        )
+    assert result.exit_code == 0, result.output
+    assert run.call_args.kwargs["env"]["AGY_LLM_GATEWAY_API_KEY"] == new_key
+
+
+def test_antigravity_gateway_refuses_insecure_url_without_launching(runner):
+    with patch("subprocess.run") as run:
+        result = runner.invoke(
+            cli,
+            [
+                "--base-url",
+                PROXY,
+                "configure",
+                "antigravity",
+                "--auth",
+                "gateway",
+                "--api-key",
+                uuid4().hex,
+                "--model",
+                "gemini-team",
+            ],
+        )
+    assert result.exit_code == 2, result.output
+    assert "requires an HTTPS LiteLLM URL" in result.output
+    run.assert_not_called()
 
 
 class TestConfigureClaudeWithAVirtualKey:
@@ -544,6 +636,129 @@ class TestConfigureAgents:
         assert "sk-login" not in missing.output + configured.output + reconfigured.output + undone.output
 
 
+@responses.activate
+@pytest.mark.parametrize(
+    ("code_url", "upstream_host"),
+    [
+        (None, "daily-cloudcode-pa.googleapis.com"),
+        ("https://cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"),
+    ],
+)
+def test_configure_antigravity_subscription_saves_route_without_gateway_credentials(
+    runner, monkeypatch, tmp_path, secret_vault_factory, code_url, upstream_host
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setenv("AGY_LLM_GATEWAY_URL", "https://payg.example.test")
+    if code_url is None:
+        monkeypatch.delenv("CLOUD_CODE_URL", raising=False)
+    else:
+        monkeypatch.setenv("CLOUD_CODE_URL", code_url)
+    subscription = "https://subscription.example.test"
+    endpoint = f"{subscription}/antigravity/code-assist"
+    responses.get(f"{endpoint}/status", status=204)
+    key = uuid4().hex
+    vault = secret_vault_factory(json.dumps({"base_url": subscription, "key": key, "jwt_token": ""}))
+    token_path = tmp_path / ".litellm" / "token.json"
+    token_path.parent.mkdir()
+    token_path.write_text(json.dumps({"base_url": subscription, "timestamp": time.time()}))
+    local_url = "http://127.0.0.1:12345/local-route"
+    setup = "litellm.proxy.client.cli.commands.antigravity_setup"
+    with patch(f"{setup}.subprocess.run") as launch, patch(f"{setup}.subscription_forwarder") as forward:
+        launch.return_value.returncode = 0
+        forward.return_value.__enter__.return_value = local_url
+        result = runner.invoke(
+            cli,
+            ["configure", "antigravity", "--auth", "subscription", "--gateway-url", subscription],
+            obj={"secret_vault": vault},
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "Setup saved.\nLaunching agy with your Google subscription." in result.output
+    assert "LiteLLM tracks usage. Google manages your subscription quota." in result.output
+    profile = tmp_path / ".litellm" / "antigravity.sh"
+    assert profile.stat().st_mode & 0o777 == 0o600
+    assert f"_LITELLM_AGY_SUBSCRIPTION_URL={subscription}\n" in profile.read_text()
+    assert key not in profile.read_text() + result.output
+    assert "unset CLOUD_CODE_URL" not in profile.read_text()
+    hook = (tmp_path / ".bashrc").read_text()
+    assert "then\n            unset LITELLM_PROXY_API_KEY\n            REQUESTS_CA_BUNDLE=" in hook
+    forward.assert_called_once_with(endpoint, key, None, upstream_host=upstream_host, key_provider=None)
+    assert launch.call_args.kwargs["env"]["CLOUD_CODE_URL"] == local_url
+    assert "AGY_LLM_GATEWAY_URL" not in launch.call_args.kwargs["env"]
+
+
+@responses.activate
+def test_antigravity_subscription_launched_from_shell_keeps_renewing_pkce_key(
+    runner, monkeypatch, tmp_path, secret_vault_factory
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.delenv("LITELLM_PROXY_API_KEY", raising=False)
+    monkeypatch.delenv("CLOUD_CODE_URL", raising=False)
+    gateway = "https://subscription.example.test"
+    endpoint = f"{gateway}/antigravity/code-assist"
+    responses.get(f"{endpoint}/status", status=204)
+    vault = secret_vault_factory()
+    record = CliTokenRecord(
+        base_url=gateway,
+        key=uuid4().hex,
+        user_id="cli-user",
+        expires_at=4_102_444_800.0,
+        refresh_token=uuid4().hex,
+        client_id="cli-client",
+        token_endpoint=f"{gateway}/token",
+        revocation_endpoint=f"{gateway}/revoke",
+        resource=gateway,
+    )
+    save_cli_token(record, vault=vault)
+    renewed_key = uuid4().hex
+    subscription_refresh = responses.post(
+        f"{gateway}/token",
+        json={
+            "access_token": renewed_key,
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": uuid4().hex,
+            "user_id": record.user_id,
+        },
+    )
+
+    setup = "litellm.proxy.client.cli.commands.antigravity_setup"
+    with patch(f"{setup}.subprocess.run") as launch, patch(f"{setup}.subscription_forwarder") as forward:
+        launch.return_value.returncode = 0
+        forward.return_value.__enter__.return_value = "http://127.0.0.1:12345/local-route"
+        result = runner.invoke(
+            cli,
+            ["--base-url", gateway],
+            input="configure antigravity --auth subscription\nquit\n",
+            obj={"secret_vault": vault},
+        )
+
+    assert result.exit_code == 0, result.output
+    assert forward.call_args.args[:2] == (endpoint, record.key)
+    current_key = forward.call_args.kwargs["key_provider"]
+    assert callable(current_key)
+    save_cli_token(record.model_copy(update={"expires_at": 1.0}), vault=vault)
+    assert current_key() == renewed_key
+    assert subscription_refresh.call_count == 1
+
+
+def test_unconfigure_antigravity_removes_saved_routing_without_removing_login(runner, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    profile = tmp_path / ".litellm" / "antigravity.sh"
+    profile.parent.mkdir()
+    profile.write_text("export AGY_LLM_GATEWAY_URL=https://gateway.test\n")
+    login = profile.with_name("token.json")
+    login.write_text("{}")
+
+    result = runner.invoke(cli, ["unconfigure", "antigravity"])
+
+    assert result.exit_code == 0, result.output
+    assert not profile.exists()
+    assert login.read_text() == "{}"
+
+
 class TestUnconfigureClaude:
     def test_removes_the_key_files_lite_claude_launched_with_even_when_nothing_was_configured(
         self, runner, paths, launch_claude
@@ -725,11 +940,20 @@ class TestClaudeCodeView:
         assert json.loads(settings_path.read_text())["model"] == "emitted"
 
     @responses.activate
-    def test_counts_what_an_older_proxy_lets_the_picker_show(self, runner, paths):
-        _mock_models()
+    @pytest.mark.parametrize(
+        "listed,expected",
+        [
+            (LISTED_MODELS, "/model will list 1 of the proxy's 2 models: Claude Code shows only ids containing"),
+            (("Claude-Auto", "ANTHROPIC-fast", "gpt-5.6-luna"), "/model will list 2 of the proxy's 3 models:"),
+            (("claude-auto", "anthropic-fast"), "/model will list all 2 of the proxy's models."),
+        ],
+        ids=["one_of_two", "picker_words_in_any_case", "all_shown"],
+    )
+    def test_counts_what_an_older_proxy_lets_the_picker_show(self, runner, paths, listed, expected):
+        _mock_models(listed)
         result = _configure(runner, "--api-key", VALID_KEY)
         assert result.exit_code == 0, result.output
-        assert "/model will list 1 of the proxy's 2 models: Claude Code shows only ids containing" in result.output
+        assert expected in result.output
 
 
 def _saved_profile_path(target: Literal["claude", "codex"], settings_path: Path) -> Path:

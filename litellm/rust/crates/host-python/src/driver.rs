@@ -19,16 +19,25 @@ use litellm_host::{
     },
 };
 
+use std::ops::ControlFlow;
+#[cfg(unix)]
+use std::os::fd::IntoRawFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+
 use crate::PythonHostCalls;
-use crate::caller::{Answer, PythonCaller, Yielded};
+use crate::caller::{PythonCaller, PythonResult, Yielded};
 use crate::handle::{Execution, ExecutionBody, ExecutionStep, StepTypes};
 use crate::hooks::{HookStep, PythonCallEvent, PythonCallHooks};
-use crate::native::{NativeMachine, NativePoll};
+#[cfg(unix)]
+use crate::rust::PipeOutput;
+use crate::rust::{RustMachine, RustPoll};
 use crate::{Error, InvokeError, PythonBinding};
 
 type ProtocolOf<H> = <H as PythonBinding>::Protocol;
 type ErrorOf<H> = <ProtocolOf<H> as Protocol>::Error;
 type ResponseOf<H> = <ProtocolOf<H> as Protocol>::Response;
+type ChunkOf<H> = <ProtocolOf<H> as Protocol>::Chunk;
 type Interruption<H> = Option<HostFailure<ErrorOf<H>>>;
 type StartMachine<D, M> =
     Box<dyn FnOnce(Python<'_>, &Bound<'_, PyDict>, D) -> PyResult<M> + Send + Sync>;
@@ -108,15 +117,49 @@ enum Setup<E> {
     Decode(InvokeError<E>),
 }
 
-/// The route's public exception for a native failure. When classification itself fails,
-/// that failure is raised with the native error's text as its `__context__`.
-fn classified<H: PythonBinding>(py: Python<'_>, binding: &H, error: ErrorOf<H>) -> PyErr {
-    let native = litellm_error::Report::new(&error).to_string();
+/// The chunks a pipe wrote, handed to the stream hooks once: when the caller resumes the call
+/// at the pipe's end, or when the call is dropped mid-pipe so abandoned-stream usage counts them.
+#[cfg(unix)]
+struct PipedChunks<H: PythonBinding, L: PythonCallHooks> {
+    parts: SharedParts<H, L>,
+    output: PipeOutput<ChunkOf<H>>,
+}
+
+#[cfg(unix)]
+impl<H: PythonBinding, L: PythonCallHooks> PipedChunks<H, L> {
+    /// Whether the reader went away before the pipe ended.
+    fn observe(&self) -> PyResult<bool> {
+        let piped = self.output.lock().take();
+        let mut parts = self.parts.lock();
+        let Parts { binding, hooks, .. } = &mut *parts;
+        Python::attach(|py| {
+            piped.observed.into_iter().try_for_each(|chunk| {
+                let chunk = binding.encode_chunk(py, chunk)?;
+                hooks.on_stream_chunk(py, &chunk)
+            })
+        })?;
+        Ok(piped.detached)
+    }
+}
+
+#[cfg(unix)]
+impl<H: PythonBinding, L: PythonCallHooks> Drop for PipedChunks<H, L> {
+    fn drop(&mut self) {
+        if let Err(error) = self.observe() {
+            Python::attach(|py| error.write_unraisable(py, None));
+        }
+    }
+}
+
+/// The route's public exception for a Rust failure. When classification itself fails,
+/// that failure is raised with the Rust error's text as its `__context__`.
+fn to_public_error<H: PythonBinding>(py: Python<'_>, binding: &H, error: ErrorOf<H>) -> PyErr {
+    let rust = litellm_error::Report::new(&error).to_string();
     let classifier_error = match binding.map_error(py, error) {
         Ok(failure) => return failure.into(),
         Err(classifier_error) => classifier_error,
     };
-    classifier_error.set_context(py, Some(PyRuntimeError::new_err(native)));
+    classifier_error.set_context(py, Some(PyRuntimeError::new_err(rust)));
     classifier_error
 }
 
@@ -129,7 +172,7 @@ where
 {
     caller: PythonCaller,
     parts: SharedParts<H, L>,
-    native: NativeMachine<M>,
+    rust: RustMachine<M>,
     start: Option<StartMachine<<H as PythonBinding>::Decoded, M>>,
     streaming: bool,
     detached: bool,
@@ -155,7 +198,7 @@ where
             Err(Setup::Decode(InvokeError::Python(error))) => {
                 self.failure(error, FailureOrigin::Call).await
             }
-            Err(Setup::Decode(InvokeError::Native(error))) => self.machine_failed(error).await,
+            Err(Setup::Decode(InvokeError::Rust(error))) => self.machine_failed(error).await,
         }
     }
 
@@ -212,7 +255,7 @@ where
                 .ok_or_else(|| Setup::Host(Error::MissingState.into()))?;
             Python::attach(|py| start(py, arguments.bind(py), request)).map_err(Setup::Host)?
         };
-        self.native.start(machine);
+        self.rust.start(machine);
         Ok(())
     }
 
@@ -224,10 +267,10 @@ where
                 HookStep::Ready(value) => return Ok(value),
                 HookStep::Await(awaitable, resume) => (awaitable, resume),
             };
-            let answer = self.caller.await_python(awaitable).await;
+            let result = self.caller.await_python(awaitable).await;
             step = {
                 let mut parts = self.parts();
-                Python::attach(|py| resume(&mut parts.hooks, py, answer))?
+                Python::attach(|py| resume(&mut parts.hooks, py, result))?
             };
         }
     }
@@ -235,11 +278,11 @@ where
     async fn execute(&mut self) -> PyResult<Py<PyAny>> {
         let mut interruption: Interruption<H> = None;
         loop {
-            let poll = Python::attach(|py| self.native.resume(py, interruption.take()))?;
+            let poll = Python::attach(|py| self.rust.resume(py, interruption.take()))?;
             let result = match poll {
-                NativePoll::Ready(result) => result,
-                NativePoll::Suspend(awaitable) => match self.caller.await_python(awaitable).await {
-                    Ok(_) => self.native.take_result()?,
+                RustPoll::Ready(result) => result,
+                RustPoll::Suspend(awaitable) => match self.caller.await_python(awaitable).await {
+                    Ok(_) => self.rust.take_result()?,
                     Err(error) if self.drains_after(&error) => {
                         self.detached = true;
                         Python::attach(|py| {
@@ -257,13 +300,13 @@ where
             let op = match result {
                 Ok(MachineStep::Suspended(op)) => op,
                 Ok(MachineStep::Complete(completion)) => {
-                    return self.completed(completion).await;
+                    return self.finish_completion(completion).await;
                 }
                 Err(error) => return self.machine_failed(error).await,
             };
-            interruption = match self.answer(op).await {
+            interruption = match self.handle_op(op).await {
                 Ok(()) => None,
-                Err(InvokeError::Native(error)) => Some(HostFailure::Error(error)),
+                Err(InvokeError::Rust(error)) => Some(HostFailure::Error(error)),
                 Err(InvokeError::Python(error)) => Some(self.interrupt(error)),
             };
         }
@@ -280,19 +323,19 @@ where
     fn interrupt(&self, error: PyErr) -> HostFailure<ErrorOf<H>> {
         Python::attach(|py| {
             let cancelled = is_cancellation(py, &error);
-            let native = H::host_error(&error);
+            let rust = H::host_error(&error);
             self.parts().interrupted = Some(error.into_value(py));
             if cancelled {
-                HostFailure::Cancelled(native)
+                HostFailure::Cancelled(rust)
             } else {
-                HostFailure::Error(native)
+                HostFailure::Error(rust)
             }
         })
     }
 
-    /// Answers one machine op. A Python error interrupts the call as raised, a native
+    /// Answers one machine op. A Python error interrupts the call as raised, a Rust
     /// rejection resumes the machine with it.
-    async fn answer(
+    async fn handle_op(
         &mut self,
         op: HostRequest<ProtocolOf<H>>,
     ) -> Result<(), InvokeError<ErrorOf<H>>> {
@@ -356,31 +399,98 @@ where
                 Ok(())
             }
             HostRequest::Stream(StreamDelivery::Chunk(chunk, reply)) => {
-                let observed = !self
-                    .unobserved_tail
-                    .as_ref()
-                    .is_some_and(UnobservedTail::begun);
-                let chunk = {
-                    let mut parts = self.parts();
-                    let Parts { binding, hooks, .. } = &mut *parts;
-                    Python::attach(|py| {
-                        let chunk = binding.encode_chunk(py, chunk)?;
-                        if observed {
-                            hooks.on_stream_chunk(py, &chunk)?;
-                        }
-                        Ok::<_, PyErr>(chunk)
-                    })?
-                };
-                if self.detached {
-                    reply.send(std::ops::ControlFlow::Break(()));
-                    return Ok(());
-                }
-                let flow = self.caller.yield_chunk(chunk).await;
-                self.detached = flow.is_break();
+                let flow = self.deliver_chunk(chunk).await?;
                 reply.send(flow);
+                #[cfg(unix)]
+                if flow.is_continue() && self.pipes() {
+                    self.pipe().await?;
+                }
                 Ok(())
             }
         }
+    }
+
+    async fn deliver_chunk(&mut self, chunk: ChunkOf<H>) -> PyResult<ControlFlow<()>> {
+        let observed = !self
+            .unobserved_tail
+            .as_ref()
+            .is_some_and(UnobservedTail::has_begun);
+        let chunk = {
+            let mut parts = self.parts();
+            let Parts { binding, hooks, .. } = &mut *parts;
+            Python::attach(|py| {
+                let chunk = binding.encode_chunk(py, chunk)?;
+                if observed {
+                    hooks.on_stream_chunk(py, &chunk)?;
+                }
+                Ok::<_, PyErr>(chunk)
+            })?
+        };
+        if self.detached {
+            return Ok(ControlFlow::Break(()));
+        }
+        let flow = self.caller.yield_chunk(chunk).await;
+        self.detached = flow.is_break();
+        Ok(flow)
+    }
+
+    #[cfg(unix)]
+    fn pipes(&self) -> bool {
+        self.rust.asynchronous() && !self.detached && self.parts().binding.chunk_bytes().is_some()
+    }
+
+    #[cfg(unix)]
+    /// Lets the Rust runtime write the chunks that follow to a socket the caller reads, so the
+    /// call resumes once per stretch of chunks instead of once per chunk. The stream hooks see
+    /// the written chunks when the caller resumes the call at the stretch's end.
+    async fn pipe(&mut self) -> Result<(), InvokeError<ErrorOf<H>>> {
+        let chunk_bytes = self
+            .parts()
+            .binding
+            .chunk_bytes()
+            .ok_or_else(|| PyErr::from(Error::MissingState))?;
+        let (reader, writer) = UnixStream::pair().map_err(PyErr::from)?;
+        reader.set_nonblocking(true).map_err(PyErr::from)?;
+        writer.set_nonblocking(true).map_err(PyErr::from)?;
+        let tail = self.unobserved_tail.clone();
+        let (pumped, output) = Python::attach(|py| self.rust.pipe(py, writer, chunk_bytes, tail))?;
+        let piped = PipedChunks {
+            parts: Arc::clone(&self.parts),
+            output,
+        };
+        let socket = Python::attach(|py| {
+            let options = PyDict::new(py);
+            options.set_item("fileno", reader.into_raw_fd())?;
+            py.import("socket")?
+                .getattr("socket")?
+                .call((), Some(&options))
+                .map(Bound::unbind)
+        })?;
+        let interrupted = match self.caller.pipe_stream(socket).await {
+            Ok(_) => None,
+            Err(error) => self.end_pipe_early(error),
+        };
+        if interrupted.is_none() {
+            self.caller.await_python(pumped).await?;
+        }
+        self.detached |= piped.observe()?;
+        interrupted.map_or(Ok(()), |error| Err(InvokeError::Python(error)))
+    }
+
+    #[cfg(unix)]
+    /// The caller stopped reading the socket. A cancellation of a stream with no detached drain
+    /// interrupts the call; anything else detaches it and lets the machine finish.
+    fn end_pipe_early(&mut self, error: PyErr) -> Option<PyErr> {
+        let cancelled = Python::attach(|py| is_cancellation(py, &error));
+        if cancelled && !self.drains {
+            self.rust.abort_pending();
+            return Some(error);
+        }
+        self.detached = true;
+        if cancelled && self.parts().interrupted.is_none() {
+            Python::attach(|py| self.parts().interrupted = Some(error.into_value(py)));
+        }
+        None
     }
 
     async fn host_call(
@@ -410,7 +520,7 @@ where
         self.settle(step).await
     }
 
-    async fn completed(
+    async fn finish_completion(
         &mut self,
         completion: HostedCompletion<ResponseOf<H>>,
     ) -> PyResult<Py<PyAny>> {
@@ -421,7 +531,7 @@ where
             | HostedCompletion::Detached
             | HostedCompletion::HandedOver => {
                 let none = Python::attach(|py| py.None());
-                let succeeded = self.succeeded(none).await;
+                let succeeded = self.finish_success(none).await;
                 let cancelled = self.parts().interrupted.take();
                 return match cancelled {
                     Some(cancelled) => Err(Python::attach(|py| {
@@ -440,7 +550,7 @@ where
             Err(error) => return self.failure(error, FailureOrigin::Call).await,
         };
         if self.streaming {
-            return self.succeeded(public).await;
+            return self.finish_success(public).await;
         }
         let transform = {
             let mut parts = self.parts();
@@ -460,7 +570,7 @@ where
             Python::attach(|py| parts.binding.deliver_response(py, response))
         };
         match delivered {
-            Ok(response) => self.succeeded(response).await,
+            Ok(response) => self.finish_success(response).await,
             Err(error) => self.failure(error, FailureOrigin::Host).await,
         }
     }
@@ -480,7 +590,7 @@ where
                 {
                     return PyErr::from_value(retained.into_bound(py).into_any());
                 }
-                classified(py, &parts.binding, error)
+                to_public_error(py, &parts.binding, error)
             })
         };
         self.failure(error, origin).await
@@ -488,7 +598,7 @@ where
 
     /// The terminal hooks may suspend. Until they finish, the selected response is held
     /// only in the traversed parts, so a cycle through it stays collectable.
-    async fn succeeded(&mut self, response: Py<PyAny>) -> PyResult<Py<PyAny>> {
+    async fn finish_success(&mut self, response: Py<PyAny>) -> PyResult<Py<PyAny>> {
         let step = {
             let mut parts = self.parts();
             let timing = parts.observation.timing();
@@ -559,7 +669,7 @@ where
     L: PythonCallHooks,
 {
     body: Mutex<Body>,
-    reply: Option<Reply<Answer>>,
+    reply: Option<Reply<PythonResult>>,
     parts: SharedParts<H, L>,
 }
 
@@ -598,9 +708,9 @@ where
     H: PythonBinding + 'static,
     L: PythonCallHooks + 'static,
 {
-    fn resume(&mut self, answer: Option<Answer>) -> PyResult<ExecutionStep> {
-        match (self.reply.take(), answer) {
-            (Some(reply), Some(answer)) => reply.send(answer),
+    fn resume(&mut self, result: Option<PythonResult>) -> PyResult<ExecutionStep> {
+        match (self.reply.take(), result) {
+            (Some(reply), Some(result)) => reply.send(result),
             (None, None) => {}
             (Some(_), None) | (None, Some(_)) => return Err(Error::MissingState.into()),
         }
@@ -702,7 +812,7 @@ where
             CallBody {
                 caller: PythonCaller::new(co),
                 parts,
-                native: NativeMachine::new(asynchronous),
+                rust: RustMachine::new(asynchronous),
                 start: Some(Box::new(start)),
                 streaming: false,
                 detached: false,

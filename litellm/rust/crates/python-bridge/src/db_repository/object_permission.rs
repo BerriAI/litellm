@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::ObjectPermissionRepository;
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The object permission repository. `find_by_object_permission_id` answers an object permission as JSON text, or `None`.
 #[pyclass(frozen)]
@@ -12,7 +12,7 @@ pub(crate) struct RustObjectPermissionRepository(Arc<ObjectPermissionRepository>
 #[pymethods]
 impl RustObjectPermissionRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(ObjectPermissionRepository::new(
             database.repository_database()?,
         ))))

@@ -7,14 +7,21 @@ Validates that email and secret manager operations are independent and non-block
 import asyncio
 import json
 from collections.abc import Sequence
+from types import SimpleNamespace
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import google.auth
 import pytest
+import respx
+from google.auth.credentials import Credentials
 
+import litellm
 from litellm.proxy._types import (
     GenerateKeyRequest,
     GenerateKeyResponse,
+    KeyRequest,
+    LiteLLM_UserTable,
     LiteLLM_VerificationToken,
     UpdateKeyRequest,
     UserAPIKeyAuth,
@@ -22,6 +29,94 @@ from litellm.proxy._types import (
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
 from litellm.proxy.utils import hash_token
+from litellm.secret_managers.google_secret_manager import GoogleSecretManager
+from litellm.types.secret_managers.main import KeyManagementSettings
+
+
+class _GoogleTestCredentials(Credentials):
+    def refresh(self, request: object) -> None:
+        self.token = "test-token"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_key_lifecycle_hooks_store_rotate_and_delete_in_google_secret_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project: Final = "test-google-project"
+    alias: Final = "app.prod"
+    secrets_url: Final = f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets"
+    secret_id: Final = "litellm-app-prod-61eafa8f5c9f2c5d"
+    secret_url: Final = f"{secrets_url}/{secret_id}"
+    aliasless_id: Final = "litellm-virtual-key-no-alias-51af9e577757425f"
+    aliasless_url: Final = f"{secrets_url}/{aliasless_id}"
+    auth: Final = UserAPIKeyAuth()
+    row: Final = LiteLLM_VerificationToken(token="first-hash", key_alias=alias)
+    initial_row: Final = LiteLLM_VerificationToken(token="no-alias", key_id="stable-key-id")
+    prisma_client: Final = MagicMock()
+    find_initial: Final = AsyncMock(return_value=initial_row)
+    prisma_client.writer_db.litellm_deletedverificationtoken.find_first = find_initial
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", None)
+    monkeypatch.setattr(litellm, "store_audit_logs", False)
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
+    monkeypatch.setattr(litellm, "_key_management_system", None)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(store_virtual_keys=True))
+    monkeypatch.setenv("GOOGLE_SECRET_MANAGER_PROJECT_ID", project)
+    monkeypatch.delenv("GCS_PATH_SERVICE_ACCOUNT", raising=False)
+    monkeypatch.delenv("GCS_MOCK", raising=False)
+    monkeypatch.setattr(google.auth, "default", lambda scopes=None: (_GoogleTestCredentials(), project))
+    GoogleSecretManager()
+    create: Final = respx.post(f"{secrets_url}?secretId={secret_id}").respond(200, json={})
+    append: Final = respx.post(f"{secret_url}:addVersion").respond(200, json={})
+    delete: Final = respx.delete(secret_url).respond(200, json={})
+    create_aliasless: Final = respx.post(f"{secrets_url}?secretId={aliasless_id}").respond(200, json={})
+    append_aliasless: Final = respx.post(f"{aliasless_url}:addVersion").respond(200, json={})
+    delete_aliasless: Final = respx.delete(aliasless_url).respond(200, json={})
+
+    await KeyManagementEventHooks.async_key_generated_hook(
+        GenerateKeyRequest(key_alias=alias), GenerateKeyResponse(key="first-value", token_id="first-hash"), auth
+    )
+    await KeyManagementEventHooks.async_key_rotated_hook(
+        None, row, GenerateKeyResponse(key="second-value", token_id="second-hash", key_alias=alias), auth
+    )
+    await KeyManagementEventHooks.async_key_generated_hook(
+        GenerateKeyRequest(), GenerateKeyResponse(key="aliasless-value", token_id="no-alias"), auth
+    )
+    await KeyManagementEventHooks.async_key_rotated_hook(
+        None,
+        initial_row,
+        GenerateKeyResponse(key="rotated-value", token_id="rotated-token"),
+        auth,
+    )
+    await KeyManagementEventHooks.async_key_rotated_hook(
+        None,
+        LiteLLM_VerificationToken(token="rotated-token", key_id="stable-key-id"),
+        GenerateKeyResponse(key="final-value", token_id="final-token"),
+        auth,
+    )
+    await KeyManagementEventHooks.async_key_deleted_hook(
+        KeyRequest(keys=["final-value"]),
+        [LiteLLM_VerificationToken(token="final-token", key_id="stable-key-id")],
+        {},
+        auth,
+    )
+    await KeyManagementEventHooks.async_key_deleted_hook(KeyRequest(key_aliases=[alias]), [row], {}, auth)
+
+    assert [call.request for call in respx.calls] == [
+        create.calls.last.request,
+        append.calls[0].request,
+        append.calls[1].request,
+        create_aliasless.calls.last.request,
+        append_aliasless.calls[0].request,
+        append_aliasless.calls[1].request,
+        append_aliasless.calls[2].request,
+        delete_aliasless.calls.last.request,
+        delete.calls.last.request,
+    ]
+    assert find_initial.await_args_list == [call(where={"key_id": "stable-key-id"}, order={"deleted_at": "asc"})] * 3
 
 
 @pytest.mark.asyncio
@@ -863,3 +958,104 @@ async def test_secret_manager_optional_params_come_from_the_team_metadata(
     monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", fake_get_team_object)
 
     assert await KeyManagementEventHooks._get_secret_manager_optional_params("team-a") == expected
+
+
+class _LegacyEmailAlerting:
+    def __init__(self, *, delivered: bool) -> None:
+        self._delivered: Final = delivered
+
+    async def send_key_created_or_user_invited_email(self, webhook_event: object) -> bool:
+        return self._delivered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_awaited_legacy_key_created_email_reports_whether_it_was_delivered(
+    delivered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"alerting": ["email"]})
+    monkeypatch.setattr(
+        proxy_server.proxy_logging_obj, "slack_alerting_instance", _LegacyEmailAlerting(delivered=delivered)
+    )
+    monkeypatch.setattr(litellm.logging_callback_manager, "get_custom_loggers_for_type", lambda callback_type: [])
+    response: Final = GenerateKeyResponse(key="sk-legacy-email", token="hashed", user_id="alice")
+
+    if delivered:
+        assert await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True) is True
+    else:
+        with pytest.raises(ValueError, match="could not deliver"):
+            await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("await_delivery", [True, False])
+async def test_key_created_email_reports_a_refusing_mail_server_only_when_delivery_is_awaited(
+    await_delivery: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm_enterprise.enterprise_callbacks.send_emails.base_email import BaseEmailLogger
+
+    class _RefusingEmailLogger(BaseEmailLogger):
+        async def send_email(self, from_email: str, to_email: list[str], subject: str, html_body: str) -> None:
+            return None
+
+        async def send_email_and_confirm(
+            self, from_email: str, to_email: list[str], subject: str, html_body: str
+        ) -> None:
+            raise ValueError("The SMTP server did not accept the email, see the proxy logs")
+
+    class _UserTable:
+        async def find_unique(self, where: dict[str, str]) -> LiteLLM_UserTable:
+            return LiteLLM_UserTable(user_id=where["user_id"], user_email="alice@example.com")
+
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_usertable=_UserTable()))
+    )
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_custom_loggers_for_type", lambda callback_type: [_RefusingEmailLogger()]
+    )
+    response: Final = GenerateKeyResponse(key="sk-smtp-email", token="hashed", user_id="alice")
+
+    if await_delivery:
+        with pytest.raises(ValueError, match="did not accept the email"):
+            await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True)
+    else:
+        assert await KeyManagementEventHooks.send_key_created_email(response) is True
+
+
+@pytest.mark.asyncio
+async def test_awaited_key_created_email_counts_as_sent_when_another_provider_accepts_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm_enterprise.enterprise_callbacks.send_emails.base_email import BaseEmailLogger
+
+    class _RefusingEmailLogger(BaseEmailLogger):
+        async def send_email_and_confirm(
+            self, from_email: str, to_email: list[str], subject: str, html_body: str
+        ) -> None:
+            raise ValueError("The SMTP server did not accept the email, see the proxy logs")
+
+    class _AcceptingEmailLogger(BaseEmailLogger):
+        recipients: tuple[str, ...] = ()
+
+        async def send_email(self, from_email: str, to_email: list[str], subject: str, html_body: str) -> None:
+            self.recipients = (*self.recipients, *to_email)
+
+    class _UserTable:
+        async def find_unique(self, where: dict[str, str]) -> LiteLLM_UserTable:
+            return LiteLLM_UserTable(user_id=where["user_id"], user_email="alice@example.com")
+
+    accepting: Final = _AcceptingEmailLogger()
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_usertable=_UserTable()))
+    )
+
+    def _email_loggers(callback_type: type[BaseEmailLogger]) -> list[BaseEmailLogger]:
+        return [_RefusingEmailLogger(), accepting]
+
+    monkeypatch.setattr(litellm.logging_callback_manager, "get_custom_loggers_for_type", _email_loggers)
+    response: Final = GenerateKeyResponse(key="sk-smtp-email", token="hashed", user_id="alice")
+
+    assert await KeyManagementEventHooks.send_key_created_email(response, await_delivery=True) is True
+    assert accepting.recipients == ("alice@example.com",)

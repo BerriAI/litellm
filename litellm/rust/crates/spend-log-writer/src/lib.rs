@@ -22,7 +22,7 @@
 //! | `flusher` | [`SpendLogFlusher`]: statements, isolation and retries |
 //! | `store` | [`PgLedgerStore`]: the repository behind [`LedgerStore`] |
 //!
-//! [`SpendLogRow`]: litellm_callbacks_spend_log::SpendLogRow
+//! [`SpendLogRow`]: litellm_spend_log_row::SpendLogRow
 
 mod entry;
 mod flusher;
@@ -37,7 +37,7 @@ use std::{
     time::Duration,
 };
 
-use litellm_callbacks_spend_log::SpendLogStatus;
+use litellm_spend_log_row::SpendLogStatus;
 use tokio::sync::Mutex;
 
 pub use entry::{Charge, EntryError, QueuedSpendLog, RejectedRow};

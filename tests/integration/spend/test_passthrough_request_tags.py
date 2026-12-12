@@ -374,9 +374,12 @@ def test_native_routes_carry_key_team_project_and_caller_tags_and_key_over_team_
             lambda values: len(values) == 1,
             seconds=70,
         )
-        assert _policy_tags(rows[0]) == [f"key-{marker}", f"team-{marker}", f"project-{marker}", f"caller-{marker}"], (
-            rows
-        )
+        assert _policy_tags(rows[0]) == [
+            f"key-{marker}",
+            f"team-{marker}",
+            f"project-{marker}",
+            f"caller-{marker}",
+        ], rows
         assert _spend_logs_metadata(rows[0]) == {"cost_center": marker, "team_field": marker}, rows
 
 

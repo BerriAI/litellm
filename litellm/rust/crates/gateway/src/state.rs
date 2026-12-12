@@ -2,6 +2,7 @@ use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use axum::extract::FromRef;
 use futures_util::StreamExt;
+use litellm_callbacks_prometheus::services::Services;
 use litellm_config::{Config, Environment, GeneralSettings};
 use litellm_db::Pools;
 use litellm_env::{Lookup, ProcessEnvironment};
@@ -20,13 +21,13 @@ use litellm_repositories::{Database, GatewayRequestRepository};
 use tokio::runtime::Handle;
 
 use crate::{
-    Error, FlushSupervisor, Gateway, Inference, KeyLimiter, McpServers, RedisClients, Resources,
-    SpendLog,
+    Error, FlushSupervisor, Gateway, Inference, KeyLimiter, McpServers, Metrics, RedisClients,
+    Resources, SpendLog,
     callbacks::parallel_request_limiter,
     db,
     gateway_requests::GatewayRequests,
     host::{
-        self, NativeRows,
+        self, RustRows,
         auth::{AuthStore, JwtIo},
     },
     license::build_license,
@@ -47,7 +48,7 @@ pub struct AppState {
     /// Where a virtual key is read from: the auth cache in front of the proxy's database. `None`
     /// without a database.
     pub auth_store: Option<Arc<AuthStore>>,
-    /// HTTP client and document cache for native JWT verification (JWKS, OIDC discovery).
+    /// HTTP client and document cache for Rust JWT verification (JWKS, OIDC discovery).
     pub jwt_io: Arc<JwtIo>,
     pub entitlements: Arc<Entitlements>,
     /// The proxy's `parallel_request_limiter_v3`, which the inference routes' callback stage runs
@@ -67,6 +68,12 @@ pub struct AppState {
     /// The gateway request counts the request volume middleware records. `None` without a
     /// database.
     pub gateway_requests: Option<Arc<GatewayRequests>>,
+    /// The Prometheus logger's metrics, kept for the life of the process so a reload keeps every
+    /// series.
+    pub metrics: Arc<Metrics>,
+    /// Where `prometheus_system` records the calls to services, when the config read at boot
+    /// names it. A reload keeps it, as it keeps the clients and pools that report to it.
+    pub services: Option<Arc<Services>>,
     /// The job that writes `gateway_requests` every `PROXY_BATCH_WRITE_AT` seconds.
     pub gateway_requests_flush: Option<Arc<PeriodicJob>>,
     /// The last flushes of the callbacks of each config this state's lineage replaced.
@@ -89,18 +96,24 @@ impl AppState {
         resources: &Resources,
     ) -> Result<Self, Error> {
         let variables = Environment::read(&*resources.environment)?;
-        let redis = crate::redis::connect(config, resources).await?;
+        let metrics = Metrics::new(&*resources.environment, &variables, config)?;
+        let services = crate::services::is_prometheus_system(config)
+            .then(|| metrics.services().map(Arc::new))
+            .transpose()?;
+        let redis = crate::redis::connect(config, resources, services.clone()).await?;
         let routing = crate::redis::routing(&redis, environment);
         let counters = parallel_request_limiter::counters(redis.coordination.clone());
-        let connected = db::connect(config, &resources.secrets).await?;
+        let connected = db::connect(config, &resources.secrets, services.clone()).await?;
         let database_unread = matches!(connected, db::Connected::Unread);
         let connected = connected.pools();
         let auth_cache = Arc::new(auth_cache(config, &redis, system_clock()));
+        let batch_write_at = periodic::batch_write_at(&config.general_settings, environment);
         let spend_logs = connected.as_ref().map(|(_, repositories)| {
             Arc::new(SpendLog::start(
                 repositories,
                 &redis,
                 &variables,
+                batch_write_at,
                 auth_cache.clone(),
             ))
         });
@@ -128,6 +141,8 @@ impl AppState {
             counters.clone(),
             spend_logs.as_deref(),
             &flushes,
+            Some(&metrics),
+            services.clone(),
         )
         .await?;
         let (database, connected) = connected
@@ -137,7 +152,7 @@ impl AppState {
                 let flush = gateway_requests_flush(
                     requests.clone(),
                     GatewayRequestRepository::new(repositories.clone()),
-                    environment,
+                    batch_write_at,
                 );
                 let spend_counters = spend_logs.spend_counters().clone();
                 let auth_store =
@@ -170,6 +185,8 @@ impl AppState {
             gateway_requests_flush,
             flushes,
             mcp_servers,
+            metrics,
+            services,
         })
     }
 
@@ -198,6 +215,8 @@ impl AppState {
             self.counters.clone(),
             self.spend_logs.as_deref(),
             &self.flushes,
+            Some(&self.metrics),
+            self.services.clone(),
         )
         .await?;
         if let Some(auth_store) = &self.auth_store {
@@ -213,10 +232,10 @@ impl AppState {
         })
     }
 
-    /// Who the inference routes and `admit` authenticate, which the core decides over the native
+    /// Who the inference routes and `admit` authenticate, which the core decides over the Rust
     /// host: the master key of `config`, and with a database a virtual key it holds. A key's own
     /// budget is checked only with the spend logs, whose counters the budget checks read.
-    pub(crate) fn auth(&self, config: &Config) -> Auth<NativeRows> {
+    pub(crate) fn auth(&self, config: &Config) -> Auth<RustRows> {
         host::auth::auth_over(
             config,
             self.auth_store.clone(),
@@ -253,10 +272,10 @@ impl AppState {
 fn gateway_requests_flush(
     requests: Arc<GatewayRequests>,
     repository: GatewayRequestRepository,
-    environment: &Environment,
+    batch_write_at: Duration,
 ) -> PeriodicJob {
     let repository = Arc::new(repository);
-    PeriodicJob::start(periodic::batch_write_interval(environment), move || {
+    PeriodicJob::start(periodic::batch_write_interval(batch_write_at), move || {
         let (requests, repository) = (requests.clone(), repository.clone());
         async move { requests.flush(&repository).await }
     })
@@ -279,7 +298,7 @@ pub(crate) fn auth_store(
     AuthStore::new(cache, database)
 }
 
-/// Drops from this process's memory every key a pod evicts, Python or native, for as long as
+/// Drops from this process's memory every key a pod evicts, Python or Rust, for as long as
 /// `cache` lives. The store keeps a copy of each key it reads there, and without this a blocked
 /// key would keep answering from it until the copy expired. A spend reset's counter and floor
 /// reach `spend_counters`, so a spend read never answers the spend from before the reset.
@@ -456,7 +475,10 @@ mod tests {
 
         let fetched = state.jwt_io.fetch_json(&url).await;
 
-        assert_eq!(fetched.ok(), Some(None));
+        assert_eq!(
+            fetched.ok(),
+            Some(litellm_gateway_auth_core::JsonFetch::TransportFailed)
+        );
         state.close().await;
     }
 
@@ -495,13 +517,56 @@ mod tests {
 
         assert_eq!(
             (
-                keys.cached(&hash("sk-first")).await.is_some(),
-                keys.cached(&hash("sk-second")).await.is_some()
+                keys.find_cached_key(&hash("sk-first")).await.is_some(),
+                keys.find_cached_key(&hash("sk-second")).await.is_some()
             ),
             (first_kept, true)
         );
         next.close().await;
     }
+    #[rstest]
+    #[case::prometheus_system("litellm_settings:\n  service_callback: [prometheus_system]\n", true)]
+    #[case::unset("", false)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_gateway_records_its_redis_and_database_calls_under_prometheus_system(
+        #[case] settings: &str,
+        #[case] recorded: bool,
+    ) {
+        let held = Held::start().await;
+        let redis = RedisServer::start().await.unwrap();
+        let config = Config::from_yaml(&format!(
+            "{settings}general_settings:\n  database_url: {}\n  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n",
+            held.url(),
+            redis.port()
+        ))
+        .unwrap();
+        let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+        state
+            .redis
+            .coordination
+            .as_ref()
+            .unwrap()
+            .ping()
+            .await
+            .unwrap();
+        let store = state.auth_store.as_ref().unwrap();
+        assert!(store.find_team("never-created").await.unwrap().is_none());
+
+        let text = state.metrics.scrape(Vec::new());
+        assert_eq!(
+            (
+                text.contains("litellm_redis_total_requests_total{redis=\"redis\"}"),
+                text.contains("litellm_redis_latency_count{redis=\"redis\"}"),
+                text.contains("litellm_postgres_total_requests_total{postgres=\"postgres\"}"),
+                text.contains("litellm_postgres_latency_count{postgres=\"postgres\"}"),
+            ),
+            (recorded, recorded, recorded, recorded)
+        );
+        state.close().await;
+    }
+
     #[rstest]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_spend_reset_another_pod_announces_reaches_the_counters_the_spend_log_charges() {
@@ -543,6 +608,52 @@ mod tests {
             (held == (Some(Number::Float(0.0)), Some(Number::Float(0.0)))).then_some(())
         })
         .await;
+        state.close().await;
+    }
+
+    #[rstest]
+    #[case::default("", 90)]
+    #[case::configured("  proxy_batch_write_at: 60\n", 190)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_committed_spend_counter_outlives_the_batch_write_that_holds_its_charges(
+        #[case] batch_write_at: &str,
+        #[case] ttl_seconds: u64,
+    ) {
+        let held = Held::start().await;
+        let redis = RedisServer::start().await.unwrap();
+        let config = Config::from_yaml(&format!(
+            "general_settings:\n  database_url: {}\n{batch_write_at}  coordination_redis:\n    host: 127.0.0.1\n    port: {}\n",
+            held.url(),
+            redis.port()
+        ))
+        .unwrap();
+        let state = AppState::build(&config, &Environment::default())
+            .await
+            .unwrap();
+        let counters = state.spend_logs.as_ref().unwrap().spend_counters().clone();
+        let committed = SpendCounter::Team {
+            team_id: "t".to_owned(),
+            window: None,
+        }
+        .committed_twin()
+        .unwrap();
+
+        counters
+            .increment(&committed, Number::Float(1.0))
+            .await
+            .unwrap();
+
+        let remaining: u64 = redis
+            .cli(&["TTL", &committed.key()])
+            .await
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            (ttl_seconds - 5..=ttl_seconds).contains(&remaining),
+            "{remaining}s left"
+        );
         state.close().await;
     }
 }
