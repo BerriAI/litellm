@@ -65,7 +65,7 @@ import anyio.lowlevel
 import websockets
 import websockets.exceptions
 from openai.types.audio import TranscriptionStreamEvent
-from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter, ValidationError, with_config
+from pydantic import BaseModel, ConfigDict, Json, JsonValue, SecretStr, TypeAdapter, ValidationError, with_config
 from pydantic.fields import PydanticUndefined
 from pydantic.main import IncEx
 from pydantic_core import PydanticSerializationError, to_json, to_jsonable_python
@@ -1875,7 +1875,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 await initialize_from_worker_config(decoded_worker_config)
 
     settings: Final = general_settings_view()
-    enforce_fips_mode(settings)
+    enforce_fips_mode(settings, master_key=None if master_key is None else SecretStr(master_key))
     if configure_pool_budget_from_settings.get() and prisma_client is None:
         from litellm.proxy.db.rust_spend_log_writer import spend_log_writer_runs_in_rust
 
