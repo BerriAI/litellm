@@ -67,6 +67,35 @@ class VectorStoreUpdateRequest(LiteLLMBaseModel):
     vector_store_name: str | None = None
     vector_store_description: str | None = None
     vector_store_metadata: dict | None = None
+    litellm_credential_name: str | None = None
+    litellm_params: Mapping[str, object] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VectorStoreConnectionSuccess:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class VectorStoreConnectionFailure:
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class VectorStoreConnectionSkipped:
+    message: str
+
+
+VectorStoreConnectionResult: TypeAlias = (
+    VectorStoreConnectionSuccess | VectorStoreConnectionFailure | VectorStoreConnectionSkipped
+)
+
+VectorStoreConnectionDestinationPolicy: TypeAlias = Literal["any", "public_or_allowlisted"]
+
+
+class VectorStoreConnectionCheck(TypedDict):
+    status: ReadOnly[Literal["verified", "skipped", "unsupported"]]
+    message: ReadOnly[str]
 
 
 class VectorStoreDeleteRequest(LiteLLMBaseModel):
