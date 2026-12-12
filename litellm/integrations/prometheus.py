@@ -833,7 +833,7 @@ class PrometheusLogger(CustomLogger):
                     exporter=otlp_metric_exporter or build_otlp_metric_exporter(),
                     interval_seconds=push_interval_seconds(os.environ),
                     read_registry_metrics=RegistryMetricsReader(
-                        registry=REGISTRY, pushed_elsewhere=lambda: _push_store.metrics.keys()
+                        registry=REGISTRY, not_read=lambda: _push_store.metrics.keys() | self.exclude_metrics
                     ).read,
                 )
                 self.otlp_metrics_pusher.start()

@@ -16,7 +16,7 @@ def registry() -> CollectorRegistry:
 
 
 def _reader(registry: CollectorRegistry, pushed_elsewhere: tuple[str, ...] = ()) -> RegistryMetricsReader:
-    return RegistryMetricsReader(registry=registry, pushed_elsewhere=lambda: pushed_elsewhere)
+    return RegistryMetricsReader(registry=registry, not_read=lambda: pushed_elsewhere)
 
 
 def test_a_counter_is_read_as_its_increase_since_the_previous_read(registry: CollectorRegistry) -> None:

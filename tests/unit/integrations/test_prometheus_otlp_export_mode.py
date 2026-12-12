@@ -25,6 +25,7 @@ SETTINGS: Final = (
     "prometheus_metrics_max_series_per_metric",
     "prometheus_metrics_ttl_seconds",
     "prometheus_exclude_labels",
+    "prometheus_exclude_metrics",
     "prometheus_metrics_config",
 )
 
@@ -423,6 +424,19 @@ def test_metrics_created_outside_the_callback_are_pushed_as_deltas_and_current_v
     assert first["litellm_redis_latency"]["aggregation_temporality"] == 1, "delta"
     assert "litellm_redis_latency" not in second, "nothing was observed in the second window"
     assert _points(exporter.pushes[0], "litellm_proxy_total_requests_metric") == [(labels, 1.0)], "pushed once"
+
+
+def test_an_excluded_metric_created_outside_the_callback_is_not_pushed(
+    monkeypatch: pytest.MonkeyPatch, pushing_logger: PushingLogger
+) -> None:
+    monkeypatch.setattr(litellm, "prometheus_exclude_metrics", ["litellm_in_flight_requests"])
+    logger, exporter = pushing_logger("otlp")
+    Gauge("litellm_in_flight_requests", "In flight").set(7)
+    Gauge("litellm_redis_circuit_breaker_state", "State").set(1)
+    logger.otlp_metrics_pusher.push()
+
+    assert _points(exporter.pushes[0], "litellm_redis_circuit_breaker_state") == [({}, 1.0)]
+    assert _points(exporter.pushes[0], "litellm_in_flight_requests") == []
 
 
 def test_a_collector_that_fails_to_collect_does_not_stop_the_callback_metrics(pushing_logger: PushingLogger) -> None:

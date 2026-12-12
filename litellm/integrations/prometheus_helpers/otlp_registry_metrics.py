@@ -142,10 +142,10 @@ def _without_empty(metrics: Mapping[str, Mapping[_LabelValues, _Point]]) -> Mapp
 @dataclass(slots=True)
 class RegistryMetricsReader:
     """Reads this worker's values of the ``litellm_`` collectors in ``registry``, except the metrics
-    ``pushed_elsewhere`` names."""
+    ``not_read`` names: the ones the callback pushes itself and the ones excluded by configuration."""
 
     registry: CollectorRegistry
-    pushed_elsewhere: Callable[[], Collection[str]]
+    not_read: Callable[[], Collection[str]]
     _counters: Mapping[str, Mapping[_LabelValues, float]] = field(
         default_factory=dict[str, Mapping[_LabelValues, float]]
     )
@@ -154,17 +154,17 @@ class RegistryMetricsReader:
     )
 
     def _families(self) -> tuple[Metric, ...]:
-        """The metric families to push. The callback's own collectors are skipped before they are collected,
+        """The metric families to push. The collectors not to read are skipped before they are collected,
         because in ``both`` mode they hold every high-cardinality series."""
-        skipped: Final = {name.removesuffix("_total") for name in self.pushed_elsewhere()}
+        skipped: Final = {name.removesuffix("_total") for name in self.not_read()}
         names_to_collectors: Final[Mapping[str, Collector]] = self.registry._names_to_collectors  # pyright: ignore[reportPrivateUsage]  # Registry lookup has no public API
-        pushed_by_the_callback: Final = {
+        skipped_collectors: Final = {
             id(collector) for name, collector in tuple(names_to_collectors.items()) if name in skipped
         }
         collectors: Final = {
             id(collector): collector
             for name, collector in tuple(names_to_collectors.items())
-            if name.startswith(PUSHED_REGISTRY_METRIC_PREFIX) and id(collector) not in pushed_by_the_callback
+            if name.startswith(PUSHED_REGISTRY_METRIC_PREFIX) and id(collector) not in skipped_collectors
         }
         families: Final = chain.from_iterable(collector.collect() for collector in collectors.values())
         return tuple(family for family in families if family.type in _PUSHED_KINDS and family.name not in skipped)
