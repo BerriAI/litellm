@@ -2163,6 +2163,11 @@ FAILURE_ROW_ALREADY_WRITTEN_KEY: Final = "litellm_failure_row_already_written"
 FAILURE_ROW_ALREADY_WRITTEN: Final = object()
 """An object, like ``REJECTED_BEFORE_REQUEST_SETUP``, so the client body cannot forge it."""
 
+STREAM_SUCCESS_BILLS_THE_FAILURE_KEY: Final = "litellm_stream_success_bills_the_failure"
+STREAM_SUCCESS_BILLS_THE_FAILURE: Final = object()
+"""Lifted onto a failed stream's request data when the stream's own success row bills the request. An object, like
+``REJECTED_BEFORE_REQUEST_SETUP``, so the client body cannot forge it."""
+
 GUARDRAIL_ENDPOINT_FAILURE_KEY: Final = "litellm_guardrail_endpoint_failure"
 GUARDRAIL_ENDPOINT_FAILURE: Final = object()
 """Stored under ``GUARDRAIL_ENDPOINT_FAILURE_KEY`` by ``/apply_guardrail`` when a request it had set up fails, so the
@@ -2457,6 +2462,12 @@ def _failure_fields_to_lift(
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
         ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
         ("billed_failed_attempts", _earlier_attempts or None),
+        (
+            STREAM_SUCCESS_BILLS_THE_FAILURE_KEY,
+            STREAM_SUCCESS_BILLS_THE_FAILURE
+            if isinstance(_logging_obj, Logging) and _logging_obj.stream_success_bills_the_failure
+            else None,
+        ),
         ("_accounting_pricing_snapshot", _model_call_details.get("_accounting_pricing_snapshot")),
         ("_accounting_finalized_cost", _logging_obj.finalized_cost if isinstance(_logging_obj, Logging) else None),
         (
@@ -5931,6 +5942,7 @@ class ProxyLogging:
             ):
                 await ProxyLogging._record_served_stream_output(request_data, served_chunks)
                 ProxyLogging._drop_unfinished_chat_stream_dispatch(request_data, upstream)
+                ProxyLogging._bill_failure_on_parked_stream_success(request_data)
                 ProxyLogging.fire_deferred_stream_logging(request_data)
                 raise
             await ProxyLogging._bill_refused_stream(
@@ -6271,6 +6283,14 @@ class ProxyLogging:
             spawn_logging_task(asyncio.get_running_loop(), deferred_logging, task_name="Deferred stream success log")
 
     _fire_deferred_stream_logging = fire_deferred_stream_logging
+
+    @staticmethod
+    def _bill_failure_on_parked_stream_success(request_data: Mapping[str, object]) -> None:
+        match request_data.get("litellm_logging_obj"):
+            case Logging(_deferred_stream_complete_args=tuple()) as logging_obj:
+                logging_obj.bill_failure_on_stream_success()
+            case _:
+                return
 
     @staticmethod
     def _drop_unfinished_chat_stream_dispatch(request_data: Mapping[str, object], provider_stream: object) -> None:

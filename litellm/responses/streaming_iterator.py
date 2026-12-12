@@ -2138,23 +2138,30 @@ def _stamped_bill_hidden_params(source: Mapping[str, object]) -> Mapping[str, ob
 
 
 def _logging_copy(event: object) -> object:
-    """Hand logging callbacks a copy, so their usage rewrite (Responses shape to chat shape) never
-    reaches the event the caller is iterating. The round trip through ``model_dump`` sidesteps the
-    deepcopy pickle errors of #17192; when a provider payload fails validation (LIT-7391), shallow
-    copies of the event and its nested response still keep the caller's ``usage`` attribute separate."""
+    """Hand logging callbacks a copy, so their usage rewrite (Responses shape to chat shape) and message
+    redaction never reach the event the caller and the MCP auto-execute loop are iterating. The round trip
+    through ``model_dump`` sidesteps the deepcopy pickle errors of #17192. When a provider payload fails
+    validation, the nested response is rebuilt by value the same way the terminal response was, so its
+    output items are never shared with the caller's event."""
     if not isinstance(event, BaseModel):
         return event
     try:
         return type(event).model_validate(event.model_dump())
     except Exception:
-        return _detached_shallow_copy(event)
+        return _detached_copy(event)
 
 
-def _detached_shallow_copy(event: BaseModel) -> BaseModel:
+def _detached_copy(event: BaseModel) -> BaseModel:
     nested: Final[object] = getattr(event, "response", None)
+    if isinstance(nested, ResponsesAPIResponse):
+        return event.model_copy(update={"response": _response_by_value(nested)})
     if isinstance(nested, BaseModel):
         return event.model_copy(update={"response": nested.model_copy()})
     return event.model_copy()
+
+
+def _response_by_value(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+    return responses_api_response_keeping_valid_fields(response.model_dump(warnings=False))
 
 
 def _converts_to_chat_usage(usage: Mapping[str, object]) -> bool:

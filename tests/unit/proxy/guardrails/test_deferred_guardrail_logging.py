@@ -46,7 +46,9 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.caching import DEFAULT_CACHING_SUPPORTED_CALL_TYPES, CachingSupportedCallTypes, LiteLLMCacheType
@@ -863,6 +865,104 @@ async def test_a_native_responses_stream_a_guardrail_error_ends_after_response_c
     await _settle_stream_logging(running_before)
 
     assert [(row["status"], row["response_cost"]) for row in recorder.rows] == [("success", 0.0042)]
+
+
+class _StreamEventBlocker(CustomGuardrail):
+    def __init__(self, raise_after: str) -> None:
+        super().__init__(guardrail_name="event-blocker", default_on=True, event_hook=GuardrailEventHooks.post_call)
+        self._raise_after: Final = raise_after
+
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        response: AsyncIterator[object],
+        request_data: dict[str, object],
+    ) -> AsyncGenerator[object, None]:
+        async for event in response:
+            yield event
+            if getattr(event, "type", None) == self._raise_after:
+                raise ValueError(f"raised after {self._raise_after}")
+
+
+class _FailureSpendRows:
+    def __init__(self) -> None:
+        self.rows: tuple[Mapping[str, object], ...] = ()
+
+    async def update_database(self, **kwargs: object) -> bool:
+        self.rows = (*self.rows, kwargs)
+        return False
+
+
+async def _spend_rows_of_a_native_responses_stream_whose_hook_raises(
+    raise_after: str, usage: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> tuple[tuple[tuple[object, ...], ...], tuple[Mapping[str, object], ...]]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.openai.com/v1/responses").mock(return_value=_responses_sse_stream(usage))
+    failure_rows: Final = _FailureSpendRows()
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_StreamEventBlocker(raise_after), ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, failure_rows))],
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    recorder: Final = _SpendRowRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="native-responses-hook-error",
+        function_id="native-responses-hook-error",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/responses")
+    response: Final = await litellm.aresponses(
+        model="openai/gpt-4o-mini", input="hi", stream=True, api_key="<API_KEY>", litellm_logging_obj=logging_obj
+    )
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        response, "aresponses", user_api_key_dict, logging_obj
+    )
+    GLOBAL_LOGGING_WORKER.start()
+    running_before: Final = frozenset(asyncio.all_tasks())
+    frames: Final = proxy_server.async_data_generator(
+        response, user_api_key_dict, request_data, responses_stream_errors=True, dispatched_call_type="aresponses"
+    )
+    async for _ in frames:
+        pass
+    await _settle_stream_logging(running_before)
+    return tuple((row["status"], row["prompt_tokens"], row["response_cost"]) for row in recorder.rows), failure_rows.rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "usage",
+    [_REPORTED_USAGE, MappingProxyType({**_REPORTED_USAGE, "output_tokens": None})],
+    ids=["reported_usage", "null_output_tokens"],
+)
+async def test_a_native_responses_stream_a_hook_error_raised_after_response_completed_writes_only_its_success_row(
+    usage: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows: Final = await _spend_rows_of_a_native_responses_stream_whose_hook_raises(
+        "response.completed", usage, respx_mock, monkeypatch
+    )
+
+    assert rows == ((("success", 12, 0.0042),), ())
+
+
+@pytest.mark.asyncio
+async def test_a_native_responses_stream_a_hook_error_raised_mid_stream_still_writes_its_failure_row(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded, failure_rows = await _spend_rows_of_a_native_responses_stream_whose_hook_raises(
+        "response.created", _REPORTED_USAGE, respx_mock, monkeypatch
+    )
+
+    assert (recorded, len(failure_rows)) == ((), 1)
 
 
 # ---------------------------------------------------------------------------

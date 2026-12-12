@@ -1663,6 +1663,45 @@ async def test_streaming_logging_copy_keeps_client_usage_when_response_fails_val
     assert client_usage.cost == pytest.approx(0.0001)
 
 
+@pytest.mark.asyncio
+async def test_streaming_logging_copy_shares_no_output_item_with_the_caller_when_response_fails_validation():
+    """The MCP auto-execute loop runs tools and builds its next round from the event the caller gets,
+    so a callback rewriting a logged tool call (redaction does) must never reach that event."""
+    arguments: Final = '{"text": "lavender field"}'
+    tool_call: Final = {
+        "id": "fc_1",
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "reverse_text",
+        "arguments": arguments,
+        "status": "completed",
+    }
+    response: Final = {
+        "id": "resp_tool_round",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "grok-4.7",
+        "truncation": "",
+        "output": [tool_call],
+        "usage": {"input_tokens": 9, "output_tokens": 4, "total_tokens": 13},
+    }
+    logging_obj: Final = _logging_obj_stub()
+    logged: Final[list[object]] = []
+    logging_obj.dispatch_success_handlers = _capture_dispatch(logged)
+    logging_obj._on_deferred_stream_complete = None
+    iterator: Final = _make_iterator(
+        sse_events=[_sse_event({"type": "response.completed", "response": response})],
+        logging_obj=logging_obj,
+        config=OpenAIResponsesAPIConfig(),
+    )
+
+    events: Final = [event async for event in iterator]
+    logged[0].response.output[0].arguments = "rewritten by a callback"
+
+    assert events[-1].response.output[0].arguments == arguments
+
+
 class _SuccessRecordingLogger(CustomLogger):
     def __init__(self) -> None:
         super().__init__()

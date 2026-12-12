@@ -204,7 +204,6 @@ from litellm.litellm_core_utils.redact_messages import (
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
     recovered_provider_errors_for_logging,
-    redact_message_input_output_from_custom_logger,
     redact_message_input_output_from_logging,
     redacted_model_call_details_for_custom_logger,
     redacted_response_obj_for_custom_logger,
@@ -1408,6 +1407,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stream_failure_claimed: bool = False
         self._stream_success_refused: bool = False
         self._stream_success_claimed: bool = False
+        self._stream_success_bills_the_failure: bool = False
         self._stream_success_log: asyncio.Task[object] | None = None
         self._holding_stream_failure: bool = False
         self._held_stream_failure: Exception | None = None
@@ -3810,6 +3810,15 @@ class Logging(LiteLLMLoggingBaseClass):
     def stream_success_claimed(self) -> bool:
         return self._stream_success_claimed
 
+    def bill_failure_on_stream_success(self) -> None:
+        """An error raised after the stream parked its success log still delivers that log, whose spend row bills
+        the request, so the failure writes no spend row of its own."""
+        self._stream_success_bills_the_failure = True
+
+    @property
+    def stream_success_bills_the_failure(self) -> bool:
+        return self._stream_success_bills_the_failure
+
     def track_stream_success_log(self, success_log: asyncio.Task[object]) -> None:
         self._stream_success_log = success_log
 
@@ -5663,18 +5672,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     )
                 )
             else:
-                prepared.result = redact_message_input_output_from_custom_logger(
-                    result=prepared.result, litellm_logging_obj=self, custom_logger=callback
-                )
-                hook_kwargs: Final = redacted_model_call_details_for_custom_logger(self.model_call_details, callback)
-                hook_outcome: Final = await callback.async_logging_hook(
-                    kwargs=hook_kwargs,
-                    result=prepared.result,
-                    call_type=self.call_type,
-                )
-                prepared.result = hook_outcome[1]
-                if hook_kwargs is self.model_call_details:
-                    self.model_call_details = hook_outcome[0]
+                prepared.result = await self._run_custom_logger_logging_hook(callback, prepared.result)
         except Exception:  # noqa: BLE001  # one failing hook must not skip later callbacks (slot release)
             verbose_logger.error(
                 "LiteLLM.LoggingError: [Non-Blocking] Exception occurred in async_logging_hook %s",
@@ -5683,6 +5681,25 @@ class Logging(LiteLLMLoggingBaseClass):
             self._handle_callback_failure(callback=callback)
         prepared.details = self.model_call_details
         return kwargs_patch(before, self.model_call_details)
+
+    async def _run_custom_logger_logging_hook(self, callback: CustomLogger, result: object) -> object:
+        """A logger that opted out of message logging runs its hook on redacted copies, and what it returns
+        stays with it, so the callbacks after it still get the request and the reply unredacted."""
+        hook_kwargs: Final = redacted_model_call_details_for_custom_logger(self.model_call_details, callback)
+        if hook_kwargs is not self.model_call_details:
+            _ = await callback.async_logging_hook(
+                kwargs=hook_kwargs,
+                result=redacted_response_obj_for_custom_logger(result, callback),
+                call_type=self.call_type,
+            )
+            return result
+        hook_outcome: Final = await callback.async_logging_hook(
+            kwargs=self.model_call_details,
+            result=result,
+            call_type=self.call_type,
+        )
+        self.model_call_details = hook_outcome[0]
+        return hook_outcome[1]
 
     def _deliver_async_success(
         self,
