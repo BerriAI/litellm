@@ -1583,3 +1583,23 @@ async def test_a_retry_pass_stops_at_a_delivery_another_transaction_holds_and_a_
     assert delivery_database.execute(
         """SELECT state::text, attempts, COUNT(*) FROM "LiteLLM_SpendLogDelivery" GROUP BY 1, 2"""
     ).fetchall() == [("applied", 1, 3)]
+
+
+@pytest.mark.asyncio
+async def test_a_request_the_old_delivery_table_already_accepted_is_not_charged_again(
+    delivery_database, delivery_client
+):
+    from types import SimpleNamespace
+
+    from litellm.repositories.spend_logs_repository import SpendLogsRepository
+
+    repository = SpendLogsRepository(SimpleNamespace(db=delivery_client, writer_db=delivery_client))
+    row = {**_with_payload(_row("replayed")), "accounting_delivery_id": "replayed-delivery"}
+    delivery_database.execute(
+        'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch) '
+        "VALUES ('replayed-delivery', 'replayed', '{}'::jsonb, false)"
+    )
+
+    assert await repository.insert_with_deliveries((row,), write_spend_logs=False) == 0
+    assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLedger"').fetchone() == (0,)
+
