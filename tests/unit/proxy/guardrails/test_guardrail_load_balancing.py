@@ -876,6 +876,47 @@ async def test_config_weights_steer_the_pick(
     assert outputs == expected
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filter_scope", ("input", "both"))
+async def test_pre_call_runs_a_copy_on_every_request_when_the_copies_look_alike(
+    filter_scope: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router: Final = Router(model_list=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    monkeypatch.setattr(guardrail_registry, "IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler())
+    monkeypatch.setattr(litellm, "callbacks", [])
+    init_guardrails_v2(
+        all_guardrails=[
+            {
+                "guardrail_name": "presidio-lookalike",
+                "litellm_params": {
+                    "guardrail": "presidio",
+                    "mode": "pre_call",
+                    "default_on": True,
+                    "presidio_filter_scope": filter_scope,
+                    "presidio_analyzer_api_base": "https://presidio.invalid/analyze",
+                    "presidio_anonymizer_api_base": "https://presidio.invalid/anonymize",
+                    "mock_redacted_text": {"text": masked, "items": []},
+                },
+            }
+            for masked in ("masked-east", "masked-west")
+        ],
+        llm_router=router,
+    )
+    logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+
+    async def guarded_input() -> object:
+        data: Final = await logging.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(request_route="/v1/chat/completions"),
+            data={"messages": [{"role": "user", "content": "raw"}]},
+            call_type="completion",
+        )
+        assert isinstance(data, dict)
+        return data["messages"][0]["content"]
+
+    assert frozenset([await guarded_input() for _ in range(40)]) == {"masked-east", "masked-west"}
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail", (False, True))
 async def test_streamed_pipeline_selects_supported_replica_and_preserves_errors(fail, monkeypatch):

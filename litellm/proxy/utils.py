@@ -2834,16 +2834,17 @@ class _PreCallRun:
     )
     guardrail_pools: Mapping[int, _GuardrailPool] = field(default_factory=_guardrail_pools)
 
-    def runs_balanced_copy(
+    def balanced_copy(
         self,
         callback: CustomGuardrail,
         data: dict[str, object] | None,  # mutable-ok: the live proxy request dict
-    ) -> bool:
+        slotted_ids: frozenset[int],
+    ) -> CustomGuardrail | None:
         if data is None or self.skip_guardrails:
-            return True
+            return callback
         pool: Final = self.guardrail_pools.get(id(callback))
         if pool is None:
-            return True
+            return callback
         event_type: Final = (
             GuardrailEventHooks.pre_mcp_call
             if self.call_type in MCP_GUARDRAIL_CALL_TYPES
@@ -2867,7 +2868,14 @@ class _PreCallRun:
         if picked:
             self.balanced_picks[pool.name] = picked
         self.balanced_turns.append(callback)
-        return any(callback is member for member in picked)
+        if any(callback is member for member in picked):
+            return callback
+        unslotted: Final = next(
+            (member for member in picked if id(member) not in slotted_ids and eligible(member)), None
+        )
+        if unslotted is not None:
+            self.balanced_turns.append(unslotted)
+        return unslotted
 
     def settle_parallel(self) -> None:
         data: Final = self.latest
@@ -4387,6 +4395,7 @@ class ProxyLogging:
             subscribers: Final = hook_subscribers(
                 Hook.pre_call, caps.hook_callbacks, include_v2=not run.guardrails_only
             )
+            slotted_ids: Final = frozenset(map(id, subscribers.legacy)) if run.guardrail_pools else frozenset()
             request_fields: Final = KwargsFields(run.latest, PROXY_REQUEST_KEYS)
             try:
                 with PreCallAuthScope(run.user_api_key_dict):
@@ -4399,7 +4408,7 @@ class ProxyLogging:
                         )
                         if subscribers.has_v2
                         else request_fields,
-                        partial(self._pre_call_start, run),
+                        partial(self._pre_call_start, run, slotted_ids),
                         between=partial(self._pre_call_deferred_reroute, run),
                         call=proxy_call_facts(run.latest, run.call_type, run.user_api_key_dict, run.endpoint_type.value)
                         if subscribers.has_v2
@@ -4423,13 +4432,18 @@ class ProxyLogging:
                 self._process_guardrail_metadata(run.latest, skip_guardrails=run.skip_guardrails)
             raise
 
-    def _pre_call_start(self, run: _PreCallRun, callback: object, request: object) -> Awaitable[Patch | None] | None:
+    def _pre_call_start(
+        self, run: _PreCallRun, slotted_ids: frozenset[int], callback: object, request: object
+    ) -> Awaitable[Patch | None] | None:
         data: Final = _request_dict(request)
-        if isinstance(callback, CustomGuardrail) and not run.runs_balanced_copy(callback, data):
+        chosen: Final = (
+            run.balanced_copy(callback, data, slotted_ids) if isinstance(callback, CustomGuardrail) else callback
+        )
+        if chosen is None:
             return None
-        if isinstance(callback, CustomGuardrail) and adapter_for(callback).parallel:
-            return self._pre_call_start_parallel(run, callback, data)
-        return self._pre_call_sequential(run, callback, data)
+        if isinstance(chosen, CustomGuardrail) and adapter_for(chosen).parallel:
+            return self._pre_call_start_parallel(run, chosen, data)
+        return self._pre_call_sequential(run, chosen, data)
 
     async def _pre_call_sequential(
         self,
