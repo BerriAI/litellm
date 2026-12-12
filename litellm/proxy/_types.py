@@ -3343,6 +3343,14 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     skill_scanner: SkillScannerConfig | None = Field(
         None, description="Opt-in external scanner for manual admin review of skill submissions"
     )
+    skill_hub_publish_rpm: int | None = Field(
+        None,
+        description=(
+            "Skills Hub uploads and imports allowed per user per minute, with draft scans counted in their own "
+            "bucket at the same rate. Default is 10. Raise it for automated publishing that syncs many skills "
+            "at once. A nonpositive or non-numeric value falls back to the default."
+        ),
+    )
     mcp_required_fields: list[str] | None = Field(
         None,
         description="List of MCP server fields that must be filled in for a submission to pass standards checks (e.g. ['description', 'source_url', 'alias']).",

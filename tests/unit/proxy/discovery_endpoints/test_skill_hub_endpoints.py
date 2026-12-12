@@ -31,7 +31,7 @@ from litellm.proxy.discovery_endpoints.agent_skills_archive import (
     MAX_ARCHIVE_UNPACKED_BYTES,
 )
 from litellm.proxy.discovery_endpoints.skill_hub_endpoints import import_http_client
-from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
+from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3, skill_hub_publish_rpm
 from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.plugin_upload_repository import DOWNLOAD_EXPORT_BATCH_SIZE, PluginUploadRepository
@@ -640,6 +640,33 @@ async def test_publication_limit_is_shared_by_user_and_route_and_resets(
     assert (await _upload(hub, b"invalid", GRANTED_KEY)).status_code == 422
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "proxy_hook_mapping", {})
     assert (await _upload(hub, b"invalid")).status_code == 503
+
+
+@pytest.mark.parametrize(
+    "settings, expected",
+    (
+        ({}, 10),
+        ({"skill_hub_publish_rpm": None}, 10),
+        ({"skill_hub_publish_rpm": 45}, 45),
+        ({"skill_hub_publish_rpm": 0}, 10),
+        ({"skill_hub_publish_rpm": -5}, 10),
+        ({"skill_hub_publish_rpm": "45"}, 10),
+        ({"skill_hub_publish_rpm": True}, 10),
+    ),
+)
+def test_skill_hub_publish_rpm_setting(settings: dict[str, object], expected: int) -> None:
+    assert skill_hub_publish_rpm(settings) == expected
+
+
+async def test_configured_publication_limit_replaces_the_default(
+    hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {"skill_hub_publish_rpm": 2})
+    for _ in range(2):
+        assert (await _upload(hub, b"invalid")).status_code == 422
+    limited: Final = await _upload(hub, b"invalid")
+    assert limited.status_code == 429 and limited.headers["retry-after"] == "60", limited.text
+    assert "allows 2 uploads or imports per minute" in limited.text
 
 
 @pytest.mark.asyncio

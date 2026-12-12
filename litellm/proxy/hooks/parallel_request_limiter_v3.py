@@ -422,6 +422,8 @@ def _resolve_ptu_team_ceiling_via_proxy_router(team_id: str, model_group: str) -
 
 
 FAIL_CLOSED_RATE_LIMIT_ENFORCEMENT_SETTING: Final = "fail_closed_rate_limit_enforcement"
+SKILL_HUB_PUBLISH_RPM_SETTING: Final = "skill_hub_publish_rpm"
+DEFAULT_SKILL_HUB_PUBLISH_RPM: Final = 10
 RATE_LIMIT_UNVERIFIABLE_MESSAGE: Final = (
     "Rate limit enforcement unavailable: request counters could not be verified against Redis, and "
     "fail_closed_rate_limit_enforcement is enabled, so the request was rejected to avoid exceeding the "
@@ -467,6 +469,27 @@ def _fail_closed_rate_limit_enforcement_from_general_settings() -> bool:
     from litellm.proxy.proxy_server import general_settings
 
     return fail_closed_rate_limit_enforcement_enabled(general_settings)
+
+
+def skill_hub_publish_rpm(general_settings: Mapping[str, object]) -> int:
+    raw_value: Final = general_settings.get(SKILL_HUB_PUBLISH_RPM_SETTING)
+    if raw_value is None:
+        return DEFAULT_SKILL_HUB_PUBLISH_RPM
+    rpm: int | None = None
+    if not isinstance(raw_value, bool) and isinstance(raw_value, (int, float)):
+        try:
+            rpm = int(raw_value)
+        except (OverflowError, ValueError):
+            rpm = None
+    if rpm is None or rpm <= 0:
+        verbose_proxy_logger.warning(
+            "general_settings.%s=%r is not a positive number, using the default of %s per minute",
+            SKILL_HUB_PUBLISH_RPM_SETTING,
+            raw_value,
+            DEFAULT_SKILL_HUB_PUBLISH_RPM,
+        )
+        return DEFAULT_SKILL_HUB_PUBLISH_RPM
+    return rpm
 
 
 def _force_redis_hash_tag_grouping_from_litellm_settings() -> bool:
@@ -2602,13 +2625,15 @@ async def project_io_token_rate_limit_descriptors(
     return scoped.descriptors
 
 
-async def charge_skill_hub_publish(limiter: ParallelRequestLimiterHook, identity: str) -> RateLimitResponse:
+async def charge_skill_hub_publish(
+    limiter: ParallelRequestLimiterHook, identity: str, rpm: int = DEFAULT_SKILL_HUB_PUBLISH_RPM
+) -> RateLimitResponse:
     """Charge one Skills Hub upload or import to the caller's per-minute publishing budget."""
     scoped: Final = await run_scoped(
         limiter,
         None,
         MappingProxyType({}),
-        {"kind": "skill_hub_publish", "value": identity},
+        {"kind": "skill_hub_publish", "value": identity, "rpm": rpm},
         {"kind": "charge", "requests": 1},
         lookups=False,
     )
