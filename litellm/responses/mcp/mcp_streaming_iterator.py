@@ -517,13 +517,10 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         if finished is None:
             return
         self._bridged_round_billed = base
-        round_output: Final = _output_items(finished.response)
         self._round_billing.complete_round(
             finished,
             finished.response,
-            round_output
-            if finished.type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
-            else (*self._composed_output, *round_output),
+            (*self._composed_output, *_output_items(finished.response)),
             self._restore_round_headers,
         )
 
@@ -699,7 +696,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         openers of a follow-up round, and the response.completed of a round
         whose tool calls the gateway executes itself. Shifts output_index on
         follow-up rounds past the items already emitted, and lists every
-        round's items on the final response.completed.
+        round's items on the final response.completed or response.incomplete.
         """
         self._bill_finished_bridged_round()
         chunk_type: Final[object] = getattr(chunk, "type", None)
@@ -716,7 +713,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 _set_event_field(chunk, "output_index", output_index + self._output_index_offset)
 
         if self.should_auto_execute and chunk_type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE:
-            return self._charge_incomplete_round(chunk)
+            return self._finish_incomplete_round(chunk)
         if not (self.should_auto_execute and self._is_response_completed(chunk)):
             return chunk
 
@@ -741,32 +738,35 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         if self._follow_up_pending():
             self._absorb_round(response_obj)
             return None
+        return self._finish_final_round(chunk, response_obj)
+
+    def _finish_incomplete_round(self, chunk: ResponsesAPIStreamingResponse) -> ResponsesAPIStreamingResponse:
+        response_obj: Final[object] = getattr(chunk, "response", None)
+        if not isinstance(response_obj, ResponsesAPIResponse):
+            return chunk
+        if self._round_billing is not None and not self._round_billed_early():
+            self._round_billing.complete_round(
+                chunk,
+                response_obj,
+                (*self._composed_output, *_output_items(response_obj)),
+                self._restore_round_headers,
+            )
+        return self._finish_final_round(chunk, response_obj)
+
+    def _finish_final_round(
+        self, chunk: ResponsesAPIStreamingResponse, response: ResponsesAPIResponse
+    ) -> ResponsesAPIStreamingResponse:
         merged_response: Final = (
-            response_obj.model_copy(update={"output": [*self._composed_output, *_output_items(response_obj)]})
+            response.model_copy(update={"output": [*self._composed_output, *_output_items(response)]})
             if self._composed_output
-            else response_obj
+            else response
         )
         client_response: Final = (
             merged_response
             if self._round_billing is None
             else self._round_billing.charge_final_round(chunk, merged_response, self._restore_round_headers)
         )
-        if client_response is not response_obj:
-            _set_event_field(chunk, "response", client_response)
-        return chunk
-
-    def _charge_incomplete_round(self, chunk: ResponsesAPIStreamingResponse) -> ResponsesAPIStreamingResponse:
-        response_obj: Final[object] = getattr(chunk, "response", None)
-        if self._round_billing is None or not isinstance(response_obj, ResponsesAPIResponse):
-            return chunk
-        if not self._round_billed_early():
-            self._round_billing.complete_round(
-                chunk, response_obj, _output_items(response_obj), self._restore_round_headers
-            )
-        client_response: Final = self._round_billing.charge_final_round(
-            chunk, response_obj, self._restore_round_headers
-        )
-        if client_response is not response_obj:
+        if client_response is not response:
             _set_event_field(chunk, "response", client_response)
         return chunk
 
