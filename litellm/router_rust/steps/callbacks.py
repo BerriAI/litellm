@@ -396,6 +396,14 @@ class OptionalChecks:
         requested: Final = frozenset(listed)
         for name, callback_cls in _RUNTIME_TOGGLEABLE.items():
             if name not in requested:
+                if (
+                    callback_cls is EncryptedContentAffinityCheck
+                    and EncryptedContentAffinityCheck.has_model_group_affinity_enabled(self.model_group_affinity_config)
+                ):
+                    for callback in self.optional_callbacks or ():
+                        if isinstance(callback, EncryptedContentAffinityCheck):
+                            callback.enable_global_affinity = False
+                    continue
                 self._remove_of_type(callback_cls)
         self.add(listed)
 

@@ -266,6 +266,9 @@ def test_update_settings_keeps_per_group_encrypted_content_affinity_when_global_
         ],
         model_group_affinity_config={"test-model": ["encrypted_content_affinity"]},
     )
+    initial_check: Final = next(
+        callback for callback in (router.optional_callbacks or []) if isinstance(callback, EncryptedContentAffinityCheck)
+    )
 
     router.update_settings(optional_pre_call_checks=["encrypted_content_affinity"])
     router.update_settings(optional_pre_call_checks=[])
@@ -275,7 +278,7 @@ def test_update_settings_keeps_per_group_encrypted_content_affinity_when_global_
         for callback in (router.optional_callbacks or [])
         if isinstance(callback, EncryptedContentAffinityCheck)
     ]
-    assert len(affinity_checks) == 1
+    assert affinity_checks == [initial_check]
     assert affinity_checks[0].enable_global_affinity is False
 
 
