@@ -12100,6 +12100,7 @@ class TestFalAIPassthroughRoute:
             custom_headers={"Authorization": "Key fal-test-key"},
             custom_llm_provider="fal_ai",
             is_streaming_request=False,
+            never_stream=True,
         )
 
     def test_submit_to_unpriced_endpoint_returns_400_without_upstream_call(self, client: TestClient) -> None:
@@ -12149,6 +12150,37 @@ class TestFalAIPassthroughRoute:
             assert response.status_code == 200, response.text
             assert response.json() == {"request_id": "req-1", "status": "IN_QUEUE"}
             assert json.loads(route.calls.last.request.content) == body
+
+    @pytest.mark.parametrize(
+        ("body", "forwarded"),
+        (
+            ({"prompt": "a red boat", "stream": True}, {"prompt": "a red boat", "stream": True}),
+            ({"stream": True, "custom_body": {"prompt": "a red boat"}}, {"prompt": "a red boat"}),
+        ),
+    )
+    def test_submit_asking_to_stream_is_relayed_whole_like_any_other_submit(
+        self,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        body: dict[str, object],
+        forwarded: dict[str, object],
+    ) -> None:
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "fal_ai/acme/unit-billed-model",
+            {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_billable_unit": 0.03},
+        )
+        receipt: Final = {"request_id": "req-1", "status": "IN_QUEUE"}
+        with respx.mock(assert_all_called=True) as upstream:
+            route: Final = upstream.post("https://queue.fal.run/acme/unit-billed-model").mock(
+                return_value=httpx.Response(200, json=receipt)
+            )
+            response: Final = client.post("/fal_ai/acme/unit-billed-model", json=body)
+
+            assert response.status_code == 200, response.text
+            assert response.json() == receipt
+            assert json.loads(route.calls.last.request.content) == forwarded
+            assert response.headers.get("content-length") == str(len(response.content)), response.headers
 
     @pytest.mark.parametrize(
         "path",

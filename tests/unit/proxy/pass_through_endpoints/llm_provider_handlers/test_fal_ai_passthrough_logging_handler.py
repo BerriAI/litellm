@@ -201,3 +201,26 @@ def test_handler_keeps_a_submit_priced_model_free_on_a_result_that_reports_units
         settles_job=True,
     )
     assert handler_result["kwargs"]["response_cost"] is None
+
+
+def test_handler_settles_a_job_at_the_submitted_models_rate_when_its_app_has_other_rates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row: Final = {"litellm_provider": "fal_ai", "mode": "image_generation"}
+    monkeypatch.setitem(
+        litellm.model_cost, "fal_ai/synthetic/mixed/v1/fast", {**row, "output_cost_per_billable_unit": 0.005}
+    )
+    monkeypatch.setitem(
+        litellm.model_cost, "fal_ai/synthetic/mixed/v1/slow", {**row, "output_cost_per_billable_unit": 0.04}
+    )
+    handler_result: Final = FalAIPassthroughLoggingHandler().fal_ai_passthrough_handler(
+        response_body={"images": [{"url": "https://fal.media/image.png"}]},
+        request_body={"model": "synthetic/mixed/v1/slow"},
+        logging_obj=_logging_obj(),
+        url_route="https://queue.fal.run/synthetic/mixed/requests/req-1",
+        kwargs={},
+        response_headers={"x-fal-billable-units": "2.5"},
+        settles_job=True,
+    )
+    assert handler_result["kwargs"]["model"] == "synthetic/mixed/v1/slow"
+    assert handler_result["kwargs"]["response_cost"] == pytest.approx(2.5 * 0.04)
