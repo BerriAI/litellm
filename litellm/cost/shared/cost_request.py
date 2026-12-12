@@ -2,14 +2,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
+from litellm.cost.shared.logged_call import LoggedCall
+from litellm.cost.shared.receipt import BreakdownRecorder
 from litellm.cost.shared.response_usage import ResponseTokenCounts
 from litellm.types.utils import CallTypesLiteral, ModelInfo, StandardBuiltInToolsParams, Usage
 from litellm.utils import CostPerToken
-
-if TYPE_CHECKING:
-    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +56,8 @@ class CostRequest:
     bedrock_model_info: ModelInfo | None
     router_model_id: str | None
     standard_built_in_tools_params: StandardBuiltInToolsParams | None
-    litellm_logging_obj: LitellmLoggingObject | None
+    logged_call: LoggedCall | None
+    breakdown: BreakdownRecorder | None
     service_tier: str | None
     data_residency: str | None
     vertex_location: str | None

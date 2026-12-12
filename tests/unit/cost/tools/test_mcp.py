@@ -11,7 +11,7 @@ from litellm.cost.tools.mcp import MCPCostCalculator
 
 class TestMCPCostCalculator:
     def test_calculate_mcp_tool_call_cost_none_logging_obj(self):
-        """Test that when litellm_logging_obj is None, it returns 0.0"""
+        """Test that with no recorded call details, it returns 0.0"""
         result = MCPCostCalculator.calculate_mcp_tool_call_cost(None)
         assert result == 0.0
 
@@ -32,7 +32,7 @@ class TestMCPCostCalculator:
             }
         }
 
-        result = MCPCostCalculator.calculate_mcp_tool_call_cost(mock_logging_obj)
+        result = MCPCostCalculator.calculate_mcp_tool_call_cost(mock_logging_obj.model_call_details)
         assert result == 0.05
 
     def test_calculate_mcp_tool_call_cost_with_default_cost(self):
@@ -49,7 +49,7 @@ class TestMCPCostCalculator:
             }
         }
 
-        result = MCPCostCalculator.calculate_mcp_tool_call_cost(mock_logging_obj)
+        result = MCPCostCalculator.calculate_mcp_tool_call_cost(mock_logging_obj.model_call_details)
         assert result == 0.02
 
     def test_calculate_mcp_tool_call_cost_no_cost_configuration(self):
@@ -60,7 +60,7 @@ class TestMCPCostCalculator:
             "mcp_tool_call_metadata": {"name": "some_tool", "mcp_server_cost_info": {}}
         }
 
-        result = MCPCostCalculator.calculate_mcp_tool_call_cost(mock_logging_obj)
+        result = MCPCostCalculator.calculate_mcp_tool_call_cost(mock_logging_obj.model_call_details)
         assert result == 0.0
 
     def test_calculate_mcp_tool_call_cost_empty_metadata(self):
@@ -69,5 +69,5 @@ class TestMCPCostCalculator:
         mock_logging_obj = MagicMock()
         mock_logging_obj.model_call_details = {}
 
-        result = MCPCostCalculator.calculate_mcp_tool_call_cost(mock_logging_obj)
+        result = MCPCostCalculator.calculate_mcp_tool_call_cost(mock_logging_obj.model_call_details)
         assert result == 0.0

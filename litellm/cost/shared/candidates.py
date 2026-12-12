@@ -53,7 +53,7 @@ def _token_counts(request: CostRequest, model: str | None, *, completion_as_give
     if request.response_carries_usage:
         return response_token_counts(request.completion_response)
     if model is None:
-        raise model_is_none_error(f"{request.completion_response}", request.litellm_logging_obj)
+        raise model_is_none_error(f"{request.completion_response}", request.logged_call)
     return ResponseTokenCounts(
         prompt_tokens=(
             token_counter(model=model, messages=request.messages)  # pyright: ignore[reportArgumentType]  # messages are caller supplied chat messages
@@ -79,7 +79,7 @@ def raise_unless_a_candidate_counts_tokens(request: CostRequest, *, requires_mod
         try:
             _ = _token_counts(request, candidate.model, completion_as_given=True)
             if requires_model and candidate.model is None:
-                raise model_is_none_error(f"{request.completion_response}", request.litellm_logging_obj)
+                raise model_is_none_error(f"{request.completion_response}", request.logged_call)
         except Exception:  # noqa: BLE001  # a failing candidate gives way to the next one, whatever it raised
             if candidate.is_last or (candidate.is_last_primary and request.custom_llm_provider != "ai21_chat"):
                 raise
@@ -138,7 +138,7 @@ def first_priced_candidate_cost(
                 custom_llm_provider = _response_stated_provider(request, hidden_params, custom_llm_provider)
                 region_name = _response_stated_region(hidden_params, region_name)
             if candidate.model is None:
-                raise model_is_none_error(f"{request.completion_response}", request.litellm_logging_obj)
+                raise model_is_none_error(f"{request.completion_response}", request.logged_call)
             model, custom_llm_provider = (
                 _inferred_model_and_provider(candidate.model)
                 if custom_llm_provider is None

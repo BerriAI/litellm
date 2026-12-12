@@ -2293,6 +2293,60 @@ def test_completion_cost_image_generation_reads_deployment_model_info_price_from
     assert cost == pytest.approx(0.08)
 
 
+def test_completion_cost_image_generation_reads_deployment_price_beside_a_non_string_metadata_key(
+    _local_model_cost_map: None,
+) -> None:
+    cost = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+        model="fal_ai/fal-ai/unlisted-image-model",
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={"metadata": {1: "caller tag", "model_info": {"output_cost_per_image": 0.08}}}
+        ),
+    )
+
+    assert cost == pytest.approx(0.08)
+
+
+class _LoggedMetadataWithOnlyGet:
+    def __init__(self, model_info: Mapping[str, object]) -> None:
+        self._model_info: Final = model_info
+
+    def get(self, key: str) -> object:
+        return self._model_info if key == "model_info" else None
+
+
+def test_completion_cost_image_generation_reads_deployment_price_from_metadata_that_only_has_get(
+    _local_model_cost_map: None,
+) -> None:
+    cost = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+        model="fal_ai/fal-ai/unlisted-image-model",
+        call_type="image_generation",
+        custom_pricing=True,
+        litellm_logging_obj=SimpleNamespace(
+            litellm_params={"metadata": _LoggedMetadataWithOnlyGet({"output_cost_per_image": 0.08})}
+        ),
+    )
+
+    assert cost == pytest.approx(0.08)
+
+
+@pytest.mark.parametrize("metadata", ["caller tag", ["caller tag"]])
+def test_completion_cost_custom_pricing_raises_for_metadata_without_get(
+    _local_model_cost_map: None, metadata: object
+) -> None:
+    with pytest.raises(AttributeError, match="has no attribute 'get'"):
+        completion_cost(
+            completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+            model="fal_ai/fal-ai/unlisted-image-model",
+            call_type="image_generation",
+            custom_pricing=True,
+            litellm_logging_obj=SimpleNamespace(litellm_params={"metadata": metadata}),
+        )
+
+
 def test_completion_cost_image_generation_registered_deployment_price_keeps_map_token_rates(
     _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -15808,3 +15862,58 @@ def test_chat_call_is_priced_from_a_usage_read_only_through_get(local_model_cost
     )
 
     assert cost == pytest.approx(10 * rates["input_cost_per_token"] + 5 * rates["output_cost_per_token"])
+
+
+@pytest.mark.parametrize(
+    ("call_type", "model"),
+    [
+        ("send_message", "a2a_agent/unlisted-agent"),
+        ("asend_message", "a2a_agent/unlisted-agent"),
+        ("call_mcp_tool", "MCP: unlisted-tool"),
+    ],
+)
+def test_completion_cost_raises_for_a_logging_object_whose_call_details_are_none(
+    _local_model_cost_map: None,
+    call_type: str,
+    model: str,
+) -> None:
+    with pytest.raises(AttributeError, match="'NoneType' object has no attribute 'get'"):
+        completion_cost(
+            completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+            model=model,
+            call_type=call_type,
+            litellm_logging_obj=SimpleNamespace(model=model, litellm_params={}, model_call_details=None),
+        )
+
+
+@pytest.mark.parametrize(
+    ("call_type", "model", "custom_pricing", "missing_attribute"),
+    [
+        ("asend_message", "a2a_agent/unlisted-agent", None, "model_call_details"),
+        ("call_mcp_tool", "MCP: unlisted-tool", None, "model_call_details"),
+        ("image_generation", "fal_ai/fal-ai/unlisted-image-model", True, "litellm_params"),
+    ],
+)
+def test_completion_cost_raises_for_a_logging_object_missing_what_the_call_reads(
+    _local_model_cost_map: None, call_type: str, model: str, custom_pricing: bool | None, missing_attribute: str
+) -> None:
+    with pytest.raises(AttributeError, match=f"has no attribute '{missing_attribute}'"):
+        completion_cost(
+            completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+            model=model,
+            call_type=call_type,
+            custom_pricing=custom_pricing,
+            litellm_logging_obj=SimpleNamespace(),
+        )
+
+
+def test_completion_cost_raises_for_a_logging_object_without_the_requested_model(_local_model_cost_map: None) -> None:
+    with pytest.raises(AttributeError, match="has no attribute 'model'"):
+        completion_cost(
+            completion_response=ModelResponse(
+                model="claude-sonnet-4-5", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+            ),
+            model="claude-sonnet-4-5",
+            custom_llm_provider="anthropic",
+            litellm_logging_obj=SimpleNamespace(litellm_params={}, model_call_details={}),
+        )
