@@ -591,6 +591,25 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changeRequests": {
+      "queue": {
+        "title": "Proposed agent changes",
+        "description": "Changes from team members that wait for an admin to review.",
+        "empty": "No proposed changes."
+      },
+      "columns": {
+        "agent": "Agent",
+        "change": "Change",
+        "proposedBy": "Proposed by",
+        "proposedAt": "Proposed"
+      },
+      "kind": {
+        "create": "New agent",
+        "update": "Update",
+        "delete": "Delete"
+      },
+      "outOfDate": "Out of date"
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",

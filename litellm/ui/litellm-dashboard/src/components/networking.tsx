@@ -139,6 +139,7 @@ import type {
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
 import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import {
+  ApiError,
   createApiClient,
   deriveErrorMessage,
   extractProxyErrorMessage,
@@ -5818,6 +5819,37 @@ export const triggerAgentKillSwitchCall = async (
   await apiClient.post<AgentKillSwitchResult>(`/v1/agents/${encodeURIComponent(agentId)}/kill_switch`, {
     accessToken,
   });
+
+export type ChangeRequestStatus = "proposed" | "deployed" | "rejected" | "withdrawn";
+
+export interface ChangeRequest {
+  id: string;
+  resource_type: string;
+  resource_id: string;
+  made_from: number;
+  out_of_date: boolean;
+  status: ChangeRequestStatus;
+  version: number | null;
+  config: Record<string, unknown> | null;
+  team_id: string | null;
+  created_by: string;
+  decided_by: string | null;
+  note: string | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export const listChangeRequestsCall = async (
+  accessToken: string,
+  status?: ChangeRequestStatus,
+): Promise<ChangeRequest[] | null> => {
+  try {
+    return await apiClient.get<ChangeRequest[]>("/v1/change_requests", { accessToken, query: { status } });
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+};
 
 export const getGuardrailInfo = async (accessToken: string, guardrailId: string) => {
   try {
