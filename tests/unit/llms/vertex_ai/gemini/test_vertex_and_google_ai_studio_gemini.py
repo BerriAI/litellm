@@ -14,7 +14,7 @@ import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from itertools import chain, pairwise
+from itertools import chain, count, pairwise
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, List, Literal, cast, get_args
@@ -14526,6 +14526,184 @@ async def test_gemini_stream_keeps_text_and_usage_when_a_part_contains_a_unicode
     assert (usage.prompt_tokens, usage.completion_tokens) == (10, 8)
 
 
+def _rejecting(status: int, body: bytes, charset: str) -> Callable[[httpx.Request], httpx.Response]:
+    return lambda request: httpx.Response(
+        status, content=body, headers={"content-type": f"application/json; charset={charset}", "retry-after": "7"}
+    )
+
+
+async def _open_gemini_stream(is_async: bool, upstream: Callable[[httpx.Request], httpx.Response]) -> None:
+    messages: Final = [{"role": "user", "content": "hi"}]
+    transport: Final = httpx.MockTransport(upstream)
+    if is_async:
+        stream: Final = await litellm.acompletion(
+            model="gemini/gemini-3.8-flash",
+            messages=messages,
+            stream=True,
+            api_key="fake-gemini-key",
+            client=AsyncHTTPHandler(transport=transport),
+        )
+        assert isinstance(stream, CustomStreamWrapper), stream
+        await stream.fetch_stream()
+        return
+    sync_stream: Final = litellm.completion(
+        model="gemini/gemini-3.8-flash",
+        messages=messages,
+        stream=True,
+        api_key="fake-gemini-key",
+        client=HTTPHandler(client=httpx.Client(transport=transport)),
+    )
+    assert isinstance(sync_stream, CustomStreamWrapper), sync_stream
+    sync_stream.fetch_sync_stream()
+
+
+@pytest.mark.parametrize("is_async", [pytest.param(True, id="async"), pytest.param(False, id="sync")])
+@pytest.mark.parametrize(
+    ("status", "charset", "error", "expected_error", "message_prefix"),
+    [
+        pytest.param(
+            400,
+            "utf-8",
+            {
+                "error": {
+                    "code": 400,
+                    "message": "The input token count (1200000) exceeds the maximum number of tokens allowed"
+                    " (1048576). Réduisez l'entrée.",
+                    "status": "INVALID_ARGUMENT",
+                }
+            },
+            litellm.ContextWindowExceededError,
+            "",
+            id="context-window",
+        ),
+        pytest.param(
+            503,
+            "utf-8",
+            {"error": {"code": 429, "message": "You've sent too many requests.", "status": "RESOURCE_EXHAUSTED"}},
+            litellm.RateLimitError,
+            "",
+            id="rate-limit-behind-a-503",
+        ),
+        pytest.param(
+            400,
+            "iso-8859-1",
+            {"error": {"code": 400, "message": "Requête refusée : paramètre invalide", "status": "INVALID_ARGUMENT"}},
+            litellm.BadRequestError,
+            "",
+            id="latin-1-body",
+        ),
+        pytest.param(
+            400,
+            "utf-8",
+            {
+                "error": {
+                    "code": 400,
+                    "message": "* GenerateContentRequest.tools[0].function_declarations[0].parameters.properties:"
+                    " should be non-empty for OBJECT type\n",
+                    "status": "INVALID_ARGUMENT",
+                }
+            },
+            litellm.BadRequestError,
+            "Received error from provider - ",
+            id="empty-tool-properties",
+        ),
+    ],
+)
+async def test_a_gemini_stream_that_fails_to_open_is_mapped_from_the_upstream_text_and_keeps_retry_after(
+    is_async: bool,
+    status: int,
+    charset: str,
+    error: Mapping[str, object],
+    expected_error: type[litellm.BadRequestError | litellm.RateLimitError],
+    message_prefix: str,
+) -> None:
+    body: Final = json.dumps(error, ensure_ascii=False, indent=2).encode(charset)
+    with pytest.raises(expected_error) as raised:
+        await _open_gemini_stream(is_async, _rejecting(status, body, charset))
+    assert type(raised.value) is expected_error, str(raised.value)
+    assert f"{message_prefix}{body.decode(charset)}" in str(raised.value), str(raised.value)
+    assert raised.value.litellm_response_headers["retry-after"] == "7"
+
+
+@pytest.mark.parametrize("is_async", [pytest.param(True, id="async"), pytest.param(False, id="sync")])
+@pytest.mark.parametrize(
+    ("charset", "encoding"),
+    [
+        pytest.param("utf-32", "utf-8", id="label-whose-codec-rejects-the-bytes"),
+        pytest.param("undefined", "utf-8", id="label-whose-codec-always-fails"),
+        pytest.param("base64", "utf-8", id="label-that-is-not-a-text-codec"),
+        pytest.param("undefined", "latin-1", id="label-and-bytes-both-wrong"),
+    ],
+)
+async def test_a_gemini_stream_rejection_with_a_wrong_charset_label_is_read_as_utf_8(
+    is_async: bool, charset: str, encoding: str
+) -> None:
+    body: Final = json.dumps(
+        {"error": {"code": 429, "message": "Ressource épuisée (quota).", "status": "RESOURCE_EXHAUSTED"}},
+        ensure_ascii=False,
+        indent=2,
+    ).encode(encoding)
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await _open_gemini_stream(is_async, _rejecting(429, body, charset))
+    assert body.decode("utf-8", errors="replace") in str(raised.value), str(raised.value)
+    assert raised.value.litellm_response_headers["retry-after"] == "7"
+
+
+async def _complete_gemini(is_async: bool, upstream: Callable[[httpx.Request], httpx.Response]) -> None:
+    messages: Final = [{"role": "user", "content": "hi"}]
+    transport: Final = httpx.MockTransport(upstream)
+    if is_async:
+        await litellm.acompletion(
+            model="gemini/gemini-3.8-flash",
+            messages=messages,
+            api_key="fake-gemini-key",
+            client=AsyncHTTPHandler(transport=transport),
+        )
+        return
+    litellm.completion(
+        model="gemini/gemini-3.8-flash",
+        messages=messages,
+        api_key="fake-gemini-key",
+        client=HTTPHandler(client=httpx.Client(transport=transport)),
+    )
+
+
+@pytest.mark.parametrize("is_async", [pytest.param(True, id="async"), pytest.param(False, id="sync")])
+async def test_a_non_streamed_gemini_rejection_labeled_utf_32_is_mapped_from_its_text(is_async: bool) -> None:
+    body: Final = json.dumps(
+        {"error": {"code": 429, "message": "Ressource épuisée (quota).", "status": "RESOURCE_EXHAUSTED"}},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await _complete_gemini(is_async, _rejecting(429, body, "utf-32"))
+    assert body.decode() in str(raised.value), str(raised.value)
+
+
+async def test_a_gemini_stream_rejection_with_an_unread_body_is_mapped_from_the_upstream_text() -> None:
+    body: Final = json.dumps(
+        {
+            "error": {
+                "code": 400,
+                "message": "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+                "status": "INVALID_ARGUMENT",
+            }
+        },
+        indent=2,
+    ).encode()
+    attempts: Final = count()
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if next(attempts) == 0:
+            raise httpx.ConnectError("connection reset by peer", request=request)
+        return httpx.Response(
+            400, stream=_BodyInChunks((body,)), headers={"content-type": "application/json; charset=UTF-8"}
+        )
+
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        await _open_gemini_stream(True, upstream)
+    assert body.decode() in str(raised.value), str(raised.value)
+
+
 @pytest.mark.parametrize("chunk_indices", [[0, 1], [2, 1, 0]])
 def test_grounding_support_preserves_every_web_source(chunk_indices: list[int]) -> None:
     metadata: Final = {
@@ -14904,6 +15082,85 @@ def test_gemini_tools_measure_the_enum_budget_in_utf8_bytes(const: str, pinned: 
     assert declarations[0]["parameters"]["properties"]["source"] == (
         {"type": "string", "enum": [const]} if pinned else {"type": "string"}
     )
+
+
+async def _drain_stream(kwargs: Mapping[str, object], sync: bool) -> None:
+    if sync:
+        for _ in litellm.completion(**kwargs):
+            pass
+        return
+    async for _ in await litellm.acompletion(**kwargs):
+        pass
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.parametrize("sync", [True, False])
+async def test_gemini_stream_error_names_gemini_as_the_provider(respx_mock: respx.MockRouter, sync: bool) -> None:
+    respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*:streamGenerateContent.*").mock(
+        return_value=httpx.Response(
+            402,
+            json={
+                "error": {
+                    "code": 402,
+                    "message": "Your prepayment credits are depleted.",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+        )
+    )
+    kwargs: Final = {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+        "api_key": "test-api-key",
+        "num_retries": 0,
+    }
+
+    with pytest.raises(litellm.PaymentRequiredError) as excinfo:
+        await _drain_stream(kwargs, sync=sync)
+
+    assert excinfo.value.llm_provider == "gemini"
+    assert "Vertex_ai_beta" not in str(excinfo.value)
+
+
+async def _drain_router_stream(router: litellm.Router, sync: bool) -> None:
+    messages: Final = [{"role": "user", "content": "hi"}]
+    if sync:
+        for _ in router.completion(model="gemini", messages=messages, stream=True):
+            pass
+        return
+    async for _ in await router.acompletion(model="gemini", messages=messages, stream=True):
+        pass
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.parametrize("sync", [True, False])
+async def test_a_router_gemini_stream_rejection_carries_the_masked_provider_body(
+    respx_mock: respx.MockRouter, sync: bool
+) -> None:
+    respx_mock.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*:streamGenerateContent.*").mock(
+        return_value=httpx.Response(
+            429,
+            json={
+                "error": {
+                    "code": 429,
+                    "message": "Quota exceeded for key=AIza" + "SyEchoedSecret0123456789",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "gemini", "litellm_params": {"model": "gemini/gemini-2.5-flash", "api_key": "test-api-key"}}
+        ],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.RateLimitError) as excinfo:
+        await _drain_router_stream(router, sync=sync)
+
+    assert json.loads(excinfo.value.response.content)["error"]["message"] == "Quota exceeded for key=[REDACTED_API_KEY]"
 
 
 GEMINI_RATE_LIMIT_INSIDE_503: Final = (

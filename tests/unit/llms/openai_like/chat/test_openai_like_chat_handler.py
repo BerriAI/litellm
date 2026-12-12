@@ -54,6 +54,27 @@ _FAKE_STREAMED_REPLY: Final = {
 }
 
 
+def test_a_rejection_the_client_returned_reads_by_its_declared_charset():
+    rejection: Final = '{"error":{"message":"Café bad"}}'
+    client: Final = Mock()
+    client.post.return_value = httpx.Response(
+        400, content=rejection.encode("latin-1"), headers={"content-type": "application/json; charset=iso-8859-1"}
+    )
+
+    with pytest.raises(OpenAILikeError) as raised:
+        make_sync_call(
+            client=client,
+            api_base="https://openai-like.example/v1/chat/completions",
+            headers={},
+            data="{}",
+            model="openai/gpt-oss-120b",
+            messages=[],
+            logging_obj=Mock(),
+        )
+
+    assert raised.value.message == rejection
+
+
 def test_fake_stream_keeps_reasoning_every_tool_call_and_token_detail():
     request_bodies: Final[list[dict[str, object]]] = []
 

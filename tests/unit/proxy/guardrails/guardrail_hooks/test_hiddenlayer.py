@@ -1279,7 +1279,7 @@ async def test_second_detection_401_propagates_without_another_jwt_refresh(
         assert len(auth.calls) == 1
 
     assert caught.value.response.status_code == 401
-    assert caught.value.request.headers["Authorization"] == "Bearer fresh"
+    assert caught.value.request.headers["Authorization"] == "[REDACTED_API_KEY]"
     assert guardrail.jwt_token == "fresh"
     assert route.call_count == 2
     assert route.calls[0].request.headers["Authorization"] == "Bearer expired"

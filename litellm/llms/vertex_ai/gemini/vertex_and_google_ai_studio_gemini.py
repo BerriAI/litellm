@@ -60,7 +60,7 @@ from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMExcepti
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
-    decode_streamed_error_body,
+    decode_error_body,
     get_async_httpx_client,
     get_httpx_client,
 )
@@ -4141,6 +4141,17 @@ def _log_generate_request(
     )
 
 
+def _rejected_stream_error(rejection: httpx.HTTPStatusError) -> VertexAIError:
+    return VertexAIError(
+        status_code=rejection.response.status_code,
+        message=VertexGeminiConfig().translate_exception_str(
+            decode_error_body(rejection.response.content, rejection.response)
+        ),
+        headers=rejection.response.headers,
+        response=rejection.response,
+    )
+
+
 async def make_call(
     client: AsyncHTTPHandler | None,  # module-level client
     gemini_client: AsyncHTTPHandler | None,  # if passed by user
@@ -4172,13 +4183,9 @@ async def make_call(
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as e:
-        exception_string: Final = decode_streamed_error_body(await e.response.aread())
+        await e.response.aread()
         known_cached_contents.forget_rejected(request_body.get("cachedContent"), e.response.status_code)
-        raise VertexAIError(
-            status_code=e.response.status_code,
-            message=VertexGeminiConfig().translate_exception_str(exception_string),
-            headers=e.response.headers,
-        )
+        raise _rejected_stream_error(e)
     if response.status_code != 200 and response.status_code != 201:
         raise VertexAIError(
             status_code=response.status_code,
@@ -4248,7 +4255,7 @@ def make_sync_call(
         )
     except httpx.HTTPStatusError as e:
         known_cached_contents.forget_rejected(request_body.get("cachedContent"), e.response.status_code)
-        raise
+        raise _rejected_stream_error(e)
 
     if response.status_code != 200 and response.status_code != 201:
         raise VertexAIError(
@@ -4439,7 +4446,7 @@ class VertexLLM(VertexBase):
             completion_stream=None,
             make_call=open_with_fresh_cache,
             model=model,
-            custom_llm_provider="vertex_ai_beta",
+            custom_llm_provider="gemini" if custom_llm_provider == "gemini" else "vertex_ai_beta",
             logging_obj=logging_obj,
         )
         return streaming_response
@@ -4750,7 +4757,7 @@ class VertexLLM(VertexBase):
                 completion_stream=None,
                 make_call=open_with_fresh_cache,
                 model=model,
-                custom_llm_provider="vertex_ai_beta",
+                custom_llm_provider="gemini" if custom_llm_provider == "gemini" else "vertex_ai_beta",
                 logging_obj=logging_obj,
             )
 
