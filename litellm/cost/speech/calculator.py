@@ -15,7 +15,7 @@ def speech_billed_characters(
     reported: Final = speech_response.hidden_params.get("billed_characters") if speech_response is not None else None
     if isinstance(reported, int):
         return reported
-    if custom_llm_provider == "openai":
+    if custom_llm_provider in ("openai", "spero"):
         return len(prompt)
     return litellm.utils.count_characters(text=prompt)
 

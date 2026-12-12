@@ -734,6 +734,9 @@ def _get_openai_compatible_provider_info(
     elif custom_llm_provider == "soniox":
         api_base = api_base or get_secret_str("SONIOX_API_BASE") or "https://api.soniox.com"
         dynamic_api_key = api_key or get_secret_str("SONIOX_API_KEY")
+    elif custom_llm_provider == "spero":
+        api_base = api_base or get_secret_str("SPERO_API_BASE") or "https://api.spero.audio/v1"
+        dynamic_api_key = api_key or get_secret_str("SPERO_API_KEY")
     elif custom_llm_provider == "zoom_ai":
         api_base = (  # rebind-ok: mirrors sibling provider branches
             api_base or get_secret_str("ZOOM_AI_API_BASE") or ZOOM_AI_DEFAULT_API_BASE

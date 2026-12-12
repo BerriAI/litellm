@@ -298,6 +298,13 @@ def get_supported_openai_params(
             )
 
             return SonioxAudioTranscriptionConfig().get_supported_openai_params(model=model)
+    elif custom_llm_provider == "spero":
+        if request_type == "transcription":
+            from litellm.llms.spero.audio_transcription.transformation import (
+                SperoAudioTranscriptionConfig,
+            )
+
+            return SperoAudioTranscriptionConfig().get_supported_openai_params(model=model)
     elif custom_llm_provider == "zoom_ai":
         if request_type == "transcription":
             from litellm.llms.zoom_ai.audio_transcription.transformation import (
