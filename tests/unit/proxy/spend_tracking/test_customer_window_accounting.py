@@ -547,3 +547,12 @@ def test_saved_customer_start_still_matches_its_spend_row_after_a_cache_rebuild(
     stored_start: Final = counter.window_start.replace(microsecond=counter.window_start.microsecond // 1000 * 1000)
     row: Final = SimpleNamespace(window_start=stored_start, spend=4.0)
     assert recorded_window_spend(row, "customer_org", counter.window_start) == 4.0
+
+
+def test_multi_month_app_limit_without_reset_at_keeps_same_window_across_months() -> None:
+    limit: Final = (AppDurationLimit(budget_duration="6mo", max_budget=100),)
+    (jan_counter,) = customer_window_counters("app", "app-1", limit, now=datetime(2026, 1, 15, tzinfo=timezone.utc))
+    (feb_counter,) = customer_window_counters("app", "app-1", limit, now=datetime(2026, 2, 2, tzinfo=timezone.utc))
+    assert jan_counter.counter_key == feb_counter.counter_key
+    assert jan_counter.window_start == feb_counter.window_start == datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert jan_counter.reset_at == feb_counter.reset_at == datetime(2026, 7, 1, tzinfo=timezone.utc)
