@@ -1176,7 +1176,6 @@ ALIAS_CASES: Final = (
     ("litellm.batches.batch_utils", "", "_get_file_content_as_dictionary", "get_file_content_as_dictionary", False),
     ("litellm.batches.batch_utils", "", "_handle_completed_batch", "handle_completed_batch", False),
     ("litellm.batches.batch_utils", "", "_iter_batch_input_lines", "iter_batch_input_lines", False),
-    ("litellm.caching.caching", "Cache", "_get_cache_logic", "get_cache_logic", False),
     (
         "litellm.caching.caching",
         "Cache",
