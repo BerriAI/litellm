@@ -9,8 +9,6 @@ from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Final
 
-from redis.exceptions import RedisError
-
 from litellm._logging import verbose_router_logger
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.constants import KUBERNETES_POD_ATTEMPT_TTL_SECONDS, KUBERNETES_POD_SESSION_TTL_SECONDS
@@ -85,6 +83,12 @@ def _script_result(value: object) -> int | PodReservationFailure:
     return value
 
 
+def _redis_error_types() -> tuple[type[Exception], type[Exception]]:
+    from redis.exceptions import RedisError
+
+    return (RedisError, RedisCircuitBreakerOpenError)
+
+
 def _sync_eval(
     redis: RedisCache, script: str, keys: Sequence[str], args: Sequence[str | int]
 ) -> int | PodReservationFailure:
@@ -92,7 +96,7 @@ def _sync_eval(
         result: Final = redis.run_sync_script(script, keys, args)
     except NotImplementedError as error:
         return PodReservationFailure(str(error))
-    except (RedisError, RedisCircuitBreakerOpenError) as error:
+    except _redis_error_types() as error:
         return PodReservationFailure(type(error).__name__)
     return _script_result(result)
 
@@ -215,7 +219,7 @@ class RouterPodSessionStore:
             return self._reserve_local(keys, ips, session, retry, attempt)
         try:
             index: Final = await redis.async_register_script(_RESERVE)(keys, self._args(session, retry, attempt))
-        except (RedisError, RedisCircuitBreakerOpenError) as error:
+        except _redis_error_types() as error:
             return PodReservationFailure(type(error).__name__)
         return self._reservation(_script_result(index), ips, keys, attempt, redis)
 
