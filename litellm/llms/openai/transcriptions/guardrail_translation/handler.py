@@ -176,9 +176,7 @@ def _glued_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tu
     return tuple(owned.get(index, "").strip() for index in range(len(originals)))
 
 
-def _unanchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
-    if not guardrailed or depth >= DEFAULT_MAX_RECURSE_DEPTH:
-        return _merged_into_first(originals, guardrailed)
+def _peeled_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...] | None:
     leading: Final = _glued_count(originals, guardrailed[0])
     if leading:
         rest: Final = guardrailed[0][sum(map(len, originals[:leading])) :]
@@ -187,6 +185,19 @@ def _unanchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], 
     if trailing:
         kept: Final = guardrailed[-1][: len(guardrailed[-1]) - sum(map(len, originals[-trailing:]))]
         return (*_aligned_texts(originals[:-trailing], (*guardrailed[:-1], kept), depth + 1), *originals[-trailing:])
+    return None
+
+
+def _unspaced_text(texts: tuple[str, ...]) -> str:
+    return "".join("".join(texts).split())
+
+
+def _unanchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
+    if not guardrailed or depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return _merged_into_first(originals, guardrailed)
+    peeled: Final = _peeled_texts(originals, guardrailed, depth)
+    if peeled is not None and _unspaced_text(peeled) == _unspaced_text(guardrailed):
+        return peeled
     return _glued_texts(originals, guardrailed)
 
 
