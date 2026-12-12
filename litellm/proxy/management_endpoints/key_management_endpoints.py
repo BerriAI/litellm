@@ -26,6 +26,7 @@ from itertools import chain, groupby
 from types import MappingProxyType, TracebackType
 from typing import (
     TYPE_CHECKING,
+    Any,
     Annotated,
     Final,
     Literal,
@@ -445,6 +446,20 @@ class KeyPersistenceError(HTTPException):
 
 class KeyAliasConflictError(ProxyException):
     pass
+
+
+def _is_generated_key_alias_unique_conflict(error: Exception, *, key_alias_generated: bool) -> bool:
+    """Identify the database unique-index conflict used to arbitrate generated aliases."""
+    if not key_alias_generated or type(error).__name__ != "UniqueViolationError":
+        return False
+
+    metadata = getattr(error, "meta", None)
+    target = metadata.get("target") if isinstance(metadata, Mapping) else None
+    if target == "key_alias" or (isinstance(target, (list, tuple)) and "key_alias" in target):
+        return True
+
+    # Some Prisma engine versions report the physical index name instead of its field list.
+    return "LiteLLM_VerificationToken_generated_key_alias_key" in str(error)
 
 
 def _deleted_verification_token_table(
@@ -2156,22 +2171,18 @@ async def _common_key_generation_helper(
             )
 
     try:
-        generated_key_alias = await _prepare_key_alias_for_generation(
-            key_alias=data_json.get("key_alias", None),
-            user_id=data_json.get("user_id"),
-            team_id=data_json.get("team_id"),
+        response = await _generate_key_with_alias_retry(
+            data=data,
+            data_json=data_json,
             actor_user_id=user_api_key_dict.user_id,
             prisma_client=prisma_client,
-        )
-        _apply_generated_key_alias(data=data, data_json=data_json, key_alias=generated_key_alias)
-        response = await generate_key_helper_fn(
-            request_type="key",
-            **data_json,
-            allowed_ips=effective_allowed_ips,
-            table_name="key",
-            llm_router=llm_router,
-            actor=user_api_key_dict,
-            key_writer=key_writer,
+            generate_key_kwargs={
+                "allowed_ips": effective_allowed_ips,
+                "table_name": "key",
+                "llm_router": llm_router,
+                "actor": user_api_key_dict,
+                "key_writer": key_writer,
+            },
         )
     except (KeyProjectBindingError, KeyPersistenceError, ProxyException):
         if prisma_client is not None:
@@ -6252,6 +6263,7 @@ async def generate_key_helper_fn(
     query_type: Literal["insert_data", "update_data"] = "insert_data",
     update_key_values: Mapping[str, object] | None = None,
     key_alias: str | None = None,
+    key_alias_generated: bool = False,
     allowed_cache_controls: list | None = [],
     permissions: Mapping[str, object] | None = {},
     model_max_budget: dict[str, object] | None = {},
@@ -6391,6 +6403,7 @@ async def generate_key_helper_fn(
         key_data: Final = {
             "token": token,
             "key_alias": key_alias,
+            "key_alias_generated": key_alias_generated,
             "expires": expires,
             "models": models,
             "aliases": aliases_json,
@@ -6538,6 +6551,13 @@ async def generate_key_helper_fn(
                     # If it's not valid JSON/YAML, keep as is or set to empty dict
                     key_data["router_settings"] = {}
     except Exception as e:
+        if _is_generated_key_alias_unique_conflict(e, key_alias_generated=key_alias_generated):
+            raise KeyAliasConflictError(
+                message="Generated key_alias collided with another concurrent key creation; retrying with a new alias.",
+                type=ProxyErrorTypes.bad_request_error,
+                param="key_alias",
+                code=status.HTTP_400_BAD_REQUEST,
+            ) from e
         verbose_proxy_logger.error("litellm.proxy.proxy_server.generate_key_helper_fn(): Exception occured - %s", e)
         verbose_proxy_logger.debug(traceback.format_exc())
         if isinstance(e, HTTPException):
@@ -6554,6 +6574,8 @@ async def generate_key_helper_fn(
         # if this is a /user/new request update the key_date with user_data fields
         key_data.update(user_data)
 
+    # Internal database marker; do not expose it in the public key response.
+    key_data.pop("key_alias_generated", None)
     return key_data
 
 
@@ -9450,6 +9472,7 @@ _KEY_ALIAS_PATTERN_MESSAGE: Final = (
     "Invalid key_alias format. Must be 2-255 characters, start/end with alphanumeric, and only contain a-zA-Z0-9_-/.@."
 )
 _KEY_ALIAS_MAX_LENGTH: Final = 255
+_KEY_ALIAS_GENERATION_MAX_ATTEMPTS: Final = 5
 
 
 def parse_key_alias_pattern(value: object) -> str | None:
@@ -9566,6 +9589,50 @@ def _apply_generated_key_alias(
         data_json["key_alias"] = key_alias
 
 
+async def _generate_key_with_alias_retry(
+    *,
+    data: GenerateKeyRequest,
+    data_json: dict[str, object],
+    actor_user_id: str | None,
+    prisma_client: PrismaClient | None,
+    generate_key_kwargs: Mapping[str, Any],
+) -> dict[str, object]:
+    """Retry generated aliases when the database unique index wins a concurrent race."""
+    requested_key_alias = data_json.get("key_alias")
+    key_alias_generated = _key_alias_generation_enabled() and isinstance(requested_key_alias, str)
+    max_attempts = _KEY_ALIAS_GENERATION_MAX_ATTEMPTS if key_alias_generated else 1
+
+    for attempt in range(max_attempts):
+        generated_key_alias = await _prepare_key_alias_for_generation(
+            key_alias=requested_key_alias if isinstance(requested_key_alias, str) else None,
+            user_id=data_json.get("user_id") if isinstance(data_json.get("user_id"), str) else None,
+            team_id=data_json.get("team_id") if isinstance(data_json.get("team_id"), str) else None,
+            actor_user_id=actor_user_id,
+            prisma_client=prisma_client,
+        )
+        _apply_generated_key_alias(data=data, data_json=data_json, key_alias=generated_key_alias)
+        try:
+            return await generate_key_helper_fn(
+                request_type="key",
+                **data_json,
+                key_alias_generated=key_alias_generated,
+                **generate_key_kwargs,
+            )
+        except KeyAliasConflictError:
+            if not key_alias_generated or attempt + 1 == max_attempts:
+                raise
+
+    raise KeyAliasConflictError(
+        message=(
+            "Unable to generate a unique key_alias after "
+            f"{_KEY_ALIAS_GENERATION_MAX_ATTEMPTS} database insert attempts. Please try again."
+        ),
+        type=ProxyErrorTypes.bad_request_error,
+        param="key_alias",
+        code=status.HTTP_400_BAD_REQUEST,
+    )
+
+
 def _key_alias_generation_enabled() -> bool:
     """Return whether automatic unique key alias generation is enabled."""
     settings = litellm.key_alias_generation
@@ -9598,7 +9665,7 @@ async def _prepare_key_alias_for_generation(
     owner_id = user_id or team_id or actor_user_id or "system"
     owner_hash = hashlib.sha256(owner_id.encode("utf-8")).hexdigest()[:8]
 
-    for _ in range(5):
+    for _ in range(_KEY_ALIAS_GENERATION_MAX_ATTEMPTS):
         candidate = f"{key_alias}-u{owner_hash}-{secrets.token_hex(3)}"
         if len(candidate) > _KEY_ALIAS_MAX_LENGTH:
             raise ProxyException(
@@ -9617,7 +9684,10 @@ async def _prepare_key_alias_for_generation(
         return candidate
 
     raise KeyAliasConflictError(
-        message="Unable to generate a unique key_alias after 5 attempts. Please try again.",
+        message=(
+            "Unable to generate a unique key_alias after "
+            f"{_KEY_ALIAS_GENERATION_MAX_ATTEMPTS} attempts. Please try again."
+        ),
         type=ProxyErrorTypes.bad_request_error,
         param="key_alias",
         code=status.HTTP_400_BAD_REQUEST,

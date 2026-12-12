@@ -26599,3 +26599,61 @@ class TestAutomaticKeyAliasGeneration:
         assert data.key_alias == generated_alias
         assert data_json["key_alias"] == generated_alias
 
+    def test_generated_alias_unique_violation_is_identified_for_retry(self):
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        class UniqueViolationError(Exception):
+            def __init__(self, target):
+                super().__init__("Unique constraint failed")
+                self.meta = {"target": target}
+
+        assert key_module._is_generated_key_alias_unique_conflict(
+            UniqueViolationError(["key_alias"]), key_alias_generated=True
+        )
+        assert not key_module._is_generated_key_alias_unique_conflict(
+            UniqueViolationError(["key_alias"]), key_alias_generated=False
+        )
+        assert not key_module._is_generated_key_alias_unique_conflict(
+            UniqueViolationError(["token"]), key_alias_generated=True
+        )
+
+    @pytest.mark.asyncio
+    async def test_retries_when_database_rejects_concurrent_generated_alias(self, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        from litellm.proxy._types import GenerateKeyRequest, ProxyErrorTypes
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
+        first_alias = "minimax-u12345678-aaaaaa"
+        second_alias = "minimax-u12345678-bbbbbb"
+        prepare_alias = AsyncMock(side_effect=[first_alias, second_alias])
+        monkeypatch.setattr(key_module, "_prepare_key_alias_for_generation", prepare_alias)
+        conflict = key_module.KeyAliasConflictError(
+            message="concurrent insert conflict",
+            type=ProxyErrorTypes.bad_request_error,
+            param="key_alias",
+            code=400,
+        )
+        generate = AsyncMock(side_effect=[conflict, {"token_id": "token-hash"}])
+        monkeypatch.setattr(key_module, "generate_key_helper_fn", generate)
+
+        data = GenerateKeyRequest(key_alias="minimax")
+        data_json = {"key_alias": "minimax"}
+        result = await key_module._generate_key_with_alias_retry(
+            data=data,
+            data_json=data_json,
+            actor_user_id="admin-user",
+            prisma_client=object(),
+            generate_key_kwargs={},
+        )
+
+        assert result == {"token_id": "token-hash"}
+        assert generate.await_count == 2
+        assert generate.await_args_list[0].kwargs["key_alias"] == first_alias
+        assert generate.await_args_list[1].kwargs["key_alias"] == second_alias
+        assert generate.await_args_list[0].kwargs["key_alias_generated"] is True
+        assert prepare_alias.await_args_list[1].kwargs["key_alias"] == "minimax"
+        assert data.key_alias == second_alias
+        assert data_json["key_alias"] == second_alias
+
