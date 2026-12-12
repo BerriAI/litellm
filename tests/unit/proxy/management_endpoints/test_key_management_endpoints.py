@@ -6116,6 +6116,52 @@ async def test_delete_verification_tokens_evicts_jwt_key_mapping_cache(monkeypat
         AuthObject.jwt_key_mapping("email", "user@example.com", "https://issuer.example").key,
     )
 
+async def test_delete_verification_tokens_succeeds_when_jwt_cache_lookup_exceeds_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+
+    mock_prisma_client = AsyncMock()
+    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(
+        return_value=[_owned_key_row("hashed-token-1")]
+    )
+    mock_prisma_client.db.litellm_deletedverificationtoken.create_many = AsyncMock()
+    mock_prisma_client.delete_data = AsyncMock(return_value=["hashed-token-1"])
+
+    async def raise_deadline(*args, **kwargs):
+        raise DBLookupDeadlineExceeded("jwt_key_mapping", 1.0)
+
+    monkeypatch.setattr(
+        "litellm.proxy.auth.auth_checks.bounded_db_lookup",
+        raise_deadline,
+    )
+    recording_evict = _RecordingEvict()
+    monkeypatch.setattr(
+        "litellm.proxy.management_endpoints.key_management_endpoints.evict_and_broadcast",
+        recording_evict,
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.management_endpoints.key_management_endpoints.hash_token_if_needed",
+        lambda token: token,
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client",
+        mock_prisma_client,
+    )
+
+    _result, deleted_keys = await delete_verification_tokens(
+        tokens=["hashed-token-1"],
+        user_api_key_cache=MagicMock(),
+        user_api_key_dict=UserAPIKeyAuth(
+            user_id="admin-user",
+            api_key="sk-admin",
+            user_role=LitellmUserRoles.PROXY_ADMIN.value,
+        ),
+    )
+
+    mock_prisma_client.delete_data.assert_awaited_once_with(tokens=["hashed-token-1"])
+    assert len(deleted_keys) == 1
+    assert recording_evict.cache_keys == ()
 
 def _install_channel(monkeypatch: pytest.MonkeyPatch, *workers: Worker) -> FakeChannel:
     invalidation, fake = channel(*workers)
@@ -6143,7 +6189,7 @@ def _owned_key_row(hashed_token: str) -> LiteLLM_VerificationToken:
     )
 
 
-def _prisma_with_key_row(key_row: LiteLLM_VerificationToken) -> AsyncMock:
+def _prow(key_row: LiteLisma_with_key_rLM_VerificationToken) -> AsyncMock:
     prisma_client: Final = AsyncMock()
     prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[key_row])
     prisma_client.db.litellm_deletedverificationtoken.create_many = AsyncMock()
