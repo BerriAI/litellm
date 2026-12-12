@@ -24,6 +24,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     _is_unbilled_in_progress_interaction,  # pyright: ignore[reportPrivateUsage]  # the cost callback's interaction checks
     _is_unbilled_interaction_response,  # pyright: ignore[reportPrivateUsage]  # the cost callback's interaction checks
     _tracked_app_id,  # pyright: ignore[reportPrivateUsage]  # the cost callback's app attribution
+    failure_row_served_model_id,
     failure_spend_rows,
     failure_spend_start_time,
     tracks_failure_spend,
@@ -211,13 +212,6 @@ def spend_log_success_input(args: HookArgs) -> SpendLogCall | None:
     return SpendLogCall(document=document, rows=(kwargs,), response=response)
 
 
-def _failure_served_model_id(row: Mapping[str, object]) -> object:
-    metadata: Final = _mapping(_mapping(row.get("litellm_params")).get("metadata"))
-    return _mapping(metadata.get("model_info")).get("id") or _mapping(row.get("standard_logging_object")).get(
-        "model_id"
-    )
-
-
 def spend_log_failure_input(args: HookArgs) -> SpendLogCall | None:
     request: Final = _mapping(args.request)
     auth: Final = args.auth
@@ -253,7 +247,7 @@ def spend_log_failure_input(args: HookArgs) -> SpendLogCall | None:
                 start_time,
                 end_time,
                 committed,
-                _failure_served_model_id(row),
+                failure_row_served_model_id(row),
                 request_customer_cost_margin(failed_request_customer_attribution(row)),
             )
             for row in rows

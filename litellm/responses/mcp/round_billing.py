@@ -7,8 +7,10 @@ from typing import Final, TypeVar
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_jsonable_python
 
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache, set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import CostBreakdown, ModelResponse, Usage
@@ -187,6 +189,7 @@ def first_round_billed_on_failure(logging_obj: object, first: ResponsesAPIRespon
         first_usage: Final = _chat_usage(first)
         if isinstance(logging_obj, LiteLLMLoggingObj) and first_usage is not None and not served_from_cache(first):
             logging_obj.record_partial_usage_for_failure(
-                first_usage, float(first_cost) if isinstance(first_cost, (int, float)) else 0.0
+                usage_with_service_tier(first_usage, served_service_tier(first, None)),
+                float(first_cost) if isinstance(first_cost, (int, float)) else 0.0,
             )
         raise

@@ -43,6 +43,7 @@ from litellm.constants import (
     VLLM_FINISH_CHOICE_FIELDS,
 )
 from litellm.cost.shared.guardrail_cost import object_items
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.integrations.agent_tracing import is_agent_tracing_active
 from litellm.litellm_core_utils.asyncify import asyncify, finish_even_if_cancelled
 from litellm.litellm_core_utils.core_helpers import (
@@ -73,6 +74,7 @@ from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, drop_token_ids
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -3331,11 +3333,12 @@ class CustomStreamWrapper:
             if not isinstance(usage, Usage):
                 return
             partial_cost: Final = self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
+            served_usage: Final = usage_with_service_tier(usage, served_service_tier(partial_response, None))
             if self._earlier_rounds_spend is None:
-                self.logging_obj.model_call_details["combined_usage_object"] = usage
+                self.logging_obj.model_call_details["combined_usage_object"] = served_usage
                 self.logging_obj.model_call_details["response_cost"] = partial_cost
                 return
-            self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, usage, partial_cost)
+            self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, served_usage, partial_cost)
         except Exception as recover_error:
             verbose_logger.debug(
                 "could not recover partial usage for interrupted stream: %s",

@@ -81,6 +81,7 @@ from litellm.constants import (
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
 from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
 from litellm.litellm_core_utils.bug_report import (
@@ -247,6 +248,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
@@ -1484,7 +1486,10 @@ def _billed_across_attempts(
     )
     attempts: Final = (*failed_attempts, *this_attempt)
     return (
-        BaseTokenUsageProcessor.combine_usage_objects([usage for usage, _ in attempts]),
+        usage_with_service_tier(
+            BaseTokenUsageProcessor.combine_usage_objects([usage for usage, _ in attempts]),
+            served_service_tier(None, attempts[-1][0]) if attempts else None,
+        ),
         sum(response_cost for _, response_cost in attempts),
     )
 
@@ -1750,6 +1755,17 @@ def _routed_attempt_identity(
     )
 
 
+def _final_attempt_identity(
+    litellm_params: Mapping[str, object] | None, deployment_id: str | None
+) -> tuple[str | None, int | None]:
+    client_seen: Final = _client_seen_record(litellm_params)
+    return (
+        _attempt_identity(client_seen)
+        if client_seen is not None
+        else _routed_attempt_identity(litellm_params, deployment_id)
+    )
+
+
 def _billed_earlier_attempts(
     model_call_details: Mapping[str, object],
     litellm_params: Mapping[str, object] | None,
@@ -1767,12 +1783,7 @@ def _billed_earlier_attempts(
     input rate (else the cost map's rate for the record's own ``base_model`` or model, which a
     fallback hop can make a different model). Only the exception class survives on the record, so a
     connect timeout is billed too; any other failure class is not."""
-    client_seen: Final = _client_seen_record(litellm_params)
-    final_identity: Final = (
-        _attempt_identity(client_seen)
-        if client_seen is not None
-        else _routed_attempt_identity(litellm_params, deployment_id)
-    )
+    final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
         _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
         for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity))
@@ -2372,17 +2383,16 @@ def _proxy_only_error_log_fields(
     )
 
 
-def _attribution_to_the_fallback_that_answered_without_an_image(
-    request_data: Mapping[str, object], standard_logging_object: object, client_seen: Mapping[str, object] | None
+def _attribution_to_the_deployment_that_answered(
+    request_data: Mapping[str, object], standard_logging_object: object, answered_id: str | None
 ) -> Mapping[str, object]:
+    logged: Final = _as_str_mapping(standard_logging_object)
+    if answered_id is None or not logged or answered_id == logged.get("model_id"):
+        return _EMPTY_LIFT
     from litellm.proxy.hooks.proxy_track_cost_callback import deployment_attribution
     from litellm.proxy.proxy_server import llm_router
 
-    logged: Final = _as_str_mapping(standard_logging_object)
-    answered_id: Final = None if client_seen is None else _record_deployment_id(client_seen)
-    if llm_router is None or answered_id is None:
-        return _EMPTY_LIFT
-    if not logged or answered_id == logged.get("model_id"):
+    if llm_router is None:
         return _EMPTY_LIFT
     deployment: Final = llm_router.registry().deployment(answered_id)
     if deployment is None:
@@ -2470,11 +2480,15 @@ def _failure_fields_to_lift(
             _logging_obj.cost_allowance_allocation if isinstance(_logging_obj, Logging) else None,
         ),
     )
+    _lifted_cost: Final = None if _usage_to_lift is None else _usage_to_lift[1]
     _attribution: Final = (
-        _attribution_to_the_fallback_that_answered_without_an_image(
-            request_data, _model_call_details.get("standard_logging_object"), _client_seen
+        _attribution_to_the_deployment_that_answered(
+            request_data,
+            _model_call_details.get("standard_logging_object"),
+            _final_attempt_identity(_litellm_params, _deployment_id)[0],
         )
-        if answered_without_an_image
+        if (answered_without_an_image and _client_seen is not None)
+        or (isinstance(_lifted_cost, int | float) and _lifted_cost > 0)
         else _EMPTY_LIFT
     )
     return MappingProxyType({**{key: value for key, value in _entries if value is not None}, **_attribution})
@@ -2753,6 +2767,18 @@ async def run_hook_subscribers(
         on_abort(result.outcome)
         return
     _ = kwargs_after(raise_v2_abort(result))
+
+
+def _charged_end_user(user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    return None if litellm.disable_end_user_cost_tracking else user_api_key_dict.end_user_id
+
+
+def _charged_failure_costs(
+    request_data: Mapping[str, object], original_exception: Exception, user_api_key_dict: UserAPIKeyAuth
+) -> tuple[float, ...]:
+    from litellm.proxy.hooks.proxy_track_cost_callback import charged_failure_rows
+
+    return tuple(row.cost for row in charged_failure_rows(request_data, original_exception, user_api_key_dict))
 
 
 class ProxyLogging:
@@ -5306,6 +5332,11 @@ class ProxyLogging:
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)
 
+        charged_costs_to_alert: Final = (
+            _charged_failure_costs(_REQUEST_FIELDS.validate_python(request_data), original_exception, user_api_key_dict)
+            if self._alerts_customer_spend(user_api_key_dict)
+            else ()
+        )
         redacted_traceback_str: Final = redact_string(traceback_str) if traceback_str is not None else None
 
         callbacks: Final = litellm.callbacks
@@ -5315,6 +5346,7 @@ class ProxyLogging:
                 await self._post_call_failure_one(
                     run, request_data, user_api_key_dict, redacted_traceback_str, callback, request_data
                 )
+            self._alert_charged_failure_spend(user_api_key_dict, charged_costs_to_alert)
             return run.transformed
         await run_hook_subscribers(
             hook_subscribers(Hook.post_call_failure, callbacks, admit=Admit.every_entry),
@@ -5332,7 +5364,28 @@ class ProxyLogging:
             on_abort=partial(_keep_v2_abort, run),
             call=partial(post_call_facts, request_data, user_api_key_dict, logging_obj),
         )
+        self._alert_charged_failure_spend(user_api_key_dict, charged_costs_to_alert)
         return run.transformed
+
+    def _alerts_customer_spend(self, user_api_key_dict: UserAPIKeyAuth) -> bool:
+        return (
+            "webhook" in (self.slack_alerting_instance.alerting or ())
+            and _charged_end_user(user_api_key_dict) is not None
+        )
+
+    def _alert_charged_failure_spend(self, user_api_key_dict: UserAPIKeyAuth, charged_costs: Sequence[float]) -> None:
+        for charged_cost in charged_costs:
+            _ = spawn_logging_task(
+                asyncio.get_running_loop(),
+                self.slack_alerting_instance.customer_spend_alert(
+                    token=LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
+                    key_alias=user_api_key_dict.key_alias,
+                    end_user_id=_charged_end_user(user_api_key_dict),
+                    response_cost=charged_cost,
+                    max_budget=user_api_key_dict.end_user_max_budget,
+                ),
+                task_name="customer spend alert",
+            )
 
     async def _post_call_failure_one(
         self,
@@ -6624,8 +6677,8 @@ class ProxyLogging:
         if not isinstance(error, _STREAM_REFUSAL_ERRORS):
             return False
         match _args:
-            case (ModelResponse(), *_) if (held := held_round_spend(logging_obj)) is not None:
-                logging_obj.record_billed_rounds_for_failure(held)
+            case (ModelResponse() as assembled, *_) if (held := held_round_spend(logging_obj)) is not None:
+                logging_obj.record_billed_rounds_for_failure(held, served_service_tier(assembled, None))
             case (ModelResponse() as assembled, *_):
                 logging_obj.record_assembled_response_for_failure(assembled)
             case (BilledRoundsDispatch() as billed,):

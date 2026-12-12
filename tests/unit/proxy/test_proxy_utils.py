@@ -2692,6 +2692,70 @@ async def test_post_call_failure_hook_auth_error_llm_api_route():
         mock_handle_logging.assert_called_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("end_user_id", "charged_cost", "end_user_cost_tracking_disabled", "expected_alerts"),
+    (
+        pytest.param(
+            "end-user-1", 0.4, False, [("hashed-key", "end-user-1", 0.4, "spend_tracked", "key-alias")], id="charged"
+        ),
+        pytest.param(None, 0.4, False, [], id="no_end_user"),
+        pytest.param("end-user-1", 0.0, False, [], id="charged_nothing"),
+        pytest.param("end-user-1", 0.4, True, [], id="end_user_cost_tracking_disabled"),
+    ),
+)
+async def test_a_charged_failure_sends_one_spend_tracked_alert_for_its_end_user(
+    monkeypatch: pytest.MonkeyPatch,
+    end_user_id: str | None,
+    charged_cost: float,
+    end_user_cost_tracking_disabled: bool,
+    expected_alerts: list[tuple[str, str, float, str, str]],
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "disable_end_user_cost_tracking", end_user_cost_tracking_disabled)
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging.slack_alerting_instance.update_values(alerting=["webhook"])
+    sent_webhooks: Final = AsyncMock(return_value=True)
+    monkeypatch.setattr(proxy_logging.slack_alerting_instance, "send_webhook_alert", sent_webhooks)
+    logging_obj: Final = Logging(
+        model="gpt-test",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="blocked-after-answer",
+        function_id="blocked-after-answer",
+    )
+    logging_obj.model_call_details["standard_logging_object"] = {
+        "id": "blocked-after-answer",
+        "model": "openai/gpt-test",
+        "model_id": "dep-chat",
+        "custom_llm_provider": "openai",
+        "status": "failure",
+        "cost_finalized": True,
+        "response_cost": charged_cost,
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    }
+
+    await proxy_logging.post_call_failure_hook(
+        request_data={"litellm_logging_obj": logging_obj, "model": "chat-group", "metadata": {}},
+        original_exception=GuardrailRaisedException(guardrail_name="output-check", message="blocked the answer"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", key_alias="key-alias", end_user_id=end_user_id),
+    )
+    await drain_logging_tasks()
+
+    sent_events: Final = [call.kwargs["webhook_event"] for call in sent_webhooks.await_args_list]
+    assert [
+        (event.token, event.customer_id, event.spend, event.event, event.key_alias) for event in sent_events
+    ] == expected_alerts
+
+
 class _InlineThread:
     def __init__(self, target, args=(), kwargs=None, daemon=None) -> None:
         self._run = lambda: target(*args, **(kwargs or {}))
