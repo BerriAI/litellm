@@ -1984,6 +1984,10 @@ def _explicit_mime_type(fields: Mapping[str, object]) -> str | None:
     return hint if isinstance(hint, str) else None
 
 
+def vertex_link_mime_type(media: RemoteMedia) -> str | None:
+    return _explicit_mime_type(media.fields) or get_image_mime_type_from_url(media.url)
+
+
 def _ai_studio_inlines(media: RemoteMedia) -> bool:
     return not gemini_fetches_url_itself(media.url)
 
