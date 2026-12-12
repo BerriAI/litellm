@@ -85,15 +85,34 @@ def _merged_into_first(originals: tuple[str, ...], guardrailed: tuple[str, ...])
     return tuple(_joined(guardrailed) if index == 0 else "" for index in range(len(originals)))
 
 
+def _glued_count(originals: tuple[str, ...], glued: str) -> int:
+    ends: Final = tuple(accumulate(len(original) for original in originals[:-1]))
+    return next(
+        (
+            index
+            for index, (original, end) in enumerate(zip(originals, ends))
+            if end >= len(glued) or not glued.startswith(original, end - len(original))
+        ),
+        len(ends),
+    )
+
+
+def _reversed_texts(texts: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(text[::-1] for text in reversed(texts))
+
+
 def _unanchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
-    match originals, guardrailed:
-        case (first, _, *_), (glued, *_) if depth < DEFAULT_MAX_RECURSE_DEPTH and glued.startswith(first):
-            return (
-                first,
-                *_aligned_texts(originals[1:], (glued.removeprefix(first), *guardrailed[1:]), depth + 1),
-            )
-        case _:
-            return _merged_into_first(originals, guardrailed)
+    if not guardrailed or depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return _merged_into_first(originals, guardrailed)
+    leading: Final = _glued_count(originals, guardrailed[0])
+    if leading:
+        rest: Final = guardrailed[0][sum(map(len, originals[:leading])) :]
+        return (*originals[:leading], *_aligned_texts(originals[leading:], (rest, *guardrailed[1:]), depth + 1))
+    trailing: Final = _glued_count(_reversed_texts(originals), guardrailed[-1][::-1])
+    if trailing:
+        kept: Final = guardrailed[-1][: len(guardrailed[-1]) - sum(map(len, originals[-trailing:]))]
+        return (*_aligned_texts(originals[:-trailing], (*guardrailed[:-1], kept), depth + 1), *originals[-trailing:])
+    return _merged_into_first(originals, guardrailed)
 
 
 def _runs(tokens: tuple[str, ...], width: int) -> tuple[tuple[str, ...], ...]:
@@ -510,6 +529,11 @@ def _guardrailed_fields(
 def _guardrailed_response_fields(
     response: "TranscriptionResponse", sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
 ) -> tuple[tuple[str, object], ...]:
+    if len(returned_texts) == sum(map(bool, sent_texts)) < len(sent_texts):
+        filled: Final = iter(returned_texts)
+        return _guardrailed_fields(
+            response, sent_texts[0], ((next(filled) if text else text, False) for text in sent_texts)
+        )
     source: Final = _source_index(sent_texts, returned_texts)
     applied: Final = _applied_texts(sent_texts, returned_texts, source)
     written: Final = _written_indexes(returned_texts, source)

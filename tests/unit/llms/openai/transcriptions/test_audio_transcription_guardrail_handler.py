@@ -963,6 +963,31 @@ class TestPIIMaskingScenario:
         assert result.model_dump_json() == before
 
     @pytest.mark.asyncio
+    async def test_an_empty_polished_text_stays_empty_when_the_guardrail_drops_empty_texts(self):
+        class EmptyDroppingNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [text.replace("John Smith", "[PERSON]") for text in inputs["texts"] if text]}
+
+        response = TranscriptionResponse(
+            text="Hi, this is John Smith. Talk soon.",
+            polished_text="",
+            segments=[
+                {"id": 0, "start": 0.0, "end": 1.0, "text": " Hi, this is John Smith."},
+                {"id": 1, "start": 1.0, "end": 2.0, "text": " Talk soon."},
+            ],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, EmptyDroppingNameMask(guardrail_name="drop_empty")
+        )
+
+        assert result.text == "Hi, this is [PERSON]. Talk soon."
+        assert result.polished_text == ""
+        assert [segment["text"] for segment in result.segments] == [" Hi, this is [PERSON].", " Talk soon."]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(("name", "replacement"), [("Dana", "D."), ("Dana Whitfield", "D."), ("Dana Whitfield", "")])
     async def test_a_guardrail_returning_every_text_keeps_its_own_edits_in_segments_and_words(
         self, name: str, replacement: str
@@ -1390,6 +1415,65 @@ class TestPIIMaskingScenario:
         )
 
         assert [word["word"] for word in result.words] == [{"王晓明": "[PERSON]"}.get(word, word) for word in spoken]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("before", "after"), [(0, 199), (99, 100), (199, 0)])
+    async def test_a_long_chinese_word_list_keeps_its_words_when_the_guardrail_drops_the_spaces_between_them(
+        self, before: int, after: int
+    ):
+        choices = random.Random(1)
+        filler = tuple(choices.choice("我们今天下午开会讨论项目进度请大家准时参加") for _ in range(before + after))
+        spoken = (*filler[:before], "李", "培", *filler[before:])
+
+        class UnspacedNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [text.replace(" ", "").replace("李培", "[人名]") for text in inputs["texts"]]}
+
+        response = TranscriptionResponse(
+            text="".join(spoken),
+            words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, UnspacedNameMask(guardrail_name="unspaced_name")
+        )
+
+        assert [word["word"] for word in result.words] == [*filler[:before], "[人名]", "", *filler[before:]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("spoken", "note", "expected"),
+        [
+            (("我", "们", "是", "Dana", "Whitfield"), "", ["我", "们", "是", "[PERSON]", ""]),
+            (("我", "们", "好"), "（已审核）", ["我", "们", "好（已审核）"]),
+        ],
+    )
+    async def test_a_chinese_word_list_the_guardrail_unspaces_keeps_each_returned_word_in_its_place(
+        self, spoken: Tuple[str, ...], note: str, expected: List[str]
+    ):
+        def unspaced(text: str) -> str:
+            return re.sub(r"(?<=[一-鿿]) (?=[一-鿿])", "", text)
+
+        class UnspacedNameMaskWithNote(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {
+                    "texts": [unspaced(text).replace("Dana Whitfield", "[PERSON]") + note for text in inputs["texts"]]
+                }
+
+        response = TranscriptionResponse(
+            text=unspaced(" ".join(spoken)),
+            words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, UnspacedNameMaskWithNote(guardrail_name="unspaced_name_note")
+        )
+
+        assert [word["word"] for word in result.words] == expected
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
