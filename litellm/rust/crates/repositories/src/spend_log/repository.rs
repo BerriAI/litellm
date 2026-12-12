@@ -1,14 +1,14 @@
 //! The spend log repository: the spend a key, team or user logged since a window start, read when a budget window
 //! counter is cold and the maintained `LiteLLM_BudgetWindowSpend` row cannot answer
 //!
-//! It also writes the logs: one ledger commit records each request's accounting delivery in
-//! `LiteLLM_SpendLogDelivery` and its request log in `LiteLLM_SpendLogs`, so a replayed flush
+//! It also writes the logs: one ledger commit appends each request's accounting delivery to
+//! `LiteLLM_SpendLedger` and its request log to `LiteLLM_SpendLogs`, so a replayed flush
 //! can neither charge a request twice nor lose its log.
 //!
 //! The policy mirrors `SpendLogsRepository.insert_with_deliveries`: logs with no charge go in
 //! on their own; deliveries go in first with `ON CONFLICT DO NOTHING`, a batch or video job
-//! that a pre-ledger cost row already charged loses its delivery again, and only the logs whose
-//! delivery this commit accepted are written, all inside one transaction with its own deadline.
+//! that the delivery table or a paid request log already charged is skipped, and only the logs
+//! whose delivery this commit accepted are written, all inside one transaction with its own deadline.
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -179,33 +179,10 @@ async fn write_ledger(
     let deliveries: Vec<&SpendLogDelivery> = ledger.iter().map(|(delivery, _)| *delivery).collect();
     let accepted = transaction
         .with(Side::Writer, async |db| {
-            queries::insert_spend_log_deliveries(db, json(&deliveries)?).await
+            queries::insert_spend_ledger_rows(db, json(&deliveries)?).await
         })
         .await?;
-    let settled_once: Vec<String> = deliveries
-        .iter()
-        .filter(|delivery| delivery.is_batch && accepted.contains(&delivery.delivery_id))
-        .map(|delivery| delivery.delivery_id.clone())
-        .collect();
-    let charged_by_legacy = if settled_once.is_empty() {
-        Vec::new()
-    } else {
-        transaction
-            .with(Side::Writer, async |db| {
-                queries::spend_log_jobs_charged_by_legacy(db, &settled_once).await
-            })
-            .await?
-    };
-    if !charged_by_legacy.is_empty() {
-        transaction
-            .with(Side::Writer, async |db| {
-                queries::delete_spend_log_deliveries(db, &charged_by_legacy).await
-            })
-            .await?;
-    }
-    let kept = |delivery_id: &String| {
-        accepted.contains(delivery_id) && !charged_by_legacy.contains(delivery_id)
-    };
+    let kept = |delivery_id: &String| accepted.contains(delivery_id);
     let logs: Vec<&SpendLogRecord> = ledger
         .iter()
         .filter(|(delivery, _)| kept(&delivery.delivery_id))
@@ -218,7 +195,7 @@ async fn write_ledger(
             })
             .await?;
     }
-    Ok(accepted.iter().filter(|id| kept(id)).count())
+    Ok(accepted.len())
 }
 
 #[cfg(test)]
@@ -339,7 +316,7 @@ mod tests {
             .execute(
                 r#"CREATE SCHEMA accounting;
                 CREATE TABLE accounting."LiteLLM_SpendLogs" (LIKE public."LiteLLM_SpendLogs" INCLUDING ALL);
-                CREATE TABLE accounting."LiteLLM_SpendLogDelivery" (LIKE public."LiteLLM_SpendLogDelivery" INCLUDING ALL);
+                CREATE TABLE accounting."LiteLLM_SpendLedger" (LIKE public."LiteLLM_SpendLedger" INCLUDING ALL);
                 ALTER ROLE postgres IN DATABASE postgres SET search_path = accounting, public"#,
             )
             .await?;
@@ -452,7 +429,8 @@ mod tests {
             .await
     }
 
-    const DELIVERIES: &str = r#"SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = ANY($1) ORDER BY 1"#;
+    const DELIVERIES: &str =
+        r#"SELECT delivery_id FROM "LiteLLM_SpendLedger" WHERE delivery_id = ANY($1) ORDER BY 1"#;
     const LOGS: &str =
         r#"SELECT request_id FROM "LiteLLM_SpendLogs" WHERE request_id = ANY($1) ORDER BY 1"#;
 

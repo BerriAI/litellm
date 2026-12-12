@@ -199,7 +199,7 @@ def _decoded(delivery: _ClaimedDelivery) -> DeliveryProjection | None:
         return None
 
 
-def _is_permanent_failure(error: Exception) -> bool:
+def is_permanent_failure(error: Exception) -> bool:
     """A delivery whose own data failed fails the same way on every retry, while any other error is the database's
     and clears once it recovers."""
     from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
@@ -499,7 +499,7 @@ class AccountingDeliveryRepository:
     async def _record_failure(
         self, claimed: tuple[_Delivery, ...], error: Exception, max_attempts: int
     ) -> DeliveryBatchResult[Never]:
-        parked: Final = len(claimed) == 1 and _is_permanent_failure(error) and claimed[0].attempts + 1 >= max_attempts
+        parked: Final = len(claimed) == 1 and is_permanent_failure(error) and claimed[0].attempts + 1 >= max_attempts
         async with self._database.tx(timeout=_TIMEOUT) as transaction:
             updated: Final = _DELIVERIES.validate_python(
                 await transaction.query_raw(

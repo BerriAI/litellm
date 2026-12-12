@@ -23,14 +23,12 @@ from litellm.repositories.accounting_delivery_repository import (
     DeliveryProjection,
     LedgerTransaction,
 )
+from litellm.repositories.spend_ledger_repository import SpendLedgerRepository
 from litellm.repositories.spend_log_insert import spend_log_insert_statement
 from tests.integration._support.database import scratch_database
+from tests.integration._support.spend_ledger import await_ledger_window
 
 _MIGRATIONS: Final = Path(__file__).resolve().parents[3] / "litellm/proxy-extras/litellm_proxy_extras/migrations"
-_RUST_DELIVERY_INSERT: Final = (
-    Path(__file__).resolve().parents[3]
-    / "litellm/rust/crates/repositories/src/spend_log/queries/insert_spend_log_deliveries.sql"
-)
 
 
 @pytest.fixture
@@ -48,6 +46,7 @@ def delivery_database(request: pytest.FixtureRequest) -> Iterator[psycopg.Connec
             updated_at timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
         connection.execute((_MIGRATIONS / "20261103010000_spendlogs_accounting_delivery/migration.sql").read_text())
+        connection.execute((_MIGRATIONS / "20261211000000_spend_ledger_watermark/migration.sql").read_text())
         yield connection
 
 
@@ -112,9 +111,10 @@ async def test_delivery_first_acceptance_deduplicates_all_storage_modes(
     )
     assert sorted(results) == [0, 1]
     assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogs"').fetchone() == (int(mode == "local"),)
-    assert delivery_database.execute(
-        "SELECT accounting_payload->>'spend', state::text FROM \"LiteLLM_SpendLogDelivery\""
-    ).fetchall() == [("0.5", "pending")]
+    assert delivery_database.execute("SELECT accounting_payload->>'spend' FROM \"LiteLLM_SpendLedger\"").fetchall() == [
+        ("0.5",)
+    ]
+    assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery"').fetchone() == (0,)
     if partitioned:
         delivery_database.execute('DROP TABLE "LiteLLM_SpendLogs_p20261102"')
     else:
@@ -123,9 +123,12 @@ async def test_delivery_first_acceptance_deduplicates_all_storage_modes(
     async def apply(transaction, deliveries):
         await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(deliveries[0].row["spend"]))
 
-    worker = AccountingDeliveryRepository(delivery_client)
-    assert (await worker.apply_pending(apply)).applied == 1
-    assert (await worker.apply_pending(apply)).applied == 0
+    worker = SpendLedgerRepository(delivery_client)
+    await_ledger_window(
+        urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
+    )
+    assert (await worker.roll_up(apply, limit=10)).rows == 1
+    assert (await worker.roll_up(apply, limit=10)).rows == 0
     assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
 
 
@@ -143,7 +146,7 @@ async def test_duplicate_rows_in_one_flush_keep_first_accounting_payload(deliver
         "accounting_log_disabled": mode == "disabled",
     }
     assert await repository.insert_with_deliveries((first, later), write_spend_logs=mode != "url") == 1
-    assert delivery_database.execute('SELECT accounting_payload FROM "LiteLLM_SpendLogDelivery"').fetchone() == (
+    assert delivery_database.execute('SELECT accounting_payload FROM "LiteLLM_SpendLedger"').fetchone() == (
         first["accounting_payload"],
     )
     assert delivery_database.execute('SELECT spend FROM "LiteLLM_SpendLogs"').fetchall() == (
@@ -151,24 +154,24 @@ async def test_duplicate_rows_in_one_flush_keep_first_accounting_payload(deliver
     )
 
 
-@pytest.mark.parametrize(("legacy_spend", "accepted"), [(0.5, 0), (0.0, 1)])
+@pytest.mark.parametrize(("legacy_spend", "delivered", "accepted"), [(0.5, False, 0), (0.0, False, 1), (0.0, True, 0)])
 @pytest.mark.asyncio
 async def test_batch_charged_before_the_ledger_is_not_charged_again(
-    delivery_database, delivery_client, legacy_spend, accepted
+    delivery_database, delivery_client, legacy_spend, delivered, accepted
 ):
     from types import SimpleNamespace
 
     from litellm.repositories.spend_logs_repository import SpendLogsRepository
 
     batch: Final = {**_row("batch_legacy"), "call_type": "aretrieve_batch", "status": "success"}
-    _insert(delivery_database, ({**batch, "spend": legacy_spend},), ledger=False)
+    _insert(delivery_database, ({**batch, "spend": legacy_spend},), ledger=delivered)
     repository = SpendLogsRepository(SimpleNamespace(db=delivery_client, writer_db=delivery_client))
     assert await repository.insert_with_deliveries((_with_payload({**batch, "spend": 1.0}),)) == accepted
-    assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery"').fetchone() == (accepted,)
+    assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLedger"').fetchone() == (accepted,)
     assert delivery_database.execute('SELECT spend FROM "LiteLLM_SpendLogs"').fetchall() == [(legacy_spend,)]
 
 
-@pytest.mark.parametrize("table", ["LiteLLM_SpendLogs", "LiteLLM_SpendLogDelivery"])
+@pytest.mark.parametrize("table", ["LiteLLM_SpendLogs", "LiteLLM_SpendLedger"])
 @pytest.mark.asyncio
 async def test_transaction_a_rolls_back_payload_and_log_on_failure(delivery_database, delivery_client, table):
     from types import SimpleNamespace
@@ -186,7 +189,7 @@ async def test_transaction_a_rolls_back_payload_and_log_on_failure(delivery_data
     repository = SpendLogsRepository(SimpleNamespace(db=delivery_client, writer_db=delivery_client))
     with pytest.raises(PrismaError):
         await repository.insert_with_deliveries(tuple(_with_payload(_row(name)) for name in ("good", "poison")))
-    assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery"').fetchone() == (0,)
+    assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLedger"').fetchone() == (0,)
     assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogs"').fetchone() == (0,)
 
 
@@ -1134,49 +1137,6 @@ def test_a_retry_claim_reads_only_due_retries_behind_a_large_fresh_backlog(
 
 
 @pytest.mark.asyncio
-async def test_a_delivery_the_rust_writer_stores_is_due_on_a_database_behind_utc(
-    delivery_database: psycopg.Connection[tuple[object, ...]],
-) -> None:
-    from psycopg.types.json import Jsonb
-
-    name: Final = delivery_database.info.dbname
-    delivery_database.execute(f"ALTER DATABASE \"{name}\" SET timezone = 'America/Los_Angeles'")
-    delivery_database.execute("CREATE TABLE totals (spend float8 NOT NULL)")
-    delivery_database.execute("INSERT INTO totals VALUES (0)")
-    delivery_database.execute("SET TimeZone = 'UTC'")
-    _insert(delivery_database, (_row("utc"),), ledger=False)
-    delivery_database.execute(
-        _RUST_DELIVERY_INSERT.read_text().replace("$1", "%s"),
-        (
-            Jsonb(
-                [
-                    {
-                        "delivery_id": "utc",
-                        "request_id": "utc",
-                        "accounting_payload": dict(_row("utc")),
-                        "is_batch": False,
-                    }
-                ]
-            ),
-        ),
-    )
-
-    async def apply(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
-        await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
-
-    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{name}"))
-    client: Final = Prisma(datasource={"url": url})
-    await client.connect()
-    try:
-        assert (await client.query_raw("SHOW TimeZone"))[0]["TimeZone"] == "America/Los_Angeles"
-        result: Final = await AccountingDeliveryRepository(client).apply_pending(apply)
-    finally:
-        await client.disconnect()
-    assert result.applied == 1
-    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
-
-
-@pytest.mark.asyncio
 async def test_cancelled_worker_rolls_back_and_restart_applies_once(
     delivery_database: psycopg.Connection[tuple[object, ...]],
     delivery_client: Prisma,
@@ -1409,8 +1369,8 @@ async def test_ledger_batch_retrieves_charge_once_in_every_logging_mode(
         [] if disabled else [(0.5, {"status": "success"})]
     )
     assert delivery_database.execute(
-        'SELECT delivery_id, accounting_payload FROM "LiteLLM_SpendLogDelivery"'
-    ).fetchall() == [("batch_completed", completed["accounting_payload"])]
+        'SELECT delivery_id, accounting_payload, is_batch FROM "LiteLLM_SpendLedger"'
+    ).fetchall() == [("batch_completed", completed["accounting_payload"], True)]
 
 
 @pytest.mark.parametrize("setting", ["retention_days", "batch_size"])
@@ -1623,3 +1583,35 @@ async def test_a_retry_pass_stops_at_a_delivery_another_transaction_holds_and_a_
     assert delivery_database.execute(
         """SELECT state::text, attempts, COUNT(*) FROM "LiteLLM_SpendLogDelivery" GROUP BY 1, 2"""
     ).fetchall() == [("applied", 1, 3)]
+
+
+@pytest.mark.asyncio
+async def test_a_request_the_old_delivery_table_already_accepted_is_not_charged_again(
+    delivery_database, delivery_client
+):
+    from types import SimpleNamespace
+
+    from litellm.repositories.spend_logs_repository import SpendLogsRepository
+
+    repository = SpendLogsRepository(SimpleNamespace(db=delivery_client, writer_db=delivery_client))
+    row = {**_with_payload(_row("replayed")), "accounting_delivery_id": "replayed-delivery"}
+    delivery_database.execute(
+        'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch) '
+        "VALUES ('replayed-delivery', 'replayed', '{}'::jsonb, false)"
+    )
+
+    assert await repository.insert_with_deliveries((row,), write_spend_logs=False) == 0
+    assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLedger"').fetchone() == (0,)
+
+
+def test_ledger_rows_are_stamped_in_utc_when_the_session_time_zone_is_not_utc(delivery_database):
+    from litellm.repositories.spend_ledger_repository import INSERT_LEDGER_ROWS_SQL
+
+    delivery_database.execute("SET timezone = 'Pacific/Kiritimati'")
+    delivery_database.execute(
+        INSERT_LEDGER_ROWS_SQL.replace("$1", "%s"),
+        ('[{"delivery_id": "zoned", "request_id": "zoned", "accounting_payload": {}, "is_batch": false}]',),
+    )
+    assert delivery_database.execute(
+        "SELECT ABS(EXTRACT(EPOCH FROM (NOW() AT TIME ZONE 'UTC') - created_at)) < 60 FROM \"LiteLLM_SpendLedger\""
+    ).fetchone() == (True,)

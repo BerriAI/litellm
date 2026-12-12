@@ -4,25 +4,17 @@
       "accounting_payload": {
         "spend": 4.0
       },
-      "applied_at": null,
-      "attempts": 0,
       "delivery_id": "golden-batch",
       "is_batch": true,
-      "last_error": null,
-      "request_id": "golden-batch",
-      "state": "pending"
+      "request_id": "golden-batch"
     },
     {
       "accounting_payload": {
         "spend": 0.5
       },
-      "applied_at": null,
-      "attempts": 0,
       "delivery_id": "golden-disabled-delivery",
       "is_batch": false,
-      "last_error": null,
-      "request_id": "golden-disabled",
-      "state": "pending"
+      "request_id": "golden-disabled"
     },
     {
       "accounting_payload": {
@@ -37,13 +29,9 @@
         "request_id": "golden-full",
         "spend": 0.25
       },
-      "applied_at": null,
-      "attempts": 0,
       "delivery_id": "golden-full-delivery",
       "is_batch": false,
-      "last_error": null,
-      "request_id": "golden-full",
-      "state": "pending"
+      "request_id": "golden-full"
     },
     {
       "accounting_payload": {
@@ -58,13 +46,9 @@
         "request_id": "golden-odd_values",
         "spend": 0.25
       },
-      "applied_at": null,
-      "attempts": 0,
       "delivery_id": "golden-odd_values-delivery",
       "is_batch": false,
-      "last_error": null,
-      "request_id": "golden-odd_values",
-      "state": "pending"
+      "request_id": "golden-odd_values"
     }
   ],
   "logs": [

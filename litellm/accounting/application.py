@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
@@ -39,7 +40,7 @@ async def apply_deliveries(
 ) -> AppliedDeliveries:
     from litellm.proxy.guardrails.usage_tracking import UsageUnitIncrement, UsageUnitKey, upsert_usage_unit_row
 
-    contributions: Final = project_deliveries(deliveries)
+    contributions: Final = await asyncio.to_thread(project_deliveries, deliveries)
     await apply_rollup_lock_timeout(transaction, lock_timeout_ms)
     await writer.apply_accounting_entities(
         prisma_client, proxy_logging_obj, transaction, entity_transactions(contributions)

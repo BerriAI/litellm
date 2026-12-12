@@ -106,6 +106,7 @@ from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_le
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.prisma_protocols import BatchTable
+from litellm.repositories.spend_ledger_repository import LedgerWindowState
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyIds,
@@ -893,6 +894,7 @@ class DBSpendUpdateWriter:
         self.session_spend_totals: Final = session_spend_totals
         self.accounting_storage_checks = Cadence(accounting_clock)
         self.accounting_delay_alerts = Cadence(accounting_clock)
+        self.ledger_window = LedgerWindowState()
         self.redis_update_buffer = RedisUpdateBuffer(redis_cache=self.redis_cache)
         self.pod_lock_manager = PodLockManager()
         self.spend_update_queue = SpendUpdateQueue()
@@ -2082,8 +2084,9 @@ class DBSpendUpdateWriter:
         from litellm.proxy.spend_tracking.rust_spend_log_rows import uses_spend_logs_ledger
 
         if uses_spend_logs_ledger():
-            from litellm.accounting.worker import flush_accounting_deliveries
+            from litellm.accounting.worker import flush_accounting_deliveries, flush_spend_ledger
 
+            self.ledger_window = await flush_spend_ledger(self, prisma_client, proxy_logging_obj, self.ledger_window)
             try:
                 await flush_accounting_deliveries(self, prisma_client, proxy_logging_obj)
             except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
