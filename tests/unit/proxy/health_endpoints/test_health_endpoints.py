@@ -2104,7 +2104,7 @@ def test_health_readiness_allows_explicit_legacy_public_details(monkeypatch):
 def test_only_authenticated_readiness_checks_the_managed_microsoft_secret(
     monkeypatch: pytest.MonkeyPatch, path: str, env_secret: str, expected_warning: bool, expected_reads: list[str]
 ) -> None:
-    reads: list[str] = []
+    reads: Final[list[str]] = []  # mutable-ok: captures the fake manager's reads during the request
 
     def read_vault_secret(secret_name: str) -> str:
         reads.append(secret_name)
