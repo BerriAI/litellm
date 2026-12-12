@@ -720,8 +720,9 @@ class BaseResponsesAPIStreamingIterator:
             if self._completed_response_cache_hit
             else self.logging_obj.uncached_price(response)
         )
+        usage: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage)
         spend: Final = BilledRoundsSpend(
-            ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage),
+            usage_with_service_tier(usage, served_service_tier(response, usage)),
             price.cost or 0.0,
             price.cost_breakdown,
         )

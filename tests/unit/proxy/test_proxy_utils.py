@@ -2694,14 +2694,20 @@ async def test_post_call_failure_hook_auth_error_llm_api_route():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("end_user_id", "charged_cost", "end_user_cost_tracking_disabled", "expected_alerts"),
+    ("end_user_id", "charged_cost", "end_user_cost_tracking_disabled", "spend_updates_disabled", "expected_alerts"),
     (
         pytest.param(
-            "end-user-1", 0.4, False, [("hashed-key", "end-user-1", 0.4, "spend_tracked", "key-alias")], id="charged"
+            "end-user-1",
+            0.4,
+            False,
+            False,
+            [("hashed-key", "end-user-1", 0.4, "spend_tracked", "key-alias")],
+            id="charged",
         ),
-        pytest.param(None, 0.4, False, [], id="no_end_user"),
-        pytest.param("end-user-1", 0.0, False, [], id="charged_nothing"),
-        pytest.param("end-user-1", 0.4, True, [], id="end_user_cost_tracking_disabled"),
+        pytest.param(None, 0.4, False, False, [], id="no_end_user"),
+        pytest.param("end-user-1", 0.0, False, False, [], id="charged_nothing"),
+        pytest.param("end-user-1", 0.4, True, False, [], id="end_user_cost_tracking_disabled"),
+        pytest.param("end-user-1", 0.4, False, True, [], id="spend_updates_disabled"),
     ),
 )
 async def test_a_charged_failure_sends_one_spend_tracked_alert_for_its_end_user(
@@ -2709,13 +2715,16 @@ async def test_a_charged_failure_sends_one_spend_tracked_alert_for_its_end_user(
     end_user_id: str | None,
     charged_cost: float,
     end_user_cost_tracking_disabled: bool,
+    spend_updates_disabled: bool,
     expected_alerts: list[tuple[str, str, float, str, str]],
 ) -> None:
     from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
     from litellm.proxy.utils import ProxyLogging
     from litellm.responses.streaming_iterator import drain_logging_tasks
 
     monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setitem(proxy_server.general_settings, "disable_spend_updates", spend_updates_disabled)
     monkeypatch.setattr(litellm, "disable_end_user_cost_tracking", end_user_cost_tracking_disabled)
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
     proxy_logging.slack_alerting_instance.update_values(alerting=["webhook"])

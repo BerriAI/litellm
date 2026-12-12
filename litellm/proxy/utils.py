@@ -5063,6 +5063,7 @@ class ProxyLogging:
         return (
             "webhook" in (self.slack_alerting_instance.alerting or ())
             and _charged_end_user(user_api_key_dict) is not None
+            and not ProxyUpdateSpend.disable_spend_updates()
         )
 
     def _alert_charged_failure_spend(self, user_api_key_dict: UserAPIKeyAuth, charged_costs: Sequence[float]) -> None:

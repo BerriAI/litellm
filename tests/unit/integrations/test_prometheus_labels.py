@@ -1248,6 +1248,57 @@ async def _responses_stream_that_ended_in_response_failed() -> tuple[dict[str, o
     return _lifted_failure(logging_obj), failed.value
 
 
+async def _responses_stream_a_guardrail_blocked_after_it_completed() -> tuple[dict[str, object], Exception]:
+    import json
+    from unittest.mock import MagicMock
+
+    import httpx
+
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, drain_logging_tasks
+    from litellm.exceptions import GuardrailRaisedException
+    from litellm.utils import ProviderConfigManager
+
+    logging_obj: Final = _openai_logging_obj("responses-blocked-after-billing", stream=True, call_type="aresponses")
+    completed_event: Final = {
+        "type": "response.completed",
+        "sequence_number": 1,
+        "response": {
+            "id": "resp_blocked_after_billing",
+            "object": "response",
+            "created_at": 1790000000,
+            "status": "completed",
+            "model": "gpt-5.6",
+            "output": [],
+            "service_tier": "priority",
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        },
+    }
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps(completed_event)}\n\n".encode(),
+        ),
+        model="gpt-5.6",
+        responses_api_provider_config=ProviderConfigManager.get_provider_responses_api_config(
+            provider="openai", model="gpt-5.6"
+        ),
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+    ProxyBaseLLMRequestProcessing(data={})._arm_deferred_stream_dispatch(
+        response=iterator, route_type="aresponses", user_api_key_dict=MagicMock(), logging_obj=logging_obj
+    )
+    _ = [event async for event in iterator]
+    await drain_logging_tasks()
+    blocked: Final = GuardrailRaisedException(guardrail_name="output-policy", message="blocked")
+    assert ProxyLogging._discard_deferred_stream_logging_for_failure({"litellm_logging_obj": logging_obj}, blocked)
+    await logging_obj.async_failure_handler(exception=blocked, traceback_exception="")
+    return _lifted_failure(logging_obj), blocked
+
+
 async def _chat_answer_a_guardrail_blocked() -> tuple[dict[str, object], Exception]:
     logging_obj: Final = _openai_logging_obj("chat-blocked-after-billing", stream=False, call_type="acompletion")
     logging_obj.prepare_response_cost(
@@ -1268,6 +1319,10 @@ async def _chat_answer_a_guardrail_blocked() -> tuple[dict[str, object], Excepti
     "charged_failure",
     (
         pytest.param(_responses_stream_that_ended_in_response_failed, id="responses_stream_ended_in_response_failed"),
+        pytest.param(
+            _responses_stream_a_guardrail_blocked_after_it_completed,
+            id="completed_responses_stream_blocked_by_a_post_call_guardrail",
+        ),
         pytest.param(_chat_answer_a_guardrail_blocked, id="chat_answer_reporting_its_tier_only_at_the_top_level"),
     ),
 )
@@ -1288,25 +1343,6 @@ async def test_a_charged_failure_is_counted_under_the_tier_the_provider_served_o
         spend: Final = [(service_tier, value) for _, service_tier, value in _spend_by_service_tier()]
         assert spend == [("priority", pytest.approx(request_data["response_cost"]))]
         assert spend[0][1] > 0
-    finally:
-        _clear_prometheus_registry()
-
-
-@pytest.mark.asyncio
-async def test_failure_hook_counts_no_spend_when_spend_updates_are_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.integrations.prometheus import PrometheusLogger
-    from litellm.proxy import proxy_server
-    from litellm.proxy._types import UserAPIKeyAuth
-
-    monkeypatch.setitem(proxy_server.general_settings, "disable_spend_updates", True)
-    _clear_prometheus_registry()
-    try:
-        await PrometheusLogger().async_post_call_failure_hook(
-            request_data=_completed_chat_failure(),
-            original_exception=Exception("post_call guardrail blocked the response"),
-            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
-        )
-        assert _billed_counter_values() == {metric_name: [] for metric_name in _BILLED_COUNTERS}
     finally:
         _clear_prometheus_registry()
 
@@ -1388,6 +1424,43 @@ def _billed_image_failure(standard_logging_object: dict[str, JsonValue], **reque
         "combined_usage_object": litellm.Usage(prompt_tokens=8, total_tokens=8),
         **request,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_data", "error", "expected_spend"),
+    (
+        pytest.param(
+            _completed_chat_failure(), Exception("post_call guardrail blocked the response"), 0.4, id="blocked_chat"
+        ),
+        pytest.param(
+            _billed_image_failure({"model": "gemini/image-model", "custom_llm_provider": "gemini"}),
+            _image_refusal(),
+            0.25,
+            id="refused_image",
+        ),
+    ),
+)
+async def test_failure_hook_counts_billed_spend_with_spend_updates_disabled_like_a_success(
+    monkeypatch: pytest.MonkeyPatch, request_data: dict[str, object], error: Exception, expected_spend: float
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    monkeypatch.setitem(proxy_server.general_settings, "disable_spend_updates", True)
+    _clear_prometheus_registry()
+    try:
+        await PrometheusLogger().async_post_call_failure_hook(
+            request_data=request_data,
+            original_exception=error,
+            user_api_key_dict=UserAPIKeyAuth(token="metric-test-token"),
+        )
+        assert [sample.value for sample in _collected_samples("litellm_spend_metric_total")] == [
+            pytest.approx(expected_spend)
+        ]
+    finally:
+        _clear_prometheus_registry()
 
 
 @pytest.mark.asyncio

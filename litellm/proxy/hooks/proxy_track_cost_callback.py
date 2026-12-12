@@ -743,9 +743,8 @@ def _charged_failure_row(cost: float, row: Mapping[str, object]) -> ChargedFailu
 def charged_failure_rows(
     request_data: Mapping[str, object], original_exception: Exception, user_api_key_dict: UserAPIKeyAuth
 ) -> tuple[ChargedFailureRow, ...]:
-    """A failure whose success was already logged was charged by that success, so it has no rows of its own."""
     logged: Final = _str_keyed_fields(request_data.get("standard_logging_object"))
-    if logged.get("status") == "success" or ProxyUpdateSpend.disable_spend_updates():
+    if logged.get("status") == "success":
         return ()
     if not _failure_billed_the_provider(request_data) or not tracks_failure_spend(
         request_data, original_exception, user_api_key_dict, logged.get("cost_finalized") is True
