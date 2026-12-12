@@ -309,6 +309,42 @@ async def test_a_lock_timeout_leaves_the_delivery_for_the_next_flush_instead_of_
     assert _deferred_total() == deferred_before + 1
 
 
+@dataclass
+class _CountedLedger(_Ledger):
+    statements: int = 0
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        self.statements += 1
+        return await super().query(query, *args)
+
+    async def execute(self, query: str, *args: object) -> int:
+        self.statements += 1
+        return await super().execute(query, *args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "applied"),
+    [("false", False), (" False ", False), ("true", True), ("0", True), ("", True), (None, True)],
+)
+async def test_a_deployment_applies_pending_deliveries_unless_delivery_is_switched_off_for_it(
+    monkeypatch: pytest.MonkeyPatch, setting: str | None, applied: bool
+) -> None:
+    if setting is None:
+        monkeypatch.delenv("LITELLM_ACCOUNTING_DELIVERY_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_ENABLED", setting)
+    ledger: Final = _CountedLedger(pending=True, unavailable=False)
+    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+
+    await flush_accounting_deliveries(
+        writer, _database_over(ledger), ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+
+    assert (ledger.pending, ledger.spend) == ((False, 0.25) if applied else (True, 0.0)), setting
+    assert (ledger.statements > 0) is applied, f"{setting!r} sent the database {ledger.statements} statements"
+
+
 @pytest.mark.asyncio
 async def test_a_retried_delivery_waits_without_an_attempt_when_its_lock_timeout_message_is_translated() -> None:
     ledger: Final = _Ledger(pending=True, unavailable=False, attempts=1, retry_due=True)

@@ -24,6 +24,7 @@ from litellm.repositories.accounting_delivery_repository import (
     LedgerDatabase,
     LedgerTransaction,
 )
+from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.slack_alerting import AlertType
 
 if TYPE_CHECKING:
@@ -58,7 +59,18 @@ async def _recheck_team_spend_key(failures: tuple[Exception, ...], prisma_client
         _ = await destructive_migration_runner.refresh(prisma_client)
 
 
+def _applies_deliveries() -> bool:
+    return str_to_bool(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_ENABLED")) is not False
+
+
 async def flush_accounting_deliveries(
+    writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
+) -> None:
+    if _applies_deliveries():
+        await _apply_pending_deliveries(writer, prisma_client, proxy_logging_obj)
+
+
+async def _apply_pending_deliveries(
     writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
 ) -> None:
     apply_errors: Final[list[Exception]] = []  # mutable-ok: the key is rechecked once the transaction has released
