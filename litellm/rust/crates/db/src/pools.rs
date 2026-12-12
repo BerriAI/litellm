@@ -9,7 +9,7 @@ use std::{
 };
 
 use litellm_circuit_breaker::{Breaker, Config, Failure};
-use sqlx::{PgPool, Postgres, pool::PoolConnection, postgres::PgConnectOptions};
+use sqlx::{PgConnection, PgPool, Postgres, pool::PoolConnection, postgres::PgConnectOptions};
 use tokio::{
     net::TcpStream,
     sync::{Mutex as AsyncMutex, OnceCell},
@@ -142,30 +142,122 @@ impl Drop for Lease {
     }
 }
 
-/// A connection and the schema configured on the endpoint that supplied it.
+/// How one pool side selects the schema of an operation. Only an endpoint whose schema Prisma sets per session
+/// holds an answer about the pooler, and it holds it for as long as the side lives, so a replay never moves.
+enum Selection {
+    Unpinned,
+    Pinned(String),
+    Session {
+        name: String,
+        retained: OnceCell<bool>,
+    },
+}
+
+impl From<&Schema> for Selection {
+    fn from(schema: &Schema) -> Self {
+        match schema {
+            Schema::Unpinned => Self::Unpinned,
+            Schema::Pinned(name) => Self::Pinned(name.clone()),
+            Schema::Session(name) => Self::Session {
+                name: name.clone(),
+                retained: OnceCell::new(),
+            },
+        }
+    }
+}
+
+impl Selection {
+    fn for_models(&self) -> &str {
+        match self {
+            Self::Unpinned => Schema::DEFAULT,
+            Self::Pinned(name) | Self::Session { name, .. } => name,
+        }
+    }
+
+    async fn for_raw_sql(
+        &self,
+        retains_session_settings: impl AsyncFnOnce() -> Result<bool, Error>,
+    ) -> Result<Option<&str>, Error> {
+        Ok(match self {
+            Self::Unpinned => None,
+            Self::Pinned(name) => Some(name),
+            Self::Session { name, retained } => retained
+                .get_or_try_init(|| retains_session_settings())
+                .await?
+                .then_some(name.as_str()),
+        })
+    }
+}
+
+const PROBE_ROUNDS: usize = 64;
+
+/// Whether a session setting outlives a transaction on this pooler. Each round is one implicit transaction that
+/// reads the marker and then sets it. A marker that is there outlived a transaction. A backend this probe marked
+/// that no longer has it was reset. A backend seen once says nothing, since a transaction pooler hands each
+/// statement to whichever backend is free.
+async fn retains_session_settings(connection: &mut PgConnection) -> Result<bool, Error> {
+    use sqlx::{Executor, Row};
+    let mut marked = Vec::new();
+    for _ in 0..PROBE_ROUNDS {
+        let row = connection
+            .fetch_one(
+                "WITH seen AS MATERIALIZED (
+                     SELECT pg_catalog.current_setting('litellm.schema_session', true) AS marker
+                 )
+                 SELECT marker, pg_catalog.pg_backend_pid(),
+                        pg_catalog.set_config('litellm.schema_session', 'on', false)
+                 FROM seen",
+            )
+            .await?;
+        if row.try_get::<Option<&str>, _>(0)? == Some("on") {
+            return Ok(true);
+        }
+        let backend: i32 = row.try_get(1)?;
+        if marked.contains(&backend) {
+            return Ok(false);
+        }
+        marked.push(backend);
+    }
+    Err(Error::SessionProbeInconclusive)
+}
+
+/// A connection and the schema selection of the endpoint that supplied it.
 pub struct Checkout<'a> {
     pub connection: Connection,
-    pub schema: &'a Schema,
-    pub session_retained: &'a OnceCell<bool>,
+    schema: &'a Selection,
     _lease: Option<Lease>,
 }
 
 impl Checkout<'static> {
     /// A connection from a pool other than [`Pools`], which no health check counts as busy.
     pub fn unpooled(connection: Connection) -> Self {
-        static UNPOOLED: OnceCell<bool> = OnceCell::const_new();
+        static UNPINNED: Selection = Selection::Unpinned;
         Self {
             connection,
-            schema: &Schema::Unpinned,
-            session_retained: &UNPOOLED,
+            schema: &UNPINNED,
             _lease: None,
         }
     }
 }
 
+impl<'a> Checkout<'a> {
+    /// The schema a Prisma model operation runs in.
+    pub fn model_schema(&self) -> &'a str {
+        self.schema.for_models()
+    }
+
+    /// The schema an unqualified raw query runs in, or `None` to keep the connection's own search path.
+    pub async fn raw_sql_schema(&mut self) -> Result<Option<&'a str>, Error> {
+        let schema = self.schema;
+        let connection = &mut *self.connection;
+        schema
+            .for_raw_sql(async || retains_session_settings(connection).await)
+            .await
+    }
+}
+
 struct Side {
-    schema: Schema,
-    session_retained: OnceCell<bool>,
+    schema: Selection,
     pool: FailFastPool,
     breaker: Breaker,
     recycled: Arc<Recycled>,
@@ -191,8 +283,7 @@ impl Side {
                 pool,
                 watch: ConnectWatch::of(endpoint)?.map(Arc::new),
             },
-            schema: endpoint.schema.clone(),
-            session_retained: OnceCell::new(),
+            schema: Selection::from(&endpoint.schema),
             recycled,
             checked_out: Arc::default(),
             connect_timeout: endpoint.connect_timeout()?,
@@ -211,7 +302,6 @@ impl Side {
         Checkout {
             connection,
             schema: &self.schema,
-            session_retained: &self.session_retained,
             _lease: Some(Lease::take(&self.checked_out)),
         }
     }
@@ -365,11 +455,35 @@ mod tests {
     use rstest::rstest;
     use sqlx::{Connection as _, PgConnection, postgres::PgConnectOptions};
 
-    use super::{ConnectWatch, Dial, FailFastPool, Pools, Recycled};
+    use super::{ConnectWatch, Dial, FailFastPool, Pools, Recycled, Selection};
     use crate::{
-        ConnectOptions, Error, ErrorKind, PoolLimits,
+        ConnectOptions, Error, ErrorKind, PoolLimits, Schema,
         test_support::{database_connect_options, local_connect_options},
     };
+
+    #[rstest]
+    #[case::nothing_pinned(Schema::Unpinned, true, "public", None)]
+    #[case::a_pinned_public(Schema::Pinned("public".into()), false, "public", Some("public"))]
+    #[case::a_pinned_custom_schema(Schema::Pinned("foo".into()), false, "foo", Some("foo"))]
+    #[case::a_session_the_pooler_keeps(Schema::Session("tenant".into()), true, "tenant", Some("tenant"))]
+    #[case::a_session_the_pooler_resets(Schema::Session("tenant".into()), false, "tenant", None)]
+    #[tokio::test]
+    async fn an_endpoint_selects_the_schema_of_model_and_raw_operations(
+        #[case] schema: Schema,
+        #[case] retained: bool,
+        #[case] models: &str,
+        #[case] raw_sql: Option<&str>,
+    ) -> Result<(), Error> {
+        let selection = Selection::from(&schema);
+
+        assert_eq!(selection.for_models(), models);
+        assert_eq!(selection.for_raw_sql(async || Ok(retained)).await?, raw_sql);
+        assert_eq!(
+            selection.for_raw_sql(async || Ok(!retained)).await?,
+            raw_sql
+        );
+        Ok(())
+    }
 
     #[rstest]
     #[case::never_recycled(None, 5, false)]

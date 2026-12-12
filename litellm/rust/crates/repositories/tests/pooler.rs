@@ -284,6 +284,47 @@ async fn only_the_key_in_the_raw_query_schema_authenticates(
 }
 
 #[rstest]
+#[case::backends_reused(false)]
+#[case::backends_reset(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_raw_schema_is_decided_on_one_backend_when_the_pooler_rotates_them(
+    #[case] reset_always: bool,
+) {
+    let (postgres, public) = postgres_with_key().await;
+    configure_schema(&postgres, r#"
+        CREATE SCHEMA reporting;
+        CREATE TABLE reporting."LiteLLM_VerificationToken" (LIKE public."LiteLLM_VerificationToken" INCLUDING ALL);
+        INSERT INTO reporting."LiteLLM_VerificationToken" (token) VALUES (repeat('b', 64));
+        ALTER ROLE postgres IN DATABASE postgres SET search_path = reporting, public;
+    "#).await;
+    let pooler =
+        Pooler::pgbouncer_with_rotation(PoolMode::Transaction, &postgres, 2, reset_always, true)
+            .await
+            .unwrap();
+    let (endpoint, _) = interpret(WRITER_URL, pooler.url(), &host_overlay(2))
+        .await
+        .unwrap();
+    let others = endpoint.pool().unwrap();
+    let (first, second) = (others.begin().await.unwrap(), others.begin().await.unwrap());
+    first.commit().await.unwrap();
+    second.commit().await.unwrap();
+
+    let url = format!("{}?pgbouncer=true&schema=public", pooler.url());
+    let keys = KeyRepository::new(repositories(&url).await);
+    let reporting = "b".repeat(64);
+    let (allowed, missing) = if reset_always {
+        (reporting, public)
+    } else {
+        (public, reporting)
+    };
+    for _ in 0..4 {
+        let found = keys.find(&allowed, Side::Writer).await.unwrap().unwrap();
+        assert_eq!(found.view().token, allowed);
+        assert!(keys.find(&missing, Side::Writer).await.unwrap().is_none());
+    }
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backend_change_keeps_the_schema_that_served_the_first_lookup() {
     let (postgres, token) = tenant_postgres().await;

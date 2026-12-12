@@ -78,6 +78,16 @@ impl Pooler {
         server_connections: u16,
         reset_always: bool,
     ) -> Result<Pooler, Error> {
+        Self::pgbouncer_with_rotation(mode, postgres, server_connections, reset_always, false).await
+    }
+
+    pub async fn pgbouncer_with_rotation(
+        mode: PoolMode,
+        postgres: &MigratedPostgres,
+        server_connections: u16,
+        reset_always: bool,
+        round_robin: bool,
+    ) -> Result<Pooler, Error> {
         let password = postgres.password();
         let config = format!(
             "[databases]\n\
@@ -89,9 +99,11 @@ impl Pooler {
          auth_file = /pool/users.txt\n\
          default_pool_size = {server_connections}\n\
          server_reset_query_always = {}\n\
+         server_round_robin = {}\n\
          pool_mode = {mode}\n",
             postgres.bridge_address(),
             u8::from(reset_always),
+            u8::from(round_robin),
         );
         let container = GenericImage::new(PGBOUNCER_IMAGE, PGBOUNCER_TAG)
             .with_entrypoint("/usr/bin/pgbouncer")
