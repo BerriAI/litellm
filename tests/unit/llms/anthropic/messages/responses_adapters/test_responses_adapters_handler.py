@@ -3516,6 +3516,9 @@ async def test_responses_adapter_reports_recovered_rejected_reasoning_and_preser
     assert model_call_details["raw_request_typed_dict"]["raw_request_body"] == first_wire
     assert model_call_details["retried_request_body"] == final_wire
     assert model_call_details["retried_request_body"] != first_wire
+    assert model_call_details["api_key"] is None
+    assert "headers" not in model_call_details["additional_args"]
+    assert model_call_details["additional_args"]["complete_input_dict"] == first_wire
     assert _recovered_header(logging_obj) == "1"
     warning_messages: Final = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
     assert any(

@@ -2703,15 +2703,26 @@ class Logging(LiteLLMLoggingBaseClass):
                 and "input" in self.model_call_details
                 and "additional_args" in self.model_call_details
             )
+            self.model_call_details["api_key"] = api_key
             if not preserve_original:
                 self.model_call_details["input"] = input
-                self.model_call_details["api_key"] = api_key
                 if self._has_retry_original_complete_input_dict:
                     preserved_input: Final = copy.deepcopy(self._retry_original_complete_input_dict)
                     self.model_call_details["additional_args"] = (
                         {**additional_args, "complete_input_dict": preserved_input}
                         if isinstance(additional_args, Mapping)
                         else {"complete_input_dict": preserved_input}
+                    )
+                else:
+                    self.model_call_details["additional_args"] = additional_args
+            else:
+                existing_additional_args: Final = as_str_mapping(self.model_call_details.get("additional_args"))
+                if existing_additional_args is not None and "complete_input_dict" in existing_additional_args:
+                    preserved_replay_input: Final = copy.deepcopy(existing_additional_args["complete_input_dict"])
+                    self.model_call_details["additional_args"] = (
+                        {**additional_args, "complete_input_dict": preserved_replay_input}
+                        if isinstance(additional_args, Mapping)
+                        else {"complete_input_dict": preserved_replay_input}
                     )
                 else:
                     self.model_call_details["additional_args"] = additional_args
