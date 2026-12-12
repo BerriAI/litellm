@@ -40,7 +40,12 @@ from litellm.cost.shared.duration import (
 from litellm.cost.shared.duration import (
     per_second_pricing_cost_from_info as _per_second_pricing_cost_from_info,
 )
-from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
+from litellm.cost.shared.model_resolution import (
+    bedrock_pricing_info as _bedrock_pricing_info,
+)
+from litellm.cost.shared.model_resolution import (
+    resolve_model_provider_for_cost as _resolve_model_provider_for_cost,
+)
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost
@@ -354,7 +359,10 @@ def _cost_map_key(model: str, custom_llm_provider: str | None, region_name: obje
     model_is_str: Final = isinstance(model, str)
 
     if custom_llm_provider is None:
-        _, inferred_provider, _, _ = litellm.get_llm_provider(model=model)
+        if model_is_str:
+            _, inferred_provider = _resolve_model_provider_for_cost(model=model)
+        else:
+            _, inferred_provider, _, _ = litellm.get_llm_provider(model=model)
         return _resolved_cost_map_key(None, model, model, inferred_provider)
 
     prefix: Final = f"{custom_llm_provider}/"
