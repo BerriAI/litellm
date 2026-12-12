@@ -195,6 +195,10 @@ from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_wi
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint_key_owned_managed_resources
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import refuse_unwritten_grants
+from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import (
+    granted_key_writer,
+    requested_new_key_grants,
+)
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     ObjectPermissionUpsert,
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -1780,6 +1784,7 @@ async def _common_key_generation_helper(
     litellm_changed_by: str | None,
     team_table: LiteLLM_TeamTableCachedObj | None,
     key_writer: KeyWriter | None = None,
+    grants: Mapping[str, str] | None = None,
 ) -> GenerateKeyResponse:
     from litellm.proxy import proxy_server
     from litellm.proxy.proxy_server import (
@@ -2080,6 +2085,19 @@ async def _common_key_generation_helper(
             for _op_field, _op_default_value in _default_object_permission.items():
                 _caller_object_permission.setdefault(_op_field, _op_default_value)
 
+    grants_writer: Final = (
+        await granted_key_writer(
+            prisma_client,
+            grants,
+            cast("object", data_json.pop("object_permission", None)),  # cast-ok: the values of data_json are Any
+            team_id=data.team_id,
+            org_id=data.organization_id,
+            user_id=data.user_id,
+            agent_id=data.agent_id,
+        )
+        if grants is not None
+        else None
+    )
     should_create_object_permission: Final = prisma_client is not None and isinstance(
         data_json.get("object_permission"), dict
     )
@@ -2167,7 +2185,7 @@ async def _common_key_generation_helper(
             table_name="key",
             llm_router=llm_router,
             actor=user_api_key_dict,
-            key_writer=key_writer,
+            key_writer=grants_writer or key_writer,
         )
     except (KeyProjectBindingError, KeyPersistenceError, KeyAliasConflictError):
         if prisma_client is not None:
@@ -2905,7 +2923,7 @@ async def generate_key_fn(
             )
 
         verbose_proxy_logger.debug("entered /key/generate")
-        refuse_unwritten_grants(data.object_permission)
+        grants: Final = requested_new_key_grants(data, user_api_key_dict)
 
         await check_org_admin_can_generate_keys(user_api_key_dict=user_api_key_dict)
 
@@ -3002,6 +3020,7 @@ async def generate_key_fn(
             litellm_changed_by=litellm_changed_by,
             team_table=team_table,
             key_writer=key_writer,
+            grants=grants,
         )
 
     except Exception as e:
@@ -3093,7 +3112,7 @@ async def generate_service_account_key_fn(
     - user_id: (str) Unique user id - used for tracking spend across multiple keys for same user id.
 
     """
-    refuse_unwritten_grants(data.object_permission)
+    grants: Final = requested_new_key_grants(data, user_api_key_dict)
     from litellm.proxy import proxy_server
     from litellm.proxy._types import CommonProxyErrors
     from litellm.proxy.proxy_server import (
@@ -3181,6 +3200,7 @@ async def generate_service_account_key_fn(
         user_api_key_dict=user_api_key_dict,
         litellm_changed_by=litellm_changed_by,
         team_table=team_table,
+        grants=grants,
     )
 
 

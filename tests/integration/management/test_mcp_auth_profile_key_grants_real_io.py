@@ -1,0 +1,386 @@
+import asyncio
+import json
+import os
+import sys
+from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping
+from pathlib import Path
+from typing import Final
+
+import psycopg
+import pytest
+import pytest_asyncio
+from fastapi import HTTPException
+from litellm_proxy_extras.prisma_toolchain import prisma_migrate_deploy_timeout, run_prisma
+
+from litellm.proxy import proxy_server
+from litellm.proxy._types import (
+    GenerateKeyRequest,
+    GenerateKeyResponse,
+    LitellmUserRoles,
+    ProxyException,
+    UserAPIKeyAuth,
+)
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.management_endpoints.key_management_endpoints import (
+    generate_key_fn,
+    generate_service_account_key_fn,
+)
+from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+from litellm.proxy.utils import ProxyLogging
+from litellm.repositories.database import Database
+from litellm.router import Router
+from litellm.types.mcp_server.auth_profile import StaticAuthProfile
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests.integration._support.database import scratch_database
+from tests.integration._support.prisma_clients import connected_proxy_prisma
+
+_LOOP: Final = "module"
+_ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
+_NON_ADMINS: Final = (
+    UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="member"),
+    UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, user_id="viewer"),
+)
+_PROFILES: Final = json.dumps(
+    [{"id": "Reader", "auth_type": "bearer_token"}, {"id": "Writer", "auth_type": "bearer_token"}]
+)
+_GRANT: Final = {"mcp_servers": ["tickets"], "mcp_auth_profiles": {"tickets": "Reader"}}
+_SEEDED_PERMISSIONS: Final = (
+    "team-permission",
+    "tickets-team-permission",
+    "agent-permission",
+    "org-team-permission",
+    "org-permission",
+)
+
+
+@pytest.fixture(scope="module")
+def key_database() -> Iterator[str]:
+    schema: Final = Path(__file__).resolve().parents[3] / "litellm/proxy-extras/litellm_proxy_extras/schema.prisma"
+    with scratch_database() as url:
+        run_prisma(
+            (sys.executable, "-I", "-m", "prisma", "migrate", "deploy", "--schema", str(schema)),
+            env={**os.environ, "DATABASE_URL": url},
+            timeout=prisma_migrate_deploy_timeout(),
+        )
+        with psycopg.connect(url, autocommit=True) as db:
+            db.execute(
+                'INSERT INTO "LiteLLM_MCPServerTable" (server_id, additional_auth) VALUES (%s, %s::jsonb)',
+                ("tickets", _PROFILES),
+            )
+            db.execute('INSERT INTO "LiteLLM_MCPServerTable" (server_id) VALUES (%s)', ("wiki",))
+            db.execute(
+                'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers) VALUES '
+                "('team-permission', ARRAY['wiki']), ('tickets-team-permission', ARRAY['tickets']), "
+                "('agent-permission', ARRAY['wiki']), "
+                "('org-team-permission', ARRAY['tickets']), ('org-permission', ARRAY['wiki'])"
+            )
+            db.execute(
+                'INSERT INTO "LiteLLM_TeamTable" (team_id, object_permission_id) VALUES (%s, %s)',
+                ("wiki-team", "team-permission"),
+            )
+            db.execute(
+                'INSERT INTO "LiteLLM_TeamTable" (team_id, object_permission_id) VALUES (%s, %s)',
+                ("tickets-team", "tickets-team-permission"),
+            )
+            db.execute(
+                'INSERT INTO "LiteLLM_AgentsTable" (agent_id, agent_name, agent_card_params, object_permission_id, '
+                "created_by, updated_by) VALUES (%s, %s, '{}'::jsonb, %s, %s, %s)",
+                ("wiki-agent", "wiki-agent", "agent-permission", "admin", "admin"),
+            )
+            db.execute(
+                'INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by) VALUES (%s, %s, %s)',
+                ("org-budget", "admin", "admin"),
+            )
+            db.execute(
+                'INSERT INTO "LiteLLM_OrganizationTable" (organization_id, organization_alias, budget_id, '
+                "object_permission_id, created_by, updated_by) VALUES (%s, %s, %s, %s, %s, %s)",
+                ("wiki-org", "wiki-org", "org-budget", "org-permission", "admin", "admin"),
+            )
+            db.execute(
+                'INSERT INTO "LiteLLM_TeamTable" (team_id, organization_id, object_permission_id) VALUES (%s, %s, %s)',
+                ("team-in-wiki-org", "wiki-org", "org-team-permission"),
+            )
+        yield url
+
+
+@pytest_asyncio.fixture(loop_scope=_LOOP)
+async def proxy(key_database: str, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[str]:
+    monkeypatch.setenv("DATABASE_URL", key_database)
+    with psycopg.connect(key_database, autocommit=True) as db:
+        db.execute('DELETE FROM "LiteLLM_VerificationToken"')
+        db.execute('DELETE FROM "LiteLLM_BudgetTable" WHERE budget_id <> %s', ("org-budget",))
+        db.execute(
+            'DELETE FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id <> ALL(%s)',
+            (list(_SEEDED_PERMISSIONS),),
+        )
+    async with connected_proxy_prisma(key_database) as client:
+        monkeypatch.setattr(proxy_server, "prisma_client", client)
+        monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[]))
+        native: Final = await Database.open(client, key_database, None, writer_connections=2, reader_connections=0)
+        try:
+            yield key_database
+        finally:
+            await native.aclose()
+
+
+def _count(url: str, table: str) -> int:
+    with psycopg.connect(url) as db:
+        row: Final = db.execute(f'SELECT count(*) FROM "{table}"').fetchone()
+    return 0 if row is None else int(row[0])
+
+
+def _written(url: str) -> tuple[int, int, int]:
+    return (
+        _count(url, "LiteLLM_VerificationToken"),
+        _count(url, "LiteLLM_ObjectPermissionTable") - len(_SEEDED_PERMISSIONS),
+        _count(url, "LiteLLM_BudgetTable") - 1,
+    )
+
+
+def _stored(url: str, token_hash: str | None) -> tuple[object, ...] | None:
+    with psycopg.connect(url) as db:
+        return db.execute(
+            'SELECT p.mcp_auth_profiles, p.mcp_servers FROM "LiteLLM_VerificationToken" k '
+            'JOIN "LiteLLM_ObjectPermissionTable" p USING (object_permission_id) WHERE k.token = %s',
+            (token_hash,),
+        ).fetchone()
+
+
+def _request(permission: Mapping[str, object], fields: Mapping[str, object] | None = None) -> GenerateKeyRequest:
+    return GenerateKeyRequest.model_validate({"object_permission": permission, **(fields or {})})
+
+
+class _CountedFailures(ProxyLogging):
+    def __init__(self) -> None:
+        super().__init__(UserApiKeyCache())
+        self.failed_calls: tuple[str, ...] = ()
+
+    def failure_handler(
+        self, original_exception: Exception, duration: float, call_type: str, traceback_str: object = ""
+    ) -> Coroutine[object, object, None]:
+        self.failed_calls = (*self.failed_calls, call_type)
+        return super().failure_handler(original_exception, duration, call_type, traceback_str)
+
+
+def _refusal(error: BaseException) -> tuple[int, str]:
+    if isinstance(error, HTTPException):
+        return error.status_code, str(error.detail)
+    assert isinstance(error, ProxyException)
+    return int(error.code), error.message
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_an_admin_creates_a_key_with_its_canonical_grants_in_one_write(proxy: str) -> None:
+    created: Final = await generate_key_fn(
+        _request({"mcp_servers": ["tickets"], "mcp_auth_profiles": {"tickets": "READER"}}), _ADMIN, None
+    )
+
+    assert _stored(proxy, created.token_id) == ({"tickets": "Reader"}, ["tickets"])
+    assert "mcp_auth_profiles" not in created.model_dump()
+    assert _written(proxy) == (1, 1, 0)
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_service_account_key_takes_grants_the_same_way(proxy: str) -> None:
+    created: Final = await generate_service_account_key_fn(
+        _request({"mcp_auth_profiles": {"tickets": "writer"}}, {"team_id": "tickets-team"}),
+        _ADMIN,
+        None,
+    )
+
+    assert _stored(proxy, created.token_id) == ({"tickets": "Writer"}, [])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_the_reserved_default_profile_is_stored_as_default(proxy: str) -> None:
+    created: Final = await generate_key_fn(
+        _request({"mcp_servers": ["tickets"], "mcp_auth_profiles": {"tickets": "default"}}), _ADMIN, None
+    )
+
+    assert _stored(proxy, created.token_id) == ({"tickets": "default"}, ["tickets"])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.parametrize(
+    ("permission", "fields", "message"),
+    [
+        (
+            {"mcp_servers": ["tickets"], "mcp_auth_profiles": {"tickets": "Admin"}},
+            {},
+            "MCP server 'tickets' does not define auth profile 'Admin'.",
+        ),
+        (
+            {"mcp_servers": ["wiki"], "mcp_auth_profiles": {"tickets": "Reader"}},
+            {},
+            "This key, team or agent cannot reach MCP server 'tickets'.",
+        ),
+        (
+            {"mcp_servers": ["wiki"], "mcp_auth_profiles": {"ghost": "Reader"}},
+            {},
+            "This key, team or agent cannot reach MCP server 'ghost'.",
+        ),
+        (
+            {"mcp_servers": ["ghost"], "mcp_auth_profiles": {"ghost": "Reader"}},
+            {},
+            "This key, team or agent cannot reach MCP server 'ghost'.",
+        ),
+        (
+            {"mcp_servers": ["wiki"], "mcp_auth_profiles": {"wiki": "Reader"}},
+            {},
+            "MCP server 'wiki' does not define auth profile 'Reader'.",
+        ),
+        (
+            {"mcp_auth_profiles": {"tickets": "Reader"}},
+            {"team_id": "wiki-team"},
+            "This key, team or agent cannot reach MCP server 'tickets'.",
+        ),
+        (_GRANT, {"agent_id": "wiki-agent"}, "This key, team or agent cannot reach MCP server 'tickets'."),
+        (
+            {"mcp_auth_profiles": {"tickets": "Reader"}},
+            {"team_id": "team-in-wiki-org"},
+            "This key, team or agent cannot reach MCP server 'tickets'.",
+        ),
+    ],
+    ids=[
+        "unknown-profile",
+        "outside-the-keys-servers",
+        "server-that-exists-nowhere",
+        "nowhere-server-the-key-lists",
+        "server-without-profiles",
+        "outside-the-team",
+        "outside-the-agent",
+        "outside-the-teams-organization",
+    ],
+)
+async def test_a_refused_grant_creates_neither_the_key_nor_its_permission_and_is_tried_once(
+    proxy: str,
+    permission: Mapping[str, object],
+    fields: Mapping[str, object],
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failures: Final = _CountedFailures()
+    monkeypatch.setattr(proxy_server.prisma_client, "proxy_logging_obj", failures)
+
+    with pytest.raises((HTTPException, ProxyException)) as refused:
+        await generate_key_fn(_request(permission, fields), _ADMIN, None)
+
+    assert _refusal(refused.value) == (400, str({"error": message}))
+    assert _written(proxy) == (0, 0, 0)
+    assert failures.failed_calls == ("insert_data",)
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.parametrize(
+    ("fields", "named"),
+    [
+        ({"soft_budget": 1.0}, "soft_budget"),
+        ({"project_id": "p"}, "project_id"),
+        ({"access_group_ids": []}, "access_group_ids"),
+    ],
+)
+async def test_grants_with_a_field_another_writer_owns_are_refused_before_anything_is_written(
+    proxy: str, fields: Mapping[str, object], named: str
+) -> None:
+    with pytest.raises((HTTPException, ProxyException)) as refused:
+        await generate_key_fn(_request(_GRANT, fields), _ADMIN, None)
+
+    assert _refusal(refused.value) == (
+        400,
+        str({"error": f"mcp_auth_profiles cannot be set together with {named} yet."}),
+    )
+    assert _written(proxy) == (0, 0, 0)
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.parametrize("caller", _NON_ADMINS, ids=lambda caller: str(caller.user_role))
+@pytest.mark.parametrize("grants", [{"tickets": "Reader"}, {}], ids=["map", "empty"])
+async def test_a_non_admin_is_refused_any_grant_before_anything_is_written(
+    proxy: str, caller: UserAPIKeyAuth, grants: Mapping[str, str]
+) -> None:
+    with pytest.raises((HTTPException, ProxyException)) as refused:
+        await generate_key_fn(_request({"mcp_servers": ["tickets"], "mcp_auth_profiles": grants}), caller, None)
+
+    assert _refusal(refused.value) == (403, str({"error": "Only a proxy admin can set mcp_auth_profiles."}))
+    assert _written(proxy) == (0, 0, 0)
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.parametrize(
+    "grants",
+    [{}, {"mcp_auth_profiles": None}, {"mcp_auth_profiles": {}}],
+    ids=["omitted", "null", "empty"],
+)
+async def test_a_key_without_grants_is_created_as_before_with_a_soft_budget(
+    proxy: str, grants: Mapping[str, object]
+) -> None:
+    created: Final = await generate_key_fn(
+        _request({"mcp_servers": ["tickets"], **grants}, {"soft_budget": 1.0}), _ADMIN, None
+    )
+
+    assert _stored(proxy, created.token_id) == (None, ["tickets"])
+    assert _written(proxy) == (1, 1, 1)
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_grant_on_a_config_server_names_a_profile_its_yaml_declares(
+    proxy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yaml_server: Final = MCPServer(
+        server_id="yaml-docs",
+        name="yaml-docs",
+        transport="http",
+        additional_auth=(StaticAuthProfile.model_validate({"id": "Reader", "auth_type": "bearer_token"}),),
+    )
+    monkeypatch.setitem(global_mcp_server_manager.config_mcp_servers, "yaml-docs", yaml_server)
+
+    created: Final = await generate_key_fn(
+        _request({"mcp_servers": ["yaml-docs"], "mcp_auth_profiles": {"yaml-docs": "reader"}}), _ADMIN, None
+    )
+
+    assert _stored(proxy, created.token_id) == ({"yaml-docs": "Reader"}, ["yaml-docs"])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_two_creates_of_the_same_key_value_leave_one_key_and_one_permission(proxy: str) -> None:
+    seed: Final = await generate_key_fn(GenerateKeyRequest(), _ADMIN, None)
+    with psycopg.connect(proxy, autocommit=True) as db:
+        db.execute('DELETE FROM "LiteLLM_VerificationToken" WHERE token = %s', (seed.token_id,))
+    key: Final = seed.key
+    profiles: Final = ("Reader", "Writer")
+
+    results: Final = await asyncio.gather(
+        *(
+            generate_key_fn(
+                _request({"mcp_servers": ["tickets"], "mcp_auth_profiles": {"tickets": profile}}, {"key": key}),
+                _ADMIN,
+                None,
+            )
+            for profile in profiles
+        ),
+        return_exceptions=True,
+    )
+
+    refusals: Final = [_refusal(result) for result in results if isinstance(result, (HTTPException, ProxyException))]
+    assert refusals == [(409, str({"error": "A key with this value already exists."}))]
+    ((token_id, winner),) = [
+        (result.token_id, profile)
+        for result, profile in zip(results, profiles, strict=True)
+        if isinstance(result, GenerateKeyResponse)
+    ]
+    assert _stored(proxy, token_id) == ({"tickets": winner}, ["tickets"])
+    assert _written(proxy) == (1, 1, 0)
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+async def test_a_server_row_locked_elsewhere_answers_409_after_the_lock_wait_and_creates_nothing(proxy: str) -> None:
+    with psycopg.connect(proxy) as holder:
+        holder.execute('SELECT 1 FROM "LiteLLM_MCPServerTable" WHERE server_id = %s FOR UPDATE', ("tickets",))
+        with pytest.raises((HTTPException, ProxyException)) as busy:
+            await generate_key_fn(_request(_GRANT), _ADMIN, None)
+
+    assert _refusal(busy.value) == (
+        409,
+        str({"error": "Another request is changing this MCP server. Retry in a few seconds."}),
+    )
+    assert _written(proxy) == (0, 0, 0)

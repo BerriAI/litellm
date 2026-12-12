@@ -7,12 +7,14 @@ from hypothesis import strategies as st
 
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import (
     AmbiguousProfile,
+    GrantError,
     MalformedGrants,
     TooManyGrants,
     UnknownProfile,
     UnknownServer,
     UnreachableServer,
     canonicalize_grants,
+    describe_grant_error,
     parse_grants,
 )
 from litellm.types.mcp_server.auth_profile import StaticAuthProfile
@@ -126,3 +128,25 @@ def test_profile_refusals_follow_request_order() -> None:
     assert canonicalize_grants(
         {"wiki": "Deploy", "tickets": "default"}, {"wiki": [profile]}, reachable={"wiki", "tickets"}
     ) == UnknownProfile("wiki", "Deploy")
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (MalformedGrants(), "mcp_auth_profiles must map each MCP server id to an auth profile id."),
+        (TooManyGrants(300), "mcp_auth_profiles can name at most 256 MCP servers."),
+        (UnreachableServer("srv-1"), "This key, team or agent cannot reach MCP server 'srv-1'."),
+        (UnknownServer("srv-1"), "MCP server 'srv-1' does not exist or defines no auth profiles."),
+        (UnknownProfile("srv-1", "Deploy"), "MCP server 'srv-1' does not define auth profile 'Deploy'."),
+        (AmbiguousProfile("srv-1", "deploy"), "MCP server 'srv-1' has more than one auth profile matching 'deploy'."),
+    ],
+)
+def test_each_refused_grant_map_has_its_own_message(error: GrantError | MalformedGrants, message: str) -> None:
+    assert describe_grant_error(error) == message
+
+
+def test_a_refused_id_is_quoted_escaped_and_cut_to_64_characters() -> None:
+    message: Final = describe_grant_error(UnknownProfile("s" * 500, "p'\n"))
+
+    assert message == "MCP server '" + "s" * 64 + "'... does not define auth profile \"p'\\n\"."
+    assert "\n" not in message
