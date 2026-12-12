@@ -1,10 +1,10 @@
 import asyncio
 import hashlib
 import json
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, TypeVar, runtime_checkable
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -23,6 +23,9 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
+from litellm.proxy.change_requests.agent_config import agent_config
+from litellm.proxy.change_requests.versions import Version, VersionTransaction, record_version, version_transaction
+from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
@@ -39,7 +42,7 @@ from litellm.types.proxy.agent_identity import AgentIdentityFailure, OktaIdentit
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
-    from prisma.types import LiteLLM_RetiredAgentIdentityWhereUniqueInput
+    from prisma.types import LiteLLM_AgentsTableInclude, LiteLLM_RetiredAgentIdentityWhereUniqueInput
 
 
 class AgentObjectPermissionRecord(Protocol):
@@ -98,6 +101,15 @@ class AgentRecord(Protocol):
     @property
     def spend(self) -> float: ...
 
+    @property
+    def version(self) -> int: ...
+
+    @property
+    def updated_by(self) -> str: ...
+
+    @property
+    def updated_at(self) -> datetime: ...
+
     def model_dump(self) -> AgentRecordDump: ...
 
     def __iter__(self) -> Iterator[tuple[str, object]]: ...
@@ -137,9 +149,73 @@ class AgentTableClient(Protocol):
     ) -> AgentRecord | None: ...
 
 
-def agents_table(prisma_client: PrismaClient) -> AgentTableClient:
-    table: Final[AgentTableClient] = AgentsRepository(prisma_client).table  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as dict[str, Any]
+def agents_table(prisma_client: PrismaClient, *, use_writer: bool = False) -> AgentTableClient:
+    table: Final[AgentTableClient] = AgentsRepository(prisma_client, use_writer=use_writer).table  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as a plain dict, not AgentRecordDump
     return table
+
+
+class VersionedAgentRow(Protocol):
+    @property
+    def agent_id(self) -> str: ...
+
+    @property
+    def version(self) -> int: ...
+
+    @property
+    def updated_by(self) -> str: ...
+
+    @property
+    def updated_at(self) -> datetime: ...
+
+    def model_dump(self) -> Mapping[str, object]: ...
+
+
+_WrittenRow = TypeVar("_WrittenRow", bound=VersionedAgentRow | None)
+
+
+AGENT_INCLUDE: Final["LiteLLM_AgentsTableInclude"] = {"object_permission": True, "identity": True}
+_AGENT_LOCK_SQL: Final = 'SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id = $1 FOR UPDATE'
+
+
+def _agent_version(row: VersionedAgentRow) -> Version | None:
+    agent: Final = _readable_agent(row.model_dump())
+    return None if agent is None else Version(row.version, agent_config(agent), row.updated_by, row.updated_at)
+
+
+def _unreadable(row: VersionedAgentRow | None, version: Version | None) -> bool:
+    return row is not None and version is None
+
+
+# interface-ok: every writer of agent config records its write through this one call
+async def record_agent_version(
+    tx: VersionTransaction, before: VersionedAgentRow | None, after: VersionedAgentRow | None, by: str
+) -> None:
+    """Record an agent write as its next deployed version; rows must be read with AGENT_INCLUDE.
+
+    A row this release cannot read is skipped, so the release that wrote it keeps its history.
+    """
+    written: Final = after or before
+    before_version: Final = None if before is None else _agent_version(before)
+    after_version: Final = None if after is None else _agent_version(after)
+    if written is None or _unreadable(before, before_version) or _unreadable(after, after_version):
+        return
+    await record_version(tx, "agent", written.agent_id, before=before_version, after=after_version, by=by)
+
+
+async def _write_agent(
+    prisma_client: PrismaClient,
+    write: Callable[[AgentTableClient], Awaitable[_WrittenRow]],
+    *,
+    before: VersionedAgentRow | None,
+    by: str,
+) -> _WrittenRow:
+    async with prisma_client.tx() as tx:
+        table: Final[AgentTableClient] = tx.litellm_agentstable  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as a plain dict, not AgentRecordDump
+        written: Final = await write(table)
+        if written is not None:
+            await record_agent_version(version_transaction(tx), before, written, by)
+    await publish_config_change_for_object_type(AgentsRepository.table_name)
+    return written
 
 
 def object_permission_table(
@@ -749,10 +825,12 @@ class AgentRegistry:
                 if _val is not None:
                     create_data[rate_field] = _val
 
-            # Create agent in DB
-            created_agent: Final = await agents_table(prisma_client).create(
-                data={**create_data, **await _managed_fields(agent, None, created_by, prisma_client)},
-                include={"object_permission": True, "identity": True},
+            managed: Final = await _managed_fields(agent, None, created_by, prisma_client)
+            created_agent: Final = await _write_agent(
+                prisma_client,
+                lambda table: table.create(data={**create_data, **managed, "version": 1}, include=AGENT_INCLUDE),
+                before=None,
+                by=created_by,
             )
 
         except HTTPException:
@@ -766,7 +844,9 @@ class AgentRegistry:
             await _evict_cached_bindings(written.identity)
             return written
 
-    async def delete_agent_from_db(self, agent_id: str, prisma_client: PrismaClient) -> Mapping[str, object]:
+    async def delete_agent_from_db(
+        self, agent_id: str, prisma_client: PrismaClient, deleted_by: str
+    ) -> Mapping[str, object]:
         """
         Delete an agent from the database
         """
@@ -780,6 +860,7 @@ class AgentRegistry:
 
         where: Final[LiteLLM_AgentsTableWhereUniqueInput] = {"agent_id": agent_id}
         async with prisma_client.tx() as tx:
+            _ = await tx.query_raw(_AGENT_LOCK_SQL, agent_id)
             existing: Final = await tx.litellm_agentstable.find_unique(where=where, include={"identity": True})
             if existing is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
@@ -790,9 +871,10 @@ class AgentRegistry:
                 await tx.litellm_retiredagent.upsert(where=history_where, data=history_data)
                 keys_where: Final[LiteLLM_VerificationTokenWhereInput] = {"agent_id": agent_id}
                 await tx.litellm_verificationtoken.delete_many(where=keys_where)
-            deleted_agent: Final = await tx.litellm_agentstable.delete(where=where)
+            deleted_agent: Final = await tx.litellm_agentstable.delete(where=where, include=AGENT_INCLUDE)
             if deleted_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
+            await record_agent_version(version_transaction(tx), deleted_agent, None, deleted_by)
         await _evict_cached_bindings(existing.identity)
         return deleted_agent.model_dump()
 
@@ -817,8 +899,8 @@ class AgentRegistry:
         Returns:
             The patched agent
         """
-        existing_record: Final = await agents_table(prisma_client).find_unique(
-            where={"agent_id": agent_id}, include={"identity": True}
+        existing_record: Final = await agents_table(prisma_client, use_writer=True).find_unique(
+            where={"agent_id": agent_id}, include=AGENT_INCLUDE
         )
         if existing_record is None:
             raise Exception(f"Agent with ID {agent_id} not found")
@@ -864,15 +946,18 @@ class AgentRegistry:
                 update_data["object_permission"] = permission_write
             # Patch agent in DB
             previous: Final = AgentResponse.model_validate(existing_record.model_dump())
-            patched_agent: Final = await agents_table(prisma_client).update(
-                where={"agent_id": agent_id},
-                data={
-                    **update_data,
-                    **await _managed_fields(agent, previous, updated_by, prisma_client),
-                    "updated_by": updated_by,
-                    "updated_at": datetime.now(timezone.utc),
-                },
-                include={"object_permission": True, "identity": True},
+            patch_data: Final = {
+                **update_data,
+                **await _managed_fields(agent, previous, updated_by, prisma_client),
+                "updated_by": updated_by,
+                "updated_at": datetime.now(timezone.utc),
+                "version": {"increment": 1},
+            }
+            patched_agent: Final = await _write_agent(
+                prisma_client,
+                lambda table: table.update(where={"agent_id": agent_id}, data=patch_data, include=AGENT_INCLUDE),
+                before=existing_record,
+                by=updated_by,
             )
             if patched_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
@@ -908,8 +993,8 @@ class AgentRegistry:
         # existing row is read up front to restore any sensitive key the
         # caller echoed back redacted (or omitted) rather than persisting
         # the marker -- or nothing -- over the real stored credential.
-        existing_row: Final = await agents_table(prisma_client).find_unique(
-            where={"agent_id": agent_id}, include={"identity": True}
+        existing_row: Final = await agents_table(prisma_client, use_writer=True).find_unique(
+            where={"agent_id": agent_id}, include=AGENT_INCLUDE
         )
         try:
             agent_name: Final = agent.get("agent_name")
@@ -969,19 +1054,16 @@ class AgentRegistry:
                 update_data["object_permission"] = permission_write
 
             previous: Final = AgentResponse.model_validate(existing_row.model_dump()) if existing_row else None
-            # Update agent in DB
-            updated_agent: Final = await agents_table(prisma_client).update(
-                where={"agent_id": agent_id},
-                data={
-                    **update_data,
-                    **await _managed_fields(
-                        agent,
-                        previous,
-                        updated_by,
-                        prisma_client,
-                    ),
-                },
-                include={"object_permission": True, "identity": True},
+            replace_data: Final = {
+                **update_data,
+                **await _managed_fields(agent, previous, updated_by, prisma_client),
+                "version": {"increment": 1},
+            }
+            updated_agent: Final = await _write_agent(
+                prisma_client,
+                lambda table: table.update(where={"agent_id": agent_id}, data=replace_data, include=AGENT_INCLUDE),
+                before=existing_row,
+                by=updated_by,
             )
 
             if updated_agent is None:

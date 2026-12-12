@@ -1,5 +1,6 @@
 import json
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -169,7 +170,8 @@ class _AgentPersistence:
     async def update(self, *, data: Mapping[str, object], **kwargs: object) -> LiteLLM_AgentsTable:
         from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row
 
-        self.row = _stored_agent_row({**self.row.model_dump(), **data})
+        assert data["version"] == {"increment": 1}
+        self.row = _stored_agent_row({**self.row.model_dump(), **data, "version": self.row.version + 1})
         return self.row
 
 
@@ -195,8 +197,14 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
     database: Final = SimpleNamespace(
         litellm_agentstable=table,
         litellm_verificationtoken=SimpleNamespace(find_many=AsyncMock(return_value=[])),
+        litellm_resourceversion=SimpleNamespace(create=AsyncMock(), create_many=AsyncMock()),
     )
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+
+    @asynccontextmanager
+    async def transaction() -> AsyncGenerator[SimpleNamespace, None]:
+        yield database
+
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database, tx=transaction))
     monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", AgentRegistry())
 
     response: Final = client.request(

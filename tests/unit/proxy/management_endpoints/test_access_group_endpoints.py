@@ -20,7 +20,7 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     UserAPIKeyAuth,
 )
-from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+from litellm.proxy.agent_endpoints.agent_registry import AGENT_INCLUDE, global_agent_registry
 from litellm.proxy.proxy_server import app
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
@@ -171,6 +171,7 @@ def client_and_mocks(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ClientAndMock
             litellm_teamtable=mock_team_table,
             litellm_verificationtoken=mock_key_table,
             litellm_agentstable=mock_agents_table,
+            litellm_resourceversion=types.SimpleNamespace(create=AsyncMock(), create_many=AsyncMock()),
         )
         yield tx
 
@@ -734,7 +735,7 @@ def test_delete_access_group_cleans_up_teams_and_keys(client_and_mocks):
     mock_access_group_table.delete.assert_awaited_once_with(where={"access_group_id": "ag-to-delete"})
 
 
-def test_delete_access_group_detaches_group_from_agents(client_and_mocks):
+def test_delete_access_group_detaches_group_from_agents(client_and_mocks: _ClientAndMocks) -> None:
     """Delete strips the group from every agent that had it attached, so agents are not left
     pointing at a group that no longer exists (which would deny them every model, server and agent)."""
     client, mock_prisma, mock_access_group_table, _mock_cache, _mock_proxy_logging = client_and_mocks
@@ -762,7 +763,8 @@ def test_delete_access_group_detaches_group_from_agents(client_and_mocks):
 
         mock_agents_table.update.assert_awaited_once_with(
             where={"agent_id": "agent-1"},
-            data={"access_group_ids": ("ag-keep",)},
+            data={"access_group_ids": ("ag-keep",), "version": {"increment": 1}},
+            include=AGENT_INCLUDE,
         )
         mock_access_group_table.delete.assert_awaited_once_with(where={"access_group_id": "ag-to-delete"})
         registered = global_agent_registry.get_agent_by_id("agent-1")
@@ -772,7 +774,7 @@ def test_delete_access_group_detaches_group_from_agents(client_and_mocks):
         global_agent_registry.deregister_agent("detach-test-agent")
 
 
-def test_delete_access_group_without_attached_agents_leaves_agents_untouched(client_and_mocks):
+def test_delete_access_group_without_attached_agents_leaves_agents_untouched(client_and_mocks: _ClientAndMocks) -> None:
     client, mock_prisma, mock_access_group_table, _mock_cache, _mock_proxy_logging = client_and_mocks
     mock_agents_table = mock_prisma.db.litellm_agentstable
 
@@ -783,7 +785,9 @@ def test_delete_access_group_without_attached_agents_leaves_agents_untouched(cli
     resp = client.delete("/v1/access_group/ag-to-delete")
     assert resp.status_code == 204
 
-    mock_agents_table.find_many.assert_awaited_once_with(where={"access_group_ids": {"hasSome": ("ag-to-delete",)}})
+    mock_agents_table.find_many.assert_awaited_once_with(
+        where={"access_group_ids": {"hasSome": ("ag-to-delete",)}}, include=AGENT_INCLUDE
+    )
     mock_agents_table.update.assert_not_awaited()
 
 

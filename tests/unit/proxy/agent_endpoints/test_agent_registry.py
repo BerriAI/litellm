@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -13,6 +13,7 @@ from prisma.models import LiteLLM_AgentsTable
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.proxy.agent_endpoints.agent_registry import (
+    AGENT_INCLUDE,
     AgentRegistry,
     GrantMigrationResult,
     _restore_redacted_litellm_params,
@@ -24,6 +25,15 @@ from litellm.types.agents import AgentCard, AgentConfig, PatchAgentRequest
 # fixtures) -- never a real key shape, and must never appear in any response.
 SENTINEL_AWS_ACCESS_KEY_ID: Final = "AKIATESTSENTINEL0000"
 SENTINEL_AWS_SECRET_ACCESS_KEY: Final = "test-sentinel-do-not-use-secret-value"
+
+
+def _prisma_client() -> MagicMock:
+    client: Final = MagicMock()
+    client.writer_db = client.db
+    client.tx.return_value.__aenter__.return_value = client.db
+    client.db.litellm_resourceversion = SimpleNamespace(create=AsyncMock(), create_many=AsyncMock())
+    client.db.query_raw = AsyncMock(return_value=[])
+    return client
 
 
 def _sample_agent_card_params() -> dict:
@@ -41,16 +51,17 @@ def _sample_agent_card_params() -> dict:
 
 
 @pytest.mark.asyncio
-async def test_update_agent_in_db_clears_static_headers_and_extra_headers_when_omitted():
+async def test_update_agent_in_db_clears_static_headers_and_extra_headers_when_omitted() -> None:
     """
     PUT (full-replace) should clear static_headers and extra_headers when omitted.
     Previously, omitting these fields left stale DB values intact.
     """
     registry = AgentRegistry()
-    mock_prisma = MagicMock()
+    mock_prisma: Final = _prisma_client()
 
     # Simulate existing agent that had headers set
     updated_agent = MagicMock()
+    updated_agent.version = 0
     updated_agent.model_dump.return_value = {
         "agent_id": "agent-123",
         "agent_name": "Updated Agent",
@@ -92,12 +103,13 @@ async def test_update_agent_in_db_clears_static_headers_and_extra_headers_when_o
 
 
 @pytest.mark.asyncio
-async def test_update_agent_in_db_preserves_explicit_static_headers_and_extra_headers():
+async def test_update_agent_in_db_preserves_explicit_static_headers_and_extra_headers() -> None:
     """PUT with explicit values should still work correctly."""
     registry = AgentRegistry()
-    mock_prisma = MagicMock()
+    mock_prisma: Final = _prisma_client()
 
     updated_agent = MagicMock()
+    updated_agent.version = 0
     updated_agent.model_dump.return_value = {
         "agent_id": "agent-123",
         "agent_name": "Updated Agent",
@@ -518,11 +530,11 @@ async def test_migrate_legacy_grant_ids_no_ops_without_config_agents():
 
 
 @pytest.mark.asyncio
-async def test_update_agent_in_db_raises_when_row_deleted_mid_update():
+async def test_update_agent_in_db_raises_when_row_deleted_mid_update() -> None:
     """Prisma's update returns None when the row vanished between read and write. Without a
     guard the code dereferences None and reports an opaque AttributeError instead of the id."""
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(SimpleNamespace(litellm_params={}, object_permission_id=None))
     )
@@ -544,10 +556,10 @@ async def test_update_agent_in_db_raises_when_row_deleted_mid_update():
 
 
 @pytest.mark.asyncio
-async def test_patch_agent_in_db_raises_when_row_deleted_mid_update():
+async def test_patch_agent_in_db_raises_when_row_deleted_mid_update() -> None:
     """Same race on PATCH: the existing row is read, then deleted before the update lands."""
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
             {"agent_id": "agent-123", "agent_name": "Old Agent", "object_permission_id": None}
@@ -569,11 +581,11 @@ async def test_patch_agent_in_db_raises_when_row_deleted_mid_update():
 @pytest.mark.asyncio
 async def test_delete_agent_from_db_raises_when_row_already_gone() -> None:
     registry: Final = AgentRegistry()
-    database: Final = MagicMock()
-    tx: Final = database.tx.return_value.__aenter__.return_value
+    database: Final = _prisma_client()
+    tx: Final = database.db
     tx.litellm_agentstable.find_unique = AsyncMock(return_value=None)
     with pytest.raises(ValueError, match="Agent not found, passed agent_id=agent-123"):
-        await registry.delete_agent_from_db(agent_id="agent-123", prisma_client=database)
+        await registry.delete_agent_from_db(agent_id="agent-123", prisma_client=database, deleted_by="admin")
     tx.litellm_verificationtoken.delete_many.assert_not_called()
 
 
@@ -581,16 +593,17 @@ async def test_delete_agent_from_db_raises_when_row_already_gone() -> None:
 @pytest.mark.parametrize("managed", [True, False])
 async def test_agent_deletion_revokes_managed_keys_and_keeps_identity_history(managed: bool) -> None:
     registry: Final = AgentRegistry()
-    database: Final = MagicMock()
-    tx: Final = database.tx.return_value.__aenter__.return_value
+    database: Final = _prisma_client()
+    tx: Final = database.db
     row: Final = _stored_agent_row({"agent_id": "agent-123", "identity_managed": managed})
     tx.litellm_agentstable.find_unique = AsyncMock(return_value=row)
     tx.litellm_agentstable.delete = AsyncMock(return_value=row)
     tx.litellm_verificationtoken.delete_many = AsyncMock(return_value=2)
     tx.litellm_retiredagent.upsert = AsyncMock()
-    result: Final = await registry.delete_agent_from_db("agent-123", database)
+    result: Final = await registry.delete_agent_from_db("agent-123", database, deleted_by="admin")
     assert result["agent_id"] == "agent-123"
-    tx.litellm_agentstable.delete.assert_awaited_once_with(where={"agent_id": "agent-123"})
+    tx.litellm_agentstable.delete.assert_awaited_once_with(where={"agent_id": "agent-123"}, include=AGENT_INCLUDE)
+    tx.litellm_resourceversion.create.assert_awaited_once()
     if managed:
         tx.litellm_retiredagent.upsert.assert_awaited_once_with(
             where={"original_agent_id": "agent-123"},
@@ -782,13 +795,14 @@ def test_redact_sensitive_agent_litellm_params_does_not_reinterpret_plain_string
 
 
 @pytest.mark.asyncio
-async def test_add_agent_to_db_drops_a_sentinel_value_instead_of_storing_the_placeholder():
+async def test_add_agent_to_db_drops_a_sentinel_value_instead_of_storing_the_placeholder() -> None:
     """A create has nothing stored to restore behind a redaction marker, so a
     sensitive key submitted as the literal marker is dropped rather than
     persisted as the placeholder string itself."""
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     created_agent = MagicMock()
+    created_agent.version = 0
     created_agent.model_dump.return_value = {
         "agent_id": "agent-123",
         "agent_name": "Test Agent",
@@ -819,12 +833,12 @@ async def test_add_agent_to_db_drops_a_sentinel_value_instead_of_storing_the_pla
 
 
 @pytest.mark.asyncio
-async def test_update_agent_in_db_preserves_secret_when_echoed_back_redacted():
+async def test_update_agent_in_db_preserves_secret_when_echoed_back_redacted() -> None:
     """PUT round-trips the GET response, which shows the secret redacted. Saving
     an unrelated field change must not overwrite the real stored credential
     with the redaction marker."""
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
 
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
@@ -839,6 +853,7 @@ async def test_update_agent_in_db_preserves_secret_when_echoed_back_redacted():
         )
     )
     updated_agent = MagicMock()
+    updated_agent.version = 0
     updated_agent.model_dump.return_value = {
         "agent_id": "agent-123",
         "agent_name": "Renamed Agent",
@@ -874,11 +889,11 @@ async def test_update_agent_in_db_preserves_secret_when_echoed_back_redacted():
 
 
 @pytest.mark.asyncio
-async def test_update_agent_in_db_preserves_secret_when_key_omitted_entirely():
+async def test_update_agent_in_db_preserves_secret_when_key_omitted_entirely() -> None:
     """Omitting the sensitive key altogether must fall back to the stored
     value too, not just an explicit redaction-marker round-trip."""
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
 
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
@@ -889,6 +904,7 @@ async def test_update_agent_in_db_preserves_secret_when_key_omitted_entirely():
         )
     )
     updated_agent = MagicMock()
+    updated_agent.version = 0
     updated_agent.model_dump.return_value = {
         "agent_id": "agent-123",
         "agent_name": "Test Agent",
@@ -916,12 +932,12 @@ async def test_update_agent_in_db_preserves_secret_when_key_omitted_entirely():
 
 
 @pytest.mark.asyncio
-async def test_update_agent_in_db_preserves_secret_nested_under_a_non_sensitive_key():
+async def test_update_agent_in_db_preserves_secret_nested_under_a_non_sensitive_key() -> None:
     """A secret nested inside a dict held by a non-sensitively-named key
     (e.g. a per-provider sub-config) must also survive an echoed-back
     redaction marker, not just top-level secret keys."""
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
 
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
@@ -937,6 +953,7 @@ async def test_update_agent_in_db_preserves_secret_nested_under_a_non_sensitive_
         )
     )
     updated_agent = MagicMock()
+    updated_agent.version = 0
     updated_agent.model_dump.return_value = {
         "agent_id": "agent-123",
         "agent_name": "Test Agent",
@@ -972,11 +989,11 @@ async def test_update_agent_in_db_preserves_secret_nested_under_a_non_sensitive_
 
 
 @pytest.mark.asyncio
-async def test_update_agent_in_db_clears_secret_on_explicit_empty_value():
+async def test_update_agent_in_db_clears_secret_on_explicit_empty_value() -> None:
     """An explicit empty string is a deliberate clear, distinct from an omitted
     key or the redaction marker, and must actually clear the stored secret."""
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
 
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
@@ -987,6 +1004,7 @@ async def test_update_agent_in_db_clears_secret_on_explicit_empty_value():
         )
     )
     updated_agent = MagicMock()
+    updated_agent.version = 0
     updated_agent.model_dump.return_value = {
         "agent_id": "agent-123",
         "agent_name": "Test Agent",
@@ -1014,11 +1032,11 @@ async def test_update_agent_in_db_clears_secret_on_explicit_empty_value():
 
 
 @pytest.mark.asyncio
-async def test_patch_agent_in_db_preserves_secret_when_litellm_params_omitted():
+async def test_patch_agent_in_db_preserves_secret_when_litellm_params_omitted() -> None:
     """A PATCH that only renames the agent must not touch (let alone drop) the
     stored litellm_params secret."""
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
 
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
@@ -1031,6 +1049,7 @@ async def test_patch_agent_in_db_preserves_secret_when_litellm_params_omitted():
         )
     )
     patched_agent = MagicMock()
+    patched_agent.version = 0
     patched_agent.model_dump.return_value = {
         "agent_id": "agent-123",
         "agent_name": "New Name",
@@ -1054,12 +1073,12 @@ async def test_patch_agent_in_db_preserves_secret_when_litellm_params_omitted():
 
 
 @pytest.mark.asyncio
-async def test_patch_agent_in_db_preserves_secret_when_echoed_back_redacted():
+async def test_patch_agent_in_db_preserves_secret_when_echoed_back_redacted() -> None:
     """A PATCH that includes litellm_params (e.g. to flip an unrelated flag)
     with the secret round-tripped as the redaction marker must not clobber
     the stored credential."""
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
 
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
@@ -1075,6 +1094,7 @@ async def test_patch_agent_in_db_preserves_secret_when_echoed_back_redacted():
         )
     )
     patched_agent = MagicMock()
+    patched_agent.version = 0
     patched_agent.model_dump.return_value = {
         "agent_id": "agent-123",
         "agent_name": "Test Agent",
@@ -1107,7 +1127,7 @@ async def test_patch_agent_in_db_preserves_secret_when_echoed_back_redacted():
 @pytest.mark.parametrize("operation", ["patch", "put"])
 async def test_runtime_update_drops_legacy_identity_and_keeps_agent_id(operation: str) -> None:
     registry: Final = AgentRegistry()
-    prisma: Final = MagicMock()
+    prisma: Final = _prisma_client()
     identity: Final = {
         "provider": "microsoft_entra",
         "tenant_id": "11111111-1111-4111-8111-111111111111",
@@ -1122,6 +1142,7 @@ async def test_runtime_update_drops_legacy_identity_and_keeps_agent_id(operation
     prisma.db.litellm_agentstable.find_unique = AsyncMock(return_value=_stored_agent_row(existing))
     saved: Final = MagicMock()
     saved.object_permission = None
+    saved.version = 0
     saved.model_dump.return_value = {
         "agent_id": "unchanged-id",
         "agent_name": "Renamed agent",
@@ -1147,6 +1168,7 @@ async def test_runtime_update_drops_legacy_identity_and_keeps_agent_id(operation
 
 def _agent_row_mock(access_group_ids: list[str]) -> MagicMock:
     row: Final = MagicMock()
+    row.version = 0
     row.model_dump.return_value = {
         "agent_id": "agent-123",
         "agent_name": "Test Agent",
@@ -1160,9 +1182,9 @@ def _agent_row_mock(access_group_ids: list[str]) -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_add_agent_to_db_persists_deduplicated_access_group_ids():
+async def test_add_agent_to_db_persists_deduplicated_access_group_ids() -> None:
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_create = AsyncMock(return_value=_agent_row_mock(["ag-1", "ag-2"]))
     mock_prisma.db.litellm_agentstable.create = mock_create
 
@@ -1181,9 +1203,9 @@ async def test_add_agent_to_db_persists_deduplicated_access_group_ids():
 
 
 @pytest.mark.asyncio
-async def test_add_agent_to_db_without_access_group_ids_leaves_column_to_its_default():
+async def test_add_agent_to_db_without_access_group_ids_leaves_column_to_its_default() -> None:
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_create = AsyncMock(return_value=_agent_row_mock([]))
     mock_prisma.db.litellm_agentstable.create = mock_create
 
@@ -1206,10 +1228,10 @@ async def test_add_agent_to_db_without_access_group_ids_leaves_column_to_its_def
     ],
 )
 async def test_patch_agent_in_db_replaces_access_group_ids_when_provided(
-    patch_body: PatchAgentRequest, expected: list[str]
-):
+    patch_body: PatchAgentRequest, expected: Sequence[str]
+) -> None:
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
             {
@@ -1232,9 +1254,9 @@ async def test_patch_agent_in_db_replaces_access_group_ids_when_provided(
 
 
 @pytest.mark.asyncio
-async def test_patch_agent_in_db_keeps_access_group_ids_when_omitted():
+async def test_patch_agent_in_db_keeps_access_group_ids_when_omitted() -> None:
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
             {
@@ -1261,10 +1283,12 @@ async def test_patch_agent_in_db_keeps_access_group_ids_when_omitted():
     ("body_access_group_ids", "expected"),
     [(["ag-9", "ag-9"], ["ag-9"]), (None, []), ("omitted", [])],
 )
-async def test_update_agent_in_db_always_writes_access_group_ids(body_access_group_ids, expected: list[str]):
+async def test_update_agent_in_db_always_writes_access_group_ids(
+    body_access_group_ids: Sequence[str] | None, expected: Sequence[str]
+) -> None:
     """PUT is a full replacement: omitting the field clears any previously attached groups."""
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
             SimpleNamespace(litellm_params={}, object_permission_id=None, access_group_ids=["ag-1"])
@@ -1327,9 +1351,9 @@ _KILL_SWITCH: Final = {
 
 
 @pytest.mark.asyncio
-async def test_add_agent_to_db_stores_kill_switch_json_and_a_json_null_when_unset():
+async def test_add_agent_to_db_stores_kill_switch_json_and_a_json_null_when_unset() -> None:
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_create = AsyncMock(return_value=_agent_row_mock([]))
     mock_prisma.db.litellm_agentstable.create = mock_create
 
@@ -1353,9 +1377,9 @@ async def test_add_agent_to_db_stores_kill_switch_json_and_a_json_null_when_unse
 
 
 @pytest.mark.asyncio
-async def test_add_agent_to_db_rejects_a_kill_switch_with_a_non_http_url():
+async def test_add_agent_to_db_rejects_a_kill_switch_with_a_non_http_url() -> None:
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_prisma.db.litellm_agentstable.create = AsyncMock(return_value=_agent_row_mock([]))
 
     with pytest.raises(Exception, match="absolute http"):
@@ -1372,9 +1396,9 @@ async def test_add_agent_to_db_rejects_a_kill_switch_with_a_non_http_url():
 
 
 @pytest.mark.asyncio
-async def test_patch_agent_in_db_keeps_kill_switch_when_omitted_and_clears_it_on_null():
+async def test_patch_agent_in_db_keeps_kill_switch_when_omitted_and_clears_it_on_null() -> None:
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
             {
@@ -1403,9 +1427,9 @@ async def test_patch_agent_in_db_keeps_kill_switch_when_omitted_and_clears_it_on
 
 
 @pytest.mark.asyncio
-async def test_patch_agent_in_db_restores_the_stored_kill_switch_secret_behind_the_marker():
+async def test_patch_agent_in_db_restores_the_stored_kill_switch_secret_behind_the_marker() -> None:
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
             {
@@ -1440,9 +1464,9 @@ async def test_patch_agent_in_db_restores_the_stored_kill_switch_secret_behind_t
 
 
 @pytest.mark.asyncio
-async def test_update_agent_in_db_clears_kill_switch_when_omitted_and_restores_secret_when_echoed():
+async def test_update_agent_in_db_clears_kill_switch_when_omitted_and_restores_secret_when_echoed() -> None:
     registry: Final = AgentRegistry()
-    mock_prisma: Final = MagicMock()
+    mock_prisma: Final = _prisma_client()
     mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(
         return_value=_stored_agent_row(
             SimpleNamespace(litellm_params={}, object_permission_id=None, kill_switch=json.dumps(_KILL_SWITCH))
@@ -1512,7 +1536,7 @@ async def test_agent_listing_preserves_stored_identity_bindings(bound: bool) -> 
         created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
         updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
-    client: Final = MagicMock()
+    client: Final = _prisma_client()
     client.db.litellm_agentstable.find_many = AsyncMock(return_value=[row])
     listed: Final = await AgentRegistry.get_all_agents_from_db(client)
     response: Final = AgentResponse.model_validate(listed[0])
@@ -1534,7 +1558,7 @@ async def test_agent_permissions_are_written_atomically_with_the_registration(op
     from litellm.proxy._types import LiteLLM_ObjectPermissionTable
 
     registry: Final = AgentRegistry()
-    client: Final = MagicMock()
+    client: Final = _prisma_client()
     existing: Final = _stored_agent_row({"agent_id": "agent-123", "object_permission_id": "permissions"})
     client.db.litellm_agentstable.find_unique = AsyncMock(return_value=existing)
     client.db.litellm_agentstable.create = AsyncMock(return_value=existing)
@@ -1572,7 +1596,7 @@ async def test_invalid_identity_fails_before_registration_is_written(operation: 
     from fastapi import HTTPException
 
     registry: Final = AgentRegistry()
-    client: Final = MagicMock()
+    client: Final = _prisma_client()
     client.db.litellm_agentstable.create = AsyncMock()
     client.db.litellm_agentstable.update = AsyncMock()
     client.db.litellm_agentstable.find_unique = AsyncMock(return_value=_stored_agent_row({"agent_id": "agent-123"}))
@@ -1598,7 +1622,7 @@ async def test_duplicate_agent_binding_returns_conflict_for_every_write(operatio
     from prisma.errors import UniqueViolationError
 
     registry: Final = AgentRegistry()
-    client: Final = MagicMock()
+    client: Final = _prisma_client()
     client.db.litellm_agentstable.find_unique = AsyncMock(return_value=_stored_agent_row({"agent_id": "agent-123"}))
     failure: Final = UniqueViolationError(
         {
@@ -1632,7 +1656,7 @@ async def test_retired_application_cannot_transfer_to_another_agent(operation: s
     from fastapi import HTTPException
 
     registry: Final = AgentRegistry()
-    client: Final = MagicMock()
+    client: Final = _prisma_client()
     row: Final = _stored_agent_row({"agent_id": "agent-123"})
     client.db.litellm_agentstable.find_unique = AsyncMock(return_value=row)
     client.db.litellm_agentstable.create = AsyncMock(return_value=row)
@@ -1667,7 +1691,7 @@ async def test_retired_application_cannot_transfer_to_another_agent(operation: s
 @pytest.mark.parametrize("prior_owner", [False, True])
 async def test_application_registration_preserves_its_existing_owner(operation: str, prior_owner: bool) -> None:
     registry: Final = AgentRegistry()
-    client: Final = MagicMock()
+    client: Final = _prisma_client()
     row: Final = _stored_agent_row({"agent_id": "agent-123"})
     client.db.litellm_agentstable.find_unique = AsyncMock(return_value=row)
     client.db.litellm_agentstable.create = AsyncMock(return_value=row)
@@ -1755,7 +1779,7 @@ async def test_every_binding_write_forgets_the_cached_old_and_new_bindings_on_ea
             worker.set_cache(AuthObject.agent_identity(provider, "tenant", bound_client), "agent-123")
         worker.set_cache(unrelated, "unrelated-agent")
     registry: Final = AgentRegistry()
-    client: Final = MagicMock()
+    client: Final = _prisma_client()
     client.db.litellm_agentstable.find_unique = AsyncMock(return_value=_bound_row("old-client", provider))
     client.db.litellm_agentstable.create = AsyncMock(return_value=_bound_row("new-client", provider))
     client.db.litellm_agentstable.update = AsyncMock(return_value=_bound_row("new-client", provider))
@@ -1770,7 +1794,7 @@ async def test_every_binding_write_forgets_the_cached_old_and_new_bindings_on_ea
     if operation == "create":
         await registry.add_agent_to_db(incoming, client, created_by="admin")
     elif operation == "delete":
-        await registry.delete_agent_from_db("agent-123", client)
+        await registry.delete_agent_from_db("agent-123", client, deleted_by="admin")
     elif operation == "patch":
         await registry.patch_agent_in_db("agent-123", patch, client, updated_by="admin")
     else:
@@ -1809,17 +1833,19 @@ async def test_deleting_an_agent_bound_by_a_newer_release_returns_the_row_and_fo
     key: Final = AuthObject.agent_identity("identity_provider_from_a_newer_release", "tenant", "newer-client")
     await cache.async_set_cache(key=key, value="agent-123")
     row: Final = _bound_row("newer-client", provider="identity_provider_from_a_newer_release")
-    client: Final = MagicMock()
+    client: Final = _prisma_client()
     tx: Final = client.tx.return_value.__aenter__.return_value
     tx.litellm_agentstable.find_unique = AsyncMock(return_value=row)
     tx.litellm_agentstable.delete = AsyncMock(return_value=row)
     tx.litellm_verificationtoken.delete_many = AsyncMock(return_value=0)
     tx.litellm_retiredagent.upsert = AsyncMock()
 
-    deleted: Final = await AgentRegistry().delete_agent_from_db("agent-123", client)
+    deleted: Final = await AgentRegistry().delete_agent_from_db("agent-123", client, deleted_by="admin")
 
     assert deleted["agent_id"] == "agent-123"
     assert await cache.async_get_cache(key=key) is None
+    tx.litellm_resourceversion.create.assert_not_awaited()
+    tx.litellm_resourceversion.create_many.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1838,7 +1864,7 @@ async def test_a_duplicate_okta_registration_names_okta_in_the_conflict(monkeypa
     monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(issuers=[issuer]))
 
     registry: Final = AgentRegistry()
-    client: Final = MagicMock()
+    client: Final = _prisma_client()
     client.writer_db.litellm_retiredagentidentity.find_unique = AsyncMock(return_value=None)
     client.db.litellm_agentstable.create = AsyncMock(
         side_effect=UniqueViolationError(
@@ -1868,7 +1894,7 @@ def okta_binding_write(monkeypatch: pytest.MonkeyPatch) -> tuple[MagicMock, Agen
         issuer="https://acme.okta.example/oauth2/aus1", audience="api", agent_identity_provider="okta", okta_org="acme"
     )
     monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(issuers=[issuer]))
-    client: Final = MagicMock()
+    client: Final = _prisma_client()
     row: Final = _bound_row("0oa1", "okta")
     client.db.litellm_agentstable.find_unique = AsyncMock(return_value=row)
     client.db.litellm_agentstable.update = AsyncMock(return_value=row)
@@ -1948,3 +1974,54 @@ def test_registration_conflict_labels_dict_okta_identity_as_okta() -> None:
     )
     assert err.status_code == 409
     assert err.detail == "Agent name or Okta application is already registered"
+
+
+@pytest.mark.asyncio
+async def test_each_writer_raises_the_version_and_records_it_in_its_transaction() -> None:
+    client: Final = _prisma_client()
+    table: Final = client.db.litellm_agentstable
+    versions: Final = client.db.litellm_resourceversion
+    registry: Final = AgentRegistry()
+
+    table.create = AsyncMock(return_value=_stored_agent_row({"version": 1}))
+    await registry.add_agent_to_db({"agent_name": "Test Agent", "agent_card_params": {}}, client, created_by="ana")
+    assert table.create.await_args is not None
+    created: Final = (table.create.await_args.kwargs["data"]["version"], versions.create.await_args.kwargs["data"])
+
+    table.find_unique = AsyncMock(return_value=_stored_agent_row({"version": 3}))
+    table.update = AsyncMock(return_value=_stored_agent_row({"version": 4, "tpm_limit": 7}))
+    await registry.patch_agent_in_db("agent-123", {"tpm_limit": 7}, client, updated_by="ben")
+    assert table.update.await_args is not None
+    patched: Final = (table.update.await_args.kwargs["data"]["version"], versions.create.await_args.kwargs["data"])
+
+    table.delete = AsyncMock(return_value=_stored_agent_row({"version": 5}))
+    await registry.delete_agent_from_db("agent-123", client, deleted_by="cy")
+    deleted: Final = versions.create.await_args.kwargs["data"]
+
+    assert (created[0], created[1]["version"], created[1]["created_by"]) == (1, 1, "ana")
+    assert (patched[0], patched[1]["version"], patched[1]["made_from"]) == ({"increment": 1}, 4, 3)
+    assert (deleted["version"], deleted["created_by"], "config" in deleted) == (6, "cy", False)
+    versions.create_many.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["patch", "put"])
+async def test_a_write_versions_the_row_on_the_writer_not_a_lagging_replica(operation: str) -> None:
+    client: Final = _prisma_client()
+    writer: Final = client.writer_db
+    writer.litellm_agentstable.find_unique = AsyncMock(return_value=_stored_agent_row({"version": 3}))
+    writer.litellm_agentstable.update = AsyncMock(return_value=_stored_agent_row({"version": 4, "tpm_limit": 7}))
+    client.db = MagicMock()
+    client.db.litellm_agentstable.find_unique = AsyncMock(return_value=_stored_agent_row({"version": 0}))
+    registry: Final = AgentRegistry()
+    update: Final = registry.patch_agent_in_db if operation == "patch" else registry.update_agent_in_db
+
+    await update(
+        agent_id="agent-123",
+        agent={"agent_name": "Test Agent", "agent_card_params": {}, "tpm_limit": 7},
+        prisma_client=client,
+        updated_by="ben",
+    )
+
+    assert writer.litellm_resourceversion.create.await_args.kwargs["data"]["made_from"] == 3
+    writer.litellm_resourceversion.create_many.assert_not_awaited()
