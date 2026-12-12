@@ -13796,7 +13796,7 @@ async def test_reject_clientside_metadata_tags_refuses_a_websocket_pass_through_
         user_api_key_dict=UserAPIKeyAuth(),
     )
 
-    websocket.accept.assert_not_awaited()
+    websocket.accept.assert_awaited_once()
     websocket.close.assert_awaited_once_with(code=1008, reason="Client-side tags header not allowed")
 
 

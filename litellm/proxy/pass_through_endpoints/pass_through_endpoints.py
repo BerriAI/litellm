@@ -3688,6 +3688,8 @@ async def websocket_passthrough_request(
             "WebSocket passthrough (%s): refused, client-side tags header with reject_clientside_metadata_tags on",
             endpoint,
         )
+        if accept_websocket:
+            await websocket.accept()  # a close before accept is an HTTP 403 that drops the code and reason
         await websocket.close(code=CloseCode.POLICY_VIOLATION, reason="Client-side tags header not allowed")
         return
 
