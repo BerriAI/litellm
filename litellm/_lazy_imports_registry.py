@@ -2699,6 +2699,34 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "ExtractionCallParams": ("litellm.types.extraction", "ExtractionCallParams"),
             }
         ),
+        "litellm.llms.anthropic.common_utils": MappingProxyType(
+            {
+                **_from("litellm.litellm_core_utils.claude_targets", "is_claude_model_target", "is_claude_tool_target"),
+                **_from(
+                    "litellm.litellm_core_utils.anthropic_oauth_forwarding",
+                    "ANTHROPIC_OAUTH_FORWARD_PROVIDERS",
+                    "resolve_used_client_oauth_token",
+                ),
+            }
+        ),
+        "litellm.integrations.anthropic_cache_control_hook": MappingProxyType(
+            _from(
+                "litellm.llms.anthropic.common_utils",
+                "is_claude_code_one_shot_subagent_request",
+                "supports_anthropic_cache_control",
+                "tool_call_is_rebuilt_as_server_tool_use",
+            )
+        ),
+        "litellm.llms.custom_httpx.http_handler": MappingProxyType(
+            {
+                **_from("aiohttp", "ClientSession", "DummyCookieJar", "TCPConnector"),
+                **_from("litellm.llms.custom_httpx.aiohttp_pool_diagnostics", "build_pool_wait_trace_config"),
+                "_AIOHTTP_SUPPORTS_SOCKET_FACTORY": (
+                    "litellm.llms.custom_httpx.aiohttp_sessions",
+                    "SUPPORTS_SOCKET_FACTORY",
+                ),
+            }
+        ),
         "litellm.assistants.utils": _OPENAI_ASSISTANTS_SDK_TYPES,
         "litellm.assistants.main": _OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
         "litellm.llms.openai.openai": _OPENAI_ASSISTANTS_SDK_TYPES_WITH_DELETED,
@@ -2754,5 +2782,21 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "_OIDC_SECRET_REFERENCE_PREFIX": ("litellm.types.utils", "OIDC_SECRET_REFERENCE_PREFIX"),
             }
         ),
+    }
+)
+
+# Modules that re-export another module's names with `from module import *`, which copies none of that module's lazy
+# names, so `from litellm.files.main import CustomPricingLiteLLMParams` is resolved through the module it came from
+LAZY_STAR_IMPORTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
+    {
+        "litellm.assistants.main": ("litellm.types.llms.openai", "litellm.types.router"),
+        "litellm.assistants.utils": ("litellm.types.llms.openai",),
+        "litellm.files.main": ("litellm.types.router",),
+        "litellm.fine_tuning.main": ("litellm.types.router",),
+        "litellm.rerank_api.main": ("litellm.types.router",),
+        "litellm.llms.azure.files.handler": ("litellm.types.llms.openai",),
+        "litellm.llms.azure.responses.transformation": ("litellm.types.llms.openai",),
+        "litellm.llms.openai.openai": ("litellm.types.llms.openai",),
+        "litellm.llms.openai.responses.transformation": ("litellm.types.llms.openai",),
     }
 )

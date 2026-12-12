@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import importlib
+import importlib.resources
+import importlib.util
 import json
 import os
+import pkgutil
 import sys
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterator, Sequence
+from importlib.abc import Loader, MetaPathFinder
+from importlib.machinery import BuiltinImporter, FrozenImporter, ModuleSpec, PathFinder
 from pathlib import Path
+from types import ModuleType
 from typing import Final
+
+from typing_extensions import override
 
 import pytest
 
@@ -26,8 +36,9 @@ def package_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pat
     (root / "about.py").write_text("__version__ = '1.2.3'\n")
     (root / "bound.py").write_text("from . import setting\nbound_setting = setting\n")
     (root / "__init__.py").write_text(
-        "import builtins\n"
+        "import builtins, time\n"
         "builtins.deferred_fixture_runs = getattr(builtins, 'deferred_fixture_runs', 0) + 1\n"
+        "time.sleep(getattr(builtins, 'deferred_fixture_init_seconds', 0))\n"
         "from .light import Light\n"
         "from .heavy import Heavy as Renamed\n"
         "from .about import __version__\n"
@@ -41,7 +52,7 @@ def package_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pat
         "        pass\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
+    monkeypatch.setattr(sys, "meta_path", [BuiltinImporter, FrozenImporter, PathFinder])
     importlib.invalidate_caches()
     defer(frozenset({_PACKAGE}))
     yield root
@@ -50,6 +61,7 @@ def package_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pat
     import builtins
 
     vars(builtins).pop("deferred_fixture_runs", None)
+    vars(builtins).pop("deferred_fixture_init_seconds", None)
 
 
 def _init_runs() -> int:
@@ -153,6 +165,120 @@ def test_an_init_that_fails_is_run_again_on_the_next_access(package_dir: Path) -
     sys.modules.pop(f"{_PACKAGE}.light", None)
 
     assert package.setting == "default"
+
+
+def _slow_init() -> None:
+    import builtins
+
+    vars(builtins)["deferred_fixture_init_seconds"] = 0.3
+
+
+def _results_of_threads(*calls: Callable[[], object]) -> list[object]:
+    """What each call returned or raised, with a hung thread reported as the string `"hung"`."""
+    results: Final[list[object]] = ["hung"] * len(calls)
+
+    def run(index: int) -> None:
+        try:
+            results[index] = calls[index]()
+        except BaseException as error:  # noqa: BLE001
+            results[index] = error
+
+    threads: Final = [threading.Thread(target=run, args=(index,), daemon=True) for index in range(len(calls))]
+    for thread in threads:
+        thread.start()
+        time.sleep(0.05)
+    for thread in threads:
+        thread.join(timeout=20)
+    return results
+
+
+@pytest.mark.usefixtures("package_dir")
+def test_threads_reading_a_name_only_the_init_defines_at_once_all_get_it() -> None:
+    _slow_init()
+    package: Final = importlib.import_module(_PACKAGE)
+
+    assert _results_of_threads(*[lambda: package.setting] * 8) == ["default"] * 8
+    assert _init_runs() == 1
+
+
+@pytest.mark.usefixtures("package_dir")
+def test_a_thread_importing_a_submodule_that_reads_the_package_does_not_hang_the_thread_running_the_init() -> None:
+    _slow_init()
+    package: Final = importlib.import_module(_PACKAGE)
+
+    results: Final = _results_of_threads(
+        lambda: package.setting,
+        lambda: importlib.import_module(f"{_PACKAGE}.bound").bound_setting,
+    )
+
+    assert results == ["default", "default"]
+
+
+class _HookedLoader(Loader):
+    def __init__(self, loader: Loader, seen: list[object]) -> None:
+        self._loader: Final = loader
+        self._seen: Final = seen
+
+    @override
+    def create_module(self, spec: ModuleSpec) -> ModuleType | None:
+        return self._loader.create_module(spec)
+
+    @override
+    def exec_module(self, module: ModuleType) -> None:
+        self._loader.exec_module(module)
+        self._seen.append(vars(module).get("setting"))
+
+
+class _HookFinder(MetaPathFinder):
+    """Wraps the package's loader to run a callback once it is imported, the way wrapt and ddtrace do."""
+
+    def __init__(self, seen: list[object]) -> None:
+        self._seen: Final = seen
+
+    @override
+    def find_spec(
+        self, fullname: str, path: Sequence[str] | None, target: ModuleType | None = None
+    ) -> ModuleSpec | None:
+        spec: Final = PathFinder.find_spec(fullname, path, target) if fullname == _PACKAGE else None
+        if spec is not None and spec.loader is not None:
+            spec.loader = _HookedLoader(spec.loader, self._seen)
+        return spec
+
+
+@pytest.mark.usefixtures("package_dir")
+def test_an_import_hook_another_finder_installed_sees_the_package_after_its_init_ran() -> None:
+    seen: Final[list[object]] = []
+    sys.meta_path.insert(1, _HookFinder(seen))
+
+    _ = importlib.import_module(_PACKAGE)
+
+    assert seen == ["default"]
+
+
+@pytest.mark.usefixtures("package_dir")
+def test_the_package_loader_reads_data_resources_and_source_like_the_source_loader() -> None:
+    _ = importlib.import_module(_PACKAGE)
+    spec: Final = importlib.util.find_spec(_PACKAGE)
+    assert spec is not None
+    get_source: Final = getattr(spec.loader, "get_source")
+
+    assert pkgutil.get_data(_PACKAGE, "about.py") == b"__version__ = '1.2.3'\n"
+    assert importlib.resources.files(_PACKAGE).joinpath("about.py").read_text() == "__version__ = '1.2.3'\n"
+    assert "setting = 'default'" in get_source(_PACKAGE)
+    assert _init_runs() == 0
+
+
+@pytest.mark.usefixtures("package_dir")
+def test_reloading_the_package_runs_its_init_again() -> None:
+    package: Final = importlib.import_module(_PACKAGE)
+    assert package.setting == "default"
+    package.setting = "patched"
+
+    reloaded: Final = importlib.reload(package)
+
+    assert reloaded is package
+    assert package.setting == "default"
+    assert _init_runs() == 2
 
 
 def _child(script: str, **extra_env: str) -> dict[str, object]:

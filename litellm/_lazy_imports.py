@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
 
-from ._lazy_imports_registry import LAZY_ATTRIBUTES, LAZY_MODULES
+from ._lazy_imports_registry import LAZY_ATTRIBUTES, LAZY_MODULES, LAZY_STAR_IMPORTS
 from ._provider_install import import_provider_module
 
 if TYPE_CHECKING:
@@ -170,6 +170,10 @@ _FALLBACK_HOSTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
 )
 
 
+def _star_import_source(module_name: str, name: str) -> str | None:
+    return next((source for source in LAZY_STAR_IMPORTS.get(module_name, ()) if name in lazy_names(source)), None)
+
+
 def resolve_lazy_attribute(module_name: str, name: str) -> object:
     """Import, cache and return `name`, the way `module_name.__getattr__` would."""
     hosts: Final = (module_name, *_FALLBACK_HOSTS.get(module_name, ()))
@@ -183,6 +187,9 @@ def resolve_lazy_attribute(module_name: str, name: str) -> object:
         if cached_module is not _NOT_LOADED:
             return cached_module
         return _cache(module_name, name, import_provider_module(module_path))
+    star_imported_from: Final = None if name.startswith("_") else _star_import_source(module_name, name)
+    if star_imported_from is not None:
+        return _cache(module_name, name, resolve_lazy_attribute(star_imported_from, name))
     factory: Final = _LITELLM_FACTORIES.get(name) if module_name == "litellm" else None
     if factory is None:
         raise AttributeError(f"module {module_name!r} has no attribute {name!r}")

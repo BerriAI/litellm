@@ -2010,3 +2010,9 @@ def messages_within_reserved_cache_control_cap(
             MAX_CACHE_CONTROL_BLOCKS,
         )
     return kept
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)

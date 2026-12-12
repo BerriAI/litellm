@@ -302,3 +302,78 @@ def test_process_forked_while_another_thread_loads_a_lazy_name_can_load_lazy_nam
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines()[-1] == "True", result.stderr
+
+
+@pytest.mark.parametrize(
+    ("module", "name", "origin"),
+    [
+        ("litellm.llms.openai.openai", "ResponsesAPIStreamEvents", "litellm.types.llms.openai"),
+        ("litellm.llms.openai.responses.transformation", "ResponsesAPIResponse", "litellm.types.llms.openai"),
+        ("litellm.llms.azure.responses.transformation", "ResponsesAPIResponse", "litellm.types.llms.openai"),
+        ("litellm.llms.azure.files.handler", "ResponsesAPIResponse", "litellm.types.llms.openai"),
+        ("litellm.assistants.main", "ResponsesAPIStreamEvents", "litellm.types.llms.openai"),
+        ("litellm.assistants.main", "CustomPricingLiteLLMParams", "litellm.types.router"),
+        ("litellm.assistants.utils", "ResponsesAPIStreamEvents", "litellm.types.llms.openai"),
+        ("litellm.files.main", "CustomPricingLiteLLMParams", "litellm.types.router"),
+        ("litellm.fine_tuning.main", "CustomPricingLiteLLMParams", "litellm.types.router"),
+        ("litellm.rerank_api.main", "CustomPricingLiteLLMParams", "litellm.types.router"),
+        ("litellm.llms.anthropic.common_utils", "is_claude_model_target", "litellm.litellm_core_utils.claude_targets"),
+        ("litellm.llms.anthropic.common_utils", "is_claude_tool_target", "litellm.litellm_core_utils.claude_targets"),
+        (
+            "litellm.llms.anthropic.common_utils",
+            "ANTHROPIC_OAUTH_FORWARD_PROVIDERS",
+            "litellm.litellm_core_utils.anthropic_oauth_forwarding",
+        ),
+        (
+            "litellm.llms.anthropic.common_utils",
+            "resolve_used_client_oauth_token",
+            "litellm.litellm_core_utils.anthropic_oauth_forwarding",
+        ),
+        (
+            "litellm.integrations.anthropic_cache_control_hook",
+            "supports_anthropic_cache_control",
+            "litellm.llms.anthropic.common_utils",
+        ),
+        (
+            "litellm.integrations.anthropic_cache_control_hook",
+            "is_claude_code_one_shot_subagent_request",
+            "litellm.llms.anthropic.common_utils",
+        ),
+        (
+            "litellm.integrations.anthropic_cache_control_hook",
+            "tool_call_is_rebuilt_as_server_tool_use",
+            "litellm.llms.anthropic.common_utils",
+        ),
+        ("litellm.llms.custom_httpx.http_handler", "TCPConnector", "aiohttp"),
+        ("litellm.llms.custom_httpx.http_handler", "ClientSession", "aiohttp"),
+        ("litellm.llms.custom_httpx.http_handler", "DummyCookieJar", "aiohttp"),
+        (
+            "litellm.llms.custom_httpx.http_handler",
+            "build_pool_wait_trace_config",
+            "litellm.llms.custom_httpx.aiohttp_pool_diagnostics",
+        ),
+    ],
+)
+def test_name_a_module_exposed_before_lazy_loading_is_still_the_object_its_origin_defines(
+    module: str, name: str, origin: str, monkeypatch: pytest.MonkeyPatch
+):
+    host: Final = importlib.import_module(module)
+    monkeypatch.delitem(vars(host), name, raising=False)
+
+    assert getattr(host, name) is getattr(importlib.import_module(origin), name)
+
+
+@pytest.mark.parametrize("module", ["litellm.files.main", "litellm.llms.anthropic.common_utils", "litellm.rust_bridge"])
+def test_module_that_forwards_names_raises_attribute_error_for_a_name_it_never_had(module: str):
+    with pytest.raises(AttributeError, match="no_such_name"):
+        _ = getattr(importlib.import_module(module), "no_such_name")
+
+
+def test_rust_bridge_submodule_is_an_attribute_of_the_package_without_importing_it_first(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import litellm.rust_bridge
+
+    monkeypatch.delitem(vars(litellm.rust_bridge), "catalog", raising=False)
+
+    assert litellm.rust_bridge.catalog is importlib.import_module("litellm.rust_bridge.catalog")

@@ -11,20 +11,26 @@ import importlib
 import os
 import sys
 import threading
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from functools import cached_property
-from importlib.abc import InspectLoader, Loader, MetaPathFinder
-from importlib.machinery import ModuleSpec, PathFinder
+from importlib._bootstrap import (  # pyright: ignore[reportMissingModuleSource]  # the import system's module lock
+    _DeadlockError,  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # what a plain import raises
+    _ModuleLockManager,  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # a plain import's lock
+)
+from importlib.abc import Loader, MetaPathFinder
+from importlib.machinery import ModuleSpec, PathFinder, SourceFileLoader
 from itertools import chain
 from types import ModuleType
 from typing import Final
 
 from typing_extensions import override
 
-_LOCK: Final = threading.RLock()
 _PENDING_KEY: Final = "__deferred_init__"
 _NEEDS_INIT: Final = object()
+_INIT_ATTEMPTS: Final = 12
+_FIRST_RETRY_DELAY_SECONDS: Final = 0.001
 _DISABLED: Final = os.getenv("LITELLM_DISABLE_LAZY_LOADING", "").lower() in ("1", "true", "yes", "on")
 
 
@@ -61,64 +67,111 @@ class _PendingInit:
         self._package: Final = package
 
     @cached_property
+    def _source(self) -> str:
+        """Read by name, since a loader an import hook wrapped forwards `get_source` without being an InspectLoader."""
+        get_source: Final[object] = getattr(self.loader, "get_source", None)
+        source: Final[object] = get_source(self._package) if callable(get_source) else None
+        return source if isinstance(source, str) else ""
+
+    @cached_property
     def reexports(self) -> Mapping[str, tuple[str, str]]:
         """Maps each name the package `__init__` re-exports with `from .module import name` to (module, name)."""
-        source: Final = self.loader.get_source(self._package) if isinstance(self.loader, InspectLoader) else None
-        return {name: origin for name, origin in _relative_imports(source or "") if origin[1] != "*"}
+        return {name: origin for name, origin in _relative_imports(self._source) if origin[1] != "*"}
 
     @cached_property
     def names_given_the_package_as_module(self) -> frozenset[str]:
-        source: Final = self.loader.get_source(self._package) if isinstance(self.loader, InspectLoader) else None
-        return _names_given_the_package_as_module(source or "")
+        return _names_given_the_package_as_module(self._source)
+
+
+def _pending_init(module: ModuleType) -> _PendingInit | None:
+    pending: Final[object] = module.__dict__.get(_PENDING_KEY)
+    return pending if isinstance(pending, _PendingInit) else None
+
+
+def _is_initializing(module: ModuleType) -> bool:
+    return bool(getattr(module.__spec__, "_initializing", False))
+
+
+def _set_initializing(module: ModuleType, value: bool) -> None:
+    with suppress(AttributeError):
+        setattr(module.__spec__, "_initializing", value)  # noqa: B010  # the import system's own private flag
+
+
+def _become_plain_module(module: ModuleType) -> None:
+    module.__class__ = ModuleType  # pyright: ignore[reportAttributeAccessIssue]  # rebind-ok: a module may swap class
+
+
+def _run_pending_init(module: ModuleType) -> None:
+    with _ModuleLockManager(module.__name__):
+        pending: Final = _pending_init(module)
+        if pending is None:
+            return
+        del module.__dict__[_PENDING_KEY]  # rebind-ok: the import system owns this module object
+        _set_initializing(module, True)
+        try:
+            pending.loader.exec_module(module)
+        except BaseException:
+            module.__dict__[_PENDING_KEY] = pending  # rebind-ok: the import system owns this module object
+            raise
+        finally:
+            _set_initializing(module, False)
+        if type(module) is _DeferredPackage:
+            _become_plain_module(module)
+
+
+def _run_init(module: ModuleType) -> None:
+    """Runs the real `__init__` under the import system's lock for the package, as a plain import would.
+
+    A thread importing a submodule then waits for the package first. Where this thread and another each hold a lock
+    the other needs, the import system raises its deadlock error in one of them instead of hanging. Raised inside
+    the init, that leaves the init pending and frees the package for the other thread, so the init is run again
+    once that thread has had time to take the package.
+    Raised while waiting for the package, the other thread is running the init, so this one goes on without it.
+    """
+    for attempt in range(_INIT_ATTEMPTS):
+        if _pending_init(module) is None and not _is_initializing(module):
+            return
+        try:
+            return _run_pending_init(module)
+        except _DeadlockError:
+            if _pending_init(module) is None:
+                return
+            time.sleep(_FIRST_RETRY_DELAY_SECONDS * 2**attempt)
+    _run_pending_init(module)
+
+
+def _reexported(module: ModuleType, origin: tuple[str, str]) -> object:
+    """Returns `_NEEDS_INIT` when the module the name comes from itself reads names off the package."""
+    try:
+        return getattr(importlib.import_module(f"{module.__name__}.{origin[0]}"), origin[1])
+    except ImportError:
+        return _NEEDS_INIT
+
+
+def _give_package_as_module(module: ModuleType, pending: _PendingInit, submodule: str) -> None:
+    loaded: Final = sys.modules[f"{module.__name__}.{submodule}"]
+    for exported in pending.names_given_the_package_as_module:
+        if (origin := pending.reexports.get(exported)) is not None and origin[0] == submodule:
+            with suppress(TypeError, AttributeError):
+                getattr(loaded, origin[1]).__module__ = module.__name__
 
 
 class _DeferredPackage(ModuleType):
-    def _pending(self) -> _PendingInit | None:
-        pending: Final[object] = self.__dict__.get(_PENDING_KEY)
-        return pending if isinstance(pending, _PendingInit) else None
-
-    def _run_init(self) -> None:
-        with _LOCK:
-            pending: Final = self._pending()
-            if pending is None:
-                return
-            del self.__dict__[_PENDING_KEY]
-            try:
-                pending.loader.exec_module(self)
-            except BaseException:
-                self.__dict__[_PENDING_KEY] = pending
-                raise
-            if type(self) is _DeferredPackage:
-                self.__class__ = ModuleType  # pyright: ignore[reportAttributeAccessIssue]  # a module may swap class
-
-    def _reexported(self, origin: tuple[str, str]) -> object:
-        """Returns `_NEEDS_INIT` when the module the name comes from itself reads names off the package."""
-        try:
-            return getattr(importlib.import_module(f"{self.__name__}.{origin[0]}"), origin[1])
-        except ImportError:
-            return _NEEDS_INIT
-
-    def _give_package_as_module(self, pending: _PendingInit, submodule: str) -> None:
-        loaded: Final = sys.modules[f"{self.__name__}.{submodule}"]
-        for exported in pending.names_given_the_package_as_module:
-            if (origin := pending.reexports.get(exported)) is not None and origin[0] == submodule:
-                with suppress(TypeError, AttributeError):
-                    getattr(loaded, origin[1]).__module__ = self.__name__
+    """Its methods call no other method of this class, since a thread can be inside one when the init swaps the class."""
 
     def __getattr__(self, name: str) -> object:
         qualified: Final = f"{self.__name__}.{name}"
         if not name.startswith("__") and PathFinder.find_spec(qualified, self.__path__) is not None:
             return importlib.import_module(qualified)
-        with _LOCK:
-            pending: Final = self._pending()
-            origin: Final = None if pending is None or name == "__all__" else pending.reexports.get(name)
+        pending: Final = _pending_init(self)
+        origin: Final = None if pending is None or name == "__all__" else pending.reexports.get(name)
         if origin is None and name.startswith("__") and name != "__all__":
             raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
-        if origin is not None and (value := self._reexported(origin)) is not _NEEDS_INIT:
+        if origin is not None and (value := _reexported(self, origin)) is not _NEEDS_INIT:
             if pending is not None:
-                self._give_package_as_module(pending, origin[0])
+                _give_package_as_module(self, pending, origin[0])
             return self.__dict__.setdefault(name, value)
-        self._run_init()
+        _run_init(self)
         if name not in self.__dict__:
             raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
         found: Final[object] = self.__dict__[name]
@@ -127,12 +180,12 @@ class _DeferredPackage(ModuleType):
     @override
     def __setattr__(self, name: str, value: object) -> None:
         if not name.startswith("__") and sys.modules.get(f"{self.__name__}.{name}", _NEEDS_INIT) is not value:
-            self._run_init()
+            _run_init(self)
         ModuleType.__setattr__(self, name, value)
 
     @override
     def __dir__(self) -> tuple[str, ...]:
-        self._run_init()
+        _run_init(self)
         return tuple(sorted(self.__dict__))
 
 
@@ -140,12 +193,21 @@ class _DeferredInitLoader(Loader):
     def __init__(self, loader: Loader) -> None:
         self._loader: Final = loader
 
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._loader, name)
+
     @override
     def create_module(self, spec: ModuleSpec) -> ModuleType | None:
         return self._loader.create_module(spec)
 
     @override
     def exec_module(self, module: ModuleType) -> None:
+        if not _is_initializing(module):
+            module.__dict__.pop(_PENDING_KEY, None)
+            self._loader.exec_module(module)
+            if type(module) is _DeferredPackage:
+                _become_plain_module(module)
+            return
         module.__dict__[_PENDING_KEY] = _PendingInit(module.__name__, self._loader)  # rebind-ok: loader protocol
         module.__class__ = _DeferredPackage  # rebind-ok: the import system owns this module object
 
@@ -154,14 +216,35 @@ class _DeferredPackageFinder(MetaPathFinder):
     def __init__(self, packages: frozenset[str], trees: tuple[str, ...]) -> None:
         self._packages: Final = packages
         self._trees: Final = trees
+        self._finding: Final = threading.local()
+
+    def _spec_from_the_other_finders(self, fullname: str, path: object, target: object) -> ModuleSpec | None:
+        """Asks the finders user code installed too.
+
+        An import hook such as wrapt's or ddtrace's wraps the loader to patch names once the `__init__` has run, so a
+        package whose loader is not the plain source loader is left to import in full.
+        """
+        for finder in tuple(sys.meta_path):
+            find_spec = None if finder is self else getattr(finder, "find_spec", None)
+            if find_spec is not None and (spec := find_spec(fullname, path, target)) is not None:
+                return spec
+        return None
 
     @override
     def find_spec(self, fullname: str, path: object = None, target: object = None) -> ModuleSpec | None:
         if fullname not in self._packages and not fullname.startswith(self._trees):
             return None
-        search_path: Final = [entry for entry in path if isinstance(entry, str)] if isinstance(path, list) else None
-        spec: Final = PathFinder.find_spec(fullname, search_path)
+        active: Final[frozenset[str]] = getattr(self._finding, "names", frozenset())
+        if fullname in active:
+            return None
+        self._finding.names = active | {fullname}
+        try:
+            spec: Final = self._spec_from_the_other_finders(fullname, path, target)
+        finally:
+            self._finding.names = active
         if spec is None or spec.loader is None or spec.submodule_search_locations is None:
+            return spec
+        if type(spec.loader) is not SourceFileLoader:
             return spec
         spec.loader = _DeferredInitLoader(spec.loader)
         return spec
