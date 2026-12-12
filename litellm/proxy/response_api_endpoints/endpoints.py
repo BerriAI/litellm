@@ -115,6 +115,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_pricing_fields_stripped_for,
     is_chat_completions_body,
     request_routing_metadata,
+    should_auto_drop_params_for_agentic_cli,
 )
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_request_data,
@@ -1952,8 +1953,18 @@ async def _responses_input_tokens(
             model_name,
         )
 
+    from litellm.proxy.proxy_server import proxy_config
+
+    auto_drop_params: Final = should_auto_drop_params_for_agentic_cli(
+        request.headers.get("user-agent", ""), "drop_params" in data, proxy_config
+    )
     counted_fields: Final = {
-        name: data[name] for name in ("model", "drop_params", "additional_drop_params", *TOOL_FIELDS) if name in data
+        **{
+            name: data[name]
+            for name in ("model", "drop_params", "additional_drop_params", *TOOL_FIELDS)
+            if name in data
+        },
+        **({"drop_params": True} if auto_drop_params else {}),
     }
     token_fields: Final = resolve_counted_tool_fields(counted_fields, llm_router, user_api_key_dict.team_id)
     if isinstance(token_fields, ProxyException):

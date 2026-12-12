@@ -145,6 +145,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     message_has_gemini_slices,
     message_without_gemini_slices,
     messages_have_pdf_file_part,
+    messages_have_user_turn,
     messages_without_pdf_file_parts,
 )
 from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
@@ -559,7 +560,7 @@ def _declared_pdf_input_support(
             return _cost_map_pdf_input_support(model, custom_llm_provider)
 
 
-def _pdf_input_unreadable(
+def pdf_input_unreadable(
     model: str,
     custom_llm_provider: str,
     model_info: Mapping[str, object] | None,
@@ -575,6 +576,12 @@ def _pdf_input_unreadable(
             return False
 
 
+def pdf_only_request_error(model: str, custom_llm_provider: str) -> str:
+    return (
+        f"{custom_llm_provider}/{model} does not accept PDF input, and no user message is left once the PDF is dropped"
+    )
+
+
 def _messages_without_unreadable_pdfs(
     messages: Sequence[AllMessageValues],
     model: str,
@@ -583,7 +590,7 @@ def _messages_without_unreadable_pdfs(
     base_model: str | None,
     drop_params: bool,
 ) -> tuple[AllMessageValues, ...] | None:
-    if not messages_have_pdf_file_part(messages) or not _pdf_input_unreadable(
+    if not messages_have_pdf_file_part(messages) or not pdf_input_unreadable(
         model, custom_llm_provider, model_info, base_model, drop_params
     ):
         return None
@@ -597,12 +604,9 @@ def _messages_without_unreadable_pdfs(
             llm_provider=custom_llm_provider,
         )
     readable_messages: Final = messages_without_pdf_file_parts(messages)
-    if not any(message["role"] == "user" for message in readable_messages):
+    if not messages_have_user_turn(readable_messages):
         raise litellm.BadRequestError(
-            message=(
-                f"{custom_llm_provider}/{model} does not accept PDF input, "
-                "and no user message is left once the PDF is dropped"
-            ),
+            message=pdf_only_request_error(model, custom_llm_provider),
             model=model,
             llm_provider=custom_llm_provider,
         )

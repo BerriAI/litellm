@@ -6234,33 +6234,7 @@ def pre_process_optional_params(
 
     ## raise exception if function calling passed in for a provider that doesn't support it
     if "functions" in non_default_params or "function_call" in non_default_params or "tools" in non_default_params:
-        if (
-            custom_llm_provider == "ollama"
-            and custom_llm_provider != "text-completion-openai"
-            and custom_llm_provider != "azure"
-            and custom_llm_provider != "vertex_ai"
-            and custom_llm_provider != "anyscale"
-            and custom_llm_provider != "together_ai"
-            and custom_llm_provider != "groq"
-            and custom_llm_provider != "nvidia_nim"
-            and custom_llm_provider != "cerebras"
-            and custom_llm_provider != "xai"
-            and custom_llm_provider != "ai21_chat"
-            and custom_llm_provider != "volcengine"
-            and custom_llm_provider != "deepseek"
-            and custom_llm_provider != "codestral"
-            and custom_llm_provider != "mistral"
-            and custom_llm_provider != "anthropic"
-            and custom_llm_provider != "cohere_chat"
-            and custom_llm_provider != "cohere"
-            and custom_llm_provider != "bedrock"
-            and custom_llm_provider != "ollama_chat"
-            and custom_llm_provider != "openrouter"
-            and custom_llm_provider != "vercel_ai_gateway"
-            and custom_llm_provider != "nebius"
-            and custom_llm_provider != "wandb"
-            and custom_llm_provider not in litellm.openai_compatible_providers
-        ):
+        if tools_go_into_prompt(custom_llm_provider):
             if custom_llm_provider == "ollama":
                 if "tools" in non_default_params:
                     sent_tools: Final = _TOOL_LIST.validate_python(non_default_params.pop("tools"))
@@ -6287,6 +6261,10 @@ def pre_process_optional_params(
                 )
 
     return optional_params
+
+
+def tools_go_into_prompt(custom_llm_provider: str | None) -> bool:
+    return custom_llm_provider == "ollama"
 
 
 def _declared_reasoning_efforts(model_info: Mapping[str, object] | None) -> tuple[str, ...]:
@@ -6416,6 +6394,64 @@ def _warns_on_dropped_reasoning(value: object, model: str, custom_llm_provider: 
     return not (_turns_reasoning_off(value) and is_known_non_reasoning_model(model, custom_llm_provider))
 
 
+def _chat_provider_config(model: str, custom_llm_provider: str | None, base_model: str | None) -> BaseConfig | None:
+    if custom_llm_provider is None or custom_llm_provider not in [provider.value for provider in LlmProviders]:
+        return None
+    return ProviderConfigManager.get_provider_chat_config(
+        model=model,
+        provider=LlmProviders(custom_llm_provider),
+        base_model=base_model,
+    )
+
+
+def _supported_chat_params(
+    model: str,
+    custom_llm_provider: str | None,
+    base_model: str | None,
+    provider_config: BaseConfig | None,
+    bedrock_route: BedrockRoute | None,
+) -> tuple[str, ...]:
+    get_supported_openai_params: Final[_SupportedOpenAIParamsGetter] = litellm_utils.get_supported_openai_params
+    supported: Final = (
+        litellm.AmazonConverseConfig().get_supported_openai_params(model=model)
+        if bedrock_route == "converse"
+        and isinstance(provider_config, litellm.AmazonBedrockRuntimeChatCompletionsConfig)
+        else get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider, base_model=base_model)
+    )
+    if supported is not None:
+        return tuple(supported)
+    fallback_config: Final = litellm.OpenAIConfig().config_for_openai_compatible_provider(model=model)
+    return tuple(fallback_config.get_supported_openai_params(model=model) or ())
+
+
+def supported_chat_params(
+    model: str,
+    custom_llm_provider: str,
+    base_model: str | None,
+    request_params: Mapping[str, object],
+    allowed_openai_params: object,
+    additional_drop_params: Sequence[str] | None,
+    model_info: Mapping[str, object] | None,
+) -> frozenset[str]:
+    bedrock_route: Final = (
+        _bedrock_route_for_request(model, request_params, additional_drop_params, model_info)
+        if custom_llm_provider == "bedrock"
+        else None
+    )
+    return frozenset(
+        (
+            *_supported_chat_params(
+                model,
+                custom_llm_provider,
+                base_model,
+                _chat_provider_config(model, custom_llm_provider, base_model),
+                bedrock_route,
+            ),
+            *allowed_openai_param_names(allowed_openai_params),
+        )
+    )
+
+
 def get_optional_params(
     # use the openai defaults
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -6474,13 +6510,7 @@ def get_optional_params(
     passed_params.pop("base_model", None)
     passed_params.pop("model_info", None)
     passed_params.pop("_litellm_reasoning_drop_logger", None)
-    provider_config: BaseConfig | None = None
-    if custom_llm_provider is not None and custom_llm_provider in [provider.value for provider in LlmProviders]:
-        provider_config = ProviderConfigManager.get_provider_chat_config(
-            model=model,
-            provider=LlmProviders(custom_llm_provider),
-            base_model=base_model,
-        )
+    provider_config: Final = _chat_provider_config(model, custom_llm_provider, base_model)
     non_default_params: Final = pre_process_non_default_params(
         passed_params=passed_params,
         special_params=special_params,
@@ -6547,23 +6577,12 @@ def get_optional_params(
         if custom_llm_provider == "bedrock"
         else None
     )
-    get_supported_openai_params: Final[_SupportedOpenAIParamsGetter] = litellm_utils.get_supported_openai_params
-    supported_params = (
-        litellm.AmazonConverseConfig().get_supported_openai_params(model=model)
-        if bedrock_route == "converse"
-        and isinstance(provider_config, litellm.AmazonBedrockRuntimeChatCompletionsConfig)
-        else get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider, base_model=base_model)
-    )
-    if supported_params is None:
-        fallback_config: Final = litellm.OpenAIConfig().config_for_openai_compatible_provider(model=model)
-        supported_params = fallback_config.get_supported_openai_params(model=model)
+    supported_params: Final = [
+        *_supported_chat_params(model, custom_llm_provider, base_model, provider_config, bedrock_route),
+        *allowed_openai_param_names(allowed_openai_params),
+    ]
 
-    supported_params = supported_params or []
-    supported_params.extend(allowed_openai_param_names(allowed_openai_params))
-
-    _check_valid_arg(
-        supported_params=supported_params or [],
-    )
+    _check_valid_arg(supported_params=supported_params)
     ## raise exception if provider doesn't support passed in param
     if custom_llm_provider == "anthropic":
         ## check if unsupported param passed in

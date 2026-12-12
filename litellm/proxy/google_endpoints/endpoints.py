@@ -478,11 +478,22 @@ async def google_count_tokens(
 async def _google_count_tokens(
     request: Request, model_name: str, litellm_call_id: str, caller: UserAPIKeyAuth
 ) -> JSONResponse | TokenCountDetailsResponse:
+    from litellm.litellm_core_utils.core_helpers import normalize_drop_params
     from litellm.proxy.common_utils.http_parsing_utils import read_request_body
-    from litellm.proxy.litellm_pre_call_utils import request_routing_metadata
-    from litellm.proxy.proxy_server import count_request_tokens
+    from litellm.proxy.litellm_pre_call_utils import request_routing_metadata, should_auto_drop_params_for_agentic_cli
+    from litellm.proxy.proxy_server import count_request_tokens, proxy_config
 
     data: Final = await read_request_body(request=request)
+    body: Final = _REQUEST_BODY.validate_python(data)
+    sent_drop_params: Final = (
+        {"drop_params": True}
+        if should_auto_drop_params_for_agentic_cli(
+            request.headers.get("user-agent", ""), "drop_params" in body, proxy_config
+        )
+        else {"drop_params": normalize_drop_params(body["drop_params"])}
+        if "drop_params" in body
+        else {}
+    )
     try:
         token_request: Final = _google_count_tokens_request(model_name, data)
     except ValidationError:
@@ -504,6 +515,7 @@ async def _google_count_tokens(
         token_response: Final = await count_request_tokens(
             request=token_request,
             call_endpoint=True,
+            request_litellm_params=MappingProxyType(sent_drop_params),
             litellm_call_id=litellm_call_id,
             caller=caller,
             request_routing=request_routing_metadata(request, _COUNT_REQUEST_FIELDS.validate_python(data), caller),
