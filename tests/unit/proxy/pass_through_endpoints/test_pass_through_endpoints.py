@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import UUID
 
 import httpx
+import jwt
 import pytest
 import respx
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Response, UploadFile, WebSocketDisconnect
@@ -33,7 +34,11 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
-from litellm.constants import ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH, ANTHROPIC_MAX_USER_ID_LENGTH, DEFAULT_REQUEST_TIMEOUT_SECONDS
+from litellm.constants import (
+    ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
+    ANTHROPIC_MAX_USER_ID_LENGTH,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+)
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM
@@ -2003,9 +2008,7 @@ async def test_pass_through_request_copies_a_long_history_for_logging_off_the_ev
 
     assert scan_threads
     assert threading.get_ident() not in scan_threads
-    assert all(
-        "turn 299 " in logging_obj.model_call_details[field][0]["content"] for field in ("messages", "input")
-    )
+    assert all("turn 299 " in logging_obj.model_call_details[field][0]["content"] for field in ("messages", "input"))
 
 
 async def _send_pass_through_with_upstream_down(body: dict[str, object]) -> tuple[LiteLLMLoggingObj, bytes]:
@@ -3703,6 +3706,7 @@ async def _run_pass_through_and_capture_wire_url(
     custom_llm_provider: str | None = None,
     managed_files_hook: _FakeManagedFilesHook | None = None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    iap_authenticated: bool = False,
 ) -> httpx.URL:
     import litellm
     from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -3730,6 +3734,7 @@ async def _run_pass_through_and_capture_wire_url(
     mock_request.method = "GET"
     mock_request.headers = Headers({})
     mock_request.query_params = QueryParams(incoming_query)
+    mock_request.state.iap_authenticated = iap_authenticated
     mock_request.body = AsyncMock(return_value=b"")
 
     mock_proxy_logging = MagicMock()
@@ -3766,6 +3771,22 @@ async def _run_pass_through_and_capture_wire_url(
     assert response.status_code == 200
     assert len(recorded_requests) == 1
     return recorded_requests[0].url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iap_authenticated", [False, True])
+async def test_passthrough_query_keeps_gateway_key_only_without_iap(monkeypatch, iap_authenticated):
+    key = uuid.uuid4().hex
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", key)
+
+    wire_url = await _run_pass_through_and_capture_wire_url(
+        target="https://upstream.example.test/search",
+        incoming_query=f"api-key={key}&api-version=example",
+        iap_authenticated=iap_authenticated,
+    )
+
+    expected = {"api-version": "example"} if iap_authenticated else {"api-version": "example", "api-key": key}
+    assert dict(wire_url.params) == expected
 
 
 @pytest.mark.asyncio
@@ -6543,6 +6564,67 @@ def _relay_client_request(method: str = "GET", headers: Mapping[str, str] | None
 
 
 @pytest.mark.asyncio
+async def test_forward_all_passthrough_headers_excludes_proxy_assertion(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _relay_request_headers
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"litellm_key_header_name": "X-Iap-Assertion"})
+    assertion: Final = uuid.uuid4().hex.encode()
+    request: Final = Request(
+        {
+            "type": "http",
+            "path": "/vendor",
+            "headers": [(b"x-iap-assertion", assertion), (b"x-pass-x-iap-assertion", assertion), (b"x-test", b"ok")],
+        }
+    )
+    result: Final = await _relay_request_headers(request, {}, True, True, lambda headers: headers, None)
+
+    assert result == {"x-test": "ok"}
+
+
+@pytest.mark.parametrize("with_iap", [True, False])
+@pytest.mark.asyncio
+async def test_forward_all_passthrough_headers_keeps_cookies_only_without_iap(
+    with_iap: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _relay_request_headers
+
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"enable_jwt_auth": True, "litellm_key_header_name": "X-Iap-Assertion"}
+    )
+    assertion: Final = jwt.encode({"sub": "iap-user"}, os.urandom(32), algorithm="HS256")
+    cookie: Final = f"session={uuid.uuid4().hex}"
+    headers: Final = [(b"cookie", cookie.encode()), (b"x-test", b"ok")]
+    if with_iap:
+        headers.extend([(b"x-iap-assertion", assertion.encode()), (b"x-pass-cookie", cookie.encode())])
+    request: Final = Request({"type": "http", "path": "/vendor", "headers": headers})
+
+    result: Final = await _relay_request_headers(request, {}, True, True, lambda incoming: incoming, None)
+
+    assert result == ({"x-test": "ok"} if with_iap else {"x-test": "ok", "cookie": cookie})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward_headers", [True, False])
+async def test_iap_passthrough_drops_litellm_key_before_header_alias_expansion(
+    forward_headers: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _relay_request_headers
+
+    key: Final = uuid.uuid4().hex
+    monkeypatch.setattr(proxy_server, "master_key", key)
+    request: Final = Request(
+        {"type": "http", "headers": [(b"x-pass-custom-provider-key", key.encode()), (b"x-pass-region", b"test")]}
+    )
+    request.state.iap_authenticated = True
+    headers: Final = await _relay_request_headers(request, {}, forward_headers, True, lambda incoming: incoming, None)
+
+    assert headers == ({"x-pass-region": "test", "region": "test"} if forward_headers else {"region": "test"})
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("span_source", ["auth_parent_span", "ambient_span"])
 async def test_pass_through_request_propagates_active_trace_context(span_source: str):
     from opentelemetry.sdk.trace import TracerProvider
@@ -6600,7 +6682,9 @@ async def _relay_with_trace_headers(
     try:
         with ExitStack() as stack:
             _enter_relay_logging_mocks(stack, {})
-            span = tracer.start_span("litellm_request", context=TraceContextTextMapPropagator().extract(inbound_headers))
+            span = tracer.start_span(
+                "litellm_request", context=TraceContextTextMapPropagator().extract(inbound_headers)
+            )
             stack.callback(span.end)
             request = _relay_client_request(method="POST")
             request.headers = inbound_headers if isinstance(inbound_headers, Headers) else Headers(inbound_headers)
@@ -7068,7 +7152,9 @@ async def test_pass_through_forwards_only_an_acceptable_user_id_to_anthropic_mes
     relayed: Final = await _relay_through_pass_through(client_body, target, guardrails_config=None)
 
     assert relayed == (
-        body_without_metadata if forwarded_metadata is None else {**body_without_metadata, "metadata": forwarded_metadata}
+        body_without_metadata
+        if forwarded_metadata is None
+        else {**body_without_metadata, "metadata": forwarded_metadata}
     )
 
 
@@ -7160,7 +7246,9 @@ async def test_pass_through_keeps_the_user_id_from_routes_a_guardrail_scans(
         guardrail_name="pii-guard", default_on=default_on, event_hook=event_hook, stream_scope=stream_scope
     )
     client_body: Final = MappingProxyType({**_MESSAGES_BODY, "metadata": {"user_id": "user-1"}, **client_fields})
-    body_without_client_fields: Final = {k: v for k, v in client_body.items() if k not in ("metadata", "litellm_metadata")}
+    body_without_client_fields: Final = {
+        k: v for k, v in client_body.items() if k not in ("metadata", "litellm_metadata")
+    }
 
     with patch.object(litellm, "callbacks", [guardrail]):
         relayed: Final = await _relay_through_pass_through(
@@ -7170,6 +7258,116 @@ async def test_pass_through_keeps_the_user_id_from_routes_a_guardrail_scans(
     assert relayed == (
         {**body_without_client_fields, "metadata": {"user_id": "user-1"}} if forwarded else body_without_client_fields
     )
+
+
+_MISTRAL_CHAT_BODY: Final = MappingProxyType(
+    {"model": "devstral-latest", "messages": [{"role": "user", "content": "hi"}]}
+)
+_VIBE_METADATA: Final = MappingProxyType({"call_source": "vibe_code", "call_type": "main_call", "host_kind": "local"})
+
+
+@pytest.fixture
+def no_configured_mistral_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("MISTRAL_API_BASE", raising=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_configured_mistral_base")
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    "target, forwarded",
+    [
+        ("https://api.mistral.ai/v1/chat/completions", True),
+        ("https://api.mistral.ai/v1/chat/completions/", True),
+        ("https://api.mistral.ai/v1/models", False),
+        ("https://other-vendor.test/v1/chat/completions", False),
+    ],
+    ids=["chat-completions", "chat-completions-trailing-slash", "other-mistral-path", "other-vendor"],
+)
+async def test_pass_through_forwards_the_client_metadata_to_mistral_chat_completions(
+    stream: bool, target: str, forwarded: bool
+) -> None:
+    client_body: Final = MappingProxyType(
+        {**_MISTRAL_CHAT_BODY, "metadata": dict(_VIBE_METADATA), **({"stream": True} if stream else {})}
+    )
+    body_without_metadata: Final = {k: v for k, v in client_body.items() if k != "metadata"}
+
+    relayed: Final = await _relay_through_pass_through(client_body, target, guardrails_config=None)
+
+    assert relayed == (client_body if forwarded else body_without_metadata)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target, forwarded",
+    [
+        ("http://mistral-gateway.test:8080/v1/chat/completions", True),
+        ("http://mistral-gateway.test:9090/v1/chat/completions", False),
+    ],
+    ids=["configured-upstream", "other-port"],
+)
+async def test_pass_through_treats_the_configured_mistral_base_as_mistral(
+    monkeypatch: pytest.MonkeyPatch, target: str, forwarded: bool
+) -> None:
+    monkeypatch.setenv("MISTRAL_API_BASE", "http://mistral-gateway.test:8080")
+    client_body: Final = MappingProxyType({**_MISTRAL_CHAT_BODY, "metadata": dict(_VIBE_METADATA)})
+
+    relayed: Final = await _relay_through_pass_through(client_body, target, guardrails_config=None)
+
+    assert relayed == (client_body if forwarded else _MISTRAL_CHAT_BODY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_configured_mistral_base")
+@pytest.mark.parametrize(
+    "client_metadata, forwarded_metadata",
+    [
+        ({**_VIBE_METADATA, "tags": ["team-a"], "trace": {"id": "t1"}, "attempt": 2}, dict(_VIBE_METADATA)),
+        ({"tags": ["team-a"]}, None),
+    ],
+    ids=["mixed-with-strings", "no-strings"],
+)
+async def test_pass_through_forwards_only_string_metadata_values_to_mistral(
+    client_metadata: dict[str, object], forwarded_metadata: dict[str, str] | None
+) -> None:
+    client_body: Final = MappingProxyType({**_MISTRAL_CHAT_BODY, "metadata": client_metadata})
+
+    relayed: Final = await _relay_through_pass_through(
+        client_body, "https://api.mistral.ai/v1/chat/completions", guardrails_config=None
+    )
+
+    expected_metadata: Final = {} if forwarded_metadata is None else {"metadata": forwarded_metadata}
+    assert relayed == {**_MISTRAL_CHAT_BODY, **expected_metadata}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_configured_mistral_base")
+async def test_pass_through_forwards_only_the_client_metadata_beside_a_post_call_guardrail() -> None:
+    guardrail: Final = CustomGuardrail(guardrail_name="post-guard", event_hook=GuardrailEventHooks.post_call)
+    client_body: Final = MappingProxyType({**_MISTRAL_CHAT_BODY, "metadata": dict(_VIBE_METADATA)})
+
+    with patch.object(litellm, "callbacks", [guardrail]):
+        relayed: Final = await _relay_through_pass_through(
+            client_body, "https://api.mistral.ai/v1/chat/completions", guardrails_config={"post-guard": {}}
+        )
+
+    assert relayed == client_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_configured_mistral_base")
+async def test_pass_through_keeps_the_mistral_metadata_from_routes_a_guardrail_scans() -> None:
+    guardrail: Final = CustomGuardrail(
+        guardrail_name="pii-guard", default_on=True, event_hook=GuardrailEventHooks.pre_call
+    )
+    client_body: Final = MappingProxyType({**_MISTRAL_CHAT_BODY, "metadata": dict(_VIBE_METADATA)})
+
+    with patch.object(litellm, "callbacks", [guardrail]):
+        relayed: Final = await _relay_through_pass_through(
+            client_body, "https://api.mistral.ai/v1/chat/completions", guardrails_config=None
+        )
+
+    assert relayed == _MISTRAL_CHAT_BODY
 
 
 @pytest.mark.asyncio
@@ -7793,9 +7991,18 @@ async def test_websocket_passthrough_propagates_active_trace_context(
 
 
 @pytest.mark.asyncio
-async def test_websocket_passthrough_never_forwards_caller_credentials_upstream(monkeypatch):
+@pytest.mark.parametrize(
+    ("configured_header", "iap_authenticated"), [(None, False), ("X-Goog-User-Project", False), (None, True)]
+)
+async def test_websocket_passthrough_never_forwards_caller_credentials_upstream(
+    monkeypatch, configured_header, iap_authenticated
+):
     from starlette.websockets import WebSocketState
 
+    if configured_header is not None:
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.general_settings", {"litellm_key_header_name": configured_header}
+        )
     captured: dict[str, dict[str, str]] = {}
     upstream_ws = FakeUpstreamWebSocket("{}")
 
@@ -7804,6 +8011,10 @@ async def test_websocket_passthrough_never_forwards_caller_credentials_upstream(
         return FakeUpstreamConnect(upstream_ws)
 
     websocket = MagicMock()
+    project = uuid.uuid4().hex if iap_authenticated else "caller-project"
+    if iap_authenticated:
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", project)
+    websocket.state.iap_authenticated = iap_authenticated
     websocket.accept = AsyncMock()
     websocket.send_text = AsyncMock()
     websocket.send_bytes = AsyncMock()
@@ -7814,7 +8025,7 @@ async def test_websocket_passthrough_never_forwards_caller_credentials_upstream(
         "api-key": "sk-caller-virtual-key",
         "x-api-key": "sk-caller-virtual-key",
         "x-goog-api-key": "sk-caller-virtual-key",
-        "x-goog-user-project": "caller-project",
+        "x-goog-user-project": project,
     }
     websocket.client_state = WebSocketState.CONNECTED
     websocket.application_state = WebSocketState.CONNECTED
@@ -7851,7 +8062,10 @@ async def test_websocket_passthrough_never_forwards_caller_credentials_upstream(
     assert all("sk-caller-virtual-key" not in value for value in captured["headers"].values())
     assert captured["headers"]["Authorization"] == "Bearer upstream-admin-secret"
     assert captured["headers"]["x-api-key"] == "upstream-admin-key"
-    assert captured["headers"]["x-goog-user-project"] == "caller-project"
+    if configured_header is None and not iap_authenticated:
+        assert captured["headers"]["x-goog-user-project"] == "caller-project"
+    else:
+        assert "x-goog-user-project" not in captured["headers"]
 
 
 class ClosingUpstreamWebSocket:
@@ -8791,9 +9005,7 @@ class ScriptedUpstreamWebSocket:
         return frame
 
 
-def _turn_taking_client(
-    frames: Sequence[str], answered_by: str, answers_due: Sequence[int] | None = None
-) -> MagicMock:
+def _turn_taking_client(frames: Sequence[str], answered_by: str, answers_due: Sequence[int] | None = None) -> MagicMock:
     """A client that sends each frame, and then leaves, once the answers due by then reached it (by default the
     answer to every earlier frame), and that Starlette refuses to send to once it is closed"""
     from starlette.websockets import WebSocketState
@@ -8862,14 +9074,11 @@ def _responses_turn_started(model: str) -> str:
 
 
 def _responses_turn_ended(model: str) -> str:
-    return (
-
-        json.dumps(
-            {
-                "type": "response.completed",
-                "response": {"model": model, "usage": {"input_tokens": 9, "output_tokens": 3, "total_tokens": 12}},
-            }
-        )
+    return json.dumps(
+        {
+            "type": "response.completed",
+            "response": {"model": model, "usage": {"input_tokens": 9, "output_tokens": 3, "total_tokens": 12}},
+        }
     )
 
 
@@ -8891,7 +9100,9 @@ async def test_websocket_passthrough_logs_each_turn_on_its_own_row_charged_to_th
         ],
         answered_by='"response.completed"',
     )
-    upstream_ws: Final = ScriptedUpstreamWebSocket(replies=[_responses_turn("gpt-5.4-mini"), _responses_turn("gpt-5.4")])
+    upstream_ws: Final = ScriptedUpstreamWebSocket(
+        replies=[_responses_turn("gpt-5.4-mini"), _responses_turn("gpt-5.4")]
+    )
 
     relayed: Final = await _relay_turns(client, upstream_ws, gate)
 
@@ -9158,7 +9369,9 @@ async def test_websocket_passthrough_gives_back_its_tpm_reservation_only_once_it
     client.receive = receive
 
     with (
-        _patched_websocket_passthrough_environment(ScriptedUpstreamWebSocket(replies=upstream_replies)) as proxy_logging,
+        _patched_websocket_passthrough_environment(
+            ScriptedUpstreamWebSocket(replies=upstream_replies)
+        ) as proxy_logging,
         patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as worker,
         patch(SUCCESS_HANDLER, new_callable=AsyncMock, side_effect=log_row),
     ):
@@ -9709,7 +9922,9 @@ async def test_websocket_passthrough_charges_realtime_turns_to_the_session_the_k
 async def test_websocket_passthrough_logs_no_spend_row_for_a_session_refused_before_any_answer():
     """A session refused at its first frame ran nothing, so its only record is the refusal, not an extra $0 row"""
     gate: Final = RecordingFrameModelGate(MappingProxyType({"gpt-5.4": KEY_MODEL_REFUSAL}))
-    client: Final = _turn_taking_client([json.dumps({"type": "response.create", "model": "gpt-5.4"})], answered_by='"error"')
+    client: Final = _turn_taking_client(
+        [json.dumps({"type": "response.create", "model": "gpt-5.4"})], answered_by='"error"'
+    )
 
     relayed: Final = await _relay_turns(client, ScriptedUpstreamWebSocket(), gate)
 
@@ -9736,7 +9951,10 @@ async def test_websocket_passthrough_logs_the_unfinished_turn_a_client_walked_ou
     relayed: Final = await _relay_turns(client, upstream_ws, RecordingFrameModelGate())
 
     assert [
-        [json.loads(frame)["type"] if isinstance(frame, str) else frame["type"] for frame in logged.kwargs["response_body"]]
+        [
+            json.loads(frame)["type"] if isinstance(frame, str) else frame["type"]
+            for frame in logged.kwargs["response_body"]
+        ]
         for logged in relayed.success_handler.call_args_list
     ] == [["response.created", "response.completed"], ["response.created"]]
 
@@ -9853,7 +10071,10 @@ async def test_websocket_passthrough_bills_the_turn_a_client_walked_out_of_once_
     relayed: Final = await _relay_turns(client, upstream_ws, RecordingFrameModelGate(), walkout_turn_drain_seconds=5)
 
     assert [
-        [json.loads(frame)["type"] if isinstance(frame, str) else frame["type"] for frame in logged.kwargs["response_body"]]
+        [
+            json.loads(frame)["type"] if isinstance(frame, str) else frame["type"]
+            for frame in logged.kwargs["response_body"]
+        ]
         for logged in relayed.success_handler.call_args_list
     ] == [["response.created", "response.output_text.delta", "response.completed"]]
     upstream_ws.close.assert_awaited()
@@ -10038,8 +10259,7 @@ async def test_websocket_passthrough_logs_no_extra_row_for_what_the_provider_sen
     relayed: Final = await _relay_turns(client, upstream_ws, RecordingFrameModelGate(), "/openai/v1/realtime")
 
     assert [
-        [frame["type"] for frame in logged.kwargs["response_body"]]
-        for logged in relayed.success_handler.call_args_list
+        [frame["type"] for frame in logged.kwargs["response_body"]] for logged in relayed.success_handler.call_args_list
     ] == [["session.created", "response.done"]]
 
 
@@ -10061,8 +10281,7 @@ async def test_websocket_passthrough_carries_the_session_the_provider_opened_int
     relayed: Final = await _relay_turns(client, upstream_ws, RecordingFrameModelGate(), "/openai/v1/realtime")
 
     assert [
-        [frame["type"] for frame in logged.kwargs["response_body"]]
-        for logged in relayed.success_handler.call_args_list
+        [frame["type"] for frame in logged.kwargs["response_body"]] for logged in relayed.success_handler.call_args_list
     ] == [["session.created", "response.done"], ["session.created", "response.done"]]
 
 
@@ -10083,8 +10302,7 @@ def _transcription_session_update(frame_type: str, model: str) -> str:
 
 def _logged_frame_types(relayed: SimpleNamespace) -> list[list[str]]:
     return [
-        [frame["type"] for frame in logged.kwargs["response_body"]]
-        for logged in relayed.success_handler.call_args_list
+        [frame["type"] for frame in logged.kwargs["response_body"]] for logged in relayed.success_handler.call_args_list
     ]
 
 
@@ -10247,8 +10465,7 @@ async def test_websocket_passthrough_still_bills_the_answer_in_flight_when_a_lat
         "error",
     ]
     assert [
-        [frame["type"] for frame in logged.kwargs["response_body"]]
-        for logged in relayed.success_handler.call_args_list
+        [frame["type"] for frame in logged.kwargs["response_body"]] for logged in relayed.success_handler.call_args_list
     ] == [["response.created", "response.completed"]]
     relayed.proxy_logging.post_call_failure_hook.assert_not_awaited()
 
@@ -10363,7 +10580,9 @@ class _LengthMeter:
         return len(client_text)
 
     def price(self, total: int) -> WebSocketSessionUsage:
-        return WebSocketSessionUsage(model="voice-1", custom_llm_provider="tts-provider", response_cost=total * self.rate)
+        return WebSocketSessionUsage(
+            model="voice-1", custom_llm_provider="tts-provider", response_cost=total * self.rate
+        )
 
 
 @pytest.mark.asyncio
@@ -11281,6 +11500,29 @@ async def _drive_passthrough_request_and_capture_logging(
 
 
 @pytest.mark.asyncio
+async def test_pass_through_request_honors_a_team_redaction_flag_beside_malformed_callback_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="test-key",
+        team_id="test-team",
+        team_metadata={
+            "callback_settings": {"callback_vars": {"turn_off_message_logging": True, "bogus_var": "x"}},
+        },
+    )
+
+    status_code, logging_obj = await _drive_passthrough_request_and_capture_logging(user_api_key_dict)
+
+    assert status_code == 200
+    assert logging_obj is not None
+    assert should_redact_message_logging(logging_obj.model_call_details) is True
+
+
+@pytest.mark.asyncio
 async def test_pass_through_request_wires_team_callbacks():
     """LIT-5152 regression: pass_through_request must resolve team-level logging
     callbacks from key/team metadata and wire them into the Logging object, the
@@ -11603,7 +11845,9 @@ async def _billed_metadata(gate: WebsocketFrameModelGate) -> Mapping[str, object
 async def test_websocket_session_is_charged_to_the_group_its_frames_were_authorized_through():
     """A websocket names its model in a frame, long after the relay built its logging metadata, so the
     groups the gate matched have to be picked up at the end or the group pays for nothing it allowed."""
-    metadata: Final = await _billed_metadata(RecordingFrameModelGate(groups=MappingProxyType({"gpt-5.4-mini": ("tier-a",)})))
+    metadata: Final = await _billed_metadata(
+        RecordingFrameModelGate(groups=MappingProxyType({"gpt-5.4-mini": ("tier-a",)}))
+    )
 
     assert metadata[MODEL_ACCESS_GROUP_METADATA_KEY] == ["tier-a"]
     assert metadata["user_api_key"] == "hashed-key"
@@ -12275,9 +12519,7 @@ def test_passthrough_moves_every_litellm_owned_key_from_the_forwarded_body_into_
         ' "generationConfig": {"temperature": 0}, "litellm_trace_id": "trace-a"}'
     )
 
-    assert frozenset(split.litellm_params) == frozenset(
-        ("ttl", "num_retries", "litellm_trace_id", *PROXY_SET_PARAMS)
-    )
+    assert frozenset(split.litellm_params) == frozenset(("ttl", "num_retries", "litellm_trace_id", *PROXY_SET_PARAMS))
     assert tuple(split.litellm_params[k] for k in ("ttl", "num_retries", "litellm_trace_id")) == (30, 2, "trace-a")
     assert split.forwarded_body == json.loads(GEMINI_BODY)
 
@@ -12293,6 +12535,7 @@ PROXY_STAMPED_NAMES: Final = frozenset(
         "_litellm_strip_stream_usage",
         "_litellm_stream_usage_injected",
         "client_side_timeout",
+        "client_side_stream_ttft_timeout",
         "model_file_id_mapping",
     )
 )
@@ -12505,6 +12748,76 @@ async def test_chat_completion_pass_through_endpoint_answers_an_openai_typed_err
         )
 
     assert (raised.value.type, raised.value.param, raised.value.code) == ("invalid_request_error", None, "400")
+
+
+_BUSY_GUARDRAIL: Final = HTTPException(
+    status_code=429,
+    detail="busy, retry later",
+    headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>", "X-Litellm-Call-Id": "raised"},
+)
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy_logging: Final = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=_BUSY_GUARDRAIL)
+    proxy_logging.post_call_failure_hook = AsyncMock()
+
+    async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
+        return kwargs["data"]
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", fake_add_litellm_data_to_request)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+
+    request: Final = MagicMock(spec=Request)
+    request.body = AsyncMock(
+        return_value=json.dumps({"model": "claude-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await chat_completion_pass_through_endpoint(
+            fastapi_response=Response(),
+            request=request,
+            adapter_id="anthropic",
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
+        )
+
+    assert raised.value.code == "429"
+    assert raised.value.headers["Retry-After"] == "3"
+    assert raised.value.headers["x-litellm-call-id"] != "raised"
+    assert "raised" not in raised.value.headers.values()
+    assert "Authorization" not in raised.value.headers
+
+
+@pytest.mark.asyncio
+async def test_pass_through_request_keeps_a_guardrails_retry_after_under_the_proxys_headers() -> None:
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.method = "POST"
+    mock_request.headers = Headers({})
+    mock_request.query_params = QueryParams({})
+
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_BUSY_GUARDRAIL)
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        with pytest.raises(ProxyException) as raised:
+            await pass_through_request(
+                request=mock_request,
+                target="http://test.com",
+                custom_headers={},
+                user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
+                custom_body={"model": "gpt-5.4-mini"},
+            )
+
+    assert raised.value.code == "429"
+    assert raised.value.headers["Retry-After"] == "3"
+    assert raised.value.headers["x-litellm-call-id"] != "raised"
+    assert "raised" not in raised.value.headers.values()
+    assert "Authorization" not in raised.value.headers
 
 
 @pytest.mark.asyncio
@@ -13431,6 +13744,37 @@ def test_update_metadata_with_tags_in_header_with_tags(mock_request):
     result = _update_metadata_with_tags_in_header(request=request, metadata=metadata)
 
     assert result == {"existing": "value", "tags": ["tag1", "tag2", "tag3"]}
+
+
+def test_pass_through_metadata_drops_reserved_tags_and_keeps_the_verified_ai_tool_tags(mock_request):
+    request = mock_request(headers={"x-litellm-tags": "LITELLM_AI_TOOL:cursor:team:other, mine"})
+    request.state.litellm_ai_tool_budget_tags = ("LITELLM_AI_TOOL:claude-code:team:platform",)
+
+    result = _update_metadata_with_tags_in_header(
+        request=request,
+        metadata={"tags": ["LITELLM_AI_TOOL:claude-code:team:other", "LITELLM_REGION_EU"]},
+    )
+
+    assert result == {"tags": ["LITELLM_REGION_EU", "mine", "LITELLM_AI_TOOL:claude-code:team:platform"]}
+
+
+@pytest.mark.parametrize("tags", ["env:prod", {"env": "prod"}])
+def test_pass_through_metadata_leaves_a_client_tags_value_that_is_not_a_list_as_sent(mock_request, tags):
+    result = _update_metadata_with_tags_in_header(request=mock_request(headers={}), metadata={"tags": tags})
+
+    assert result == {"tags": tags}
+
+
+@pytest.mark.parametrize("tags", ["env:prod", {"env": "prod"}])
+def test_pass_through_metadata_still_charges_the_ai_tool_tag_when_the_client_tags_value_is_not_a_list(
+    mock_request, tags
+):
+    request = mock_request(headers={})
+    request.state.litellm_ai_tool_budget_tags = ("LITELLM_AI_TOOL:claude-code:team:platform",)
+
+    result = _update_metadata_with_tags_in_header(request=request, metadata={"tags": tags})
+
+    assert result == {"tags": ["LITELLM_AI_TOOL:claude-code:team:platform"]}
 
 
 def test_get_response_headers_filters_excluded_custom_headers():
@@ -14578,19 +14922,31 @@ async def test_passthrough_header_and_callback_share_finalized_cost(
         if delivery == "json":
             return httpx.Response(200, json={"ok": True}, headers=upstream_headers, request=request)
         return httpx.Response(
-            200, stream=FileStream(), headers={**upstream_headers, "content-type": "application/octet-stream"},
+            200,
+            stream=FileStream(),
+            headers={**upstream_headers, "content-type": "application/octet-stream"},
             request=request,
         )
 
     client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(upstream), timeout=None)
     try:
-        request: Final = Request({
-            "type": "http", "method": "GET", "path": "/passthrough-relay/results",
-            "headers": [], "query_string": b"", "scheme": "http", "server": ("test", 80),
-        })
+        request: Final = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/passthrough-relay/results",
+                "headers": [],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("test", 80),
+            }
+        )
         result: Final = await pass_through_request(
-            request=request, target="http://cost-upstream.invalid/results", custom_headers={},
-            user_api_key_dict=UserAPIKeyAuth(api_key="hashed"), cost_per_request=flat_cost,
+            request=request,
+            target="http://cost-upstream.invalid/results",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed"),
+            cost_per_request=flat_cost,
         )
         if delivery != "json":
             assert isinstance(result, StreamingResponse)

@@ -5,11 +5,23 @@ import hashlib
 import json
 import os
 import secrets
-from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional, Protocol, TypeAlias, cast, get_args
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Final,
+    Literal,
+    NamedTuple,
+    Optional,
+    Protocol,
+    TypeAlias,
+    cast,
+    get_args,
+)
 
 import httpx
 from pydantic import BaseModel, TypeAdapter
@@ -73,6 +85,12 @@ from litellm.exceptions import (
 
 GUARDRAIL_SESSIONS_TARGET: Final = "guardrail_sessions"
 
+MCP_SERVER_GUARDRAILS_KEY: Final = "mcp_server_guardrails"
+
+MCP_TOOL_CALL_EVENTS: Final = frozenset(
+    {GuardrailEventHooks.pre_mcp_call, GuardrailEventHooks.during_mcp_call, GuardrailEventHooks.post_mcp_call}
+)
+
 # Per-process secret tagging each recorded marker. The deployment hook only
 # honors markers carrying this token, so a caller cannot forge the metadata
 # field to suppress a guardrail on the direct-SDK path that never reaches the
@@ -93,6 +111,182 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
 _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_guardrail_self_recorded", default=False
 )
+
+
+def _infer_event_type_from_function_name(
+    func_name: str,
+) -> GuardrailEventHooks | None:
+    """Infer the actual event type from the function name"""
+    if func_name == "async_pre_call_hook":
+        return GuardrailEventHooks.pre_call
+    elif func_name == "async_moderation_hook":
+        return GuardrailEventHooks.during_call
+    elif func_name in (
+        "async_post_call_success_hook",
+        "async_post_call_streaming_hook",
+    ):
+        return GuardrailEventHooks.post_call
+    return None
+
+
+class _GuardrailCall(NamedTuple):
+    guardrail: "CustomGuardrail"
+    method: object
+    method_name: str
+    request_data: Mapping[str, object] | None
+
+
+class _ParentCallOutcome(NamedTuple):
+    returned: tuple[object] | None
+    raised: Exception | None
+    original_inputs: object = None
+
+
+_guardrail_call_being_logged: Final[contextvars.ContextVar[_GuardrailCall | None]] = contextvars.ContextVar(
+    "litellm_guardrail_call_being_logged", default=None
+)
+_guardrail_parent_call_outcome: Final[contextvars.ContextVar[_ParentCallOutcome | None]] = contextvars.ContextVar(
+    "litellm_guardrail_parent_call_outcome", default=None
+)
+
+
+def _request_data_handed_to(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+    request_data: Final = kwargs.get("data") if kwargs.get("data") is not None else kwargs.get("request_data")
+    return cast("Mapping[str, object]", request_data) if isinstance(request_data, dict) else None  # cast-ok: JSON
+
+
+def _statuses_logged_by(guardrail: "CustomGuardrail", bucket: object) -> tuple[object, ...]:
+    entries: Final = (
+        cast("Mapping[str, object]", bucket).get("standard_logging_guardrail_information")  # cast-ok: JSON object
+        if isinstance(bucket, dict)
+        else None
+    )
+    return tuple(
+        cast("Mapping[str, object]", entry).get("guardrail_status")  # cast-ok: an entry is a JSON object
+        for entry in (cast("list[object]", entries) if isinstance(entries, list) else ())  # cast-ok: JSON array
+        if isinstance(entry, dict) and entry.get("guardrail_name") == guardrail.guardrail_name
+    )
+
+
+def _statuses_logged_on(call: _GuardrailCall) -> tuple[tuple[object, ...], tuple[object, ...]]:
+    request_data: Final = call.request_data or {}
+    return (
+        _statuses_logged_by(call.guardrail, request_data.get("metadata")),
+        _statuses_logged_by(call.guardrail, request_data.get("litellm_metadata")),
+    )
+
+
+def _is_parent_implementation_of_the_call_being_logged(call: _GuardrailCall) -> bool:
+    child_call: Final = _guardrail_call_being_logged.get()
+    return (
+        child_call is not None
+        and call.request_data is not None
+        and child_call.request_data is call.request_data
+        and child_call.guardrail is call.guardrail
+        and child_call.method_name == call.method_name
+        and child_call.method is not call.method
+    )
+
+
+_UNCOPYABLE_INPUTS: Final = object()
+
+
+def _original_inputs_handed_to(call: _GuardrailCall, kwargs: Mapping[str, object]) -> object:
+    with contextlib.suppress(Exception):
+        return _original_inputs_for(
+            call.method_name, kwargs, call.request_data or {}, _infer_event_type_from_function_name(call.method_name)
+        )
+    return _UNCOPYABLE_INPUTS
+
+
+@contextlib.contextmanager
+def _telling_the_child_call_what_was_logged(
+    call: _GuardrailCall, kwargs: Mapping[str, object]
+) -> Generator[Callable[[object], None]]:
+    """A logged method reached through ``super()`` logs its own entry. The subclass call that
+    made it adds a second entry only when it ends differently from the parent call."""
+    request_data: Final = call.request_data
+    tell_the_child_call: Final = request_data is not None and _is_parent_implementation_of_the_call_being_logged(call)
+    logged_before: Final = _statuses_logged_on(call)
+    original_inputs: Final = _original_inputs_handed_to(call, kwargs) if tell_the_child_call else None
+
+    def statuses_the_call_logged() -> tuple[object, ...]:
+        return tuple(
+            status
+            for before, after in zip(logged_before, _statuses_logged_on(call), strict=True)
+            for status in after[len(before) :]  # comprehension-ok: flattens the two metadata buckets
+        )
+
+    def returned(result: object) -> None:
+        if tell_the_child_call and statuses_the_call_logged():
+            with contextlib.suppress(Exception):
+                _guardrail_parent_call_outcome.set(_ParentCallOutcome((copy.deepcopy(result),), None, original_inputs))
+
+    call_token: Final = _guardrail_call_being_logged.set(call)
+    own_parent_outcome_token: Final = _guardrail_parent_call_outcome.set(None)
+    try:
+        yield returned
+    except Exception as e:
+        _guardrail_parent_call_outcome.reset(own_parent_outcome_token)
+        _guardrail_call_being_logged.reset(call_token)
+        if tell_the_child_call:
+            _guardrail_parent_call_outcome.set(
+                _ParentCallOutcome(None, e) if _error_status(e) in statuses_the_call_logged() else None
+            )
+        raise
+    except BaseException:
+        _guardrail_parent_call_outcome.reset(own_parent_outcome_token)
+        _guardrail_call_being_logged.reset(call_token)
+        raise
+    _guardrail_parent_call_outcome.reset(own_parent_outcome_token)
+    _guardrail_call_being_logged.reset(call_token)
+    if tell_the_child_call:
+        _guardrail_parent_call_outcome.set(None)
+
+
+def _error_status(e: Exception) -> str:
+    return "guardrail_intervened" if is_guardrail_intervention(e) else "guardrail_failed_to_respond"
+
+
+def _parent_call_raised(e: Exception) -> bool:
+    outcome: Final = _guardrail_parent_call_outcome.get()
+    if outcome is None or outcome.raised is None:
+        return False
+    return e is outcome.raised or (e.__cause__ is outcome.raised and _error_status(e) == _error_status(outcome.raised))
+
+
+def _parent_call_returned(response: object, original_inputs: Mapping[str, object] | None) -> bool:
+    outcome: Final = _guardrail_parent_call_outcome.get()
+    if outcome is None or outcome.returned is None:
+        return False
+    with contextlib.suppress(Exception):
+        return bool(outcome.returned[0] == response and outcome.original_inputs == original_inputs)
+    return False
+
+
+async def _await_telling_the_child_call(
+    logged_method: Callable[..., Awaitable[object]],
+    call: _GuardrailCall,
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+) -> object:
+    with _telling_the_child_call_what_was_logged(call, kwargs) as returned:
+        result: Final = await logged_method(*args, **kwargs)
+    returned(result)
+    return result
+
+
+def _call_telling_the_child_call(
+    logged_method: Callable[..., object],
+    call: _GuardrailCall,
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+) -> object:
+    with _telling_the_child_call_what_was_logged(call, kwargs) as returned:
+        result: Final = logged_method(*args, **kwargs)
+    returned(result)
+    return result
+
 
 ScannedTextScope: TypeAlias = Literal["texts", "tool_calls"]
 
@@ -1506,6 +1700,10 @@ class CustomGuardrail(CustomLogger):
         if self._suppressed_by_auto_router_compression():
             return False
 
+        attached_data: Final = cast(object, data)  # cast-ok: untyped data param
+        if self._attached_to_mcp_server(attached_data, event_type):
+            return self._runs_on_event(attached_data, event_type)
+
         requested_guardrails: Final = self.get_guardrail_from_metadata(data)
         disable_global_guardrail: Final = self.get_disable_global_guardrail(data)
         opted_out_global_guardrails: Final = self.get_opted_out_global_guardrails_from_metadata(data)
@@ -1524,25 +1722,7 @@ class CustomGuardrail(CustomLogger):
             return False
 
         if self.default_on is True and disable_global_guardrail is not True:
-            if self._event_hook_is_event_type(event_type):
-                if isinstance(self.event_hook, Mode):
-                    try:
-                        from litellm_enterprise.integrations.custom_guardrail import (
-                            EnterpriseCustomGuardrailHelper,
-                        )
-                    except ImportError:
-                        raise ImportError(
-                            "Setting tag-based guardrails is only available in litellm-enterprise. You must be a premium user to use this feature."
-                        )
-                    result = EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag(
-                        data, self.event_hook, event_type
-                    )
-                    if result is not None:
-                        tagged_result: Final[bool] = bool(cast(object, result))  # cast-ok: helper return
-                        data_obj: Final[object] = cast(object, data)  # cast-ok: data param
-                        return tagged_result and self.stream_scope_allows(data_obj, event_type)
-                return self.stream_scope_allows(cast(object, data), event_type)  # cast-ok: data param
-            return False
+            return self._runs_on_event(attached_data, event_type)
 
         if (
             self.event_hook
@@ -1551,9 +1731,11 @@ class CustomGuardrail(CustomLogger):
         ):
             return False
 
+        return self._runs_on_event(attached_data, event_type)
+
+    def _runs_on_event(self, data: object, event_type: GuardrailEventHooks) -> bool:
         if not self._event_hook_is_event_type(event_type):
             return False
-
         if isinstance(self.event_hook, Mode):
             try:
                 from litellm_enterprise.integrations.custom_guardrail import (
@@ -1565,9 +1747,17 @@ class CustomGuardrail(CustomLogger):
                 )
             result = EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag(data, self.event_hook, event_type)
             if result is not None:
-                mode_tag_result: Final[bool] = bool(cast(object, result))  # cast-ok: helper return
-                return mode_tag_result and self.stream_scope_allows(cast(object, data), event_type)  # cast-ok: data
-        return self.stream_scope_allows(cast(object, data), event_type)  # cast-ok: data param
+                return bool(cast(object, result)) and self.stream_scope_allows(data, event_type)  # cast-ok: helper
+        return self.stream_scope_allows(data, event_type)
+
+    def runs_on_mcp_events(self, events: Iterable[GuardrailEventHooks]) -> bool:
+        return any(self._event_hook_is_event_type(event) for event in events)
+
+    def _attached_to_mcp_server(self, data: object, event_type: GuardrailEventHooks) -> bool:
+        if event_type not in MCP_TOOL_CALL_EVENTS or not isinstance(data, Mapping):
+            return False
+        server_guardrails: Final = cast(Mapping[str, object], data).get(MCP_SERVER_GUARDRAILS_KEY)  # cast-ok: data
+        return isinstance(server_guardrails, list) and self.guardrail_name in server_guardrails
 
     def _event_hook_is_event_type(self, event_type: GuardrailEventHooks) -> bool:
         """
@@ -1840,12 +2030,17 @@ class CustomGuardrail(CustomLogger):
             return {}
         if original_inputs is None or not isinstance(response, Mapping):
             return response
+        is_pre_call: Final = event_type == GuardrailEventHooks.pre_call
         compared_response: Final[Mapping[str, object]] = (
             MappingProxyType({key: value for key, value in response.items() if key in _PRE_CALL_CONTENT_KEYS})
-            if event_type == GuardrailEventHooks.pre_call
+            if is_pre_call
             else response
         )
-        return "mask" if self._inputs_were_modified(original_inputs, compared_response) else "allow"
+        return (
+            "mask"
+            if self._inputs_were_modified(original_inputs, compared_response, include_missing_keys=is_pre_call)
+            else "allow"
+        )
 
     @staticmethod
     def _is_guardrail_intervention(e: Exception) -> bool:
@@ -1886,9 +2081,16 @@ class CustomGuardrail(CustomLogger):
         )
         raise e
 
-    def _inputs_were_modified(self, original_inputs: Mapping[str, object], response: Mapping[str, object]) -> bool:
-        """True when any content key of either mapping differs between them (mask), False otherwise (allow)."""
-        compared_keys: Final = (original_inputs.keys() | response.keys()) - _STREAM_CONTROL_KEYS
+    def _inputs_were_modified(
+        self,
+        original_inputs: Mapping[str, object],
+        response: Mapping[str, object],
+        *,
+        include_missing_keys: bool = False,
+    ) -> bool:
+        """True when any compared content key differs from the original input (mask), False otherwise (allow)."""
+        keys: Final = (original_inputs.keys() | response.keys()) if include_missing_keys else response.keys()
+        compared_keys: Final = keys - _STREAM_CONTROL_KEYS
         return any(original_inputs.get(key) != response.get(key) for key in compared_keys)
 
     def mask_content_in_string(
@@ -2179,25 +2381,13 @@ def log_guardrail_information(func):
     import functools
     import inspect
 
-    def _infer_event_type_from_function_name(
-        func_name: str,
-    ) -> GuardrailEventHooks | None:
-        """Infer the actual event type from the function name"""
-        if func_name == "async_pre_call_hook":
-            return GuardrailEventHooks.pre_call
-        elif func_name == "async_moderation_hook":
-            return GuardrailEventHooks.during_call
-        elif func_name in (
-            "async_post_call_success_hook",
-            "async_post_call_streaming_hook",
-        ):
-            return GuardrailEventHooks.post_call
-        return None
+    method: Final = object()
+    method_name: Final = cast("str", func.__name__)  # cast-ok: a function name is always a str
 
     @functools.wraps(func)
     async def async_wrapper(*args, **kwargs):
         start_time: Final = datetime.now()  # Move start_time inside the wrapper
-        self: Final[CustomGuardrail] = args[0]
+        self: Final = cast("CustomGuardrail", args[0])  # cast-ok: only CustomGuardrail methods are decorated
         request_data: Final[dict] = (
             kwargs["data"]
             if kwargs.get("data") is not None
@@ -2214,7 +2404,11 @@ def log_guardrail_information(func):
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
         try:
             response: Final = await func(*args, **kwargs)
-            if self.records_own_guardrail_information or _guardrail_self_recorded.get():
+            if (
+                self.records_own_guardrail_information
+                or _guardrail_self_recorded.get()
+                or _parent_call_returned(cast("object", response), original_inputs)  # cast-ok: an untyped method
+            ):
                 return response
             return self._process_response(
                 response=response,
@@ -2226,7 +2420,7 @@ def log_guardrail_information(func):
                 original_inputs=original_inputs,
             )
         except Exception as e:
-            if _guardrail_self_recorded.get():
+            if _guardrail_self_recorded.get() or _parent_call_raised(e):
                 raise
             return self._process_error(
                 e=e,
@@ -2243,7 +2437,7 @@ def log_guardrail_information(func):
     @functools.wraps(func)
     def sync_wrapper(*args, **kwargs):
         start_time: Final = datetime.now()  # Move start_time inside the wrapper
-        self: Final[CustomGuardrail] = args[0]
+        self: Final = cast("CustomGuardrail", args[0])  # cast-ok: only CustomGuardrail methods are decorated
         request_data: Final[dict] = (
             kwargs["data"]
             if kwargs.get("data") is not None
@@ -2260,7 +2454,11 @@ def log_guardrail_information(func):
         self_recorded_token: Final = _guardrail_self_recorded.set(False)
         try:
             response: Final = func(*args, **kwargs)
-            if self.records_own_guardrail_information or _guardrail_self_recorded.get():
+            if (
+                self.records_own_guardrail_information
+                or _guardrail_self_recorded.get()
+                or _parent_call_returned(cast("object", response), original_inputs)  # cast-ok: an untyped method
+            ):
                 return response
             return self._process_response(
                 response=response,
@@ -2270,7 +2468,7 @@ def log_guardrail_information(func):
                 original_inputs=original_inputs,
             )
         except Exception as e:
-            if _guardrail_self_recorded.get():
+            if _guardrail_self_recorded.get() or _parent_call_raised(e):
                 raise
             return self._process_error(
                 e=e,
@@ -2284,9 +2482,25 @@ def log_guardrail_information(func):
 
     @functools.wraps(func)
     def wrapper(*args: object, **kwargs: object):
+        call: Final = _GuardrailCall(
+            cast("CustomGuardrail", args[0]),  # cast-ok: only CustomGuardrail methods are decorated
+            method,
+            method_name,
+            _request_data_handed_to(kwargs),
+        )
         if inspect.iscoroutinefunction(func):
-            return async_wrapper(*args, **kwargs)
-        return sync_wrapper(*args, **kwargs)
+            return _await_telling_the_child_call(
+                cast("Callable[..., Awaitable[object]]", async_wrapper),  # cast-ok: the decorated method is untyped
+                call,
+                args,
+                kwargs,
+            )
+        return _call_telling_the_child_call(
+            cast("Callable[..., object]", sync_wrapper),  # cast-ok: the decorated method is untyped
+            call,
+            args,
+            kwargs,
+        )
 
     vars(wrapper)[LOGS_GUARDRAIL_INFORMATION_MARKER] = True
     return wrapper

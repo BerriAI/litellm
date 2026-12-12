@@ -63,7 +63,7 @@ class OAuthScopeResponse:
     @staticmethod
     def _is_gateway_challenge(error: MCPUpstreamAuthError) -> bool:
         if error.status_code == 401:
-            return error.managed_reauth
+            return error.managed_reauth or error.local_challenge
         if error.status_code == 403:
             return error.required_scope is not None
         return False

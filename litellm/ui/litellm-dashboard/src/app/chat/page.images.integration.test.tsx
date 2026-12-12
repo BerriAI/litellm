@@ -17,13 +17,14 @@ let imageResponse: () => Response;
 let pendingGeneration: boolean;
 let generationSignal: AbortSignal | null;
 let includeMCPEvents: boolean;
+const researchTools = [{ name: "search_notes" }, { name: "read_note" }];
 
 function responseStream() {
   return new Response(
     [
       { type: "response.output_text.delta", delta: "I can see " },
       ...(includeMCPEvents
-        ? ["search_notes", "read_note"].map((name) => ({
+        ? researchTools.map(({ name }) => ({
             type: "response.output_item.done",
             item: { id: name, type: "mcp_call", name, server_label: "research-tools", output: "Found a note" },
           }))
@@ -86,7 +87,7 @@ beforeEach(() => {
       if (pathname.endsWith("/v1/mcp/server")) {
         return Response.json([{ server_id: "research-tools", server_name: "research-tools" }]);
       }
-      if (pathname.endsWith("/mcp-rest/tools/list")) return Response.json({ tools: [] });
+      if (pathname.endsWith("/mcp-rest/tools/list")) return Response.json({ tools: researchTools });
       if (pathname.endsWith("/responses") || pathname.endsWith("/images/generations")) {
         requests.push({ pathname, body: JSON.parse(await request.text()) });
         if (pathname.endsWith("/responses")) return responseStream();

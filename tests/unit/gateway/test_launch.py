@@ -1,6 +1,7 @@
 import gc
 import importlib
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -65,10 +66,13 @@ def _free_port() -> int:
 
 def _fake_pooler(tmp_path: Path) -> Path:
     script: Final = tmp_path / "fake-pgbouncer"
+    quoted_python: Final = shlex.quote(sys.executable).replace("\\", "'\\\\'")
     script.write_text(
         textwrap.dedent(
             f"""\
-            #!{sys.executable}
+            #!/bin/sh
+            '''exec' {quoted_python} "$0" "$@"
+            ' '''
             import configparser, select, socket, sys
             if sys.argv[1:] == ["--version"]:
                 print("PgBouncer 1.25.2")

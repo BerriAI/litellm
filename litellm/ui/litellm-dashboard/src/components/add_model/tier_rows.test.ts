@@ -122,10 +122,10 @@ describe("getCustomTierRowsError", () => {
   });
 
   it.each([
-    [set([definedRow("CASUAL")]), "A tier set needs 2 to 8 tiers"],
+    [set([definedRow("CASUAL")]), "A tier set needs 2 to 32 tiers"],
     [
       set(Array.from({ length: MAX_TIER_COUNT + 1 }, (_, index) => definedRow(`T${index}`))),
-      "A tier set needs 2 to 8 tiers",
+      "A tier set needs 2 to 32 tiers",
     ],
     [set([definedRow(""), definedRow("AUDIT")], "audit"), "Name every tier"],
     [set([definedRow("AUDIT"), { ...definedRow("audit"), id: "second" }]), "Tier names must be unique, ignoring case"],

@@ -12,11 +12,13 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+import respx
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 
 import litellm
+from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.llms.bedrock.common_utils import bedrock_supports_openai_responses
 from litellm.llms.bedrock.responses.transformation import (
     BedrockOpenAIResponsesConfig,
@@ -149,6 +151,23 @@ class TestSigV4Fallback:
         assert "Credential=AKIAIOSFODNN7EXAMPLE" in headers["Authorization"]
 
 
+class TestStoredResponseSigning:
+    def test_a_stored_response_call_signs_for_its_aws_host_region_over_aws_region_name(self, monkeypatch):
+        monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+        headers = _cfg().sign_stored_response_request(
+            "GET",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses/resp_1",
+            {},
+            GenericLiteLLMParams(
+                aws_region_name="us-west-2",
+                aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+                aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+            ),
+        )
+
+        assert "/us-east-1/bedrock/aws4_request" in str(headers["Authorization"])
+
+
 class TestErrorClass:
     """Bedrock's request id must survive; the OpenAI base builds a blank response."""
 
@@ -262,9 +281,10 @@ class TestProviderResolution:
 
 
 class TestUnsupportedToolDrop:
-    """Codex sends a web_search tool on every turn; bedrock-runtime 400s the whole request over it."""
+    """bedrock-runtime accepts hosted web_search; other unsupported built-ins like file_search are dropped."""
 
     _WEB_SEARCH_TOOL = {"type": "web_search", "external_web_access": False}
+    _FILE_SEARCH_TOOL = {"type": "file_search", "vector_store_ids": ["vs_1"]}
     _SHELL_TOOL = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
     _NAMESPACE_TOOL = {
         "type": "namespace",
@@ -283,21 +303,44 @@ class TestUnsupportedToolDrop:
         )
         return body.get("tools")
 
-    def test_codex_default_tools_reach_the_endpoint_without_web_search(self, caplog):
+    def test_codex_default_tools_reach_the_endpoint_with_web_search(self, caplog):
         with caplog.at_level(logging.WARNING, logger="LiteLLM"):
-            outbound = self._outbound_tools([self._SHELL_TOOL, self._WEB_SEARCH_TOOL, self._NAMESPACE_TOOL])
-        assert outbound == [self._SHELL_TOOL, self._NAMESPACE_TOOL]
+            outbound = self._outbound_tools(
+                [self._SHELL_TOOL, self._WEB_SEARCH_TOOL, self._NAMESPACE_TOOL, self._FILE_SEARCH_TOOL]
+            )
+        assert outbound == [self._SHELL_TOOL, self._WEB_SEARCH_TOOL, self._NAMESPACE_TOOL]
         dropped = [r.getMessage() for r in caplog.records if "dropping unsupported tool type" in r.getMessage()]
-        assert len(dropped) == 1 and "web_search" in dropped[0]
+        assert len(dropped) == 1
+        assert "dropping unsupported tool type(s) ['file_search']" in dropped[0]
+
+    def test_web_search_survives_with_its_options(self, caplog):
+        tool = {"type": "web_search", "external_web_access": False, "search_context_size": "low"}
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            outbound = self._outbound_tools([tool])
+        assert outbound == [tool]
+        assert not [r for r in caplog.records if "dropping unsupported tool type" in r.getMessage()]
 
     def test_only_unsupported_tools_means_no_tools_key(self):
-        assert self._outbound_tools([self._WEB_SEARCH_TOOL, {"type": "web_search_preview"}]) is None
+        assert self._outbound_tools([self._FILE_SEARCH_TOOL, {"type": "web_search_preview"}]) is None
 
     def test_supported_tools_are_not_logged_as_dropped(self, caplog):
         with caplog.at_level(logging.WARNING, logger="LiteLLM"):
             outbound = self._outbound_tools([self._SHELL_TOOL, {"type": "custom", "name": "exec"}])
         assert outbound == [self._SHELL_TOOL, {"type": "custom", "name": "exec"}]
         assert not [r for r in caplog.records if "dropping unsupported tool type" in r.getMessage()]
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "bedrock/us.openai.gpt-5.6-sol",
+            "bedrock/global.openai.gpt-5.6-sol",
+            "bedrock/us.openai.gpt-5.6-terra",
+            "bedrock/global.openai.gpt-5.6-terra",
+            "bedrock/us-gov.openai.gpt-5.6-terra",
+        ],
+    )
+    def test_cost_map_advertises_web_search_support(self, model: str, local_model_cost_map: None):
+        assert litellm.supports_web_search(model=model) is True
 
 
 class TestFileSearchEmulation:
@@ -744,3 +787,62 @@ class TestStoredResponseLifecycle:
 
         assert (request.method, str(request.url), request.content) == (method, url, body)
         assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
+
+
+@pytest.fixture
+def bedrock_responses_route(respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses").respond(
+        json={
+            "id": "resp_test",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "output": [{"type": "function_call", "name": "lookup_color", "call_id": "call_test", "arguments": "{}"}],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("drop", "extra_choice_fields"),
+    [(None, {}), (None, {"name": "lookup_size"}), ("tool_choice", {}), ("tool_choice.tool.name", {})],
+)
+def test_chat_named_tool_choice_selects_a_declared_responses_function(
+    bedrock_responses_route: respx.Route, drop: str | None, extra_choice_fields: dict[str, str]
+) -> None:
+    name: Final = "lookup_color"
+    litellm.completion(
+        model=f"bedrock/{MODEL}",
+        model_info={"mode": "responses"},
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[{"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}],
+        tool_choice={"type": "function", "function": {"name": name}, **extra_choice_fields},
+        additional_drop_params=[drop] if drop else [],
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert name in [tool["name"] for tool in request["tools"]]
+    if drop is None:
+        assert request["tool_choice"] == {"type": "function", "name": name}
+    elif drop == "tool_choice":
+        assert "tool_choice" not in request
+    else:
+        assert name not in json.dumps(request.get("tool_choice"))
+
+
+@pytest.mark.parametrize("name", ["lookup_color", RESPONSE_FORMAT_TOOL_NAME])
+def test_dropped_choice_leaves_schema_tool_selection_intact(bedrock_responses_route: respx.Route, name: str) -> None:
+    for choice in (None, {"type": "function", "function": {"name": name}}):
+        litellm.completion(
+            model=f"bedrock/{MODEL}",
+            model_info={"mode": "responses"},
+            aws_region_name="us-east-1",
+            api_key="synthetic-bedrock-token",
+            messages=[{"role": "user", "content": "Return a color."}],
+            tools=[{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}],
+            tool_choice=choice,
+            additional_drop_params=["tool_choice"],
+            response_format={"type": "json_schema", "json_schema": {"name": "shade", "schema": {"type": "object"}}},
+        )
+    omitted, explicitly_dropped = (json.loads(call.request.content) for call in bedrock_responses_route.calls)
+    assert explicitly_dropped["tool_choice"] == omitted["tool_choice"]
