@@ -280,6 +280,7 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
         />
       }
       name={["credentials", "scopes"]}
+      help={catalogClient ? t("mcpServers.oauthFormFields.interactive.scopes.help") : undefined}
     >
       {(control) => (
         <MultiSelect

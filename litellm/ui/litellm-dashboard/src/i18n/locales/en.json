@@ -14136,6 +14136,7 @@
         "scopes": {
           "label": "Scopes (optional)",
           "tooltip": "Optional scopes requested during token exchange. Separate multiple scopes with enter or commas.",
+          "help": "Leave blank to use the server’s default scopes. Choose specific scopes to limit the permissions requested at sign-in.",
           "placeholder": "Add scopes"
         },
         "issuer": {

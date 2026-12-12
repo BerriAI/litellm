@@ -473,6 +473,20 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
     </PageHeader>
   );
 
+  const renderDiscovery = () => {
+    if (controlPlane || !isAdmin) return null;
+    return (
+      <MCPDiscovery
+        isVisible={isDiscoveryVisible || preset !== null}
+        initialQuery={preset ?? ""}
+        onClose={closeDiscovery}
+        onSelectServer={openSetup}
+        onCustomServer={() => openSetup(null)}
+        accessToken={accessToken}
+      />
+    );
+  };
+
   const availableTabs = controlPlane ? (["servers", "connect", "toolsets"] as const) : visibleTabs;
 
   return (
@@ -505,14 +519,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           onClose={() => setImportVisible(false)}
           onImported={() => refetch()}
         />
-        <MCPDiscovery
-          isVisible={!controlPlane && isAdmin && (isDiscoveryVisible || preset !== null)}
-          initialQuery={preset ?? ""}
-          onClose={closeDiscovery}
-          onSelectServer={openSetup}
-          onCustomServer={() => openSetup(null)}
-          accessToken={accessToken}
-        />
+        {renderDiscovery()}
         <Tabs
           value={controlPlane && tab !== "toolsets" ? "servers" : tab}
           onValueChange={setTab}
