@@ -40,7 +40,7 @@ async def arerank(
     query: str,
     documents: list[str | dict[str, object]],
     custom_llm_provider: (
-        Literal["cohere", "together_ai", "deepinfra", "fireworks_ai", "voyage", "watsonx"] | None
+        Literal["cohere", "together_ai", "deepinfra", "fireworks_ai", "voyage", "vercel_ai_gateway", "watsonx"] | None
     ) = None,
     top_n: int | None = None,
     rank_fields: list[str] | None = None,
@@ -119,6 +119,7 @@ def rerank(
             "deepinfra",
             "fireworks_ai",
             "voyage",
+            "vercel_ai_gateway",
             "watsonx",
         ]
         | None
@@ -552,10 +553,7 @@ def rerank(
             # If rerank_provider_config is a default CohereRerankConfig but the provider is not Cohere or litellm_proxy,
             # it means the provider is not supported
             if (
-                (
-                    isinstance(rerank_provider_config, litellm.CohereRerankConfig)
-                    or isinstance(rerank_provider_config, litellm.CohereRerankV2Config)
-                )
+                type(rerank_provider_config) in (litellm.CohereRerankConfig, litellm.CohereRerankV2Config)
                 and _custom_llm_provider != "cohere"
                 and _custom_llm_provider != "litellm_proxy"
             ):
