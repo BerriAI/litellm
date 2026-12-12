@@ -1383,7 +1383,7 @@ async def find_mcp_proxy_tool(
             context=context,
             allowed_mcp_servers=authorized_mcp_servers,
             prefetched_oauth_creds=prefetched_oauth_creds,
-            use_tool_list_cache=False,
+            use_tool_list_cache=True,
         )
         return next((tool for tool in page.tools if mcp_proxy_tool_id(tool) == tool_id), None)
 
