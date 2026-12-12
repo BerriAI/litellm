@@ -173,15 +173,15 @@ def test_get_complete_url_leaves_out_an_unset_language(language: str | None):
 
 def test_get_complete_url_keeps_a_language_already_set_in_the_api_base_query():
     url = DeepgramAudioTranscriptionConfig().get_complete_url(
-        api_base="https://api.deepgram.com/v1/listen?model=nova-3&language=multi&_=",
+        api_base="https://api.deepgram.com/v1/listen?model=nova-3&language=multi&keyterm=litellm&_=",
         api_key=None,
         model="nova-3",
-        optional_params={"language": "en", "punctuate": True},
+        optional_params={"language": "en", "keyterm": "deepgram"},
         litellm_params={},
     )
     query = parse_qs(urlsplit(url).query)
     assert query["language"] == ["multi"]
-    assert query["punctuate"] == ["true"]
+    assert query["keyterm"] == ["litellm", "deepgram"]
 
 
 def test_get_complete_url_with_custom_api_base():

@@ -2,7 +2,7 @@
 Translates from OpenAI's `/v1/audio/transcriptions` to Deepgram's `/v1/listen`
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Final, Protocol, cast
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -212,14 +212,9 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         if api_base is None:
             api_base = get_secret_str("DEEPGRAM_API_BASE") or "https://api.deepgram.com/v1"
 
-        api_base_query: Final = parse_qs(urlsplit(api_base).query)
         all_query_params: Final = {
             "model": model,
-            **{
-                key: value
-                for key, value in self._build_query_params(optional_params, model).items()
-                if key not in api_base_query
-            },
+            **self._build_query_params(optional_params, model, parse_qs(urlsplit(api_base).query).keys()),
         }
 
         # Construct URL with proper query string encoding
@@ -243,20 +238,25 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             return str(value).lower()
         return str(value)
 
-    def _build_query_params(self, optional_params: Mapping[str, object], model: str) -> dict[str, str]:
+    def _build_query_params(
+        self, optional_params: Mapping[str, object], model: str, api_base_query_keys: Collection[str] = ()
+    ) -> dict[str, str]:
         """
         Builds a dictionary of query parameters from optional_params.
 
         Args:
             optional_params: Dictionary of optional parameters
             model: Model name
+            api_base_query_keys: Query parameters the api_base already sets
 
         Returns:
             Dictionary of filtered and formatted query parameters
         """
         openai_params: Final = self.get_supported_openai_params(model)
         forwarded_openai_params: Final = {
-            key: optional_params[key] for key in openai_params if optional_params.get(key) not in (None, "")
+            key: optional_params[key]
+            for key in openai_params
+            if key not in api_base_query_keys and optional_params.get(key) not in (None, "")
         }
         provider_specific_params: Final = self.get_provider_specific_params(
             optional_params=optional_params,
