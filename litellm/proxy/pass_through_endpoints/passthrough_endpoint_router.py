@@ -242,10 +242,13 @@ class PassthroughEndpointRouter:
         if deployment_region != region_name:
             return None
         if litellm_params.get("upstream_proxy") is not None:
-            raise ValueError(
-                "upstream_proxy cannot be used with use_in_pass_through: a pass-through route forwards the request "
-                "outside a deployment call, so the proxy would never be applied. Remove upstream_proxy from this "
-                "deployment, or set the process-wide HTTP proxy."
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "upstream_proxy cannot be used with use_in_pass_through: a pass-through route forwards the "
+                    "request outside a deployment call, so the proxy would never be applied. Remove upstream_proxy "
+                    "from this deployment, or set the process-wide HTTP proxy."
+                ),
             )
         return _PassThroughCredentials(api_key=api_key, api_base=api_base) if api_key is not None else None
 

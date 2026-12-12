@@ -110,8 +110,9 @@ def test_a_pass_through_deployment_refuses_an_upstream_proxy_it_would_never_appl
         ]
     )
 
-    with pytest.raises(ValueError, match="upstream_proxy cannot be used with use_in_pass_through"):
+    with pytest.raises(HTTPException, match="upstream_proxy cannot be used with use_in_pass_through") as refusal:
         _passthrough_router(llm_router).get_credentials(custom_llm_provider="openai", region_name=None)
+    assert refusal.value.status_code == 500
 
 
 def test_a_pass_through_deployment_for_another_provider_does_not_trip_the_proxy_refusal() -> None:
