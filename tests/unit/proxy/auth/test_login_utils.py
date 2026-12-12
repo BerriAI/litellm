@@ -1747,6 +1747,12 @@ def _patch_sso_configured(stack: ExitStack, *, configured: bool) -> None:
             "litellm.proxy.auth.login_utils.is_sso_provider_fully_configured", return_value=configured
         )
     )
+    stack.enter_context(
+        patch(  # test-quality-ok: no HTTP boundary here; async counterpart of is_sso_provider_fully_configured
+            "litellm.proxy.auth.login_utils.async_is_sso_provider_fully_configured",
+            new=AsyncMock(return_value=configured),
+        )
+    )
 
 
 def _patch_successful_admin_login_deps(stack: ExitStack) -> None:

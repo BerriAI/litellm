@@ -793,6 +793,73 @@ def test_a_microsoft_login_is_renewed_at_the_tenant_token_endpoint_as_the_micros
     assert config.auth_method == "client_secret_basic"
 
 
+def test_microsoft_sso_client_config_reads_secret_from_secret_manager_and_falls_back_to_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    import litellm
+    from litellm.integrations.custom_secret_manager import CustomSecretManager
+    from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+    class _MapSecretManager(CustomSecretManager):
+        def __init__(self, values: dict[str, str]) -> None:
+            self._values = values
+
+        def sync_read_secret(
+            self,
+            secret_name: str,
+            optional_params: dict[str, object] | None = None,
+            timeout: float | int | None = None,
+        ) -> str | None:
+            return self._values.get(secret_name)
+
+        async def async_read_secret(
+            self,
+            secret_name: str,
+            optional_params: dict[str, object] | None = None,
+            timeout: float | int | None = None,
+        ) -> str | None:
+            return self._values.get(secret_name)
+
+    store: dict[str, str] = {"MICROSOFT_CLIENT_SECRET": "sm-ms-secret"}
+    monkeypatch.setattr(litellm, "secret_manager_client", _MapSecretManager(store))
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(
+        litellm,
+        "_key_management_settings",
+        KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+    )
+    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-cid")
+    monkeypatch.setenv("MICROSOFT_TENANT", "tenant-123")
+    monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+
+    config = sso_client_config(os.environ)
+    assert config is not None
+    assert config.client_secret.get_secret_value() == "sm-ms-secret"
+    assert "MICROSOFT_CLIENT_SECRET" not in os.environ
+
+    custom_env = {
+        "MICROSOFT_CLIENT_ID": "ms-cid",
+        "MICROSOFT_TENANT": "tenant-123",
+        "MICROSOFT_CLIENT_SECRET": "custom-env-only",
+    }
+    custom_config = sso_client_config(custom_env)
+    assert custom_config is not None
+    assert custom_config.client_secret.get_secret_value() == "custom-env-only"
+    assert sso_client_config({"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "tenant-123"}) is None
+
+    store.clear()
+    monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "env-ms-secret")
+    fallback = sso_client_config(os.environ)
+    assert fallback is not None
+    assert fallback.client_secret.get_secret_value() == "env-ms-secret"
+
+    monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+    assert sso_client_config(os.environ) is None
+
+
 def test_a_custom_microsoft_token_endpoint_wins_over_the_tenant_template():
     """``MICROSOFT_TOKEN_ENDPOINT`` is what the Microsoft login itself honours for sovereign
     clouds, so the renewal has to go to the same place."""

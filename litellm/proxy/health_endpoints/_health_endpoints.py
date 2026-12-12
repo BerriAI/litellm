@@ -2185,11 +2185,22 @@ async def _show_no_redis_warning() -> bool:
     return await no_redis_on_multiple_workers()
 
 
-def env_credential_login_enabled() -> bool:
-    from litellm.proxy.auth.login_utils import is_env_credential_login_enabled
+def _proxy_general_settings() -> Mapping[str, object]:
     from litellm.proxy.proxy_server import general_settings
 
-    return is_env_credential_login_enabled(general_settings)
+    return general_settings  # pyright: ignore[reportUnknownVariableType]  # proxy_server.general_settings is untyped dict
+
+
+def env_credential_login_enabled() -> bool:
+    from litellm.proxy.auth.login_utils import is_env_credential_login_enabled
+
+    return is_env_credential_login_enabled(_proxy_general_settings())
+
+
+async def async_env_credential_login_enabled() -> bool:
+    from litellm.proxy.auth.login_utils import async_is_env_credential_login_enabled
+
+    return await async_is_env_credential_login_enabled(_proxy_general_settings())
 
 
 async def _get_health_readiness_details(
@@ -2234,7 +2245,7 @@ async def _get_health_readiness_details(
         log_level_name: Final = logging.getLevelName(verbose_logger.getEffectiveLevel())
         is_detailed_debug: Final = verbose_logger.isEnabledFor(logging.DEBUG)
         show_no_redis_warning: Final = await _show_no_redis_warning()
-        show_env_credential_login_warning: Final = env_credential_login_enabled()
+        show_env_credential_login_warning: Final = await async_env_credential_login_enabled()
 
         # check DB
         if database is not None:
