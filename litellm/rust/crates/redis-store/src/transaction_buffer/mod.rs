@@ -4,6 +4,7 @@
 //! what the `RedisCache` method the proxy called for it sent.
 
 mod keys;
+mod types;
 
 use std::time::Duration;
 
@@ -12,6 +13,9 @@ use litellm_redis_client::{Declared, Feature, RedisBatch, RedisClient, commands}
 
 use crate::Error;
 pub use keys::Queue;
+pub use types::GatewayCount;
+
+pub const MAX_PARKED_ROWS: usize = 100_000;
 
 fn texts(values: impl IntoIterator<Item = Vec<u8>>) -> Vec<String> {
     values
@@ -24,11 +28,30 @@ fn texts(values: impl IntoIterator<Item = Vec<u8>>) -> Vec<String> {
 #[derive(Clone)]
 pub struct TransactionBuffer {
     client: RedisClient,
+    max_len: usize,
+    ttl: Duration,
 }
 
 impl TransactionBuffer {
     pub fn new(client: RedisClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            max_len: 10_000,
+            ttl: Duration::from_secs(86_400),
+        }
+    }
+
+    pub fn with_limits(self, max_len: usize, ttl: Duration) -> Self {
+        Self {
+            max_len,
+            ttl,
+            ..self
+        }
+    }
+
+    pub async fn park_spend_logs(&self, values: &[String]) -> Result<usize, Error> {
+        self.push_bounded(Queue::SpendLogs, values, MAX_PARKED_ROWS, self.ttl)
+            .await
     }
 
     /// `async_rpush`: appends `values` to `queue`, answering its length.
@@ -118,6 +141,30 @@ impl TransactionBuffer {
                 Ok(texts(popped))
             }
         }
+    }
+
+    pub async fn gateway_counts(&self, rows: &[GatewayCount]) -> Result<(), Error> {
+        self.snapshot(Queue::GatewayRequests, rows).await
+    }
+
+    async fn snapshot<T: serde::Serialize>(&self, queue: Queue, rows: &[T]) -> Result<(), Error> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let entry = serde_json::to_string(rows)
+            .map_err(|_| commands::unexpected_reply("invalid transaction snapshot"))?;
+        let size = self
+            .push_bounded(queue, &[entry], self.max_len, self.ttl)
+            .await?;
+        if self.max_len > 0 && size > self.max_len {
+            tracing::warn!(
+                ?queue,
+                cap = self.max_len,
+                dropped = size - self.max_len,
+                "Redis transaction buffer exceeded its cap"
+            );
+        }
+        Ok(())
     }
 
     /// `async_lpop_pipeline`: takes up to each queue's count of its oldest values in one

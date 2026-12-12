@@ -342,6 +342,7 @@ mod tests {
             &Environment::default(),
             std::time::Duration::from_secs(10),
             crate::host::auth::keys::memory_cache(),
+            litellm_config::SpendSettings::default(),
         );
         let inference = build_inference(
             &config,
