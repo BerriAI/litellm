@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Final, Literal
 from unittest.mock import MagicMock, patch
 
@@ -607,7 +607,7 @@ def test_async_fallbacks(caplog, respx_mock: respx.MockRouter, monkeypatch):
 
 
 def _fallback_router(
-    fallbacks: list[dict[str, list[str]]] | None = None,
+    fallbacks: Sequence[object] | None = None,
     default_fallbacks: list[str] | None = None,
     *,
     model_group_alias: dict[str, str] | None = None,
@@ -693,6 +693,31 @@ async def test_alias_uses_fallback_keyed_by_resolved_group(
     assert tuple(json.loads(call.request.content)["model"] for call in route.calls) == ("primary", "backup")
     assert isinstance(response, litellm.ModelResponse)
     assert response.choices[0].message.content == "served by backup"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeat_target", ("primary", {"model": "primary"}))
+async def test_alias_fallback_does_not_repeat_its_resolved_target(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, repeat_target: str | dict[str, str]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _fallback_router(
+        model_group_alias={"public": "primary"},
+        fallbacks=[{"public": [repeat_target, "backup"]}],
+    )
+    upstream: Final = "https://fallback-migration.local/v1/chat/completions"
+    primary: Final = respx_mock.post(upstream, content__contains=b'"model":"primary"').mock(
+        return_value=_fallback_unavailable_response()
+    )
+    backup: Final = respx_mock.post(upstream, content__contains=b'"model":"backup"').mock(
+        return_value=_fallback_chat_response("backup", "served by backup")
+    )
+
+    response: Final = await router.acompletion(
+        model="public", messages=[{"role": "user", "content": "fallback prompt"}]
+    )
+
+    assert (primary.call_count, backup.call_count, response.choices[0].message.content) == (1, 1, "served by backup")
 
 
 @pytest.mark.asyncio

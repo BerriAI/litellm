@@ -125,7 +125,7 @@ struct Level<'a> {
 }
 
 /// A step of a level's fallback chain: a configured target, or an order level of the group.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Next {
     /// A configured target, with the order level a dict target of the router's own lists pins
     /// through `_target_order`. A list the request passed never pins one.
@@ -139,8 +139,35 @@ enum Next {
 #[derive(Clone, Debug, PartialEq)]
 enum Tried {
     Target(FallbackTarget),
+    AliasHop(String),
     Order(String, i64),
     Failover(String, Vec<String>),
+}
+
+impl Tried {
+    fn named(snapshot: &RouterStateSnapshot, request: &RouterRequest, name: &str) -> Self {
+        let registry = &snapshot.registry;
+        let resolved = registry
+            .alias_of(name)
+            .filter(|_| {
+                !request.unrouted
+                    && !request.specific_deployment
+                    && (registry.has_name(name) || registry.deployment(name).is_none())
+            })
+            .unwrap_or(name);
+        Self::Target(FallbackTarget::Name(resolved.to_owned()))
+    }
+
+    fn fallback(
+        snapshot: &RouterStateSnapshot,
+        request: &RouterRequest,
+        target: &FallbackTarget,
+    ) -> Self {
+        match target.identity() {
+            FallbackTarget::Name(name) => Self::named(snapshot, request, &name),
+            params => Self::Target(params),
+        }
+    }
 }
 
 /// The fallback lists a call reads: the request's own where it passed them, else the router's.
@@ -200,9 +227,10 @@ fn unattempted_chain(
     list.lookup_groups(&lookup, lists.keys)
         .is_some_and(|targets| {
             at.level == 0
-                || targets.iter().any(|next| match next.identity() {
-                    FallbackTarget::Params(_) => true,
-                    identity => !attempted.contains(&Tried::Target(identity)),
+                || targets.iter().any(|next| {
+                    let tried = Tried::fallback(snapshot, request, next);
+                    matches!(tried, Tried::Target(FallbackTarget::Params(_)))
+                        || !attempted.contains(&tried)
                 })
         })
 }
@@ -229,20 +257,21 @@ fn context_window_fallback_resolves(level: &Level<'_>) -> bool {
         return false;
     }
     let lists = Lists::of(snapshot, request);
-    let failed = target.routed.as_deref().unwrap_or(&target.group);
+    let failed = Tried::named(
+        snapshot,
+        request,
+        target.routed.as_deref().unwrap_or(&target.group),
+    );
     let lookup = fallback_lookup(snapshot, target.routed.as_deref(), None, target, request);
     lists
         .context_window
         .and_then(|list| list.lookup_groups(&lookup, lists.keys))
         .is_some_and(|targets| {
-            targets
-                .iter()
-                .map(FallbackTarget::identity)
-                .any(|identity| match identity {
-                    FallbackTarget::Name(ref name) if name == failed => false,
-                    FallbackTarget::Params(_) => true,
-                    identity => !chain.attempted.contains(&Tried::Target(identity)),
-                })
+            targets.iter().any(|next| {
+                let tried = Tried::fallback(snapshot, request, next);
+                matches!(tried, Tried::Target(FallbackTarget::Params(_)))
+                    || (tried != failed && !chain.attempted.contains(&tried))
+            })
         })
 }
 
@@ -561,7 +590,10 @@ impl<H: RouterHost> Call<'_, H> {
                 _ => Arc::from([]),
             };
             level.target.failover_excluded = excluded;
-            match self.run_fallbacks(&mut level, vec![failover]).await {
+            match self
+                .run_fallbacks(&mut level, vec![failover], &error, failed_id.as_deref())
+                .await
+            {
                 Ok(response) => return Ok(response),
                 Err(Some(raised)) if ends_call(&raised) => return Err(raised),
                 Err(raised)
@@ -585,7 +617,10 @@ impl<H: RouterHost> Call<'_, H> {
             });
             return Err(error);
         };
-        let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
+        let last_hop_error = match self
+            .run_fallbacks(&mut level, targets, &error, failed_id.as_deref())
+            .await
+        {
             Ok(response) => return Ok(response),
             Err(Some(raised)) if ends_call(&raised) => return Err(raised),
             Err(raised) => raised,
@@ -629,6 +664,8 @@ impl<H: RouterHost> Call<'_, H> {
         &'a self,
         level: &'a mut Level<'_>,
         targets: Vec<Next>,
+        error: &'a Error,
+        failed_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<RouterResponse<H::Response>, Option<Error>>> {
         Box::pin(async move {
             let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
@@ -639,14 +676,13 @@ impl<H: RouterHost> Call<'_, H> {
             if at.depth >= max_fallbacks {
                 return Err(None);
             }
-            let failed = Tried::Target(FallbackTarget::Name(
-                target
-                    .routed
-                    .clone()
-                    .unwrap_or_else(|| target.group.clone()),
-            ));
+            let failed = Tried::named(
+                snapshot,
+                request,
+                target.routed.as_deref().unwrap_or(&target.group),
+            );
             if !chain.attempted.contains(&failed) {
-                chain.attempted.push(failed);
+                chain.attempted.push(failed.clone());
             }
             // Before the loop, or the refusal would be one target's failure: no target of the
             // chain is tried, and the walk raises a `ValueError` the host holds.
@@ -667,8 +703,8 @@ impl<H: RouterHost> Call<'_, H> {
             // `kwargs["model"]` as a dict target's non-string `model` left it: later targets
             // without a `model` keep it.
             let mut unroutable: Option<Value> = None;
-            for next in targets {
-                let (tried, group, order) = match &next {
+            for next in &targets {
+                let (mut tried, group, order) = match next {
                     Next::Order(group, order) => {
                         // An order level of the group a pre-routing hook selected passes the
                         // fallback gates as any group the level did not serve does.
@@ -690,13 +726,6 @@ impl<H: RouterHost> Call<'_, H> {
                         key.sort();
                         (Tried::Failover(group.clone(), key), group.clone(), None)
                     }
-                    // The group that just failed: the pre-routing selection when there was one, so
-                    // a subagent bound to another tier can fall back to the model it asked for.
-                    Next::Fallback(FallbackTarget::Name(name), _)
-                        if *name == target.routed.as_deref().unwrap_or(&target.group) =>
-                    {
-                        continue;
-                    }
                     // A provider-scoped request never leaves its group; a dict target with no
                     // `model` names no group, so it is skipped too.
                     Next::Fallback(fallback, _)
@@ -706,33 +735,106 @@ impl<H: RouterHost> Call<'_, H> {
                         continue;
                     }
                     Next::Fallback(fallback, order) => {
-                        if let Some(model) = fallback.model()
-                            && model != target.group
-                        {
-                            // A check that raises ends the loop outside its `try`, as the
-                            // chain's own failure.
-                            match self.host.allow_fallback(model).await {
-                                Ok(true) => {}
-                                Ok(false) => continue,
-                                Err(raised) => return Err(Some(raised.into())),
-                            }
-                        }
                         let group = fallback.model().unwrap_or(&target.group).to_owned();
-                        (Tried::Target(fallback.identity()), group, *order)
+                        (Tried::fallback(snapshot, request, fallback), group, *order)
                     }
                 };
+                let mut alias_targets = None;
+                let mut alias_excluded = None;
+                let current_group_failed = tried == failed;
+                let is_alias = matches!(
+                    &tried,
+                    Tried::Target(FallbackTarget::Name(resolved)) if resolved != &group
+                );
                 if chain.attempted.contains(&tried) {
-                    continue;
+                    if !matches!(tried, Tried::Target(FallbackTarget::Name(_)))
+                        || group == target.routed.as_deref().unwrap_or(&target.group)
+                        || !(current_group_failed || is_alias)
+                    {
+                        continue;
+                    }
+                    tried = Tried::AliasHop(group.clone());
+                    if chain.attempted.contains(&tried) {
+                        continue;
+                    }
+                    let alias_level = Level {
+                        snapshot,
+                        op,
+                        request,
+                        target: Target {
+                            group: group.clone(),
+                            ..Target::default()
+                        },
+                        at,
+                        chain,
+                    };
+                    alias_targets = self
+                        .fallback_targets(&alias_level, None, None, error)
+                        .0
+                        .filter(|nested| *nested != targets);
+                    if current_group_failed && let Some(id) = failed_id {
+                        let members: Vec<_> =
+                            group_members(snapshot, &group, request.listing_team_id.as_deref())
+                                .into_iter()
+                                .filter(|d| d.listed_for_team(request.listing_team_id.as_deref()))
+                                .collect();
+                        let skip_batch_only = skips_batch_only(request, &members);
+                        let ids: Vec<_> = members
+                            .iter()
+                            .filter(|d| !skip_batch_only || !d.serves_only_batches())
+                            .map(|d| d.id.clone())
+                            .collect();
+                        let excluded = |member: &String| {
+                            target.excluded.contains(member)
+                                || target.failover_excluded.contains(member)
+                        };
+                        if ids.iter().any(|member| member == id)
+                            && ids.iter().any(|member| member != id && !excluded(member))
+                            && let Ok(cooling) = self.health().cooling(&ids, !skip_batch_only).await
+                            && cooling.iter().any(|(cooled, _)| cooled == id)
+                            && ids.iter().any(|member| {
+                                member != id
+                                    && !excluded(member)
+                                    && !cooling.iter().any(|(cooled, _)| cooled == member)
+                            })
+                        {
+                            alias_excluded = Some(
+                                [target.excluded.as_ref(), target.failover_excluded.as_ref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .cloned()
+                                    .chain(std::iter::once(id.to_owned()))
+                                    .collect::<Arc<[_]>>(),
+                            );
+                            alias_targets = None;
+                        }
+                    }
+                    if alias_targets.is_none() && alias_excluded.is_none() {
+                        continue;
+                    }
+                }
+                if let Next::Fallback(fallback, _) = next
+                    && let Some(model) = fallback.model()
+                    && model != target.group
+                {
+                    match self.host.allow_fallback(model).await {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(raised) => return Err(Some(raised.into())),
+                    }
+                }
+                if is_alias && !matches!(tried, Tried::AliasHop(_)) {
+                    chain.attempted.push(Tried::AliasHop(group.clone()));
                 }
                 chain.attempted.push(tried);
-                if let Next::Fallback(fallback, _) = &next
+                if let Next::Fallback(fallback, _) = next
                     && let Some(merged) = fallback.params()
                 {
                     let mut combined = params.as_deref().cloned().unwrap_or_default();
                     combined.extend(merged.iter().map(|(k, v)| (k.clone(), v.clone())));
                     params = Some(Arc::new(combined));
                 }
-                match &next {
+                match next {
                     Next::Fallback(fallback, _) if fallback.model().is_none() => {
                         if let Some(model) = fallback.unroutable_model() {
                             unroutable = Some(model.clone());
@@ -761,9 +863,9 @@ impl<H: RouterHost> Call<'_, H> {
                     max_fallbacks,
                     unroutable: unroutable.clone(),
                 });
-                let excluded = match &next {
+                let excluded = match next {
                     Next::Failover(_, excluded) => excluded.clone(),
-                    _ => target.excluded.clone(),
+                    _ => alias_excluded.unwrap_or_else(|| target.excluded.clone()),
                 };
                 let next = Target {
                     group: group.clone(),
@@ -783,19 +885,25 @@ impl<H: RouterHost> Call<'_, H> {
                 // A non-string `model` is a hop that fails before any attempt, on an error its
                 // own level's fallback lookup raises too, so it walks no chain of its own.
                 let result = match &unroutable {
-                    Some(_) => Err(Error::UnknownModel {
+                    Some(_) => Err(Some(Error::UnknownModel {
                         model: group.clone(),
-                    }),
+                    })),
                     None => {
-                        self.with_fallbacks(Level {
+                        let mut level = Level {
                             snapshot,
                             op,
                             request,
                             target: next,
                             at,
                             chain,
-                        })
-                        .await
+                        };
+                        match alias_targets {
+                            Some(targets) => {
+                                self.run_fallbacks(&mut level, targets, error, failed_id)
+                                    .await
+                            }
+                            None => self.with_fallbacks(level).await.map_err(Some),
+                        }
                     }
                 };
                 self.host.observe(&RouterEvent::FallbackDone {
@@ -811,10 +919,11 @@ impl<H: RouterHost> Call<'_, H> {
                         response.attempted_fallbacks = hop;
                         return Ok(response);
                     }
-                    Err(raised) if ends_call(&raised) || may_have_created(&raised) => {
+                    Err(Some(raised)) if ends_call(&raised) || may_have_created(&raised) => {
                         return Err(Some(raised));
                     }
-                    Err(raised) => last_hop_error = Some(raised),
+                    Err(Some(raised)) => last_hop_error = Some(raised),
+                    Err(None) => {}
                 }
             }
             Err(last_hop_error)
