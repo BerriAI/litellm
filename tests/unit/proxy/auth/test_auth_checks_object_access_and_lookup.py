@@ -5216,6 +5216,8 @@ async def test_reject_clientside_metadata_tags_enabled_with_tags(route):
         ({"metadata": json.dumps({"tags": ["custom-tag"]})}, True),
         ({"litellm_metadata": {"custom_field": "value"}}, False),
         ({"tags": "not-a-tag-list"}, False),
+        ({"tags": []}, False),
+        ({"tags": [litellm.constants.SYSTEM_TAG_PREFIXES[0] + "spoofed"]}, False),
     ],
     ids=[
         "root_tags",
@@ -5224,13 +5226,13 @@ async def test_reject_clientside_metadata_tags_enabled_with_tags(route):
         "metadata_json_string_tags",
         "litellm_metadata_without_tags",
         "root_tags_not_a_list",
+        "root_tags_empty",
+        "root_tags_only_system_tag",
     ],
 )
 async def test_reject_clientside_metadata_tags_covers_every_field_the_spend_path_reads_tags_from(
     client_fields: dict[str, object], rejected: bool
 ):
-    from fastapi import Request
-
     from litellm.proxy.auth.auth_checks import common_checks
 
     async def admitted() -> bool:

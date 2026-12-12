@@ -914,11 +914,16 @@ def _metadata_carries_tags(value: object) -> bool:
     return isinstance(metadata, dict) and "tags" in metadata
 
 
+def _has_caller_tag(tags: Iterable[object]) -> bool:
+    return any(not is_system_tag(tag) for tag in tags if not isinstance(tag, str) or tag.strip())
+
+
 def client_sent_tags(request_data: Mapping[str, object], header_tags: str = "") -> bool:
+    root_tags: Final = request_data.get("tags")
     return (
-        isinstance(request_data.get("tags"), list)
+        (isinstance(root_tags, list) and _has_caller_tag(_OBJECT_LIST_ADAPTER.validate_python(root_tags)))
         or any(_metadata_carries_tags(request_data.get(field)) for field in ("metadata", "litellm_metadata"))
-        or any(member.strip() for member in header_tags.split(","))
+        or _has_caller_tag(header_tags.split(","))
     )
 
 
