@@ -547,6 +547,8 @@ class BaseOpenAILLM:
         _cached_client: Final = litellm.in_memory_llm_clients_cache.get_cache(
             _cache_key, loop_bound=_is_loop_bound(client_initialization_params)
         )
+        if isinstance(_cached_client, (OpenAI, AsyncOpenAI)) and _cached_client.is_closed():
+            return None
         return _cached_client
 
     @staticmethod
