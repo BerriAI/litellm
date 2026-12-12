@@ -2148,6 +2148,25 @@ describe("CreateMCPServer", () => {
       args: ["mcp-server-sqlite"],
     };
 
+    it("requires startup arguments before submitting an edited local preset", async () => {
+      render(<CreateMCPServer {...defaultProps} prefillData={sqlitePrefill} stdioEnabled />);
+      const field = await screen.findByRole("textbox", { name: /Stdio Configuration/ });
+      const save = screen.getByRole("button", { name: "Add MCP Server" });
+      fireEvent.change(field, { target: { value: JSON.stringify({ command: "node", args: [] }) } });
+      await userEvent.click(save);
+      expect(await screen.findByText("Enter at least one startup argument in the args array.")).toBeVisible();
+      expect(networking.createMCPServer).not.toHaveBeenCalled();
+
+      fireEvent.change(field, { target: { value: JSON.stringify({ command: "node", args: ["server.js"] }) } });
+      await userEvent.click(save);
+      await waitFor(() =>
+        expect(networking.createMCPServer).toHaveBeenCalledWith(
+          defaultProps.accessToken,
+          expect.objectContaining({ command: "node", args: ["server.js"] }),
+        ),
+      );
+    });
+
     it("explains that a catalog stdio server cannot be added while the proxy has stdio off", async () => {
       render(<CreateMCPServer {...defaultProps} prefillData={sqlitePrefill} stdioEnabled={false} />);
 

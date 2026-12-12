@@ -22,7 +22,7 @@ export function catalogServerDraft(server: DiscoverableMCPServer): MountedFormVa
     draft.stdio_config = JSON.stringify(
       {
         command: server.command || "<Command to start your MCP server>",
-        args: server.args ?? [],
+        args: server.args?.length ? server.args : ["<Startup argument>"],
         ...(variables.length > 0 && {
           env: Object.fromEntries(variables.map((v) => [v.name, `<${v.description || v.name}>`])),
         }),

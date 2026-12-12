@@ -34,7 +34,8 @@ describe("bundled discovery presets", () => {
     const config = JSON.parse(String(draft.stdio_config));
     if (server.command) expect(config.command).toBe(server.command);
     else expect(config.command).toMatch(/^<.+>$/);
-    expect(config.args).toEqual(server.args);
+    if (server.args?.length) expect(config.args).toEqual(server.args);
+    else expect(config.args).toEqual([expect.stringMatching(/^<.+>$/)]);
     expect(Object.keys(config.env ?? {})).toEqual((server.env_vars ?? []).map((variable) => variable.name));
   });
 });

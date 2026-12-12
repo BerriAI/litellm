@@ -13746,6 +13746,7 @@
       "tooltip": "Paste your stdio MCP server configuration in JSON format. You can use the full mcpServers structure from config.yaml or just the inner server configuration.",
       "errors": {
         "required": "Please enter stdio configuration",
+        "argsRequired": "Enter at least one startup argument in the args array.",
         "invalidJson": "Please enter valid JSON"
       }
     },

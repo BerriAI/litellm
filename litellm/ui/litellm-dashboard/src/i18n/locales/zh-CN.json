@@ -13458,6 +13458,7 @@
       "tooltip": "粘贴 JSON 格式的 stdio MCP 服务器配置。可使用 config.yaml 中完整的 mcpServers 结构，也可仅粘贴内部的服务器配置。",
       "errors": {
         "required": "请输入 stdio 配置",
+        "argsRequired": "请在 args 数组中至少输入一个启动参数。",
         "invalidJson": "请输入有效的 JSON"
       }
     },

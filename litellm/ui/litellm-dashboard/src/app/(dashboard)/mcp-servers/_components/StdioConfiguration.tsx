@@ -6,6 +6,7 @@ import { SimpleTooltip } from "@/components/ui/tooltip";
 import { McpFormField as MountedFormField } from "./McpFormField";
 import { requiredRule } from "@/components/common_components/formRules";
 import { Textarea } from "@/components/ui/textarea";
+import { parseStdioConfig } from "./createServerPayload";
 import { parsesAsJson, textControl } from "./mcpFieldRules";
 
 interface StdioConfigurationProps {
@@ -51,6 +52,13 @@ const StdioConfiguration: React.FC<StdioConfigurationProps> = ({ isVisible, requ
         validate: {
           ...(required ? { required: requiredRule(t("mcpServers.stdioConfiguration.errors.required")) } : {}),
           json: parsesAsJson(t("mcpServers.stdioConfiguration.errors.invalidJson")),
+          args: (value) => {
+            if (!catalogTemplate || typeof value !== "string" || !value) return true;
+            const config = parseStdioConfig(value);
+            if (config.kind === "invalid") return t("mcpServers.stdioConfiguration.errors.invalidJson");
+            const args = config.fields.args;
+            return (Array.isArray(args) && args.length > 0) || t("mcpServers.stdioConfiguration.errors.argsRequired");
+          },
           placeholders: (value) => {
             const unfilled = catalogTemplate
               ?.match(/<[^<>]+>/g)
