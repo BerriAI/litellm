@@ -13661,7 +13661,13 @@ export interface paths {
          *     - soft_budget: *Optional[float]* - [Not Implemented Yet] Get a slack alert when this soft budget is reached. Don't block requests.
          *     - model_max_budget: *Optional[dict]* - Max budget for a specific model
          *     - budget_duration: *Optional[str]* - Frequency of reseting org budget
-         *     - metadata: *Optional[dict]* - Metadata for organization, store information for organization. Example metadata - {"extra_info": "some info"}
+         *     - metadata: *Optional[dict]* - Set `max_budget_alert_emails` to a map such as
+         *       `{"50": ["finance@example.com"], "100": ["ops@example.com"]}` to email these recipients
+         *       when combined organization spend reaches each percentage of a positive max_budget.
+         *       Enable `email` in `general_settings.alerting` and configure an email provider.
+         *       LiteLLM queues one alert per recipient and threshold in each organization budget period.
+         *       Removing an address from a threshold cancels pending retries for that address.
+         *       New recipients only receive alerts for future crossings.
          *     - blocked: *bool* - Flag indicating if the org is blocked or not - will stop all calls from keys with this org_id.
          *     - tags: *Optional[List[str]]* - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
          *     - organization_id: *Optional[str]* - The organization id of the team. Default is None. Create via `/organization/new`.
@@ -17943,7 +17949,7 @@ export interface paths {
          * @description Compare the spend LiteLLM captured for a provider against that provider's own bill, per UTC day.
          *
          *     Admin only. Reads the provider's billing API with the billing credential set on the proxy
-         *     (OpenAI: `OPENAI_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
+         *     (OpenAI: `OPENAI_ADMIN_KEY`; Anthropic: `ANTHROPIC_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
          *
          *     Example:
          *     ```
@@ -32891,7 +32897,7 @@ export interface components {
              * Provider
              * @enum {string}
              */
-            provider: "openai" | "bedrock" | "azure" | "vertex_ai";
+            provider: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
             /** Provider Spend */
             provider_spend: number;
             /** Start Date */
@@ -34742,7 +34748,7 @@ export interface components {
             self_serve_budget_policy?: ("disabled" | "lower_only" | "ceiling") | null;
             /** @description Opt-in external scanner for manual admin review of skill submissions */
             skill_scanner?: components["schemas"]["SkillScannerConfig"] | null;
-            /** @description Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY). Publishes litellm_spend_capture_rate per provider and alerts when the ratio over the lookback window falls under the threshold (default 0.9). Off unless set. */
+            /** @description Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY, Anthropic via ANTHROPIC_ADMIN_KEY). Publishes litellm_spend_capture_rate per provider and alerts when the ratio over the lookback window falls under the threshold (default 0.9). Off unless set. */
             spend_capture_rate_check?: components["schemas"]["SpendCaptureRateCheckSettings"] | null;
             /** @description Which keys of LiteLLM_SpendLogs.metadata are written to the database. Set exactly one of 'include' (write only these keys) or 'exclude' (drop these keys). 'status' and 'cold_storage_object_key' are always written. Daily spend tables, budgets and logging callbacks still see every key. Unset writes every key */
             spend_logs_metadata_fields?: components["schemas"]["SpendLogsMetadataFields"] | null;
@@ -52745,6 +52751,12 @@ export interface components {
          */
         SpendCaptureRateCheckSettings: {
             /**
+             * Anthropic Workspace Ids
+             * @description Scope the Anthropic bill to these workspace ids; empty compares against the whole organization. Captured spend is never scoped, so list every workspace LiteLLM's Anthropic keys belong to
+             * @default []
+             */
+            anthropic_workspace_ids: string[];
+            /**
              * Azure Cost Management Scopes
              * @description Azure Cost Management scopes summed as the Azure bill, such as /subscriptions/<id> or /subscriptions/<id>/resourceGroups/<name>. Required for the azure provider
              * @default []
@@ -52806,7 +52818,7 @@ export interface components {
              *       "openai"
              *     ]
              */
-            providers: ("openai" | "bedrock" | "azure" | "vertex_ai")[];
+            providers: ("openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic")[];
             /**
              * Settle Days
              * @description Most recent UTC days left out of the window, today included, so a bill that lags is not read early
@@ -85219,8 +85231,8 @@ export interface operations {
                 start_date: string;
                 /** @description Last UTC day of the range, YYYY-MM-DD, inclusive */
                 end_date: string;
-                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google credentials, all three scoped by general_settings.spend_capture_rate_check */
-                provider?: "openai" | "bedrock" | "azure" | "vertex_ai";
+                /** @description Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by spend_capture_rate_check.anthropic_workspace_ids; bedrock reads AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google credentials, all three scoped by general_settings.spend_capture_rate_check */
+                provider?: "openai" | "bedrock" | "azure" | "vertex_ai" | "anthropic";
                 /** @description Ratio under which the report flags below_threshold */
                 threshold?: number;
                 /** @description Ratio over which the report flags above_threshold */

@@ -73,12 +73,15 @@ from ..utils import (
     REASONING_EFFORT_OFF,
     ClientEffort,
     ThinkingOffSwitch,
+    current_messages_key_hash_stamp,
     litellm_logging_obj_from_kwargs,
     local_model_name,
     maps_bare_output_effort,
     model_excludes_effort,
     normalize_reasoning_effort_value,
+    preserving_original_request_for_replay,
     reasoning_off_level,
+    record_recovered_messages_adapter_error,
     thinking_off_switch,
     unset_reasoning_effort,
 )
@@ -483,6 +486,7 @@ def _responses_api_refuses_reasoning_effort(model: str, custom_llm_provider: str
 
 @dataclass(frozen=True, slots=True)
 class _RefusedField:
+    trigger: str
     refusal: str
     reason: str
     sent: Callable[[Mapping[str, object]], bool]
@@ -490,6 +494,12 @@ class _RefusedField:
 
     def refused(self, error: Exception) -> bool:
         return isinstance(error, litellm.BadRequestError) and self.refusal in error.message
+
+
+@dataclass(frozen=True, slots=True)
+class _RefusedFieldRetry:
+    trigger: str
+    retry_kwargs: Mapping[str, object]
 
 
 def _sends_summary(responses_kwargs: Mapping[str, object]) -> bool:
@@ -523,12 +533,14 @@ def _without_web_search_filters(responses_kwargs: Mapping[str, object]) -> Mappi
 
 _REFUSED_FIELDS: Final = (
     _RefusedField(
+        trigger="reasoning_summary_drop",
         refusal=_UNVERIFIED_ORGANIZATION_SUMMARY_REFUSAL,
         reason="reasoning.summary, its OpenAI organization cannot get reasoning summaries until it is verified",
         sent=_sends_summary,
         without=_without_summary,
     ),
     _RefusedField(
+        trigger="web_search_filters_drop",
         refusal=_WEB_SEARCH_FILTERS_REFUSAL,
         reason="web search domain filters, OpenAI does not take them on this model",
         sent=_sends_web_search_filters,
@@ -550,13 +562,13 @@ def _resent_without_refused_fields(
 
 def _retry_without_refused_field(
     responses_kwargs: Mapping[str, object], error: litellm.BadRequestError, *, model: str, drop_params: bool
-) -> Mapping[str, object] | None:
+) -> _RefusedFieldRetry | None:
     droppable: Final = _droppable_fields(responses_kwargs, drop_params=drop_params)
     refused: Final = next((field for field in droppable if field.refused(error)), None)
     if refused is None:
         return None
     verbose_logger.warning("Retrying %s without %s, because drop_params is set", model, refused.reason)
-    return refused.without(responses_kwargs)
+    return _RefusedFieldRetry(trigger=refused.trigger, retry_kwargs=refused.without(responses_kwargs))
 
 
 def _maps_reasoning(
@@ -752,7 +764,12 @@ def _build_responses_kwargs(
     # Forward litellm-specific kwargs (api_key, api_base, logging obj, etc.)
     excluded: Final = (
         CONVERTED_STREAM_KEYS
-        | {"anthropic_messages", "mcp_servers", "cache_control", "inference_geo"}
+        | {
+            "anthropic_messages",
+            "mcp_servers",
+            "cache_control",
+            "inference_geo",
+        }
         | (frozenset({"reasoning_effort"}) if client_effort_dropped or withholds_deployment_effort else frozenset())
     )
     for key, value in forwarded_kwargs.items():
@@ -772,8 +789,12 @@ def _build_responses_kwargs(
             responses_kwargs[key] = value
 
     explicit_prompt_cache_key: Final = forwarded_kwargs.get("prompt_cache_key")
+    stamp: Final = current_messages_key_hash_stamp()
+    cache_key_hint: Final = None if stamp is None else stamp.cache_key_hint
     if explicit_prompt_cache_key is not None:
         responses_kwargs["prompt_cache_key"] = explicit_prompt_cache_key
+    elif "prompt_cache_key" not in responses_kwargs and cache_key_hint is not None:
+        responses_kwargs["prompt_cache_key"] = cache_key_hint
 
     explicit_service_tier: Final = forwarded_kwargs.get("service_tier")
     if explicit_service_tier not in (None, "auto"):
@@ -816,12 +837,20 @@ async def _aresponses_dropping_refused_fields(
         with _resent_without_refused_fields(responses_kwargs, drop_params=drop_params):
             return await litellm.aresponses(**responses_kwargs)
     except litellm.BadRequestError as error:
-        retry_kwargs: Final = _retry_without_refused_field(
-            responses_kwargs, error, model=_kwarg_text(responses_kwargs, "model"), drop_params=drop_params
-        )
-        if retry_kwargs is None:
+        model: Final = _kwarg_text(responses_kwargs, "model")
+        retry: Final = _retry_without_refused_field(responses_kwargs, error, model=model, drop_params=drop_params)
+        if retry is None:
             raise
-        return await _aresponses_dropping_refused_fields(retry_kwargs, drop_params=drop_params)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(responses_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger=retry.trigger,
+            model=model,
+            retried_request_kwargs=retry.retry_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return await _aresponses_dropping_refused_fields(retry.retry_kwargs, drop_params=drop_params)
 
 
 def _responses_dropping_refused_fields(
@@ -831,12 +860,20 @@ def _responses_dropping_refused_fields(
         with _resent_without_refused_fields(responses_kwargs, drop_params=drop_params):
             return litellm.responses(**responses_kwargs)
     except litellm.BadRequestError as error:
-        retry_kwargs: Final = _retry_without_refused_field(
-            responses_kwargs, error, model=_kwarg_text(responses_kwargs, "model"), drop_params=drop_params
-        )
-        if retry_kwargs is None:
+        model: Final = _kwarg_text(responses_kwargs, "model")
+        retry: Final = _retry_without_refused_field(responses_kwargs, error, model=model, drop_params=drop_params)
+        if retry is None:
             raise
-        return _responses_dropping_refused_fields(retry_kwargs, drop_params=drop_params)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(responses_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger=retry.trigger,
+            model=model,
+            retried_request_kwargs=retry.retry_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return _responses_dropping_refused_fields(retry.retry_kwargs, drop_params=drop_params)
 
 
 def _messages_without_rejected_reasoning(
@@ -871,7 +908,16 @@ async def _aresponses_without_rejected_reasoning(
         if replayed_messages is None:
             raise
         replay_kwargs: Final = responses_kwargs_for(replayed_messages)
-        return replay_kwargs, await _aresponses_dropping_refused_fields(replay_kwargs, drop_params=drop_params)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(responses_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger="rejected_encrypted_reasoning_strip",
+            model=_kwarg_text(responses_kwargs, "model"),
+            retried_request_kwargs=replay_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return replay_kwargs, await _aresponses_dropping_refused_fields(replay_kwargs, drop_params=drop_params)
 
 
 def _responses_without_rejected_reasoning(
@@ -889,7 +935,16 @@ def _responses_without_rejected_reasoning(
         if replayed_messages is None:
             raise
         replay_kwargs: Final = responses_kwargs_for(replayed_messages)
-        return replay_kwargs, _responses_dropping_refused_fields(replay_kwargs, drop_params=drop_params)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(responses_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger="rejected_encrypted_reasoning_strip",
+            model=_kwarg_text(responses_kwargs, "model"),
+            retried_request_kwargs=replay_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return replay_kwargs, _responses_dropping_refused_fields(replay_kwargs, drop_params=drop_params)
 
 
 class LiteLLMMessagesToResponsesAPIHandler:

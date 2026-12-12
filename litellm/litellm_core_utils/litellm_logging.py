@@ -9,6 +9,7 @@ import itertools
 import json
 import math
 import os
+import pickle
 import re
 import subprocess
 import sys
@@ -999,6 +1000,40 @@ def _isolated_copy(value: _Isolated) -> _Isolated:
         return copy.copy(value)
 
 
+def try_deepcopy_for_retry(value: _Isolated) -> _Isolated | None:
+    try:
+        return copy.deepcopy(value)
+    except (
+        TypeError,
+        copy.Error,
+        pickle.PickleError,
+        AttributeError,
+        RecursionError,
+        NotImplementedError,
+    ) as exc:
+        verbose_logger.debug("Skipping deep copy before retry for uncopyable request value: %s", exc)
+        return None
+
+
+def _copy_mapping_for_retry(request_data: Mapping[str, _Isolated]) -> Mapping[str, _Isolated]:
+    copied: Final = try_deepcopy_for_retry(request_data)
+    if copied is not None:
+        return copied
+    return dict(request_data)
+
+
+def _copy_value_for_retry(value: object) -> object:
+    if value is None:
+        return None
+    copied: Final = try_deepcopy_for_retry(value)
+    if copied is not None:
+        return copied
+    mapping: Final = object_mapping(value)
+    if mapping is not None:
+        return dict(mapping)
+    return value
+
+
 def _log_prepare_callbacks(callbacks: Iterable[object], call_type: str) -> tuple[object, ...]:
     return tuple(
         sorted(dict.fromkeys(callbacks), key=lambda callback: not _reads_messages_before_masking(callback, call_type))
@@ -1233,6 +1268,21 @@ def router_pricing_provider(litellm_params: object) -> str | None:
     return next((provider for provider in providers if isinstance(provider, str) and provider), None)
 
 
+class _PreservingOriginalRequestForReplay:
+    __slots__ = ("_logging_obj", "_previous")
+
+    def __init__(self, logging_obj: "Logging") -> None:
+        self._logging_obj: Final = logging_obj
+        self._previous: bool = False
+
+    def __enter__(self) -> None:
+        self._previous = self._logging_obj.replaying_recovered_request
+        self._logging_obj.replaying_recovered_request = True
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self._logging_obj.replaying_recovered_request = self._previous
+
+
 def _parse_retry_request_body(body: object) -> Mapping[str, object] | None:
     if isinstance(body, Mapping):
         try:
@@ -1390,6 +1440,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.stream = stream
         self.passthrough_model_parameters: Mapping[str, object] | None = None
         self.recovered_provider_errors: Sequence[StandardLoggingRecoveredProviderError] | None = None
+        self.replaying_recovered_request: bool = False
         self._in_retry_request: bool = False
         self._retry_original_complete_input_dict: object = None
         self._has_retry_original_complete_input_dict: bool = False
@@ -1852,9 +1903,12 @@ class Logging(LiteLLMLoggingBaseClass):
             if effective_retried_body is None
             else {
                 "recovered_provider_errors": recorded,
-                "retried_request_body": copy.deepcopy(effective_retried_body),
+                "retried_request_body": _copy_mapping_for_retry(effective_retried_body),
             }
         )
+
+    def preserving_original_request_for_replay(self) -> _PreservingOriginalRequestForReplay:
+        return _PreservingOriginalRequestForReplay(self)
 
     def _stamp_api_call_start_time(self) -> None:
         if LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL not in self.model_call_details:
@@ -1867,7 +1921,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def _record_retry_pre_call(self, additional_args: Mapping[str, object], api_key: object = None) -> None:
         parsed_body: Final = _parse_retry_request_body(additional_args.get("complete_input_dict"))
         if parsed_body is not None:
-            self._pending_retried_request_body = copy.deepcopy(parsed_body)
+            self._pending_retried_request_body = _copy_mapping_for_retry(parsed_body)
         api_base: Final = additional_args.get("api_base")
         self.record_call_target(
             str(api_base) if api_base else None,
@@ -1886,7 +1940,9 @@ class Logging(LiteLLMLoggingBaseClass):
                     pass
                 else:
                     if "complete_input_dict" in existing_map:
-                        self._retry_original_complete_input_dict = copy.deepcopy(existing_map["complete_input_dict"])
+                        self._retry_original_complete_input_dict = _copy_value_for_retry(
+                            existing_map["complete_input_dict"]
+                        )
                         self._has_retry_original_complete_input_dict = True
         previous: Final = self._in_retry_request
         self._in_retry_request = True
@@ -1906,6 +1962,8 @@ class Logging(LiteLLMLoggingBaseClass):
         user: object = None,
         **additional_params: object,
     ):
+        if self.replaying_recovered_request and "optional_params" in self.model_call_details:
+            return
         logged_provider: Final = _text(self.model_call_details.get("custom_llm_provider"))
         params_provider: Final = _text(self._litellm_params_view.get("custom_llm_provider"))
         self.optional_params = optional_params
@@ -2066,6 +2124,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
         Allows pre-call hooks to update the messages before the call is made
         """
+        if self.replaying_recovered_request and self.messages is not None:
+            return
         logged: Final = [{"role": "user", "content": messages}] if isinstance(messages, str) else messages
         self.messages = logged
         self.model_call_details["messages"] = logged
@@ -2387,10 +2447,25 @@ class Logging(LiteLLMLoggingBaseClass):
         self.record_call_credential(api_key, headers)
         self.model_call_details["litellm_params"]["api_base"] = self._get_masked_api_base(api_base)
 
-    def _pre_call(self, input: object, api_key: object, model: object = None, additional_args={}):
+    def _pre_call(
+        self,
+        input: object,
+        api_key: object,
+        model: object = None,
+        additional_args: Mapping[str, object] = EMPTY_MAPPING,
+    ):
         """
         Common helper function across the sync + async pre-call function
         """
+        if self.replaying_recovered_request:
+            request_args: Final = as_str_mapping(additional_args)
+            complete_input_dict: Final = (
+                as_str_mapping(request_args.get("complete_input_dict")) if request_args is not None else None
+            )
+            if complete_input_dict is not None:
+                self.model_call_details["retried_request_body"] = _copy_mapping_for_retry(complete_input_dict)
+            if "input" in self.model_call_details and "additional_args" in self.model_call_details:
+                return
 
         self._has_retry_original_complete_input_dict = False
         self._retry_original_complete_input_dict = None
@@ -2437,7 +2512,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 additional_args=additional_args,
             )
             # log raw request to provider (like LangFuse) -- if opted in.
-            if self.log_raw_request_response is True or litellm.log_raw_request_response is True:
+            if (self.log_raw_request_response is True or litellm.log_raw_request_response is True) and not (
+                self.replaying_recovered_request and "raw_request_typed_dict" in self.model_call_details
+            ):
                 _litellm_params: Final = require_attributes(
                     self._model_call_details_view.get("litellm_params", dict[str, object]()), _ParamsLookup, "get"
                 )
@@ -2658,18 +2735,48 @@ class Logging(LiteLLMLoggingBaseClass):
                 else _ORIGINAL_RESPONSE_NOT_RETAINED
             )
         try:
-            self.model_call_details["input"] = input
+            preserve_original: Final = (
+                self.replaying_recovered_request
+                and "input" in self.model_call_details
+                and "additional_args" in self.model_call_details
+            )
             self.model_call_details["api_key"] = api_key
-            self.model_call_details["original_response"] = original_response
-            if self._has_retry_original_complete_input_dict:
-                preserved_input: Final = copy.deepcopy(self._retry_original_complete_input_dict)
-                self.model_call_details["additional_args"] = (
-                    {**additional_args, "complete_input_dict": preserved_input}
-                    if isinstance(additional_args, Mapping)
-                    else {"complete_input_dict": preserved_input}
-                )
+            if not preserve_original:
+                self.model_call_details["input"] = input
+                if self._has_retry_original_complete_input_dict:
+                    preserved_input: Final = _copy_value_for_retry(self._retry_original_complete_input_dict)
+                    self.model_call_details["additional_args"] = (
+                        {**additional_args, "complete_input_dict": preserved_input}
+                        if isinstance(additional_args, Mapping)
+                        else {"complete_input_dict": preserved_input}
+                    )
+                else:
+                    self.model_call_details["additional_args"] = additional_args
             else:
-                self.model_call_details["additional_args"] = additional_args
+                existing_additional_args: Final = as_str_mapping(self.model_call_details.get("additional_args"))
+                incoming_additional_args: Final = as_str_mapping(additional_args)
+                has_incoming_body: Final = incoming_additional_args is not None and bool(
+                    incoming_additional_args.get("complete_input_dict")
+                )
+                has_existing_body: Final = (
+                    existing_additional_args is not None and "complete_input_dict" in existing_additional_args
+                )
+                if (
+                    has_incoming_body
+                    and has_existing_body
+                    and not should_redact_message_logging(self.model_call_details)
+                ):
+                    assert incoming_additional_args is not None and existing_additional_args is not None
+                    preserved_replay_input: Final = _copy_value_for_retry(
+                        existing_additional_args["complete_input_dict"]
+                    )
+                    self.model_call_details["additional_args"] = {
+                        **incoming_additional_args,
+                        "complete_input_dict": preserved_replay_input,
+                    }
+                else:
+                    self.model_call_details["additional_args"] = additional_args
+            self.model_call_details["original_response"] = original_response
             self.model_call_details["log_event_type"] = "post_api_call"
 
             attr: Literal["warning", "debug"]
