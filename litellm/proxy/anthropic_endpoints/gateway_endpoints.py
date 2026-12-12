@@ -27,7 +27,7 @@ from typing import Annotated, Final
 
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import JSONResponse
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import Field, ValidationError
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
@@ -37,7 +37,20 @@ from litellm.constants import (
     CLI_SSO_SESSION_TTL_SECONDS,
     LITELLM_CLI_SOURCE_IDENTIFIER,
 )
-from litellm.proxy._types import CLAUDE_CODE_GATEWAY_PREFIX, LiteLLM_UserTable, LitellmUserRoles
+from litellm.proxy._types import (
+    CLAUDE_CODE_GATEWAY_MANAGED_SETTINGS_KEY,
+    CLAUDE_CODE_GATEWAY_PREFIX,
+    LiteLLM_UserTable,
+    LitellmUserRoles,
+    UserAPIKeyAuth,
+)
+from litellm.proxy.anthropic_endpoints.claude_code_managed_settings import (
+    LoadTeamManagedSettings,
+    ManagedSettings,
+    effective_managed_settings,
+    load_team_managed_settings,
+    parse_managed_settings,
+)
 from litellm.proxy.anthropic_endpoints.endpoints import anthropic_response, count_tokens
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -71,7 +84,6 @@ _REFRESH_TOKEN_GRANT: Final = "refresh_token"
 _DEVICE_CODE_SEPARATOR: Final = "."
 _DEVICE_POLL_INTERVAL_SECONDS: Final = 5
 _SECONDS_PER_HOUR: Final = 3600
-_MANAGED_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _NO_SETTINGS: Final[Mapping[str, object]] = MappingProxyType({})
 _POST_ONLY: Final = ["POST"]
 
@@ -116,7 +128,7 @@ class _DeviceAuthorizationBody(LiteLLMBaseModel):
 class _ManagedSettingsBody(LiteLLMBaseModel):
     uuid: str
     checksum: str
-    settings: dict[str, object]
+    settings: ManagedSettings
 
 
 def _general_settings() -> Mapping[str, object]:
@@ -136,11 +148,12 @@ def ensure_gateway_enabled() -> None:
         raise HTTPException(status_code=404, detail="Claude Code gateway is not enabled")
 
 
-def _managed_settings() -> dict[str, object] | None:
-    settings: Final[object] = _general_settings().get("claude_code_gateway_managed_settings")
-    if not isinstance(settings, dict):
-        return None
-    return _MANAGED_SETTINGS_ADAPTER.validate_python(settings)
+def _managed_settings() -> ManagedSettings | None:
+    return parse_managed_settings(_general_settings().get(CLAUDE_CODE_GATEWAY_MANAGED_SETTINGS_KEY))
+
+
+def _team_managed_settings_loader() -> LoadTeamManagedSettings:
+    return load_team_managed_settings
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,11 +466,15 @@ async def oauth_revoke(request: Request) -> Response:
     )
 
 
-@router.get("/managed/settings", include_in_schema=False, dependencies=_AUTHENTICATED)
-async def managed_settings(request: Request) -> Response:
+@router.get("/managed/settings", include_in_schema=False)
+async def managed_settings(
+    request: Request,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    load_team_settings: Annotated[LoadTeamManagedSettings, Depends(_team_managed_settings_loader)],
+) -> Response:
     ensure_gateway_enabled()
 
-    settings: Final = _managed_settings()
+    settings: Final = effective_managed_settings(_managed_settings(), await load_team_settings(user_api_key_dict))
     if settings is None:
         return Response(status_code=404)
 

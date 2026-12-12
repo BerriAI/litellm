@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 from litellm.caching.dual_cache import DualCache
 from litellm.proxy._types import ProxyException
 from litellm.proxy.anthropic_endpoints import gateway_endpoints
+from litellm.proxy.anthropic_endpoints.claude_code_managed_settings import ManagedSettings
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.management_endpoints.ui_sso import (
     _get_cli_sso_flow_cache_key,
@@ -135,6 +136,16 @@ class _Minter:
         return MintedProxyCredential(key=f"sk-cli-{user_id}", expires_in=7200, user_id=user_id, team_id=team_id)
 
 
+class _TeamSettingsLoader:
+    def __init__(self, settings: ManagedSettings | None) -> None:
+        self.settings: Final = settings
+        self.callers: tuple[object, ...] = ()
+
+    async def __call__(self, user_api_key_dict: object) -> ManagedSettings | None:
+        self.callers = (*self.callers, user_api_key_dict)
+        return self.settings
+
+
 def _real_auth_proxy_attrs() -> Mapping[str, object]:
     proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.internal_usage_cache.dual_cache = AsyncMock()
@@ -158,6 +169,7 @@ def _gateway_env(
     *,
     enabled: bool = True,
     managed_settings: Mapping[str, object] | None = None,
+    team_settings: _TeamSettingsLoader | None = None,
     cache: DualCache | None = None,
     claim_cache: DualCache | None = None,
     minter: _Minter | None = None,
@@ -175,6 +187,9 @@ def _gateway_env(
     app.add_middleware(PrometheusAuthMiddleware)
     app.include_router(gateway_endpoints.router)
     app.dependency_overrides[gateway_endpoints._proxy_credential_minter] = lambda: minter or _Minter()
+    app.dependency_overrides[gateway_endpoints._team_managed_settings_loader] = lambda: (
+        team_settings or (_TeamSettingsLoader(None))
+    )
 
     async def _fake_auth() -> object:
         return object()
@@ -575,7 +590,10 @@ def test_token_signs_in_without_a_refresh_token_when_session_signing_is_unusable
         assert replay.status_code == 400
         assert replay.json()["error"] == "expired_token"
         principal = SessionPrincipal(
-            user_id="user-123", client_id=gateway_endpoints.CLAUDE_CODE_CLIENT_ID, audience="proxy_api", team_id="team-a"
+            user_id="user-123",
+            client_id=gateway_endpoints.CLAUDE_CODE_CLIENT_ID,
+            audience="proxy_api",
+            team_id="team-a",
         )
         refused = _refresh(client, _foreign_refresh_token(principal))
     assert refused.status_code == 500
@@ -820,6 +838,41 @@ def test_managed_settings_checksum_tracks_policy_content():
     with _gateway_env(managed_settings={"env": {"FOO": "baz"}}) as (client, _):
         second = client.get("/claude_code_gateway/managed/settings").json()["checksum"]
     assert first != second
+
+
+def test_managed_settings_merges_the_callers_team_settings_over_the_global_base():
+    loader = _TeamSettingsLoader({"permissions": {"defaultMode": "plan", "deny": ["Bash(rm:*)"]}})
+    with _gateway_env(
+        managed_settings={"permissions": {"defaultMode": "acceptEdits", "deny": ["Bash(curl:*)"]}, "env": {"A": "1"}},
+        team_settings=loader,
+    ) as (client, _):
+        resp = client.get("/claude_code_gateway/managed/settings")
+    assert resp.status_code == 200
+    assert resp.json()["settings"] == {
+        "permissions": {"defaultMode": "plan", "deny": ["Bash(curl:*)", "Bash(rm:*)"]},
+        "env": {"A": "1"},
+    }
+    assert len(loader.callers) == 1
+
+
+def test_managed_settings_serves_team_settings_when_no_global_base_is_set():
+    with _gateway_env(team_settings=_TeamSettingsLoader({"env": {"TEAM": "data"}})) as (client, _):
+        resp = client.get("/claude_code_gateway/managed/settings")
+    assert resp.status_code == 200
+    assert resp.json()["settings"] == {"env": {"TEAM": "data"}}
+
+
+def test_managed_settings_checksum_is_per_team_and_304_matches_the_team_checksum():
+    base = {"env": {"A": "1"}}
+    with _gateway_env(managed_settings=base) as (client, _):
+        global_only = client.get("/claude_code_gateway/managed/settings").json()["checksum"]
+    with _gateway_env(managed_settings=base, team_settings=_TeamSettingsLoader({"env": {"B": "2"}})) as (client, _):
+        team = client.get("/claude_code_gateway/managed/settings").json()["checksum"]
+        stale = client.get("/claude_code_gateway/managed/settings", headers={"If-None-Match": f'"{global_only}"'})
+        fresh = client.get("/claude_code_gateway/managed/settings", headers={"If-None-Match": f'"{team}"'})
+    assert team != global_only
+    assert stale.status_code == 200
+    assert fresh.status_code == 304
 
 
 def test_managed_settings_404_when_gateway_disabled():

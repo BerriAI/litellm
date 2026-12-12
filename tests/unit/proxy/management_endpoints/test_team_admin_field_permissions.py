@@ -19,7 +19,11 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
     TeamAdminEditingDisabled,
     TeamAdminFieldNotPermitted,
     TeamAdminKeyEditAllowed,
+    TeamAdminMemberKeyCreationAllowed,
+    TeamAdminMemberKeyCreationDisabled,
     TeamAdminMemberKeyEditingDisabled,
+    TeamAdminMemberKeyOwnerNotPermitted,
+    TeamAdminMemberKeyTypeNotPermitted,
     TeamAdminMetadataKeyProxyControlled,
     TeamMemberDefaults,
     changed_key_fields,
@@ -34,10 +38,6 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
     team_admin_may_raise_max_budget,
     team_admin_member_key_creation_or_raise,
     team_admin_member_key_creation_verdict,
-    TeamAdminMemberKeyCreationAllowed,
-    TeamAdminMemberKeyCreationDisabled,
-    TeamAdminMemberKeyOwnerNotPermitted,
-    TeamAdminMemberKeyTypeNotPermitted,
     team_admin_request_or_raise,
 )
 
@@ -356,6 +356,7 @@ _PROXY_READ_TEAM_METADATA_KEYS: Final = (
     "opik",
     "model_limit_max_borrow_multiple",
     "required_customer_headers",
+    "claude_code_gateway_managed_settings",
 )
 
 _STORED_METADATA: Final = {"cost_center": "eng", "region": "eu", "priority": "high", "guardrails": ["pii"]}
