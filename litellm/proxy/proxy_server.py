@@ -9215,6 +9215,8 @@ class ProxyConfig:
         Scheduled on its own job so a schedule configured from the Admin UI fires whether
         or not `store_model_in_db` is enabled.
         """
+        if store_model_in_db is not True:
+            await sync_ui_settings_to_general_settings(prisma_client)
         if self._should_load_db_object(object_type="model_cost_map"):
             await self._check_and_reload_model_cost_map(prisma_client=prisma_client)
 

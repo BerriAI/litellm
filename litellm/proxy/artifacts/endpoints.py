@@ -96,6 +96,18 @@ async def list_artifacts(
 ) -> ArtifactListResponse:
     """A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows, and
     ``next_offset`` is the ``offset`` to ask for it with."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import sync_ui_settings_to_general_settings
+
+    if (
+        proxy_server.prisma_client is not None
+        and proxy_server.general_settings_view().get("artifacts_enabled") is not True
+    ):
+        if proxy_server.proxy_config.settings.owned_by_config("artifacts_enabled"):
+            raise HTTPException(status_code=404, detail="artifacts_disabled_by_config")
+        await sync_ui_settings_to_general_settings(proxy_server.prisma_client, require_fresh=True)
+        if proxy_server.general_settings_view().get("artifacts_enabled") is not True:
+            raise HTTPException(status_code=404, detail="artifacts_disabled")
     prisma_client, settings = _enabled()
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     sharing: Final = await service.sharing_for(prisma_client, settings)

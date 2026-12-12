@@ -23,7 +23,7 @@ ADMIN_KEY = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_ADMI
 def prisma(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     database = fake_prisma()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
-    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
     monkeypatch.setenv("PROXY_BASE_URL", "https://gateway.example")
     return database
 
@@ -837,7 +837,7 @@ async def test_only_the_owners_own_key_can_share_and_everyone_else_is_told_the_p
 async def test_share_with_a_name_that_could_be_several_people_changes_nothing_and_lists_them(
     prisma, monkeypatch, key, settings
 ):
-    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(proxy_server, "general_settings", {**settings, "artifacts_enabled": True})
     monkeypatch.setattr(proxy_server, "premium_user", True)
     published = await _publish(key, share_with=["guest"])
 
@@ -866,7 +866,7 @@ async def test_share_with_a_name_that_could_be_several_people_changes_nothing_an
 async def test_sharing_with_a_directory_restriction_requires_a_unique_exact_recipient(
     prisma, monkeypatch, key, settings
 ):
-    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setattr(proxy_server, "general_settings", {**settings, "artifacts_enabled": True})
     monkeypatch.setattr(proxy_server, "premium_user", True)
     published = await _publish(key)
     artifact_id = published["artifact_id"]

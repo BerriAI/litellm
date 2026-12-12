@@ -1,5 +1,5 @@
-"""Gateway-native MCP tools that publish, list, find, share and delete artifact pages. Offered unless ``artifacts_enabled``
-is false (or no database is connected), and always acting as the authenticated caller."""
+"""Gateway-native MCP tools that publish, list, find, share and delete artifact pages. Offered when enabled on a
+database-backed gateway, and always acting as the authenticated caller."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace

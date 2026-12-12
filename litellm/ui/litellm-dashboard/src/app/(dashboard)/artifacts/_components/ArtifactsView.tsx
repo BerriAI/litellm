@@ -14,6 +14,7 @@ import {
   ArtifactSection,
   ArtifactVisibility,
   deleteArtifact,
+  enableArtifacts,
   fetchArtifactList,
   updateArtifactSharing,
 } from "../api";
@@ -87,6 +88,30 @@ function ArtifactHeader({
   );
 }
 
+function ArtifactLoadError({ error, isAdmin, onEnabled }: { error: Error; isAdmin: boolean; onEnabled: () => void }) {
+  const { t } = useTranslation();
+  const enable = useMutation({ mutationFn: enableArtifacts, onSuccess: onEnabled });
+  const reason = error instanceof ApiError && error.status === 404 ? error.message : undefined;
+  const disabled = reason === "artifacts_disabled" || reason === "artifacts_disabled_by_config";
+  const canEnable = reason === "artifacts_disabled" && isAdmin;
+  const description = isAdmin ? t("artifacts.view.off.description") : t("artifacts.view.off.askAdmin");
+  const disabledMessage = reason === "artifacts_disabled_by_config" ? t("artifacts.view.off.config") : description;
+  return (
+    <div role="status" className="rounded-lg border bg-muted/40 p-6 text-sm">
+      <div className="font-medium text-foreground">
+        {disabled ? t("artifacts.view.off.title") : t("artifacts.view.loadFailed")}
+      </div>
+      <div className="text-muted-foreground">{disabled ? disabledMessage : error.message}</div>
+      {canEnable && (
+        <Button className="mt-4" disabled={enable.isPending} onClick={() => enable.mutate()}>
+          {t("artifacts.view.off.enable")}
+        </Button>
+      )}
+      {enable.error && <p role="alert">{enable.error.message}</p>}
+    </div>
+  );
+}
+
 function ConfirmArtifactDeletion({
   artifact,
   deleting,
@@ -155,7 +180,6 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
     titleSearch,
     enabled && permitted,
   );
-  const turnedOff = error instanceof ApiError && error.status === 404;
   const invalidateList = useCallback(
     () => queryClient.invalidateQueries({ queryKey: [ARTIFACT_LIST_KEY, scope] }),
     [queryClient, scope],
@@ -200,15 +224,7 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
 
   function renderContent() {
     if (!permitted) return <p role="status">{t("artifacts.browse.adminOnly")}</p>;
-    if (error)
-      return (
-        <div role="status" className="rounded-lg border bg-muted/40 p-6 text-sm">
-          <div className="font-medium text-foreground">
-            {turnedOff ? t("artifacts.view.off.title") : t("artifacts.view.loadFailed")}
-          </div>
-          <div className="text-muted-foreground">{turnedOff ? t("artifacts.view.off.description") : error.message}</div>
-        </div>
-      );
+    if (error) return <ArtifactLoadError error={error} isAdmin={isAdmin} onEnabled={invalidateList} />;
     if (section === "explore")
       return (
         <ExploreGallery
