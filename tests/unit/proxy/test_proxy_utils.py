@@ -3,7 +3,7 @@ import functools
 import json
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, ClassVar, Dict, Final, List, Optional, TypeAlias, Union
 from unittest.mock import Mock
@@ -6894,6 +6894,51 @@ async def test_a_response_a_post_call_hook_refuses_keeps_its_failure_row_beside_
     assert request_ids["failure"] != request_ids["success"]
     assert renamed_apart is (failure_id_before_the_rename == request_ids["success"])
     assert started["failure"] == started["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "request_route", "call_kwargs", "served"), _NON_STREAMS_REFUSED_AFTER_THE_RESPONSE
+)
+async def test_a_refused_response_whose_parked_success_log_is_dropped_keeps_its_own_failure_row(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    request_route: str,
+    call_kwargs: Mapping[str, object],
+    served: Callable[[Mapping[str, object], Logging], Awaitable[None]],
+) -> None:
+    from litellm.caching.caching import Cache, DualCache
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.utils import STREAM_FAILURE_REQUEST_ID_SUFFIX, ProxyLogging
+    from litellm.utils import Rules, function_setup
+
+    rows: Final = _SpendRowIds()
+    monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: rows)])
+    monkeypatch.setattr(litellm, "cache", Cache())
+    requested_at: Final = datetime(2026, 1, 1)
+    logging_obj, request_kwargs = function_setup(
+        original_function=call_type,
+        rules_obj=Rules(),
+        start_time=requested_at,
+        litellm_call_id=f"refused-{call_type}",
+        **call_kwargs,
+    )
+    logging_obj.dynamic_async_success_callbacks = [rows]
+    logging_obj.defer_async_logging = True
+
+    await served(call_kwargs, logging_obj)
+    ProxyBaseLLMRequestProcessing._flush_deferred_async_logging(logging_obj, exception_raised=True)
+    await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
+        request_data={**request_kwargs, "litellm_logging_obj": logging_obj},
+        original_exception=_violation(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route=request_route),
+    )
+    await _eventually(lambda: bool(rows.python_writer))
+
+    [(status, request_id, started)] = rows.python_writer
+    assert status == "failure"
+    assert not str(request_id).endswith(STREAM_FAILURE_REQUEST_ID_SUFFIX)
+    assert started == requested_at.astimezone(timezone.utc)
 
 
 def _served_chat_echoing_its_prompt(logging_obj: Logging) -> AsyncIterator[object]:

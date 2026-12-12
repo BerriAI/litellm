@@ -4316,12 +4316,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
     @property
     def queued_success_log_row(self) -> SuccessLogRow | None:
-        queued: Final = (
-            self.deferred_success_result[:2] if self.deferred_success_result is not None else self._async_success_queued
-        )
-        if queued is None:
+        if self._async_success_queued is None:
             return None
-        result, start_time = queued
+        result, start_time = self._async_success_queued
         served_from_the_cache: Final = self.model_call_details.get("cache_hit") is True or served_from_cache(result)
         return SuccessLogRow(
             start_time=start_time,
