@@ -1603,3 +1603,15 @@ async def test_a_request_the_old_delivery_table_already_accepted_is_not_charged_
     assert await repository.insert_with_deliveries((row,), write_spend_logs=False) == 0
     assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLedger"').fetchone() == (0,)
 
+
+def test_ledger_rows_are_stamped_in_utc_when_the_session_time_zone_is_not_utc(delivery_database):
+    from litellm.repositories.spend_ledger_repository import INSERT_LEDGER_ROWS_SQL
+
+    delivery_database.execute("SET timezone = 'Pacific/Kiritimati'")
+    delivery_database.execute(
+        INSERT_LEDGER_ROWS_SQL.replace("$1", "%s"),
+        ('[{"delivery_id": "zoned", "request_id": "zoned", "accounting_payload": {}, "is_batch": false}]',),
+    )
+    assert delivery_database.execute(
+        "SELECT ABS(EXTRACT(EPOCH FROM (NOW() AT TIME ZONE 'UTC') - created_at)) < 60 FROM \"LiteLLM_SpendLedger\""
+    ).fetchone() == (True,)
