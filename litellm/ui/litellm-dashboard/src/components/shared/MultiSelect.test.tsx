@@ -104,6 +104,23 @@ describe("MultiSelect", () => {
     expect(await screen.findByText("No options found")).toBeInTheDocument();
   });
 
+  it.each(["vs-alpha", "vs-al"])("adds the typed value %s on Enter without submitting the form", async (typed) => {
+    const onValueChange = vi.fn();
+    const onSubmit = vi.fn((event: React.FormEvent) => event.preventDefault());
+    render(
+      <form onSubmit={onSubmit}>
+        <MultiSelect options={OPTIONS} onValueChange={onValueChange} allowCustomValues commitInputOnEnter />
+        <button type="submit">Save</button>
+      </form>,
+    );
+
+    await userEvent.type(screen.getByRole("combobox"), typed);
+    await userEvent.keyboard("{Enter}");
+
+    expect(onValueChange).toHaveBeenCalledWith([typed]);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
   it("splits a comma-separated custom entry into one value per token", async () => {
     const { onValueChange, input } = renderMultiSelect({ allowCustomValues: true });
 

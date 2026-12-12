@@ -285,6 +285,7 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
       {(control) => (
         <MultiSelect
           {...tagsControl(control, t, catalogClient?.scopes)}
+          commitInputOnEnter
           placeholder={t("mcpServers.oauthFormFields.interactive.scopes.placeholder")}
           className="rounded-lg"
         />
@@ -484,6 +485,7 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
             {(control) => (
               <MultiSelect
                 {...tagsControl(control, t)}
+                commitInputOnEnter
                 placeholder={t("mcpServers.oauthFormFields.m2m.scopes.placeholder")}
                 className="rounded-lg"
               />

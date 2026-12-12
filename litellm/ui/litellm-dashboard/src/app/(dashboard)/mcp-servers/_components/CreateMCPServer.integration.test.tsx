@@ -2016,8 +2016,16 @@ describe("CreateMCPServer", () => {
       expect(oauthHook.getTemporaryPayload?.()?.credentials).not.toMatchObject({
         scopes: expect.arrayContaining([expect.any(String)]),
       });
-      await userEvent.click(screen.getByRole("combobox", { name: "Add scopes" }));
-      await userEvent.click(await screen.findByRole("option", { name: slack.oauth_client!.scopes[0] }));
+      const firstScope = slack.oauth_client!.scopes[0];
+      const scopes = screen.getByRole("combobox", { name: "Add scopes" });
+      await userEvent.type(scopes, firstScope);
+      await userEvent.keyboard("{Enter}");
+      expect(await screen.findByLabelText(firstScope)).toBeVisible();
+      expect(networking.createMCPServer).not.toHaveBeenCalled();
+      await userEvent.type(scopes, "example:read");
+      await userEvent.keyboard("{Enter}");
+      expect(await screen.findByLabelText("example:read")).toBeVisible();
+      expect(networking.createMCPServer).not.toHaveBeenCalled();
       await userEvent.keyboard("{Escape}");
       const connection = { url: slack.url, transport: "http", auth_type: "oauth2" };
       expect(oauthHook.getTemporaryPayload?.()).toMatchObject({
@@ -2028,7 +2036,7 @@ describe("CreateMCPServer", () => {
       const savedServer = {
         ...connection,
         server_name: "slack",
-        credentials: expect.objectContaining({ client_id: "example-client", scopes: [slack.oauth_client!.scopes[0]] }),
+        credentials: expect.objectContaining({ client_id: "example-client", scopes: [firstScope, "example:read"] }),
       };
       await waitFor(() =>
         expect(networking.createMCPServer).toHaveBeenCalledWith(
