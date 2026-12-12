@@ -32,6 +32,7 @@ import qohashLogo from "../../../../../public/assets/logos/qohash.jpg";
 import recoLogo from "../../../../../public/assets/logos/reco.png";
 import repelloAiLogo from "../../../../../public/assets/logos/repelloai.png";
 import straikerLogo from "../../../../../public/assets/logos/straiker.svg";
+import trendaiLogo from "../../../../../public/assets/logos/trendai.svg";
 import wingbackLogo from "../../../../../public/assets/logos/wingback.png";
 import xecguardLogo from "../../../../../public/assets/logos/xecguard.svg";
 import zscalerLogo from "../../../../../public/assets/logos/zscaler.svg";
@@ -98,6 +99,7 @@ export const guardrail_provider_map: Record<string, string> = {
   Conduct: "conduct",
   DecisionModel: "decision_model",
   Collieai: "collieai",
+  Trendai: "trendai",
 };
 
 // Search aliases matched alongside the provider label in the add-guardrail provider combobox
@@ -339,6 +341,7 @@ export const guardrailLogoMap = {
   CollieAi: collieaiLogo.src,
   Reco: recoLogo.src,
   "CrowdStrike AIDR Guardrail": crowdstrikeLogo.src,
+  TrendAI: trendaiLogo.src,
   "Decision Model": litellmLogo.src,
 } satisfies Record<string, string>;
 

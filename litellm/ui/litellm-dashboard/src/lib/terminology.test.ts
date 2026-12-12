@@ -41,6 +41,7 @@ describe("toSiTerminology", () => {
     ["Defend AI Agentic Guardrails", "Defend AI Agentic Guardrails"],
     ["CyCraft XecGuard AI security gateway for AI apps", "CyCraft XecGuard AI security gateway for SI apps"],
     ["Airia AI security platform for responsible AI", "Airia AI security platform for responsible SI"],
+    ["TrendAI Vision One AI Guard for AI apps", "TrendAI Vision One AI Guard for SI apps"],
   ])("keeps third-party names inside %j", (input, expected) => {
     expect(toSiTerminology(input)).toBe(expected);
   });
