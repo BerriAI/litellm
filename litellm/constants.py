@@ -365,6 +365,7 @@ MCP_STDIO_ALLOWED_COMMANDS: Final[frozenset] = frozenset(
 MCP_TOKEN_EXCHANGE_CACHE_MAX_SIZE: Final = get_env_int("MCP_TOKEN_EXCHANGE_CACHE_MAX_SIZE", 500)
 
 SEMANTIC_CACHE_SCOPE_HEADER: Final = "x-litellm-cache-scope"
+DB_READ_TIMEOUT_HEADER: Final = "x-litellm-db-read-timeout"
 LITELLM_UI_ALLOW_HEADERS: Final = [
     "x-litellm-semantic-filter",
     "x-litellm-semantic-filter-tools",
@@ -374,6 +375,7 @@ LITELLM_UI_ALLOW_HEADERS: Final = [
     "x-litellm-guardrail-scan-metadata",
     "x-litellm-cache-key",
     SEMANTIC_CACHE_SCOPE_HEADER,
+    DB_READ_TIMEOUT_HEADER,
 ]
 
 # Gemini model-specific minimal thinking budget constants

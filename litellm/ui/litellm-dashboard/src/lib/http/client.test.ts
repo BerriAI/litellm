@@ -107,6 +107,22 @@ describe("createApiClient", () => {
     expect(onError).toHaveBeenCalledWith("<html>Bad Gateway</html>");
   });
 
+  it("marks a 503 as a database read timeout only when the proxy sent the read timeout header", async () => {
+    const slowRead = (headers: Record<string, string>) =>
+      createApiClient({
+        getBaseUrl: () => "",
+        fetchImpl: vi.fn(
+          async () => new Response(JSON.stringify({ detail: { error: "slow" } }), { status: 503, headers }),
+        ),
+      }).get("/team/spend/by_user");
+
+    await expect(slowRead({ "x-litellm-db-read-timeout": "30" })).rejects.toMatchObject({
+      status: 503,
+      dbReadTimedOut: true,
+    });
+    await expect(slowRead({})).rejects.toMatchObject({ status: 503, dbReadTimedOut: false });
+  });
+
   it("returns undefined for an empty success body (e.g. a 204 No Content)", async () => {
     const fetchImpl = vi.fn(async () => emptyResponse(204));
     const client = createApiClient({ getBaseUrl: () => "", fetchImpl });

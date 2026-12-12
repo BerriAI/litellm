@@ -223,6 +223,28 @@ describe("typed api client middleware", () => {
     });
   });
 
+  it("marks a 503 carrying the read timeout header as a database read timeout that react-query will not retry", async () => {
+    const slowRead = (headers: Record<string, string>) =>
+      fetchClient
+        .GET("/model_group/info", {
+          fetch: capturingFetch(
+            new Response(JSON.stringify({ detail: { error: "slow" } }), {
+              status: 503,
+              headers: { "Content-Type": "application/json", ...headers },
+            }),
+          ).fetch,
+        })
+        .catch((e: unknown) => e);
+
+    const timedOut = await slowRead({ "x-litellm-db-read-timeout": "30" });
+    const outage = await slowRead({});
+
+    expect(timedOut).toMatchObject({ name: "ApiError", status: 503, dbReadTimedOut: true });
+    expect(shouldRetry(0, timedOut)).toBe(false);
+    expect(outage).toMatchObject({ name: "ApiError", status: 503, dbReadTimedOut: false });
+    expect(shouldRetry(0, outage)).toBe(true);
+  });
+
   it("returns the parsed body on a successful response", async () => {
     const body = { data: [{ model_group: "gpt-4o" }] };
     const { fetch } = capturingFetch(jsonResponse(200, body));

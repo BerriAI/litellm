@@ -24,4 +24,13 @@ describe("root query retry policy", () => {
     expect(await attempts(new ApiError("down", 503, null))).toBe(4);
     expect(await attempts(new TypeError("Failed to fetch"))).toBe(4);
   });
+
+  it("retries a bad gateway", async () => {
+    expect(await attempts(new ApiError("bad gateway", 502, null))).toBe(4);
+  });
+
+  it("does not retry a database read the proxy cancelled at its time limit, which a retry would only run again", async () => {
+    const readTimeout = new Headers({ "x-litellm-db-read-timeout": "30" });
+    expect(await attempts(new ApiError("Spend per user took longer than 30s", 503, null, readTimeout))).toBe(1);
+  });
 });
