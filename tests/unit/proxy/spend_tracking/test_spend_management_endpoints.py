@@ -8551,10 +8551,8 @@ def _open_drawer(client, monkeypatch, rows, custom_loggers, request_id="req-1", 
 
 
 _PAGE_FILTER_START: Final = datetime.datetime(2026, 11, 24, tzinfo=datetime.timezone.utc)
-_ROW_STARTED_AT: Final = datetime.datetime(2026, 11, 30, 23, 10, 5, tzinfo=datetime.timezone.utc).timestamp()
 _STORED_PAYLOAD: Final = {
     "id": "resp-stored",
-    "startTime": _ROW_STARTED_AT + 0.25,
     "messages": [{"role": "user", "content": "from storage"}],
     "response": {"choices": [{"message": {"content": "stored answer"}}]},
     "metadata": {"user_api_key_hash": "hashed-key"},
@@ -8681,47 +8679,41 @@ def test_row_scoped_reader_is_asked_after_the_other_readers(client, monkeypatch,
 _ROW_OWNER: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="user_a")
 
 
-@pytest.mark.parametrize(
-    ("stored_metadata", "expected_status"),
-    [
-        pytest.param(None, 200, id="file-without-metadata"),
-        pytest.param({}, 200, id="file-with-no-owner-fields"),
-        pytest.param({"user_api_key_user_id": "user_a"}, 200, id="file-owned-by-caller"),
-        pytest.param({"user_api_key_user_id": "user_b"}, 403, id="file-owned-by-someone-else"),
-    ],
-)
-def test_row_owner_opens_a_row_scoped_file_unless_it_names_another_owner(
-    client, monkeypatch, stored_metadata, expected_status
-):
-    """`standard_logging_payload_excluded_fields: ["metadata"]` writes files with no owner in them. The caller
-    was already authorized against the spend log row, so such a file opens for the row's owner."""
-    stored: Final = {key: value for key, value in _STORED_PAYLOAD.items() if key != "metadata"} | (
+_ROW_PLACEHOLDERS: Final = {"messages": "{}", "response": "{}", "proxy_server_request": "{}"}
+
+
+def _stored_payload_with(stored_metadata):
+    return {key: value for key, value in _STORED_PAYLOAD.items() if key != "metadata"} | (
         {} if stored_metadata is None else {"metadata": stored_metadata}
     )
-    reader = _RowScopedLoggingUtils(stored)
-    response = _open_drawer(client, monkeypatch, [_spend_log_row()], [reader], caller=_ROW_OWNER)
-    assert response.status_code == expected_status, response.text
-    assert (response.json() == _STORED_BODIES) is (expected_status == 200)
 
 
 @pytest.mark.parametrize(
-    "stored_start",
+    ("stored_metadata", "expected"),
     [
-        pytest.param({"startTime": _ROW_STARTED_AT - 90}, id="file-of-an-earlier-request-with-the-same-id"),
-        pytest.param({"startTime": _ROW_STARTED_AT + 1.5}, id="file-of-a-later-request-with-the-same-id"),
-        pytest.param({"startTime": "2026-11-30T23:10:05"}, id="file-with-a-start-time-that-is-not-a-number"),
-        pytest.param({}, id="file-without-a-start-time"),
+        pytest.param(None, (200, _ROW_PLACEHOLDERS), id="file-without-metadata"),
+        pytest.param({}, (200, _ROW_PLACEHOLDERS), id="file-with-no-owner-fields"),
+        pytest.param({"user_api_key_hash": "hashed-key"}, (200, _ROW_PLACEHOLDERS), id="file-that-names-only-a-key"),
+        pytest.param({"user_api_key_user_id": "user_a"}, (200, _STORED_BODIES), id="file-owned-by-caller"),
+        pytest.param({"user_api_key_user_id": "user_b"}, (403, None), id="file-owned-by-someone-else"),
     ],
 )
-def test_row_owner_cannot_open_an_ownerless_file_written_for_another_request(client, monkeypatch, stored_start):
-    """A partitioned spend log table can hold a second row with a request id another tenant's request already
-    used. The row vouches for a file with no owner in it only when the file records the row's own start time."""
-    stored: Final = {
-        key: value for key, value in _STORED_PAYLOAD.items() if key not in ("metadata", "startTime")
-    } | stored_start
-    reader = _RowScopedLoggingUtils(stored)
+def test_row_owner_is_shown_a_row_scoped_file_only_when_it_names_them(client, monkeypatch, stored_metadata, expected):
+    """`standard_logging_payload_excluded_fields: ["metadata"]` writes files with no owner in them, and another
+    tenant's request can hold a row with the same request id. A caller who is not an admin keeps the bodies of
+    their own row for such a file, as they did before the storage reader existed."""
+    reader = _RowScopedLoggingUtils(_stored_payload_with(stored_metadata))
     response = _open_drawer(client, monkeypatch, [_spend_log_row()], [reader], caller=_ROW_OWNER)
-    assert response.status_code == 403, response.text
+    expected_status, expected_body = expected
+    assert response.status_code == expected_status, response.text
+    assert expected_body is None or response.json() == expected_body
+
+
+@pytest.mark.parametrize("stored_metadata", [None, {}], ids=["file-without-metadata", "file-with-no-owner-fields"])
+def test_admin_is_shown_a_row_scoped_file_that_names_no_owner(client, monkeypatch, stored_metadata):
+    reader = _RowScopedLoggingUtils(_stored_payload_with(stored_metadata))
+    response = _open_drawer_as_admin(client, monkeypatch, [_spend_log_row()], reader)
+    assert (response.status_code, response.json()) == (200, _STORED_BODIES)
 
 
 def test_reader_that_is_not_row_scoped_still_refuses_a_payload_without_an_owner(client, monkeypatch):
