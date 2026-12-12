@@ -259,8 +259,12 @@ _RAW_DEFLATE_WINDOW_BITS: Final = -zlib.MAX_WBITS
 _COMPRESSION_HEADER_SIZE: Final = 2
 _MAX_WIRE_BYTES_PER_LIMIT_BYTE: Final = 2
 _CODINGS_NEEDING_A_PACKAGE: Final = frozenset({"br", "zstd"})
+_LZW_CODINGS: Final = frozenset({"compress", "x-compress"})
+_LZW_MAGIC: Final = b"\x1f\x9d"
 _RFC_9659_ZSTD_WINDOW_LOG_MAX: Final = 23
 _MAX_ZSTD_FRAMES: Final = 1024
+# A 4-byte zstd RLE block decodes to a whole 128 KiB block, the most output any input byte can give
+_MAX_ZSTD_BYTES_OUT_PER_BYTE_IN: Final = 1 << 15
 
 
 def _with_body_prefix(response: Response, prefix: bytes) -> Response:
@@ -341,15 +345,9 @@ class _Brotli(Protocol):
     def Decompressor(self) -> _BrotliDecompressor: ...
 
 
-def _brotli_output(decompressor: _BrotliDecompressor, limits_output: bool, chunk: bytes, limit: int) -> bytes:
-    return decompressor.process(chunk, output_buffer_limit=limit) if limits_output else decompressor.process(chunk)
-
-
-def _unbrotli(
-    decompressor: _BrotliDecompressor, invalid: type[Exception], limits_output: bool, chunk: bytes, limit: int
-) -> _Decoded:
+def _unbrotli(decompressor: _BrotliDecompressor, invalid: type[Exception], chunk: bytes, limit: int) -> _Decoded:
     try:
-        data: Final = _brotli_output(decompressor, limits_output, chunk, limit)[:limit]
+        data: Final = decompressor.process(chunk, output_buffer_limit=limit)[:limit]
     except invalid as e:
         raise _invalid_body(e) from e
     return _Decoded(data, finished=decompressor.is_finished())
@@ -364,8 +362,7 @@ def _limits_brotli_output(brotli: _Brotli) -> bool:
 
 
 def _brotli_layer(brotli: _Brotli) -> Callable[[bytes], Callable[[bytes, int], _Decoded]]:
-    limits_output: Final = _limits_brotli_output(brotli)
-    return lambda _first_chunk: partial(_unbrotli, brotli.Decompressor(), brotli.error, limits_output)
+    return lambda _first_chunk: partial(_unbrotli, brotli.Decompressor(), brotli.error)
 
 
 def _imported(name: str) -> ModuleType | None:
@@ -377,8 +374,14 @@ def _imported(name: str) -> ModuleType | None:
 
 def _brotli_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | None:
     modules: Final = (_imported(name) for name in ("brotli", "brotlicffi"))
-    brotli: Final = next((module for module in modules if isinstance(module, _Brotli)), None)
+    brotli: Final = next(
+        (module for module in modules if isinstance(module, _Brotli) and _limits_brotli_output(module)), None
+    )
     return None if brotli is None else _brotli_layer(brotli)
+
+
+def _zstd_input_slice(limit: int) -> int:
+    return max(1, limit // _MAX_ZSTD_BYTES_OUT_PER_BYTE_IN)
 
 
 @dataclass(slots=True)
@@ -394,14 +397,21 @@ class _ZstdFrames:
         self.frames += 1
         self.frame = self.start()
 
+    def _decode_slice(self, piece: bytes, limit: int) -> tuple[bytes, int]:
+        data: Final = _decompress_within(self.frame, self.invalid, piece, limit)
+        return data, len(piece) - (len(self.frame.unused_data) if self.frame.eof else 0)
+
     def __call__(self, chunk: bytes, limit: int) -> _Decoded:
         decoded: Final = bytearray()
-        pending = chunk  # rebind-ok: the bytes after one frame ends start the next frame
-        while pending and len(decoded) < limit:
+        offset = 0  # rebind-ok: moves past each slice the decoder took
+        while offset < len(chunk) and len(decoded) < limit:
             if self.frame.eof:
                 self._start_next_frame()
-            decoded.extend(_decompress_within(self.frame, self.invalid, pending, limit - len(decoded)))
-            pending = self.frame.unused_data if self.frame.eof else b""
+            data, taken = self._decode_slice(
+                chunk[offset : offset + _zstd_input_slice(limit - len(decoded))], limit - len(decoded)
+            )
+            decoded.extend(data)
+            offset += taken
         return _Decoded(bytes(decoded), finished=False)
 
 
@@ -475,15 +485,22 @@ def _layer_decoders() -> MappingProxyType[str, Callable[[bytes], Callable[[bytes
 _LAYER_DECODERS: Final = _layer_decoders()
 
 
-def _content_codings(response: Response) -> tuple[str, ...]:
-    labels: Final = response.headers.get_list("content-encoding", split_commas=True)
-    codings: Final = tuple(label.lower() for label in labels)
-    undecodable: Final = next(
+def _undecodable_coding(codings: tuple[str, ...], first_chunk: bytes) -> str | None:
+    if codings and codings[-1] in _LZW_CODINGS and first_chunk.startswith(_LZW_MAGIC):
+        return codings[-1]
+    return next(
         (coding for coding in codings if coding in _CODINGS_NEEDING_A_PACKAGE and coding not in _LAYER_DECODERS), None
     )
+
+
+def _content_codings(response: Response, first_chunk: bytes) -> tuple[str, ...]:
+    labels: Final = response.headers.get_list("content-encoding", split_commas=True)
+    codings: Final = tuple(label.lower() for label in labels)
+    undecodable: Final = _undecodable_coding(codings, first_chunk)
     if undecodable is not None:
         raise litellm.ImageFetchError(
-            f"Error: The media body is {undecodable}-encoded, and no {undecodable} decoder is installed"
+            f"Error: The media body is {undecodable}-encoded, "
+            f"and no {undecodable} decoder that limits its output is installed"
         )
     return tuple(coding for coding in codings if coding in _LAYER_DECODERS)
 
@@ -542,9 +559,9 @@ def _leading_bytes(chunks: Iterator[bytes]) -> bytes:
 def _body_within(response: Response, max_bytes: int, deadline: float) -> bytes:
     if response.is_stream_consumed:
         return response.content[:max_bytes]
-    codings: Final = _content_codings(response)
     chunks: Final = _chunks_before(response.iter_raw(), deadline)
     first: Final = _leading_bytes(chunks)
+    codings: Final = _content_codings(response, first)
     decode: Final = _streaming_decoder(codings, first, max_bytes)
     body: Final = bytearray()
     for decoded in (decode(chunk, max_bytes - len(body)) for chunk in chain((first,), chunks)):
@@ -590,9 +607,9 @@ async def _async_leading_bytes(chunks: AsyncIterator[bytes]) -> bytes:
 
 
 async def _async_decoded_prefix(response: Response, max_bytes: int) -> bytes:
-    codings: Final = _content_codings(response)
     chunks: Final = response.aiter_raw()
     first: Final = await _async_leading_bytes(chunks)
+    codings: Final = _content_codings(response, first)
     decode: Final = _streaming_decoder(codings, first, max_bytes)
     body: Final = bytearray()
     async for decoded in (decode(chunk, max_bytes - len(body)) async for chunk in _starting_with(first, chunks)):

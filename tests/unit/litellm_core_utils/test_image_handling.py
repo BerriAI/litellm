@@ -925,6 +925,10 @@ def _gzip_over_brotli(data: bytes) -> bytes:
     return gzip.compress(_brotli(data))
 
 
+def _gzip_over_zstd(data: bytes) -> bytes:
+    return gzip.compress(_zstd(data))
+
+
 @pytest.mark.parametrize("mode", ("sync", "async"))
 @pytest.mark.parametrize(
     ("content_encoding", "encode"),
@@ -1004,19 +1008,26 @@ def _brotli_binding_without_an_output_limit() -> SimpleNamespace:
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
 @pytest.mark.parametrize("binding", ("brotli", "brotlicffi"))
-async def test_a_download_with_a_byte_limit_decodes_br_with_a_brotli_binding_that_cannot_limit_its_output(
+async def test_a_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_br_from_an_unlimited_binding(
     monkeypatch, mode, binding
 ):
-    body: Final = _brotli(PNG_BODY)
+    limit: Final = 200_000
+    body: Final = _brotli(bytes(20 * limit))
     stand_in: Final = _brotli_binding_without_an_output_limit()
     monkeypatch.setitem(sys.modules, "brotli", None)
     monkeypatch.setitem(sys.modules, binding, stand_in)
     monkeypatch.setattr(image_handling, "_LAYER_DECODERS", image_handling._layer_decoders())
     url, _ = _serve_streamed_png(monkeypatch, mode, "br", lambda: (body,))
 
-    assert await _convert_url(mode, url, max_bytes=len(PNG_BODY)) == (
-        f"data:image/png;base64,{base64.b64encode(PNG_BODY).decode()}"
-    )
+    tracemalloc.start()
+    try:
+        with pytest.raises(litellm.ImageFetchError):
+            await _convert_url(mode, url, max_bytes=limit)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 5 * limit
 
 
 _DECODER_PACKAGES: Final = {"br": ("brotli", "brotlicffi"), "zstd": ("zstandard",)}
@@ -1032,9 +1043,19 @@ async def test_a_download_with_a_byte_limit_refuses_a_body_in_a_coding_no_instal
     monkeypatch.setattr(image_handling, "_LAYER_DECODERS", image_handling._layer_decoders())
     url, fetched = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (PNG_BODY,))
 
-    with pytest.raises(litellm.ImageFetchError, match=f"no {encoding} decoder is installed"):
+    with pytest.raises(litellm.ImageFetchError, match=f"no {encoding} decoder that limits its output is installed"):
         await _convert_url(mode, url, max_bytes=len(PNG_BODY))
     assert fetched == [url]
+
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize("encoding", ("compress", "x-compress"))
+async def test_a_download_with_a_byte_limit_refuses_an_lzw_body_it_cannot_decode(monkeypatch, mode, encoding):
+    body: Final = b"\x1f\x9d\x90" + PNG_BODY
+    url, _ = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (body,))
+
+    with pytest.raises(litellm.ImageFetchError, match=f"no {encoding} decoder"):
+        await _convert_url(mode, url, max_bytes=len(body))
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
@@ -1096,7 +1117,9 @@ def test_a_download_with_a_byte_limit_sent_in_tiny_chunks_holds_about_its_limit_
         ("deflate", zlib.compress),
         ("deflate", _raw_deflate),
         ("br", _brotli),
+        ("zstd", _zstd),
         ("gzip, gzip", _gzip_twice),
+        ("zstd, gzip", _gzip_over_zstd),
     ),
 )
 async def test_a_download_with_a_byte_limit_holds_about_its_limit_in_memory_for_a_compressed_body(
