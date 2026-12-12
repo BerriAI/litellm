@@ -1105,6 +1105,24 @@ async def test_the_leader_extends_its_lease_before_the_work_that_follows_a_drain
     ).fetchone() == ("leader", True)
 
 
+async def test_a_leader_that_steps_down_lets_another_pod_take_the_lease_at_once(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    leader: Final = _leading(delivery_client, "leader")
+    follower: Final = _leading(delivery_client, "follower")
+    _insert(delivery_database, (_row("first"), _row("second")))
+    assert (await leader.apply_pending(_charge_total, batch_size=1)).applied == 1
+
+    await follower.step_down()
+    assert await follower.apply_pending(_charge_total) == DeliveryBatchResult(), "only the holder can end the lease"
+
+    await leader.step_down()
+    assert (await follower.apply_pending(_charge_total)).applied == 1
+    assert _lease(delivery_database) == ("follower", 75)
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (1.0,)
+
+
 @pytest.mark.asyncio
 async def test_a_leader_stuck_in_a_drain_does_not_stop_its_successor_and_its_rows_are_charged_once(
     delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma

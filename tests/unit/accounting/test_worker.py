@@ -1227,3 +1227,39 @@ async def test_the_drain_lease_lasts_one_transaction_plus_the_longest_wait_for_t
     assert {call.kwargs["timeout"].total_seconds() for call in database.tx.call_args_list} == {
         lease_seconds - drain_interval - 5
     }
+
+
+@dataclass
+class _EndlessLedger(_Ledger):
+    """A queue that still holds a full batch after every flush, with a backlog that changes by ``growth`` each time."""
+
+    growth: int = 0
+    backlog: int = 1000
+    lease_releases: int = 0
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if "pending_count" in query:
+            self.backlog += self.growth
+            return ({"pending_count": self.backlog, "parked_count": 0, "oldest_pending_seconds": 0},)
+        return await super().query(query, *args)
+
+    async def execute(self, query: str, *args: object) -> int:
+        self.lease_releases += "SET ttl" in query
+        return 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("growth", "lease_releases", "flushes_applied"), [(100, 1, 4), (-100, 0, 5), (0, 0, 5)])
+async def test_a_leader_whose_backlog_grew_three_flushes_running_gives_up_the_lease_and_sits_the_next_flush_out(
+    monkeypatch: pytest.MonkeyPatch, growth: int, lease_releases: int, flushes_applied: int
+) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "1")
+    ledger: Final = _EndlessLedger(pending=True, unavailable=False, growth=growth)
+    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+    database: Final = _database_over(ledger)
+
+    for _ in range(5):
+        await flush_accounting_deliveries(writer, database, ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+
+    assert (ledger.lease_releases, ledger.spend) == (lease_releases, flushes_applied * 0.25)
+

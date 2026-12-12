@@ -89,3 +89,34 @@ class Cadence:
             return False
         self._last = now
         return True
+
+
+class DrainPace:
+    """Tells a drain leader that keeps falling behind to give the lease up and sit one flush out, so a pod that
+    drains faster, such as one nearer the database, can take it."""
+
+    __slots__ = ("_behind", "_pending", "_sitting_out")
+
+    def __init__(self) -> None:
+        self._behind = 0
+        self._pending = 0
+        self._sitting_out = False
+
+    def sits_out(self) -> bool:
+        sitting_out: Final = self._sitting_out
+        self._sitting_out = False
+        return sitting_out
+
+    def kept_up(self) -> None:
+        self._behind = 0
+        self._pending = 0
+
+    def fell_behind(self, pending: int, *, limit: int = 3) -> bool:
+        """Whether this is the ``limit``th flush in a row that left a larger backlog than the one before it."""
+        self._behind = self._behind + 1 if pending > self._pending else 0
+        self._pending = pending
+        if self._behind < limit:
+            return False
+        self.kept_up()
+        self._sitting_out = True
+        return True

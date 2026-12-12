@@ -106,6 +106,8 @@ ON CONFLICT (cronjob_id) DO UPDATE
 SET pod_id = EXCLUDED.pod_id, status = EXCLUDED.status, last_updated = EXCLUDED.last_updated, ttl = EXCLUDED.ttl
 WHERE lease.pod_id = EXCLUDED.pod_id OR lease.ttl <= (NOW() AT TIME ZONE 'UTC')
 RETURNING lease.pod_id"""
+_GIVE_UP_LEADERSHIP: Final = """UPDATE "LiteLLM_CronJob" SET ttl = (NOW() AT TIME ZONE 'UTC')
+WHERE cronjob_id = 'accounting_delivery' AND pod_id = $1"""
 _CLAIM_RETRY: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state = 'pending' AND attempts > 0 AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
@@ -306,6 +308,13 @@ class AccountingDeliveryRepository:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             lease: Final = self._leader.drain_interval + self._transaction_timeout
             return bool(await transaction.query_raw(_HOLD_LEADERSHIP, self._leader.holder, lease.total_seconds()))
+
+    async def step_down(self) -> None:
+        """Ends this holder's lease now, so the next pod to drain takes it without waiting for it to run out."""
+        if self._leader is None:
+            return
+        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
+            await transaction.execute_raw(_GIVE_UP_LEADERSHIP, self._leader.holder)
 
     async def backlog(self) -> DeliveryBacklog:
         await self._leads()

@@ -81,6 +81,8 @@ async def flush_accounting_deliveries(
 async def _apply_pending_deliveries(
     writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
 ) -> None:
+    if writer.accounting_drain_pace.sits_out():
+        return
     apply_errors: Final[list[Exception]] = []  # mutable-ok: the key is rechecked once the transaction has released
 
     async def apply(
@@ -154,9 +156,21 @@ async def _apply_pending_deliveries(
         return result
 
     fresh_deadline: Final = time.monotonic() + 5
+    kept_up = False
     for _ in range(batch_size):
-        if not _filled(await run_batch(retry_only=False), batch_size) or time.monotonic() >= fresh_deadline:
+        if not _filled(await run_batch(retry_only=False), batch_size):
+            kept_up = True
             break
+        if time.monotonic() >= fresh_deadline:
+            break
+    if kept_up:
+        writer.accounting_drain_pace.kept_up()
+    elif writer.accounting_drain_pace.fell_behind((await repository.backlog()).pending_count):
+        await repository.step_down()
+        verbose_proxy_logger.warning(
+            "Accounting delivery gave up the drain lease after falling behind, so another pod can take it"
+        )
+        return
     retry_deadline: Final = time.monotonic() + 5
     for _ in range(batch_size):
         if time.monotonic() >= retry_deadline or not _progressed(await run_batch(retry_only=True)):
