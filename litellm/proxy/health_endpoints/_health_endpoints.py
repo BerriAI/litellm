@@ -2546,6 +2546,7 @@ async def test_model_connection(
         "evaluation",
         "decisions",
         "extraction",
+        "3d_generation",
     ]
     | None = fastapi.Body(
         None,

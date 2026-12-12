@@ -281,7 +281,7 @@ def map_v3_rate_limit_type(
     return None
 
 
-def _coerce_message(detail: object) -> str:
+def rate_limit_detail_message(detail: object) -> str:
     """Best-effort, JSON-friendly stringification of an HTTPException-style detail."""
     if detail is None:
         return ""
@@ -374,7 +374,7 @@ class ProxyRateLimitError(HTTPException, RateLimitError):
         # `.capitalize()` on the provider string).
         model = model or ""
         llm_provider = llm_provider or "litellm_proxy"
-        message: Final = _coerce_message(detail)
+        message: Final = rate_limit_detail_message(detail)
         stringified_headers: Final[dict[str, str] | None] = {k: str(v) for k, v in headers.items()} if headers else None
 
         # Initialize the FastAPI HTTPException portion first so its attributes
