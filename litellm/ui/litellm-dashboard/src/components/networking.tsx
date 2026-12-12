@@ -100,6 +100,7 @@ import type {
   SkillHubRegisterRequest,
   SkillMutationResponse,
   SkillImport,
+  SkillRefreshRequest,
   SkillUpdate,
   SkillUploadMetadata,
 } from "./claude_code_plugins/types";
@@ -136,6 +137,7 @@ import type {
   SubscriptionUsageResponse,
 } from "@/app/(dashboard)/usage/_components/components/SubscriptionCost/types";
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
+import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import {
   createApiClient,
   deriveErrorMessage,
@@ -229,6 +231,8 @@ const updateServerRootPath = (receivedServerRootPath: string) => {
 };
 
 export const getProxyBaseUrl = (): string => {
+  const controlPlaneOrigin = controlPlaneProxyOrigin();
+  if (controlPlaneOrigin) return controlPlaneOrigin;
   if (proxyBaseUrl) {
     return proxyBaseUrl;
   }
@@ -250,6 +254,8 @@ const normalizeHttpUrl = (url: string | null | undefined): string | null => {
 };
 
 export const getGatewayBaseUrl = (): string => {
+  const controlPlaneOrigin = controlPlaneProxyOrigin();
+  if (controlPlaneOrigin) return controlPlaneOrigin;
   if (typeof window !== "undefined" && window.localStorage.getItem(WORKER_URL_KEY)) {
     return getProxyBaseUrl();
   }
@@ -568,6 +574,14 @@ export const makeModelGroupPublic = async (accessToken: string, modelGroups: str
 };
 
 export const getUiConfig = async () => {
+  const controlPlaneOrigin = controlPlaneProxyOrigin();
+  if (controlPlaneOrigin) {
+    const response = await globalThis.fetch("/litellm/.well-known/litellm-ui-config", {
+      credentials: "omit",
+      redirect: "error",
+    });
+    return (await response.json()) as LiteLLMWellKnownUiConfig;
+  }
   /**Special route to get the proxy base url and server root path */
   const runtimeBackendUrl = defaultProxyBaseUrl
     ? null
@@ -605,6 +619,14 @@ export const getUiConfig = async () => {
   gatewayBaseUrl = normalizeHttpUrl(jsonData.gateway_base_url);
   return jsonData;
 };
+
+export function registerSameOriginProxyBase() {
+  const previous = proxyBaseUrl;
+  proxyBaseUrl = window.location.origin;
+  return () => {
+    proxyBaseUrl = previous;
+  };
+}
 
 export const getPublicModelHubInfo = async () => {
   const url = proxyBaseUrl ? `${proxyBaseUrl}/public/model_hub/info` : `/public/model_hub/info`;
@@ -1900,7 +1922,17 @@ export const modelAvailableCall = async (
    * Get all the models user has access to
    */
   try {
-    return await gatewayApiClient.get(`/models`, {
+    if (controlPlaneProxyOrigin()) {
+      const { data } = await gatewayApiClient.get<{
+        data: { model_name: string; model_info?: { access_groups?: string[] } }[];
+      }>("/model/info", { accessToken, query: { teamId: teamID || undefined } });
+      const names = data.flatMap(({ model_name, model_info }) => [
+        ...(!only_model_access_groups && (return_wildcard_routes || !model_name.includes("*")) ? [model_name] : []),
+        ...(model_info?.access_groups ?? []),
+      ]);
+      return { object: "list", data: [...new Set(names)].map((id) => ({ id, object: "model" })) };
+    }
+    return await gatewayApiClient.get("/models", {
       accessToken,
       query: {
         include_model_access_groups: "True",
@@ -6710,7 +6742,7 @@ export const userAgentSummaryCall = async (
   accessToken: string,
   startTime: Date,
   endTime: Date,
-  filter?: readonly string[] | "ai-tools",
+  tagFilters?: string[],
 ) => {
   /**
    * Get user agent summary statistics
@@ -6728,8 +6760,7 @@ export const userAgentSummaryCall = async (
       query: {
         start_date: formatDate(startTime),
         end_date: formatDate(endTime),
-        tag_filters: Array.isArray(filter) && filter.length > 0 ? [...filter] : undefined,
-        ai_tools: filter === "ai-tools" || undefined,
+        tag_filters: tagFilters && tagFilters.length > 0 ? tagFilters : undefined,
       },
     });
   } catch (error) {
@@ -6963,6 +6994,12 @@ export const getSkillHubSkill = (accessToken: string, name: string) =>
 export const importSkillHubSkill = (accessToken: string, body: SkillImport | SkillHubRegisterRequest) =>
   apiClient.post<SkillMutationResponse>("/skill-hub/skills/import", { accessToken, body });
 
+export const refreshSkillHubSkill = (accessToken: string, name: string, body: SkillRefreshRequest = {}) =>
+  apiClient.post<SkillMutationResponse>(`/skill-hub/skills/${encodeURIComponent(name)}/refresh`, {
+    accessToken,
+    body,
+  });
+
 export const updateSkillHubSkill = (accessToken: string, name: string, body: SkillUpdate) =>
   apiClient.put<SkillMutationResponse>(`/skill-hub/skills/${encodeURIComponent(name)}`, { accessToken, body });
 
@@ -7039,6 +7076,16 @@ export const withdrawSkillSubmission = (
 
 export const getSkillScan = (accessToken: string, id: string): Promise<components["schemas"]["SkillScanResponse"]> =>
   apiClient.get(`/skill-hub/submissions/${encodeURIComponent(id)}/scan`, { accessToken });
+
+export const scanDraftSkill = (accessToken: string, source: File | string) => {
+  const body = new FormData();
+  if (typeof source === "string") body.append("source", source);
+  else body.append("file", source);
+  return apiClient.post<components["schemas"]["SkillScanReport"]>("/skill-hub/skills/scan", {
+    accessToken,
+    rawBody: body,
+  });
+};
 
 export const startSkillScan = (accessToken: string, id: string): Promise<components["schemas"]["SkillScanResponse"]> =>
   apiClient.post(`/skill-hub/submissions/${encodeURIComponent(id)}/scan`, { accessToken });

@@ -2588,7 +2588,7 @@ def test_standalone_client_request_does_not_require_proxy_dependencies():
     script = textwrap.dedent("""
         import asyncio
         import sys
-        for name in ("fastapi", "orjson", "email_validator", "annotated_doc"):
+        for name in ("fastapi", "meteorjson", "email_validator", "annotated_doc"):
             sys.modules[name] = None
         import httpx2
         from litellm.mcp_client.client import MCPClient
@@ -2599,7 +2599,7 @@ def test_standalone_client_request_does_not_require_proxy_dependencies():
             async with upstream._create_httpx_client_factory(transport=transport)() as client:
                 response = await client.post(upstream.server_url, json={"method": "tools/call"})
                 assert response.status_code == 200
-            assert all(sys.modules[name] is None for name in ("fastapi", "orjson", "email_validator", "annotated_doc"))
+            assert all(sys.modules[name] is None for name in ("fastapi", "meteorjson", "email_validator", "annotated_doc"))
 
         asyncio.run(request())
         print("standalone request succeeded")

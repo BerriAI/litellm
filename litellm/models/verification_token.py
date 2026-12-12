@@ -38,6 +38,7 @@ class LiteLLM_VerificationToken(LiteLLMPydanticObjectBase):
     budget_reset_at: datetime | None = None
     allowed_cache_controls: list[object] | None = []
     allowed_routes: list | None = []
+    allowed_ips: list[str] | None = None  # mutable-ok: cache and Prisma archive use a list
     key_type: str | None = None
     permissions: dict = {}
     model_spend: dict = {}

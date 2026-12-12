@@ -1898,10 +1898,16 @@ fn host_call_items(py: Python<'_>, dict: &Bound<'_, PyDict>, call: HostCall) -> 
             model,
             fallback_depth,
             retry,
+            excluded_ids,
+            skipped_ids,
+            target_order,
         } => {
             dict.set_item("model", model)?;
             dict.set_item("fallback_depth", fallback_depth)?;
-            dict.set_item("retry", retry)
+            dict.set_item("retry", retry)?;
+            dict.set_item("excluded_ids", excluded_ids)?;
+            dict.set_item("skipped_ids", skipped_ids)?;
+            dict.set_item("target_order", target_order)
         }
         HostCall::Cache(call) => {
             dict.update(to_py(py, &call)?.bind(py).cast::<PyDict>()?.as_mapping())

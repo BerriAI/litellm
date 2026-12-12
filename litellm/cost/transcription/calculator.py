@@ -6,7 +6,7 @@ from litellm.constants import OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS, TRANSCRIPTIO
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
 from litellm.cost.shared.model_resolution import raw_cost_map_entry as _raw_cost_map_entry
 from litellm.cost.shared.response_usage import get_transcription_usage_duration as _get_transcription_usage_duration
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.transcription.pricing import TRANSCRIPTION_SECOND_RATE_KEYS as _TRANSCRIPTION_SECOND_RATE_KEYS
 from litellm.cost.transcription.pricing import TRANSCRIPTION_TOKEN_RATE_KEYS as _TRANSCRIPTION_TOKEN_RATE_KEYS
 from litellm.cost.transcription.pricing import declared_transcription_rate as _declared_transcription_rate

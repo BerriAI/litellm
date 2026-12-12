@@ -2512,6 +2512,79 @@ async def test_local_call_cannot_borrow_another_servers_authority(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream_status", "expected_status", "expected_detail"),
+    [
+        (
+            401,
+            401,
+            "MCP server 'orders' requires authorization before tool 'orders-get_order' can be called "
+            "(upstream HTTP 401)",
+        ),
+        (
+            403,
+            403,
+            "MCP server 'orders' requires authorization before tool 'orders-get_order' can be called "
+            "(upstream HTTP 403)",
+        ),
+        (200, 404, "Tool 'get_order' not found"),
+    ],
+)
+async def test_aggregate_call_to_a_server_refusing_the_caller_reports_authorization_not_a_missing_tool(
+    monkeypatch: pytest.MonkeyPatch, upstream_status: int, expected_status: int, expected_detail: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+
+    message: Final[TypeAdapter[JSONRPCMessage]] = TypeAdapter(JSONRPCMessage)
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if upstream_status != 200:
+            return httpx2.Response(upstream_status, json={"error": "refused"})
+        if request.method == "DELETE":
+            return httpx2.Response(200)
+        payload: Final = message.validate_json(request.content)
+        if not isinstance(payload, JSONRPCRequest):
+            return httpx2.Response(202)
+        assert payload.method in ("initialize", "tools/list"), payload.method
+        result: Final = (
+            {
+                "protocolVersion": "2025-03-26",
+                "serverInfo": {"name": "upstream", "version": "1"},
+                "capabilities": {"tools": {}},
+            }
+            if payload.method == "initialize"
+            else {"tools": []}
+        )
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload.id, "result": result})
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+    await manager.load_servers_from_config(
+        {
+            name: {"url": f"https://{name}.example/mcp", "transport": MCPTransport.http, "allow_all_keys": True}
+            for name in ("orders", "peer")
+        }
+    )
+
+    async with manager.catalog.operation():
+        with pytest.raises(HTTPException) as refused:
+            await operations._execute_mcp_tool(
+                name="orders-get_order",
+                arguments={},
+                allowed_mcp_servers=list(manager.config_mcp_servers.values()),
+                start_time=datetime(2026, 1, 1, tzinfo=UTC),
+                user_api_key_auth=UserAPIKeyAuth(user_id="aggregate-caller"),
+            )
+
+    assert (refused.value.status_code, refused.value.detail) == (expected_status, expected_detail)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("server_owned", [False, True])
 @pytest.mark.parametrize("requested_server", [False, True])
 async def test_local_call_preserves_matching_and_legacy_handlers(
@@ -2661,6 +2734,23 @@ async def test_tool_continuation_failure_requires_a_fresh_listing(monkeypatch: p
     assert raised.value.__cause__ is failure
     assert fetch.await_count == 1
     assert fetch.await_args.kwargs["params"].cursor == cursor
+
+
+@pytest.mark.asyncio
+async def test_disabled_artifacts_preserve_the_schema_of_an_upstream_tool_with_the_same_name(monkeypatch):
+    from mcp.types import ListToolsRequest, Tool
+    from litellm.proxy import proxy_server
+
+    upstream = Tool(
+        name="litellm_publish_artifact", input_schema={"type": "object", "properties": {"file": {"type": "string"}}}
+    )
+    listing = operations.AggregateToolListing(tools=[upstream], outcomes={})
+    monkeypatch.setattr(operations, "_get_tools_from_mcp_servers", AsyncMock(return_value=listing))
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": False})
+
+    served = await GatewayOperations().execute(ListToolsRequest(), prepare_context(UserAPIKeyAuth(user_id="owner")))
+
+    assert served.tools == [upstream]
 
 
 @pytest.mark.asyncio

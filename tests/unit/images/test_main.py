@@ -293,7 +293,7 @@ def test_image_generation_keeps_an_internal_prefixed_kwarg_out_of_the_provider_r
     ("model", "answer"),
     [
         ("bedrock/stability.sd3-5-large-v1:0", {"images": ["aW1n"], "seeds": [1], "finish_reasons": [None]}),
-        ("bedrock/amazon.nova-canvas-v1:0", {"images": ["aW1n"]}),
+        ("bedrock/amazon.titan-image-generator-v1", {"images": ["aW1n"]}),
     ],
 )
 def test_image_generation_keeps_deployment_prompt_management_params_out_of_the_bedrock_body(

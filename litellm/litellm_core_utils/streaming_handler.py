@@ -1302,7 +1302,6 @@ class CustomStreamWrapper:
                 "prompt_tokens": parsed_response.get("input_token_count", 0),
                 "completion_tokens": parsed_response.get("generated_token_count", 0),
             }
-            return {"text": "", "is_finished": False}
         except Exception as e:
             raise e
 
@@ -1767,7 +1766,18 @@ class CustomStreamWrapper:
                 _keep_single_upstream_choice_extras(model_response, response_obj)
 
             if _is_delta_empty:
-                model_response.choices[0].delta = Delta(content=self._close_open_think_block())
+                is_first_chunk: Final = not self.sent_first_chunk
+                finishes_its_own_choice: Final = _response_choice_index(response_obj) == model_response.choices[0].index
+                model_response.choices[0].delta = Delta(
+                    content=self._close_open_think_block(),
+                    role=(
+                        "assistant"
+                        if finishes_its_own_choice and self._claim_role_for_choice(model_response.choices[0].index)
+                        else None
+                    ),
+                )
+                if is_first_chunk:
+                    self._add_mcp_list_tools_to_first_chunk(model_response)
                 # get any function call arguments
                 model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
                     map_finish_reason(finish_reason=self.received_finish_reason), model_response.choices[0].index

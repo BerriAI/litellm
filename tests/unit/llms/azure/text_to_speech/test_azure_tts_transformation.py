@@ -120,9 +120,7 @@ def test_get_complete_url_cognitive_services(
     """
     api_base = "https://eastus.api.cognitive.microsoft.com"
 
-    url = azure_tts_config.get_complete_url(
-        model="azure-tts", api_base=api_base, litellm_params={}
-    )
+    url = azure_tts_config.get_complete_url(model="azure-tts", api_base=api_base, litellm_params={})
 
     assert url == "https://eastus.tts.speech.microsoft.com/cognitiveservices/v1"
 
@@ -133,9 +131,7 @@ def test_get_complete_url_tts_endpoint(azure_tts_config: AzureAVATextToSpeechCon
     """
     api_base = "https://westus.tts.speech.microsoft.com"
 
-    url = azure_tts_config.get_complete_url(
-        model="azure-tts", api_base=api_base, litellm_params={}
-    )
+    url = azure_tts_config.get_complete_url(model="azure-tts", api_base=api_base, litellm_params={})
 
     assert url == "https://westus.tts.speech.microsoft.com/cognitiveservices/v1"
 
@@ -148,9 +144,7 @@ def test_get_complete_url_tts_endpoint_with_path(
     """
     api_base = "https://westus.tts.speech.microsoft.com/cognitiveservices/v1"
 
-    url = azure_tts_config.get_complete_url(
-        model="azure-tts", api_base=api_base, litellm_params={}
-    )
+    url = azure_tts_config.get_complete_url(model="azure-tts", api_base=api_base, litellm_params={})
 
     assert url == "https://westus.tts.speech.microsoft.com/cognitiveservices/v1"
 
@@ -161,9 +155,7 @@ def test_get_complete_url_custom_endpoint(azure_tts_config: AzureAVATextToSpeech
     """
     api_base = "https://custom.domain.com"
 
-    url = azure_tts_config.get_complete_url(
-        model="azure-tts", api_base=api_base, litellm_params={}
-    )
+    url = azure_tts_config.get_complete_url(model="azure-tts", api_base=api_base, litellm_params={})
 
     assert url == "https://custom.domain.com/cognitiveservices/v1"
 
@@ -175,9 +167,7 @@ def test_get_complete_url_missing_api_base(
     Test error when api_base is missing
     """
     with pytest.raises(ValueError, match="api_base is required"):
-        azure_tts_config.get_complete_url(
-            model="azure-tts", api_base=None, litellm_params={}
-        )
+        azure_tts_config.get_complete_url(model="azure-tts", api_base=None, litellm_params={})
 
 
 # Tests for transform_text_to_speech_request
@@ -264,10 +254,7 @@ def test_transform_text_to_speech_request_headers(
         headers={},
     )
 
-    assert (
-        result["headers"]["X-Microsoft-OutputFormat"]
-        == "audio-16khz-32kbitrate-mono-mp3"
-    )
+    assert result["headers"]["X-Microsoft-OutputFormat"] == "audio-16khz-32kbitrate-mono-mp3"
 
 
 # Tests for transform_text_to_speech_response
@@ -302,14 +289,9 @@ def test_build_express_as_element_with_style(
     """
     Test _build_express_as_element helper with style only
     """
-    result = azure_tts_config._build_express_as_element(
-        content="<prosody rate='+0%'>Test</prosody>", style="cheerful"
-    )
+    result = azure_tts_config._build_express_as_element(content="<prosody rate='+0%'>Test</prosody>", style="cheerful")
 
-    assert (
-        result
-        == "<mstts:express-as style='cheerful'><prosody rate='+0%'>Test</prosody></mstts:express-as>"
-    )
+    assert result == "<mstts:express-as style='cheerful'><prosody rate='+0%'>Test</prosody></mstts:express-as>"
 
 
 def test_build_express_as_element_with_all_attrs(
@@ -352,9 +334,7 @@ def test_get_voice_language_with_explicit_lang(
     """
     Test _get_voice_language returns explicit language when provided
     """
-    result = azure_tts_config._get_voice_language(
-        voice_name="en-US-AvaMultilingualNeural", explicit_lang="es-ES"
-    )
+    result = azure_tts_config._get_voice_language(voice_name="en-US-AvaMultilingualNeural", explicit_lang="es-ES")
 
     assert result == "es-ES"
 
@@ -365,9 +345,7 @@ def test_get_voice_language_without_explicit_lang(
     """
     Test _get_voice_language returns None when no explicit language provided
     """
-    result = azure_tts_config._get_voice_language(
-        voice_name="en-US-AriaNeural", explicit_lang=None
-    )
+    result = azure_tts_config._get_voice_language(voice_name="en-US-AriaNeural", explicit_lang=None)
 
     assert result is None
 
@@ -378,9 +356,7 @@ def test_get_voice_language_explicit_takes_precedence(
     """
     Test that explicit language takes precedence over voice name
     """
-    result = azure_tts_config._get_voice_language(
-        voice_name="en-US-AvaMultilingualNeural", explicit_lang="fr-FR"
-    )
+    result = azure_tts_config._get_voice_language(voice_name="en-US-AvaMultilingualNeural", explicit_lang="fr-FR")
 
     assert result == "fr-FR"
 
@@ -641,10 +617,7 @@ def test_transform_text_to_speech_request_with_raw_ssml_header(
     assert result["ssml_body"] == raw_ssml
 
     # Headers should still be set correctly
-    assert (
-        result["headers"]["X-Microsoft-OutputFormat"]
-        == "audio-16khz-32kbitrate-mono-mp3"
-    )
+    assert result["headers"]["X-Microsoft-OutputFormat"] == "audio-16khz-32kbitrate-mono-mp3"
 
 
 def test_transform_text_to_speech_request_ssml_with_mstts_namespace(
@@ -728,9 +701,7 @@ def test_litellm_speech_with_ssml_passthrough(mock_post):
 @pytest.mark.asyncio
 async def test_azure_ava_tts_async(respx_mock: respx.MockRouter) -> None:
     audio_payload: Final = b"ID3\x04\x00\x00\x00mock-audio"
-    tts_route: Final = respx_mock.post(
-        "https://eastus.tts.speech.microsoft.com/cognitiveservices/v1"
-    ).respond(
+    tts_route: Final = respx_mock.post("https://eastus.tts.speech.microsoft.com/cognitiveservices/v1").respond(
         status_code=200,
         content=audio_payload,
         headers={"content-type": "audio/mpeg"},
@@ -750,6 +721,66 @@ async def test_azure_ava_tts_async(respx_mock: respx.MockRouter) -> None:
     assert isinstance(response, HttpxBinaryResponseContent)
     assert response.content == audio_payload
     assert tts_route.calls.last.request.headers["Ocp-Apim-Subscription-Key"] == "test-key"
-    assert tts_route.calls.last.request.headers["X-Microsoft-OutputFormat"] == (
-        "audio-24khz-48kbitrate-mono-mp3"
+    assert tts_route.calls.last.request.headers["X-Microsoft-OutputFormat"] == ("audio-24khz-48kbitrate-mono-mp3")
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.asyncio
+async def test_azure_ava_tts_prefers_deployment_entra_over_ambient_azure_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    monkeypatch.setenv("AZURE_API_KEY", "ambient-azure-key")
+    audio_payload: Final = b"ID3\x04\x00\x00\x00mock-audio"
+    tts_route: Final = respx_mock.post("https://eastus.tts.speech.microsoft.com/cognitiveservices/v1").respond(
+        status_code=200,
+        content=audio_payload,
+        headers={"content-type": "audio/mpeg"},
     )
+
+    response: Final = await litellm.aspeech(
+        model="azure/speech/tts",
+        voice="alloy",
+        input="Hello, Entra auth",
+        api_base="https://eastus.tts.speech.microsoft.com",
+        azure_ad_token="entra-speech-token",
+        custom_llm_provider="azure",
+        response_format="mp3",
+    )
+
+    assert isinstance(response, HttpxBinaryResponseContent)
+    assert response.content == audio_payload
+    request: Final = tts_route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer entra-speech-token"
+    assert "Ocp-Apim-Subscription-Key" not in request.headers
+
+    # Ensure failed-health/diagnostic logging never leaks auth headers inside raw_request_body
+    from datetime import datetime
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model="azure/speech/tts",
+        messages=[],
+        stream=False,
+        call_type="aspeech",
+        litellm_call_id="test-call-id",
+        start_time=datetime(2026, 1, 1),
+        function_id="test-fn-id",
+        log_raw_request_response=True,
+    )
+    await litellm.aspeech(
+        model="azure/speech/tts",
+        voice="alloy",
+        input="Hello, Entra auth",
+        api_base="https://eastus.tts.speech.microsoft.com",
+        azure_ad_token="entra-speech-token",
+        custom_llm_provider="azure",
+        response_format="mp3",
+        litellm_logging_obj=logging_obj,
+    )
+    raw_request: Final = logging_obj.model_call_details.get("raw_request_typed_dict")
+    assert isinstance(raw_request, dict)
+    raw_body: Final = raw_request.get("raw_request_body")
+    assert isinstance(raw_body, dict)
+    assert "headers" not in raw_body
+    assert "entra-speech-token" not in str(raw_body)

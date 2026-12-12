@@ -26,6 +26,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
@@ -154,6 +156,8 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   const { data: agentsResponse } = useAgents();
   const { data: currentUser } = useCurrentUser();
   const isAdmin = hasProxyWideSpendView(userRole);
+  const controlPlane = useControlPlane();
+  const canViewErrors = isAdmin && !controlPlane;
   const canViewTagUsage = isAdmin || internalUserRoles.includes(userRole || "");
   const isOrgAdmin = useIsOrgAdmin();
   const canViewAgentUsage = hasCapability(userRole, "viewAgentUsage");
@@ -168,14 +172,12 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   const [isCloudZeroModalOpen, setIsCloudZeroModalOpen] = useState(false);
   const [isGlobalExportModalOpen, setIsGlobalExportModalOpen] = useState(false);
   const selectedUsageView = usageViewFromParams(urlParams);
-  const selectedTab = usageTabFromParams(urlParams, isAdmin);
+  const selectedTab = usageTabFromParams(urlParams, isAdmin, canViewErrors);
   const usageView = allowedViews.includes(selectedUsageView) ? selectedUsageView : DEFAULT_USAGE_VIEW;
 
   const selectedClient = CLIENT_USAGE_VIEWS.includes(usageView) ? urlParams.client : null;
-  const budgetTool = usageView === "team" && urlParams.client_team ? urlParams.budget_tool : null;
-  const activeClient = budgetTool ?? selectedClient;
 
-  const { pageRef, remember: rememberUsageContext } = useUsagePanelContext(activeClient !== null);
+  const { pageRef, remember: rememberUsageContext } = useUsagePanelContext(selectedClient !== null);
 
   const [showCredentialBanner, setShowCredentialBanner] = useState(true);
   const [topKeysLimit, setTopKeysLimit] = useState<number>(5);
@@ -320,10 +322,10 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
 
   // Gateway request counts (SGR). Admin-only: the source table is
   // deployment-wide, so a non-admin must not see it.
-  const gatewayRequest = useMemo(
-    () => (accessToken && startTime && endTime ? { accessToken, startTime, endTime } : null),
-    [accessToken, startTime, endTime],
-  );
+  const gatewayRequest = useMemo(() => {
+    if (controlPlane) return null;
+    return accessToken && startTime && endTime ? { accessToken, startTime, endTime } : null;
+  }, [controlPlane, accessToken, startTime, endTime]);
   const gatewayFetchIdRef = useRef(0);
   useEffect(() => {
     if (!isAdmin || !gatewayRequest) return;
@@ -580,9 +582,13 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         {t("usage.pageView.tabs.endpointActivity")}
                       </TabsTrigger>
                       {isAdmin && (
-                        <TabsTrigger value="errors" className="flex-none px-3">
-                          {t("usage.pageView.tabs.errors")}
-                        </TabsTrigger>
+                        <ControlPlaneActionTooltip
+                          reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}
+                        >
+                          <TabsTrigger value="errors" className="flex-none px-3" disabled={!canViewErrors}>
+                            {t("usage.pageView.tabs.errors")}
+                          </TabsTrigger>
+                        </ControlPlaneActionTooltip>
                       )}
                       {isAdmin && (
                         <TabsTrigger value="reconciliation" className="flex-none px-3">
@@ -809,7 +815,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                   <TabsContent value="endpoints" keepMounted>
                     <EndpointUsage userSpendData={userSpendData} />
                   </TabsContent>
-                  {isAdmin && (
+                  {canViewErrors && (
                     <TabsContent value="errors">
                       <ErrorsTab
                         activity={requestErrorActivity}
@@ -960,9 +966,9 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
           </div>
         </div>
 
-        {activeClient && accessSettled && (
+        {selectedClient && accessSettled && (
           <ClientUsagePanel
-            client={activeClient}
+            client={selectedClient}
             userId={clientUserId}
             canChooseUser={clientScope.canChooseGlobalUser && clientTeamId === null}
             teamId={clientTeamId}
@@ -972,17 +978,9 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
             defaultScopeLabel={
               isAdmin ? t("usage.pageView.clientScope.allUsers") : t("usage.pageView.clientScope.myUsage")
             }
-            onTeamChange={(teamId) =>
-              void setUrlParams(
-                { client_team: teamId, client_user: "", ...(budgetTool && teamId ? { team: [teamId] } : {}) },
-                { scroll: false },
-              )
-            }
+            onTeamChange={(teamId) => void setUrlParams({ client_team: teamId, client_user: "" }, { scroll: false })}
             onUserChange={(userId) => void setUrlParams({ client_user: userId ?? "" }, { scroll: false })}
             onClose={() => void setUrlParams(clientPanelPatch(null), { scroll: false })}
-            onClearFilters={
-              budgetTool ? () => void setUrlParams(usageViewPatch(DEFAULT_USAGE_VIEW), { scroll: false }) : undefined
-            }
             accessToken={accessToken}
             startTime={clientStartTime}
             endTime={clientEndTime}

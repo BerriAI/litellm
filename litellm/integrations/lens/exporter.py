@@ -17,7 +17,12 @@ from litellm._logging import verbose_proxy_logger
 from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from litellm.integrations.clickhouse.spend_log_types import SpendLogPayload, SpendLogRecord
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.lens.collection import quotes_content, without_quoted_content
+from litellm.integrations.lens.collection import (
+    collection_state,
+    quotes_content,
+    saved_collection,
+    without_quoted_content,
+)
 from litellm.integrations.lens.policy import lens_owner_restrictions, lens_policy_for_call
 
 if TYPE_CHECKING:
@@ -117,6 +122,12 @@ def _without_content(row: Mapping[str, object]) -> Mapping[str, object]:
         return {**row, "error_str": ""}
     kept: Final = without_quoted_content(_METADATA.validate_json(metadata))
     return {**row, "error_str": "", "metadata": json.dumps(kept)}
+
+
+def _awaits_a_saved_default() -> bool:
+    """A gateway whose administrator can choose who is collected sends no cost record until a default is saved,
+    the same moment its traces start. One with no database has nowhere to save a default and keeps sending."""
+    return collection_state() is not None and saved_collection() is None
 
 
 def _exported_fields(raw: object) -> object:
@@ -227,6 +238,8 @@ class LensExporter(CustomLogger):
         raw: Final = kwargs.get("standard_logging_object")
         policy: Final = lens_policy_for_call(kwargs)
         if raw is None or self.closed or not policy.enabled:
+            return
+        if _awaits_a_saved_default():
             return
         if self.buffered_events >= MAX_BUFFER_EVENTS or self.buffered_bytes >= MAX_BUFFER_BYTES:
             self._drop(1)

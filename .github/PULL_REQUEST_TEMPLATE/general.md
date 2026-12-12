@@ -104,6 +104,7 @@ After: the same request comes back with real token counts, so the dashboard show
 
 **Please complete all items before asking a LiteLLM maintainer to review your PR**
 
+- [ ] For LLM translation changes, I recorded the live before/after proof for each affected endpoint, SDK-only path, and provider route prior to marking this PR ready or asking for review
 - [ ] I have added meaningful tests
 - [ ] The handful of test files covering my change pass locally, e.g. `uv run pytest tests/unit/<your_test_file>.py -v`. Leave the suites (`make test-unit-*`, `make test-unit`) to CI: it finishes in ~15 minutes where a laptop takes an hour or more
 - [ ] My PR passes all required CI/CD checks (e.g., lint, schema.d.ts sync check, etc.)
@@ -119,12 +120,13 @@ If you're seeing a delay in your PR being merged, ping the LiteLLM Team on [Slac
 <!-- Include screenshots, screen recordings, or command (e.g., curl) + output demonstrating that your changes work as expected
      Simple PR exception (2026-10-28, #49030). A mechanical change fully proven by focused checks may skip before/after e2e. Follow AGENTS.md's eligibility rule, trace callers, and verify bug-fix regression sensitivity. Record E2E exception at <tip SHA>, scope, rationale, commands and results here. Tests/static checks suffice only for this exception. Keep CI and bot gates, reassess changed diffs, and honor explicit e2e requests. Omit the Before/After scaffold for an exception
      Otherwise proof must be fully e2e, no mocks, with real provider calls where applicable. Pytest alone is insufficient. The following format applies to live proof
-     LLM translation PRs always need this live proof, per AGENTS.md. Before runs at the merge base and After at the latest product commit, each run names its commit hash,
-     every command shows its actual output, and every endpoint the translation reaches gets its own case, with streaming and tool calls when affected
-     For shared translation code, show each affected provider route in both legs and report blocked routes or models as required by AGENTS.md
-     Show only the latest proof. Before uses the merge base and After the tested tip. Rerun affected QA after behavior changes. Verified neutral diffs may carry proof with the tested SHA, current tip, equivalence reason and focused checks, following AGENTS.md and /qa
+     For LLM translation, verify access to each affected provider/model and capture the baseline before editing code, per AGENTS.md
+     Before runs at the merge base and After at the latest product commit. Use a live proxy for the affected endpoints and the affected LiteLLM SDK entry point for SDK-only paths. Give each affected path and provider route its own case even for shared translation code. Include streaming and tool calls where applicable
+     If a required case is blocked, keep the PR in draft and record the endpoint or SDK entry point, provider/model, exact blocker, and next step here. Leave the translation QA box unchecked
+     Remove the translation QA checkbox only if the PR does not change LLM translation
+     Show just the latest proof. Before uses the merge base. After uses the tested tip or (for LLM translation) the latest product commit as per the above. Rerun the affected QA after the behavior has changed. Verified neutral diffs can carry proof with the tested SHA, current tip, equivalence reason, and focused checks as per AGENTS.md and /qa
      Use matching Before/After case headings with numbered commands and observed output. Put shared setup above them. For one case, omit case headings
-     A reviewer must be able to rerun every case from the body alone, so the shared setup gives the proxy start command, the config.yaml, env var names (never values) and the client code or curl used, all exactly as run. Wrap any block longer than about 20 lines in a collapsed <details> with a one-line summary
+     A reviewer must be able to rerun every case from the body alone. Give the env var names (never the values) and the client code or curl exactly as it was run. For proxy cases you must also give the proxy start command and the config.yaml. Wrap any block longer than about 20 lines in a collapsed <details> with a one-line summary
 
 ### Before (<hash>)
 

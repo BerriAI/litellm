@@ -1259,10 +1259,9 @@ async def test_output_file_content_fetches_and_parses(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_output_file_content_unified_file_id_extraction(monkeypatch):
-    # a base64 unified id carries the real provider file id inside
-    # "llm_output_file_id,<FID>;" - it must be unwrapped before the fetch.
+    import base64
+
     import litellm.files.main as files_main
-    import litellm.proxy.openai_files_endpoints.common_utils as cu
 
     captured: dict = {}
 
@@ -1271,13 +1270,13 @@ async def test_output_file_content_unified_file_id_extraction(monkeypatch):
         return type("R", (), {"content": b'{"a": 1}'})()
 
     monkeypatch.setattr(files_main, "afile_content", fake_afile_content)
-    monkeypatch.setattr(
-        cu,
-        "is_base64_encoded_unified_file_id",
-        lambda fid: "litellm_proxy;llm_output_file_id,real-file-99;rest",
+    encoded_file_id: Final = (
+        base64.urlsafe_b64encode(b"litellm_proxy:file;unified_id,batch;llm_output_file_id,real-file-99;")
+        .decode()
+        .rstrip("=")
     )
 
-    await bu._fetch_batch_output_file_content(_batch("encoded-blob"), custom_llm_provider="openai")
+    await bu._fetch_batch_output_file_content(_batch(encoded_file_id), custom_llm_provider="openai")
 
     assert captured["file_id"] == "real-file-99"
 

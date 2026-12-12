@@ -174,6 +174,7 @@ pub(super) const UI_SETTINGS: &[&str] = &[
     "allow_agents_for_team_admins",
     "allow_public_health_readiness_details",
     "allow_vector_stores_for_team_admins",
+    "artifacts_enabled",
     "disable_agents_for_internal_users",
     "disable_custom_api_keys",
     "disable_key_generate_for_org_admin",

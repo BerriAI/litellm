@@ -1,6 +1,7 @@
 import asyncio
+import json
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -17,6 +18,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.integrations.arize.arize import ArizeLogger
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.collection import CollectionSettings, CollectionState
 from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.integrations.opentelemetry import OpenTelemetryConfig
@@ -535,6 +537,17 @@ async def test_proxy_failure_span_respects_the_gateway_capture_switch(
     assert (b"private prompt excerpt" in endpoint.last_request.body) is captures
 
 
+class _RequestsSeen(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.litellm_params: Final[list[object]] = []  # mutable-ok: records what a callback is handed
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.litellm_params.append(kwargs.get("litellm_params"))
+
+
 @pytest.mark.asyncio
 async def test_the_moderator_respects_the_callers_collection_rule(
     lens_collection: Callable[..., CollectionState],
@@ -565,8 +578,9 @@ async def test_the_moderator_respects_the_callers_collection_rule(
             ]
         )
     )
-    monkeypatch.setattr(litellm, "callbacks", [detector, logger])
-    monkeypatch.setattr(litellm, "_async_success_callback", [logger])
+    other_callbacks: Final = _RequestsSeen()
+    monkeypatch.setattr(litellm, "callbacks", [detector, logger, other_callbacks])
+    monkeypatch.setattr(litellm, "_async_success_callback", [logger, other_callbacks])
     proxy: Final = ProxyLogging(user_api_key_cache=DualCache())
 
     for org, prompt in (("public-org", "public moderator input"), ("private-org", "private moderator input")):
@@ -580,6 +594,9 @@ async def test_the_moderator_respects_the_callers_collection_rule(
     exported: Final = tuple(request.body for request in endpoint.request_history)
     assert any(b"public moderator input" in body for body in exported)
     assert not any(b"private moderator input" in body for body in exported)
+    assert len(other_callbacks.litellm_params) == 2
+    for params in other_callbacks.litellm_params:
+        assert "LensLoggingPolicy" not in repr(params)
 
 
 @pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
@@ -639,3 +656,172 @@ def test_a_gateway_trace_names_tool_calls_but_quotes_them_only_while_capture_is_
     assert b"ticket-search" in body and b"support-reply" in body and b"handbook-store" in body
     assert tuple(text in body for text in quoted) == (captures,) * len(quoted)
     assert b"hashed-key" in body
+
+
+@pytest.mark.parametrize(
+    ("content", "user_agent", "is_title"),
+    (
+        ("<session>Read a file</session>", "claude-cli/1.0", True),
+        ([{"type": "text", "text": "<session>Read a file</session>"}], "claude-cli/1.0", True),
+        ("Give my document a title", "claude-cli/1.0", False),
+        ("<session>Read a file</session>", "sample-client", False),
+    ),
+)
+def test_only_claude_background_titles_are_marked(
+    content: object,
+    user_agent: str,
+    is_title: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    lens_collection(CollectionSettings(mode="everyone", message_content=True))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "example-service-key", sends_as_gateway=True)
+    messages: Final = [{"role": "user", "content": content}]
+    body: Final = {
+        "output_config": {"format": {"schema": {"properties": {"title": {"type": "string"}}}}},
+        "messages": messages,
+    }
+    request: Final = {
+        "litellm_params": {"proxy_server_request": {"headers": {"user-agent": user_agent}, "body": body}},
+        "messages": messages,
+        "standard_logging_object": {"metadata": {}, "call_type": "anthropic_messages"},
+    }
+    logger.log_success_event(request, litellm.ModelResponse(), _START, _END)
+    assert logger._tracer_provider.force_flush()
+    span: Final = next(_spans_in_batch(ExportTraceServiceRequest.FromString(endpoint.last_request.body)))
+    attributes: Final = {item.key: item.value.string_value for item in span.attributes}
+    assert (attributes.get("query_source_safe") == "generate_session_title") is is_title
+
+
+@pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
+def test_gateway_keeps_anthropic_tool_result_error_flags(
+    captures: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    lens_collection(CollectionSettings(mode="everyone", message_content=captures))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "example-service-key", sends_as_gateway=True)
+    content: Final = [{"type": "text", "text": "sample tool output"}]
+    results: Final = [
+        {"type": "tool_result", "tool_use_id": call_id, "content": content, "is_error": failed}
+        for call_id, failed in (("first-call", True), ("second-call", False))
+    ]
+    request: Final = {
+        "standard_logging_object": {"metadata": {}, "call_type": "anthropic_messages"},
+        "messages": [{"role": "user", "content": results}],
+        "litellm_params": {},
+    }
+    logger.log_success_event(request, litellm.ModelResponse(), _START, _END)
+    assert logger._tracer_provider.force_flush()
+    wire: Final = endpoint.last_request.body
+    span: Final = next(_spans_in_batch(ExportTraceServiceRequest.FromString(wire)))
+    attributes: Final = {attribute.key: attribute.value.string_value for attribute in span.attributes}
+    if not captures:
+        assert "gen_ai.input.messages" not in attributes
+        assert b"sample tool output" not in wire
+        return
+    messages: Final = json.loads(attributes["gen_ai.input.messages"])
+    assert [(message["tool_call_id"], message["parts"]) for message in messages] == [
+        (
+            result["tool_use_id"],
+            [
+                {
+                    "type": "tool_call_response",
+                    "id": result["tool_use_id"],
+                    "response": {"content": content, "is_error": result["is_error"]},
+                }
+            ],
+        )
+        for result in results
+    ]
+
+
+@pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
+@pytest.mark.parametrize("native", ("responses", "custom", "anthropic"))
+def test_gateway_model_span_keeps_the_client_call_and_reported_result(
+    captures: bool,
+    native: str,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    lens_collection(CollectionSettings(mode="everyone", message_content=captures))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "example-service-key", sends_as_gateway=True)
+    custom: Final = native == "custom"
+    call: Final = {
+        "type": "custom_tool_call" if custom else "function_call",
+        "call_id": "file-a",
+        "name": "read",
+        ("input" if custom else "arguments"): "file.txt",
+    }
+    history: Final = (
+        [
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "file-a", "name": "read", "input": "file.txt"}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "file-a", "content": "file-result"},
+                    {"type": "text", "text": "Next question"},
+                ],
+            },
+        ]
+        if native == "anthropic"
+        else [
+            call,
+            {"type": call["type"] + "_output", "call_id": "file-a", "output": "file-result"},
+            {"role": "user", "content": "Next question"},
+        ]
+    )
+    request: Final = {
+        "standard_logging_object": {
+            "metadata": {},
+            "call_type": "anthropic_messages" if native == "anthropic" else "aresponses",
+        },
+        "messages": history,
+        "litellm_params": {},
+    }
+    response: Final = (
+        litellm.ModelResponse(
+            choices=[
+                {
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"id": "file-a", "function": {"name": "read", "arguments": "file.txt"}, "type": "function"}
+                        ],
+                    }
+                }
+            ]
+        )
+        if native == "anthropic"
+        else {"output": [call]}
+    )
+    logger.log_success_event(request, response, _START, _END)
+    assert logger._tracer_provider.force_flush()
+    body: Final = endpoint.last_request.body
+    assert (b"file-result" in body) is captures
+    assert (b"file.txt" in body) is captures
+    if captures:
+        span: Final = next(_spans_in_batch(ExportTraceServiceRequest.FromString(body)))
+        attributes: Final = {attribute.key: attribute.value.string_value for attribute in span.attributes}
+        assert attributes["lens.capture.source"] == "gateway"
+        issued, result, followup = json.loads(attributes["gen_ai.input.messages"])
+        assert issued["tool_calls"][0]["id"] == result["tool_call_id"] == "file-a"
+        assert result == {
+            "role": "tool",
+            "parts": [{"type": "text", "content": "file-result"}],
+            "tool_call_id": "file-a",
+        }
+        assert followup["role"] == "user"
+        assert "Next question" in str(followup["parts"])
+        output: Final = json.loads(attributes["gen_ai.output.messages"])[0]
+        if native == "anthropic":
+            assert output["tool_calls"][0]["id"] == "file-a"
+            assert output["tool_calls"][0]["function"] == {"name": "read", "arguments": "file.txt"}
+        else:
+            assert output["parts"] == [{"type": "tool_call", "id": "file-a", "name": "read", "arguments": "file.txt"}]
