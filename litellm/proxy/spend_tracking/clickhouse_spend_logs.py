@@ -38,7 +38,9 @@ _JSON: Final = TypeAdapter(object)
 _NAMES: Final = TypeAdapter(tuple[str, ...])
 _QUOTED: Final = re.compile(r"'([^']*)'")
 _STORAGE_ERRORS: Final = (ValueError, RuntimeError, OSError, asyncio.TimeoutError)
-_READ_BUDGET_SECONDS: Final = 15.0
+_STATEMENT_SECONDS: Final = 15.0
+_SLICING_SECONDS: Final = 1.0
+_READ_BUDGET_SECONDS: Final = _SLICING_SECONDS + 2 * _STATEMENT_SECONDS + 1.0
 _FIRST_SLICE_MS: Final = 60_000
 _SLICE_GROWTH: Final = 4
 _SLICE_GROWTHS: Final = 7
@@ -500,22 +502,39 @@ def _sized(windows: int, held: float) -> int:
     return min(windows - 1, ceil(log(_SLICE_MARGIN / held, _SLICE_GROWTH))) if held > 0 else windows - 1
 
 
+async def _sliced(
+    windows: Sequence[tuple[int, int]],
+    read: Callable[[int, int], Awaitable[_Read]],
+    held: Callable[[_Read], float],
+) -> tuple[_Read] | tuple[()]:
+    """What ``read`` returns for a window short of the last that holds all it looks for, in at most two reads:
+    the first window, then the one sized from the share the first held. Empty when neither holds it all."""
+    found: Final = await read(*windows[0])
+    share: Final = held(found)
+    if share >= 1:
+        return (found,)
+    sized: Final = _sized(len(windows), share)
+    if sized == len(windows) - 1:
+        return ()
+    again: Final = await read(*windows[sized])
+    return (again,) if held(again) >= 1 else ()
+
+
 async def _grown(
     windows: Sequence[tuple[int, int]],
     read: Callable[[int, int], Awaitable[_Read]],
     held: Callable[[_Read], float],
 ) -> _Read:
     """What ``read`` returns for the first window that holds all it looks for, in at most three reads however
-    long the window is: the first window, the one sized from the share the first held, then the last."""
-    found: Final = await read(*windows[0])
-    share: Final = held(found)
-    if share >= 1 or len(windows) == 1:
-        return found
-    sized: Final = _sized(len(windows), share)
-    if sized == len(windows) - 1:
+    long the window is. The windows short of the last exist to answer sooner than the last would, so once they
+    have taken ``_SLICING_SECONDS`` they are given up and the last window is read."""
+    if len(windows) == 1:
+        return await read(*windows[0])
+    try:
+        settled: Final = await asyncio.wait_for(_sliced(windows, read, held), _SLICING_SECONDS)
+    except asyncio.TimeoutError:
         return await read(*windows[-1])
-    again: Final = await read(*windows[sized])
-    return again if held(again) >= 1 else await read(*windows[-1])
+    return settled[0] if settled else await read(*windows[-1])
 
 
 def _share_of_page(found: int, skipped: int, wanted: int) -> float:

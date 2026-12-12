@@ -1830,6 +1830,57 @@ def test_read_that_outlasts_its_budget_is_a_503(monkeypatch: pytest.MonkeyPatch,
     assert raised.value.code == "503"
 
 
+@dataclass
+class AnswersSlowly(StoredLogs):
+    """Answers every statement correctly after ``seconds``. Records when each statement was sent, and the window
+    of each one that was not given up before it answered."""
+
+    seconds: float = 0.0
+    sent_at: list[float] = field(default_factory=list)
+
+    async def _wait(self) -> None:
+        self.sent_at.append(asyncio.get_running_loop().time())
+        await asyncio.sleep(self.seconds)
+
+    async def list_spend_logs(
+        self, params: Mapping[str, object], *, descending: bool
+    ) -> Sequence[Mapping[str, object]]:
+        await self._wait()
+        return await super().list_spend_logs(params, descending=descending)
+
+    async def count_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        await self._wait()
+        return await super().count_spend_logs(params)
+
+    async def list_spend_log_sessions(
+        self, params: Mapping[str, object], *, descending: bool
+    ) -> Sequence[Mapping[str, object]]:
+        await self._wait()
+        return await super().list_spend_log_sessions(params, descending=descending)
+
+    async def count_spend_log_sessions(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+        await self._wait()
+        return await super().count_spend_log_sessions(params)
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["requests", "sessions"])
+def test_store_slower_than_the_slicing_allowance_is_read_whole_once_the_allowance_is_spent(
+    monkeypatch: pytest.MonkeyPatch, grouped: bool
+) -> None:
+    monkeypatch.setattr(clickhouse_spend_logs, "_SLICING_SECONDS", 0.05)
+    logs: Final = [
+        *(_log(f"new-{index}", _END_MS - index) for index in range(2)),
+        *(_log(f"older-{index}", _NEWEST[2][0] + index) for index in range(4)),
+    ]
+    stored: Final = AnswersSlowly(logs, seconds=0.2)
+    body: Final = _read(stored, _request(group_by_session=grouped))
+    assert (_ids(body), body["total"], body["total_is_capped"]) == (["new-0", "new-1", "older-3"], 5, True)
+    assert stored.page_reads + stored.session_reads == [_WHOLE]
+    assert stored.count_reads + stored.session_count_reads == [_WHOLE]
+    assert len(stored.sent_at) == 4
+    assert max(stored.sent_at) - min(stored.sent_at) < 0.15
+
+
 def _moment(rng: random.Random) -> int:
     edge: Final = rng.choice((*(start for start, _ in _NEWEST), *(end for _, end in _OLDEST)))
     return rng.choice(
