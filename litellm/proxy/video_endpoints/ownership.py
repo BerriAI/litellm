@@ -12,6 +12,7 @@ from pydantic import TypeAdapter
 from litellm.proxy._types import UserAPIKeyAuth, hash_token
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
+from litellm.types.utils import CallTypes
 from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import canonical_video_id
 
@@ -21,10 +22,13 @@ _ADMIN_ROLES: Final = frozenset({LitellmUserRoles.PROXY_ADMIN})
 _OWNERSHIP_KEY_LABEL: Final = b"litellm-video-ownership"
 _OWNER_CLAIM_LABEL: Final = "litellm-video-owner:"
 _SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
+_VIDEO_CREATE_CALL_TYPES: Final = frozenset({CallTypes.video_generation.value, CallTypes.avideo_generation.value})
 
 
 class _SpendLogRow(Protocol):
     api_key: str
+    call_type: str
+    custom_llm_provider: str | None
     team_id: str | None
 
 
@@ -179,8 +183,9 @@ async def video_belongs_to_caller(
     video_id: str,
     user_api_key_dict: UserAPIKeyAuth,
     prisma_client: object,
+    custom_llm_provider: str,
 ) -> bool | None:
-    """Whether the spend log row for an unsigned video names the caller's key.
+    """Whether the spend log row for an unsigned video names the caller's key and provider.
 
     Returns None when no spend log row records the video, so callers can fall back to the
     model access check that older and unlogged videos rely on.
@@ -196,6 +201,10 @@ async def video_belongs_to_caller(
     row: Final = next((found for found in rows if found is not None), None)
     if row is None:
         return None
+    if row.call_type not in _VIDEO_CREATE_CALL_TYPES:
+        return False
+    if row.custom_llm_provider != custom_llm_provider:
+        return False
     if user_api_key_dict.user_role in _ADMIN_ROLES:
         return True
     owner: Final = _caller_token(user_api_key_dict)

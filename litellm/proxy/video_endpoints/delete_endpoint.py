@@ -102,6 +102,7 @@ async def video_delete(
             video_id=video_id,
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
+            custom_llm_provider=custom_llm_provider,
         )
         if owned is not True:
             raise ProxyException(

@@ -37,8 +37,19 @@ class _PrismaClient:
         self.db: Final = SimpleNamespace(litellm_spendlogs=self.table)
 
 
-def _row(*, api_key: str = "hashed-key", team_id: str | None = "team-a") -> object:
-    return SimpleNamespace(api_key=api_key, team_id=team_id)
+def _row(
+    *,
+    api_key: str = "hashed-key",
+    team_id: str | None = "team-a",
+    call_type: str = "avideo_generation",
+    custom_llm_provider: str = "volcengine",
+) -> object:
+    return SimpleNamespace(
+        api_key=api_key,
+        call_type=call_type,
+        custom_llm_provider=custom_llm_provider,
+        team_id=team_id,
+    )
 
 
 def _auth(
@@ -52,21 +63,21 @@ def _auth(
 
 @pytest.mark.asyncio
 async def test_the_creating_key_owns_the_video():
-    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({"video_1": _row()})) is True
+    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({"video_1": _row()}), "volcengine") is True
 
 
 @pytest.mark.asyncio
 async def test_a_teammate_does_not_own_the_video():
     row: Final = _row(api_key="another-key", team_id="team-a")
 
-    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({"video_1": row})) is False
+    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({"video_1": row}), "volcengine") is False
 
 
 @pytest.mark.asyncio
 async def test_another_team_does_not_own_the_video():
     row: Final = _row(api_key="another-key", team_id="team-b")
 
-    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({"video_1": row})) is False
+    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({"video_1": row}), "volcengine") is False
 
 
 @pytest.mark.asyncio
@@ -75,10 +86,24 @@ async def test_another_key_in_a_team_less_video_does_not_own_it():
 
     assert (
         await video_belongs_to_caller(
-            "video_1", _auth(token="hashed-key", team_id=None), _PrismaClient({"video_1": row})
+            "video_1", _auth(token="hashed-key", team_id=None), _PrismaClient({"video_1": row}), "volcengine"
         )
         is False
     )
+
+
+@pytest.mark.asyncio
+async def test_a_non_video_spend_row_does_not_own_the_video():
+    row: Final = _row(call_type="acompletion")
+
+    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({"video_1": row}), "volcengine") is False
+
+
+@pytest.mark.asyncio
+async def test_a_spend_row_for_another_provider_does_not_own_the_video():
+    row: Final = _row(custom_llm_provider="openai")
+
+    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({"video_1": row}), "volcengine") is False
 
 
 @pytest.mark.asyncio
@@ -90,6 +115,7 @@ async def test_a_proxy_admin_owns_every_video():
             "video_1",
             _auth(role=LitellmUserRoles.PROXY_ADMIN),
             _PrismaClient({"video_1": row}),
+            "volcengine",
         )
         is True
     )
@@ -97,12 +123,12 @@ async def test_a_proxy_admin_owns_every_video():
 
 @pytest.mark.asyncio
 async def test_a_video_without_a_spend_row_is_unknown():
-    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({})) is None
+    assert await video_belongs_to_caller("video_1", _auth(), _PrismaClient({}), "volcengine") is None
 
 
 @pytest.mark.asyncio
 async def test_no_database_is_unknown():
-    assert await video_belongs_to_caller("video_1", _auth(), None) is None
+    assert await video_belongs_to_caller("video_1", _auth(), None, "volcengine") is None
 
 
 @pytest.mark.asyncio
@@ -111,7 +137,7 @@ async def test_the_lookup_tries_the_canonical_id_when_the_padding_is_missing():
     unpadded: Final = encoded.rstrip("=")
     prisma: Final = _PrismaClient({canonical_video_id(unpadded): _row()})
 
-    assert await video_belongs_to_caller(unpadded, _auth(), prisma) is True
+    assert await video_belongs_to_caller(unpadded, _auth(), prisma, "volcengine") is True
     assert prisma.table.lookups == [unpadded, canonical_video_id(unpadded)]
 
 
@@ -171,7 +197,7 @@ async def test_a_view_only_admin_does_not_own_another_keys_spend_row():
     row: Final = _row(api_key="another-key", team_id="team-a")
     viewer: Final = _auth(role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
 
-    assert await video_belongs_to_caller("video_1", viewer, _PrismaClient({"video_1": row})) is False
+    assert await video_belongs_to_caller("video_1", viewer, _PrismaClient({"video_1": row}), "volcengine") is False
 
 
 def test_a_tampered_signature_is_rejected():
