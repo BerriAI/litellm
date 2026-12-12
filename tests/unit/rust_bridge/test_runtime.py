@@ -543,7 +543,7 @@ def test_upstream_proxy_refuses_an_egress_route_dispatched_to_rust() -> None:
 
     with upstream_proxy_scope(_PROXY, lambda: True):
         with pytest.raises(
-            ValueError, match="upstream_proxy cannot be used with messages when the Rust bridge is active"
+            ValueError, match="upstream_proxy cannot be used with messages when the Rust bridge handles it"
         ):
             run(Rollout.RUST_OPT_OUT, calls)
 
@@ -554,12 +554,21 @@ def test_upstream_proxy_refusal_names_the_context_and_the_way_out_before_any_dis
     calls: Final = recorder()
 
     with upstream_proxy_scope(_PROXY, lambda: True):
-        with pytest.raises(ValueError, match="Set LITELLM_RUST=false") as caught:
+        with pytest.raises(ValueError, match="remove upstream_proxy from this deployment") as caught:
             run(Rollout.RUST_REQUIRED, calls, native_missing=True)
 
+    assert "LITELLM_RUST=false" not in str(caught.value), "a required route ignores the switch, so it is no way out"
     assert "provider='anthropic'" in str(caught.value)
     assert "model='model'" in str(caught.value)
     assert calls.calls == (), "the refusal must precede native admission and the Python fallback"
+
+
+def test_upstream_proxy_refusal_on_an_opt_in_route_points_at_the_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1")
+
+    with upstream_proxy_scope(_PROXY, lambda: True):
+        with pytest.raises(ValueError, match="Set LITELLM_RUST=false"):
+            run(Rollout.RUST_OPT_IN, recorder())
 
 
 def test_upstream_proxy_refusal_applies_when_the_environment_switches_an_opt_in_route(
@@ -569,7 +578,7 @@ def test_upstream_proxy_refusal_applies_when_the_environment_switches_an_opt_in_
     calls: Final = recorder()
 
     with upstream_proxy_scope(_PROXY, lambda: True):
-        with pytest.raises(ValueError, match="when the Rust bridge is active"):
+        with pytest.raises(ValueError, match="when the Rust bridge handles it"):
             run(Rollout.RUST_OPT_IN, calls)
 
     assert calls.calls == ()

@@ -49,7 +49,7 @@ from litellm._uuid import uuid
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import normalize_drop_params
 from litellm.litellm_core_utils.provider_affinity import validate_provider_affinity_header_name
-from litellm.llms.custom_httpx.upstream_proxy import validate_configured_upstream_proxy
+from litellm.llms.custom_httpx.upstream_proxy import UPSTREAM_PROXY_PARAM, validate_configured_upstream_proxy
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router_weights import RouterWeights
 
@@ -561,8 +561,9 @@ _WIF_POINTER_FIELDS: Final = frozenset(name for name in _server_owned_wif_litell
 
 def holds_secret_pointer(param_name: str) -> bool:
     """A ``*_ref`` federation field is a secret POINTER the identity source dereferences at use
-    time, so a loader expanding ``os.environ/`` values must leave it as written."""
-    return param_name in _WIF_POINTER_FIELDS
+    time, and ``upstream_proxy`` is resolved per call so an unset variable fails the call instead of
+    silently dropping the proxy. A loader expanding ``os.environ/`` values must leave both as written."""
+    return param_name in _WIF_POINTER_FIELDS or param_name == UPSTREAM_PROXY_PARAM
 
 
 _RESERVED_INIT_KEYS: Final = frozenset({"self", "params", "__class__"})

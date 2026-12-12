@@ -72,10 +72,14 @@ def _guard_upstream_proxy(context: RouteContext, selected: Decision) -> None:
     from litellm.llms.custom_httpx.upstream_proxy import current_upstream_proxy
 
     if current_upstream_proxy() is not None:
+        remedy: Final = (
+            "This route runs only on the Rust bridge, so remove upstream_proxy from this deployment."
+            if selected is Decision.RUST_REQUIRED
+            else "Set LITELLM_RUST=false to route this deployment through Python."
+        )
         raise ValueError(
-            f"upstream_proxy cannot be used with {context.route.value} when the Rust bridge is active "
-            f"(provider={context.provider!r}, model={context.model!r}). "
-            "Set LITELLM_RUST=false to route this deployment through Python."
+            f"upstream_proxy cannot be used with {context.route.value} when the Rust bridge handles it "
+            f"(provider={context.provider!r}, model={context.model!r}). {remedy}"
         )
 
 

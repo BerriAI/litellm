@@ -45,7 +45,11 @@ from litellm.litellm_core_utils.ptu_pricing import (
 )
 from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_in_payload
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
-from litellm.llms.custom_httpx.upstream_proxy import UPSTREAM_PROXY_PARAM, is_upstream_proxy_name
+from litellm.llms.custom_httpx.upstream_proxy import (
+    PLAINTEXT_LITELLM_PARAMS,
+    UPSTREAM_PROXY_PARAM,
+    is_upstream_proxy_name,
+)
 from litellm.proxy._types import (
     BlockModelRequest,
     CommonProxyErrors,
@@ -677,6 +681,8 @@ def _encrypted_litellm_params(
         name: (
             _effective_complexity_router_config(incoming_params, existing_params)
             if name == "complexity_router_config"
+            else value
+            if name in PLAINTEXT_LITELLM_PARAMS
             else encrypt_value_helper(value)
         )
         for name, value in dumped.items()
@@ -2400,7 +2406,9 @@ async def add_model_to_db(
     _original_litellm_model_name: Final = model_params.litellm_params.model
     for k, v in _litellm_params_dict.items():
         encrypted_value = (
-            encrypt_value_helper(value=v, new_encryption_key=new_encryption_key) if isinstance(v, str) else v
+            encrypt_value_helper(value=v, new_encryption_key=new_encryption_key)
+            if isinstance(v, str) and k not in PLAINTEXT_LITELLM_PARAMS
+            else v
         )
         model_params.litellm_params[k] = encrypted_value
     _data: Final[dict] = {

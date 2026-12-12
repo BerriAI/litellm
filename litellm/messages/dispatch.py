@@ -1,4 +1,5 @@
 import inspect
+from functools import partial
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding selects a sync result or an async awaitable
@@ -9,6 +10,7 @@ from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools
 from litellm.llms.anthropic.messages.native import handler as main
 from litellm.llms.anthropic.messages.native.utils import provider_messages_config
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.custom_httpx.upstream_proxy import UPSTREAM_PROXY_PARAM, upstream_proxy_scope
 from litellm.rust_bridge import catalog, detectors
 from litellm.rust_bridge.catalog import Feature, Route, RouteContext, Target
 from litellm.rust_bridge.configuration import Rollout
@@ -29,6 +31,7 @@ from litellm.rust_bridge.public_call import (
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from litellm.types.router import GenericLiteLLMParams
+from litellm.utils import _aiohttp_transport_in_use
 
 __all__ = ("anthropic_messages", "anthropic_messages_handler")
 
@@ -244,23 +247,27 @@ def anthropic_messages_handler(
 ) -> MessagesResult | Coroutine[object, object, MessagesResult]:
     if _FLAG.requested(kwargs):
         return anthropic_messages(**_FLAG.keywords(args, kwargs))
-    return _DISPATCH.run(
-        args,
-        _FLAG.dropped(kwargs),
-        python=_python_messages_handler,
-        binding=NATIVE_MESSAGES,
-        native=native_call_hook,
-    )
+    with upstream_proxy_scope(kwargs.get(UPSTREAM_PROXY_PARAM), lambda: False):
+        return _DISPATCH.run(
+            args,
+            _FLAG.dropped(kwargs),
+            python=_python_messages_handler,
+            binding=NATIVE_MESSAGES,
+            native=native_call_hook,
+        )
 
 
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
-    return await _ADISPATCH.arun(
-        args,
-        _FLAG.dropped(kwargs),
-        python=_python_anthropic_messages,
-        binding=NATIVE_AMESSAGES,
-        native=native_acall_hook,
-    )
+    with upstream_proxy_scope(
+        kwargs.get(UPSTREAM_PROXY_PARAM), partial(_aiohttp_transport_in_use, kwargs.get("client"))
+    ):
+        return await _ADISPATCH.arun(
+            args,
+            _FLAG.dropped(kwargs),
+            python=_python_anthropic_messages,
+            binding=NATIVE_AMESSAGES,
+            native=native_acall_hook,
+        )
 
 
 anthropic_messages_handler.__doc__ = _PYTHON_MESSAGES.__doc__

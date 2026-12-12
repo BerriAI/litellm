@@ -12953,3 +12953,23 @@ async def test_rename_judged_on_the_locked_row_not_the_stale_read(monkeypatch: p
         ):
             pytest.fail("a stale write reached the table")
     assert exc_info.value.status_code == 409
+
+
+def test_upstream_proxy_is_stored_in_plain_text_so_a_later_edit_can_read_it_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-test")
+    from litellm.proxy.management_endpoints.model_management_endpoints import (
+        _decrypted_litellm_params,
+        _encrypted_litellm_params,
+    )
+
+    params: Final = LiteLLM_Params(
+        model="openai/gpt-test", api_key="sk-test", upstream_proxy="http://jp.example:3128"
+    )
+    stored: Final = _encrypted_litellm_params(params.model_dump(exclude_none=True), params, None)
+
+    assert stored["upstream_proxy"] == "http://jp.example:3128"
+    assert stored["api_key"] != "sk-test", "secrets must still be encrypted"
+    reloaded: Final = LiteLLM_Params(**stored)
+    assert _decrypted_litellm_params(reloaded)["upstream_proxy"] == "http://jp.example:3128"

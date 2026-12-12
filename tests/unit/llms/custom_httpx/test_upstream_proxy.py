@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import json
 import threading
 from collections.abc import Generator, Mapping
@@ -310,3 +311,74 @@ def test_deployment_accepts_http_proxy_proxy_name_and_environment_reference() ->
         LiteLLM_Params(model="openai/gpt-test", upstream_proxy="os.environ/JP_PROXY_URL").upstream_proxy
         == "os.environ/JP_PROXY_URL"
     )
+
+
+@pytest.mark.asyncio
+async def test_router_with_an_unset_environment_reference_fails_the_call_instead_of_dropping_the_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TOKYO_EGRESS", raising=False)
+    with _serving() as (upstream, hits):
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "m",
+                    "litellm_params": {
+                        "model": "openai/gpt-test",
+                        "api_base": f"{upstream}/v1",
+                        "api_key": "sk-test",
+                        "upstream_proxy": "os.environ/TOKYO_EGRESS",
+                    },
+                }
+            ],
+            num_retries=0,
+        )
+        with pytest.raises(ValueError, match="TOKYO_EGRESS"):
+            await router.acompletion(model="m", messages=[{"role": "user", "content": "hi"}])
+
+    assert hits.requests == [], "the call must not leave through the environment proxy or directly"
+
+
+@pytest.mark.asyncio
+async def test_messages_call_translated_on_python_routes_through_the_deployment_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    with _serving() as (environment_proxy, environment_hits), _serving() as (model_proxy, model_hits):
+        monkeypatch.setenv("HTTP_PROXY", environment_proxy)
+        monkeypatch.setenv("HTTPS_PROXY", environment_proxy)
+        with contextlib.suppress(Exception):
+            await litellm.anthropic.messages.acreate(
+                model="openai/gpt-test",
+                api_base="http://upstream.invalid/v1",
+                api_key="sk-test",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=5,
+                max_retries=0,
+                upstream_proxy=model_proxy,
+            )
+
+    assert model_hits.requests, "the /v1/messages call skipped the deployment proxy"
+    assert environment_hits.requests == []
+
+
+@pytest.mark.asyncio
+async def test_messages_call_that_only_the_rust_bridge_serves_refuses_the_proxy_instead_of_skipping_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    with _serving() as (environment_proxy, environment_hits), _serving() as (model_proxy, model_hits):
+        monkeypatch.setenv("HTTP_PROXY", environment_proxy)
+        monkeypatch.setenv("HTTPS_PROXY", environment_proxy)
+        with pytest.raises(ValueError, match="upstream_proxy cannot be used with messages"):
+            await litellm.anthropic.messages.acreate(
+                model="anthropic/claude-haiku-5-5",
+                api_base="http://upstream.invalid",
+                api_key="sk-test",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=5,
+                max_retries=0,
+                upstream_proxy=model_proxy,
+            )
+
+    assert model_hits.requests == [] and environment_hits.requests == []

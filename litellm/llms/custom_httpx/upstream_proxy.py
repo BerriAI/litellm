@@ -11,6 +11,7 @@ from typing import Final, Literal, TypeAlias
 import httpx
 
 UPSTREAM_PROXY_PARAM: Final = "upstream_proxy"
+PLAINTEXT_LITELLM_PARAMS: Final = frozenset((UPSTREAM_PROXY_PARAM,))
 _ENV_REFERENCE_PREFIX: Final = "os.environ/"
 _SCHEME_SEPARATOR: Final = "://"
 _SUPPORTED_SCHEMES: Final = frozenset(("http", "https"))
