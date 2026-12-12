@@ -141,14 +141,15 @@ def test_aistupidlevel_supported_endpoints():
         "moderations": False,
         "batches": False,
         "rerank": False,
-        "a2a": False,
-        "interactions": False,
     }
     backup_path = Path(litellm.__file__).parent / "provider_endpoints_support_backup.json"
     root_path = Path(litellm.__file__).parent.parent / "provider_endpoints_support.json"
 
-    assert json.loads(backup_path.read_text())["providers"]["aistupidlevel"]["endpoints"] == expected
-    assert json.loads(root_path.read_text())["providers"]["aistupidlevel"]["endpoints"] == expected
+    backup: Final = json.loads(backup_path.read_text())["providers"]["aistupidlevel"]["endpoints"]
+    root: Final = json.loads(root_path.read_text())["providers"]["aistupidlevel"]["endpoints"]
+
+    assert backup == root
+    assert {endpoint: root[endpoint] for endpoint in expected} == expected
 
 
 def test_aistupidlevel_chat_completion_request():

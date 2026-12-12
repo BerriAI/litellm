@@ -2,6 +2,7 @@
 
 import base64
 import logging
+from typing import Final
 
 import pytest
 from opentelemetry.trace import NoOpTracer
@@ -44,6 +45,114 @@ def test_arize_dynamic_headers():
 def test_arize_space_key_overrides_space_id():
     headers = dynamic_otlp_headers("arize", {"arize_space_id": "S", "arize_space_key": "SK"})
     assert headers == {"arize-space-id": "SK"}
+
+
+@pytest.mark.parametrize(
+    ("callback", "params", "expected"),
+    [
+        ("arize", {"arize_space_key": 789, "arize_api_key": 456}, {"arize-space-id": "789", "api_key": "456"}),
+        ("newrelic", {"newrelic_api_key": 456}, {"api-key": "456"}),
+        ("signoz", {"signoz_ingestion_key": 456}, {"signoz-ingestion-key": "456"}),
+    ],
+)
+def test_non_text_dynamic_credentials_are_sent_as_their_text(callback, params, expected):
+    assert dynamic_otlp_headers(callback, params) == expected
+
+
+@pytest.mark.parametrize(
+    ("callback", "params"),
+    [
+        ("mixpanel", {"mixpanel_project_token": 456}),
+        ("mixpanel", {"mixpanel_project_token": "tok", "mixpanel_region": 1}),
+        ("newrelic", {"newrelic_api_key": "k", "newrelic_region": 1}),
+        ("signoz", {"signoz_ingestion_endpoint": 456, "signoz_ingestion_key": "k"}),
+    ],
+)
+def test_non_text_routing_params_refuse_to_route_instead_of_falling_back(callback, params):
+    with pytest.raises(TypeError):
+        dynamic_otlp_endpoint(callback, params)
+
+
+@pytest.mark.parametrize(
+    ("callback", "params"),
+    [
+        ("arize", {"arize_api_key": [1]}),
+        ("arize", {"arize_space_key": {"a": 1}}),
+        ("newrelic", {"newrelic_api_key": [1]}),
+        ("signoz", {"signoz_ingestion_key": [1]}),
+        ("weave_otel", {"wandb_api_key": "w", "weave_project_id": [1]}),
+    ],
+)
+def test_list_or_dict_dynamic_credentials_build_no_tenant_tracer(callback, params):
+    with pytest.raises(TypeError):
+        _cache(callback).route_for(NoOpTracer(), params)
+
+
+@pytest.mark.parametrize(
+    ("callback", "params", "expected_auth_text"),
+    [
+        ("langfuse_otel", {"langfuse_public_key": {"a": 1}, "langfuse_secret_key": "sk"}, b"{'a': 1}:sk"),
+        ("langfuse_otel", {"langfuse_public_key": "pk", "langfuse_secret_key": [1]}, b"pk:[1]"),
+        ("weave_otel", {"wandb_api_key": [1]}, b"api:[1]"),
+    ],
+)
+def test_langfuse_and_weave_send_list_or_dict_keys_as_their_text(callback, params, expected_auth_text):
+    headers = dynamic_otlp_headers(callback, params)
+    assert headers is not None
+    assert headers["Authorization"] == "Basic " + base64.b64encode(expected_auth_text).decode()
+    _cache(callback).route_for(NoOpTracer(), params)
+
+
+@pytest.mark.parametrize(
+    ("callback", "params"),
+    [
+        ("arize", {"arize_api_key": [1]}),
+        ("arize", {"arize_space_key": {"a": 1}}),
+        ("newrelic", {"newrelic_api_key": {"a": 1}}),
+        ("weave_otel", {"wandb_api_key": "w", "weave_project_id": [1]}),
+    ],
+)
+def test_list_or_dict_credentials_without_an_owned_otlp_exporter_stay_on_the_default_tracer(
+    callback, params, caplog
+):
+    cache = _cache(callback, exporters=[ExporterSpec(kind="in_memory")])
+    default = NoOpTracer()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        routed = cache.route_for(default, params)
+    assert routed.tracer is default
+    assert routed.detached is False
+    assert "request carries dynamic credentials" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("callback", "params", "expected_header"),
+    [
+        ("arize", {"arize_api_key": b"K"}, "api_key=b'K'"),
+        ("arize", {"arize_space_key": b"S"}, "arize-space-id=b'S'"),
+        ("newrelic", {"newrelic_api_key": b"K"}, "api-key=b'K'"),
+        ("signoz", {"signoz_ingestion_key": b"K"}, "signoz-ingestion-key=b'K'"),
+        ("weave_otel", {"wandb_api_key": "w", "weave_project_id": b"P"}, "project_id=b'P'"),
+    ],
+)
+def test_bytes_dynamic_credentials_reach_the_exporter_as_their_text(callback, params, expected_header):
+    cache = _cache(callback)
+    routed = cache.route_for(NoOpTracer(), params)
+    assert routed.detached is True
+    owned = next(e for e in cache._routed_config(dynamic_otlp_headers(callback, params), {}).exporters if e.owner)
+    assert expected_header in owned.headers.split(",")
+    cache.release(routed.provider)
+
+
+def test_signoz_off_allowlist_endpoint_drops_a_list_key_and_keeps_the_default_tracer(monkeypatch):
+    import litellm
+
+    monkeypatch.setattr(litellm, "provider_url_destination_allowed_hosts", [])
+    params = {"signoz_ingestion_endpoint": "http://169.254.169.254/v1/traces", "signoz_ingestion_key": [1]}
+    assert dynamic_otlp_headers("signoz", params) is None
+    default = NoOpTracer()
+    routed = _cache("signoz").route_for(default, params)
+    assert routed.tracer is default
+    assert routed.detached is False
 
 
 def test_langfuse_dynamic_headers_need_both_keys():
@@ -649,9 +758,9 @@ def test_requires_headers_spec_skipped_without_headers():
     )
     provider = build_tracer_provider(cfg)
     processors = provider._active_span_processor._span_processors
-    # Only the baggage processor: the keyless spec must not export (New Relic
+    # Only the span-marking processors: the keyless spec must not export (New Relic
     # rejects unauthenticated posts with a 4xx per span batch).
-    assert [type(p).__name__ for p in processors] == ["LiteLLMBaggageSpanProcessor"]
+    assert [type(p).__name__ for p in processors] == ["LiteLLMBaggageSpanProcessor", "NamedTraceSpanProcessor"]
 
     keyed = OpenTelemetryV2Config(
         exporters=[
@@ -661,7 +770,7 @@ def test_requires_headers_spec_skipped_without_headers():
         ]
     )
     keyed_provider = build_tracer_provider(keyed)
-    assert len(keyed_provider._active_span_processor._span_processors) == 2
+    assert len(keyed_provider._active_span_processor._span_processors) == 3
 
 
 def test_newrelic_key_only_team_routes_to_us_not_operator_region(monkeypatch):
@@ -743,3 +852,64 @@ def test_signoz_keyless_team_endpoint_is_ignored_so_the_operator_key_never_reach
     owned = next(e for e in routed.exporters if e.owner == "signoz")
     assert owned.endpoint == "https://ingest.us.signoz.cloud:443"
     assert owned.headers == "signoz-ingestion-key=OPERATOR"
+
+
+def test_mixpanel_dynamic_headers_and_endpoint_routing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    expected_auth: Final = "Basic " + base64.b64encode(b"team-token:").decode()
+    assert dynamic_otlp_headers("mixpanel", {"mixpanel_project_token": "team-token"}) == {
+        "Authorization": expected_auth
+    }
+    assert dynamic_otlp_headers("mixpanel", {}) is None
+    assert dynamic_otlp_endpoint("mixpanel", {"langsmith_project": "another-callback"}) is None
+    assert dynamic_otlp_endpoint("mixpanel", {"mixpanel_project_token": "   ", "mixpanel_region": "eu"}) is None
+
+    monkeypatch.setenv("MIXPANEL_REGION", "eu")
+    assert (
+        dynamic_otlp_endpoint("mixpanel", {"mixpanel_project_token": "team-token"})
+        == "https://ingestion-us.mixpanel.com/v1/ai/otel/traces"
+    )
+    assert (
+        dynamic_otlp_endpoint("mixpanel", {"mixpanel_project_token": "team-token", "mixpanel_region": "eu"})
+        == "https://ingestion-eu.mixpanel.com/v1/ai/otel/traces"
+    )
+    assert (
+        dynamic_otlp_endpoint("mixpanel", {"mixpanel_project_token": "team-token", "mixpanel_region": "IN"})
+        == "https://ingestion-in.mixpanel.com/v1/ai/otel/traces"
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        for no_region in ("", "   ", "None"):
+            assert (
+                dynamic_otlp_endpoint(
+                    "mixpanel", {"mixpanel_project_token": "team-token", "mixpanel_region": no_region}
+                )
+                == "https://ingestion-us.mixpanel.com/v1/ai/otel/traces"
+            )
+    assert "unknown mixpanel_region" not in caplog.text
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        fallback: Final = dynamic_otlp_endpoint(
+            "mixpanel", {"mixpanel_project_token": "team-token", "mixpanel_region": "ap-south"}
+        )
+    assert fallback == "https://ingestion-us.mixpanel.com/v1/ai/otel/traces"
+    assert "unknown mixpanel_region" in caplog.text
+
+
+def test_an_exporter_routed_to_a_tenants_credentials_drops_the_operators_resource_attributes() -> None:
+    cache: Final = _cache(
+        "langfuse_otel",
+        exporters=[
+            ExporterSpec(
+                kind="otlp_http",
+                owner="langfuse_otel",
+                headers="Authorization=Basic operator",
+                resource_attributes={"langfuse.environment": "operator-env"},
+            )
+        ],
+    )
+
+    (routed,) = cache._routed_config({"Authorization": "Basic tenant"}, {}).exporters
+
+    assert (routed.headers, dict(routed.resource_attributes)) == ("Authorization=Basic tenant", {})

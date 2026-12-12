@@ -20,8 +20,9 @@ Admins can opt out via two ``litellm`` globals (wired from proxy config):
 """
 
 import asyncio
+import os
 import socket
-from ipaddress import ip_address, ip_network
+from ipaddress import IPv6Address, ip_address, ip_network
 from typing import Final, Protocol
 from urllib.parse import quote, urlparse, urlsplit, urlunparse
 
@@ -51,6 +52,7 @@ class _UrlFetcher(Protocol):
         headers: dict[str, str] | None = None,
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
+        max_response_bytes: int | None = None,
     ) -> httpx.Response: ...
 
 
@@ -80,10 +82,11 @@ class _FetchOptions(TypedDict, total=False):
     headers: ReadOnly[dict[str, str]]
     follow_redirects: ReadOnly[bool]
     timeout: ReadOnly[float | httpx.Timeout | None]
+    max_response_bytes: ReadOnly[int | None]
 
 
 class _AsyncFetchOptions(_FetchOptions, total=False):
-    max_response_bytes: ReadOnly[int | None]
+    pass
 
 
 # Cloud-internal IPs that ``ip.is_global`` can report as public. Everything
@@ -108,6 +111,26 @@ def is_https_url_with_host(url: str) -> bool:
         return parsed_url.scheme == "https" and bool(parsed_url.hostname)
     except ValueError:
         return False
+
+
+def _normalized_host(host: str) -> str:
+    return host.removeprefix("[").removesuffix("]").rstrip(".").lower()
+
+
+def is_local_host(host: str) -> bool:
+    return is_loopback_host(host) or _normalized_host(host).endswith(".localhost")
+
+
+def is_loopback_host(host: str) -> bool:
+    normalized: Final = _normalized_host(host)
+    if normalized == "localhost":
+        return True
+    try:
+        address: Final = ip_address(normalized)
+    except ValueError:
+        return False
+    effective: Final = address.ipv4_mapped if isinstance(address, IPv6Address) and address.ipv4_mapped else address
+    return effective.is_loopback or effective.is_unspecified
 
 
 def encode_url_path_segment(value: object, *, field_name: str = "path parameter") -> str:
@@ -375,7 +398,7 @@ def validate_url(url: str) -> tuple[str, str]:
                 raise SSRFError(
                     f"URL targets a blocked address ({resolved_ip}). "
                     "If this is a legitimate internal service, add the host "
-                    "to `user_url_allowed_hosts` in litellm_settings."
+                    "to `user_url_allowed_hosts` in general_settings."
                 )
 
     # For HTTPS with SSL verification enabled, TLS certificate validation
@@ -383,8 +406,14 @@ def validate_url(url: str) -> tuple[str, str]:
     # to a different server because the cert wouldn't match.
     # When SSL verification is disabled, this defense doesn't apply, so
     # we rewrite to the validated IP like HTTP.
-    ssl_verify: Final = getattr(litellm, "ssl_verify", True)
-    if parsed.scheme == "https" and ssl_verify is not False:
+    from litellm.secret_managers.main import str_to_bool
+
+    env_ssl_verify: Final = os.getenv("SSL_VERIFY")
+    ssl_verify: Final = env_ssl_verify if env_ssl_verify is not None else getattr(litellm, "ssl_verify", True)
+    ssl_verify_disabled: Final = ssl_verify is False or (
+        isinstance(ssl_verify, str) and not os.path.exists(ssl_verify) and str_to_bool(ssl_verify) is False
+    )
+    if parsed.scheme == "https" and not ssl_verify_disabled:
         return url, host_header
 
     # For HTTP, rewrite URL to connect to the validated IP directly

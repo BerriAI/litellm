@@ -1,5 +1,7 @@
 #![allow(dead_code)] // each test binary compiles this module on its own and uses a different subset
 
+pub mod auth_cache;
+
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -13,7 +15,7 @@ use litellm_redis_client::{
 use litellm_redis_store::{
     Number, Remote, TierPolicy,
     router_cooldowns::Cooldown,
-    router_usage::{Counter, Kind},
+    router_usage::{Counter, Kind, Scope},
 };
 use litellm_redis_testing::RedisDeployment;
 
@@ -33,6 +35,21 @@ pub const USAGE_POLICY: TierPolicy = TierPolicy {
 
 pub fn connect(deployment: &RedisDeployment) -> RedisClient {
     connect_with(deployment, None, None)
+}
+
+/// A standalone client for whatever listens on `port`, such as a `TcpProxy` in front of a server.
+pub fn connect_port(port: u16) -> RedisClient {
+    client(
+        Target::Url(RedisUrl {
+            url: litellm_secret_value::SecretValue::new(format!("redis://127.0.0.1:{port}")),
+            tls: None,
+            db: None,
+            username: None,
+            password: None,
+        }),
+        None,
+        None,
+    )
 }
 
 /// `client` with `RedisCache`'s default TTL when `litellm.default_redis_ttl` is unset.
@@ -121,6 +138,14 @@ fn connect_with(
             tls: None,
         }),
     };
+    client(endpoint, breaker, events)
+}
+
+fn client(
+    endpoint: Target,
+    breaker: Option<litellm_circuit_breaker::Breaker>,
+    events: Option<Arc<dyn RedisEvents>>,
+) -> RedisClient {
     RedisClient::new(RedisConfig {
         target: endpoint,
         credentials: Credentials::NONE,
@@ -134,10 +159,10 @@ fn connect_with(
     .unwrap()
 }
 
-/// What main's `RedisCache` writes for a cooldown: `str(value)` with `EX int(ttl)`, read back with
+/// What Python's `RedisCache` writes for a cooldown: `str(value)` with `EX int(ttl)`, read back with
 /// `json.loads` then `ast.literal_eval` (`litellm/caching/redis_cache.py` `set_cache` and
-/// `_get_cache_logic`). Keys come from main's `CooldownCache`. The same literals sit in
-/// `tests/unit/redis/stores/test_router_cooldowns.py`, checked against main's codec.
+/// `_get_cache_logic`). Keys come from Python's `CooldownCache`. The same literals sit in
+/// `tests/unit/redis/stores/test_router_cooldowns.py`, checked against Python's codec.
 pub struct CooldownCase {
     pub model_id: &'static str,
     pub cooldown: Cooldown,
@@ -181,7 +206,7 @@ pub fn cooldowns() -> [CooldownCase; 2] {
     ]
 }
 
-/// main's allowed-fails keys for `dep-a`: an empty suffix is the same key as none.
+/// Python's allowed-fails keys for `dep-a`: an empty suffix is the same key as none.
 pub struct AllowedFailsCase {
     pub suffix: Option<&'static str>,
     pub key: &'static str,
@@ -202,7 +227,7 @@ pub const ALLOWED_FAILS: [AllowedFailsCase; 3] = [
     },
 ];
 
-/// main's `RouterCacheEnum` usage keys, including the `None` a missing model prints into the key.
+/// Python's `RouterCacheEnum` usage keys, including the `None` a missing model prints into the key.
 pub struct UsageCase {
     pub counter: Counter,
     pub key: &'static str,
@@ -212,21 +237,49 @@ pub fn usage() -> [UsageCase; 2] {
     [
         UsageCase {
             counter: Counter {
+                scope: Scope::GlobalRouter,
                 deployment_id: "dep".to_owned(),
                 model: Some("anthropic/claude-sonnet-5-5".to_owned()),
-                minute: "12-34".to_owned(),
+                window: "12-34".to_owned(),
                 kind: Kind::Tpm,
             },
             key: "global_router:dep:anthropic/claude-sonnet-5-5:tpm:12-34",
         },
         UsageCase {
             counter: Counter {
+                scope: Scope::GlobalRouter,
                 deployment_id: "dep".to_owned(),
                 model: None,
-                minute: "09-05".to_owned(),
+                window: "09-05".to_owned(),
                 kind: Kind::Rpm,
             },
             key: "global_router:dep:None:rpm:09-05",
+        },
+    ]
+}
+
+/// Python's usage-based-routing-v2 and model rate limit check keys, which carry no prefix.
+pub fn deployment_usage() -> [UsageCase; 2] {
+    [
+        UsageCase {
+            counter: Counter {
+                scope: Scope::Deployment,
+                deployment_id: "dep".to_owned(),
+                model: Some("openai/gpt-5.4-nano".to_owned()),
+                window: "12-34".to_owned(),
+                kind: Kind::Rpm,
+            },
+            key: "dep:openai/gpt-5.4-nano:rpm:12-34",
+        },
+        UsageCase {
+            counter: Counter {
+                scope: Scope::Deployment,
+                deployment_id: "dep".to_owned(),
+                model: None,
+                window: "2026-11-10".to_owned(),
+                kind: Kind::Tpd,
+            },
+            key: "dep:None:tpd:2026-11-10",
         },
     ]
 }
@@ -238,7 +291,7 @@ pub fn within(ttl: Duration, whole_seconds: u64) -> bool {
 }
 
 /// How many times each command reached the servers since the last `CONFIG RESETSTAT`, so a test
-/// can pin the commands a store sends against the ones main's Python sends.
+/// can pin the commands a store sends against the ones Python sends.
 pub async fn calls(deployment: &RedisDeployment, command: &str) -> u64 {
     let stats = match deployment {
         RedisDeployment::Standalone(server) => server.cli(&["INFO", "commandstats"]).await.unwrap(),

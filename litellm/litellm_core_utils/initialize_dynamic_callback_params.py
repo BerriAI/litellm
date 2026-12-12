@@ -3,7 +3,9 @@ from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Final
+
+from pydantic import TypeAdapter
 
 from litellm.types.utils import (
     ARIZE_OTLP_PROTOCOLS,
@@ -17,6 +19,7 @@ from litellm.types.utils import (
 )
 
 _CLIENT_CALLBACK_METADATA_SLOTS: Final[tuple[str, ...]] = ("litellm_metadata", "metadata")
+_CALLBACK_NAMES: Final = TypeAdapter(tuple[object, ...])
 _inherited_message_logging_disabled: Final[ContextVar[bool]] = ContextVar(
     "inherited_message_logging_disabled", default=False
 )
@@ -33,7 +36,7 @@ def inherit_message_logging_privacy(disabled: bool) -> Generator[None]:
 
 def iter_client_callback_metadata_dicts(
     kwargs: Mapping[str, object],
-) -> Iterator[tuple[str, dict[str, Any]]]:
+) -> Iterator[tuple[str, dict[str, object]]]:
     litellm_params: Final = kwargs.get("litellm_params")
     if isinstance(litellm_params, dict):
         nested: Final = litellm_params.get("metadata")
@@ -45,7 +48,7 @@ def iter_client_callback_metadata_dicts(
             yield key, candidate
 
 
-def _is_env_reference(value: object) -> bool:
+def is_callback_env_reference(value: object) -> bool:
     return isinstance(value, str) and "os.environ/" in value
 
 
@@ -66,7 +69,7 @@ def _raise_env_reference_error(param: str, *, source: str) -> None:
 
 
 def validate_no_callback_env_reference(param: str, value: object, *, source: str) -> None:
-    if _is_env_reference(value):
+    if is_callback_env_reference(value):
         _raise_env_reference_error(param, source=source)
 
 
@@ -166,6 +169,8 @@ _supported_callback_params: Final[tuple[str, ...]] = (
     "newrelic_region",
     "signoz_ingestion_endpoint",
     "signoz_ingestion_key",
+    "mixpanel_project_token",
+    "mixpanel_region",
     "turn_off_message_logging",
 )
 
@@ -181,8 +186,12 @@ _request_blocked_callback_params: Final = frozenset(
         "newrelic_region",
         "signoz_ingestion_endpoint",
         "signoz_ingestion_key",
+        "mixpanel_project_token",
+        "mixpanel_region",
     }
 )
+
+REQUEST_READABLE_CALLBACK_PARAMS: Final = frozenset(_supported_callback_params) - _request_blocked_callback_params
 
 # Request-blocked params that must still reach ``standard_callback_dynamic_params``
 # when the proxy itself stamped them from admin-configured team/key callback
@@ -195,6 +204,8 @@ _trusted_overlay_callback_params: Final = frozenset(
         "newrelic_region",
         "signoz_ingestion_endpoint",
         "signoz_ingestion_key",
+        "mixpanel_project_token",
+        "mixpanel_region",
     }
 )
 
@@ -247,6 +258,14 @@ def initialize_standard_callback_dynamic_params(
                     standard_callback_dynamic_params[param] = (  # pyright: ignore[reportGeneralTypeIssues]  # several supported params predate their StandardCallbackDynamicParams fields
                         _param_value
                     )
+
+        disabled_callbacks: Final = kwargs.get("litellm_disabled_callbacks")
+        if isinstance(disabled_callbacks, list):
+            standard_callback_dynamic_params["litellm_disabled_callbacks"] = [
+                name.strip().lower()
+                for name in _CALLBACK_NAMES.validate_python(disabled_callbacks)
+                if isinstance(name, str)
+            ]
 
         for param, trusted_value in get_trusted_callback_params(kwargs):
             if param in _trusted_overlay_callback_params:

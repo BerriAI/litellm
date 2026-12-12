@@ -9,4 +9,4 @@ mod reply;
 pub use co::Co;
 pub use coroutine::{Coroutine, CoroutineState};
 pub use error::{Abandoned, ResumeError};
-pub use reply::{Answer, Reply, reply};
+pub use reply::{PendingReply, Reply, reply};

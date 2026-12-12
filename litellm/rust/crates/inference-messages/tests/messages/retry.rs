@@ -1,6 +1,6 @@
 use futures_util::TryStreamExt;
 use litellm_host::{
-    interceptors::{RetriedRequest, RetryReason},
+    interceptors::{RecoveredProviderError, RetriedRequest, RetryReason},
     lifecycle::{CallEvent, ExecutionEvent},
 };
 use litellm_inference_messages::MessagesCallResponse;
@@ -139,6 +139,13 @@ async fn a_rejected_thinking_replay_is_sent_once_more_without_thinking(
     let expected_retry = RetriedRequest {
         reasons: vec![RetryReason::ThinkingSignature],
         body: second.json(),
+        recovered_error: Some(RecoveredProviderError {
+            attempt: 1,
+            status_code: 400,
+            trigger: "thinking_strip".to_owned(),
+            error_type: Some("invalid_request_error".to_owned()),
+            error_message: message.to_owned(),
+        }),
     };
     assert_eq!(*host.retried.lock().unwrap(), vec![expected_retry.clone()]);
     assert_eq!(observed_retries(&host), vec![expected_retry]);
@@ -147,6 +154,30 @@ async fn a_rejected_thinking_replay_is_sent_once_more_without_thinking(
         stream
     );
     assert_eq!(chunks.is_empty(), !stream);
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_raw_head_of_a_retried_call_carries_the_retried_bytes(
+    call: MessagesCall,
+    #[values(false, true)] stream: bool,
+) {
+    let success = if stream {
+        sse_response()
+    } else {
+        message_response()
+    };
+    let upstream = upstream([rejection(400, INVALID_SIGNATURE), success]).await;
+    let host = RecordingCall::<Messages>::new(replay(call, upstream.uri(), stream, enabled()));
+
+    execute(&host).await.expect("the retry succeeds");
+
+    let [_, retried] = <[_; 2]>::try_from(received(&upstream).await).unwrap();
+    let [raw] = <[_; 1]>::try_from(host.events.0.raw_heads()).unwrap();
+    assert_eq!(
+        raw.head.expect("the head is forwarded").sent_body,
+        retried.body
+    );
 }
 
 #[rstest]
@@ -217,6 +248,185 @@ async fn other_failures_reach_the_caller_without_a_retry(
     assert!(observed_retries(&host).is_empty());
 }
 
+const MUST_START_WITH_THINKING: &str = "messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`.";
+
+fn weather_round(thinking: Option<Value>) -> Value {
+    let tool_use = json!({"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}});
+    json!([
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": thinking.into_iter().chain([tool_use]).collect::<Vec<_>>()},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]}
+    ])
+}
+
+fn thinking_on(call: MessagesCall, api_base: String, messages: Value) -> MessagesCall {
+    MessagesCall {
+        api_key: Some("<API_KEY>".into()),
+        api_base: Some(api_base),
+        ..with_fields(
+            call,
+            json!({"max_tokens": 4096, "thinking": enabled(), "messages": messages}),
+        )
+    }
+}
+
+const BEDROCK_OPUS_4_1: &str =
+    "bedrock/invoke/us-east-1/us.anthropic.claude-opus-4-1-20250805-v1:0";
+
+fn on_anthropic(call: MessagesCall) -> MessagesCall {
+    call
+}
+
+fn on_bedrock_invoke(call: MessagesCall) -> MessagesCall {
+    MessagesCall {
+        api_key: None,
+        custom_llm_provider: None,
+        litellm_params: serde_json::from_value(json!({
+            "model": BEDROCK_OPUS_4_1,
+            "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+            "aws_secret_access_key": "retry-test-secret",
+        }))
+        .unwrap(),
+        ..with_model(call, BEDROCK_OPUS_4_1)
+    }
+}
+
+fn ends_on_the_tool_result(round: Value) -> Value {
+    round
+}
+
+fn prefilled(round: Value) -> Value {
+    let prefill = json!({"role": "assistant", "content": "Paris is"});
+    Value::Array([round.as_array().unwrap().as_slice(), &[prefill]].concat())
+}
+
+#[rstest]
+#[case::empty_signature(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}))]
+#[case::no_signature(json!({"type": "thinking", "thinking": "Look up Paris."}))]
+#[tokio::test]
+async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_more_without_thinking(
+    call: MessagesCall,
+    #[case] unsigned: Value,
+    #[values(ends_on_the_tool_result, prefilled)] ending: fn(Value) -> Value,
+    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
+) {
+    let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
+    let host = RecordingCall::<Messages>::new(route(thinking_on(
+        call,
+        upstream.uri(),
+        ending(weather_round(Some(unsigned))),
+    )));
+
+    execute(&host).await.expect("the retry succeeds");
+
+    let [first, second] = <[_; 2]>::try_from(received(&upstream).await).unwrap();
+    assert_eq!(first.json()["messages"], ending(weather_round(None)));
+    assert_eq!(first.json()["thinking"], enabled());
+    let mut expected = first.json();
+    expected.as_object_mut().unwrap().shift_remove("thinking");
+    assert_eq!(second.json(), expected);
+    assert_eq!(
+        observed_retries(&host),
+        vec![RetriedRequest {
+            reasons: vec![RetryReason::ThinkingSignature],
+            body: second.json(),
+            recovered_error: Some(RecoveredProviderError {
+                attempt: 1,
+                status_code: 400,
+                trigger: "thinking_strip".to_owned(),
+                error_type: Some("invalid_request_error".to_owned()),
+                error_message: MUST_START_WITH_THINKING.to_owned(),
+            }),
+        }]
+    );
+}
+
+#[rstest]
+#[case::tool_turn_that_never_had_thinking(weather_round(None), weather_round(None))]
+#[case::prefill(
+    json!([{"role": "user", "content": "What color is the sky?"}, {"role": "assistant", "content": "The color is"}]),
+    json!([{"role": "user", "content": "What color is the sky?"}, {"role": "assistant", "content": "The color is"}])
+)]
+#[case::prefill_after_an_earlier_turn_lost_unsigned_thinking(
+    json!([
+        {"role": "user", "content": "Say hi."},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "The user wants a greeting.", "signature": ""},
+            {"type": "text", "text": "Hi!"}
+        ]},
+        {"role": "user", "content": "What color is the sky?"},
+        {"role": "assistant", "content": "The color is"}
+    ]),
+    json!([
+        {"role": "user", "content": "Say hi."},
+        {"role": "assistant", "content": [{"type": "text", "text": "Hi!"}]},
+        {"role": "user", "content": "What color is the sky?"},
+        {"role": "assistant", "content": "The color is"}
+    ])
+)]
+#[case::text_before_the_unsigned_thinking(
+    json!([
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Let me check."},
+            {"type": "thinking", "thinking": "Look up Paris.", "signature": ""},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]}
+    ]),
+    json!([
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Let me check."},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]}
+    ])
+)]
+#[case::unsigned_thinking_only_on_a_later_tool_step(
+    json!([
+        {"role": "user", "content": "What is the weather in Paris and Rome?"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "Now Rome.", "signature": ""},
+            {"type": "tool_use", "id": "toolu_2", "name": "get_weather", "input": {"city": "Rome"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "22 C and clear"}]}
+    ]),
+    json!([
+        {"role": "user", "content": "What is the weather in Paris and Rome?"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C and sunny"}]},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_2", "name": "get_weather", "input": {"city": "Rome"}}
+        ]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "22 C and clear"}]}
+    ])
+)]
+#[tokio::test]
+async fn a_final_turn_that_did_not_open_with_unsigned_thinking_reaches_the_caller_without_a_retry(
+    call: MessagesCall,
+    #[case] messages: Value,
+    #[case] sent_messages: Value,
+    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
+) {
+    let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
+    let host = RecordingCall::<Messages>::new(route(thinking_on(call, upstream.uri(), messages)));
+
+    let error = execute(&host).await.err().expect("the call fails");
+
+    let sent = only_request(&upstream).await.json();
+    assert_eq!(sent["messages"], sent_messages);
+    assert_eq!(sent["thinking"], enabled());
+    assert_eq!(error.upstream_response().unwrap().0, 400);
+    assert!(observed_retries(&host).is_empty());
+}
+
 const STRICT_REJECTION: &str = "Too many strict tools (21). The maximum is 20.";
 
 fn strict_tools(
@@ -280,6 +490,13 @@ async fn a_rejected_strict_tool_is_sent_once_more_without_strict_under_drop_para
     let expected_retry = RetriedRequest {
         reasons: vec![RetryReason::StrictTools { dropped: 1 }],
         body: second.json(),
+        recovered_error: Some(RecoveredProviderError {
+            attempt: 1,
+            status_code: 400,
+            trigger: "strict_tools_drop".to_owned(),
+            error_type: Some("invalid_request_error".to_owned()),
+            error_message: STRICT_REJECTION.to_owned(),
+        }),
     };
     assert_eq!(*host.retried.lock().unwrap(), vec![expected_retry.clone()]);
     assert_eq!(observed_retries(&host), vec![expected_retry]);
@@ -307,9 +524,10 @@ async fn a_rejected_strict_tool_reaches_the_caller_without_drop_params(call: Mes
 
 #[rstest]
 #[tokio::test]
-async fn strict_tools_and_a_thinking_replay_share_the_one_retry(call: MessagesCall) {
+async fn strict_tools_and_a_thinking_replay_are_each_recovered_once(call: MessagesCall) {
     let upstream = upstream([
         rejection(400, STRICT_REJECTION),
+        rejection(400, INVALID_SIGNATURE),
         rejection(400, INVALID_SIGNATURE),
         message_response(),
     ])
@@ -324,16 +542,17 @@ async fn strict_tools_and_a_thinking_replay_share_the_one_retry(call: MessagesCa
     let error = execute(&host)
         .await
         .err()
-        .expect("the second rejection is raised");
+        .expect("the third rejection is raised");
 
-    let [first, second] = <[_; 2]>::try_from(received(&upstream).await).unwrap();
+    let [first, second, third] = <[_; 3]>::try_from(received(&upstream).await).unwrap();
     assert_eq!(first.json()["thinking"], enabled());
     assert_eq!(second.json()["thinking"], enabled());
     assert_eq!(
         second.json()["tools"][0],
         json!({"name": "a", "input_schema": {"type": "object"}})
     );
-    assert_eq!(received(&upstream).await.len(), 2);
+    assert_eq!(third.json().get("thinking"), None);
+    assert_eq!(third.json()["tools"], second.json()["tools"]);
     assert!(error.upstream_response().unwrap().1.contains("signature"));
 }
 
@@ -361,4 +580,188 @@ async fn a_truthy_global_drop_params_that_is_not_true_does_not_drop_strict(call:
     );
     assert_eq!(error.upstream_response().unwrap().0, 400);
     assert!(observed_retries(&host).is_empty());
+}
+
+const TOOL_USE_ID_PATTERN: &str =
+    "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'";
+
+fn kimi_tool_round(id: &str, thinking: bool) -> Value {
+    let signed =
+        thinking.then(|| json!({"type": "thinking", "thinking": "plan", "signature": "sig"}));
+    let tool_use = json!({"type": "tool_use", "id": id, "name": "Bash", "input": {}});
+    json!([
+        {"role": "user", "content": "run ls"},
+        {"role": "assistant", "content": signed.into_iter().chain([tool_use]).collect::<Vec<_>>()},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}
+    ])
+}
+
+fn gateway_replay(
+    call: MessagesCall,
+    api_base: String,
+    stream: bool,
+    thinking: bool,
+) -> MessagesCall {
+    MessagesCall {
+        api_key: Some("sk-ant".into()),
+        api_base: Some(api_base),
+        ..with_fields(
+            call,
+            json!({
+                "model": "sonnet-prod",
+                "max_tokens": 4096,
+                "stream": stream,
+                "messages": kimi_tool_round("functions.Bash:0", thinking)
+            }),
+        )
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_rejected_tool_use_id_is_sent_once_more_renamed(
+    call: MessagesCall,
+    #[values(false, true)] stream: bool,
+) {
+    let success = if stream {
+        sse_response()
+    } else {
+        message_response()
+    };
+    let upstream = upstream([rejection(400, TOOL_USE_ID_PATTERN), success]).await;
+    let host = RecordingCall::<Messages>::new(gateway_replay(call, upstream.uri(), stream, false));
+
+    execute(&host).await.expect("the retry succeeds");
+
+    let [first, second] = <[_; 2]>::try_from(received(&upstream).await).unwrap();
+    assert_eq!(
+        first.json()["messages"],
+        kimi_tool_round("functions.Bash:0", false)
+    );
+    let mut expected = first.json();
+    expected["messages"] = kimi_tool_round("functions_Bash_0", false);
+    assert_eq!(second.json(), expected);
+    let expected_retry = RetriedRequest {
+        reasons: vec![RetryReason::ToolUseIdRename],
+        body: expected,
+        recovered_error: Some(RecoveredProviderError {
+            attempt: 1,
+            status_code: 400,
+            trigger: "tool_use_id_rename".to_owned(),
+            error_type: Some("invalid_request_error".to_owned()),
+            error_message: TOOL_USE_ID_PATTERN.to_owned(),
+        }),
+    };
+    assert_eq!(*host.retried.lock().unwrap(), vec![expected_retry.clone()]);
+    assert_eq!(observed_retries(&host), vec![expected_retry]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_rejected_tool_use_id_and_then_a_rejected_thinking_replay_are_both_recovered(
+    call: MessagesCall,
+) {
+    let upstream = upstream([
+        rejection(400, TOOL_USE_ID_PATTERN),
+        rejection(400, INVALID_SIGNATURE),
+        message_response(),
+    ])
+    .await;
+    let host = RecordingCall::<Messages>::new(gateway_replay(
+        with_fields(call, json!({"thinking": enabled()})),
+        upstream.uri(),
+        false,
+        true,
+    ));
+
+    execute(&host).await.expect("the second retry succeeds");
+
+    let sent: Vec<Value> = received(&upstream)
+        .await
+        .iter()
+        .map(|request| request.json()["messages"].clone())
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            kimi_tool_round("functions.Bash:0", true),
+            kimi_tool_round("functions_Bash_0", true),
+            kimi_tool_round("functions_Bash_0", false),
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn strict_tools_a_rejected_tool_use_id_and_a_thinking_replay_are_all_recovered(
+    call: MessagesCall,
+) {
+    let upstream = upstream([
+        rejection(400, STRICT_REJECTION),
+        rejection(400, TOOL_USE_ID_PATTERN),
+        rejection(400, INVALID_SIGNATURE),
+        message_response(),
+    ])
+    .await;
+    let host = RecordingCall::<Messages>::new(gateway_replay(
+        with_fields(
+            strict_tools(call, upstream.uri(), false, true),
+            json!({"thinking": enabled()}),
+        ),
+        upstream.uri(),
+        false,
+        true,
+    ));
+
+    execute(&host).await.expect("the third retry succeeds");
+
+    let sent: Vec<(Value, Value)> = received(&upstream)
+        .await
+        .iter()
+        .map(|request| {
+            let body = request.json();
+            (body["messages"].clone(), body["tools"][0]["strict"].clone())
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (kimi_tool_round("functions.Bash:0", true), json!(true)),
+            (kimi_tool_round("functions.Bash:0", true), Value::Null),
+            (kimi_tool_round("functions_Bash_0", true), Value::Null),
+            (kimi_tool_round("functions_Bash_0", false), Value::Null),
+        ]
+    );
+}
+
+#[rstest]
+#[case::ids_already_match("toolu_01", TOOL_USE_ID_PATTERN)]
+#[case::other_field(
+    "functions.Bash:0",
+    "tools.0.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'"
+)]
+#[tokio::test]
+async fn a_pattern_rejection_that_renaming_cannot_fix_reaches_the_caller(
+    call: MessagesCall,
+    #[case] id: &str,
+    #[case] message: &str,
+) {
+    let upstream = upstream([rejection(400, message), message_response()]).await;
+    let host = RecordingCall::<Messages>::new(MessagesCall {
+        api_key: Some("sk-ant".into()),
+        api_base: Some(upstream.uri()),
+        ..with_fields(
+            call,
+            json!({"model": "sonnet-prod", "messages": kimi_tool_round(id, false)}),
+        )
+    });
+
+    let error = execute(&host).await.err().expect("the call fails");
+
+    assert_eq!(
+        only_request(&upstream).await.json()["messages"],
+        kimi_tool_round(id, false)
+    );
+    assert_eq!(error.upstream_response().unwrap().0, 400);
+    assert!(host.retried.lock().unwrap().is_empty());
 }

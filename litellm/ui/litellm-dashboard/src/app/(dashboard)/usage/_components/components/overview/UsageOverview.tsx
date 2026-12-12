@@ -1,11 +1,5 @@
 "use client";
 
-/**
- * Usage overview: a stat strip, the Model Leaderboard's stacked chart and
- * tooltip applied to the usage aggregate, then a ranked share list in
- * matching colors.
- */
-
 import { type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { DailyData } from "@/components/UsagePage/types";
@@ -14,6 +8,7 @@ import type { OverviewTotals } from "./overviewData";
 import { Panel } from "./Primitives";
 import UsageStatStrip from "./UsageStatStrip";
 import UsageBreakdownChart from "./UsageBreakdownChart";
+import SpendDisplayCurrency from "./SpendDisplayCurrency";
 
 interface UsageOverviewProps {
   results: readonly DailyData[];
@@ -21,6 +16,7 @@ interface UsageOverviewProps {
   loading: boolean;
   requestCountsPending: boolean;
   budget: number | null;
+  promptCachingAlert?: ReactNode;
   subscriptionCosts: ReactNode;
   topKeys: ReactNode;
   topUsers: ReactNode;
@@ -34,6 +30,7 @@ export default function UsageOverview({
   totals,
   loading,
   requestCountsPending,
+  promptCachingAlert,
   subscriptionCosts,
   topKeys,
   topUsers,
@@ -45,12 +42,14 @@ export default function UsageOverview({
   const { t } = useTranslation();
   return (
     <div className="grid gap-3">
+      {promptCachingAlert}
       <UsageStatStrip
         results={results}
         totals={totals}
         loading={loading}
         requestCountsPending={requestCountsPending}
         budget={budget}
+        spendDetails={<SpendDisplayCurrency usdSpend={totals.spend} loading={loading} />}
       />
 
       {subscriptionCosts}

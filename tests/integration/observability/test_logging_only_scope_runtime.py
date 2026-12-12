@@ -538,6 +538,14 @@ def test_logging_only_monitor_counts_only_the_observed_direction(
         delete_scenario(upstream_handle)
 
 
+def _cache_hit_body(endpoint: Endpoint, miss_body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    if endpoint != "responses":
+        return miss_body
+    usage: Final = miss_body["usage"]
+    assert isinstance(usage, dict) and isinstance(usage["cost"], float) and usage["cost"] > 0, miss_body
+    return {**miss_body, "usage": {**usage, "cost": None}}
+
+
 @pytest.mark.parametrize(
     ("row_id", "endpoint", "scope", "expected_direction"),
     (
@@ -620,7 +628,7 @@ def test_cache_hit_directional_scope_uses_measured_base_default(
                     )
                     assert (second.status, _response_body_without_ids(second.body)) == (
                         first.status,
-                        _response_body_without_ids(first.body),
+                        _response_body_without_ids(_cache_hit_body(endpoint, first.body)),
                     ), (second, first)
                     assert _upstream_requests(gateway.upstream_url) == (), "The identical second request must hit Redis"
                     rows: Final = _spend_rows(model, 3)
@@ -842,12 +850,15 @@ def test_logging_only_scope_respects_guardrail_selection_level(
                 api_base=f"{upstream_handle.api_base()}/v1",
                 api_key="synthetic-provider-key",
             )
-            key: Final = (
-                scenario.key(metadata={"guardrails": [identity]}) if selection == "virtual-key" else gateway.key
-            )
             with wire_server(policy) as guardrail:
                 config: Final = _configuration(tmp_path, identity, guardrail.url, scope, default_on=False)
-                with owned_proxy(gateway, tmp_path, {}, config=config, workers=1) as candidate:
+                with (
+                    owned_proxy(gateway, tmp_path, {}, config=config, workers=1) as candidate,
+                    candidate.scenario() as owned,
+                ):
+                    key: Final = (
+                        owned.key(metadata={"guardrails": [identity]}) if selection == "virtual-key" else gateway.key
+                    )
                     request_body: Final[dict[str, JsonValue]] = {
                         "model": model,
                         "messages": [{"role": "user", "content": prompt}],

@@ -23,6 +23,12 @@ from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_b
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.interactions.transformation import BaseInteractionsAPIConfig
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.llms.custom_httpx.stream_close import (
+    AsyncStreamCleanup,
+    SyncStreamCleanup,
+    close_async_stream,
+)
+from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.interactions import (
     InteractionsAPIStreamingResponse,
 )
@@ -31,6 +37,7 @@ from litellm.utils import CustomStreamWrapper
 _INTERACTIONS_STREAMING_CHUNK_ADAPTER: Final = TypeAdapter(
     object, config=ConfigDict(strict=True, hide_input_in_errors=True)
 )
+_OPAQUE_LITELLM_PARAMS: Final = TypeAdapter(object)
 
 
 class _SupportsGet(Protocol):
@@ -68,7 +75,9 @@ class BaseInteractionsAPIStreamingIterator:
         # set hidden params for response headers
         _api_base: Final = get_api_base(
             model=model or "",
-            optional_params=self.logging_obj.model_call_details.get("litellm_params", {}),
+            optional_params=_OPAQUE_LITELLM_PARAMS.validate_python(
+                self.logging_obj.model_call_details.get("litellm_params", {})
+            ),
         )
         _model_info: Final[object] = litellm_metadata.get("model_info", {}) if litellm_metadata else {}
         self._hidden_params = {
@@ -152,11 +161,25 @@ class InteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator):
             custom_llm_provider=custom_llm_provider,
         )
         self.stream_iterator = aiter_sse_lines(response.aiter_text())
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
 
     def __aiter__(self):
         return self
 
     async def __anext__(self) -> InteractionsAPIStreamingResponse:
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            return await self._next_event()
+
+    def close(self) -> None:
+        close_async_stream(self.aclose)
+
+    async def aclose(self) -> None:
+        try:
+            await self.response.aclose()
+        finally:
+            await self.async_stream_cleanup.aclose()
+
+    async def _next_event(self) -> InteractionsAPIStreamingResponse:
         try:
             while True:
                 # Get the next chunk from the stream
@@ -185,14 +208,16 @@ class InteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator):
 
         logging_response: Final = copy.deepcopy(self.completed_response)
 
-        asyncio.create_task(
+        spawn_logging_task(
+            asyncio.get_running_loop(),
             self.logging_obj.dispatch_success_handlers(
                 logging_response,
                 start_time=self.start_time,
                 end_time=datetime.now(),
                 cache_hit=None,
                 prefer_async_handlers=True,
-            )
+            ),
+            task_name="Interactions API stream success logging",
         )
 
 
@@ -219,11 +244,25 @@ class SyncInteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator)
             custom_llm_provider=custom_llm_provider,
         )
         self.stream_iterator = iter_sse_lines(response.iter_text())
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
 
     def __iter__(self):
         return self
 
     def __next__(self) -> InteractionsAPIStreamingResponse:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return self._next_event()
+
+    def close(self) -> None:
+        try:
+            self.response.close()
+        finally:
+            self.sync_stream_cleanup.close()
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
+
+    def _next_event(self) -> InteractionsAPIStreamingResponse:
         try:
             while True:
                 # Get the next chunk from the stream

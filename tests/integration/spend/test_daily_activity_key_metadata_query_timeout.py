@@ -622,8 +622,9 @@ def _routes(tenant: Tenant) -> Mapping[str, tuple[str, Mapping[str, str]]]:
 
 
 def _get(pinned: Pinned, path: str, params: Mapping[str, str]) -> httpx.Response:
+    page_size: Final = {} if path.endswith("/aggregated") else {"page_size": "100"}
     response: Final = pinned.request(
-        "GET", path, params={"start_date": _day(-1), "end_date": _day(1), "page_size": "100", **params}
+        "GET", path, params={"start_date": _day(-1), "end_date": _day(1), **page_size, **params}
     )
     assert response.status_code == 200, f"GET {path}: {response.status_code} {response.text}"
     return response

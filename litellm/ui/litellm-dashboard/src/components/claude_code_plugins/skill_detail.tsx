@@ -1,13 +1,17 @@
+import { displayDate } from "@/i18n/displayDate";
 import React, { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Copy, Download, Link2 } from "lucide-react";
+import { ArrowLeft, Check, Copy, Download, Link2, RefreshCw } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
 import { useClaudeCodeMarketplaceRequiresKey } from "@/app/(dashboard)/hooks/claudeCodeMarketplace/useClaudeCodeMarketplaceRequiresKey";
 import { cn } from "@/lib/cva.config";
 import { downloadBlob } from "@/components/EntityUsageExport/utils";
-import { apiClient, getProxyBaseUrl } from "@/components/networking";
+import { apiClient, getProxyBaseUrl, refreshSkillHubSkill } from "@/components/networking";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { toast } from "@/lib/toast";
 import { SkillDownloads, skillDownloadsQueryKey } from "./SkillDownloads";
 import {
   buildMarketplaceSettingsSnippet,
@@ -17,16 +21,32 @@ import {
   getSourceLink,
   MARKETPLACE_KEY_PLACEHOLDER,
 } from "./helpers";
-import type { Plugin, SkillHubSkill } from "./types";
+import {
+  isPendingSkill,
+  type Plugin,
+  type SkillHubSkill,
+  type SkillMutationResponse,
+  type SkillRefreshRequest,
+} from "./types";
 import SkillVersionHistory from "./SkillVersionHistory";
 import SkillInstallDialog from "./SkillInstallDialog";
+import { userIdentityLabel, type UserIdentityLookup } from "@/app/(dashboard)/hooks/users/useUsers";
 
 type SkillDetailData = Pick<
   SkillHubSkill,
-  "id" | "name" | "source" | "version" | "description" | "domain" | "namespace" | "keywords" | "updated_at"
+  | "id"
+  | "name"
+  | "source"
+  | "import_source"
+  | "version"
+  | "description"
+  | "domain"
+  | "namespace"
+  | "keywords"
+  | "updated_at"
 > &
   Pick<Plugin, "enabled"> &
-  Partial<Pick<Plugin, "created_at" | "category" | "author">> & {
+  Partial<Pick<Plugin, "created_at" | "created_by" | "approved_by" | "category" | "author" | "homepage">> & {
     portable?: boolean;
     downloadAvailable?: boolean;
   };
@@ -34,17 +54,9 @@ type SkillDetailData = Pick<
 export const legacySkillDetail = (skill: Plugin): SkillDetailData => skill;
 
 export const skillHubDetail = (skill: SkillHubSkill): SkillDetailData => ({
-  id: skill.id,
-  name: skill.name,
-  source: skill.source,
-  version: skill.version,
-  description: skill.description,
-  domain: skill.domain,
-  namespace: skill.namespace,
-  keywords: skill.keywords,
-  updated_at: skill.updated_at,
+  ...skill,
   enabled: skill.visibility === "public",
-  portable: true,
+  portable: Boolean(skill.content_url),
   downloadAvailable: Boolean(skill.download_url),
 });
 
@@ -79,8 +91,7 @@ const SkillSource: React.FC<
       setDownloading(false);
     }
   };
-  const link = getSourceLink(source);
-  const href = link && source.source === "git-subdir" && source.path ? `${link}/tree/main/${source.path}` : link;
+  const href = getSourceLink(source);
   if (!archivePath && !href && !source.url) return null;
   return (
     <div className="mb-6">
@@ -107,6 +118,13 @@ const SkillSource: React.FC<
         </a>
       )}
       {!href && <div className="break-all text-[13px] text-foreground">{getSourceDisplayText(source)}</div>}
+      {skill.import_source && (
+        <div className="mt-2 break-all text-xs text-muted-foreground">
+          <span>{t("claudeCodePlugins.skillDetail.overview.importedFrom")}: </span>
+          <span className="text-foreground">{skill.import_source.url}</span>
+          {skill.import_source.ref && skill.import_source.ref !== "HEAD" && <span> ({skill.import_source.ref})</span>}
+        </div>
+      )}
       {downloadError && (
         <p role="alert" className="mt-2 text-xs text-destructive">
           {downloadError}
@@ -116,7 +134,125 @@ const SkillSource: React.FC<
   );
 };
 
+function SkillRefreshDialog({
+  skill,
+  accessToken,
+  open,
+  onOpenChange,
+  onRefreshed,
+}: {
+  skill: SkillDetailData;
+  accessToken: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onRefreshed?: (response: SkillMutationResponse) => void;
+}) {
+  const { t } = useTranslation();
+  const [refOverride, setRefOverride] = useState("");
+  const [repoToken, setRepoToken] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const importSource = skill.import_source;
+  if (!importSource) return null;
+
+  const handleClose = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setRefOverride("");
+      setRepoToken("");
+      setError(null);
+    }
+    onOpenChange(nextOpen);
+  };
+
+  const handleSubmit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const payload: SkillRefreshRequest = {
+        ...(refOverride.trim() ? { ref: refOverride.trim() } : {}),
+        ...(repoToken.trim() ? { access_token: repoToken.trim() } : {}),
+        ...(skill.updated_at ? { expected_updated_at: skill.updated_at } : {}),
+      };
+      const response = await refreshSkillHubSkill(accessToken, skill.name, payload);
+      if (isPendingSkill(response)) {
+        toast.success(t("skills.refresh.toasts.submitted"));
+        onRefreshed?.(response);
+      } else if (response.version === skill.version && response.updated_at === skill.updated_at) {
+        toast.info(t("skills.refresh.toasts.upToDate"));
+      } else {
+        toast.success(t("skills.refresh.toasts.refreshed", { name: response.name, version: response.version ?? "" }));
+        onRefreshed?.(response);
+      }
+      handleClose(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t("skills.refresh.toasts.failed"));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={handleClose}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{t("skills.refresh.title")}</DialogTitle>
+        </DialogHeader>
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+          <div className="space-y-1">
+            <div className="text-xs font-medium text-muted-foreground">{t("skills.refresh.sourceLabel")}</div>
+            <div className="break-all rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-xs text-foreground">
+              {importSource.url}
+              {importSource.path ? ` (${importSource.path})` : ""}
+            </div>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="skill-refresh-ref" className="text-sm font-medium text-foreground">
+              {t("skills.refresh.refLabel")}
+            </label>
+            <Input
+              id="skill-refresh-ref"
+              value={refOverride}
+              onChange={(e) => setRefOverride(e.target.value)}
+              placeholder={importSource.ref || "HEAD"}
+            />
+            <p className="text-xs text-muted-foreground">{t("skills.refresh.refHint")}</p>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="skill-refresh-token" className="text-sm font-medium text-foreground">
+              {t("skills.refresh.accessTokenLabel")}
+            </label>
+            <Input
+              id="skill-refresh-token"
+              type="password"
+              autoComplete="off"
+              value={repoToken}
+              onChange={(e) => setRepoToken(e.target.value)}
+            />
+            <p className="text-xs text-muted-foreground">{t("skills.refresh.accessTokenHint")}</p>
+          </div>
+          {error && (
+            <p role="alert" className="text-xs text-destructive">
+              {error}
+            </p>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="outline" onClick={() => handleClose(false)} disabled={submitting}>
+              {t("skills.panel.deleteDialog.cancel")}
+            </Button>
+            <Button type="submit" disabled={submitting}>
+              {t(submitting ? "skills.refresh.refreshing" : "skills.refresh.submit")}
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 interface SkillDetailProps {
+  users?: UserIdentityLookup;
   skill: SkillDetailData;
   onBack: () => void;
   isAdmin?: boolean;
@@ -124,20 +260,27 @@ interface SkillDetailProps {
   onPublishClick?: () => void;
   onEditClick?: () => void;
   onRestored?: (skill: SkillHubSkill) => void;
+  canRefresh?: boolean;
+  onRefreshed?: (response: SkillMutationResponse) => void;
 }
 
 const SkillDetail: React.FC<SkillDetailProps> = ({
+  users = {},
   skill,
   onBack,
   accessToken,
   onEditClick,
   onRestored,
+  canRefresh = false,
+  onRefreshed,
   isAdmin = false,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n: locale } = useTranslation();
   const [activeTab, setActiveTab] = useState("overview");
+  const showRefresh = Boolean(canRefresh && accessToken && skill.import_source);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [installOpen, setInstallOpen] = useState(false);
+  const [refreshOpen, setRefreshOpen] = useState(false);
   const marketplaceRequiresKey = useClaudeCodeMarketplaceRequiresKey();
   const visibleTab = activeTab === "downloads" && !isAdmin ? "overview" : activeTab;
   const portableArchivePath = skill.downloadAvailable
@@ -161,10 +304,11 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
 
   const installCommand = formatInstallCommand(skill);
 
-  const settingsSnippet = buildMarketplaceSettingsSnippet(
-    typeof window !== "undefined" ? window.location.origin : "<proxy-url>",
-    marketplaceRequiresKey,
-  );
+  const proxyBaseUrl = getProxyBaseUrl().replace(/\/+$/, "");
+  const marketplaceCommand = `/plugin marketplace add ${proxyBaseUrl}/claude-code/marketplace.json`;
+  const settingsSnippet = buildMarketplaceSettingsSnippet(proxyBaseUrl, marketplaceRequiresKey);
+  const creator = skill.created_by ? users[skill.created_by] : undefined;
+  const author = skill.author ?? (creator ? { name: creator.user_alias, email: creator.user_email } : undefined);
 
   const detailRows = [
     ...(skill.category
@@ -177,14 +321,22 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
     ...(skill.version
       ? [{ property: t("claudeCodePlugins.skillDetail.properties.version"), value: skill.version }]
       : []),
-    ...(skill.author?.name
-      ? [{ property: t("claudeCodePlugins.skillDetail.properties.author"), value: skill.author.name }]
+    ...(author?.name ? [{ property: t("claudeCodePlugins.skillDetail.properties.author"), value: author.name }] : []),
+    ...(author?.email
+      ? [{ property: t("claudeCodePlugins.skillDetail.properties.authorEmail"), value: author.email }]
       : []),
+    ...(accessToken && skill.created_by
+      ? [{ property: t("skills.table.columns.createdBy"), value: userIdentityLabel(skill.created_by, users) }]
+      : []),
+    ...(accessToken && skill.approved_by
+      ? [{ property: t("skills.table.columns.approvedBy"), value: userIdentityLabel(skill.approved_by, users) }]
+      : []),
+    ...(skill.homepage ? [{ property: t("skills.submissions.fields.homepage"), value: skill.homepage }] : []),
     ...(skill.created_at
       ? [
           {
             property: t("claudeCodePlugins.skillDetail.properties.added"),
-            value: new Date(skill.created_at).toLocaleDateString(),
+            value: displayDate(new Date(skill.created_at), locale.language),
           },
         ]
       : []),
@@ -213,6 +365,12 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-4">
           <h1 className="m-0 text-[28px] font-normal leading-tight text-foreground">{skill.name}</h1>
           <div className="flex items-center gap-2">
+            {showRefresh && (
+              <Button variant="outline" onClick={() => setRefreshOpen(true)}>
+                <RefreshCw className="size-4" />
+                {t("skills.refresh.button")}
+              </Button>
+            )}
             {onEditClick && (
               <Button variant="outline" onClick={onEditClick}>
                 {t("skills.panel.editButton")}
@@ -230,6 +388,17 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
           <p className="mb-0 ml-0 mr-0 mt-2 text-sm leading-relaxed text-muted-foreground">{skill.description}</p>
         )}
       </div>
+
+      {showRefresh && accessToken && (
+        <SkillRefreshDialog
+          key={skill.id}
+          skill={skill}
+          accessToken={accessToken}
+          open={refreshOpen}
+          onOpenChange={setRefreshOpen}
+          onRefreshed={onRefreshed}
+        />
+      )}
 
       {installDialogPath && (
         <SkillInstallDialog
@@ -451,13 +620,7 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
                     {t("claudeCodePlugins.skillDetail.runInClaudeCode")}
                   </span>
                   <button
-                    onClick={() => {
-                      const origin = typeof window !== "undefined" ? window.location.origin : "";
-                      copyToClipboard(
-                        `/plugin marketplace add ${origin}/claude-code/marketplace.json`,
-                        "marketplace-cmd",
-                      );
-                    }}
+                    onClick={() => copyToClipboard(marketplaceCommand, "marketplace-cmd")}
                     className={cn(
                       "flex cursor-pointer items-center gap-1 border-none bg-transparent p-0 text-xs",
                       copiedKey === "marketplace-cmd" ? "text-success" : "text-info",
@@ -470,7 +633,7 @@ const SkillDetail: React.FC<SkillDetailProps> = ({
                   </button>
                 </div>
                 <pre className="m-0 bg-card px-4 py-3.5 font-mono text-[13px] text-foreground">
-                  {`/plugin marketplace add ${typeof window !== "undefined" ? window.location.origin : "<proxy-url>"}/claude-code/marketplace.json`}
+                  {marketplaceCommand}
                 </pre>
               </div>
 

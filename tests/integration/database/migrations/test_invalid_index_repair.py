@@ -140,6 +140,71 @@ def test_repair_is_a_no_op_when_every_index_is_valid(scratch_schema: str) -> Non
     assert _index_validity(scratch_schema) == {HEALTH_INDEX: True}
 
 
+class _PooledServerConnection(psycopg.Connection[tuple[str, str, str]]):
+    """A server session that outlives its client, as behind a transaction pooler."""
+
+    def close(self) -> None:
+        pass
+
+
+def _timeout_settings(conn: psycopg.Connection[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    return conn.execute("SELECT name, setting, source FROM pg_settings WHERE name LIKE '%\\_timeout'").fetchall()
+
+
+@requires_db
+@pytest.mark.parametrize("invalid_index", [False, True])
+def test_repair_leaves_no_session_timeouts_on_a_pooled_server_connection(
+    scratch_schema: str, monkeypatch: pytest.MonkeyPatch, invalid_index: bool
+) -> None:
+    if invalid_index:
+        _leave_invalid_index(scratch_schema, HEALTH_TABLE, HEALTH_INDEX, HEALTH_INDEX_COLUMNS)
+    with psycopg.connect(_base_url(), autocommit=True) as fresh:
+        defaults: Final = _timeout_settings(fresh)
+    pooled: Final[list[psycopg.Connection[tuple[str, str, str]]]] = []  # mutable-ok: collects what the repair opens
+
+    def connect(conninfo: str, **kwargs: object) -> psycopg.Connection[tuple[str, str, str]]:
+        pooled.append(_PooledServerConnection.connect(conninfo, **kwargs))
+        return pooled[-1]
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+
+    assert len(pooled) == 1
+    try:
+        left: Final = _timeout_settings(pooled[0])
+    finally:
+        psycopg.Connection.close(pooled[0])
+    assert left == defaults
+
+
+@requires_db
+def test_repair_releases_the_repair_lock_on_a_pooled_server_connection(
+    scratch_schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _leave_invalid_index(scratch_schema, HEALTH_TABLE, HEALTH_INDEX, HEALTH_INDEX_COLUMNS)
+    pooled: Final[list[psycopg.Connection[tuple[str, str, str]]]] = []  # mutable-ok: collects what the repair opens
+
+    def connect(conninfo: str, **kwargs: object) -> psycopg.Connection[tuple[str, str, str]]:
+        pooled.append(_PooledServerConnection.connect(conninfo, **kwargs))
+        return pooled[-1]
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+
+    assert len(pooled) == 1
+    try:
+        held: Final = (
+            pooled[0]
+            .execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()")
+            .fetchone()
+        )
+    finally:
+        psycopg.Connection.close(pooled[0])
+    assert held == (0,)
+
+
 @requires_db
 def test_repair_leaves_partitioned_parent_indexes_alone(scratch_schema: str) -> None:
     with psycopg.connect(_base_url(), autocommit=True) as conn:
@@ -295,8 +360,6 @@ def test_repair_defaults_to_the_public_schema(monkeypatch: pytest.MonkeyPatch) -
     finally:
         with psycopg.connect(_base_url(), autocommit=True) as conn:
             conn.execute(f'DROP TABLE public."{table}"')
-
-
 
 
 @requires_db

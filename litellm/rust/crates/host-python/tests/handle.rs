@@ -147,7 +147,7 @@ impl CallHooks<PythonRuntime> for PausingHooks {
         };
         Ok(match self.pause.take_if(|_| pauses_here) {
             Some(pause) => {
-                HookStep::Await(pause, |_, _, answer| answer.map(|_| HookStep::Ready(())))
+                HookStep::Await(pause, |_, _, result| result.map(|_| HookStep::Ready(())))
             }
             None => HookStep::Ready(()),
         })
@@ -178,7 +178,7 @@ fn paused_call(
         run_call(
             py,
             move |_, _, request| Ok(machine(request)),
-            binding(&Log::default(), OpScript::Answer),
+            binding(&Log::default(), OpScript::Respond),
             PausingHooks {
                 retained: Some(retained),
                 pause: Some(pause),
