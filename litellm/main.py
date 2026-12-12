@@ -4765,6 +4765,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 api_key=api_key,
                 logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
                 client=client,
+                provider_config=AmazonConverseConfig(),
             )
 
         response = call_with_unresolved_arn_thinking_hint(
