@@ -1,0 +1,19 @@
+# general_settings.coordination_redis names the Redis the gateway keeps cross-pod state in, the
+# same one the proxy builds from that block, so a request is served in Rust.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    coordination_redis:
+      host: 127.0.0.1
+      port: 6399
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
