@@ -1,0 +1,328 @@
+import asyncio
+import json
+from collections.abc import Mapping
+from typing import Final
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from pydantic import TypeAdapter
+from websockets.asyncio.server import Server, ServerConnection, serve
+from websockets.http11 import Request
+from websockets.typing import Subprotocol
+
+import litellm
+from litellm.llms.openai.realtime.handler import OpenAIRealtime
+from litellm.llms.zoom_ai.common_utils import ZOOM_AI_TRACKING_ID_PREFIX
+from litellm.llms.zoom_ai.realtime.handler import ZoomAIRealtime
+from litellm.realtime_api.main import realtime_health_check
+
+_JSON: Final = TypeAdapter(object)
+_ADDRESS: Final = TypeAdapter(tuple[str, int])
+
+
+class _FakeVoiceAgent:
+    def __init__(self, session_update_reply: Mapping[str, object] | None = None) -> None:
+        self.handshakes: list[Request] = []  # mutable-ok: records each handshake the server sees
+        self.subprotocols: list[str | None] = []  # mutable-ok: records each negotiated subprotocol
+        self.received: list[object] = []  # mutable-ok: records each event the server receives
+        self._session_update_reply: Final = session_update_reply
+
+    def record_handshake(self, connection: ServerConnection, request: Request) -> None:
+        self.handshakes.append(request)
+
+    async def handle(self, connection: ServerConnection) -> None:
+        self.subprotocols.append(connection.subprotocol)
+        await connection.send(
+            json.dumps({"type": "session.created", "session": {"id": "sess_1", "think": {}, "speak": {"voice": "jenna"}}})
+        )
+        async for message in connection:
+            self.received.append(_JSON.validate_json(message))
+            if self._session_update_reply is not None:
+                await connection.send(json.dumps(self._session_update_reply))
+            if len(self.received) == 2:
+                return
+
+    def serve(self) -> "serve":
+        return serve(
+            self.handle,
+            "127.0.0.1",
+            0,
+            subprotocols=[Subprotocol("voice-agent.zoom.v1"), Subprotocol("voice-agent.zoom.v2")],
+            process_request=self.record_handshake,
+        )
+
+
+def _voice_agent_url(server: Server) -> str:
+    _, port = _ADDRESS.validate_python(next(iter(server.sockets)).getsockname())
+    return f"http://127.0.0.1:{port}/v2/ws/aiservices/voice-agent/live"
+
+
+@pytest.mark.asyncio
+async def test_a_session_opens_the_v2_voice_agent_and_starts_it_with_the_deployment_llm() -> None:
+    voice_agent: Final = _FakeVoiceAgent(session_update_reply={"type": "session.updated", "session": {"id": "sess_1"}})
+    client_sent: Final = asyncio.Event()
+    client_received: Final[list[str]] = []  # mutable-ok: records what the proxy relays to the client
+
+    async def receive_text() -> str:
+        if client_sent.is_set():
+            await asyncio.Event().wait()
+        client_sent.set()
+        return json.dumps({"type": "response.create"})
+
+    client: Final = MagicMock(
+        scope={"headers": []},
+        receive_text=receive_text,
+        send_text=AsyncMock(side_effect=client_received.append),
+        close=AsyncMock(),
+    )
+    async with voice_agent.serve() as server:
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "zoom-byol",
+                    "litellm_params": {
+                        "model": "zoom_ai/voice-agent-byol",
+                        "api_base": _voice_agent_url(server),
+                        "api_key": "<ZOOM_KEY>",
+                        "byol_provider": "openai",
+                        "byol_model": "gpt-5.5",
+                        "byol_api_key": "<BYOL_KEY>",
+                    },
+                }
+            ]
+        )
+        await asyncio.wait_for(router._arealtime(model="zoom-byol", websocket=client), timeout=10)
+
+    assert voice_agent.handshakes[0].path == "/v2/ws/aiservices/voice-agent/live"
+    assert voice_agent.handshakes[0].headers["Authorization"] == "Bearer <ZOOM_KEY>"
+    assert voice_agent.handshakes[0].headers["x-zm-trackingid"].startswith(ZOOM_AI_TRACKING_ID_PREFIX)
+    assert voice_agent.subprotocols == ["voice-agent.zoom.v2"]
+    assert voice_agent.received == [
+        {
+            "type": "session.update",
+            "session": {
+                "listen": {"format": {"type": "pcm16", "rate": 24000}},
+                "think": {"provider": {"type": "openai", "model": "gpt-5.5", "headers": {"X-Api-Key": "<BYOL_KEY>"}}},
+                "speak": {},
+            },
+        },
+        {"type": "response.create"},
+    ]
+    assert _JSON.validate_json(client_received[0]) == {
+        "type": "session.created",
+        "session": {
+            "type": "realtime",
+            "object": "realtime.session",
+            "id": "sess_1",
+            "model": "voice-agent-byol",
+            "output_modalities": ["audio"],
+            "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "jenna"}},
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_beta_client_gets_an_invalid_request_error_and_close_1008_before_a_zoom_session_opens() -> None:
+    voice_agent: Final = _FakeVoiceAgent()
+    client: Final = MagicMock(
+        scope={"headers": [(b"openai-beta", b"realtime=v1")]},
+        receive_text=AsyncMock(return_value=json.dumps({"type": "response.create"})),
+        send_text=AsyncMock(),
+        close=AsyncMock(),
+    )
+    async with voice_agent.serve() as server:
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "zoom",
+                    "litellm_params": {
+                        "model": "zoom_ai/voice-agent",
+                        "api_base": _voice_agent_url(server),
+                        "api_key": "<ZOOM_KEY>",
+                    },
+                }
+            ]
+        )
+        await asyncio.wait_for(router._arealtime(model="zoom", websocket=client), timeout=10)
+
+    assert _JSON.validate_json(client.send_text.await_args.args[0]) == {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Zoom AI Voice Agent supports only the GA realtime protocol. Connect without the OpenAI-Beta header",
+        },
+    }
+    assert client.close.await_args.kwargs["code"] == 1008
+    assert voice_agent.handshakes == []
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_intent_gets_an_invalid_request_error_and_close_1008_before_a_zoom_session_opens() -> None:
+    voice_agent: Final = _FakeVoiceAgent()
+    client: Final = MagicMock(
+        scope={"headers": []},
+        receive_text=AsyncMock(return_value=json.dumps({"type": "response.create"})),
+        send_text=AsyncMock(),
+        close=AsyncMock(),
+    )
+    async with voice_agent.serve() as server:
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "zoom",
+                    "litellm_params": {
+                        "model": "zoom_ai/voice-agent",
+                        "api_base": _voice_agent_url(server),
+                        "api_key": "<ZOOM_KEY>",
+                    },
+                }
+            ]
+        )
+        await asyncio.wait_for(
+            router._arealtime(model="zoom", websocket=client, query_params={"intent": "transcription"}), timeout=10
+        )
+
+    assert _JSON.validate_json(client.send_text.await_args.args[0]) == {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Zoom AI Voice Agent does not support intent=transcription. Connect without the intent query parameter",
+        },
+    }
+    assert client.close.await_args.kwargs["code"] == 1008
+    assert voice_agent.handshakes == []
+
+
+@pytest.mark.asyncio
+async def test_the_health_check_opens_the_v2_voice_agent_with_the_env_key_like_a_session_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ZOOM_AI_API_KEY", "<ZOOM_ENV_KEY>")
+    voice_agent: Final = _FakeVoiceAgent()
+
+    async with voice_agent.serve() as server:
+        healthy: Final = await realtime_health_check(
+            model="voice-agent", custom_llm_provider="zoom_ai", api_key=None, api_base=_voice_agent_url(server)
+        )
+
+    assert healthy is True
+    assert voice_agent.handshakes[0].path == "/v2/ws/aiservices/voice-agent/live"
+    assert voice_agent.handshakes[0].headers["Authorization"] == "Bearer <ZOOM_ENV_KEY>"
+    assert voice_agent.handshakes[0].headers["x-zm-trackingid"].startswith(ZOOM_AI_TRACKING_ID_PREFIX)
+    assert voice_agent.subprotocols == ["voice-agent.zoom.v2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("handler", "provider"), ((OpenAIRealtime, "OpenAI"), (ZoomAIRealtime, "Zoom AI")))
+async def test_a_session_without_a_key_names_the_provider_that_needs_one(
+    handler: type[OpenAIRealtime], provider: str
+) -> None:
+    with pytest.raises(ValueError, match=f"^api_key is required for {provider} realtime calls$"):
+        await handler().async_realtime(model="voice-agent", websocket=MagicMock(), logging_obj=MagicMock(), api_key=None)
+
+
+_BYOL_PARAMS: Final = {"byol_provider": "anthropic", "byol_model": "claude-haiku-5-5", "byol_api_key": "<BYOL_KEY>"}
+
+
+@pytest.mark.asyncio
+async def test_a_byol_health_check_passes_once_zoom_accepts_the_deployment_llm() -> None:
+    voice_agent: Final = _FakeVoiceAgent(session_update_reply={"type": "session.updated", "session": {"id": "sess_1"}})
+
+    async with voice_agent.serve() as server:
+        healthy: Final = await realtime_health_check(
+            model="voice-agent-byol",
+            custom_llm_provider="zoom_ai",
+            api_key="<ZOOM_KEY>",
+            api_base=_voice_agent_url(server),
+            model_params=_BYOL_PARAMS,
+        )
+
+    assert healthy is True
+    assert voice_agent.received == [
+        {
+            "type": "session.update",
+            "session": {
+                "listen": {"format": {"type": "pcm16", "rate": 24000}},
+                "think": {
+                    "provider": {"type": "anthropic", "model": "claude-haiku-5-5", "headers": {"X-Api-Key": "<BYOL_KEY>"}}
+                },
+                "speak": None,
+            },
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_byol_health_check_fails_with_zoom_reason_when_zoom_refuses_the_deployment_llm() -> None:
+    voice_agent: Final = _FakeVoiceAgent(
+        session_update_reply={
+            "type": "error",
+            "error": {"type": "invalid_connection_credentials", "message": "Provider rejected the BYOK credentials"},
+        }
+    )
+
+    async with voice_agent.serve() as server:
+        with pytest.raises(ValueError, match="Zoom refused the deployment's byol_\\* LLM: Provider rejected the BYOK"):
+            await realtime_health_check(
+                model="voice-agent-byol",
+                custom_llm_provider="zoom_ai",
+                api_key="<ZOOM_KEY>",
+                api_base=_voice_agent_url(server),
+                model_params=_BYOL_PARAMS,
+            )
+
+
+@pytest.mark.asyncio
+async def test_a_byol_health_check_fails_at_once_when_zoom_refuses_without_a_reason() -> None:
+    voice_agent: Final = _FakeVoiceAgent(session_update_reply={"type": "error", "error": {"type": "server_error"}})
+
+    async with voice_agent.serve() as server:
+        with pytest.raises(ValueError, match="Zoom refused the deployment's byol_\\* LLM: Zoom gave no reason"):
+            await asyncio.wait_for(
+                realtime_health_check(
+                    model="voice-agent-byol",
+                    custom_llm_provider="zoom_ai",
+                    api_key="<ZOOM_KEY>",
+                    api_base=_voice_agent_url(server),
+                    model_params=_BYOL_PARAMS,
+                ),
+                timeout=5,
+            )
+
+
+@pytest.mark.asyncio
+async def test_a_byol_health_check_fails_when_zoom_never_answers_the_deployment_llm() -> None:
+    voice_agent: Final = _FakeVoiceAgent()
+
+    async with voice_agent.serve() as server:
+        with pytest.raises(ValueError, match="Zoom did not answer the deployment's byol_\\* LLM within 0s"):
+            await asyncio.wait_for(
+                realtime_health_check(
+                    model="voice-agent-byol",
+                    custom_llm_provider="zoom_ai",
+                    api_key="<ZOOM_KEY>",
+                    api_base=_voice_agent_url(server),
+                    model_params=_BYOL_PARAMS,
+                    zoom_session_reply_wait_seconds=0,
+                ),
+                timeout=5,
+            )
+
+    assert len(voice_agent.received) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_health_check_refuses_a_deployment_every_session_would_refuse() -> None:
+    voice_agent: Final = _FakeVoiceAgent()
+
+    async with voice_agent.serve() as server:
+        with pytest.raises(ValueError, match="need model zoom_ai/voice-agent-byol"):
+            await realtime_health_check(
+                model="voice-agent",
+                custom_llm_provider="zoom_ai",
+                api_key="<ZOOM_KEY>",
+                api_base=_voice_agent_url(server),
+                model_params={"byol_provider": "openai", "byol_model": "gpt-5.5", "byol_api_key": "<BYOL_KEY>"},
+            )
+
+    assert voice_agent.handshakes == []

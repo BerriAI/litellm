@@ -502,6 +502,7 @@ REALTIME_LAZY_SETUP_DEADLINE_SECONDS: Final = 240.0
 REALTIME_LAZY_SETUP_CONTENT_GRACE_SECONDS: Final = 1.0
 REALTIME_OVER_LIMIT_USAGE_WAIT_SECONDS: Final = get_env_float("REALTIME_OVER_LIMIT_USAGE_WAIT_SECONDS", 30.0)
 REALTIME_OVER_TOKEN_LIMIT_CLOSE_CODE: Final = 1013
+REALTIME_GUARDRAIL_EVENT_ID_PREFIX: Final = "litellm_guardrail_"
 
 # RFC 6455 caps the close frame payload at 125 bytes, 2 of which carry the status code
 WEBSOCKET_CLOSE_REASON_MAX_BYTES: Final = 123
@@ -509,6 +510,10 @@ WEBSOCKET_CLOSE_REASON_MAX_BYTES: Final = 123
 DEEPGRAM_DEFAULT_API_BASE: Final = "https://api.deepgram.com/v1"
 NADIR_DEFAULT_API_BASE: Final = "https://api.getnadir.com/v1"
 ZOOM_AI_DEFAULT_API_BASE: Final = "https://api.zoom.us/v2/aiservices"
+ZOOM_AI_VOICE_AGENT_URL: Final = "wss://api.zoom.us/v2/ws/aiservices/voice-agent/live"
+OPENAI_STOCK_REALTIME_VOICES: Final = frozenset(
+    {"alloy", "ash", "ballad", "cedar", "coral", "echo", "marin", "sage", "shimmer", "verse"}
+)
 DEEPGRAM_LISTEN_DEFAULT_MODEL: Final = "nova-3"
 DEEPGRAM_SPEAK_DEFAULT_MODEL: Final = "aura-asteria-en"
 
@@ -523,6 +528,7 @@ MCP_PEEKED_BODY_SCOPE_KEY: Final = "litellm_mcp_peeked_body"
 MCP_ADMISSION_BODY_PEEK_TIMEOUT_SECONDS: Final = 5.0
 REALTIME_SESSION_SUCCESS_LOGGED_KEY: Final = "realtime_session_success_logged"
 REALTIME_METERED_USAGE_KEY: Final = "realtime_metered_usage"
+ZOOM_AI_BYOL_LLM_KEY: Final = "zoom_ai_byol_llm"
 REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY: Final = "realtime_transcription_addon_models"
 TRANSCRIPTION_ADDON_PRICING_MODELS_KEY: Final = "transcription_addon_pricing_models"
 FAILED_PROMPT_TOKEN_ESTIMATE_KEY: Final = "failed_prompt_token_estimate"

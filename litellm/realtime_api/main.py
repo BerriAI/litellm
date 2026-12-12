@@ -18,6 +18,8 @@ from litellm.constants import (
     REALTIME_CREDENTIAL_RESOLUTION_TIMEOUT_SECONDS,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
     REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
+    ZOOM_AI_BYOL_LLM_KEY,
+    ZOOM_AI_VOICE_AGENT_URL,
     request_timeout,
 )
 from litellm.exceptions import BadRequestError
@@ -55,6 +57,7 @@ from ..litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from ..litellm_core_utils.realtime_errors import realtime_error_event, websocket_close_reason
 from ..litellm_core_utils.realtime_streaming import (
     TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE,
+    client_sent_openai_beta_realtime_header,
     client_websocket_scope,
     translation_guardrails_apply,
 )
@@ -88,6 +91,12 @@ from ..llms.vertex_ai.realtime.transformation import (
 )
 from ..llms.vertex_ai.vertex_llm_base import VertexBase
 from ..llms.xai.realtime.handler import XAIRealtime
+from ..llms.zoom_ai.realtime.handler import ZoomAIRealtime
+from ..llms.zoom_ai.realtime.transformation import (
+    ZOOM_AI_GA_ONLY_MESSAGE,
+    ZOOM_AI_NO_TRANSCRIPTION_INTENT_MESSAGE,
+    zoom_ai_think_provider,
+)
 from ..utils import client as wrapper_client
 
 if TYPE_CHECKING:
@@ -99,7 +108,7 @@ openai_live_sessions: Final = OpenAILiveSessions()
 bedrock_realtime: Final = BedrockRealtime()
 xai_realtime: Final = XAIRealtime()
 vertex_llm_base: Final = VertexBase()
-base_llm_http_handler = BaseLLMHTTPHandler()
+base_llm_http_handler: Final = BaseLLMHTTPHandler()
 _EMPTY_MODEL_PARAMS: Final[Mapping[str, object]] = MappingProxyType({})
 _EMPTY_AUTH_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 _OBJECT_MAPPING: Final = TypeAdapter(Mapping[str, object])
@@ -174,6 +183,16 @@ def _build_litellm_metadata(kwargs: Mapping[str, object]) -> dict[str, object]:
 
 
 _GUARDRAIL_OPT_OUT_METADATA_KEYS: Final = ("user_api_key_metadata", "user_api_key_team_metadata")
+
+
+def _query_params_with_provider_model(
+    query_params: RealtimeQueryParams | None, model: str
+) -> RealtimeQueryParams | None:
+    """A client `model` becomes the provider's model name, never a proxy alias. A missing one stays missing,
+    since transcription-only sessions like OpenAI's `?intent=transcription` omit it"""
+    if query_params is None or "model" not in query_params:
+        return query_params
+    return {**query_params, "model": model}
 
 
 def _session_litellm_metadata(kwargs: Mapping[str, object]) -> Mapping[str, object]:
@@ -252,6 +271,23 @@ def _raise_if_http_translation_rejected(custom_llm_provider: str, model: str, kw
     raise _translation_rejection_error(rejection, model, custom_llm_provider)
 
 
+async def _refuse_session(
+    websocket: "WebSocket",
+    logging_obj: LiteLLMLogging,
+    message: str,
+    error: BadRequestError,
+    *,
+    error_type: str,
+    fallback_reason: str,
+) -> None:
+    await websocket.send_text(realtime_error_event(message, error_type=error_type))
+    await websocket.close(code=1008, reason=websocket_close_reason(message, fallback=fallback_reason))
+    await logging_obj.dispatch_failure_handlers(
+        error, "".join(traceback.format_exception(error)), prefer_async_handlers=True
+    )
+    logging_obj.model_call_details[REALTIME_SESSION_FAILURE_LOGGED_KEY] = True
+
+
 async def _refuse_translation_session(
     websocket: "WebSocket",
     rejection: _TranslationRejection,
@@ -259,12 +295,13 @@ async def _refuse_translation_session(
     model: str,
     custom_llm_provider: str,
 ) -> None:
-    message: Final = _translation_rejection_message(rejection)
-    await websocket.send_text(realtime_error_event(message, error_type=_translation_rejection_error_type(rejection)))
-    await websocket.close(code=1008, reason=websocket_close_reason(message, fallback="Translation session refused"))
-    error: Final = _translation_rejection_error(rejection, model, custom_llm_provider)
-    await logging_obj.dispatch_failure_handlers(
-        error, "".join(traceback.format_exception(error)), prefer_async_handlers=True
+    await _refuse_session(
+        websocket,
+        logging_obj,
+        _translation_rejection_message(rejection),
+        _translation_rejection_error(rejection, model, custom_llm_provider),
+        error_type=_translation_rejection_error_type(rejection),
+        fallback_reason="Translation session refused",
     )
 
 
@@ -960,6 +997,59 @@ async def live_session_upstream(deployment_params: Mapping[str, object]) -> tupl
     )
 
 
+async def _zoom_ai_realtime(
+    websocket: "WebSocket",
+    logging_obj: LiteLLMLogging,
+    model: str,
+    deployment_params: Mapping[str, object],
+    *,
+    api_base: str | None,
+    api_key: str | None,
+    timeout: float | None,
+    query_params: RealtimeQueryParams | None,
+    user_api_key_dict: object | None,
+    litellm_metadata: Mapping[str, object],
+    drop_params: bool,
+) -> None:
+    if client_sent_openai_beta_realtime_header(websocket):
+        await _refuse_session(
+            websocket,
+            logging_obj,
+            ZOOM_AI_GA_ONLY_MESSAGE,
+            BadRequestError(message=ZOOM_AI_GA_ONLY_MESSAGE, model=model, llm_provider="zoom_ai"),
+            error_type="invalid_request_error",
+            fallback_reason="Zoom AI Voice Agent supports only the GA realtime protocol",
+        )
+        return
+    if (query_params or {}).get("intent") == "transcription":
+        await _refuse_session(
+            websocket,
+            logging_obj,
+            ZOOM_AI_NO_TRANSCRIPTION_INTENT_MESSAGE,
+            BadRequestError(message=ZOOM_AI_NO_TRANSCRIPTION_INTENT_MESSAGE, model=model, llm_provider="zoom_ai"),
+            error_type="invalid_request_error",
+            fallback_reason="Zoom AI Voice Agent does not support intent=transcription",
+        )
+        return
+    think_provider: Final = zoom_ai_think_provider(model, deployment_params)
+    logging_obj.model_call_details[ZOOM_AI_BYOL_LLM_KEY] = (
+        None if think_provider is None else think_provider.cost_map_name()
+    )
+    await ZoomAIRealtime(think_provider=think_provider).async_realtime(
+        model=model,
+        websocket=websocket,
+        logging_obj=logging_obj,
+        api_base=api_base or ZOOM_AI_VOICE_AGENT_URL,
+        api_key=api_key,
+        client=None,
+        timeout=timeout,
+        query_params=query_params,
+        user_api_key_dict=user_api_key_dict,
+        litellm_metadata=litellm_metadata,
+        drop_params=drop_params,
+    )
+
+
 @wrapper_client
 async def _arealtime(
     model: str,
@@ -1005,13 +1095,7 @@ async def _arealtime(
         api_key=api_key,
     )
 
-    # If the client supplied `model` in the URL, ensure it uses the normalized
-    # provider model (no proxy aliases). If they omitted it, preserve that shape
-    # for transcription-only sessions like OpenAI's `?intent=transcription`.
-    if query_params is not None:
-        query_params = {**query_params}
-        if "model" in query_params:
-            query_params["model"] = model
+    upstream_query_params: Final = _query_params_with_provider_model(query_params, model)
 
     litellm_logging_obj: Final = logging_obj_of(raw_logging_obj)
     litellm_logging_obj.update_from_kwargs(
@@ -1035,7 +1119,6 @@ async def _arealtime(
         await _refuse_translation_session(
             websocket, translation_rejection, litellm_logging_obj, model, _custom_llm_provider
         )
-        litellm_logging_obj.model_call_details[REALTIME_SESSION_FAILURE_LOGGED_KEY] = True
         return
 
     deployment_params: Final = _OBJECT_MAPPING.validate_python(kwargs)
@@ -1078,7 +1161,7 @@ async def _arealtime(
             headers=headers,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
-            query_params=query_params,
+            query_params=upstream_query_params,
         )
     elif _custom_llm_provider in AZURE_OPENAI_AUDIO_PROVIDERS:
         from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
@@ -1115,7 +1198,7 @@ async def _arealtime(
             configured_realtime_protocol,
             model=model,
             base_model=_deployment_base_model(kwargs, _custom_llm_provider),
-            query_params=query_params,
+            query_params=upstream_query_params,
             realtime_mode=realtime_mode,
             websocket=websocket,
         )
@@ -1130,7 +1213,7 @@ async def _arealtime(
             timeout=timeout,
             logging_obj=litellm_logging_obj,
             realtime_protocol=realtime_protocol.name,
-            query_params=query_params,
+            query_params=upstream_query_params,
             realtime_mode=realtime_mode,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
@@ -1151,7 +1234,7 @@ async def _arealtime(
             api_key=api_key,
             client=None,
             timeout=timeout,
-            query_params=query_params,
+            query_params=upstream_query_params,
             realtime_mode=realtime_mode,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
@@ -1210,9 +1293,23 @@ async def _arealtime(
             api_key=api_key,
             client=None,
             timeout=timeout,
-            query_params=query_params,
+            query_params=upstream_query_params,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
+        )
+    elif _custom_llm_provider == "zoom_ai":
+        await _zoom_ai_realtime(
+            websocket,
+            litellm_logging_obj,
+            model,
+            deployment_params,
+            api_base=api_base,
+            api_key=dynamic_api_key,
+            timeout=timeout,
+            query_params=upstream_query_params,
+            user_api_key_dict=kwargs.get("user_api_key_dict"),
+            litellm_metadata=session_litellm_metadata,
+            drop_params=drop_params,
         )
     elif _custom_llm_provider == "vertex_ai":
         vertex_credentials: Final = _vertex_credentials_of(
@@ -1273,7 +1370,7 @@ async def _arealtime(
             headers=headers,
             user_api_key_dict=kwargs.get("user_api_key_dict"),
             litellm_metadata=session_litellm_metadata,
-            query_params=query_params,
+            query_params=upstream_query_params,
         )
     else:
         raise ValueError(f"Unsupported model: {model}")
@@ -1292,6 +1389,7 @@ def _is_transcription_only_realtime_model(model: str, custom_llm_provider: str) 
 _REALTIME_SERVED_ENDPOINTS: Final = ("/v1/realtime", "/v1/audio/transcriptions", "/v1/live")
 _GATEWAY_FIRST_EVENT_WAIT_SECONDS: Final = 3.0
 _VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS: Final = 10.0
+_ZOOM_SESSION_REPLY_WAIT_SECONDS: Final = 10.0
 
 
 def _cost_map_lists_outside_realtime(model: str) -> bool:
@@ -1349,6 +1447,7 @@ async def realtime_health_check(
     model_params: Mapping[str, object] | None = None,
     gateway_first_event_wait_seconds: float = _GATEWAY_FIRST_EVENT_WAIT_SECONDS,
     vertex_setup_reply_wait_seconds: float = _VERTEX_LIVE_SETUP_REPLY_WAIT_SECONDS,
+    zoom_session_reply_wait_seconds: float = _ZOOM_SESSION_REPLY_WAIT_SECONDS,
 ) -> bool:
     """
     Health check for realtime API - tries connection to the realtime API websocket
@@ -1446,6 +1545,12 @@ async def realtime_health_check(
     elif custom_llm_provider == "xai":
         url = xai_realtime.construct_url(
             api_base=resolved_api_base or "https://api.x.ai/v1", query_params={"model": model}
+        )
+    elif custom_llm_provider == "zoom_ai":
+        return await ZoomAIRealtime(think_provider=zoom_ai_think_provider(model, resolved_params)).health_check(
+            api_base=resolved_api_base,
+            api_key=health_check_api_key,
+            session_reply_wait_seconds=zoom_session_reply_wait_seconds,
         )
     elif custom_llm_provider == "vertex_ai":
         if is_vertex_speech_to_text_model(model):

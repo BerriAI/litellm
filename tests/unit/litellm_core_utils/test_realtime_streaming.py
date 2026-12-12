@@ -19,6 +19,7 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.constants import (
     BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY,
+    REALTIME_GUARDRAIL_EVENT_ID_PREFIX,
     REALTIME_LAZY_SETUP_DEADLINE_SECONDS,
     REALTIME_METERED_USAGE_KEY,
     REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
@@ -3985,6 +3986,34 @@ def _ga_client_ws():
     return ws
 
 
+@pytest.mark.asyncio
+async def test_guardrail_events_from_a_litellm_proxy_in_front_reach_the_provider_unchanged():
+    outer_gate: Final = {
+        "type": "session.update",
+        "event_id": f"{REALTIME_GUARDRAIL_EVENT_ID_PREFIX}outer",
+        "session": {
+            "type": "realtime",
+            "audio": {"input": {"turn_detection": {"type": "server_vad", "create_response": False}}},
+        },
+    }
+    client_ws: Final = MagicMock()
+    client_ws.receive_text = AsyncMock(
+        side_effect=[json.dumps(outer_gate), _RESPONSE_CREATE, ConnectionClosed(None, None)]
+    )
+    client_ws.send_text = AsyncMock()
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    streaming: Final = RealTimeStreaming(client_ws, backend_ws, _mock_logging())
+
+    await streaming.client_ack_messages()
+
+    assert _events_sent_to_client(streaming) == []
+    assert [json.loads(call.args[0]) for call in backend_ws.send.await_args_list] == [
+        outer_gate,
+        {"type": "response.create"},
+    ]
+
+
 def _streaming_with(client_ws):
     backend_ws = MagicMock()
     logging_obj: Final = _mock_logging()
@@ -6283,11 +6312,8 @@ async def test_xai_session_created_gate_leaves_out_the_vad_type(monkeypatch: pyt
     await streaming.backend_to_client_send_messages()
 
     sent: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
-    assert sent == [
-        {
-            "type": "session.update",
-            "session": {"type": "realtime", "audio": {"input": {"turn_detection": {"create_response": False}}}},
-        }
+    assert [(frame["type"], frame["session"]) for frame in sent] == [
+        ("session.update", {"type": "realtime", "audio": {"input": {"turn_detection": {"create_response": False}}}})
     ]
 
 
