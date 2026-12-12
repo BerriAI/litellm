@@ -24,6 +24,7 @@ from litellm.llms.vertex_ai.gemini import transformation
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     VertexGeminiConfig,
 )
+from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms import openai
 from litellm.types import completion
 from litellm.types.llms.vertex_ai import ContentType, RequestBody
@@ -1226,6 +1227,61 @@ def test_gemini_serializes_schema_constrained_tool_choice(
 
     assert body["toolConfig"]["functionCallingConfig"]["mode"] == mode
     assert "parameters" in body["tools"][0]["function_declarations"][0]
+
+
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize("items", [True, False])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("forced", [False, True])
+def test_sdk_preserves_boolean_items_in_gemini_tool_schemas(
+    provider: str, items: bool, nested: bool, forced: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values: Final = {"type": "array", "items": items}
+    entry: Final = {"type": "object", "properties": {"values": values}}
+    entries: Final = {"type": "object", "properties": {"entries": {"type": "array", "items": entry}}}
+    payload: Final = {"anyOf": [entries, {"type": "object", "properties": {"id": {"type": "string"}}}]}
+    schema: Final = {"type": "object", "properties": {"payload": payload} if nested else {"values": values}}
+    tool: Final = {"type": "function", "function": {"name": "check_values", "parameters": schema}}
+    choice = {"type": "function", "function": {"name": "check_values"}} if forced else "auto"
+    requests: Final[list[httpx.Request]] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _echo_request_parts(request)
+
+    monkeypatch.setattr(VertexBase, "_ensure_access_token", Mock(return_value=("fake-token", "test-project")))
+    with httpx.Client(transport=httpx.MockTransport(capture)) as client:
+        litellm.completion(
+            model=f"{provider}/gemini-4-neon",
+            messages=[{"role": "user", "content": "Check the values."}],
+            tools=[tool, _WEATHER_TOOL],
+            tool_choice=choice,
+            api_key="fake-key" if provider == "gemini" else None,
+            vertex_project="test-project",
+            vertex_location="global",
+            client=HTTPHandler(client=client),
+        )
+
+    assert len(requests) == 1
+    body: Final = json.loads(requests[0].content)
+    check_values, weather = body["tools"][0]["function_declarations"]
+    assert check_values["name"] == "check_values"
+    parameters: Final = check_values["parametersJsonSchema"]
+    assert parameters == schema
+    properties: Final = parameters["properties"]
+    value_schema: Final = (
+        properties["payload"]["anyOf"][0]["properties"]["entries"]["items"]["properties"]["values"]
+        if nested
+        else properties["values"]
+    )
+    assert value_schema["items"] is items
+    assert "parameters" not in check_values
+    assert weather["name"] == "weather"
+    assert "parameters" in weather and "parametersJsonSchema" not in weather
+    if forced:
+        calling: Final = body["toolConfig"]["functionCallingConfig"]
+        assert calling["mode"] == "ANY"
+        assert calling["allowed_function_names"] == ["check_values"]
 
 
 @pytest.mark.parametrize(

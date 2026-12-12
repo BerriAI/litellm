@@ -1045,6 +1045,21 @@ def _subschemas(keyword: str, value: JsonValue) -> Iterable[JsonValue]:
             return ()
 
 
+def _has_boolean_items(schema: Mapping[str, object], depth: int = 0) -> bool:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return False
+    if isinstance(schema.get("items"), bool):
+        return True
+    for keyword, value in schema.items():
+        if any(
+            _has_boolean_items(child, depth + 1)
+            for child in _subschemas(keyword, cast(JsonValue, value))  # cast-ok: function schemas are JSON data
+            if isinstance(child, dict)
+        ):
+            return True
+    return False
+
+
 def _const_as_declared(value: JsonValue, declared_type: JsonValue) -> JsonValue:
     match value:
         case float() if value.is_integer() and not _declared_type_holds(declared_type, "number"):
@@ -1293,10 +1308,12 @@ def with_forced_bare_root_unions_on_parameters(
 def parameters_json_schema_for(
     parameters: Mapping[str, object], pin_consts: bool = True
 ) -> Mapping[str, JsonValue] | None:
-    if "$ref" not in parameters and not _root_cannot_be_vertex_parameters(parameters):
+    # The OpenAPI Schema representation cannot carry a boolean items schema.
+    boolean_items: Final = _has_boolean_items(parameters)
+    if not boolean_items and "$ref" not in parameters and not _root_cannot_be_vertex_parameters(parameters):
         return None
     json_schema: Final = _JSON_SCHEMA.validate_python(to_jsonable_python(parameters))
-    if not needs_parameters_json_schema(json_schema):
+    if not boolean_items and not needs_parameters_json_schema(json_schema):
         return None
     pinned: Final = dict(json_schema)
     if pin_consts:
