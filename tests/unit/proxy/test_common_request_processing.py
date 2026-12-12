@@ -28,6 +28,7 @@ import respx
 from fastapi import HTTPException, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.testclient import TestClient
 
 import litellm
 from litellm._uuid import uuid
@@ -19617,3 +19618,68 @@ async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked
     )
 
     assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]
+
+
+@pytest.mark.parametrize(
+    ("path", "call_type"),
+    [
+        ("/v1/vector_stores", "avector_store_create"),
+        ("/v1/vector_stores/vs_1/search", "avector_store_search"),
+        ("/v1/ocr", "aocr"),
+        ("/v1/videos", "avideo_generation"),
+        ("/v1/containers", "acreate_container"),
+    ],
+)
+def test_a_request_rejected_before_setup_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json={"model": 123})
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "call_type"),
+    [
+        ("/v1/responses", {"model": "tts-1", "input": "hi", "stream": True, "total_timeout": 30}, "aresponses"),
+        (
+            "/v1/responses",
+            {"model": "tts-1", "input": [{"role": "user", "content": "hi"}], "stream": True, "total_timeout": 30},
+            "aresponses",
+        ),
+        ("/v1/embeddings", {"model": "tts-1", "input": "hi", "total_timeout": 5}, "aembedding"),
+    ],
+)
+def test_a_refused_total_timeout_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    body: dict[str, object],
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json=body)
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+def test_a_refused_total_timeout_on_a_polled_background_response_logs_the_responses_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "polling_via_cache_enabled", "all")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", MagicMock())
+
+    response: Final = admin_proxy_client.post(
+        "/v1/responses", json={"model": "tts-1", "input": "hi", "background": True, "total_timeout": 30}
+    )
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", "aresponses")

@@ -53,6 +53,7 @@ from litellm.types.realtime import (
     RealtimeTranscriptionSessionRequest,
     RealtimeTranscriptionSessionResponse,
 )
+from litellm.types.utils import CallTypes
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -524,12 +525,15 @@ async def create_realtime_client_secret(
         version,
     )
 
+    is_translation_request: Final = "/realtime/translations/client_secrets" in request.url.path
+    call_type: Final = (
+        "acreate_realtime_translation_client_secret" if is_translation_request else "acreate_realtime_client_secret"
+    )
     data: dict[str, object] = {}
     try:
         body: Final = await read_request_body(request=request)
         with _invalid_request_body_answers_400():
             req: Final = RealtimeClientSecretRequest.model_validate(body)
-        is_translation_request: Final = "/realtime/translations/client_secrets" in request.url.path
 
         model, session_data, session_type = await _prepare_client_secret_session(
             req=req,
@@ -560,9 +564,6 @@ async def create_realtime_client_secret(
             proxy_config=proxy_config,
         )
 
-        call_type: Final = (
-            "acreate_realtime_translation_client_secret" if is_translation_request else "acreate_realtime_client_secret"
-        )
         data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
@@ -592,6 +593,7 @@ async def create_realtime_client_secret(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=data,
+            dispatched_call_type=call_type,
         )
         verbose_proxy_logger.error(
             "litellm.proxy.realtime_endpoints.webrtc.create_realtime_client_secret(): Exception - %s",
@@ -774,6 +776,7 @@ async def proxy_realtime_calls(
     raw_deployment_id: Final = None if decoded_payload is None else decoded_payload.get("deployment_id")
     token_deployment_id: Final = raw_deployment_id if isinstance(raw_deployment_id, str) else None
 
+    call_type: Final = "arealtime_translation_calls" if is_translation_request else "arealtime_calls"
     data: dict[str, object] = {}
     try:
         session_config: Final[dict[str, object]] = {
@@ -804,7 +807,6 @@ async def proxy_realtime_calls(
             proxy_config=proxy_config,
         )
 
-        call_type: Final = "arealtime_translation_calls" if is_translation_request else "arealtime_calls"
         if token_deployment_id:
             data[PINNED_DEPLOYMENT_KEY] = token_deployment_id
         data = await proxy_logging_obj.pre_call_hook(
@@ -828,6 +830,7 @@ async def proxy_realtime_calls(
             user_api_key_dict=token_caller_auth,
             original_exception=e,
             request_data=data,
+            dispatched_call_type=call_type,
         )
         verbose_proxy_logger.error(
             "litellm.proxy.realtime_endpoints.webrtc.proxy_realtime_calls(): Exception - %s",
@@ -962,6 +965,7 @@ async def create_realtime_transcription_session(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data=data,
+            dispatched_call_type=CallTypes.acreate_realtime_transcription_session.value,
         )
         verbose_proxy_logger.error(
             "litellm.proxy.realtime_endpoints.create_realtime_transcription_session(): Exception - %s",

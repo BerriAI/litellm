@@ -13,6 +13,7 @@ seam stayed untouched, so a guard that raises after the provider call would stil
 import base64
 from contextlib import ExitStack
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,6 +23,7 @@ import respx
 
 
 from fastapi import Response
+from fastapi.testclient import TestClient
 
 import litellm
 import litellm.proxy.fine_tuning_endpoints.endpoints as endpoints
@@ -377,3 +379,33 @@ async def test_list__returns_the_jobs_the_configured_provider_lists(seams):
 
     assert [job.id for job in page.data] == [RAW_JOB_ID]
     assert page.has_more is False
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload", "call_type"),
+    [
+        (
+            "POST",
+            "/v1/fine_tuning/jobs",
+            {"model": "gpt-5.4-mini", "training_file": "file-1"},
+            "acreate_fine_tuning_job",
+        ),
+        ("GET", "/v1/fine_tuning/jobs", None, "alist_fine_tuning_jobs"),
+        ("POST", "/v1/fine_tuning/jobs/ftjob-1/cancel", None, "acancel_fine_tuning_job"),
+    ],
+)
+def test_a_rejected_fine_tuning_request_logs_the_fine_tuning_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    method: str,
+    path: str,
+    payload: dict[str, str] | None,
+    call_type: str,
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", False)
+
+    response: Final = admin_proxy_client.request(method, path, json=payload)
+
+    assert response.is_error, response.text
+    assert failed_spend_row() == ("failure", call_type)
