@@ -69,6 +69,7 @@ from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import MA
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     encrypted_reasoning_signature,
 )
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.completion.transformation import AnthropicTextConfig
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import AmazonInvokeConfig
 from litellm.llms.codestral.completion.handler import CodestralTextCompletion
@@ -3713,7 +3714,54 @@ def test_bedrock_tools_pt_drops_a_malformed_legacy_defs_block_for_claude(legacy_
 
     sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
 
-    assert sent == {"type": "object", "properties": {"name": {"type": "string"}}, "required": []}
+    assert sent == {"type": "object", "properties": {"name": {"type": "string"}}}
+
+
+_ROOT_SCHEMA_SHAPES: Final = {
+    "no_required": {"type": "object", "properties": {}},
+    "empty_required": {"type": "object", "properties": {"q": {"type": "string"}}, "required": []},
+    "closed": {
+        "type": "object",
+        "properties": {"q": {"type": "string"}},
+        "required": ["q"],
+        "additionalProperties": False,
+    },
+    "open_without_required": {
+        "type": "object",
+        "properties": {"q": {"type": "string"}},
+        "additionalProperties": True,
+    },
+}
+
+
+@pytest.mark.parametrize("parameters", _ROOT_SCHEMA_SHAPES.values(), ids=_ROOT_SCHEMA_SHAPES.keys())
+@pytest.mark.parametrize(
+    "model",
+    [
+        "global.anthropic.claude-opus-5-5",
+        "us.anthropic.claude-opus-4-7",
+        "us.anthropic.claude-sonnet-4-6",
+        "anthropic.claude-haiku-4-5-20251001-v1:0",
+    ],
+)
+def test_bedrock_tools_pt_sends_claude_the_root_schema_the_anthropic_route_sends(
+    model: str, parameters: dict[str, object]
+) -> None:
+    tool: Final = {"type": "function", "function": {"name": "lookup", "parameters": parameters}}
+
+    converse_schema: Final = _bedrock_tools_pt([tool], model=model)[0]["toolSpec"]["inputSchema"]["json"]
+    anthropic_schema: Final = AnthropicConfig()._map_tool_helper(tool)[0]["input_schema"]
+
+    assert converse_schema == anthropic_schema, f"{model} Converse {converse_schema} != Anthropic {anthropic_schema}"
+
+
+@pytest.mark.parametrize("model", ["us.amazon.nova-2-lite-v1:0", "us.meta.llama4-maverick-17b-instruct-v1:0"])
+def test_bedrock_tools_pt_does_not_add_required_to_a_non_claude_schema_without_one(model: str) -> None:
+    tools: Final = [{"type": "function", "function": {"name": "finish", "parameters": {"type": "object"}}}]
+
+    sent: Final = _bedrock_tools_pt(tools, model=model)[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent == {"type": "object", "properties": {}}
 
 
 def test_bedrock_tools_pt_sends_strict_claude_tools_with_their_defs() -> None:
