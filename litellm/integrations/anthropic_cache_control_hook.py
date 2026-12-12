@@ -16,6 +16,7 @@ import os
 import re
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from functools import lru_cache
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
 from urllib.parse import urlparse
 
@@ -635,30 +636,51 @@ def _marks_a_server_tool_call(messages: Sequence[object]) -> bool:
     return any(_is_marked_server_tool_call(tool_call) for tool_call in tool_calls)
 
 
-def _builds_anthropic_messages(model: str, custom_llm_provider: str | None) -> bool:
+def _served_chat_config(model: str, custom_llm_provider: str | None) -> tuple[str, object] | None:
     from litellm.exceptions import BadRequestError
-    from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, get_llm_provider
-    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-    from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
     from litellm.types.utils import LlmProviders
     from litellm.utils import ProviderConfigManager
 
-    if declared_authenticating_provider(model, custom_llm_provider) is not None:
-        return False
     try:
         served_model, provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
-        chat_config: Final = ProviderConfigManager.get_provider_chat_config(
+        return served_model, ProviderConfigManager.get_provider_chat_config(
             model=served_model, provider=LlmProviders(provider)
         )
     except (BadRequestError, ValueError):
-        return True
-    return isinstance(chat_config, AnthropicConfig) and not isinstance(chat_config, OpenAIGPTConfig)
+        return None
+
+
+def _builds_anthropic_messages(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+
+    if declared_authenticating_provider(model, custom_llm_provider) is not None:
+        return False
+    match _served_chat_config(model, custom_llm_provider):
+        case None:
+            return True
+        case (_, chat_config):
+            return isinstance(chat_config, AnthropicConfig) and not isinstance(chat_config, OpenAIGPTConfig)
 
 
 def _translates_prompt_cache_breakpoint(model: str, custom_llm_provider: str | None) -> bool:
-    return (custom_llm_provider or _served_provider_for_model(model)) == "bedrock" or _builds_anthropic_messages(
-        model, custom_llm_provider
-    )
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+
+    if (custom_llm_provider or _served_provider_for_model(model)) == "bedrock":
+        return True
+    if declared_authenticating_provider(model, custom_llm_provider) is not None:
+        return False
+    match _served_chat_config(model, custom_llm_provider):
+        case None:
+            return True
+        case (served_model, OpenAIGPTConfig() as chat_config):
+            return chat_config.translates_prompt_cache_breakpoint_to_cache_control(served_model, MappingProxyType({}))
+        case (_, chat_config):
+            return isinstance(chat_config, AnthropicConfig)
 
 
 def _custom_llm_provider(non_default_params: Mapping[str, object], point: Mapping[str, object]) -> str | None:

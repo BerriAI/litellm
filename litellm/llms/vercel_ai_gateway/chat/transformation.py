@@ -6,7 +6,7 @@ Calls done in OpenAI/openai.py as Vercel AI Gateway is openai-compatible.
 Docs: https://vercel.com/docs/ai-gateway
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -18,7 +18,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 
-from ...openai.chat.gpt_transformation import OpenAIGPTConfig
+from ...openai.chat.gpt_transformation import OpenAIGPTConfig, names_claude
 from ..common_utils import VercelAIGatewayException
 
 
@@ -89,6 +89,11 @@ class VercelAIGatewayConfig(OpenAIGPTConfig):
             dict: The transformed request. Sent as the body of the API call.
         """
         return super().transform_request(model, messages, optional_params, litellm_params, headers)
+
+    def translates_prompt_cache_breakpoint_to_cache_control(
+        self, model: str, litellm_params: Mapping[str, object]
+    ) -> bool:
+        return names_claude(model, litellm_params)
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
