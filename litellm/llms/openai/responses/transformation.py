@@ -56,6 +56,7 @@ from litellm.llms.openai.responses.instruction_items import (
     has_instruction_items,
     system_first_input_and_params,
 )
+from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.responses.litellm_completion_transformation.custom_tools import TOOL_CALL_ITEM_ID_PREFIX_BY_TYPE
 from litellm.responses.litellm_completion_transformation.reasoning_items import is_litellm_minted_reasoning_item
 from litellm.responses.litellm_completion_transformation.tool_search import (
@@ -795,7 +796,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         prompt_cache_options: object = None,
     ) -> tuple[str | ResponseInputParam, Sequence[ALL_RESPONSES_API_TOOL_PARAMS] | None]:
         validated_input: Final = self._validate_input_param(
-            self._drop_bridge_minted_reasoning_items(input), drop_params=drops_params(litellm_params)
+            self._drop_bridge_minted_items(input), drop_params=drops_params(litellm_params)
         )
         reads_breakpoints: Final = self._reads_prompt_cache_breakpoints(
             model=model, litellm_params=litellm_params, prompt_cache_options=prompt_cache_options
@@ -983,10 +984,16 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
 
         return new_input, new_tools
 
-    def _drop_bridge_minted_reasoning_items(self, input: str | ResponseInputParam) -> str | ResponseInputParam:
-        if self.custom_llm_provider not in _PROVIDERS_REPLAYING_ONLY_THEIR_OWN_REASONING or not isinstance(input, list):
+    def _drop_bridge_minted_items(self, input: str | ResponseInputParam) -> str | ResponseInputParam:
+        if not isinstance(input, list):
             return input
-        replayable_items: Final = [item for item in input if not is_litellm_minted_reasoning_item(item)]
+        drops_minted_reasoning: Final = self.custom_llm_provider in _PROVIDERS_REPLAYING_ONLY_THEIR_OWN_REASONING
+        replayable_items: Final = [
+            item
+            for item in input
+            if not is_gemini_web_search_call(item)
+            and not (drops_minted_reasoning and is_litellm_minted_reasoning_item(item))
+        ]
         return cast("ResponseInputParam", replayable_items)  # cast-ok: the surviving items keep their shape
 
     def _drop_foreign_tool_call_item_ids(self, input: str | ResponseInputParam) -> str | ResponseInputParam:
