@@ -2900,6 +2900,7 @@ __all__ = [
     "completion",
     "drain_post_call_redis_batches",
     "embedding",
+    "fips_build",
     "gil_stats",
     "jwt_claims",
     "jwt_is_allowed_domain",
