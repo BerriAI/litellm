@@ -518,6 +518,8 @@ You can use LiteLLM through either the Proxy Server or Python SDK. Both give you
 
 **Stable Release:** Use docker images with the `-stable` tag. These have undergone 12 hour load tests, before being published. [More information about the release cycle here](https://docs.litellm.ai/docs/proxy/release_cycle)
 
+Run the [retry and fallback observability recipe](examples/gateway-retry-fallback/) to inspect gateway routing with a local mock provider.
+
 Support for more providers. Missing a provider or LLM Platform, raise a [feature request](https://github.com/BerriAI/litellm/issues/new?assignees=&labels=enhancement&projects=&template=feature_request.yml&title=%5BFeature%5D%3A+).
 
 ### Deploy on AWS or GCP with Terraform
