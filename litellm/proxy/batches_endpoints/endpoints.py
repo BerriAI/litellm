@@ -595,7 +595,13 @@ async def create_batch(
         )
         litellm_call_id: Final = request_litellm_call_id(data)
         log_llm_api_exception(e, litellm_call_id)
-        raise with_notice_when_the_create_may_exist(handle_exception_on_proxy(e, litellm_call_id), e, "batch")
+        raise with_notice_when_the_create_may_exist(
+            handle_exception_on_proxy(e, litellm_call_id),
+            e,
+            "batch",
+            proxy_logging_obj.get_proxy_hook("managed_files"),
+            user_api_key_dict,
+        )
 
 
 @router.get(
