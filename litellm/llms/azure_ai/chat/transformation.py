@@ -36,7 +36,11 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     REASONING_EFFORT_ADVERTISEMENT_ORDER,
     declared_reasoning_efforts,
 )
-from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning, warn_dropped_reasoning_params
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    REASONING_PARAMS,
+    warn_dropped_reasoning,
+    warn_dropped_reasoning_params,
+)
 from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.llms.azure_ai.common_utils import (
     CHAT_COMPLETIONS_PATH,
@@ -797,6 +801,27 @@ class AzureAIStudioConfig(OpenAIConfig):
     def _error_has_tool_level_extra_fields(self, error_text: str) -> bool:
         return bool(re.search(r"tools\[\d+\]\.", error_text))
 
+    def get_http_error_retry_trigger(self, e: httpx.HTTPStatusError) -> str:
+        error_text: Final = e.response.text
+        has_tool_extra_fields: Final = self._error_has_tool_level_extra_fields(error_text)
+        triggers: Final = tuple(
+            name
+            for name, matched in (
+                ("tool_call_index_strip", "unknown field: parameter index is not a valid field" in error_text),
+                (
+                    "extra_params_drop",
+                    AzureFoundryErrorStrings.SET_EXTRA_PARAMETERS_TO_PASS_THROUGH.value in error_text,
+                ),
+                ("tool_extra_fields_drop", "Extra inputs are not permitted" in error_text and has_tool_extra_fields),
+                (
+                    "unprocessable_entity_param_drop",
+                    "Extra inputs are not permitted" in error_text and not has_tool_extra_fields,
+                ),
+            )
+            if matched
+        )
+        return ",".join(triggers) if triggers else super().get_http_error_retry_trigger(e=e)
+
     @property
     def max_retry_on_unprocessable_entity_error(self) -> int:
         return 2
@@ -826,11 +851,21 @@ class AzureAIStudioConfig(OpenAIConfig):
     def _drop_tool_level_extra_fields(self, request_data: dict[str, object], error_text: str) -> dict[str, object]:
         fields_to_drop: Final[Collection[str]] = set(re.findall(r"tools\[\d+\]\.([\w-]+)", error_text))
         tools: Final = request_data.get("tools")
+        dropped_fields: Final[list[str]] = []  # mutable-ok: local collection of dropped field names
         if fields_to_drop and isinstance(tools, list):
             for tool in tools:
                 if isinstance(tool, dict):
                     for field in fields_to_drop:
-                        tool.pop(field, None)
+                        if field in tool:
+                            tool.pop(field, None)
+                            dropped_fields.append(field)
+        if dropped_fields:
+            request: Final = _REQUEST_BODY.validate_python(request_data)
+            verbose_logger.warning(
+                "Dropping tool fields %s for model=%r because Azure AI rejected extra tool inputs.",
+                ", ".join(sorted(set(dropped_fields))),
+                _request_model(request),
+            )
         return request_data
 
     def _drop_extra_params_from_request_data(
@@ -838,17 +873,26 @@ class AzureAIStudioConfig(OpenAIConfig):
     ) -> dict[str, object]:
         params_to_drop: Final = self._extract_params_to_drop_from_error_text(error_text)
         if params_to_drop:
+            dropped_params: Final = [param for param in params_to_drop if param in request_data]
             request: Final = _REQUEST_BODY.validate_python(request_data)
+            model: Final = _request_model(request)
             warn_dropped_reasoning_params(
-                params_to_drop,
+                dropped_params,
                 request,
-                _request_model(request),
+                model,
                 "Azure AI rejected it as an extra parameter its deployment does not pass through.",
                 drop_params_gated=False,
             )
-            for param in params_to_drop:
-                if param in request_data:
-                    request_data.pop(param, None)
+            dropped_non_reasoning: Final = [param for param in dropped_params if param not in REASONING_PARAMS]
+            if dropped_non_reasoning:
+                verbose_logger.warning(
+                    "Dropping %s for model=%r because Azure AI rejected them as extra parameters "
+                    "its deployment does not pass through.",
+                    ", ".join(dropped_non_reasoning),
+                    model,
+                )
+            for param in dropped_params:
+                request_data.pop(param, None)
         return request_data
 
     def _extract_params_to_drop_from_error_text(self, error_text: str) -> list[str] | None:

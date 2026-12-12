@@ -42,7 +42,7 @@ from h2.events import ConnectionTerminated
 from httpx import USE_CLIENT_DEFAULT
 from httpx._types import FileContent
 from openai.types.file_deleted import FileDeleted
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 from typing_extensions import ReadOnly
 
 import litellm
@@ -130,6 +130,14 @@ from litellm.litellm_core_utils.realtime_errors import (
     websocket_close_reason,
 )
 from litellm.litellm_core_utils.realtime_streaming import RealTimeStreaming
+from litellm.litellm_core_utils.recovered_provider_errors import (
+    build_recovered_provider_error,
+    build_recovered_provider_error_from_exception,
+    copy_request_for_retry,
+    log_recovered_provider_error_retry,
+    record_recovered_provider_errors_safely,
+    snapshot_original_request_before_retry,
+)
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
 from litellm.llms.base_llm.anthropic_messages.transformation import (
@@ -1061,19 +1069,6 @@ def _merge_messages_header_sources(*sources: _HeaderItems | None) -> Mapping[str
     )
 
 
-class _RecoveredProviderErrorDetail(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
-    type: str | None = None
-    message: str | None = None
-
-
-class _RecoveredProviderErrorPayload(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
-    error: _RecoveredProviderErrorDetail | None = None
-    type: str | None = None
-    message: str | None = None
-
-
 def _async_client_params_dict(ssl_verify: object, keepalive_timeout: object) -> Mapping[str, object]:
     if keepalive_timeout is not None:
         return {"ssl_verify": ssl_verify, "keepalive_timeout": keepalive_timeout}
@@ -1108,14 +1103,17 @@ class BaseLLMHTTPHandler:
     ) -> httpx.Response:
         """Common implementation across stream + non-stream calls. Meant to ensure consistent error-handling."""
         max_retry_on_unprocessable_entity_error: Final = provider_config.max_retry_on_unprocessable_entity_error
+        max_attempts: Final = max(max_retry_on_unprocessable_entity_error, 1)
 
         response: httpx.Response | None = None
-        for i in range(max(max_retry_on_unprocessable_entity_error, 1)):
+        request_data = data  # rebind-ok: retry transforms a copy of the request payload
+        recovered_records: tuple[StandardLoggingRecoveredProviderError, ...] = ()  # rebind-ok: per-attempt records
+        for i in range(max_attempts):
             try:
                 response = await async_httpx_client.post(
                     url=api_base,
                     headers=headers,
-                    data=(signed_json_body if signed_json_body is not None else json.dumps(data)),
+                    data=(signed_json_body if signed_json_body is not None else json.dumps(request_data)),
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
@@ -1125,8 +1123,36 @@ class BaseLLMHTTPHandler:
                 should_retry = provider_config.should_retry_llm_api_inside_llm_translation_on_http_error(
                     e=e, litellm_params=litellm_params
                 )
-                if should_retry and not hit_max_retry:
-                    data = provider_config.transform_request_on_unprocessable_entity_error(e=e, request_data=data)
+                if should_retry and not hit_max_retry and signed_json_body is None:
+                    failed_attempt = len(recovered_records) + 1
+                    if failed_attempt == 1:
+                        snapshot_original_request_before_retry(logging_obj, request_data)
+                        request_data = copy_request_for_retry(request_data)
+                    if logging_obj.baseline_cache_context is not None:
+                        await logging_obj.invalidate_baseline_cache_estimate("retried_request")
+                    trigger = provider_config.get_http_error_retry_trigger(e=e)
+                    record = build_recovered_provider_error_from_exception(
+                        error=e,
+                        attempt=failed_attempt,
+                        trigger=trigger,
+                    )
+                    recovered_records = (*recovered_records, record)
+                    model_val = request_data.get("model")
+                    model_name = model_val if isinstance(model_val, str) else logging_obj.model
+                    log_recovered_provider_error_retry(
+                        handler_name="HTTP chat handler",
+                        status_code=record["status_code"],
+                        trigger=trigger,
+                        model=model_name,
+                        next_attempt=failed_attempt + 1,
+                        max_attempts=max_attempts,
+                    )
+                    request_data = provider_config.transform_request_on_unprocessable_entity_error(
+                        e=e, request_data=request_data
+                    )
+                    record_recovered_provider_errors_safely(
+                        logging_obj, recovered_records, retried_request_body=request_data
+                    )
                     continue
                 else:
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -1157,15 +1183,18 @@ class BaseLLMHTTPHandler:
         signed_json_body: bytes | None = None,
     ) -> httpx.Response:
         max_retry_on_unprocessable_entity_error: Final = provider_config.max_retry_on_unprocessable_entity_error
+        max_attempts: Final = max(max_retry_on_unprocessable_entity_error, 1)
 
         response: httpx.Response | None = None
+        request_data = data  # rebind-ok: retry transforms a copy of the request payload
+        recovered_records: tuple[StandardLoggingRecoveredProviderError, ...] = ()  # rebind-ok: per-attempt records
 
-        for i in range(max(max_retry_on_unprocessable_entity_error, 1)):
+        for i in range(max_attempts):
             try:
                 response = sync_httpx_client.post(
                     url=api_base,
                     headers=headers,
-                    data=(signed_json_body if signed_json_body is not None else json.dumps(data)),
+                    data=(signed_json_body if signed_json_body is not None else json.dumps(request_data)),
                     timeout=timeout,
                     stream=stream,
                     logging_obj=logging_obj,
@@ -1175,8 +1204,34 @@ class BaseLLMHTTPHandler:
                 should_retry = provider_config.should_retry_llm_api_inside_llm_translation_on_http_error(
                     e=e, litellm_params=litellm_params
                 )
-                if should_retry and not hit_max_retry:
-                    data = provider_config.transform_request_on_unprocessable_entity_error(e=e, request_data=data)
+                if should_retry and not hit_max_retry and signed_json_body is None:
+                    failed_attempt = len(recovered_records) + 1
+                    if failed_attempt == 1:
+                        snapshot_original_request_before_retry(logging_obj, request_data)
+                        request_data = copy_request_for_retry(request_data)
+                    trigger = provider_config.get_http_error_retry_trigger(e=e)
+                    record = build_recovered_provider_error_from_exception(
+                        error=e,
+                        attempt=failed_attempt,
+                        trigger=trigger,
+                    )
+                    recovered_records = (*recovered_records, record)
+                    model_val = request_data.get("model")
+                    model_name = model_val if isinstance(model_val, str) else logging_obj.model
+                    log_recovered_provider_error_retry(
+                        handler_name="HTTP chat handler",
+                        status_code=record["status_code"],
+                        trigger=trigger,
+                        model=model_name,
+                        next_attempt=failed_attempt + 1,
+                        max_attempts=max_attempts,
+                    )
+                    request_data = provider_config.transform_request_on_unprocessable_entity_error(
+                        e=e, request_data=request_data
+                    )
+                    record_recovered_provider_errors_safely(
+                        logging_obj, recovered_records, retried_request_body=request_data
+                    )
                     continue
                 else:
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -2884,13 +2939,6 @@ class BaseLLMHTTPHandler:
         return ",".join(triggers) if triggers else "http_error_retry"
 
     @staticmethod
-    def _parse_recovered_provider_error_payload(raw_text: str) -> _RecoveredProviderErrorPayload:
-        try:
-            return _RecoveredProviderErrorPayload.model_validate_json(raw_text)
-        except ValidationError:
-            return _RecoveredProviderErrorPayload()
-
-    @staticmethod
     def _build_recovered_provider_error(
         *,
         attempt: int,
@@ -2898,22 +2946,11 @@ class BaseLLMHTTPHandler:
         raw_text: str,
         trigger: str,
     ) -> StandardLoggingRecoveredProviderError:
-        payload: Final = BaseLLMHTTPHandler._parse_recovered_provider_error_payload(raw_text)
-        nested: Final = payload.error
-        error_type: Final[str | None] = (
-            (nested.type or None)
-            if nested is not None
-            else (payload.type if payload.type and payload.type != "error" else None)
-        )
-        error_message: Final[str] = (
-            (nested.message or raw_text) if nested is not None else (payload.message or raw_text)
-        )
-        return StandardLoggingRecoveredProviderError(
+        return build_recovered_provider_error(
             attempt=attempt,
             status_code=status_code,
+            raw_text=raw_text,
             trigger=trigger,
-            error_type=error_type,
-            error_message=redact_string(error_message)[:1000],
         )
 
     @staticmethod
@@ -2921,16 +2958,7 @@ class BaseLLMHTTPHandler:
         logging_obj: LiteLLMLoggingObj,
         request_body: Mapping[str, object],
     ) -> None:
-        details: Final = logging_obj.model_call_details
-        if "messages" in request_body and details.get("messages") is request_body["messages"]:
-            details.update({"messages": copy.deepcopy(request_body["messages"])})
-        additional_args: Final[object] = details.get("additional_args")
-        if (
-            isinstance(additional_args, dict)
-            and "complete_input_dict" in additional_args
-            and additional_args["complete_input_dict"] is request_body
-        ):
-            additional_args["complete_input_dict"] = copy.deepcopy(request_body)
+        snapshot_original_request_before_retry(logging_obj, request_body)
 
     def _record_anthropic_messages_recovery_attempt(
         self,

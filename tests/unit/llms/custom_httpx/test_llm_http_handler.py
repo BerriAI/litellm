@@ -2718,6 +2718,335 @@ async def test_anthropic_post_retry_logs_warning_records_error_and_preserves_cal
     assert payload["messages"] == original_body["messages"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trigger", "error_body", "request_body", "expected_retried_body"),
+    [
+        (
+            "tool_call_index_strip",
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "unknown field: parameter index is not a valid field",
+                }
+            },
+            {
+                "model": "mistral-large-3",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "index": 0,
+                                "type": "function",
+                                "function": {"name": "f", "arguments": "{}"},
+                            }
+                        ],
+                    }
+                ],
+            },
+            {
+                "model": "mistral-large-3",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "extra_params_drop",
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Extra parameters ['stream_options'] are not allowed when extra-parameters is not set or set to be 'error'. Set extra-parameters to 'pass-through' to pass to the model.",
+                }
+            },
+            {
+                "model": "Kimi-K2.6",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream_options": {"include_usage": True},
+            },
+            {
+                "model": "Kimi-K2.6",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+        (
+            "tool_extra_fields_drop",
+            {
+                "error": {
+                    "type": "unprocessable_entity",
+                    "message": json.dumps(
+                        {
+                            "detail": [
+                                {
+                                    "type": "extra_forbidden",
+                                    "loc": ["body", "tools", 0, "strict"],
+                                    "msg": "Extra inputs are not permitted: tools[0].strict",
+                                }
+                            ]
+                        }
+                    ),
+                }
+            },
+            {
+                "model": "mistral-large-3",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "strict": True, "function": {"name": "f", "parameters": {}}}],
+            },
+            {
+                "model": "mistral-large-3",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
+            },
+        ),
+    ],
+)
+async def test_common_async_call_records_recovered_provider_4xx_and_preserves_original_request(
+    caplog: pytest.LogCaptureFixture,
+    trigger: str,
+    error_body: dict[str, object],
+    request_body: dict[str, object],
+    expected_retried_body: dict[str, object],
+) -> None:
+    import copy as _copy
+    import logging as _logging
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+
+    url: Final = "https://example.services.ai.azure.com/models/chat/completions"
+    original_body: Final = _copy.deepcopy(request_body)
+    working_body: Final = _copy.deepcopy(request_body)
+    first_response: Final = httpx.Response(422, json=error_body, request=httpx.Request("POST", url))
+    second_response: Final = httpx.Response(
+        200,
+        json={"id": "chatcmpl-1", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+        request=httpx.Request("POST", url),
+    )
+    http_client: Final = AsyncMock(spec=AsyncHTTPHandler)
+    http_client.post = AsyncMock(
+        side_effect=[
+            httpx.HTTPStatusError("422", request=first_response.request, response=first_response),
+            second_response,
+        ]
+    )
+
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=str(working_body["model"]),
+        messages=working_body["messages"],
+        stream=False,
+        call_type="acompletion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-http-async-1",
+        function_id="fn-http-async-1",
+    )
+    logging_obj.model_call_details["messages"] = working_body["messages"]
+    logging_obj.model_call_details["input"] = working_body["messages"]
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": working_body}
+
+    with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
+        resp: Final = await BaseLLMHTTPHandler()._make_common_async_call(
+            async_httpx_client=http_client,
+            provider_config=AzureAIStudioConfig(),
+            api_base=url,
+            headers={},
+            data=working_body,
+            timeout=5.0,
+            litellm_params={"drop_params": True},
+            logging_obj=logging_obj,
+        )
+
+    assert resp.status_code == 200
+    assert http_client.post.await_count == 2
+
+    retry_warnings: Final = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == _logging.WARNING and "retrying after a recoverable HTTP error" in r.getMessage()
+    ]
+    assert len(retry_warnings) == 1
+    assert "status=422" in retry_warnings[0]
+    assert f"trigger={trigger}" in retry_warnings[0]
+    assert f"model={original_body['model']}" in retry_warnings[0]
+    assert "attempt=2/2" in retry_warnings[0]
+
+    recorded: Final = logging_obj.model_call_details["recovered_provider_errors"]
+    assert len(recorded) == 1
+    assert recorded[0]["attempt"] == 1
+    assert recorded[0]["status_code"] == 422
+    assert recorded[0]["trigger"] == trigger
+    assert recorded[0]["error_message"]
+
+    assert working_body == original_body
+    assert logging_obj.model_call_details["messages"] == original_body["messages"]
+    assert logging_obj.model_call_details["input"] == original_body["messages"]
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert logging_obj.model_call_details["retried_request_body"] == expected_retried_body
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={"id": "chatcmpl-1", "choices": []},
+        start_time=_datetime(2026, 1, 1),
+        end_time=_datetime(2026, 1, 1),
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert payload is not None
+    assert payload["recovered_provider_errors"] == recorded
+    assert payload["messages"] == original_body["messages"]
+
+
+def test_common_sync_call_records_recovered_provider_4xx_and_preserves_original_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import copy as _copy
+    import logging as _logging
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+
+    url: Final = "https://example.services.ai.azure.com/models/chat/completions"
+    original_body: Final[dict[str, object]] = {
+        "model": "Kimi-K2.6",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream_options": {"include_usage": True},
+    }
+    working_body: Final = _copy.deepcopy(original_body)
+    first_response: Final = httpx.Response(
+        422,
+        json={
+            "error": {
+                "type": "invalid_request_error",
+                "message": "Extra parameters ['stream_options'] are not allowed when extra-parameters is not set or set to be 'error'. Set extra-parameters to 'pass-through' to pass to the model.",
+            }
+        },
+        request=httpx.Request("POST", url),
+    )
+    second_response: Final = httpx.Response(
+        200,
+        json={"id": "chatcmpl-2", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+        request=httpx.Request("POST", url),
+    )
+    http_client: Final = Mock(spec=HTTPHandler)
+    http_client.post = Mock(
+        side_effect=[
+            httpx.HTTPStatusError("422", request=first_response.request, response=first_response),
+            second_response,
+        ]
+    )
+
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="Kimi-K2.6",
+        messages=working_body["messages"],
+        stream=False,
+        call_type="completion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-http-sync-1",
+        function_id="fn-http-sync-1",
+    )
+    logging_obj.model_call_details["messages"] = working_body["messages"]
+    logging_obj.model_call_details["additional_args"] = {"complete_input_dict": working_body}
+
+    with caplog.at_level(_logging.WARNING, logger="LiteLLM"):
+        resp: Final = BaseLLMHTTPHandler()._make_common_sync_call(
+            sync_httpx_client=http_client,
+            provider_config=AzureAIStudioConfig(),
+            api_base=url,
+            headers={},
+            data=working_body,
+            timeout=5.0,
+            litellm_params={"drop_params": True},
+            logging_obj=logging_obj,
+        )
+
+    assert resp.status_code == 200
+    assert http_client.post.call_count == 2
+    assert any(
+        r.levelno == _logging.WARNING
+        and "status=422" in r.getMessage()
+        and "trigger=extra_params_drop" in r.getMessage()
+        and "attempt=2/2" in r.getMessage()
+        for r in caplog.records
+    )
+    assert working_body == original_body
+    assert logging_obj.model_call_details["additional_args"]["complete_input_dict"] == original_body
+    assert logging_obj.model_call_details["retried_request_body"] == {
+        "model": "Kimi-K2.6",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    assert len(logging_obj.model_call_details["recovered_provider_errors"]) == 1
+    assert logging_obj.model_call_details["recovered_provider_errors"][0]["trigger"] == "extra_params_drop"
+
+
+@pytest.mark.asyncio
+async def test_common_async_call_does_not_retry_signed_json_body() -> None:
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.azure_ai.chat.transformation import AzureAIStudioConfig
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    handler: Final = BaseLLMHTTPHandler()
+    provider_config: Final = AzureAIStudioConfig()
+    request_body: Final[dict[str, object]] = {
+        "model": "Llama-3.3-70B-Instruct",
+        "messages": [{"role": "user", "content": "hi"}],
+        "extra_param": "bad",
+    }
+    signed_bytes: Final = json.dumps(request_body).encode("utf-8")
+    logging_obj: Final = Logging(
+        model="Llama-3.3-70B-Instruct",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="call-signed-no-retry",
+        function_id="fn-signed-no-retry",
+    )
+    req: Final = httpx.Request("POST", "https://example.azure.ai/chat/completions")
+    err_resp: Final = httpx.Response(
+        422,
+        json={"error": {"message": "Extra inputs are not permitted: extra_param"}},
+        request=req,
+    )
+    post_calls: Final[list[object]] = []
+
+    async def fake_post(*args: object, **kwargs: object) -> httpx.Response:
+        post_calls.append(kwargs.get("data"))
+        raise httpx.HTTPStatusError("422", request=req, response=err_resp)
+
+    async_client: Final = AsyncHTTPHandler()
+    setattr(async_client, "post", fake_post)
+
+    with pytest.raises(BaseLLMException):
+        await handler._make_common_async_call(
+            async_httpx_client=async_client,
+            provider_config=provider_config,
+            api_base="https://example.azure.ai/chat/completions",
+            headers={"Authorization": "AWS4-HMAC-SHA256 ..."},
+            data=request_body,
+            timeout=5.0,
+            litellm_params={"drop_params": True},
+            logging_obj=logging_obj,
+            signed_json_body=signed_bytes,
+        )
+
+    assert post_calls == [signed_bytes]
+    assert "recovered_provider_errors" not in logging_obj.model_call_details
+    assert "retried_request_body" not in logging_obj.model_call_details
+
+
 def test_base_responses_config_sign_request_is_noop_by_default():
     """Default responses sign_request must be a no-op: unchanged headers, no signed body.
 
