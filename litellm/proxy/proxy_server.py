@@ -1178,7 +1178,7 @@ from litellm.router import (
     LiteLLM_Params,
     ModelGroupInfo,
 )
-from litellm.router_api import ChangeSet, RoutingContext, deployment_id, router_init_args
+from litellm.router_api import ChangeSet, RouterRegistry, RoutingContext, deployment_id, router_init_args
 from litellm.router_strategy.tag_based_routing import (
     get_deployments_for_tag,
     get_tag_metadata_variable_name_from_kwargs,
@@ -19988,20 +19988,27 @@ async def model_group_info(
         (name, name) for name in listed_group_names if internal_to_public.get(name, name) not in verdict.hidden
     )
     blocked_names: Final = llm_router.health().fully_blocked_model_names()
-    requested_entries: Final = tuple(
-        entry
+    unpaused_names: Final = tuple(name for name, _ in kept_entries if name not in blocked_names)
+    listed_names: Final = frozenset(name for name, _ in kept_entries)
+    reaches_a_paused_group: Final = partial(
+        _reaches_a_paused_group, registry=llm_router.registry(), team_id=effective_team_id, blocked_names=blocked_names
+    )
+    describable_groups: Final = _describable_model_groups(
+        kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
+    )
+    reached_entries: Final = tuple(
+        _entry_for_the_group_its_calls_reach(
+            entry, caller_aliases, listed_names, describable_groups, unpaused_names, reaches_a_paused_group
+        )
         for entry in _listing_with_aliases_to_unpaused_models(
             kept_entries,
-            TeamModelNameTranslator.public_name_entries(
-                tuple(name for name, _ in kept_entries if name not in blocked_names), internal_to_public
-            ),
+            TeamModelNameTranslator.public_name_entries(unpaused_names, internal_to_public),
             caller_aliases,
-            _describable_model_groups(
-                kept_entries, blocked_names, user_api_key_dict, requested_team_id, verdict.kept_alias_targets
-            ),
+            describable_groups,
         )
         if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
     )
+    requested_entries: Final = tuple(entry for entry in reached_entries if entry is not None)
     lookup_ids: Final = tuple(dict.fromkeys(lookup_id for _, lookup_id in requested_entries))
     groups_by_lookup_id: Final = MappingProxyType(
         dict(
@@ -20030,15 +20037,37 @@ async def model_group_info(
 
 
 def _names_a_model_group_row_reads(model_group: str, aliases: CallerAliases, router_aliases: object) -> frozenset[str]:
-    return frozenset(
-        name
-        for name in (
-            model_group,
-            dispatched_model(model_group, aliases),
-            resolve_model_group_alias(router_aliases, model_group),
-        )
-        if name is not None
+    names: Final = frozenset((model_group, dispatched_model(model_group, aliases)))
+    router_targets: Final = (resolve_model_group_alias(router_aliases, name) for name in names)
+    return names | frozenset(target for target in router_targets if target is not None)
+
+
+def _entry_for_the_group_its_calls_reach(
+    entry: tuple[str, str],
+    aliases: CallerAliases,
+    listed_names: Container[str],
+    deployed: Container[str],
+    unpaused_names: Container[str],
+    reaches_a_paused_group: Callable[[str], bool],
+) -> tuple[str, str] | None:
+    name, _ = entry
+    target: Final = dispatched_model(name, aliases)
+    if target == name:
+        return (name, name)
+    if name in listed_names:
+        return (name, name) if name in deployed else entry
+    if reaches_a_paused_group(target):
+        return None
+    return (name, target) if target in unpaused_names else entry
+
+
+def _reaches_a_paused_group(
+    name: str, registry: RouterRegistry, team_id: str | None, blocked_names: Container[str]
+) -> bool:
+    reaches_a_team_model: Final = (
+        team_id is not None and registry.resolve(name, kind="team_model", team_id=team_id) is not None
     )
+    return not reaches_a_team_model and name in blocked_names
 
 
 def _listing_with_aliases_to_unpaused_models(
