@@ -171,6 +171,23 @@ def test_configured_endpoint_failure_lists_through_the_regional_host(rig: Rig, s
         assert {request.host for request in requests} == {CONFIGURED_CONTROL_PLANE_HOST, control_plane_host("us-east-1")}
 
 
+@pytest.mark.parametrize(
+    "endpoint",
+    (CONFIGURED_CONTROL_PLANE_HOST, f"https://{CONFIGURED_CONTROL_PLANE_HOST}:notaport"),
+    ids=("no-scheme", "invalid-port"),
+)
+def test_endpoint_that_is_not_an_absolute_http_url_lists_through_the_regional_host(rig: Rig, endpoint: str) -> None:
+    key, secret = credential()
+    marker: Final = stem()
+    catalog: Final = catalog_for(marker)
+    with rig.gateway.scenario() as scenario, rig.plane.answering(key, catalog.respond):
+        sigv4_deployment(
+            scenario, key, secret, "us-east-1", litellm_params={"aws_bedrock_control_plane_endpoint": endpoint}
+        )
+        assert discovered(rig.gateway, catalog, marker) == catalog.invocable_ids()
+        assert {request.host for request in mine(rig.plane, key)} == {control_plane_host("us-east-1")}
+
+
 def test_bearer_token_deployment_never_sends_the_token_to_the_configured_endpoint(rig: Rig) -> None:
     token: Final = f"bearer-{uuid.uuid4().hex}"
     marker: Final = stem()
