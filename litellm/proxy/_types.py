@@ -324,19 +324,6 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/fine_tuning/jobs",
         "/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
         "/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
-        # assistants-related routes
-        "/assistants",
-        "/v1/assistants",
-        "/v1/assistants/{assistant_id}",
-        "/assistants/{assistant_id}",
-        "/threads",
-        "/v1/threads",
-        "/threads/{thread_id}",
-        "/v1/threads/{thread_id}",
-        "/threads/{thread_id}/messages",
-        "/v1/threads/{thread_id}/messages",
-        "/threads/{thread_id}/runs",
-        "/v1/threads/{thread_id}/runs",
         # models
         *MODEL_LIST_ROUTES,
         # token counter

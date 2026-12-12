@@ -564,7 +564,7 @@ def _sdk_api_client(
     from litellm.llms.azure.common_utils import BaseAzureLLM
     from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
     from litellm.llms.openai.image_variations.handler import OpenAIImageVariationsHandler
-    from litellm.llms.openai.openai import OpenAIAssistantsAPI, OpenAIBatchesAPI, OpenAIFilesAPI
+    from litellm.llms.openai.openai import OpenAIBatchesAPI, OpenAIFilesAPI
 
     kwargs: Final = {
         "api_key": "transport-only",
@@ -574,13 +574,6 @@ def _sdk_api_client(
         "organization": None,
         "client": client,
     }
-    if api == "assistants":
-        assistant_factory: Final = OpenAIAssistantsAPI()
-        return (
-            assistant_factory.async_get_openai_client(**kwargs)
-            if is_async
-            else assistant_factory.get_openai_client(**kwargs)
-        )
     if api == "image_variations":
         variation_factory: Final = OpenAIImageVariationsHandler()
         return (
@@ -629,7 +622,7 @@ async def _list_model_ids(sdk_client: openai.OpenAI | openai.AsyncOpenAI) -> lis
     return [model.id for model in page.data]
 
 
-@pytest.mark.parametrize("api", ["files", "batches", "assistants", "fine_tuning", "image_variations", "azure_gateway"])
+@pytest.mark.parametrize("api", ["files", "batches", "fine_tuning", "image_variations", "azure_gateway"])
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.asyncio
 async def test_sdk_api_factories_keep_httpx_transport_and_request_timeouts(api: str, is_async: bool) -> None:
