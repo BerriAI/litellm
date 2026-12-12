@@ -2271,7 +2271,7 @@ def test_bedrock_mantle_gpt_oss_responses_overflow_event_maps_to_context_window_
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["hosted_vllm", "openai", "azure"])
-def test_vllm_gpt_oss_responses_overflow_maps_to_context_window_exceeded_on_any_provider(custom_llm_provider):
+def test_vllm_gpt_oss_responses_overflow_maps_to_context_window_exceeded_on_any_provider(custom_llm_provider: str):
     from litellm.responses.streaming_iterator import map_stream_error_to_exception
 
     mapped_exception: Final = map_stream_error_to_exception(
