@@ -22,13 +22,16 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi.encoders import jsonable_encoder
+from mcp.types import CallToolResult, TextContent
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 import litellm
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import Field, Patch
+from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot, ShadowEvalLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import (
@@ -54,15 +57,20 @@ from litellm.types.decisions import (
     OpenAIDecisionUsage,
 )
 from litellm.types.extraction import ExtractionAnswer, ExtractionResponse, ExtractionUsage
+from litellm.types.llms.openai import HttpxBinaryResponseContent, OpenAIFileObject, OutputTextDeltaEvent
+from litellm.types.rerank import RerankResponse
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
     ChatCompletionAudioResponse,
+    ImageResponse,
+    LiteLLMBatch,
     ModelResponse,
     ModelResponseStream,
     ResponsesAPIResponse,
     StandardLoggingPayload,
     TextCompletionResponse,
+    TranscriptionResponse,
 )
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -2284,6 +2292,181 @@ async def test_responses_api_reply_without_output_still_reaches_callbacks_when_m
         recorder.logged_standard_logging_payload["prompt_tokens"],
         recorder.logged_standard_logging_payload["completion_tokens"],
     ) == (15, 2)
+
+
+class _HookAndSuccessRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.results: tuple[tuple[str, object], ...] = ()
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        self.results = (*self.results, ("hook", result))
+        return kwargs, result
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.results = (*self.results, ("delivered", response_obj))
+
+    async def async_log_stream_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.results = (*self.results, ("delivered", response_obj))
+
+
+_LOGGED_AT: Final = datetime(2026, 1, 1)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "served", "stream"),
+    [
+        pytest.param(
+            "call_mcp_tool", CallToolResult(content=[TextContent(type="text", text=SECRET)]), False, id="mcp_tool"
+        ),
+        pytest.param(
+            "aimage_generation", ImageResponse(data=[{"url": SECRET, "revised_prompt": SECRET}]), False, id="image"
+        ),
+        pytest.param("atranscription", TranscriptionResponse(text=SECRET), False, id="transcription"),
+        pytest.param(
+            "aspeech", HttpxBinaryResponseContent(httpx.Response(200, content=SECRET.encode())), False, id="speech"
+        ),
+        pytest.param(
+            "arerank",
+            RerankResponse(id="rerank", results=[{"index": 0, "relevance_score": 0.9, "document": {"text": SECRET}}]),
+            False,
+            id="rerank",
+        ),
+        pytest.param(
+            "pass_through_endpoint", {"content": [{"type": "text", "text": SECRET}]}, False, id="passthrough_body"
+        ),
+        pytest.param(
+            "pass_through_endpoint", httpx.Response(200, json={"text": SECRET}), False, id="passthrough_response"
+        ),
+        pytest.param(
+            "aanthropic_messages",
+            {"type": "message", "role": "assistant", "content": [{"type": "text", "text": SECRET}]},
+            False,
+            id="anthropic_messages",
+        ),
+        pytest.param(
+            "acreate_batch",
+            LiteLLMBatch(
+                id="batch",
+                completion_window="24h",
+                created_at=1,
+                endpoint="/v1/chat/completions",
+                input_file_id=SECRET,
+                object="batch",
+                status="completed",
+            ),
+            False,
+            id="batch",
+        ),
+        pytest.param(
+            "acreate_file",
+            OpenAIFileObject(
+                id="file", bytes=1, created_at=1, filename=SECRET, object="file", purpose="batch", status="processed"
+            ),
+            False,
+            id="file",
+        ),
+        pytest.param(
+            "avector_store_search",
+            {"object": "vector_store.search_results.page", "data": [{"content": [{"type": "text", "text": SECRET}]}]},
+            False,
+            id="vector_store_search",
+        ),
+        pytest.param(
+            "aresponses",
+            OutputTextDeltaEvent(
+                type="response.output_text.delta", item_id="item", output_index=0, content_index=0, delta=SECRET
+            ),
+            True,
+            id="responses_stream_event",
+        ),
+        pytest.param("acompletion", {"delta": SECRET}, True, id="stream_chunk_dict"),
+    ],
+)
+async def test_an_opted_out_callback_gets_any_result_type_redacted_and_the_next_callback_gets_it_as_served(
+    call_type: str, served: object, stream: bool
+) -> None:
+    opted_out: Final = _HookAndSuccessRecorder(message_logging=False)
+    next_logger: Final = _HookAndSuccessRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        call_type=call_type,
+        start_time=_LOGGED_AT,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_async_success_callbacks=[opted_out, next_logger],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+
+    await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+    assert opted_out.results == (("hook", {"text": REDACTED_BY_LITELLM}), ("delivered", {"text": REDACTED_BY_LITELLM}))
+    assert next_logger.results == (("hook", served), ("delivered", served))
+
+
+class _OptedOutShadowEvalRecorder(ShadowEvalLogger):
+    message_logging = False
+
+    def __init__(self) -> None:
+        super().__init__(prisma_provider=lambda: None, jobs_cache=InMemoryCache())
+        self.delivered: tuple[object, ...] = ()
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: object,
+        end_time: object,
+        *,
+        guardrail_snapshot: GuardrailRequestSnapshot | None = None,
+    ) -> None:
+        self.delivered = (*self.delivered, response_obj)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+async def test_an_opted_out_shadow_eval_logger_gets_an_mcp_tool_result_redacted() -> None:
+    served: Final = CallToolResult(content=[TextContent(type="text", text=SECRET)])
+    shadow_logger: Final = _OptedOutShadowEvalRecorder()
+    next_logger: Final = _HookAndSuccessRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=_LOGGED_AT,
+        litellm_call_id="call_mcp_tool",
+        function_id="call_mcp_tool",
+        dynamic_async_success_callbacks=[shadow_logger, next_logger],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": "call_mcp_tool", "metadata": {}},
+        custom_llm_provider="openai",
+    )
+
+    await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+    assert shadow_logger.delivered == ({"text": REDACTED_BY_LITELLM},)
+    assert next_logger.results == (("hook", served), ("delivered", served))
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")

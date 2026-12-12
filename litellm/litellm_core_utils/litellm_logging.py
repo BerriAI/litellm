@@ -201,6 +201,7 @@ from litellm.litellm_core_utils.logging_utils import (
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    fully_redacted_response_obj_for_custom_logger,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
     recovered_provider_errors_for_logging,
@@ -5689,7 +5690,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if hook_kwargs is not self.model_call_details:
             _ = await callback.async_logging_hook(
                 kwargs=hook_kwargs,
-                result=redacted_response_obj_for_custom_logger(result, callback),
+                result=fully_redacted_response_obj_for_custom_logger(result, callback),
                 call_type=self.call_type,
             )
             return result
@@ -5773,7 +5774,7 @@ class Logging(LiteLLMLoggingBaseClass):
                         kwargs=model_call_details,
                         response_obj=model_call_details["async_complete_streaming_response"]
                         if self.stream
-                        else redacted_response_obj_for_custom_logger(result, callback),
+                        else fully_redacted_response_obj_for_custom_logger(result, callback),
                         start_time=start_time,
                         end_time=end_time,
                         guardrail_snapshot=self.shadow_eval_request_snapshot,
@@ -5789,14 +5790,14 @@ class Logging(LiteLLMLoggingBaseClass):
                     else:
                         await callback.async_log_stream_event(  # [TODO]: move this to being an async log stream event function
                             kwargs=model_call_details,
-                            response_obj=redacted_response_obj_for_custom_logger(result, callback),
+                            response_obj=fully_redacted_response_obj_for_custom_logger(result, callback),
                             start_time=start_time,
                             end_time=end_time,
                         )
                 else:
                     await callback.async_log_success_event(
                         kwargs=model_call_details,
-                        response_obj=redacted_response_obj_for_custom_logger(result, callback),
+                        response_obj=fully_redacted_response_obj_for_custom_logger(result, callback),
                         start_time=start_time,
                         end_time=end_time,
                     )

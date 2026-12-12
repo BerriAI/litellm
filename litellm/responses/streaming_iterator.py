@@ -2141,8 +2141,8 @@ def _logging_copy(event: object) -> object:
     """Hand logging callbacks a copy, so their usage rewrite (Responses shape to chat shape) and message
     redaction never reach the event the caller and the MCP auto-execute loop are iterating. The round trip
     through ``model_dump`` sidesteps the deepcopy pickle errors of #17192. When a provider payload fails
-    validation, the nested response is rebuilt by value the same way the terminal response was, so its
-    output items are never shared with the caller's event."""
+    validation, the nested response keeps its typed fields and gets its own output items, so none is shared
+    with the caller's event."""
     if not isinstance(event, BaseModel):
         return event
     try:
@@ -2161,7 +2161,9 @@ def _detached_copy(event: BaseModel) -> BaseModel:
 
 
 def _response_by_value(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
-    return responses_api_response_keeping_valid_fields(response.model_dump(warnings=False))
+    output: Final[object] = getattr(response, "output", None)
+    copied_output: Final[object] = copy.deepcopy(output)
+    return response.model_copy(update={"output": copied_output} if isinstance(output, list) else {})
 
 
 def _converts_to_chat_usage(usage: Mapping[str, object]) -> bool:

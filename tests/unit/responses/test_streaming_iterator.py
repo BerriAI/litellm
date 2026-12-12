@@ -1721,6 +1721,44 @@ def _openai_logging_obj(callbacks: tuple[CustomLogger, ...] | None = None) -> Li
     return logging_obj
 
 
+class _ResponseUsageRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.usages: tuple[object, ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.usages = (*self.usages, getattr(response_obj, "usage", None))
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_reply_without_output_reaches_callbacks_with_chat_shaped_usage():
+    recorder: Final = _ResponseUsageRecorder()
+    reply_without_output: Final = {
+        "id": "resp_no_output",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-4o-mini",
+        "usage": {"input_tokens": 11, "output_tokens": 17, "total_tokens": 28},
+    }
+
+    _ = [
+        event
+        async for event in _make_iterator(
+            sse_events=[_sse_event({"type": "response.completed", "response": reply_without_output})],
+            logging_obj=_openai_logging_obj((recorder,)),
+            config=OpenAIResponsesAPIConfig(),
+        )
+    ]
+    await _wait_until(lambda: len(recorder.usages) == 1)
+
+    usage: Final = recorder.usages[0]
+    assert isinstance(usage, Mapping)
+    assert (usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("total_tokens")) == (11, 17, 28)
+
+
 def _billed(payload: object) -> tuple[object, ...]:
     assert isinstance(payload, dict)
     return (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"], payload["response_cost"])

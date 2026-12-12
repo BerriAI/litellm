@@ -158,6 +158,10 @@ def redacted_response_obj_for_custom_logger(response_obj: object, custom_logger:
     return perform_redaction({}, response_obj)
 
 
+def fully_redacted_response_obj_for_custom_logger(response_obj: object, custom_logger: CustomLogger) -> object:
+    return perform_redaction({}, response_obj) if _opted_out_of_message_logging(custom_logger) else response_obj
+
+
 _ANSWER_RESPONSE_TYPES: Final = (DecisionsResponse, OpenAIDecisionResponse, ExtractionResponse)
 
 
