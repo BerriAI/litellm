@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from itertools import chain
 from typing import Final
 
 from litellm.proxy.control_plane.audit.log import AuditLog
@@ -40,17 +41,13 @@ class Fleet:
             if service.kind.label in kinds
         )
         gathered: Final = await asyncio.gather(*(service.drift(principal, dataplanes) for service in services))
-        misses: Final = tuple(miss for result in gathered for miss in result.missed)  # comprehension-ok: flatten
+        misses: Final = tuple(chain.from_iterable(result.missed for result in gathered))
         if misses and not any(result.reached for result in gathered):
             raise ControlPlaneException(service_unavailable(f"No dataplane answered: {describe_missed(misses)}"))
         missed: Final = {miss.dataplane.id: miss.reason for miss in misses}
+        reached: Final = chain.from_iterable(result.reached for result in gathered)
         return FleetDriftReport(
-            items=tuple(
-                item
-                for result in gathered
-                for reached in result.reached
-                for item in reached.value  # comprehension-ok: flatten
-            ),
+            items=tuple(chain.from_iterable(reply.value for reply in reached)),
             partial=bool(missed),
             unreachable=tuple(UnreachableDataplane(id=id_, reason=reason) for id_, reason in sorted(missed.items())),
         )
