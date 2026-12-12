@@ -26474,3 +26474,87 @@ async def test_bulk_update_team_keys_refuses_a_team_member_opting_keys_out_of_a_
     assert (len(response.successful_updates), len(response.failed_updates)) == (0, 1)
     assert "opted_out_global_guardrails" in response.failed_updates[0].failed_reason
     mock.update_data.assert_not_called()
+
+
+
+class TestAutomaticKeyAliasGeneration:
+    @pytest.mark.asyncio
+    async def test_appends_hashed_user_id_without_revalidating_generated_suffix(self, monkeypatch):
+        import hashlib
+        import re
+        from unittest.mock import AsyncMock
+
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
+        # The user's raw alias matches this pattern; the generated suffix intentionally does not.
+        monkeypatch.setattr(litellm, "key_alias_pattern", r"^[a-z]+$")
+        key_module._validate_key_alias_format("minimax")
+        enforce_unique = AsyncMock()
+        prisma_client = object()
+        monkeypatch.setattr(key_module, "_enforce_unique_key_alias", enforce_unique)
+
+        alias = await key_module._prepare_key_alias_for_generation(
+            key_alias="minimax",
+            user_id="user-123",
+            team_id=None,
+            actor_user_id="admin-user",
+            prisma_client=prisma_client,
+        )
+
+        expected_hash = hashlib.sha256(b"user-123").hexdigest()[:8]
+        assert alias is not None
+        assert re.fullmatch(rf"minimax-u{expected_hash}-[0-9a-f]{{6}}", alias)
+        enforce_unique.assert_awaited_once_with(key_alias=alias, prisma_client=prisma_client)
+
+    @pytest.mark.asyncio
+    async def test_retries_when_generated_alias_collides(self, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
+        conflict = key_module.KeyAliasConflictError(
+            message="duplicate",
+            type=key_module.ProxyErrorTypes.bad_request_error,
+            param="key_alias",
+            code=400,
+        )
+        enforce_unique = AsyncMock(side_effect=[conflict, None])
+        monkeypatch.setattr(key_module, "_enforce_unique_key_alias", enforce_unique)
+
+        alias = await key_module._prepare_key_alias_for_generation(
+            key_alias="minimax",
+            user_id="user-123",
+            team_id=None,
+            actor_user_id=None,
+            prisma_client=None,
+        )
+
+        assert alias is not None
+        assert enforce_unique.await_count == 2
+        first_alias = enforce_unique.await_args_list[0].kwargs["key_alias"]
+        second_alias = enforce_unique.await_args_list[1].kwargs["key_alias"]
+        assert first_alias != second_alias
+
+    @pytest.mark.asyncio
+    async def test_disabled_generation_preserves_alias_and_existing_uniqueness_check(self, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {})
+        enforce_unique = AsyncMock()
+        monkeypatch.setattr(key_module, "_enforce_unique_key_alias", enforce_unique)
+
+        alias = await key_module._prepare_key_alias_for_generation(
+            key_alias="minimax",
+            user_id="user-123",
+            team_id=None,
+            actor_user_id=None,
+            prisma_client=None,
+        )
+
+        assert alias == "minimax"
+        enforce_unique.assert_awaited_once_with(key_alias="minimax", prisma_client=None)
+

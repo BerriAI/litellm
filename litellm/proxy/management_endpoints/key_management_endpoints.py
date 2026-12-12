@@ -11,6 +11,7 @@ All /key management endpoints
 
 import asyncio
 import copy
+import hashlib
 import inspect
 import json
 import math
@@ -2155,8 +2156,11 @@ async def _common_key_generation_helper(
             )
 
     try:
-        await _enforce_unique_key_alias(
+        data_json["key_alias"] = await _prepare_key_alias_for_generation(
             key_alias=data_json.get("key_alias", None),
+            user_id=data_json.get("user_id"),
+            team_id=data_json.get("team_id"),
+            actor_user_id=user_api_key_dict.user_id,
             prisma_client=prisma_client,
         )
         response = await generate_key_helper_fn(
@@ -2168,7 +2172,7 @@ async def _common_key_generation_helper(
             actor=user_api_key_dict,
             key_writer=key_writer,
         )
-    except (KeyProjectBindingError, KeyPersistenceError, KeyAliasConflictError):
+    except (KeyProjectBindingError, KeyPersistenceError, ProxyException):
         if prisma_client is not None:
             if created_object_permission_id is not None:
                 await ObjectPermissionRepository(prisma_client).table.delete(
@@ -9544,6 +9548,64 @@ async def _enforce_unique_key_alias(
                 param="key_alias",
                 code=status.HTTP_400_BAD_REQUEST,
             )
+
+
+def _key_alias_generation_enabled() -> bool:
+    """Return whether automatic unique key alias generation is enabled."""
+    settings = litellm.key_alias_generation
+    return isinstance(settings, Mapping) and settings.get("enabled") is True
+
+
+async def _prepare_key_alias_for_generation(
+    key_alias: str | None,
+    user_id: str | None,
+    team_id: str | None,
+    actor_user_id: str | None,
+    prisma_client: PrismaClient | None,
+) -> str | None:
+    """Append a stable short owner identifier hash and random suffix.
+
+    The caller validates the original user-supplied alias with
+    _validate_key_alias_format before calling this helper. The generated
+    suffix is intentionally not passed through key_alias_pattern: that
+    setting validates user input, not server-generated naming components.
+    """
+    if key_alias is None:
+        return None
+
+    if not _key_alias_generation_enabled():
+        await _enforce_unique_key_alias(key_alias=key_alias, prisma_client=prisma_client)
+        return key_alias
+
+    # Prefer the key owner; fall back to the authenticated actor for keys
+    # without an explicit owner. Avoid placing the raw user identifier in the alias.
+    owner_id = user_id or actor_user_id or team_id or "system"
+    owner_hash = hashlib.sha256(owner_id.encode("utf-8")).hexdigest()[:8]
+
+    for _ in range(5):
+        candidate = f"{key_alias}-u{owner_hash}-{secrets.token_hex(3)}"
+        if len(candidate) > _KEY_ALIAS_MAX_LENGTH:
+            raise ProxyException(
+                message=(
+                    f"key_alias is too long to append the automatic owner suffix; "
+                    f"the generated alias must be at most {_KEY_ALIAS_MAX_LENGTH} characters"
+                ),
+                type=ProxyErrorTypes.bad_request_error,
+                param="key_alias",
+                code=400,
+            )
+        try:
+            await _enforce_unique_key_alias(key_alias=candidate, prisma_client=prisma_client)
+        except KeyAliasConflictError:
+            continue
+        return candidate
+
+    raise KeyAliasConflictError(
+        message="Unable to generate a unique key_alias after 5 attempts. Please try again.",
+        type=ProxyErrorTypes.bad_request_error,
+        param="key_alias",
+        code=status.HTTP_400_BAD_REQUEST,
+    )
 
 
 def require_model_max_budget_license(model_max_budget: object) -> None:
