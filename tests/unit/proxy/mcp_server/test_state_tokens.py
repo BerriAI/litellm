@@ -1,8 +1,14 @@
+import _hashlib
 import base64
+import hmac
+import json
+import os
 from typing import Final
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from litellm.proxy.common_utils.fips import enforce_fips_mode
 from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
 from litellm.proxy.mcp_server.state_tokens import StateTokenError, open_state, seal_state
 
@@ -88,3 +94,51 @@ def test_excessive_state_is_rejected() -> None:
 
 def test_empty_purpose_cannot_mint_state() -> None:
     assert seal_state("private", purpose="", expires_at=200, now=100) == Error(StateTokenError.INVALID)
+
+
+_FIPS_SALT_KEY: Final = "sk-" + bytes(range(32)).hex()
+_needs_shared_openssl: Final = pytest.mark.skipif(
+    not hasattr(_hashlib, "__file__"), reason="this Python links OpenSSL statically, out of ctypes reach"
+)
+
+
+def _sealed(token: str) -> bytes:
+    encoded: Final = token.removeprefix("mcp_state_v1.")
+    return base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+
+
+@_needs_shared_openssl
+@pytest.mark.usefixtures("fips_mode")
+def test_fips_mode_seals_state_under_a_kbkdf_key_for_its_purpose_with_a_nonce_from_openssl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    monkeypatch.setattr(os, "urandom", bytes)
+    value: Final = {"caller": "user-a", "upstream": {"cursor": "opaque+/=", "offset": 3}}
+    first: Final = seal_state(value, purpose="pagination", expires_at=200, now=100)
+    second: Final = seal_state(value, purpose="pagination", expires_at=200, now=100)
+    assert isinstance(first, Ok) and isinstance(second, Ok)
+    sealed: Final = _sealed(first.ok)
+    fixed_input: Final = (1).to_bytes(4, "big") + b"litellm:mcp:state:v1\x00pagination" + (256).to_bytes(4, "big")
+    key: Final = hmac.digest(_FIPS_SALT_KEY.encode(), fixed_input, "sha256")
+    assert json.loads(AESGCM(key).decrypt(sealed[:12], sealed[12:], None)) == {"expires_at": 200, "value": value}
+    assert sealed[:12] not in (bytes(12), _sealed(second.ok)[:12])
+    assert open_state(first.ok, purpose="pagination", now=150) == Ok(value)
+    assert open_state(first.ok, purpose="pagination-other", now=150) == Error(StateTokenError.INVALID)
+    assert open_state(first.ok, purpose="pagination", now=200) == Error(StateTokenError.EXPIRED)
+
+
+@_needs_shared_openssl
+def test_state_opens_only_under_the_fips_mode_setting_that_sealed_it(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    standard: Final = seal_state("private", purpose="pagination", expires_at=200, now=100)
+    request.getfixturevalue("fips_mode")
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    fips: Final = seal_state("private", purpose="pagination", expires_at=200, now=100)
+    assert isinstance(standard, Ok) and isinstance(fips, Ok)
+    assert open_state(standard.ok, purpose="pagination", now=100) == Error(StateTokenError.INVALID)
+    enforce_fips_mode({})
+    assert open_state(fips.ok, purpose="pagination", now=100) == Error(StateTokenError.INVALID)
+    assert open_state(standard.ok, purpose="pagination", now=100) == Ok("private")
