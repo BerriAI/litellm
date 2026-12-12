@@ -1392,10 +1392,15 @@ class BedrockPassthroughGuardrailHandler(BaseTranslation):
 
         if not _is_converse_endpoint(endpoint):
             passthrough_request: Final = _BODY_BY_REFERENCE.validate_python(data)
-            from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
+            from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
+                BedrockGuardrail,
+                overrides_bedrock_call,
+            )
 
             anthropic_body: Final = _anthropic_invoke_body(
-                passthrough_request, scanned_attachments=isinstance(guardrail_to_apply, BedrockGuardrail)
+                passthrough_request,
+                scanned_attachments=isinstance(guardrail_to_apply, BedrockGuardrail)
+                and not overrides_bedrock_call(guardrail_to_apply),
             )
             if anthropic_body is not None:
                 await AnthropicMessagesHandler().process_input_messages(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
