@@ -1163,7 +1163,7 @@ class TestPanwAirsSessionTracking:
         )
 
         call_args = mock_panw_client.client.post.call_args
-        payload = call_args.kwargs["json"]
+        payload = json.loads(call_args.kwargs["content"])
         # tr_id is always call_id, never overridden by trace_id
         assert payload["tr_id"] == call_id
         # trace_id still forwarded in AIRS metadata for session correlation
@@ -1190,7 +1190,7 @@ class TestPanwAirsSessionTracking:
 
         # Verify tr_id falls back to call_id
         call_args = mock_panw_client.client.post.call_args
-        payload = call_args.kwargs["json"]
+        payload = json.loads(call_args.kwargs["content"])
         assert payload["tr_id"] == call_id
 
     @pytest.mark.asyncio
@@ -1308,7 +1308,7 @@ class TestPanwAirsSessionTracking:
             },
             call_id=call_id,
         )
-        prompt_payload = mock_panw_client.client.post.call_args.kwargs["json"]
+        prompt_payload = json.loads(mock_panw_client.client.post.call_args.kwargs["content"])
         prompt_tr_id = prompt_payload["tr_id"]
 
         # Response scan (no explicit override)
@@ -1321,7 +1321,7 @@ class TestPanwAirsSessionTracking:
             },
             call_id=call_id,
         )
-        response_payload = mock_panw_client.client.post.call_args.kwargs["json"]
+        response_payload = json.loads(mock_panw_client.client.post.call_args.kwargs["content"])
         response_tr_id = response_payload["tr_id"]
 
         # Both should use call_id as tr_id (default, no override)
@@ -1563,64 +1563,111 @@ class TestPanwAirsAppUserMetadata:
                     call_id="test-call-id",
                 )
                 call_kwargs = mock_async_client.client.post.call_args.kwargs
-                payload = call_kwargs["json"]
+                payload = json.loads(call_kwargs["content"])
                 assert payload["metadata"]["app_user"] == expected_app_user, f"Failed: {description}"
 
 
-class TestPanwAirsAppUserLength:
-    AIRS_APP_USER_MAX_BYTES: Final = 100
-    LONG_USER: Final = "user-" + "0123456789" * 15
+class TestPanwAirsIdLength:
+    AIRS_ID_MAX_BYTES: Final = 100
+    LONG_ID: Final = "user-" + "0123456789" * 15
 
     @classmethod
     def _airs(cls, request: httpx.Request) -> httpx.Response:
-        """AIRS answers 400 above 100 UTF-8 bytes of app_user (its OpenAPI spec has no maxLength)."""
-        app_user: Final = json.loads(request.content)["metadata"]["app_user"]
-        if isinstance(app_user, str) and len(app_user.encode("utf-8")) > cls.AIRS_APP_USER_MAX_BYTES:
+        """AIRS answers 400 above 100 UTF-8 bytes of app_user or tr_id (its OpenAPI spec has no maxLength)."""
+        scan_request: Final = json.loads(request.content)
+        app_user: Final = scan_request["metadata"]["app_user"]
+        if isinstance(app_user, str) and len(app_user.encode("utf-8")) > cls.AIRS_ID_MAX_BYTES:
             return httpx.Response(400, json={"error": {"message": '"app user name too long"\n'}})
+        if len(scan_request.get("tr_id", "").encode("utf-8")) > cls.AIRS_ID_MAX_BYTES:
+            return httpx.Response(400, json={"error": {"message": '"transactionID exceeds maximum length"\n'}})
         return httpx.Response(200, json={"action": "allow", "category": "benign", "scan_id": "s1"})
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("request_fields", "expected_app_user"),
-        [
-            ({"user": LONG_USER}, LONG_USER[:AIRS_APP_USER_MAX_BYTES]),
-            ({"metadata": {"app_user": LONG_USER}}, LONG_USER[:AIRS_APP_USER_MAX_BYTES]),
-            ({"user": LONG_USER[:AIRS_APP_USER_MAX_BYTES]}, LONG_USER[:AIRS_APP_USER_MAX_BYTES]),
-            ({"user": "alice@example.com"}, "alice@example.com"),
-            ({"metadata": {"app_user": 12345}}, 12345),
-            ({"user": "é" * 51}, "é" * 50),
-            ({"user": "a" + "\U0001f600" * 25}, "a" + "\U0001f600" * 24),
-            ({"user": "a" + "é" * 50}, "a" + "é" * 49),
-        ],
-        ids=[
-            "long_user",
-            "long_metadata_app_user",
-            "user_at_the_limit",
-            "short_user",
-            "non_string_app_user",
-            "accented_user_over_100_bytes",
-            "cut_inside_a_four_byte_character",
-            "cut_before_a_character_that_does_not_fit",
-        ],
-    )
-    async def test_pre_call_scan_sends_app_user_cut_to_the_length_airs_accepts(
-        self, monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], expected_app_user: object
-    ) -> None:
+    async def _pre_call(
+        self, monkeypatch: pytest.MonkeyPatch, data: dict[str, object]
+    ) -> tuple[Mapping[str, object], tuple[Mapping[str, object], ...]]:
         transport: Final = MagicMock(side_effect=self._airs)
         http_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(transport))
         monkeypatch.setattr(litellm, "callbacks", [make_handler(event_hook="pre_call", http_client=http_client)])
         try:
             forwarded: Final[Mapping[str, object]] = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
-                user_api_key_dict=UserAPIKeyAuth(),
-                data={**_simple_data(litellm_call_id="call-app-user", metadata={}), **request_fields},
-                call_type="acompletion",
+                user_api_key_dict=UserAPIKeyAuth(), data=data, call_type="acompletion"
             )
         finally:
             await http_client.client.aclose()
+        return forwarded, tuple(json.loads(call.args[0].content) for call in transport.call_args_list)
 
-        sent: Final = [json.loads(call.args[0].content)["metadata"]["app_user"] for call in transport.call_args_list]
-        assert sent == [expected_app_user]
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("request_fields", "expected_app_user"),
+        [
+            ({"user": LONG_ID[:AIRS_ID_MAX_BYTES]}, LONG_ID[:AIRS_ID_MAX_BYTES]),
+            ({"user": "é" * 50}, "é" * 50),
+            ({"user": "alice@example.com"}, "alice@example.com"),
+            ({"metadata": {"app_user": 12345}}, "12345"),
+            ({"metadata": {"app_user": float("inf")}}, "inf"),
+        ],
+        ids=["user_at_the_limit", "accented_user_at_the_limit", "short_user", "non_string_app_user", "non_finite_app_user"],
+    )
+    async def test_pre_call_scan_sends_app_user_airs_accepts_as_text(
+        self, monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], expected_app_user: str
+    ) -> None:
+        forwarded, scans = await self._pre_call(
+            monkeypatch, {**_simple_data(litellm_call_id="call-app-user", metadata={}), **request_fields}
+        )
+
+        assert [scan["metadata"]["app_user"] for scan in scans] == [expected_app_user]
         assert forwarded.get("user") == request_fields.get("user")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "long_id",
+        [LONG_ID, "é" * 51, "a" + "\U0001f600" * 25, "a" + "é" * 50],
+        ids=["ascii", "accented", "cut_inside_a_four_byte_character", "cut_before_a_character_that_does_not_fit"],
+    )
+    @pytest.mark.parametrize("field", ["user", "metadata_app_user", "call_id"])
+    async def test_pre_call_scan_sends_long_ids_as_distinct_values_airs_accepts(
+        self, monkeypatch: pytest.MonkeyPatch, field: str, long_id: str
+    ) -> None:
+        originals: Final = (f"{long_id}-alice", f"{long_id}-bob")
+        sent: Final[list[str]] = []
+        for original in originals:
+            data: Final = {
+                "user": _simple_data(litellm_call_id="call-app-user", metadata={}, user=original),
+                "metadata_app_user": _simple_data(litellm_call_id="call-app-user", metadata={"app_user": original}),
+                "call_id": _simple_data(litellm_call_id=original, metadata={}),
+            }[field]
+            forwarded, (scan,) = await self._pre_call(monkeypatch, data)
+            sent.append(scan["tr_id"] if field == "call_id" else scan["metadata"]["app_user"])
+            assert forwarded.get("user") == (original if field == "user" else None)
+
+        assert len(set(sent)) == len(originals)
+        for original, value in zip(originals, sent):
+            assert len(value.encode("utf-8")) <= self.AIRS_ID_MAX_BYTES
+            assert original.startswith(value[: len(long_id) // 2])
+
+    @pytest.mark.asyncio
+    async def test_pre_call_scan_blocks_metadata_airs_cannot_receive_even_when_failing_open(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        transport: Final = MagicMock(side_effect=self._airs)
+        http_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(transport))
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [make_handler(event_hook="pre_call", http_client=http_client, fallback_on_error="allow")],
+        )
+        try:
+            with pytest.raises(HTTPException) as exc_info:
+                await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    data=_simple_data(litellm_call_id="call-unsendable", metadata={"user_ip": float("inf")}),
+                    call_type="acompletion",
+                )
+        finally:
+            await http_client.client.aclose()
+
+        assert transport.call_count == 0
+        assert exc_info.value.detail["error"]["category"] == "invalid_scan_request"
 
 
 class TestPanwAirsDeduplicationMissingCallId:
@@ -2264,9 +2311,7 @@ class TestPanwAirsToolEventIsResponseFix:
                 tool_event=tool_event,
             )
 
-            sent_payload = mock_client.client.post.call_args.kwargs.get("json") or mock_client.client.post.call_args[
-                1
-            ].get("json")
+            sent_payload = json.loads(mock_client.client.post.call_args.kwargs["content"])
             assert "is_response" not in sent_payload["metadata"]
             assert sent_payload["contents"] == [{"tool_event": tool_event}]
 
@@ -2299,9 +2344,7 @@ class TestPanwAirsToolEventIsResponseFix:
                 tool_event=None,
             )
 
-            sent_payload = mock_client.client.post.call_args.kwargs.get("json") or mock_client.client.post.call_args[
-                1
-            ].get("json")
+            sent_payload = json.loads(mock_client.client.post.call_args.kwargs["content"])
             assert sent_payload["metadata"]["is_response"] is True
             assert sent_payload["contents"] == [{"response": "Hello world"}]
 
@@ -2733,7 +2776,7 @@ class TestPanwAirsToolEventPayload:
             tool_event=tool_event,
         )
 
-        payload = mock_panw_client.client.post.call_args.kwargs["json"]
+        payload = json.loads(mock_panw_client.client.post.call_args.kwargs["content"])
         assert payload["contents"] == [{"tool_event": tool_event}]
 
     @pytest.mark.asyncio
@@ -2746,7 +2789,7 @@ class TestPanwAirsToolEventPayload:
             metadata={"user": "test", "model": "gpt-4"},
             call_id="test-call-id",
         )
-        payload = mock_panw_client.client.post.call_args.kwargs["json"]
+        payload = json.loads(mock_panw_client.client.post.call_args.kwargs["content"])
         assert payload["contents"] == [{"prompt": "Hello"}]
 
         # Response (is_response=True)
@@ -2756,7 +2799,7 @@ class TestPanwAirsToolEventPayload:
             metadata={"user": "test", "model": "gpt-4"},
             call_id="test-call-id",
         )
-        payload = mock_panw_client.client.post.call_args.kwargs["json"]
+        payload = json.loads(mock_panw_client.client.post.call_args.kwargs["content"])
         assert payload["contents"] == [{"response": "World"}]
 
     @pytest.mark.asyncio
@@ -3908,7 +3951,7 @@ class TestPanwAirsTrIdOverride:
             call_id=call_id,
         )
 
-        payload = mock_panw_client.client.post.call_args.kwargs["json"]
+        payload = json.loads(mock_panw_client.client.post.call_args.kwargs["content"])
         assert payload["tr_id"] == call_id
         assert payload["metadata"]["litellm_trace_id"] == header_trace
 
@@ -3945,7 +3988,7 @@ class TestPanwAirsTrIdOverride:
             call_id=call_id,
         )
 
-        payload = mock_panw_client.client.post.call_args.kwargs["json"]
+        payload = json.loads(mock_panw_client.client.post.call_args.kwargs["content"])
         assert payload["tr_id"] == call_id
         # trace_id still forwarded in AIRS metadata for correlation
         assert payload["metadata"]["litellm_trace_id"] == trace_id
@@ -3984,7 +4027,7 @@ class TestPanwAirsTrIdOverride:
             call_id=call_id,
         )
 
-        payload = mock_panw_client.client.post.call_args.kwargs["json"]
+        payload = json.loads(mock_panw_client.client.post.call_args.kwargs["content"])
         assert payload["tr_id"] == call_id
         # litellm_trace_id still forwarded for correlation
         assert payload["metadata"]["litellm_trace_id"] == top_level_trace
@@ -5471,7 +5514,7 @@ class TestPanwAirsMcpToolCallWithoutCallId:
 
             # Verify the payload sent to AIRS has no tr_id
             call_args = mock_async_client.client.post.call_args
-            sent_payload = call_args.kwargs.get("json") or call_args[1].get("json")
+            sent_payload = json.loads(call_args.kwargs["content"])
             assert "tr_id" not in sent_payload
             assert sent_payload["contents"] == [{"tool_event": mcp_tool_event}]
 

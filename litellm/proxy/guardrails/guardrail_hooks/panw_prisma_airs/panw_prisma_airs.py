@@ -6,6 +6,7 @@ Provides real-time threat detection, DLP, URL filtering, content masking, and po
 """
 
 import functools
+import hashlib
 import itertools
 import json
 import os
@@ -154,15 +155,19 @@ _RESPONSES_INPUT: Final[TypeAdapter[_ResponsesInput]] = TypeAdapter(_ResponsesIn
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)
 _DECODED_JSON: Final = TypeAdapter(object)
 _NO_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
-# AIRS answers HTTP 400 "app user name too long" above this many UTF-8 bytes, though its OpenAPI spec sets no maxLength.
-_AIRS_APP_USER_MAX_BYTES: Final = 100
+# AIRS answers HTTP 400 above this many UTF-8 bytes of app_user ("app user name too long") or tr_id
+# ("transactionID exceeds maximum length"), though its OpenAPI spec sets no maxLength.
+_AIRS_ID_MAX_BYTES: Final = 100
+_AIRS_ID_DIGEST_CHARS: Final = 16
 
 
-def _within_airs_app_user_limit(app_user: str) -> str:
-    encoded: Final = app_user.encode("utf-8", "replace")
-    if len(encoded) <= _AIRS_APP_USER_MAX_BYTES:
-        return app_user
-    return encoded[:_AIRS_APP_USER_MAX_BYTES].decode("utf-8", "ignore")
+def _within_airs_id_limit(value: str) -> str:
+    encoded: Final = value.encode("utf-8", "replace")
+    if len(encoded) <= _AIRS_ID_MAX_BYTES:
+        return value
+    digest: Final = hashlib.sha256(encoded).hexdigest()[:_AIRS_ID_DIGEST_CHARS]
+    prefix: Final = encoded[: _AIRS_ID_MAX_BYTES - _AIRS_ID_DIGEST_CHARS - 1].decode("utf-8", "ignore")
+    return f"{prefix}-{digest}"
 
 
 class _AirsToolEvent(TypedDict):
@@ -445,7 +450,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
             (metadata.get("app_user") or metadata.get("user") or "litellm_user") if metadata else "litellm_user"
         )
         panw_metadata: Final[dict[str, object]] = {
-            "app_user": _within_airs_app_user_limit(app_user) if isinstance(app_user, str) else app_user,
+            "app_user": _within_airs_id_limit(str(app_user)),
             "ai_model": metadata.get("model", "unknown") if metadata else "unknown",
             "app_name": app_name_value,
             "source": "litellm_builtin_guardrail",
@@ -474,7 +479,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         }
         # Use per-request litellm_call_id as AIRS tr_id; keep litellm_trace_id in metadata.
         if call_id:
-            payload["tr_id"] = call_id
+            payload["tr_id"] = _within_airs_id_limit(str(call_id))
 
         # Build ai_profile object per PANW API schema
         # Priority: per-request profile_id > per-request profile_name > config profile_name
@@ -509,6 +514,14 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         }
 
         try:
+            request_body: Final = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+        except (TypeError, ValueError) as e:
+            verbose_proxy_logger.error("PANW Prisma AIRS: Scan request cannot be encoded as JSON: %s", e)
+            return {"action": "block", "category": "invalid_scan_request", "_always_block": True}
+
+        try:
             # Use LiteLLM's async HTTP client
             async_client: Final = self.http_client or get_async_httpx_client(
                 llm_provider=httpxSpecialProvider.GuardrailCallback
@@ -518,7 +531,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
             response: Final = await async_client.client.post(
                 f"{self.api_base}/v1/scan/sync/request",
                 headers=headers,
-                json=payload,
+                content=request_body,
                 timeout=self.timeout,
                 follow_redirects=False,  # Prevent redirect attacks
             )
