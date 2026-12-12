@@ -32,6 +32,7 @@ from PIL import Image
 
 from litellm import get_model_info, token_counter
 from litellm.caching.caching import DualCache
+from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.token_counter import UnsupportedContentTypeError, estimate_image_tokens
 from litellm.proxy._types import UserAPIKeyAuth
@@ -2432,17 +2433,17 @@ def test_text_only_embedding_model_counts_data_uri_as_text(
 
 
 def _project_limited_embedding_call(
-    limit_field: str, backends: tuple[str, ...], kind: str = "image"
+    limit_field: str, backends: tuple[str, ...], kind: str = "image", limit: int = 75_000
 ) -> tuple[RateLimitHandler, DualCache, UserAPIKeyAuth, dict[str, object]]:
     cache: Final = DualCache()
     handler: Final = RateLimitHandler(
         internal_usage_cache=InternalUsageCache(cache), media_model_resolver=lambda _model, _team_id: backends
     )
-    scope: Final = f"{limit_field}-{kind}-{'-'.join(backends)}"
+    scope: Final = f"{limit_field}-{kind}-{limit}-{'-'.join(backends)}"
     auth: Final = UserAPIKeyAuth(
         api_key=hash_token(f"sk-embedding-backends-{scope}"),
         project_id=f"proj-embedding-backends-{scope}",
-        project_metadata={limit_field: {"team-embedder": 75_000}},
+        project_metadata={limit_field: {"team-embedder": limit}},
     )
     return handler, cache, auth, {"model": "team-embedder", "input": _embedding_uri(kind)}
 
@@ -2507,11 +2508,12 @@ async def test_project_token_limit_admits_image_embedding_through_an_alias_of_an
     ids=["marengo_2_7", "marengo_3"],
 )
 @pytest.mark.parametrize("input_type_field", ["input_type", "inputType"])
+@pytest.mark.parametrize("encoding", ["data_uri", "raw_base64"])
 async def test_project_token_limit_admits_an_image_marengo_is_asked_to_read_as_an_image(
-    limit_field: str, backend: str, input_type_field: str
+    limit_field: str, backend: str, input_type_field: str, encoding: str
 ) -> None:
     handler, cache, auth, request = _project_limited_embedding_call(limit_field, (backend,))
-    image_request: Final = {**request, input_type_field: "image"}
+    image_request: Final = {**request, "input": _encoded_image(encoding), input_type_field: "image"}
 
     await handler.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=image_request, call_type="aembedding")
     with pytest.raises(HTTPException) as error:
@@ -2522,6 +2524,115 @@ async def test_project_token_limit_admits_an_image_marengo_is_asked_to_read_as_a
             call_type="aembedding",
         )
     assert error.value.status_code == 429
+
+
+def _encoded_image(encoding: str) -> str:
+    uri: Final = _embedding_uri("image")
+    return uri if encoding == "data_uri" else uri.split(",", 1)[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
+@pytest.mark.parametrize("backend", [_EMBEDDING_MODEL, "unregistered-embedder"])
+async def test_project_token_limit_counts_raw_base64_as_text_on_a_backend_that_reads_it_as_text(
+    limit_field: str, backend: str
+) -> None:
+    handler, cache, auth, request = _project_limited_embedding_call(limit_field, (backend,))
+
+    with pytest.raises(HTTPException) as error:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth,
+            cache=cache,
+            data={**request, "input": _encoded_image("raw_base64"), "input_type": "image"},
+            call_type="aembedding",
+        )
+    assert error.value.status_code == 429
+
+
+async def _assert_reserved_as_media(
+    limit_field: str, backends: tuple[str, ...], fields: dict[str, object], minimum: int
+) -> None:
+    handler, cache, auth, request = _project_limited_embedding_call(limit_field, backends)
+    await handler.async_pre_call_hook(
+        user_api_key_dict=auth, cache=cache, data={**request, **fields}, call_type="aembedding"
+    )
+    below_media_handler, below_media_cache, below_media_auth, _ = _project_limited_embedding_call(
+        limit_field, backends, limit=minimum - 1
+    )
+    with pytest.raises(HTTPException) as error:
+        await below_media_handler.async_pre_call_hook(
+            user_api_key_dict=below_media_auth,
+            cache=below_media_cache,
+            data={**request, **fields},
+            call_type="aembedding",
+        )
+    assert error.value.status_code == 429
+
+
+def _voyage_content(shape: str) -> object:
+    image: Final = _embedding_uri("image")
+    return {
+        "image_url": [{"content": [{"type": "image_url", "image_url": image}]}],
+        "image_url_object": [{"content": [{"type": "image_url", "image_url": {"url": image}}]}],
+        "image_url_remote": {"content": [{"type": "image_url", "image_url": "https://example.com/photo.png"}]},
+        "image_base64": [{"content": [{"type": "image_base64", "image_base64": image}]}],
+        "text_and_image": [
+            {"content": [{"type": "text", "text": _EMBEDDING_CAPTION}, {"type": "image_base64", "image_base64": image}]}
+        ],
+        "video_base64": [{"content": [{"type": "video_base64", "video_base64": _embedding_file_uri("video")}]}],
+    }[shape]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
+@pytest.mark.parametrize(
+    "shape",
+    ["image_url", "image_url_object", "image_url_remote", "image_base64", "text_and_image", "video_base64"],
+)
+async def test_project_token_limit_reserves_a_voyage_content_part_as_media(limit_field: str, shape: str) -> None:
+    await _assert_reserved_as_media(
+        limit_field,
+        ("voyage/voyage-multimodal-3.5",),
+        {"input": _voyage_content(shape)},
+        minimum=DEFAULT_IMAGE_TOKEN_COUNT,
+    )
+
+
+@pytest.mark.asyncio
+async def test_project_token_limit_counts_a_voyage_content_image_as_text_on_a_backend_that_reads_it_as_text() -> None:
+    handler, cache, auth, request = _project_limited_embedding_call("model_tpm_limit", (_EMBEDDING_MODEL,))
+
+    with pytest.raises(HTTPException) as error:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth,
+            cache=cache,
+            data={**request, "input": _voyage_content("image_base64")},
+            call_type="aembedding",
+        )
+    assert error.value.status_code == 429
+
+
+def _marengo_media_fields(input_kind: str, image: str) -> dict[str, object]:
+    return (
+        {"input_type": "text_image", "media_source": image}
+        if input_kind == "text_image"
+        else {"inputType": "multi_input", "media_sources": {"front": image, "back": image}}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
+@pytest.mark.parametrize("encoding", ["data_uri", "raw_base64"])
+@pytest.mark.parametrize(("input_kind", "image_count"), [("text_image", 1), ("multi_input", 2)])
+async def test_project_token_limit_reserves_marengo_3_media_sources_as_images(
+    limit_field: str, encoding: str, input_kind: str, image_count: int
+) -> None:
+    await _assert_reserved_as_media(
+        limit_field,
+        ("bedrock/twelvelabs.marengo-embed-3-0-v1:0",),
+        {"input": _EMBEDDING_CAPTION, **_marengo_media_fields(input_kind, _encoded_image(encoding))},
+        minimum=DEFAULT_IMAGE_TOKEN_COUNT * image_count,
+    )
 
 
 def _malformed_embedding_uri(shape: str) -> str:

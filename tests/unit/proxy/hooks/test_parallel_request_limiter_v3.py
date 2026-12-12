@@ -17,7 +17,7 @@ from fastapi import HTTPException
 import litellm
 from litellm import Router
 from litellm.caching.caching import DualCache
-from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
+from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT, INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
@@ -1583,7 +1583,7 @@ async def test_embedding_served_after_a_failed_attempt_still_charges_its_tpm_est
         {"input": [_MP4_DATA_URI]},
         {"input": [{"image": {"bytesBase64Encoded": _JPEG_DATA_URI.split(",", 1)[1]}}]},
         {"input": [{"audio": {"bytesBase64Encoded": "A" * 4096}}]},
-        {"input": _JPEG_DATA_URI.split(",", 1)[1], "input_type": "image"},
+        {"input": _MP4_DATA_URI.split(",", 1)[1], "input_type": "video"},
         {"input": ["s3://bucket/clip.mp4"], "inputType": "video"},
     ],
 )
@@ -1599,6 +1599,30 @@ async def test_embedding_media_no_deployment_prices_refunds_its_tpm_reservation_
     )
 
     assert counted == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        {"input": _JPEG_DATA_URI.split(",", 1)[1], "input_type": "image"},
+        {"input": "a photo of scones", "input_type": "text_image", "media_source": _JPEG_DATA_URI.split(",", 1)[1]},
+        {"input": "a photo of scones", "inputType": "multi_input", "media_sources": {"front": _JPEG_DATA_URI}},
+    ],
+)
+async def test_embedding_image_marengo_reads_as_an_image_keeps_its_tpm_reservation_when_reported_as_zero_tokens(
+    monkeypatch: pytest.MonkeyPatch, request_fields: dict[str, object]
+) -> None:
+    reserved, counted = await _settle_tpm_for_call(
+        monkeypatch,
+        call_type="aembedding",
+        data={"model": "titan-embed-image", **request_fields},
+        usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+        media_models=("bedrock/async_invoke/us.twelvelabs.marengo-embed-3-0-v1:0",),
+    )
+
+    assert reserved >= DEFAULT_IMAGE_TOKEN_COUNT
+    assert counted == reserved
 
 
 @pytest.mark.asyncio

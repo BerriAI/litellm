@@ -63,6 +63,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
+    embedding_input_with_media_sources,
     instruction_text,
     split_media_for_tpm,
 )
@@ -2395,7 +2396,7 @@ def estimate_precise_input_tokens(
         return pretokenized_input_tokens
     embedding_text, embedding_media_tokens = (
         split_embedding_input_tokens(
-            raw_embedding_input,
+            embedding_input_with_media_sources(request, _embedding_input_type(request)),
             lambda: limiter.media_model_resolver(model or "", team_id),
             model,
             _embedding_input_type(request),
@@ -3005,7 +3006,7 @@ def estimate_tokens_and_unpriced_media(
     )
     embedding_text, embedding_media_tokens, unpriced_media = (
         count_embedding_input_tokens(
-            original_input,
+            embedding_input_with_media_sources(estimable_data, _embedding_input_type(estimable_data)),
             lambda: _media_models(media_model_resolver, fallback_model or "", team_id),
             fallback_model,
             _embedding_input_type(estimable_data),
