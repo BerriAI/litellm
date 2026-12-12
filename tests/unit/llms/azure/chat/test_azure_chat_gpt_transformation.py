@@ -1092,3 +1092,24 @@ def test_azure_sends_an_assistant_turn_with_an_answer_or_tool_call_as_written(
     config: AzureOpenAIConfig, assistant_message: dict[str, object]
 ) -> None:
     assert _azure_assistant_message_sent_for(config, assistant_message) == assistant_message
+
+
+def test_a_resent_bridge_reply_reaches_azure_chat_without_the_bridge_only_notes() -> None:
+    reply: Final = {
+        "role": "assistant",
+        "content": "Paris.",
+        "provider_specific_fields": {
+            "openai_responses_replay": {"items": []},
+            "openai_responses_configuration": {"version": 1, "base": {}},
+        },
+    }
+
+    request: Final = AzureOpenAIConfig().transform_request(
+        model="gpt-6.1-sol",
+        messages=[{"role": "user", "content": "Capital of France?"}, reply, {"role": "user", "content": "And Spain?"}],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["messages"][1] == {"role": "assistant", "content": "Paris."}
