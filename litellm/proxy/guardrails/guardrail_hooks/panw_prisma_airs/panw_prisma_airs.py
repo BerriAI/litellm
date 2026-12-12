@@ -261,7 +261,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         self.api_base = (
             api_base or os.getenv("PANW_PRISMA_AIRS_API_BASE") or "https://service.api.aisecurity.paloaltonetworks.com"
         )
-        self.profile_name = profile_name
+        self.profile_name = profile_name or os.getenv("PANW_PRISMA_AIRS_PROFILE_NAME")
 
         # Handle app_name: Default to "LiteLLM", or prefix user's app_name with "LiteLLM-"
         if app_name:
