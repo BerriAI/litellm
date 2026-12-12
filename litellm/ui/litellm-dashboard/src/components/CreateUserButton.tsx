@@ -20,6 +20,7 @@ import { useTranslation } from "react-i18next";
 import TeamDropdown from "./common_components/team_dropdown";
 import { getModelDisplayName } from "./key_team_helpers/fetch_available_models_team_key";
 import { BudgetWindowEntry, BudgetWindowsEditor } from "./key_team_helpers/BudgetWindowsEditor";
+import { hasIncompleteBudgetLimits } from "./key_team_helpers/budgetLimitsPayload";
 import { ModelMaxBudget, ModelMaxBudgetField } from "./key_team_helpers/ModelMaxBudgetEditor";
 import { toast } from "@/lib/toast";
 import {
@@ -188,13 +189,24 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
     form.reset(defaultValues);
   };
 
-  const handleCreate = async (formValues: CreateUserFormValues) => {
+  const validateCreateInputs = (formValues: CreateUserFormValues): boolean => {
     if (formValues.supply_user_id && !formValues.user_id?.trim()) {
       form.setError("user_id", { message: t("users.createUser.fields.userIdRequired") }, { shouldFocus: true });
-      return;
+      return false;
     }
     if (formValues.supply_user_id && formValues.user_id?.includes("\u0000")) {
       form.setError("user_id", { message: t("users.createUser.fields.userIdContainsNul") }, { shouldFocus: true });
+      return false;
+    }
+    if (hasIncompleteBudgetLimits(budgetLimits)) {
+      toast.fromError(t("keyTeamHelpers.budgetWindowsEditor.incompleteError"));
+      return false;
+    }
+    return true;
+  };
+
+  const handleCreate = async (formValues: CreateUserFormValues) => {
+    if (!validateCreateInputs(formValues)) {
       return;
     }
     try {

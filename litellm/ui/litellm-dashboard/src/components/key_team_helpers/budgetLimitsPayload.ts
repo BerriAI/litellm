@@ -40,6 +40,9 @@ const windowSignature = (
     .join("|");
 
 export const budgetLimitsCreate = (edited: readonly BudgetWindowEntry[]): BudgetLimitPayloadEntry[] | undefined => {
+  if (hasIncompleteBudgetLimits(edited)) {
+    return undefined;
+  }
   const valid = validBudgetLimits(edited);
   return valid.length > 0 ? valid : undefined;
 };

@@ -35,6 +35,12 @@ describe("budgetLimitsPayload", () => {
   it("budgetLimitsCreate omits empty or incomplete lists and returns valid windows", () => {
     expect(budgetLimitsCreate([])).toBeUndefined();
     expect(budgetLimitsCreate([{ budget_duration: "24h", max_budget: null }])).toBeUndefined();
+    expect(
+      budgetLimitsCreate([
+        { budget_duration: "24h", max_budget: 25 },
+        { budget_duration: "30d", max_budget: null },
+      ]),
+    ).toBeUndefined();
     expect(budgetLimitsCreate([{ budget_duration: "24h", max_budget: 25 }])).toEqual([
       { budget_duration: "24h", max_budget: 25 },
     ]);
