@@ -1061,23 +1061,34 @@ async def test_cold_storage_read_gives_up_when_storage_does_not_answer_in_time(m
 
 
 @pytest.mark.asyncio
-async def test_cold_storage_reads_ask_the_identity_for_a_token_one_at_a_time(mock_env_vars, monkeypatch):
+async def test_cold_storage_reads_ask_the_identity_for_a_token_one_at_a_time(workload_identity_env_vars, monkeypatch):
     monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: _DataLakeOverRest())
-    monkeypatch.setattr(azure_storage_module, "_COLD_STORAGE_READ_TIMEOUT_SECONDS", 0.2)
     logger: Final = AzureBlobStorageLogger()
+    first_asked: Final = threading.Event()
+    identity_answers: Final = threading.Event()
+    counting: Final = threading.Lock()
     asking: Final[list[int]] = []
     most_at_once: Final[list[int]] = []
 
-    async def slow_identity() -> None:
-        asking.append(1)
-        most_at_once.append(len(asking))
-        await asyncio.sleep(0.05)
-        asking.pop()
+    def identity_that_waits() -> str:
+        with counting:
+            asking.append(1)
+            most_at_once.append(len(asking))
+        first_asked.set()
+        identity_answers.wait(timeout=30)
+        with counting:
+            asking.pop()
+        return "chain-token"
 
-    monkeypatch.setattr(logger, "set_valid_azure_ad_token", slow_identity)
-
-    await asyncio.gather(
-        *(logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) for _ in range(3))
-    )
+    logger._build_credential_chain_token_provider = lambda: identity_that_waits
+    reads: Final = [
+        asyncio.create_task(logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY))
+        for _ in range(3)
+    ]
+    await asyncio.to_thread(first_asked.wait, 30)
+    for _ in range(50):
+        await asyncio.sleep(0)
+    identity_answers.set()
+    await asyncio.gather(*reads)
 
     assert (max(most_at_once), len(most_at_once)) == (1, 3)
