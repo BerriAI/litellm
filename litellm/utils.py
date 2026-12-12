@@ -4893,7 +4893,14 @@ def _sets_video_price_per_second(value: Mapping[str, object]) -> bool:
     return any(value.get(name) is not None for name in ("output_cost_per_second", "output_cost_per_video_per_second"))
 
 
-def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
+def _has_search_tiers(value: Mapping[str, object]) -> bool:
+    tiers: Final = value.get("tiered_pricing")
+    return isinstance(tiers, list) and bool(tiers) and isinstance(tiers[0], dict) and "max_results_range" in tiers[0]
+
+
+def base_fields_replaced_by(
+    value: Mapping[str, object], previous: Mapping[str, object] | None = None
+) -> frozenset[str]:
     """Base-row fields a registration supersedes without naming them."""
     explicit_cache_read: Final[frozenset[str]] = (
         frozenset({"explicit_cache_read_input_token_cost"})
@@ -4906,7 +4913,20 @@ def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
         if value.get("output_cost_per_video") is None and _sets_video_price_per_second(value)
         else frozenset()
     )
-    return explicit_cache_read | flat_video_price
+    search_tiers: Final = (
+        frozenset({"input_cost_per_query"})
+        if value.get("input_cost_per_query") is None and _has_search_tiers(value)
+        else frozenset()
+    )
+    search_price: Final = (
+        frozenset({"tiered_pricing"})
+        if value.get("input_cost_per_query") is not None
+        and value.get("tiered_pricing") is None
+        and previous is not None
+        and _has_search_tiers(previous)
+        else frozenset()
+    )
+    return explicit_cache_read | flat_video_price | search_price | search_tiers
 
 
 def model_cost_registration_write(
@@ -4921,17 +4941,17 @@ def model_cost_registration_write(
     existing_model: Final = {
         name: field_value for name, field_value in base.items() if name != "litellm_provider" or field_value is not None
     }
+    replaced: Final = base_fields_replaced_by(registration, current or base)
     entry: Final = {
         **update_dictionary(existing_model, registration),
-        **dict.fromkeys(base_fields_replaced_by(registration)),
+        **dict.fromkeys(replaced),
     }
     names: Final = current.names if isinstance(current, AliasedCostEntry) else ()
     previous_fields: Final[frozenset[str]] = (
         current.registered_fields if isinstance(current, AliasedCostEntry) else frozenset()
     )
-    registered_fields: Final = previous_fields | frozenset(
-        name for name, value in registration.items() if value is not None
-    )
+    supplied: Final = frozenset(name for name, value in registration.items() if value is not None)
+    registered_fields: Final = (previous_fields - (replaced & {"tiered_pricing", "input_cost_per_query"})) | supplied
     return AliasedCostEntry({**(current or {}), **entry}, names, registered_fields)
 
 
