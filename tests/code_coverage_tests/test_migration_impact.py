@@ -995,3 +995,12 @@ def test_report_does_not_treat_a_dropped_expression_index_as_a_replaced_key(tmp_
     report = impact.build_report(repo, "expression-base", "HEAD")
     finding = next(f for f in report.findings if 'CREATE UNIQUE INDEX "new_key"' in f.statement)
     assert finding.severity == impact.WRITE_REJECT
+
+
+def test_unique_expression_index_that_widens_a_dropped_key_is_not_a_write_rejection() -> None:
+    statement = 'CREATE UNIQUE INDEX "wider" ON "LiteLLM_VerificationToken"("key_name", lower("team_id"))'
+    base_unique = {"old_key": ("LiteLLM_VerificationToken", ("key_name",))}
+    replaced = _classify(statement, schema=_base_schema(), dropped=frozenset({"old_key"}), base_unique=base_unique)
+    kept = _classify(statement, schema=_base_schema(), base_unique=base_unique)
+    assert replaced.severity != impact.WRITE_REJECT
+    assert kept.severity == impact.WRITE_REJECT

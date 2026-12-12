@@ -754,14 +754,19 @@ def _rule_constraint(site: _Site) -> Finding | None:
     if _UNIQUE_INDEX.search(site.statement) is None:
         return None
     inside_expressions: Final = _index_expression_names(site.statement)
+    covered: Final = _index_columns(site.statement)
+    nulls_not_distinct: Final = _NULLS_NOT_DISTINCT.search(site.statement) is not None
+    replaces_key: Final = not nulls_not_distinct and site.context.replaced_key(site.table, covered)
     if inside_expressions:
+        if replaces_key:
+            return None  # the key it replaces already rejected everything this one does
         if site.context.schema is None:
             return site.rate(
                 WRITE_REJECT,
                 "Makes an expression unique, which the previous version never enforced. Duplicate rows it writes are "
                 "now rejected; whether any are depends on the data.",
             )
-        named: Final = dict.fromkeys(_index_columns(site.statement) + inside_expressions)
+        named: Final = dict.fromkeys(covered + inside_expressions)
         written: Final = [name for name in named if site.context.writes(site.table, name)]
         if not written:
             return None
@@ -770,13 +775,11 @@ def _rule_constraint(site: _Site) -> Finding | None:
             f"Makes an expression over {', '.join(_inline_code(column) for column in written)} unique, which the previous version never "
             "enforced. Duplicate rows it writes are now rejected; whether any are depends on the data.",
         )
-    covered: Final = _index_columns(site.statement)
-    nulls_not_distinct: Final = _NULLS_NOT_DISTINCT.search(site.statement) is not None
     if not covered or (
         not nulls_not_distinct and not all(site.context.writes(site.table, column) for column in covered)
     ):
         return None
-    if not nulls_not_distinct and site.context.replaced_key(site.table, covered):
+    if replaces_key:
         return None  # the key it replaces already rejected everything this one does
     return site.rate(
         WRITE_REJECT,
