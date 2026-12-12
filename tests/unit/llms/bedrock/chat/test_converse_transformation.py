@@ -5,14 +5,15 @@ import json
 import logging
 import os
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, cast
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
 import pytest
 import respx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm import ModelResponse, Router, completion
@@ -40,6 +41,7 @@ from litellm.llms.bedrock.common_utils import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
+from litellm.types.utils import ModelResponseStream
 from tests.unit.conftest import NativeStructuredOutputKey
 
 
@@ -7499,6 +7501,105 @@ def test_converse_drop_params_keeps_output_config_for_supporting_anthropic():
     assert additional.get("output_config") == {"effort": "high"}
 
 
+_APPLICATION_INFERENCE_PROFILE_ARN: Final = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcdef123456"
+)
+
+
+def _converse_output_config(model: str, output_config: dict[str, object], litellm_params: dict[str, object]) -> object:
+    result: Final = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"maxTokens": 256, "output_config": output_config},
+        litellm_params=litellm_params,
+        headers={},
+    )
+    return result.get("additionalModelRequestFields", {}).get("output_config")
+
+
+@pytest.mark.parametrize("effort", ["xhigh", "turbo", ["high"]])
+def test_converse_refuses_an_effort_the_model_cannot_take_without_drop_params(local_model_cost_map, effort):
+    with pytest.raises(litellm.BadRequestError, match="effort"):
+        _converse_output_config("us.anthropic.claude-sonnet-4-6", {"effort": effort}, {})
+
+
+@pytest.mark.parametrize("effort", ["xhigh", "turbo", ["high"]])
+def test_converse_drops_an_effort_the_model_cannot_take_under_deployment_drop_params(
+    local_model_cost_map, caplog, effort
+):
+    with caplog.at_level("WARNING"):
+        sent: Final = _converse_output_config(
+            "us.anthropic.claude-sonnet-4-6", {"effort": effort}, {"drop_params": True}
+        )
+
+    assert sent is None
+    assert any("output_config.effort" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("litellm_params", [{}, {"drop_params": True}])
+def test_converse_forwards_an_unresolved_arn_effort_verbatim(local_model_cost_map, litellm_params):
+    sent: Final = _converse_output_config(_APPLICATION_INFERENCE_PROFILE_ARN, {"effort": "high"}, litellm_params)
+
+    assert sent == {"effort": "high"}
+
+
+@pytest.mark.parametrize(
+    ("base_model", "expected"),
+    [("us.anthropic.claude-opus-4-7", {"effort": "high"}), ("us.anthropic.claude-haiku-4-5-20251001-v1:0", None)],
+)
+def test_converse_gates_an_arn_effort_on_its_base_model_under_drop_params(local_model_cost_map, base_model, expected):
+    litellm_params: Final[dict[str, object]] = {"drop_params": True, "base_model": base_model}
+
+    assert _converse_output_config(_APPLICATION_INFERENCE_PROFILE_ARN, {"effort": "high"}, litellm_params) == expected
+
+
+def test_converse_refuses_a_reasoning_effort_tier_the_model_cannot_take(local_model_cost_map):
+    with pytest.raises(litellm.BadRequestError, match="xhigh"):
+        AmazonConverseConfig().map_openai_params(
+            non_default_params={"reasoning_effort": "xhigh"},
+            optional_params={},
+            model="bedrock/converse/us.anthropic.claude-sonnet-4-6",
+            drop_params=False,
+        )
+
+
+@pytest.mark.parametrize("global_drop_params", [False, True])
+def test_converse_drops_a_reasoning_effort_tier_the_model_cannot_take_under_drop_params(
+    local_model_cost_map, monkeypatch, global_drop_params
+):
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    model: Final = "us.anthropic.claude-sonnet-4-6"
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "xhigh"},
+        optional_params={},
+        model=model,
+        drop_params=not global_drop_params,
+    )
+
+    sent: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={} if global_drop_params else {"drop_params": True},
+        headers={},
+    )["additionalModelRequestFields"]
+
+    assert "output_config" not in sent
+    assert sent["thinking"]["type"] == "adaptive"
+
+
+@pytest.mark.parametrize("effort", ["high", "xhigh", "max"])
+@pytest.mark.parametrize("litellm_params", [{}, {"drop_params": True}])
+def test_converse_keeps_the_effort_for_a_claude_id_the_cost_map_does_not_list_yet(
+    local_model_cost_map, effort, litellm_params
+):
+    model: Final = "us.anthropic.claude-opus-9-9-v1:0"
+    assert model not in litellm.model_cost
+
+    assert _converse_output_config(model, {"effort": effort}, litellm_params) == {"effort": effort}
+
+
 def test_transform_response_native_structured_output():
     """Test response handling when model returns JSON as text content (native structured output)."""
     response_json = {
@@ -8751,6 +8852,174 @@ def test_transform_response_finish_reason_stop_when_json_mode_filters_all_tools(
 
     # finish_reason must be "stop", not "tool_calls"
     assert result.choices[0].finish_reason == "stop"
+
+
+def _transform_json_mode_content_blocks(content: list[dict[str, object]]) -> ModelResponse:
+    response_json: Final = {
+        "metrics": {"latencyMs": 100},
+        "output": {"message": {"role": "assistant", "content": content}},
+        "stopReason": "tool_use",
+        "usage": {
+            "inputTokens": 50,
+            "outputTokens": 20,
+            "totalTokens": 70,
+            "cacheReadInputTokenCount": 0,
+            "cacheReadInputTokens": 0,
+            "cacheWriteInputTokenCount": 0,
+            "cacheWriteInputTokens": 0,
+        },
+    }
+
+    class MockResponse:
+        def json(self) -> dict[str, object]:
+            return response_json
+
+        @property
+        def text(self) -> str:
+            return json.dumps(response_json)
+
+    return AmazonConverseConfig()._transform_response(
+        model="bedrock/us.anthropic.claude-haiku-5-5",
+        response=MockResponse(),
+        model_response=ModelResponse(),
+        stream=False,
+        logging_obj=None,
+        optional_params={"json_mode": True},
+        api_key=None,
+        data=None,
+        messages=[],
+        encoding=None,
+    )
+
+
+def test_bedrock_json_mode_preserves_nonblank_text_before_json_tool_call():
+    preamble: Final = "Let me calculate the usable items. "
+    result: Final = _transform_json_mode_content_blocks(
+        [
+            {"text": preamble},
+            {
+                "toolUse": {
+                    "toolUseId": "tooluse_json_001",
+                    "name": "json_tool_call",
+                    "input": {"answer": 42},
+                }
+            },
+        ]
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == '{"answer": 42}'
+    assert message.provider_specific_fields["json_mode_preamble_text"] == preamble
+
+
+def test_bedrock_json_mode_fake_stream_preserves_preamble_in_chunks() -> None:
+    preamble: Final = "Let me calculate the usable items. "
+    response_json: Final = {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"text": preamble},
+                    {
+                        "toolUse": {
+                            "toolUseId": "tooluse_json_001",
+                            "name": "json_tool_call",
+                            "input": {"answer": 42},
+                        }
+                    },
+                ],
+            }
+        },
+        "stopReason": "tool_use",
+        "usage": {"inputTokens": 50, "outputTokens": 20, "totalTokens": 70},
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        request_body: Final = cast(RequestObject, json.loads(request.content))
+        tool_config: Final = request_body.get("toolConfig")
+        assert tool_config is not None
+        assert [tool["toolSpec"]["name"] for tool in tool_config["tools"]] == ["json_tool_call"]
+        return httpx.Response(200, json=response_json, request=request)
+
+    model: Final = "bedrock/us.anthropic.claude-sonnet-4-20250514-v1:0"
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    stream: Final = completion(
+        model=model,
+        messages=[{"role": "user", "content": "How many usable items are there?"}],
+        response_format={
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {
+                    "type": "object",
+                    "properties": {"answer": {"type": "integer"}},
+                    "required": ["answer"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        max_tokens=2048,
+        stream=True,
+        aws_access_key_id="fake",
+        aws_secret_access_key="fake",
+        aws_region_name="us-east-1",
+        client=client,
+    )
+    chunks: Final = list(cast(Iterable[ModelResponseStream], stream))
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == '{"answer": 42}'
+    provider_fields_adapter: Final = TypeAdapter(Mapping[str, object])
+    provider_fields: Final = tuple(
+        provider_fields_adapter.validate_python(chunk.choices[0].delta.provider_specific_fields or {})
+        for chunk in chunks
+        if chunk.choices
+    )
+    assert any(fields.get("json_mode_preamble_text") == preamble for fields in provider_fields)
+
+
+def test_bedrock_json_mode_omits_whitespace_only_preamble():
+    result: Final = _transform_json_mode_content_blocks(
+        [
+            {"text": " \n\t"},
+            {
+                "toolUse": {
+                    "toolUseId": "tooluse_json_001",
+                    "name": "json_tool_call",
+                    "input": {"answer": 42},
+                }
+            },
+        ]
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == '{"answer": 42}'
+    assert "json_mode_preamble_text" not in (message.provider_specific_fields or {})
+
+
+def test_bedrock_json_mode_preamble_preserves_reasoning_content_fields():
+    reasoning_content: Final = {
+        "reasoningText": {"text": "The answer is 42.", "signature": "signature-1"}
+    }
+    preamble: Final = "Here is the result. "
+    result: Final = _transform_json_mode_content_blocks(
+        [
+            {"reasoningContent": reasoning_content},
+            {"text": preamble},
+            {
+                "toolUse": {
+                    "toolUseId": "tooluse_json_001",
+                    "name": "json_tool_call",
+                    "input": {"answer": 42},
+                }
+            },
+        ]
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == '{"answer": 42}'
+    assert message.provider_specific_fields["json_mode_preamble_text"] == preamble
+    assert message.provider_specific_fields["reasoningContentBlocks"] == [reasoning_content]
 
 
 def test_transform_response_json_mode_truncated_tool_call_keeps_length_finish_reason():

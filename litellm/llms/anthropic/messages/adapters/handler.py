@@ -69,8 +69,10 @@ from litellm.llms.anthropic.messages.utils import (
     is_unconfirmed_none,
     litellm_logging_obj_from_kwargs,
     local_model_name,
+    preserving_original_request_for_replay,
     proxy_sub_call_logging_kwargs,
     proxy_sub_call_trace_id,
+    record_recovered_messages_adapter_error,
     requested_reasoning_summary,
 )
 from litellm.llms.bedrock.common_utils import (
@@ -93,6 +95,24 @@ if TYPE_CHECKING:
 # Anthropic-only keys already mapped by the translator; strip on extra_kwargs re-merge.
 ANTHROPIC_ONLY_REQUEST_KEYS: Final[frozenset[str]] = frozenset({"output_config", "safeguards"})
 _REQUEST_KWARGS: Final = TypeAdapter(Mapping[str, object])
+_PREPARED_REQUEST_PARAMS: Final = frozenset(
+    {
+        "max_tokens",
+        "messages",
+        "model",
+        "metadata",
+        "stop_sequences",
+        "stream",
+        "system",
+        "temperature",
+        "thinking",
+        "tool_choice",
+        "tools",
+        "top_k",
+        "top_p",
+        "output_format",
+    }
+)
 
 _AnthropicMessages: TypeAlias = "list[dict[str, object]]"
 _AnthropicSystem: TypeAlias = "str | list[dict[str, object]] | None"
@@ -202,15 +222,27 @@ def _is_resent_rejection(messages: _AnthropicMessages, sent_encrypted_reasoning:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _MessagesReplay:
+    trigger: str
+    messages: _AnthropicMessages
+
+
 def _replayed_messages(
     messages: _AnthropicMessages,
     error: litellm.BadRequestError,
     completion_kwargs: _CompletionKwargs,
     sent_encrypted_reasoning: bool,
-) -> "_AnthropicMessages | None":
-    return _messages_without_rejected_reasoning(
+) -> _MessagesReplay | None:
+    without_reasoning: Final = _messages_without_rejected_reasoning(
         messages, error, completion_kwargs, sent_encrypted_reasoning
-    ) or _messages_with_renamed_tool_use_ids(messages, error)
+    )
+    if without_reasoning is not None:
+        return _MessagesReplay(trigger="rejected_encrypted_reasoning_strip", messages=without_reasoning)
+    renamed_tool_ids: Final = _messages_with_renamed_tool_use_ids(messages, error)
+    if renamed_tool_ids is not None:
+        return _MessagesReplay(trigger="tool_use_id_rename", messages=renamed_tool_ids)
+    return None
 
 
 async def _acompletion_without_rejected_reasoning(
@@ -223,11 +255,20 @@ async def _acompletion_without_rejected_reasoning(
         with resent_on(partial(_is_resent_rejection, messages, sent_encrypted_reasoning)):
             return completion_kwargs, await litellm.acompletion(**completion_kwargs)
     except litellm.BadRequestError as error:
-        replayed_messages: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
-        if replayed_messages is None:
+        replay: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
+        if replay is None:
             raise
-        replay_kwargs: Final = prepare_replay(replayed_messages)
-        return replay_kwargs, await litellm.acompletion(**replay_kwargs)
+        replay_kwargs: Final = prepare_replay(replay.messages)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(completion_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger=replay.trigger,
+            model=_completion_text(completion_kwargs, "model"),
+            retried_request_kwargs=replay_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return replay_kwargs, await litellm.acompletion(**replay_kwargs)
 
 
 def _completion_without_rejected_reasoning(
@@ -240,11 +281,20 @@ def _completion_without_rejected_reasoning(
         with resent_on(partial(_is_resent_rejection, messages, sent_encrypted_reasoning)):
             return completion_kwargs, litellm.completion(**completion_kwargs)
     except litellm.BadRequestError as error:
-        replayed_messages: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
-        if replayed_messages is None:
+        replay: Final = _replayed_messages(messages, error, completion_kwargs, sent_encrypted_reasoning)
+        if replay is None:
             raise
-        replay_kwargs: Final = prepare_replay(replayed_messages)
-        return replay_kwargs, litellm.completion(**replay_kwargs)
+        replay_kwargs: Final = prepare_replay(replay.messages)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(completion_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger=replay.trigger,
+            model=_completion_text(completion_kwargs, "model"),
+            retried_request_kwargs=replay_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return replay_kwargs, litellm.completion(**replay_kwargs)
 
 
 def _is_compaction_block(block: object) -> bool:
@@ -1088,6 +1138,38 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             completion_kwargs["reasoning_summary"] = chat_reasoning.summary
 
         return completion_kwargs, tool_name_mapping
+
+    @staticmethod
+    def chat_completion_kwargs(
+        litellm_params: Mapping[str, object],
+        tools: Sequence[Mapping[str, object]] | None,
+        request_options: Mapping[str, object],
+        output_format: object,
+    ) -> Mapping[str, object] | None:
+        model: Final = litellm_params.get("model")
+        if not isinstance(model, str):
+            return None
+        thinking: Final = as_str_mapping(request_options.get("thinking"))
+        tool_choice: Final = as_str_mapping(request_options.get("tool_choice"))
+        requested_output_format: Final = as_str_mapping(output_format)
+        output_config: Final = request_options.get("output_config")
+        try:
+            completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+                max_tokens=1,
+                messages=[{"role": "user", "content": "."}],
+                model=model,
+                thinking=None if thinking is None else dict(thinking),
+                tool_choice=None if tool_choice is None else dict(tool_choice),
+                tools=None if tools is None else [dict(tool) for tool in tools],
+                output_format=None if requested_output_format is None else dict(requested_output_format),
+                extra_kwargs={
+                    **{name: value for name, value in litellm_params.items() if name not in _PREPARED_REQUEST_PARAMS},
+                    **({"output_config": output_config} if output_config is not None else {}),
+                },
+            )
+        except (ValueError, litellm.BadRequestError):
+            return None
+        return completion_kwargs
 
     @staticmethod
     async def async_anthropic_messages_handler(

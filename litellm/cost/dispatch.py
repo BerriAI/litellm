@@ -41,7 +41,7 @@ from litellm.cost.shared.duration import (
     per_second_pricing_cost_from_info as _per_second_pricing_cost_from_info,
 )
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.speech.calculator import speech_cost
 from litellm.cost.transcription.calculator import calculate_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost

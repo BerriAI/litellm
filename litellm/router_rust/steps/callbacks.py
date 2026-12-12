@@ -410,10 +410,9 @@ class OptionalChecks:
         )
         if any(any(type(cb) is callback_cls for cb in (owner.optional_callbacks or ())) for owner in others):
             return
-        callbacks: Final = _callbacks(self._host)
-        for cb in tuple(callbacks):
+        for cb in tuple(_callbacks(self._host)):
             if type(cb) is callback_cls:
-                self._host.callbacks.remove_callback_from_list_by_object(callbacks, cb, require_self=False)  # pyright: ignore[reportUnknownMemberType]  # the manager's untyped helper
+                self._host.callbacks.remove_callback_from_all_lists(cb)
 
     # -- budgets --------------------------------------------------------------------------------
 

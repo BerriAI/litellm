@@ -28,17 +28,25 @@ from pydantic import (
     field_validator,
 )
 from pydantic.fields import FieldInfo, PydanticUndefined
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import UI_THEME_ASSET_MAX_SIZE_BYTES
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_keys
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.proxy.common_utils.rerank_shortlist import rerank_model_warning
+from litellm.proxy.common_utils.ui_theme_asset_store import (
+    StoredThemeAsset,
+    ThemeAssetRejection,
+    ThemeAssetStore,
+    is_theme_asset_reference,
+    theme_asset_store,
+)
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
 from litellm.proxy.config_resolvers import FieldSource, SettingsStore, source_for
 from litellm.proxy.config_resolvers.settings_store import ConfigOwnedKeyError
@@ -179,20 +187,23 @@ def _resolve_ui_theme_field(stored_values: Mapping[str, object], field_name: str
     supplied only as a process env var is live even though no stored entry exists.
 
     This endpoint is unauthenticated, so the env fallback only surfaces a public
-    http(s) URL: an operator can point UI_LOGO_PATH at a local filesystem path
-    (the branding path serves it server-side), and that path must not be
-    disclosed to anonymous callers. A stored value is already validated as a
-    public URL on write, so it passes through.
+    http(s) URL or an uploaded image reference: an operator can point UI_LOGO_PATH
+    at a local filesystem path (the branding path serves it server-side), and that
+    path must not be disclosed to anonymous callers. A stored value is already
+    validated as a public URL or reference on write, so it passes through.
     """
     stored: Final = stored_values.get(field_name)
     if isinstance(stored, str) and stored.strip():
         return stored
     env_value: Final = os.environ.get(_UI_THEME_FIELD_ENV_VARS[field_name])
-    return env_value if _is_public_http_url(env_value) else None
+    return env_value if _is_public_http_url(env_value) or is_theme_asset_reference(env_value) else None
 
 
 class IPAddress(LiteLLMBaseModel):
     ip: str
+
+
+UI_THEME_IMAGE_UPLOADS_SETTING: Final = "enable_ui_theme_image_uploads"
 
 
 class UIThemeConfig(LiteLLMBaseModel):
@@ -273,6 +284,17 @@ class UIThemeSettingsResponse(SettingsResponse):
 
     logo_url_via_proxy: bool = False
     logo_url_dark_via_proxy: bool = False
+    favicon_url_via_proxy: bool = False
+
+
+class UIThemeAssetUploadResponse(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    reference: str = Field(
+        description="Value to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings."
+    )
+    media_type: str
+    size_bytes: int
 
 
 _TEAM_ADMIN_FIELD_ENUM: Final = tuple(sorted(SUPPORTED_TEAM_ADMIN_PERMISSIONS))
@@ -314,6 +336,11 @@ class UISettings(LiteLLMBaseModel):
     disable_team_admin_delete_team_user: bool = Field(
         default=False,
         description="Prevents Team Admins from deleting users from the teams they manage. Useful for SCIM provisioning where team membership is defined externally.",
+    )
+
+    artifacts_enabled: StrictBool = Field(
+        default=False,
+        description="Enable gateway artifacts for users and existing eligible MCP keys.",
     )
 
     allow_lens_self_opt_out: StrictBool = Field(
@@ -418,6 +445,15 @@ class UISettings(LiteLLMBaseModel):
         description="Aria access for internal users. Proxy admins and proxy-wide spend viewers are unaffected.",
     )
 
+    enable_ui_theme_image_uploads: StrictBool = Field(
+        default=False,
+        description=(
+            "If true, proxy admins can upload the UI Theme logo, dark-mode logo and favicon images instead of "
+            "pointing at a hosted URL. Uploads are stored in the S3 bucket configured for logging (the s3_v2 "
+            "callback), so this only takes effect while S3 logging is configured."
+        ),
+    )
+
     moyai_url: str | None = Field(
         default=None,
         description="URL of a connected Moyai deployment. When set, the Moyai entry in the UI navigation opens this deployment instead of the Moyai landing page, and users who sign in to this deployment with LiteLLM Gateway are returned to it without an approval prompt.",
@@ -456,11 +492,16 @@ class UISettingsResponse(SettingsResponse):
     supports_similarity_threshold: bool = Field(
         default=False, description="Whether the active response cache supports similarity thresholds"
     )
+    ui_theme_image_uploads_available: bool = Field(
+        default=False,
+        description="Whether UI Theme image uploads are enabled and S3 logging is configured to store them",
+    )
 
 
 # Allowlist of UI settings that can be stored
 ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "usage_default_time_range",
+    "artifacts_enabled",
     "disable_model_add_for_internal_users",
     "disable_team_admin_delete_team_user",
     "allow_lens_self_opt_out",
@@ -482,6 +523,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "disable_aria",
     "aria_internal_user_access",
     "moyai_url",
+    UI_THEME_IMAGE_UPLOADS_SETTING,
     TEAM_ADMIN_EDITABLE_TEAM_FIELDS_SETTING,
 }
 
@@ -524,6 +566,7 @@ def _derived_ui_setting_value(key: str) -> object:
 # The Rust gateway keeps a copy in litellm/rust/crates/config/src/db/settings/keys.rs, which
 # test_rust_gateway_copy_of_db_settings_keys_matches_python in tests/unit/proxy/test_proxy_server.py enforces.
 _RUNTIME_GENERAL_SETTINGS_FLAGS: Final = [
+    "artifacts_enabled",
     "disable_model_add_for_internal_users",
     "allow_public_health_readiness_details",
     "forward_client_headers_to_llm_api",
@@ -1562,9 +1605,14 @@ async def get_ui_theme_settings() -> UIThemeSettingsResponse:
     return UIThemeSettingsResponse(
         values=values,
         field_schema=result.field_schema,
-        logo_url_via_proxy=values["logo_url"] is None and bool(os.getenv("UI_LOGO_PATH", "").strip()),
-        logo_url_dark_via_proxy=values["logo_url_dark"] is None and bool(os.getenv("UI_LOGO_PATH_DARK", "").strip()),
+        logo_url_via_proxy=_served_by_proxy(values["logo_url"], "UI_LOGO_PATH"),
+        logo_url_dark_via_proxy=_served_by_proxy(values["logo_url_dark"], "UI_LOGO_PATH_DARK"),
+        favicon_url_via_proxy=is_theme_asset_reference(values["favicon_url"]),
     )
+
+
+def _served_by_proxy(resolved: object, env_var: str) -> bool:
+    return is_theme_asset_reference(resolved) or (resolved is None and bool(os.getenv(env_var, "").strip()))
 
 
 def _validate_public_image_url(value: str | None, field_name: str) -> None:
@@ -1576,6 +1624,8 @@ def _validate_public_image_url(value: str | None, field_name: str) -> None:
     if value is None:
         return
     if not isinstance(value, str) or not value.strip():
+        return
+    if is_theme_asset_reference(value):
         return
     parsed: Final = urlparse(value.strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -2090,7 +2140,9 @@ async def update_background_chat_settings(
     response_model=UISettingsResponse,
 )
 @with_service_target(CONFIG_PARAMS_TARGET)
-async def get_ui_settings():
+async def get_ui_settings(
+    theme_assets: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)] = None,
+):
     """
     Get UI-specific configuration flags.
     """
@@ -2161,6 +2213,9 @@ async def get_ui_settings():
         field_schema=resolved_settings.field_schema,
         source=source,
         supports_similarity_threshold=response_cache is not None and response_cache.is_semantic_cache(),
+        ui_theme_image_uploads_available=(
+            values.get(UI_THEME_IMAGE_UPLOADS_SETTING) is True and theme_assets is not None
+        ),
     )
 
 
@@ -2194,7 +2249,7 @@ async def update_ui_settings(
             detail={"error": "Database not connected. Please connect a database."},
         )
 
-    if store_model_in_db is not True:
+    if store_model_in_db is not True and settings_body.keys() != {"artifacts_enabled"}:
         raise HTTPException(
             status_code=500,
             detail={"error": "Set `'STORE_MODEL_IN_DB='True'` in your env to enable this feature."},
@@ -2252,8 +2307,15 @@ async def update_ui_settings(
     incoming: Final = {k: v for k, v in settings_dict.items() if k in ALLOWED_UI_SETTINGS_FIELDS}
     proxy_config.reject_config_owned_writes(
         section_name="general_settings",
-        changed_keys={k: v for k, v in incoming.items() if k == "enable_moyai_ui"},
+        changed_keys={k: v for k, v in incoming.items() if k in ("enable_moyai_ui", "artifacts_enabled")},
     )
+
+    if incoming.get("artifacts_enabled") is True:
+        from litellm.proxy.artifacts.service import load_artifact_settings
+        from litellm.proxy.proxy_server import general_settings_view
+
+        if load_artifact_settings({**general_settings_view(), "artifacts_enabled": True}) is None:
+            raise HTTPException(status_code=400, detail="Correct artifact_settings before enabling Artifacts.")
 
     async with prisma_client.tx() as transaction:
         await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, "ui_settings")
@@ -2357,3 +2419,98 @@ async def upload_logo(
         "filename": unique_filename,
         "file_size": len(file_content),
     }
+
+
+async def _ui_theme_image_uploads_enabled(prisma_client: object, config_settings: Mapping[str, object]) -> bool:
+    if UI_THEME_IMAGE_UPLOADS_SETTING in config_settings:
+        return config_settings[UI_THEME_IMAGE_UPLOADS_SETTING] is True
+    return await ui_setting_from_primary(prisma_client, UI_THEME_IMAGE_UPLOADS_SETTING) is True
+
+
+def _ui_theme_asset_upload_response(outcome: StoredThemeAsset | ThemeAssetRejection) -> UIThemeAssetUploadResponse:
+    match outcome:
+        case StoredThemeAsset():
+            return UIThemeAssetUploadResponse(
+                reference=outcome.reference, media_type=outcome.media_type, size_bytes=outcome.size_bytes
+            )
+        case ThemeAssetRejection.TOO_LARGE:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"Image is too large. Maximum size is {UI_THEME_ASSET_MAX_SIZE_BYTES // 1024} KB."},
+            )
+        case ThemeAssetRejection.NOT_AN_IMAGE:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "File is not a supported image. Upload a PNG, JPEG, GIF, WEBP or ICO file."},
+            )
+        case ThemeAssetRejection.STORAGE_FAILED:
+            raise HTTPException(
+                status_code=502,
+                detail={"error": "Could not store the image in the S3 logging bucket. Check the proxy logs."},
+            )
+        case ThemeAssetRejection.NOT_READABLE:
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "error": (
+                        "The image was stored but could not be read back from the S3 logging bucket, so it was "
+                        "not applied. Reads need 's3_region_name' set in 's3_callback_params' and credentials "
+                        "that allow s3:GetObject."
+                    )
+                },
+            )
+        case _:
+            assert_never(outcome)
+
+
+@router.post(
+    "/upload/ui_theme_asset",
+    tags=["UI Theme Settings"],
+    dependencies=[Depends(user_api_key_auth)],
+)
+async def upload_ui_theme_asset(
+    file: Annotated[UploadFile, File()],
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    store: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)],
+) -> UIThemeAssetUploadResponse:
+    """
+    Upload a logo or favicon image for the admin UI into the S3 bucket configured for logging.
+
+    Returns a reference to save as logo_url, logo_url_dark or favicon_url through /update/ui_theme_settings.
+    Requires the enable_ui_theme_image_uploads UI setting and the s3_v2 logging callback.
+    """
+    from litellm.proxy.proxy_server import prisma_client, proxy_config
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can upload UI theme images.")
+
+    if prisma_client is None:
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "Database not connected. Please connect a database."},
+        )
+
+    if not await _ui_theme_image_uploads_enabled(prisma_client, proxy_config.settings):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": (
+                    "UI theme image uploads are turned off. "
+                    f"Turn on '{UI_THEME_IMAGE_UPLOADS_SETTING}' in the Admin UI settings to enable them."
+                )
+            },
+        )
+
+    if store is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": (
+                    "UI theme image uploads are stored in the S3 logging bucket, and S3 logging is not configured. "
+                    "Add the 's3_v2' callback with 's3_callback_params' to enable them."
+                )
+            },
+        )
+
+    content: Final = await file.read(UI_THEME_ASSET_MAX_SIZE_BYTES + 1)
+    return _ui_theme_asset_upload_response(await store.save(content))

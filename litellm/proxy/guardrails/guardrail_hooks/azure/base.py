@@ -1,6 +1,10 @@
+import asyncio
+import os
 import re
-from collections.abc import Mapping
-from typing import Any, Final, cast
+from collections.abc import Callable, Mapping
+from functools import cache
+from typing import Any, Final, TypeAlias, cast
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import TypeAdapter
@@ -14,6 +18,9 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.secret_managers.get_azure_ad_token_provider import (
+    get_azure_ad_token_provider,
+)
 from litellm.types.llms.openai import AllMessageValues, ResponseInputParam
 from litellm.types.utils import CallTypes, CallTypesLiteral
 
@@ -39,6 +46,79 @@ def resolve_content_safety_api_version(configured: str | None) -> str:
     return configured
 
 
+AZURE_CONTENT_SAFETY_ENTRA_SCOPE: Final = "https://cognitiveservices.azure.com/.default"
+
+AZURE_CONTENT_SAFETY_ENTRA_HOST_SUFFIXES: Final = (
+    ".cognitiveservices.azure.com",
+    ".cognitiveservices.azure.us",
+    ".cognitiveservices.azure.cn",
+    ".services.ai.azure.com",
+)
+
+
+def _assert_entra_destination_is_azure(api_base: str) -> None:
+    """An Entra token is scoped to every Cognitive Services resource the identity can reach,
+    not to one resource, so it is only ever sent to an Azure endpoint over TLS. Entra also
+    requires the resource's custom subdomain, so any other host is not a valid destination."""
+    parsed: Final = urlparse(api_base)
+    host: Final = (parsed.hostname or "").lower()
+    has_userinfo: Final = "@" in parsed.netloc
+    if parsed.scheme == "https" and not has_userinfo and host.endswith(AZURE_CONTENT_SAFETY_ENTRA_HOST_SUFFIXES):
+        return
+    raise ValueError(
+        f"Azure Content Safety: refusing to send a Microsoft Entra token to api_base {api_base!r}. "
+        "Entra authentication needs the resource's HTTPS custom subdomain endpoint, for example "
+        "https://your-resource.cognitiveservices.azure.com. Set api_key to reach any other host"
+    )
+
+
+def _entra_scope() -> str:
+    return os.environ.get("AZURE_SCOPE") or AZURE_CONTENT_SAFETY_ENTRA_SCOPE
+
+
+@cache
+def _default_entra_token_provider(scope: str) -> Callable[[], str]:
+    """Entra token provider for the Content Safety data plane, one credential per process and scope."""
+    try:
+        return get_azure_ad_token_provider(azure_scope=scope)
+    except ImportError as e:
+        raise ValueError(
+            "Azure Content Safety: api_key is not set and azure-identity is not installed. "
+            "Set api_key, or install azure-identity to authenticate with Microsoft Entra ID"
+        ) from e
+    except Exception as e:
+        verbose_proxy_logger.exception("Azure Content Safety: building the Entra credential failed")
+        raise ValueError(
+            "Azure Content Safety: api_key is not set and the Azure credential environment could not "
+            f"build a Microsoft Entra credential ({type(e).__name__}). Set api_key, or fix the AZURE_* "
+            "credential variables"
+        ) from e
+
+
+_EntraMintKey: TypeAlias = tuple[asyncio.AbstractEventLoop, Callable[[], str]]
+_entra_mints_in_flight: Final[dict[_EntraMintKey, asyncio.Future[str]]] = {}  # mutable-ok: in-flight mints per loop
+
+
+def _forget_entra_mint(key: _EntraMintKey, mint: asyncio.Future[str]) -> None:
+    _entra_mints_in_flight.pop(key, None)
+    if not mint.cancelled():
+        mint.exception()
+
+
+async def _mint_entra_token(minter: Callable[[], str]) -> str:
+    """Requests waiting on the same token provider share one worker thread. A credential chain
+    with no usable identity takes tens of seconds to fail, and a thread held per waiting request
+    empties the default executor that every chat completion also runs on."""
+    key: Final = (asyncio.get_running_loop(), minter)
+    in_flight: Final = _entra_mints_in_flight.get(key)
+    if in_flight is not None:
+        return await asyncio.shield(in_flight)
+    mint: Final = asyncio.ensure_future(asyncio.to_thread(minter))
+    _entra_mints_in_flight[key] = mint
+    mint.add_done_callback(lambda done: _forget_entra_mint(key, done))
+    return await asyncio.shield(mint)
+
+
 class AzureGuardrailBase:
     """
     Base class for Azure guardrails.
@@ -50,10 +130,13 @@ class AzureGuardrailBase:
 
     def __init__(
         self,
-        api_key: str,
-        api_base: str,
+        api_key: str | None = None,
+        api_base: str | None = None,
+        entra_token_provider: Callable[[], str] | None = None,
         **kwargs: Any,
     ):
+        if not api_base:
+            raise ValueError("Azure Content Safety: api_base is required")
         # Forward remaining kwargs to the next class in the MRO
         # (typically CustomGuardrail).
         super().__init__(**kwargs)
@@ -63,6 +146,33 @@ class AzureGuardrailBase:
         self.api_key = api_key
         self.api_base = api_base
         self.api_version: str | None = kwargs.get("api_version")
+        if not api_key:
+            _assert_entra_destination_is_azure(api_base)
+            if entra_token_provider is None:
+                _default_entra_token_provider(_entra_scope())
+        self._entra_token_provider: Final = entra_token_provider
+
+    async def _auth_header(self) -> tuple[str, str]:
+        """Credential header name and value for a single request.
+
+        Azure Content Safety accepts an API key or a Microsoft Entra token and rejects each
+        on the other's header, so exactly one is sent.
+        """
+        if self.api_key:
+            return ("Ocp-Apim-Subscription-Key", self.api_key)
+
+        _assert_entra_destination_is_azure(self.api_base)
+        minter: Final = self._entra_token_provider or _default_entra_token_provider(_entra_scope())
+        try:
+            token: Final = await _mint_entra_token(minter)
+        except Exception as e:
+            verbose_proxy_logger.exception("Azure Content Safety: Entra token request failed")
+            raise ValueError(
+                "Azure Content Safety: no credential available. Set api_key, or configure an Entra "
+                "identity (AZURE_CLIENT_ID / AZURE_CLIENT_SECRET / AZURE_TENANT_ID, workload identity, "
+                "managed identity, or az login) holding the Cognitive Services User role on the resource"
+            ) from e
+        return ("Authorization", f"Bearer {token}")
 
     async def _post_to_content_safety(self, endpoint_path: str, request_body: dict[str, object]) -> object:
         """POST to an Azure Content Safety endpoint with standard auth headers.
@@ -77,8 +187,9 @@ class AzureGuardrailBase:
         """
         api_version: Final = resolve_content_safety_api_version(self.api_version)
         url: Final = f"{self.api_base}/contentsafety/{endpoint_path}?api-version={api_version}"
+        auth_name, auth_value = await self._auth_header()
         headers: Final = {
-            "Ocp-Apim-Subscription-Key": self.api_key,
+            auth_name: auth_value,
             "Content-Type": "application/json",
         }
 

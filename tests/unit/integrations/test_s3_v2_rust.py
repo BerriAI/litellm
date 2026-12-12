@@ -340,6 +340,38 @@ async def test_strip_base64_keeps_non_file_content(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
+async def test_strip_base64_preserves_responses_api_text_parts(
+    monkeypatch: pytest.MonkeyPatch, bucket: ScriptedBucket
+) -> None:
+    payload: Final = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Summarize the attached contract"},
+                    {
+                        "type": "input_file",
+                        "file_data": "data:application/pdf;base64,JVBERi0xLjQK",
+                        "filename": "c.pdf",
+                    },
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Here is the summary."}],
+            },
+        ]
+    }
+
+    stripped: Final = await _stripped(monkeypatch, bucket, payload)
+
+    assert stripped["messages"] == [
+        {"role": "user", "content": [{"type": "input_text", "text": "Summarize the attached contract"}]},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "Here is the summary."}]},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_strip_base64_handles_empty_or_missing_messages(
     monkeypatch: pytest.MonkeyPatch, bucket: ScriptedBucket
 ) -> None:
