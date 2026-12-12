@@ -14,6 +14,7 @@ from litellm.llms.anthropic.messages.stream_assembly import (
     is_raw_sse_stream,
     is_sse_error_stream,
 )
+from litellm.constants import STREAM_SSE_KEEPALIVE_PING_BYTES
 from litellm.types.utils import Choices
 
 
@@ -320,6 +321,9 @@ def test_assemble_anthropic_sse_stream_returns_none_without_a_message_to_build(c
         ((b"data:\n\n", ANTHROPIC_ERROR), False),
         ((b': x\x0cdata: {"type": "content_block_start"}\n\n', ANTHROPIC_ERROR), False),
         ((b'event: ping\x0cdata: {"type": "content_block_start"}\n\n', ANTHROPIC_ERROR), False),
+        ((STREAM_SSE_KEEPALIVE_PING_BYTES, ANTHROPIC_ERROR), True),
+        ((STREAM_SSE_KEEPALIVE_PING_BYTES,), False),
+        ((b'event: ping\ndata: {"type": "ping", "text": "my card is 4111"}\n\n', ANTHROPIC_ERROR), False),
     ],
     ids=[
         "anthropic-error",
@@ -350,6 +354,9 @@ def test_assemble_anthropic_sse_stream_returns_none_without_a_message_to_build(c
         "error-behind-an-empty-data-line",
         "content-behind-a-form-feed-in-a-comment",
         "content-behind-a-form-feed-in-an-event-line",
+        "keepalive-ping-then-error",
+        "keepalive-ping-alone",
+        "ping-carrying-text-beside-an-error",
     ],
 )
 def test_is_sse_error_stream_is_true_only_for_frames_that_are_all_errors(chunks: tuple[object, ...], expected: bool):
@@ -368,6 +375,19 @@ def test_is_sse_error_stream_is_true_only_for_frames_that_are_all_errors(chunks:
 )
 def test_error_event_is_the_event_name_and_the_data_line_assembly_read(frame: bytes):
     assert anthropic_sse_error_events((frame,)) == ('event: error\ndata: {"type": "error"}',)
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["\\u0065rror", "e\\u0072ror", "err\\u006fr", "err\\u006Fr"],
+    ids=["escaped-e", "escaped-r", "escaped-o", "escaped-uppercase-o"],
+)
+def test_error_event_spelled_with_a_json_escape_is_still_an_error(spelling: str):
+    payload: Final = f'{{"type": "{spelling}"}}'
+
+    assert anthropic_sse_error_events((f"data: {payload}\n\n".encode(), *ANTHROPIC_STREAM)) == (
+        f"event: error\ndata: {payload}",
+    )
 
 
 def test_line_separators_inside_a_json_string_do_not_make_frames():
@@ -430,9 +450,23 @@ def test_a_later_event_name_of_error_is_an_error_event():
 
 
 @pytest.mark.parametrize("line_break", ["\u2028", "\u2029", "\u0085"], ids=["u2028", "u2029", "u0085"])
-def test_line_break_in_an_error_message_keeps_the_json_whole_for_every_reader(line_break: str):
+@pytest.mark.parametrize("more_data", ["", "data: more words\n"], ids=["one-data-line", "words-on-a-later-data-line"])
+def test_line_break_in_an_error_message_keeps_the_json_whole_for_every_reader(line_break: str, more_data: str):
     error: Final = {"type": "error", "error": {"type": "overloaded_error", "message": f"Over{line_break}loaded"}}
-    frame: Final = f"event: error\ndata: {json.dumps(error, ensure_ascii=False)}\n\n".encode()
+    frame: Final = f"event: error\ndata: {json.dumps(error, ensure_ascii=False)}\n{more_data}\n".encode()
+
+    name_line, data_line = anthropic_sse_error_events((frame,))[0].splitlines()
+
+    assert name_line == "event: error"
+    assert json.loads(data_line.removeprefix("data: ")) == error
+
+
+def test_error_json_split_over_data_lines_comes_back_whole_on_one_line():
+    error: Final = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+    frame: Final = (
+        b'event: error\ndata: {"type": "error",\n'
+        b'data: "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n'
+    )
 
     name_line, data_line = anthropic_sse_error_events((frame,))[0].splitlines()
 

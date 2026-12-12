@@ -21,6 +21,7 @@ from litellm.caching.dual_cache import DualCache
 
 from fastapi import HTTPException
 
+from litellm.constants import STREAM_SSE_KEEPALIVE_PING_BYTES
 from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.tool_permission import (
@@ -3765,8 +3766,11 @@ class TestToolPermissionGuardrailAnthropicMessages:
         ]
 
     @pytest.mark.asyncio
-    async def test_stream_of_only_an_upstream_error_is_passed_through_verbatim(self):
-        chunks: Final = self._ended_by_upstream_error([])
+    @pytest.mark.parametrize(
+        "lead", [[], [STREAM_SSE_KEEPALIVE_PING_BYTES]], ids=["error-alone", "error-after-a-keepalive-ping"]
+    )
+    async def test_stream_of_only_an_upstream_error_is_passed_through_verbatim(self, lead: list[bytes]):
+        chunks: Final = self._ended_by_upstream_error(lead)
 
         out: Final = await self._drain(self.blocking, chunks)
 
