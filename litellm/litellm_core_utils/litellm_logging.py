@@ -1593,6 +1593,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.enqueue_deferred_logging: Callable[[], None] | None = None
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
+        self._async_success_start_time: datetime.datetime | None = None
         self._sync_success_scheduled: bool = False
         self._held_sync_success: _HeldSyncSuccess | None = None
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
@@ -4301,8 +4302,15 @@ class Logging(LiteLLMLoggingBaseClass):
         time. A claimed log parked in the deferred slot never runs once a 499 interrupts, so it stays False."""
         return self._async_success_enqueued
 
-    def mark_async_success_log_enqueued(self) -> None:
+    def mark_async_success_log_enqueued(self, start_time: datetime.datetime | None = None) -> None:
         self._async_success_enqueued = True
+        self._async_success_start_time = start_time
+
+    @property
+    def success_log_start_time(self) -> datetime.datetime | None:
+        if self.deferred_success_result is not None:
+            return self.deferred_success_result[1]
+        return self._async_success_start_time
 
     def claim_async_success_log(self) -> bool:
         """One async success log per request. The innermost @client wrapper always exits first,

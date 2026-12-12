@@ -1165,7 +1165,7 @@ class LLMCachingHandler:
 
         from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
-        logging_obj.mark_async_success_log_enqueued()
+        logging_obj.mark_async_success_log_enqueued(start_time)
         GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
             async_coroutine=logging_obj.async_success_handler(
                 result=cached_result,

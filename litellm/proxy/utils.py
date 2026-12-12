@@ -2454,17 +2454,24 @@ def _logged_under_the_failed_call(payload: object, call_id: str | None) -> objec
     return {**logged, "id": call_id}
 
 
-def _failure_row_beside_the_success_row(failure_payload: object, success_payload: object) -> Mapping[str, object]:
+def _logged_success_start(success: Mapping[str, object]) -> datetime | None:
+    logged_start: Final = success.get("startTime")
+    if success.get("status") != "success" or not isinstance(logged_start, int | float):
+        return None
+    return datetime.fromtimestamp(logged_start, tz=timezone.utc).astimezone().replace(tzinfo=None)
+
+
+def _failure_row_beside_the_success_row(
+    failure_payload: object, success_payload: object, success_log_start: datetime | None = None
+) -> Mapping[str, object]:
     failure: Final = _as_str_mapping(failure_payload)
     success: Final = _as_str_mapping(success_payload)
-    success_start: Final = success.get("startTime")
-    if success.get("status") != "success" or not isinstance(success_start, int | float):
+    success_start: Final = success_log_start if success_log_start is not None else _logged_success_start(success)
+    if success_start is None:
         return _EMPTY_LIFT
-    started_with_the_success: Final = {
-        "start_time": datetime.fromtimestamp(success_start, tz=timezone.utc).astimezone().replace(tzinfo=None)
-    }
+    started_with_the_success: Final = {"start_time": success_start}
     failure_id: Final = failure.get("id")
-    if not isinstance(failure_id, str) or failure_id != success.get("id"):
+    if success.get("status") != "success" or not isinstance(failure_id, str) or failure_id != success.get("id"):
         return MappingProxyType(started_with_the_success)
     return MappingProxyType(
         {
@@ -5367,10 +5374,16 @@ class ProxyLogging:
 
         failure_request: Final = ProxyLogging._failure_request(request_data, in_flight_logging_obj)
         failure_logging_obj: Final = failure_request.get("litellm_logging_obj")
+        call_that_succeeded_first: Final = (
+            logging_obj if in_flight_logging_obj is None and isinstance(logging_obj, Logging) else None
+        )
         success_logged_before_the_failure: Final = (
-            logging_obj.model_call_details.get("standard_logging_object")
-            if in_flight_logging_obj is None and isinstance(logging_obj, Logging)
-            else None
+            None
+            if call_that_succeeded_first is None
+            else call_that_succeeded_first.model_call_details.get("standard_logging_object")
+        )
+        success_log_start: Final = (
+            None if call_that_succeeded_first is None else call_that_succeeded_first.success_log_start_time
         )
 
         # Auth and pass-through failure bodies are unstripped client input, and
@@ -5428,7 +5441,7 @@ class ProxyLogging:
         )
         failure_request.update(
             _failure_row_beside_the_success_row(
-                failure_request.get("standard_logging_object"), success_logged_before_the_failure
+                failure_request.get("standard_logging_object"), success_logged_before_the_failure, success_log_start
             )
         )
 

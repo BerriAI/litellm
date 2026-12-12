@@ -6795,6 +6795,91 @@ async def test_a_stream_a_callback_fails_after_keeps_its_failure_row_beside_its_
     assert started["failure"] == started["success"]
 
 
+async def _served_image(call_kwargs: Mapping[str, object], logging_obj: Logging) -> None:
+    _ = await litellm.aimage_generation(
+        **call_kwargs, litellm_logging_obj=logging_obj, mock_response="data:image/png;base64,AAAA"
+    )
+
+
+async def _served_chat_from_the_cache(call_kwargs: Mapping[str, object], logging_obj: Logging) -> None:
+    from litellm.litellm_core_utils.hidden_params import served_from_cache
+
+    assert litellm.cache is not None
+    await litellm.cache.async_add_cache(litellm.mock_completion(**call_kwargs, mock_response="cached"), **call_kwargs)
+    response: Final = await litellm.acompletion(**call_kwargs, litellm_logging_obj=logging_obj, mock_response="live")
+    assert served_from_cache(response)
+
+
+_NON_STREAMS_REFUSED_AFTER_THE_RESPONSE: Final = (
+    pytest.param(
+        "aimage_generation",
+        "/v1/images/generations",
+        MappingProxyType({"model": "gpt-image-2", "prompt": "a plain red cube"}),
+        _served_image,
+        id="image",
+    ),
+    pytest.param(
+        "acompletion",
+        "/chat/completions",
+        MappingProxyType(
+            {"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "a plain red cube"}], "caching": True}
+        ),
+        _served_chat_from_the_cache,
+        id="chat-from-the-cache",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "request_route", "call_kwargs", "served"), _NON_STREAMS_REFUSED_AFTER_THE_RESPONSE
+)
+@pytest.mark.parametrize("success_logged_first", _SUCCESS_LOG_TIMINGS)
+async def test_a_response_a_post_call_hook_refuses_starts_its_failure_row_with_its_success_row(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    request_route: str,
+    call_kwargs: Mapping[str, object],
+    served: Callable[[Mapping[str, object], Logging], Awaitable[None]],
+    success_logged_first: bool,
+) -> None:
+    from litellm.caching.caching import Cache, DualCache
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.utils import Rules, function_setup
+
+    rows: Final = _SpendRowIds()
+    monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: rows)])
+    monkeypatch.setattr(litellm, "cache", Cache())
+    logging_obj, request_kwargs = function_setup(
+        original_function=call_type,
+        rules_obj=Rules(),
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=f"refused-{call_type}",
+        **call_kwargs,
+    )
+    logging_obj.dynamic_async_success_callbacks = [rows]
+    request_data: Final[dict[str, object]] = {**request_kwargs, "litellm_logging_obj": logging_obj}
+    released: Final = asyncio.Event()
+    if success_logged_first:
+        released.set()
+
+    with _tasks_the_stream_starts_held(request_data, None, UserAPIKeyAuth(), logging_obj, released):
+        await served(call_kwargs, logging_obj)
+        if success_logged_first:
+            await _eventually(lambda: bool(rows.python_writer))
+        await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
+            request_data=request_data,
+            original_exception=_violation(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route=request_route),
+        )
+        released.set()
+    await _eventually(lambda: len(rows.python_writer) == 2)
+
+    started: Final = {status: start for status, _, start in rows.python_writer}
+    assert sorted(started) == ["failure", "success"]
+    assert started["failure"] == started["success"]
+
+
 def _served_chat_echoing_its_prompt(logging_obj: Logging) -> AsyncIterator[object]:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
     from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
