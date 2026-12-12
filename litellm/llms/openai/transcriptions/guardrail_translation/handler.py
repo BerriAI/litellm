@@ -5,15 +5,21 @@ This module provides guardrail translation support for OpenAI's audio transcript
 The handler processes the output transcribed text (input is audio, so no text to guardrail).
 """
 
+import asyncio
+import re
+import string
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterator, Mapping
-from itertools import accumulate, chain
+from difflib import SequenceMatcher
+from itertools import accumulate, chain, groupby, islice, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -25,7 +31,24 @@ if TYPE_CHECKING:
 
 
 _TRANSCRIPT_ENTRIES: Final = TypeAdapter(tuple[Mapping[str, object], ...])
-_ENTRY_TEXT_KEYS: Final = (("segments", "text", "\n"), ("words", "word", " "))
+_LINE_SEPARATOR: Final = "\n"
+_ENTRY_TEXT_KEYS: Final = (("segments", "text", _LINE_SEPARATOR), ("words", "word", " "))
+_SENTENCE_ENDS: Final = ".,;:!?"
+_UNSPACED_SCRIPTS: Final = "\u3001-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
+_ANCHOR_WIDTHS: Final = (1, 2, 4, 8, 16, 32)
+_TOKEN: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]|[^\\s{_UNSPACED_SCRIPTS}]+")
+_UNSPACED: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]")
+_SPACE_BY_UNSPACED: Final = re.compile(f"(?<=\\S) +(?=[{_UNSPACED_SCRIPTS}])|(?<=[{_UNSPACED_SCRIPTS}]) +(?=\\S)")
+_ALNUM_RUN: Final = re.compile(r"[^\W_]+")
+_SHORTEST_INNER_MASK: Final = 3
+_SOURCE_AGREEMENT: Final = 0.75
+_BRACKET_PAIRS: Final = ("()", "[]", "{}", "<>", "（）", "［］", "｛｝", "〈〉", "《》", "「」", "『』", "【】", "〔〕")
+_INNERMOST_BRACKETED: Final = re.compile(
+    "|".join(
+        f"{re.escape(opening)}[^{re.escape(''.join(_BRACKET_PAIRS))}]*{re.escape(closing)}"
+        for opening, closing in _BRACKET_PAIRS
+    )
+)
 
 
 def _transcript_entries(response: "TranscriptionResponse", field: str) -> tuple[Mapping[str, object], ...]:
@@ -54,51 +77,444 @@ def _common_prefix_length(originals: tuple[str, ...], guardrailed: tuple[str, ..
     )
 
 
+def _gap(left: str, right: str) -> str:
+    symbol_pair: Final = len(left) == len(right) == 1 and not left.isalnum() and not right.isalnum()
+    return "" if symbol_pair or _UNSPACED.match(left[-1:]) or _UNSPACED.match(right) else " "
+
+
+def _joined(tokens: tuple[str, ...]) -> str:
+    gaps: Final = tuple(_gap(left, right) for left, right in pairwise(tokens))
+    return "".join(chain.from_iterable(zip(tokens, (*gaps, ""))))
+
+
 def _merged_into_first(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
-    return tuple(" ".join(guardrailed) if index == 0 else "" for index in range(len(originals)))
+    return tuple(_joined(guardrailed) if index == 0 else "" for index in range(len(originals)))
 
 
-def _unique_anchors(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
-    original_counts: Final = Counter(originals)
-    guardrailed_counts: Final = Counter(guardrailed)
+def _glued_count(originals: tuple[str, ...], glued: str) -> int:
+    ends: Final = tuple(accumulate(len(original) for original in originals[:-1]))
+    return next(
+        (
+            index
+            for index, (original, end) in enumerate(zip(originals, ends))
+            if end >= len(glued) or not glued.startswith(original, end - len(original))
+        ),
+        len(ends),
+    )
+
+
+def _reversed_texts(texts: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(text[::-1] for text in reversed(texts))
+
+
+def _word_start(ends: tuple[int, ...], index: int) -> int:
+    return ends[index - 1] if index else 0
+
+
+def _owned_pieces(
+    opcode: tuple[str, int, int, int, int], glued: str, ends: tuple[int, ...]
+) -> Iterator[tuple[int, str]]:
+    tag, glued_start, glued_end, start, end = opcode
+    if tag != "equal":
+        owner: Final = bisect_right(ends, start if end > start else max(start - 1, 0))
+        return iter(((owner, glued[glued_start:glued_end]),))
+    return (
+        (
+            index,
+            glued[
+                glued_start + max(start, _word_start(ends, index)) - start : glued_start + min(end, ends[index]) - start
+            ],
+        )
+        for index in range(bisect_right(ends, start), bisect_right(ends, end - 1) + 1)
+    )
+
+
+def _spans_words(opcode: tuple[str, int, int, int, int], ends: tuple[int, ...]) -> bool:
+    tag, _, _, start, end = opcode
+    return tag == "equal" and bisect_right(ends, start) != bisect_right(ends, end - 1)
+
+
+def _one_replace(group: tuple[tuple[str, int, int, int, int], ...]) -> tuple[str, int, int, int, int]:
+    if len(group) == 1:
+        return group[0]
+    return ("replace", group[0][1], group[-1][2], group[0][3], group[-1][4])
+
+
+def _inserted_brackets(opcodes: tuple[tuple[str, int, int, int, int], ...], glued: str) -> tuple[tuple[int, int], ...]:
+    kept: Final = tuple((glued_start, glued_end) for tag, glued_start, glued_end, _, _ in opcodes if tag == "equal")
+    kept_ends: Final = tuple(end for _, end in kept)
+    return tuple(
+        match.span()
+        for match in _INNERMOST_BRACKETED.finditer(glued)
+        if _first_overlapping(kept, kept_ends, match.start(), match.start() + 1) is None
+    )
+
+
+def _brackets_kept_whole(
+    opcodes: tuple[tuple[str, int, int, int, int], ...], glued: str
+) -> tuple[tuple[str, int, int, int, int], ...]:
+    spans: Final = _inserted_brackets(opcodes, glued)
+    span_ends: Final = tuple(end for _, end in spans)
+    groups: Final = groupby(opcodes, key=lambda opcode: _first_overlapping(spans, span_ends, opcode[1], opcode[2]))
+    return tuple(
+        chain.from_iterable(group if span is None else (_one_replace(tuple(group)),) for span, group in groups)
+    )
+
+
+def _glued_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
+    glued: Final = _joined(guardrailed)
+    ends: Final = tuple(accumulate(map(len, originals)))
+    opcodes: Final = _brackets_kept_whole(
+        tuple(_anchored_opcodes(tuple(glued), tuple("".join(originals)), 0, 0, 0)), glued
+    )
+    if not any(_spans_words(opcode, ends) for opcode in opcodes):
+        return _merged_into_first(originals, guardrailed)
+    pieces: Final = chain.from_iterable(_owned_pieces(opcode, glued, ends) for opcode in opcodes)
+    owned: Final = MappingProxyType(
+        {index: "".join(piece for _, piece in group) for index, group in groupby(pieces, key=lambda piece: piece[0])}
+    )
+    return tuple(owned.get(index, "").strip() for index in range(len(originals)))
+
+
+def _unanchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
+    if not guardrailed or depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return _merged_into_first(originals, guardrailed)
+    leading: Final = _glued_count(originals, guardrailed[0])
+    if leading:
+        rest: Final = guardrailed[0][sum(map(len, originals[:leading])) :]
+        return (*originals[:leading], *_aligned_texts(originals[leading:], (rest, *guardrailed[1:]), depth + 1))
+    trailing: Final = _glued_count(_reversed_texts(originals), guardrailed[-1][::-1])
+    if trailing:
+        kept: Final = guardrailed[-1][: len(guardrailed[-1]) - sum(map(len, originals[-trailing:]))]
+        return (*_aligned_texts(originals[:-trailing], (*guardrailed[:-1], kept), depth + 1), *originals[-trailing:])
+    return _glued_texts(originals, guardrailed)
+
+
+def _runs(tokens: tuple[str, ...], width: int) -> tuple[tuple[str, ...], ...]:
+    return tuple(zip(*(tokens[offset:] for offset in range(width))))
+
+
+def _unique_anchors(
+    originals: tuple[str, ...], guardrailed: tuple[str, ...], width: int
+) -> tuple[tuple[int, int], ...]:
+    original_runs: Final = _runs(originals, width)
+    guardrailed_runs: Final = _runs(guardrailed, width)
+    original_counts: Final = Counter(original_runs)
+    guardrailed_counts: Final = Counter(guardrailed_runs)
     guardrailed_positions: Final = MappingProxyType(
-        {text: index for index, text in enumerate(guardrailed) if guardrailed_counts[text] == 1}
+        {run: index for index, run in enumerate(guardrailed_runs) if guardrailed_counts[run] == 1}
     )
     return tuple(
-        (index, guardrailed_positions[text])
-        for index, text in enumerate(originals)
-        if original_counts[text] == 1 and text in guardrailed_positions
+        (index, guardrailed_positions[run])
+        for index, run in enumerate(original_runs)
+        if original_counts[run] == 1 and run in guardrailed_positions
     )
 
 
-def _anchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
-    anchors: Final = _unique_anchors(originals, guardrailed)
-    if not anchors:
-        return _merged_into_first(originals, guardrailed)
-    original_index, guardrailed_index = anchors[len(anchors) // 2]
+def _middle_anchor(
+    first: tuple[str, ...], second: tuple[str, ...], widths: tuple[int, ...]
+) -> tuple[int, int, int] | None:
+    found: Final = next(
+        ((width, anchors) for width in widths if (anchors := _unique_anchors(first, second, width))),
+        None,
+    )
+    if found is None:
+        return None
+    width, matches = found
+    first_index, second_index = matches[len(matches) // 2]
+    return first_index, second_index, width
+
+
+def _splits_a_bracket_pair(tokens: tuple[str, ...]) -> bool:
+    present: Final = frozenset(tokens)
+    return any(opening in present and closing in present for opening, closing in _BRACKET_PAIRS)
+
+
+def _anchored_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int) -> tuple[str, ...]:
+    same_length: Final = len(guardrailed) == len(originals)
+    anchor: Final = (
+        _middle_anchor(originals, guardrailed, (1,) if same_length else _ANCHOR_WIDTHS)
+        if depth < DEFAULT_MAX_RECURSE_DEPTH
+        else None
+    )
+    if anchor is None:
+        return (
+            guardrailed
+            if same_length and not _splits_a_bracket_pair(guardrailed)
+            else _unanchored_texts(originals, guardrailed, depth)
+        )
+    original_index, guardrailed_index, width = anchor
     return (
-        *_aligned_texts(originals[:original_index], guardrailed[:guardrailed_index]),
-        guardrailed[guardrailed_index],
-        *_aligned_texts(originals[original_index + 1 :], guardrailed[guardrailed_index + 1 :]),
+        *_aligned_texts(originals[:original_index], guardrailed[:guardrailed_index], depth + 1),
+        *guardrailed[guardrailed_index : guardrailed_index + width],
+        *_aligned_texts(originals[original_index + width :], guardrailed[guardrailed_index + width :], depth + 1),
     )
 
 
-def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...]) -> tuple[str, ...]:
-    if len(guardrailed) == len(originals):
-        return guardrailed
+def _aligned_texts(originals: tuple[str, ...], guardrailed: tuple[str, ...], depth: int = 0) -> tuple[str, ...]:
     prefix: Final = _common_prefix_length(originals, guardrailed)
     suffix: Final = _common_prefix_length(originals[prefix:][::-1], guardrailed[prefix:][::-1])
     return (
         *guardrailed[:prefix],
-        *_anchored_texts(originals[prefix : len(originals) - suffix], guardrailed[prefix : len(guardrailed) - suffix]),
+        *_anchored_texts(
+            originals[prefix : len(originals) - suffix], guardrailed[prefix : len(guardrailed) - suffix], depth
+        ),
         *guardrailed[len(guardrailed) - suffix :],
     )
 
 
-def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...]:
+def _split_symbols(match: re.Match[str]) -> tuple[str, ...]:
+    run: Final = match.group()
+    before: Final = match.string[match.start() - 1 : match.start()]
+    after: Final = match.string[match.end() : match.end() + 1]
+    beside_unspaced: Final = _UNSPACED.match(before) or _UNSPACED.match(after)
+    return tuple(run) if beside_unspaced and not any(map(str.isalnum, run)) else (run,)
+
+
+def _tokens(text: str) -> tuple[str, ...]:
+    return tuple(chain.from_iterable(map(_split_symbols, _TOKEN.finditer(text))))
+
+
+def _with_tokens(text: str, tokens: Iterator[str]) -> str:
+    return _TOKEN.sub(lambda match: "".join(islice(tokens, len(_split_symbols(match)))), text)
+
+
+def _normalized(tokens: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple((token.strip(string.punctuation) or token).casefold() for token in tokens)
+
+
+def _punctuation_around(token: str) -> tuple[str, str]:
+    start: Final = len(token) - len(token.lstrip(string.punctuation))
+    end: Final = start + len(token.strip(string.punctuation))
+    return token[:start], token[end:]
+
+
+def _changed(original: str, change: str) -> bool:
+    return _normalized((original,)) != _normalized((change,))
+
+
+def _carried_token(copy: str, original: str, change: str) -> str:
+    if not _changed(original, change):
+        return copy
+    if copy == original:
+        return change
+    copy_lead, copy_trail = _punctuation_around(copy)
+    original_lead, original_trail = _punctuation_around(original)
+    return copy_lead + change.removeprefix(original_lead).removesuffix(original_trail) + copy_trail
+
+
+def _letters_and_digits(tokens: tuple[str, ...]) -> str:
+    return "".join(filter(str.isalnum, "".join(tokens))).casefold()
+
+
+def _spelled_alike(copies: tuple[str, ...], originals: tuple[str, ...]) -> bool:
+    return _letters_and_digits(copies) == _letters_and_digits(originals)
+
+
+def _letter_spans(tokens: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
+    ends: Final = tuple(accumulate(len(_letters_and_digits((token,))) for token in tokens))
+    return tuple(zip((0, *ends[:-1]), ends))
+
+
+def _first_overlapping(
+    spans: tuple[tuple[int, int], ...], span_ends: tuple[int, ...], start: int, end: int
+) -> int | None:
+    index: Final = bisect_right(span_ends, start)
+    return index if index < len(spans) and spans[index][0] < end else None
+
+
+def _touching(start: int, end: int) -> tuple[int, int]:
+    return (start - 1, end + 1) if start == end else (start, end)
+
+
+def _holds(letters: str, runs: frozenset[str], masked_word: str) -> bool:
+    if masked_word.isascii() and len(masked_word) < _SHORTEST_INNER_MASK:
+        return masked_word in runs
+    return masked_word in letters
+
+
+def _unmasked(copy: str, masked: frozenset[str]) -> str:
+    letters: Final = _letters_and_digits((copy,))
+    runs: Final = frozenset(_ALNUM_RUN.findall(copy.casefold()))
+    return "" if any(_holds(letters, runs, word) for word in masked) else copy
+
+
+def _resplit_copy(copy: str, owned: str | None, overlaps_change: bool, masked: frozenset[str]) -> str:
+    if owned is not None:
+        return owned
+    return "" if overlaps_change else _unmasked(copy, masked)
+
+
+def _resplit_span(
+    copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], masked: frozenset[str]
+) -> tuple[str, ...]:
+    changed: Final = tuple(
+        (span, change)
+        for span, original, change in zip(_letter_spans(originals), originals, changes)
+        if _changed(original, change)
+    )
+    if any(start == end for (start, end), _ in changed):
+        return tuple("" for _ in copies)
+    changed_spans: Final = tuple(span for span, _ in changed)
+    changed_ends: Final = tuple(end for _, end in changed_spans)
+    copy_spans: Final = tuple(_touching(*span) for span in _letter_spans(copies))
+    copy_ends: Final = tuple(end for _, end in copy_spans)
+    owners: Final = tuple(_first_overlapping(copy_spans, copy_ends, *span) for span in changed_spans)
+    owned: Final = MappingProxyType(
+        {
+            owner: _joined(tuple(filter(None, (change for _, (_, change) in group))))
+            for owner, group in groupby(zip(owners, changed), key=lambda pair: pair[0])
+        }
+    )
+    return tuple(
+        _resplit_copy(
+            copy, owned.get(index), _first_overlapping(changed_spans, changed_ends, *span) is not None, masked
+        )
+        for index, (copy, span) in enumerate(zip(copies, copy_spans))
+    )
+
+
+def _carried_span(
+    tag: str, copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], masked: frozenset[str]
+) -> tuple[str, ...]:
+    if originals == changes:
+        return copies if tag == "equal" else tuple(_unmasked(copy, masked) for copy in copies)
+    if tag == "equal":
+        return tuple(_carried_token(*token) for token in zip(copies, originals, changes))
+    if _spelled_alike(copies, originals):
+        return _resplit_span(copies, originals, changes, masked)
+    return _merged_into_first(copies, tuple(change for change in changes if change))
+
+
+def _anchored_opcodes(
+    copies: tuple[str, ...], originals: tuple[str, ...], copy_offset: int, original_offset: int, depth: int
+) -> Iterator[tuple[str, int, int, int, int]]:
+    anchor: Final = _middle_anchor(copies, originals, _ANCHOR_WIDTHS) if depth < DEFAULT_MAX_RECURSE_DEPTH else None
+    if anchor is None:
+        return (
+            (tag, i1 + copy_offset, i2 + copy_offset, j1 + original_offset, j2 + original_offset)
+            for tag, i1, i2, j1, j2 in SequenceMatcher(None, copies, originals).get_opcodes()
+        )
+    copy_index, original_index, width = anchor
+    before: Final = _common_prefix_length(copies[:copy_index][::-1], originals[:original_index][::-1])
+    after: Final = _common_prefix_length(copies[copy_index + width :], originals[original_index + width :])
+    copy_start, copy_end = copy_index - before, copy_index + width + after
+    original_start, original_end = original_index - before, original_index + width + after
+    return chain(
+        _anchored_opcodes(copies[:copy_start], originals[:original_start], copy_offset, original_offset, depth + 1),
+        (
+            (
+                "equal",
+                copy_offset + copy_start,
+                copy_offset + copy_end,
+                original_offset + original_start,
+                original_offset + original_end,
+            ),
+        ),
+        _anchored_opcodes(
+            copies[copy_end:],
+            originals[original_end:],
+            copy_offset + copy_end,
+            original_offset + original_end,
+            depth + 1,
+        ),
+    )
+
+
+def _copy_opcodes(copies: tuple[str, ...], originals: tuple[str, ...]) -> Iterator[tuple[str, int, int, int, int]]:
+    normalized_copies: Final = _normalized(copies)
+    normalized_originals: Final = _normalized(originals)
+    if normalized_copies == normalized_originals:
+        return iter((("equal", 0, len(copies), 0, len(originals)),))
+    return _anchored_opcodes(normalized_copies, normalized_originals, 0, 0, 0)
+
+
+def _exposes_a_change(
+    copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], index: int
+) -> bool:
+    copied: Final = "".join(copies)
+    return any(
+        _changed(originals[i], changes[i]) and copied not in changes[i]
+        for i in (index - 1, index)
+        if 0 <= i < len(originals)
+    )
+
+
+def _carried_opcode(
+    copies: tuple[str, ...],
+    originals: tuple[str, ...],
+    changes: tuple[str, ...],
+    masked: frozenset[str],
+    opcode: tuple[str, int, int, int, int],
+) -> tuple[str, ...]:
+    tag, i1, i2, j1, j2 = opcode
+    if j1 == j2 and _exposes_a_change(copies[i1:i2], originals, changes, j1):
+        return tuple("" for _ in copies[i1:i2])
+    return _carried_span(tag, copies[i1:i2], originals[j1:j2], changes[j1:j2], masked)
+
+
+def _carried_text(copy: str, originals: tuple[str, ...], changes: tuple[str, ...]) -> str:
+    copies: Final = _tokens(copy)
+    masked: Final = frozenset(
+        filter(
+            None,
+            (
+                _letters_and_digits((original,))
+                for original, change in zip(originals, changes)
+                if _changed(original, change)
+            ),
+        )
+    )
+    carried: Final = chain.from_iterable(
+        _carried_opcode(copies, originals, changes, masked, opcode) for opcode in _copy_opcodes(copies, originals)
+    )
+    return _with_tokens(copy, iter(carried))
+
+
+def _mostly_kept(originals: tuple[str, ...], changes: tuple[str, ...], returned: tuple[str, ...]) -> bool:
+    kept: Final = sum(original == change for original, change in zip(_normalized(originals), _normalized(changes)))
+    return 2 * kept >= min(len(originals), len(returned))
+
+
+def _places_every_word(originals: tuple[str, ...], returned: tuple[str, ...]) -> bool:
+    return _letters_and_digits(_aligned_texts(originals, returned)) == _letters_and_digits(returned)
+
+
+def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> int:
+    if len(returned_texts) != 1:
+        return 0
+    returned: Final = _tokens(returned_texts[0])
+    returned_counts: Final = Counter(returned)
+    sent: Final = tuple(Counter(_tokens(text)) for text in sent_texts)
+    overlaps: Final = tuple((tokens & returned_counts).total() for tokens in sent)
+    best: Final = max(range(len(overlaps)), key=overlaps.__getitem__)
+    if best == 0 or overlaps[best] < _SOURCE_AGREEMENT * sent[best].total():
+        return 0
+    return best if _places_every_word(_tokens(sent_texts[best]), returned) else 0
+
+
+def _written_indexes(returned_texts: tuple[str, ...], source: int) -> range:
+    return range(source, source + 1) if source else range(len(returned_texts))
+
+
+def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...], source: int) -> tuple[str, ...]:
     if returned_texts == sent_texts[: len(returned_texts)]:
         return sent_texts
-    return _aligned_texts(sent_texts, returned_texts)
+    if len(returned_texts) == len(sent_texts):
+        return returned_texts
+    if len(returned_texts) > len(sent_texts):
+        return _aligned_texts(sent_texts, returned_texts)
+    originals: Final = _tokens(sent_texts[source])
+    returned: Final = _tokens(returned_texts[0])
+    changes: Final = _aligned_texts(originals, returned)
+    written: Final = _written_indexes(returned_texts, source)
+    kept: Final = _mostly_kept(originals, changes, returned)
+    return tuple(
+        returned_texts[index - written.start]
+        if index in written
+        else (_carried_text(copy, originals, changes) if kept else "")
+        for index, copy in enumerate(sent_texts)
+    )
 
 
 def _entry_line_spans(texts: tuple[str, ...], separator: str) -> tuple[tuple[int, int], ...]:
@@ -106,10 +522,21 @@ def _entry_line_spans(texts: tuple[str, ...], separator: str) -> tuple[tuple[int
     return tuple(zip((0, *ends[:-1]), ends))
 
 
+def _lines_lost(texts: tuple[str, ...], joined: str, separator: str) -> bool:
+    return separator == _LINE_SEPARATOR and joined.count(separator) != separator.join(texts).count(separator)
+
+
 def _regrouped_entry_texts(texts: tuple[str, ...], joined: str, separator: str) -> Iterator[str]:
-    original_lines: Final = tuple(separator.join(texts).split(separator))
-    aligned_lines: Final = _aligned_texts(original_lines, tuple(joined.split(separator)))
-    return (separator.join(aligned_lines[start:end]) for start, end in _entry_line_spans(texts, separator))
+    if _lines_lost(texts, joined, separator):
+        tokens: Final = iter(_aligned_texts(_tokens(separator.join(texts)), _tokens(joined)))
+        return (_with_tokens(text, tokens) for text in texts)
+    pieces: Final = tuple(joined.split(separator))
+    aligned: Final = (
+        pieces
+        if separator == _LINE_SEPARATOR
+        else _aligned_texts(tuple(separator.join(texts).split(separator)), pieces)
+    )
+    return (separator.join(aligned[start:end]) for start, end in _entry_line_spans(texts, separator))
 
 
 def _polished_text(response: "TranscriptionResponse") -> tuple[str, ...]:
@@ -117,29 +544,54 @@ def _polished_text(response: "TranscriptionResponse") -> tuple[str, ...]:
     return (polished,) if isinstance(polished, str) else ()
 
 
+def _tidied(original: str, text: str, punctuated: bool) -> str:
+    if text == original or not original.strip():
+        return text
+    collapsed: Final = re.sub(r" +(?=[,.](?:\s|$))", "", re.sub(" {2,}", " ", text))
+    spaced: Final = collapsed if _SPACE_BY_UNSPACED.search(original) else _SPACE_BY_UNSPACED.sub("", collapsed)
+    trimmed: Final = spaced if original[-1].isspace() else spaced.rstrip()
+    if punctuated or original.rstrip()[-1] in _SENTENCE_ENDS:
+        return trimmed
+    return trimmed.rstrip(_SENTENCE_ENDS) or trimmed
+
+
 def _guardrailed_entry(entry: Mapping[str, object], key: str, guardrailed: Iterator[str]) -> Mapping[str, object]:
     original: Final = entry.get(key)
     return {**entry, key: next(guardrailed, original)} if isinstance(original, str) else entry
 
 
+def _entry_replacements(texts: tuple[str, ...], joined: str, separator: str, derived: bool) -> Iterator[str]:
+    replacements: Final = _regrouped_entry_texts(texts, joined, separator)
+    if not derived and not _lines_lost(texts, joined, separator):
+        return replacements
+    punctuated: Final = not derived or any(text.rstrip().endswith(tuple(_SENTENCE_ENDS)) for text in texts)
+    return (_tidied(text, replacement, punctuated) for text, replacement in zip(texts, replacements))
+
+
 def _guardrailed_entries(
-    response: "TranscriptionResponse", field: str, key: str, separator: str, guardrailed: Iterator[str]
+    response: "TranscriptionResponse", field: str, key: str, separator: str, guardrailed: Iterator[tuple[str, bool]]
 ) -> tuple[tuple[str, object], ...]:
     texts: Final = _field_texts(response, field, key)
-    joined: Final = next(guardrailed, None) if texts else None
-    if joined is None:
+    applied: Final = next(guardrailed, None) if texts else None
+    if applied is None:
         return ()
-    replacements: Final = _regrouped_entry_texts(texts, joined, separator)
+    joined, derived = applied
+    replacements: Final = _entry_replacements(texts, joined, separator, derived)
     entries: Final = _transcript_entries(response, field)
     return ((field, [_guardrailed_entry(entry, key, replacements) for entry in entries]),)
 
 
+def _guardrailed_text(original: str, guardrailed: Iterator[tuple[str, bool]]) -> str:
+    text, derived = next(guardrailed, (original, False))
+    return _tidied(original, text, punctuated=False) if derived else text
+
+
 def _guardrailed_fields(
-    response: "TranscriptionResponse", original_text: str, guardrailed: Iterator[str]
+    response: "TranscriptionResponse", original_text: str, guardrailed: Iterator[tuple[str, bool]]
 ) -> tuple[tuple[str, object], ...]:
     polished: Final = _polished_text(response)
-    text: Final = (("text", next(guardrailed, original_text)),)
-    polished_field: Final = (("polished_text", next(guardrailed, polished[0])),) if polished else ()
+    text: Final = (("text", _guardrailed_text(original_text, guardrailed)),)
+    polished_field: Final = (("polished_text", _guardrailed_text(polished[0], guardrailed)),) if polished else ()
     entry_fields: Final = tuple(
         chain.from_iterable(
             _guardrailed_entries(response, field, key, separator, guardrailed)
@@ -147,6 +599,22 @@ def _guardrailed_fields(
         )
     )
     return (*text, *polished_field, *entry_fields)
+
+
+def _guardrailed_response_fields(
+    response: "TranscriptionResponse", sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
+) -> tuple[tuple[str, object], ...]:
+    if len(returned_texts) == sum(map(bool, sent_texts)) < len(sent_texts):
+        filled: Final = iter(returned_texts)
+        return _guardrailed_fields(
+            response, sent_texts[0], ((next(filled) if text else text, False) for text in sent_texts)
+        )
+    source: Final = _source_index(sent_texts, returned_texts)
+    applied: Final = _applied_texts(sent_texts, returned_texts, source)
+    written: Final = _written_indexes(returned_texts, source)
+    return _guardrailed_fields(
+        response, sent_texts[0], ((text, index not in written) for index, text in enumerate(applied))
+    )
 
 
 class OpenAIAudioTranscriptionHandler(BaseTranslation):
@@ -236,8 +704,8 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                 logging_obj=litellm_logging_obj,
             )
             returned_texts: Final = tuple(guardrailed_inputs.get("texts") or ())
-            aligned_texts: Final = _applied_texts(sent_texts, returned_texts)
-            for field, value in _guardrailed_fields(response, original_text, iter(aligned_texts)):
+            fields: Final = await asyncio.to_thread(_guardrailed_response_fields, response, sent_texts, returned_texts)
+            for field, value in fields:
                 response[field] = value
 
             verbose_proxy_logger.debug(
