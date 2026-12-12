@@ -596,6 +596,7 @@ class RealTimeStreaming:
             turn_limiters, user_api_key_dict, logging_obj.model_call_details, model
         )
         self._ended_over_token_limit: bool = False
+        self._client_hung_up: bool = False
         self._refused_response_ids: frozenset[str] = frozenset()
         self._refused_item_ids: frozenset[str] = frozenset()
         self._over_limit_usage_wait: asyncio.Task[None] | None = None
@@ -2324,7 +2325,11 @@ class RealTimeStreaming:
             await self._end_backend_session(self._upstream_refusal(e) if self._backend_refused_session(close) else None)
             return OVER_TOKEN_LIMIT_CLOSE if self._ended_over_token_limit else close
         except asyncio.CancelledError:
-            await self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
+            await (
+                self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
+                if self._client_hung_up
+                else self._end_backend_session(self._refusal_before_relay_ended())
+            )
             raise
         except Exception as e:
             verbose_logger.exception("Error in backend to client send messages: %s", e)
@@ -2869,6 +2874,7 @@ class RealTimeStreaming:
                 await forward_task
                 return
             client_exit: Final = client_task.result() if client_task.done() else None
+            self._client_hung_up = client_exit is ClientLoopExit.CLIENT_DISCONNECTED
             if client_exit is ClientLoopExit.RELAY_FAILED and self.logging_obj:
                 self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
             if client_exit in (ClientLoopExit.CLIENT_DISCONNECTED, ClientLoopExit.RELAY_FAILED):

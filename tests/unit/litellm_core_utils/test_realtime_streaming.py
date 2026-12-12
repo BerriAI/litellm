@@ -8758,6 +8758,36 @@ class _ClientHangingUp:
         return None
 
 
+class _BackendFailingOnClientMessages(_OpenAIRealtimeBackend):
+    async def send(self, message: str) -> None:
+        if json.loads(message)["type"] != "response.cancel":
+            raise RuntimeError("relay bug")
+        await super().send(message)
+
+
+class _ClientSendingMidResponse:
+    def __init__(self, message: str) -> None:
+        self.headers: Final = {}
+        self.scope: Final = {"headers": []}
+        self._message: Final = message
+        self._response_streaming: Final = asyncio.Event()
+        self._sent: Final = asyncio.Event()
+
+    async def send_text(self, text: str) -> None:
+        if json.loads(text)["type"] == "response.output_text.delta":
+            self._response_streaming.set()
+
+    async def receive_text(self) -> str:
+        if self._sent.is_set():
+            return await _wait_forever()
+        await self._response_streaming.wait()
+        self._sent.set()
+        return self._message
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class _HungUpSession:
     relay: _RelaySession
@@ -8772,7 +8802,7 @@ class _HungUpSession:
 
 def _hung_up_session(
     backend: _OpenAIRealtimeBackend,
-    client: _ClientHangingUp | MagicMock,
+    client: _ClientHangingUp | _ClientSendingMidResponse | MagicMock,
     *,
     listens_only: bool = False,
     open_response_usage_wait_seconds: float = 5.0,
@@ -8911,6 +8941,18 @@ async def test_an_xai_session_hung_up_mid_response_ends_at_once_without_cancelli
     metered: Final = session.relay.logging.model_call_details[REALTIME_METERED_USAGE_KEY]
     assert isinstance(metered, RealtimeMeteredUsage)
     assert metered.audio_seconds_received == 1.0
+
+
+@pytest.mark.asyncio
+async def test_an_internal_error_forwarding_a_client_message_mid_response_ends_the_session_without_waiting_on_it():
+    backend: Final = _BackendFailingOnClientMessages(_STREAMING_RESPONSE, {})
+    client: Final = _ClientSendingMidResponse(json.dumps({"type": "input_audio_buffer.commit"}))
+    session: Final = _hung_up_session(backend, client)
+
+    await session.relay.run()
+
+    assert backend.cancelled == ()
+    assert len(session.relay.logging.logged_sessions) == 1
 
 
 @pytest.mark.asyncio
