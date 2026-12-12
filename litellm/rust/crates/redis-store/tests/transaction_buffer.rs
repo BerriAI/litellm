@@ -242,3 +242,54 @@ async fn a_redis_that_is_down_fails_every_push_and_pop() {
         "{pushed:?} {pushed_all:?} {trimmed:?} {popped:?} {popped_all:?}"
     );
 }
+
+#[rstest]
+#[tokio::test]
+async fn a_gateway_parks_every_failed_row_and_keeps_its_newest_count_snapshots(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let ttl = Duration::from_secs(60);
+    let buffer = TransactionBuffer::new(connect(&deployment)).with_limits(2, ttl);
+    let count = |route: &str| {
+        (
+            "2026-01-01".to_owned(),
+            "llm_api".to_owned(),
+            route.to_owned(),
+            Some(200),
+            3,
+            1,
+        )
+    };
+
+    let parked = buffer
+        .park_spend_logs(&values(&["first", "second", "third"]))
+        .await
+        .unwrap();
+    buffer.gateway_counts(&[]).await.unwrap();
+    for route in ["/a", "/b", "/c"] {
+        buffer.gateway_counts(&[count(route)]).await.unwrap();
+    }
+
+    assert_eq!(parked, 3);
+    assert_eq!(
+        listed(&raw, "litellm_spend_logs_buffer").await,
+        values(&["first", "second", "third"])
+    );
+    assert_eq!(
+        listed(&raw, "litellm_gateway_requests_buffer_v2").await,
+        values(&[
+            r#"[["2026-01-01","llm_api","/b",200,3,1]]"#,
+            r#"[["2026-01-01","llm_api","/c",200,3,1]]"#,
+        ])
+    );
+    for key in [
+        "litellm_spend_logs_buffer",
+        "litellm_gateway_requests_buffer_v2",
+    ] {
+        assert!(
+            matches!(raw.send(commands::ttl(key)).await.unwrap(), Ttl::Expires(left) if !left.is_zero() && left <= ttl)
+        );
+    }
+}
