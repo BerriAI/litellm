@@ -21,6 +21,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi.encoders import jsonable_encoder
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
@@ -28,6 +29,7 @@ import litellm
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import Field, Patch
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import (
     TokenDataCheckedFields,
@@ -40,6 +42,7 @@ from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.proxy.spend_tracking.compression_savings import extract_compression_saved_tokens
 from litellm.responses.main import mock_responses_api_response
 from litellm.types.decisions import (
@@ -286,6 +289,47 @@ def test_redaction_drops_the_answer_tokens_in_responses_api_logprobs_from_the_lo
     assert list(SECRET.encode()) not in _nested_values(logged), logged
     assert REDACTED_BY_LITELLM in json.dumps(logged), logged
     assert response.output[0].content[0].logprobs[0].token == SECRET, "the caller's own response keeps its logprobs"
+
+
+def test_redaction_hides_the_answer_of_a_responses_api_reply_the_client_gets_as_sent() -> None:
+    served: Final = OpenAIResponsesAPIConfig().transform_response_api_response(
+        model="gpt-5.6",
+        raw_response=httpx.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "created_at": 1,
+                "model": "gpt-5.6",
+                "object": "response",
+                "status": "completed",
+                "truncation": "",
+                "output": [
+                    {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": SECRET, "annotations": []}],
+                    }
+                ],
+            },
+        ),
+        logging_obj=Logging(
+            model="gpt-5.6",
+            messages=[],
+            stream=False,
+            call_type="responses",
+            start_time=None,
+            litellm_call_id="test",
+            function_id="test",
+        ),
+    )
+
+    logged: Final = _as_plain_data(perform_redaction({}, served))
+
+    assert SECRET not in json.dumps(logged), logged
+    assert REDACTED_BY_LITELLM in json.dumps(logged), logged
+    assert jsonable_encoder(served)["output"][0]["content"][0]["text"] == SECRET
 
 
 def test_an_opted_out_callback_gets_neither_the_prompt_nor_the_answer_of_a_stream_chunk() -> None:

@@ -29,6 +29,7 @@ from litellm.types.llms.openai import (
     MCPListToolsCompletedEvent,
     MCPListToolsFailedEvent,
     MCPListToolsInProgressEvent,
+    ResponseAPIUsage,
     ResponseInputParam,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
@@ -504,13 +505,16 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         if isinstance(self.base_iterator, BaseResponsesAPIStreamingIterator):
             self.base_iterator._restore_provider_response_headers(logged_event)
 
-    def _with_billed_usage(self, response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+    def usage_with_missing_counts_filled(self, usage: object) -> ResponseAPIUsage | None:
         base: Final = self.base_iterator
-        filled: Final = (
-            base.usage_with_missing_counts_filled(response.usage)
+        return (
+            base.usage_with_missing_counts_filled(usage)
             if isinstance(base, BaseResponsesAPIStreamingIterator)
             else None
         )
+
+    def _with_billed_usage(self, response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+        filled: Final = self.usage_with_missing_counts_filled(response.usage)
         return response if filled is None else response.model_copy(update={"usage": filled})
 
     def _round_billed_early(self) -> bool:

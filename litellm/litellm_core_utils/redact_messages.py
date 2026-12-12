@@ -42,6 +42,7 @@ from litellm.llms.vertex_ai.common_utils import (
     redact_vertex_ai_metadata_from_litellm_params,
     redact_vertex_ai_metadata_from_logged_object,
 )
+from litellm.responses.utils import responses_api_response_typed_where_valid
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
@@ -1183,14 +1184,14 @@ def perform_redaction(
         elif isinstance(_result, dict) and "output" in _result:
             return _redacted_responses_api_response(_result, redact_instructions=redact_streaming_responses)
         elif isinstance(_result, litellm.ResponsesAPIResponse):
-            if hasattr(_result, "output"):
-                _redact_responses_api_output(_result.output)
+            typed_result: Final = responses_api_response_typed_where_valid(_result)
+            _redact_responses_api_output(typed_result.output)
             # Redact reasoning field in ResponsesAPIResponse
-            if hasattr(_result, "reasoning") and _result.reasoning is not None:
-                _result.reasoning = None
-            return _result.model_copy(
+            if typed_result.reasoning is not None:
+                typed_result.reasoning = None
+            return typed_result.model_copy(
                 update={"instructions": REDACTED_BY_LITELLM}
-                if redact_streaming_responses and _result.instructions is not None
+                if redact_streaming_responses and typed_result.instructions is not None
                 else {}
             )
         elif isinstance(_result, litellm.EmbeddingResponse):

@@ -268,6 +268,10 @@ def responses_api_response_keeping_valid_fields(fields: Mapping[str, object]) ->
     return valid_part.model_copy(update={key: value for key, value in fields.items() if key in invalid})
 
 
+def responses_api_response_typed_where_valid(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+    return response.model_copy(update=dict(responses_api_response_keeping_valid_fields(dict(response))))
+
+
 @runtime_checkable
 class FillsMissingUsageCounts(Protocol):
     def usage_with_missing_counts_filled(self, usage: object) -> ResponseAPIUsage | None: ...

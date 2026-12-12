@@ -13,14 +13,18 @@ from typing import Final
 import httpx
 import pytest
 import respx
+from fastapi.encoders import jsonable_encoder
 
 import litellm
+from litellm.completion_extras.litellm_responses_transformation.transformation import (
+    LiteLLMResponsesTransformationHandler,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.perplexity.responses.transformation import PerplexityResponsesConfig
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import LlmProviders
+from litellm.types.utils import Choices, LlmProviders, ModelResponse, Usage
 from litellm.utils import ProviderConfigManager
 
 _SUCCESS_RESPONSE: Final[dict[str, object]] = {
@@ -653,3 +657,99 @@ async def test_aresponses_sends_tool_choice_and_parallel_tool_calls_to_perplexit
     assert sent["tools"] == [tool]
     assert sent["tool_choice"] == {"type": "function", "name": "get_time"}
     assert sent["parallel_tool_calls"] is False
+
+
+def test_reply_that_fails_validation_reaches_the_client_as_sent_while_chat_translation_reads_it_typed() -> None:
+    sent: Final = {
+        "background": False,
+        "completed_at": 1797036013,
+        "created_at": 1797036013,
+        "error": None,
+        "frequency_penalty": 0,
+        "id": "resp_304ea841",
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "instructions": None,
+        "max_output_tokens": 700,
+        "max_tool_calls": None,
+        "metadata": {},
+        "model": "xai/grok-4.7",
+        "object": "response",
+        "output": [
+            {
+                "id": "rs_1",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Periwinkle is a pale blue"}],
+            },
+            {
+                "content": [{"annotations": [], "text": "Periwinkle", "type": "output_text"}],
+                "id": "msg_49f1725b",
+                "role": "assistant",
+                "status": "completed",
+                "type": "message",
+            },
+        ],
+        "parallel_tool_calls": True,
+        "presence_penalty": 0,
+        "previous_response_id": None,
+        "prompt_cache_key": None,
+        "reasoning": None,
+        "safety_identifier": None,
+        "service_tier": "default",
+        "status": "incomplete",
+        "store": True,
+        "temperature": 1,
+        "text": {"format": {"type": "text"}},
+        "tool_choice": "auto",
+        "tools": [],
+        "top_logprobs": 0,
+        "top_p": 1,
+        "truncation": "",
+        "usage": {
+            "cost": {"currency": "USD", "input_cost": 0.00018, "output_cost": 0.004, "total_cost": 0.00418},
+            "input_tokens": 1241,
+            "input_tokens_details": {"cache_creation_input_tokens": 0, "cached_tokens": 0},
+            "output_tokens": 667,
+            "output_tokens_details": {"reasoning_tokens": 655},
+            "total_tokens": 1908,
+        },
+        "user": None,
+    }
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="perplexity/xai/grok-4.7",
+        messages=[],
+        stream=False,
+        call_type="responses",
+        start_time=None,
+        litellm_call_id="test",
+        function_id="test",
+    )
+
+    served: Final = PerplexityResponsesConfig().transform_response_api_response(
+        model="perplexity/xai/grok-4.7",
+        raw_response=httpx.Response(
+            200, json=sent, request=httpx.Request("POST", "https://api.perplexity.ai/v1/responses")
+        ),
+        logging_obj=logging_obj,
+    )
+    chat: Final = LiteLLMResponsesTransformationHandler().transform_response(
+        model="perplexity/xai/grok-4.7",
+        raw_response=served,
+        model_response=ModelResponse(),
+        logging_obj=logging_obj,
+        request_data={},
+        messages=[],
+        optional_params={},
+        litellm_params={},
+        encoding=litellm.encoding,
+    )
+
+    assert jsonable_encoder(served) == sent
+    choice: Final = chat.choices[0]
+    assert isinstance(choice, Choices)
+    assert (choice.finish_reason, choice.message.content, choice.message.reasoning_content) == (
+        "length",
+        "Periwinkle",
+        "Periwinkle is a pale blue",
+    )
+    assert isinstance(chat.usage, Usage)
+    assert (chat.usage.prompt_tokens, chat.usage.completion_tokens) == (1241, 667)
