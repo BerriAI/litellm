@@ -18,7 +18,7 @@ from litellm.constants import (
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
 )
-from litellm.exceptions import MissingMessageRoleError
+from litellm.exceptions import MalformedRequestFieldError, MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -698,6 +698,43 @@ def normalize_reasoning_effort_value(
 
     accepted_tiers: Final = tuple(level for level in supported if level != REASONING_EFFORT_OFF)
     return next((level for level in (*chain, *accepted_tiers) if level in supported), chain[-1])
+
+
+_MAX_ECHOED_TOOL_CHOICE_TAG_LENGTH: Final = 64
+
+
+def validate_anthropic_tool_choice(tool_choice: object) -> None:
+    # MalformedRequestFieldError: rejected by litellm before the deployment is called, so the
+    # router leaves the deployment out of cooldown even under a BadRequestErrorAllowedFails policy.
+    if not isinstance(tool_choice, Mapping):
+        raise MalformedRequestFieldError(
+            message="tool_choice: Input should be a valid dictionary or object to extract fields from",
+            model="",
+            llm_provider="anthropic",
+        )
+    if "type" not in tool_choice:
+        raise MalformedRequestFieldError(
+            message="tool_choice.type: Field required",
+            model="",
+            llm_provider="anthropic",
+        )
+    tool_choice_type: Final = tool_choice["type"]
+    if not isinstance(tool_choice_type, str) or tool_choice_type not in ("auto", "any", "tool", "none"):
+        # Only a short string tag is echoed; a large or nested value is described by its type so the
+        # error that /v1/messages logs stays small and redaction cannot stall the worker.
+        echoed_tag: Final = (
+            repr(tool_choice_type)
+            if isinstance(tool_choice_type, str) and len(tool_choice_type) <= _MAX_ECHOED_TOOL_CHOICE_TAG_LENGTH
+            else f"<{type(tool_choice_type).__name__}>"
+        )
+        raise MalformedRequestFieldError(
+            message=(
+                f"tool_choice: Input tag {echoed_tag} found using 'type' "
+                "does not match any of the expected tags: 'auto', 'any', 'tool', 'none'"
+            ),
+            model="",
+            llm_provider="anthropic",
+        )
 
 
 _MESSAGE_ROLES: Final = frozenset({"user", "assistant", "system"})

@@ -5,6 +5,7 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
+from functools import partial
 from types import MappingProxyType
 from typing import Any, Final, cast
 
@@ -47,6 +48,7 @@ from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.anthropic import (
     AnthopicMessagesAssistantMessageParam,
     AnthropicMessagesRequest,
+    AnthropicMessagesToolChoice,
     AnthropicMessagesUserMessageParam,
 )
 from litellm.types.llms.openai import ChatCompletionAssistantToolCall
@@ -7087,6 +7089,82 @@ async def test_streamed_reasoning_summaries_stay_with_their_own_encrypted_item(
         ("thinking", "Check the forecast.", encrypted_reasoning_signature("gAAA_second")),
         ("text", "", None),
     ]
+
+@pytest.mark.parametrize(
+    ("tool_choice", "message"),
+    [
+        ({}, "tool_choice.type: Field required"),
+        ({"name": "get_weather"}, "tool_choice.type: Field required"),
+        (
+            {"type": "web_search"},
+            "tool_choice: Input tag 'web_search' found using 'type' "
+            "does not match any of the expected tags: 'auto', 'any', 'tool', 'none'",
+        ),
+    ],
+)
+@pytest.mark.parametrize("through_request", [False, True])
+def test_invalid_tool_choice_is_bad_request(tool_choice: dict[str, str], message: str, through_request: bool) -> None:
+    request: Final = AnthropicMessagesRequest(
+        model="test-model",
+        max_tokens=128,
+        messages=[{"role": "user", "content": "Hello"}],
+        tool_choice=tool_choice,
+    )
+    translate: Final = (
+        partial(LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai, request)
+        if through_request
+        else partial(
+            LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai,
+            cast(AnthropicMessagesToolChoice, tool_choice),
+        )
+    )
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        translate()
+
+    assert exc_info.value.status_code == 400
+    assert message in exc_info.value.message
+
+
+@pytest.mark.parametrize("tool_choice", ["auto", 5, True, ["auto"]])
+def test_non_object_tool_choice_is_rejected_before_deployment(tool_choice: object) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError) as exc_info:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai(
+            cast(AnthropicMessagesToolChoice, tool_choice)
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "tool_choice: Input should be a valid dictionary or object" in exc_info.value.message
+
+
+@pytest.mark.parametrize("tool_choice", [{}, {"name": "get_weather"}, {"type": "web_search"}])
+def test_invalid_tool_choice_raises_cooldown_exempt_malformed_request_error(tool_choice: dict[str, str]) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError):
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai(
+            cast(AnthropicMessagesToolChoice, tool_choice)
+        )
+
+
+@pytest.mark.parametrize(
+    ("tool_choice_type", "echoed_tag"),
+    [
+        ("x" * 10_000, "<str>"),
+        ({"nested": "y" * 10_000}, "<dict>"),
+        (["auto"] * 10_000, "<list>"),
+        (7, "<int>"),
+    ],
+)
+def test_oversized_or_non_string_tool_choice_type_is_not_echoed(tool_choice_type: object, echoed_tag: str) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError) as exc_info:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai(
+            cast(AnthropicMessagesToolChoice, {"type": tool_choice_type})
+        )
+
+    message: Final = exc_info.value.message
+    assert exc_info.value.status_code == 400
+    assert f"tool_choice: Input tag {echoed_tag} found using 'type'" in message
+    assert "x" * 100 not in message
+    assert "y" * 100 not in message
+    assert len(message) < 300
 
 
 _TOOL_LOOP_FROM_AN_OPEN_MODEL: Final = [
