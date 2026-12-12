@@ -454,6 +454,7 @@ describe("control plane dashboard mode", () => {
     expect(sidebar().getByRole("link", { name: "Models" })).toHaveAttribute("href", "/ui/control-plane/fleet-models");
     expect(sidebar().getByRole("link", { name: "Teams" })).toHaveAttribute("href", "/ui/control-plane/fleet-teams");
     expect(sidebar().getByRole("link", { name: "Dataplanes" })).toBeInTheDocument();
+    expect(sidebar().getByRole("link", { name: "Drift" })).toHaveAttribute("href", "/ui/control-plane/drift");
     expect(sidebar().queryByText("Usage", { exact: true })).not.toBeInTheDocument();
     expect(sidebar().queryByText("DEVELOPER TOOLS", { exact: true })).not.toBeInTheDocument();
     expect(sidebar().getByRole("link", { name: "Virtual Keys" })).toHaveAttribute(
@@ -476,6 +477,7 @@ describe("control plane dashboard mode", () => {
       "/ui/api-keys?dataplane=west",
     );
     expect(sidebar().queryByRole("link", { name: "Dataplanes" })).not.toBeInTheDocument();
+    expect(sidebar().queryByRole("link", { name: "Drift" })).not.toBeInTheDocument();
     expect(sidebar().queryByText("Tools", { exact: true })).not.toBeInTheDocument();
     expect(sidebar().queryByText("DEVELOPER TOOLS", { exact: true })).not.toBeInTheDocument();
     unmount();
@@ -1088,6 +1090,49 @@ describe("control plane dashboard mode", () => {
     expect(screen.getByRole("cell", { name: "east-model" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(fetcher.mock.calls.filter(([url]) => url.endsWith("/fleet/models"))).toHaveLength(2));
+  });
+
+  it("lists drifted fields and unmanaged objects and names the dataplanes the report could not reach", async () => {
+    const fetcher = mockApi({ scopes: ["dataplanes:read", "fleet:read"], bindings: null });
+    const item = { regional_id: "", fleet_id: null, fields: [], error: null };
+    overrideResponse(fetcher, "/fleet/drift", () =>
+      Response.json({
+        partial: true,
+        unreachable: [{ id: "west", reason: "Dataplane could not be reached." }],
+        items: [
+          {
+            ...item,
+            kind: "team",
+            dataplane_id: "east",
+            regional_id: "east-team",
+            name: "engineering",
+            fleet_id: "fleet-engineering",
+            state: "drifted",
+            fields: ["budget_duration", "max_budget"],
+          },
+          {
+            ...item,
+            kind: "model",
+            dataplane_id: "east",
+            regional_id: "east-rogue",
+            name: "shadow-gpt",
+            state: "unmanaged",
+          },
+          { ...item, kind: "key", dataplane_id: "east", regional_id: "east-key", name: null, state: "unmanaged" },
+        ],
+      }),
+    );
+    await signIn("drift");
+    const drifted = within(await screen.findByRole("row", { name: /engineering/ }));
+    expect(drifted.getByRole("cell", { name: "Drifted" })).toBeInTheDocument();
+    expect(drifted.getByRole("cell", { name: "budget_duration, max_budget" })).toBeInTheDocument();
+    const unnamedKey = within(screen.getByRole("row", { name: /^Key/ }));
+    expect(unnamedKey.getAllByRole("cell", { name: "east-key" })).toHaveLength(2);
+    expect(unnamedKey.getByRole("cell", { name: "Unmanaged" })).toBeInTheDocument();
+    expect(screen.getByText("Unreachable: west (Dataplane could not be reached.)")).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("Search"), { target: { value: "unmanaged" } });
+    expect(screen.queryByRole("row", { name: /engineering/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /shadow-gpt/ })).toBeInTheDocument();
   });
 
   it("defines a fleet model and shows synchronization failures per dataplane", async () => {

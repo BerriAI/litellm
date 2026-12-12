@@ -7,6 +7,24 @@ export type ControlPlaneDataplane = Schema["DataplaneResponse"];
 export type ControlPlaneDataplaneInput = Schema["DataplaneSpec"];
 export type ControlPlaneRoleInput = Schema["RoleSpec"];
 
+export type FleetDriftKind = "team" | "model" | "key";
+export type FleetDriftState = "in_sync" | "drifted" | "missing" | "pending" | "error" | "unmanaged";
+export type FleetDriftItem = {
+  kind: FleetDriftKind;
+  dataplane_id: string;
+  regional_id: string;
+  name: string | null;
+  fleet_id: string | null;
+  state: FleetDriftState;
+  fields: string[];
+  error: string | null;
+};
+export type FleetDriftReport = {
+  items: FleetDriftItem[];
+  partial: boolean;
+  unreachable: Schema["UnreachableDataplane"][];
+};
+
 export const controlPlaneSessionKey = (prefix: string) => `litellm_control_plane_session:${prefix}`;
 
 export async function discoverControlPlane() {
@@ -121,6 +139,7 @@ export function controlPlaneApi(prefix: string, accessToken?: string, onSessionE
     adoptKey: (data: Schema["FleetKeyAdoption"]) =>
       request<Schema["ManagedFleetKey"]>("/fleet/keys/adopt", "POST", data),
     teams: () => request<Schema["FleetTeamsResponse"]>("/fleet/teams"),
+    drift: () => request<FleetDriftReport>("/fleet/drift"),
     usageSummary: (query?: URLSearchParams) =>
       request<Schema["UsageSummaryResponse"]>("/usage/summary", "GET", undefined, query),
     usageDaily: (query?: URLSearchParams) =>
