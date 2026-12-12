@@ -1381,3 +1381,58 @@ def test_jev_input_targets_still_takes_a_router_with_a_deprecation_warning() -> 
 
     assert old_way == jev_input_targets(router._core_ctx, config)
     assert [target.max_tokens for target in old_way] == [1234]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "payload", "expected_cause"),
+    [
+        (
+            200,
+            {
+                "model": "laya-v1",
+                "usage": {"input_tokens": 3, "output_tokens": 2},
+                "answers": {"tier": _answer().model_dump()},
+            },
+            "jev_classifier",
+        ),
+        (503, {"error": "unavailable"}, "default_model_fallback"),
+    ],
+    ids=("success", "fallback"),
+)
+async def test_jev_classifier_records_classifier_latency_ms(
+    status_code: int, payload: dict[str, object], expected_cause: str
+) -> None:
+    def _responder(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, json=payload)
+
+    handler: Final = AsyncHTTPHandler(concurrent_limit=4)
+    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(_responder))
+    classifier: Final = ComplexityRouter(
+        "auto-router",
+        RoutingContext(litellm.Router(model_list=[])),
+        {
+            "classifier_type": "oss_classifier",
+            "opensource_classifier_config": {},
+            "tiers": {"SIMPLE": "cheap", "COMPLEX": "strong"},
+            "classifier_fallback": "default_model",
+            "default_model": "default-model",
+            "session_affinity": False,
+            "deployment_affinity": False,
+        },
+        jev_client=HttpJevClassifierClient("test", "https://latency.test", handler),
+        derive_savings_baseline=False,
+    )
+    try:
+        response: Final = await classifier.async_pre_routing_hook(
+            model="auto-router",
+            request_kwargs={},
+            messages=[{"role": "user", "content": "Say hello"}],
+        )
+        assert response is not None and response.routing_decision is not None
+        assert response.routing_decision["cause"] == expected_cause
+        latency_ms: Final = response.routing_decision.get("classifier_latency_ms")
+        assert isinstance(latency_ms, float) and latency_ms >= 0.0
+    finally:
+        await handler.client.aclose()
+
