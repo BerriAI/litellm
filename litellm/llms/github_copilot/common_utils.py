@@ -3,7 +3,8 @@ Constants for Copilot integration
 """
 
 import os
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
+from types import MappingProxyType
 from typing import Final
 from uuid import uuid4
 
@@ -90,26 +91,48 @@ def copilot_integration_id() -> str:
     return COPILOT_CLI_INTEGRATION_ID
 
 
+def _client_header(environment_variable: str, default: str) -> str | None:
+    """An unset variable keeps the default, and an empty one leaves the header out."""
+    configured: Final = os.getenv(environment_variable)
+    if configured is None:
+        return default
+    return configured or None
+
+
 def get_copilot_default_headers(
     api_key: str,
 ) -> dict[str, str]:  # mutable-ok: callers merge caller headers into the returned dict
-    """
-    Get default headers for GitHub Copilot Responses API.
-
-    Based on copilot-api's header configuration.
-    """
+    """Headers every Copilot API request carries. The client identity headers are read from GITHUB_COPILOT_*."""
+    client_headers: Final = (
+        ("copilot-integration-id", _client_header("GITHUB_COPILOT_INTEGRATION_ID", copilot_integration_id())),
+        ("editor-version", _client_header("GITHUB_COPILOT_EDITOR_VERSION", "vscode/1.95.0")),
+        ("editor-plugin-version", _client_header("GITHUB_COPILOT_EDITOR_PLUGIN_VERSION", EDITOR_PLUGIN_VERSION)),
+        ("user-agent", _client_header("GITHUB_COPILOT_USER_AGENT", USER_AGENT)),
+        ("openai-intent", _client_header("GITHUB_COPILOT_OPENAI_INTENT", "conversation-panel")),
+        ("x-github-api-version", _client_header("GITHUB_COPILOT_API_VERSION", API_VERSION)),
+        (
+            "x-vscode-user-agent-library-version",
+            _client_header("GITHUB_COPILOT_USER_AGENT_LIBRARY_VERSION", "electron-fetch"),
+        ),
+    )
     return {
         "Authorization": f"Bearer {api_key}",
         "content-type": "application/json",
-        "copilot-integration-id": copilot_integration_id(),
-        "editor-version": "vscode/1.95.0",  # Fixed version for stability
-        "editor-plugin-version": EDITOR_PLUGIN_VERSION,
-        "user-agent": USER_AGENT,
-        "openai-intent": "conversation-panel",
-        "x-github-api-version": API_VERSION,
+        **{name: value for name, value in client_headers if value is not None},
         "x-request-id": str(uuid4()),
-        "x-vscode-user-agent-library-version": "electron-fetch",
     }
+
+
+_OPENAI_SDK_HEADER_NAMES: Final = MappingProxyType(
+    {"accept": "Accept", "content-type": "Content-Type", "user-agent": "User-Agent"}
+)
+
+
+def with_openai_sdk_header_names(
+    headers: Mapping[str, str],
+) -> dict[str, str]:  # mutable-ok: becomes the chat request's extra_headers, which the SDK merges as a dict
+    """The OpenAI SDK merges extra_headers case-sensitively, so a lowercase name would go out next to its own."""
+    return {_OPENAI_SDK_HEADER_NAMES.get(name.lower(), name): value for name, value in headers.items()}
 
 
 def pin_session_authorization(
