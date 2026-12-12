@@ -130,7 +130,7 @@ async def _completion_answer(sync_call: bool, stream: bool, reply: Mapping[str, 
     call_args: Final = {
         "model": "anthropic/claude-haiku-5-5",
         "messages": [{"role": "user", "content": "Hi"}],
-        "api_key": "sk-ant-unit-test",
+        "api_key": "<API_KEY>",
         "stream": stream,
     }
     if sync_call:

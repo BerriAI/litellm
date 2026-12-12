@@ -2740,7 +2740,7 @@ async def test_only_a_litellm_proxy_model_denial_keeps_a_404_deployment_out_of_c
                 "model_name": "claude-opus-5-5",
                 "litellm_params": {
                     "model": "anthropic/claude-opus-5-5",
-                    "api_key": "sk-upstream",
+                    "api_key": "<API_KEY>",
                     "api_base": "https://upstream-proxy.test",
                 },
             }
