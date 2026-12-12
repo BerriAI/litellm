@@ -18,10 +18,16 @@ Map guardrail_name: <pre_call>, <post_call>, during_call
 """
 
 
+class GuardrailInitializationError(Exception):
+    pass
+
+
 def init_guardrails_v2(
     all_guardrails: Sequence[Mapping[str, object]],
     config_file_path: str | None = None,
     llm_router: Router | None = None,
+    *,
+    fail_on_invalid_guardrail: bool = False,
 ):
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
 
@@ -36,6 +42,12 @@ def init_guardrails_v2(
                 source="config",
             )
         except (ValueError, TypeError) as init_error:
+            if fail_on_invalid_guardrail:
+                raise GuardrailInitializationError(
+                    f"Guardrail '{guardrail.get('guardrail_name')}' failed to initialize and "
+                    "general_settings.fail_startup_on_invalid_guardrail is true, so the proxy will not start: "
+                    f"{init_error}"
+                ) from init_error
             verbose_proxy_logger.error(
                 "Skipping guardrail '%s': invalid configuration, proxy is starting WITHOUT this guardrail: %s",
                 guardrail.get("guardrail_name"),
