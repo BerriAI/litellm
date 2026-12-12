@@ -82,6 +82,7 @@ from litellm.utils import (
     ProviderConfigManager,
     convert_to_model_response_object,
     get_base_model_from_metadata,
+    supports_factory,
 )
 
 from ...types.llms import openai as openai_types
@@ -157,7 +158,9 @@ class MistralEmbeddingConfig:
         }
 
     def get_supported_openai_params(self, model: str | None = None):
-        if model is not None and "codestral-embed" in model:
+        if model is not None and supports_factory(
+            model.removeprefix("mistral/"), "mistral", "supports_embedding_dimensions"
+        ):
             return ["encoding_format", "dimensions"]
         return ["encoding_format"]
 

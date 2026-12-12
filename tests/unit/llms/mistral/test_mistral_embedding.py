@@ -125,3 +125,29 @@ def test_mistral_embedding_keeps_dimensions_unsupported_for_models_without_outpu
         "input": ["hello"],
         **encoding_format,
     }
+
+
+@pytest.mark.parametrize(
+    ("supports_embedding_dimensions", "expected_params"),
+    [(True, ["encoding_format", "dimensions"]), (False, ["encoding_format"])],
+    ids=["flag-set", "flag-unset"],
+)
+def test_mistral_embedding_reads_dimensions_support_from_the_cost_map(
+    monkeypatch: pytest.MonkeyPatch, supports_embedding_dimensions: bool, expected_params: list[str]
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "mistral/codestral-embed-not-in-cost-map",
+        {
+            "litellm_provider": "mistral",
+            "mode": "embedding",
+            "supports_embedding_dimensions": supports_embedding_dimensions,
+        },
+    )
+
+    assert (
+        litellm.get_supported_openai_params(
+            model="codestral-embed-not-in-cost-map", custom_llm_provider="mistral", request_type="embeddings"
+        )
+        == expected_params
+    )
