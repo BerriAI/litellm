@@ -17,7 +17,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence, Set
 from copy import copy
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 
 import httpx
@@ -1503,6 +1503,42 @@ if MCP_AVAILABLE:
                 return header_value.decode() if isinstance(header_value, bytes) else str(header_value)
         return None
 
+    def _envelope_owner_fingerprint(authorization: str) -> str | None:
+        """Stable owner fingerprint for a dcr_bridge sealed envelope bearer.
+
+        The envelope rotates on every OAuth refresh, so hashing the raw bearer
+        would orphan stateful sessions (and reset the per-caller session cap)
+        after each refresh. Open the envelope instead and fingerprint the
+        sealed principal, matching the key:/user: fingerprints the admission
+        branches produce for the same principal. Only a signature-verified,
+        unexpired envelope counts, so a forged payload cannot claim another
+        principal's sessions. Anything else returns None and the caller falls
+        back to hashing the raw bearer.
+        """
+        from litellm.proxy.mcp_server.outbound_credentials.bridge_credentials import (
+            envelope_keys_from_master_key,
+            is_bridge_envelope_shaped,
+        )
+        from litellm.proxy.mcp_server.outbound_credentials.envelope import OpenedEnvelope, open_envelope
+        from litellm.proxy.proxy_server import master_key
+
+        if not master_key or not is_bridge_envelope_shaped(authorization):
+            return None
+        parts: Final = authorization.split(None, 1)
+        candidate: Final = parts[1] if len(parts) == 2 and parts[0].lower() == "bearer" else authorization
+        try:
+            opened: Final = open_envelope(
+                candidate, envelope_keys_from_master_key(master_key), datetime.now(timezone.utc)
+            )
+        except Exception:  # noqa: BLE001  # fingerprinting must never break the request path
+            return None
+        if not isinstance(opened, OpenedEnvelope):
+            return None
+        identity: Final = opened.identity
+        subject_hash: Final = hashlib.sha256(identity.subject.encode("utf-8")).hexdigest()
+        return f"key:{subject_hash}" if identity.subject_type == "key_hash" else f"user:{subject_hash}"
+
+
     def _owner_fingerprint_for(
         user_api_key_auth: UserAPIKeyAuth | None,
         oauth2_headers: Mapping[str, str] | None = None,
@@ -1552,6 +1588,10 @@ if MCP_AVAILABLE:
                 return f"user:{user_id_hash}"
         if oauth2_headers:
             authz: Final = oauth2_headers.get("Authorization") or oauth2_headers.get("authorization")
+            if isinstance(authz, str):
+                envelope_fingerprint: Final = _envelope_owner_fingerprint(authz)
+                if envelope_fingerprint is not None:
+                    return envelope_fingerprint
             authz_bytes: Final = _bytes_for_hash(authz)
             if authz_bytes:
                 return f"oauth:{hashlib.sha256(authz_bytes).hexdigest()}"
