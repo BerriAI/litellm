@@ -127,8 +127,8 @@ def fips_mode_refusal(general_settings: Mapping[str, object], master_key: Secret
     ):
         return (
             f"{on} is on but the master key is too short. It signs dashboard sessions with HMAC, so fips_mode "
-            f"needs it to be {KEY_DERIVATION_KEY_RULE}. Set a new master key such as {_NEW_KEY}, or turn {on} off. "
-            f"Stored secrets stay readable, since fips_mode encrypts them with {SALT_KEY_ENV_VAR}."
+            f"needs it to be {KEY_DERIVATION_KEY_RULE}. Set a new master key such as {_NEW_KEY}. Stored secrets stay "
+            f"readable, since fips_mode encrypts them with {SALT_KEY_ENV_VAR}."
         )
     return None
 
