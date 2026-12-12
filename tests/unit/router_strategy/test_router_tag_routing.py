@@ -2,6 +2,7 @@
 # This tests litellm router
 
 
+import itertools
 import logging
 from typing import Final, Literal
 
@@ -2891,17 +2892,17 @@ def test_tag_known_to_group_false_for_foreign_tag():
 def test_inherited_constraint_sets_none_when_inherited_tags_absent():
     from litellm.router_strategy.tag_based_routing import _inherited_constraint_sets
 
-    assert _inherited_constraint_sets(None, "") == (None, None)
+    assert _inherited_constraint_sets(None, "") == (None, None, ())
 
 
-def test_inherited_constraint_sets_splits_required_and_excluded():
+def test_inherited_constraint_sets_splits_required_excluded_and_plain():
     from litellm.router_strategy.tag_based_routing import _inherited_constraint_sets
 
-    inherited_required_set, inherited_excluded_set = _inherited_constraint_sets(
-        ["&region:eu", "!region:us", "plain"], ""
+    assert _inherited_constraint_sets(["&region:eu", "!region:us", "plain"], "") == (
+        frozenset({"region:eu"}),
+        frozenset({"region:us"}),
+        ("plain",),
     )
-    assert inherited_required_set == frozenset({"region:eu"})
-    assert inherited_excluded_set == frozenset({"region:us"})
 
 
 def test_inherited_constraint_sets_none_for_non_sequence_value():
@@ -2910,7 +2911,7 @@ def test_inherited_constraint_sets_none_for_non_sequence_value():
     # A malformed/unexpected inherited_tags value (anything but a list/tuple) must
     # be treated the same as "no origin information", never as "nothing is
     # inherited" -- the two are not interchangeable, see _trusted_only_pool.
-    assert _inherited_constraint_sets("not-a-sequence", "") == (None, None)
+    assert _inherited_constraint_sets("not-a-sequence", "") == (None, None, ())
 
 
 def test_trusted_only_pool_discards_everything_when_inherited_sets_are_none():
@@ -3637,6 +3638,68 @@ async def test_without_tag_routing_prefix_unprefixed_caller_tags_still_route(tag
     )
 
     assert await _pool(router, {"tags": tags}) == expected
+
+
+_PIN_GROUP: Final = (
+    ("eu", ["region:eu"]),
+    ("us", ["region:us"]),
+    ("both", ["region:eu", "region:us"]),
+    ("bare", []),
+    ("provisioned", ["LITELLM_AI_TOOL:cursor:team:platform"]),
+)
+
+
+async def _tag_pool_or_nothing(
+    router: litellm.Router, tags: list[str], inherited: list[str], pinned_deployment_id: str | None = None
+) -> frozenset[str]:
+    request_deployments: Final = router.get_model_list(model_name="chat")
+    try:
+        deployments: Final = await get_deployments_for_tag(
+            ctx=router._core_ctx,
+            model="chat",
+            healthy_deployments=request_deployments,
+            request_deployments=request_deployments,
+            request_kwargs={"metadata": {"tags": tags, "inherited_tags": inherited}},
+            pinned_deployment_id=pinned_deployment_id,
+        )
+    except ValueError:
+        return frozenset()
+    return frozenset(deployment["model_info"]["id"] for deployment in deployments)
+
+
+def _every_subset(tags: tuple[str, ...]) -> itertools.chain[tuple[str, ...]]:
+    return itertools.chain.from_iterable(itertools.combinations(tags, size) for size in range(len(tags) + 1))
+
+
+async def _reachable_with_some_caller_tags(router: litellm.Router, inherited: list[str]) -> frozenset[str]:
+    pools: Final = [
+        await _tag_pool_or_nothing(router, [*inherited, *chosen], inherited)
+        for chosen in _every_subset(("region:eu", "region:us"))
+    ]
+    return frozenset().union(*pools)
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("match_any", [True, False])
+@pytest.mark.parametrize(
+    "inherited",
+    [[], ["region:eu"], ["team-meshy"], ["&region:eu"], ["!region:us"], ["region:eu", "!region:us"]],
+)
+@pytest.mark.parametrize("pinned", [deployment_id for deployment_id, _ in _PIN_GROUP])
+async def test_a_video_pin_never_reaches_a_deployment_the_key_could_not_reach_by_adding_request_tags(
+    match_any: bool, inherited: list[str], pinned: str
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[_deployment(deployment_id, tags) for deployment_id, tags in _PIN_GROUP],
+        enable_tag_filtering=True,
+        tag_filtering_match_any=match_any,
+    )
+
+    pinned_pool: Final = await _tag_pool_or_nothing(router, list(inherited), inherited, pinned_deployment_id=pinned)
+
+    assert pinned_pool != {pinned} or pinned in await _reachable_with_some_caller_tags(router, inherited), (
+        f"the pin reached {pinned} with key tags {inherited}, which no caller tags reach by ordinary routing"
+    )
 
 
 def test_litellm_provisioned_tags_are_not_routing_tags() -> None:

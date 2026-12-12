@@ -651,12 +651,13 @@ async def _poll_status_keys(
     deployment_id: str,
     respx_mock: respx.MockRouter,
     caller: UserAPIKeyAuth | None = None,
+    tags: dict[str, list[str]] | None = None,
 ) -> set[str]:
     route: Final = respx_mock.get("https://api.openai.com/v1/videos/video_raw").respond(
         200, json={"id": "video_raw", "object": "video", "status": "in_progress"}
     )
     video_id: Final = encode_video_id_with_provider("video_raw", "openai", "sora", deployment_id=deployment_id)
-    metadata: Final = {} if caller is None else {"user_api_key_auth": caller}
+    metadata: Final = {**({} if caller is None else {"user_api_key_auth": caller}), **(tags or {})}
     for _ in range(10):
         await router.avideo_status(model=model, video_id=video_id, litellm_metadata=dict(metadata))
     return {call.request.headers["authorization"] for call in route.calls}
@@ -706,7 +707,9 @@ async def test_video_status_on_a_wildcard_polls_the_deployment_that_created_the_
 
 
 @pytest.mark.asyncio
-async def test_video_status_never_pins_to_a_deployment_in_cooldown(respx_mock: respx.MockRouter) -> None:
+async def test_video_status_polls_the_deployment_that_created_the_video_while_it_cools_down(
+    respx_mock: respx.MockRouter,
+) -> None:
     router: Final = _two_account_sora_router()
     router.cooldown_cache.add_deployment_to_cooldown(
         model_id="dep-b",
@@ -717,7 +720,144 @@ async def test_video_status_never_pins_to_a_deployment_in_cooldown(respx_mock: r
 
     keys: Final = await _poll_status_keys(router, "sora", "dep-b", respx_mock)
 
-    assert keys == {"Bearer key-a"}
+    assert keys == {"Bearer key-b"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("created_on", ["dep-a", "dep-b"])
+async def test_video_status_without_tags_polls_the_tag_only_deployment_that_created_the_video(
+    created_on: str, respx_mock: respx.MockRouter
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "sora",
+                "litellm_params": {"model": "openai/sora-2", "api_key": key, "tags": tags},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, key, tags in (("dep-a", "key-a", ["default"]), ("dep-b", "key-b", ["tokenhub"]))
+        ],
+        enable_tag_filtering=True,
+    )
+
+    keys: Final = await _poll_status_keys(router, "sora", created_on, respx_mock)
+
+    assert keys == {f"Bearer key-{created_on[-1]}"}
+
+
+def _tagged_sora_router(*deployments: tuple[str, list[str]], match_any: bool = True) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "sora",
+                "litellm_params": {"model": "openai/sora-2", "api_key": f"key-{deployment_id}", "tags": tags},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, tags in deployments
+        ],
+        enable_tag_filtering=True,
+        tag_filtering_match_any=match_any,
+    )
+
+
+@pytest.mark.asyncio
+async def test_video_status_with_an_unmatched_tag_polls_the_deployment_that_created_the_video(
+    respx_mock: respx.MockRouter,
+) -> None:
+    router: Final = _tagged_sora_router(("a", ["tokenhub"]), ("b", ["tokenhub"]))
+
+    keys: Final = await _poll_status_keys(router, "sora", "b", respx_mock, tags={"tags": ["unmatched"]})
+
+    assert keys == {"Bearer key-b"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("inherited_tags", "expected_key"),
+    [(["&region:eu"], "Bearer key-eu"), ([], "Bearer key-us")],
+    ids=["key_policy_requires_eu", "caller_alone_requires_eu"],
+)
+async def test_video_status_pin_yields_only_to_the_key_tag_policy(
+    inherited_tags: list[str], expected_key: str, respx_mock: respx.MockRouter
+) -> None:
+    router: Final = _tagged_sora_router(("eu", ["region:eu"]), ("us", ["region:us"]))
+
+    keys: Final = await _poll_status_keys(
+        router, "sora", "us", respx_mock, tags={"tags": ["&region:eu"], "inherited_tags": inherited_tags}
+    )
+
+    assert keys == {expected_key}
+
+
+@pytest.mark.asyncio
+async def test_video_status_pin_yields_to_a_key_tag_exclusion(respx_mock: respx.MockRouter) -> None:
+    router: Final = _tagged_sora_router(("eu", ["region:eu"]), ("us", ["region:us"]))
+
+    keys: Final = await _poll_status_keys(
+        router, "sora", "us", respx_mock, tags={"tags": ["!region:us"], "inherited_tags": ["!region:us"]}
+    )
+
+    assert keys == {"Bearer key-eu"}
+
+
+@pytest.mark.asyncio
+async def test_video_status_retry_keeps_the_key_tag_exclusion(respx_mock: respx.MockRouter) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "sora",
+                "litellm_params": {"model": "openai/sora-2", "api_key": f"key-{deployment_id}", "tags": [tag]},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id, tag in (("other", "default"), ("creator", "tokenhub"))
+        ],
+        enable_tag_filtering=True,
+        num_retries=2,
+        retry_after=0,
+        allowed_fails=0,
+    )
+    route: Final = respx_mock.get("https://api.openai.com/v1/videos/video_raw").respond(
+        500, json={"error": {"message": "upstream failed"}}
+    )
+    video_id: Final = encode_video_id_with_provider("video_raw", "openai", "sora", deployment_id="creator")
+
+    with pytest.raises(ValueError, match="tags configuration"):
+        await router.avideo_status(
+            model="sora",
+            video_id=video_id,
+            metadata={"tags": ["!tokenhub"], "inherited_tags": ["!tokenhub"]},
+            litellm_metadata={},
+        )
+
+    assert [call.request.headers["authorization"] for call in route.calls] == ["Bearer key-other"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inherited_tag", ["&default", "!tokenhub"])
+async def test_video_status_reports_cooldown_when_the_key_tag_deployment_and_the_pin_both_cool_down(
+    inherited_tag: str, respx_mock: respx.MockRouter
+) -> None:
+    router: Final = _tagged_sora_router(("other", ["default"]), ("creator", ["tokenhub"]))
+    for deployment_id in ("other", "creator"):
+        router.cooldown_cache.add_deployment_to_cooldown(
+            model_id=deployment_id,
+            original_exception=litellm.RateLimitError(message="upstream 429", llm_provider="openai", model="sora-2"),
+            exception_status=429,
+            cooldown_time=60,
+        )
+    route: Final = respx_mock.get("https://api.openai.com/v1/videos/video_raw").respond(
+        200, json={"id": "video_raw", "object": "video", "status": "in_progress"}
+    )
+    video_id: Final = encode_video_id_with_provider("video_raw", "openai", "sora", deployment_id="creator")
+
+    with pytest.raises(litellm.RouterRateLimitError):
+        await router.avideo_status(
+            model="sora",
+            video_id=video_id,
+            litellm_metadata={"tags": [inherited_tag], "inherited_tags": [inherited_tag]},
+        )
+
+    assert route.calls.call_count == 0
 
 
 @pytest.mark.asyncio
@@ -904,3 +1044,35 @@ async def test_chat_404_still_cools_down_the_deployment(respx_mock: respx.MockRo
             await router.acompletion(model="chat", messages=list(ROUTING_MESSAGES))
 
     assert await router.cooldown_cache.async_get_active_cooldowns(["dep-chat", "dep-chat-b"], parent_otel_span=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("match_any", "request_tags", "inherited_tags", "expected_key"),
+    [
+        (True, ["region:eu"], ["region:eu"], "Bearer key-us"),
+        (True, ["team-meshy"], ["team-meshy"], "Bearer key-us"),
+        (True, ["region:eu", "region:us"], ["region:eu"], "Bearer key-us"),
+        (False, ["region:eu"], ["region:eu"], "Bearer key-eu"),
+    ],
+    ids=[
+        "match_any_key_routing_tag_alone",
+        "match_any_key_accounting_tag_alone",
+        "match_any_caller_adds_the_pinned_tag",
+        "match_all_key_routing_tag_alone",
+    ],
+)
+async def test_video_status_pin_yields_to_a_key_routing_tag_only_under_match_all(
+    match_any: bool,
+    request_tags: list[str],
+    inherited_tags: list[str],
+    expected_key: str,
+    respx_mock: respx.MockRouter,
+) -> None:
+    router: Final = _tagged_sora_router(("eu", ["region:eu"]), ("us", ["region:us"]), match_any=match_any)
+
+    keys: Final = await _poll_status_keys(
+        router, "sora", "us", respx_mock, tags={"tags": request_tags, "inherited_tags": inherited_tags}
+    )
+
+    assert keys == {expected_key}
