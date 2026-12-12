@@ -1825,7 +1825,8 @@ if MCP_AVAILABLE:
         tool_permissions = await operations.global_mcp_server_manager.resolve_toolset_tool_permissions(
             toolset_ids=[toolset_id], requires_fresh_policy=acting.requires_fresh_policy
         )
-        server_ids: Final = list(tool_permissions.keys())
+        # An empty server list inherits parent grants. An explicitly empty toolset must grant nothing.
+        server_ids: Final = list(tool_permissions) or [SpecialMCPServerNames.no_mcp_servers.value]
         existing_op: Final = acting.object_permission
         if existing_op is not None:
             updated_op = existing_op.model_copy(

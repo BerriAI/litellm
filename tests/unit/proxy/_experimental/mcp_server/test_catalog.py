@@ -50,6 +50,73 @@ OptionalCatalogResult = ListPromptsResult | ListResourcesResult | ListResourceTe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("parent", ["team", "organization"])
+@pytest.mark.parametrize("initially_nonempty", [False, True])
+async def test_empty_selection_masks_inherited_servers_on_catalog_refresh(
+    monkeypatch: pytest.MonkeyPatch, parent: str, initially_nonempty: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy._experimental.mcp_server.server import apply_toolset_scope
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable, LiteLLM_OrganizationTable, LiteLLM_TeamTable
+    from litellm.types.mcp_server.mcp_toolset import MCPToolset
+
+    key_grants: Final = LiteLLM_ObjectPermissionTable(object_permission_id="key-scope", mcp_toolsets=["empty"])
+    parent_grants: Final = LiteLLM_ObjectPermissionTable(object_permission_id="parent-scope", mcp_servers=["alpha"])
+    team: Final = LiteLLM_TeamTable(team_id="scope-team", object_permission_id="parent-scope")
+    org: Final = LiteLLM_OrganizationTable(
+        organization_id="scope-org",
+        organization_alias="scope-org",
+        budget_id="scope-budget",
+        created_by="test",
+        updated_by="test",
+        object_permission_id="parent-scope",
+    )
+    identity: Final = {
+        "object_permission_id": "key-scope",
+        "team_id": "scope-team" if parent == "team" else None,
+        "org_id": "scope-org" if parent == "organization" else None,
+    }
+    empty: Final = MCPToolset(toolset_id="empty", toolset_name="empty", tools=[])
+    toolset_table: Final = SimpleNamespace(find_many=AsyncMock(return_value=[empty]))
+
+    async def read_permission(where: Mapping[str, str]) -> LiteLLM_ObjectPermissionTable:
+        return key_grants if where["object_permission_id"] == "key-scope" else parent_grants
+
+    tables: Final = SimpleNamespace(
+        litellm_mcptoolsettable=toolset_table,
+        litellm_teamtable=SimpleNamespace(find_unique=AsyncMock(return_value=team)),
+        litellm_organizationtable=SimpleNamespace(find_unique=AsyncMock(return_value=org)),
+        litellm_objectpermissiontable=SimpleNamespace(find_unique=read_permission),
+    )
+    database: Final = SimpleNamespace(
+        db=tables, writer_db=tables, get_data=AsyncMock(return_value=UserAPIKeyAuth(**identity))
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    cache: Final = UserApiKeyCache()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": []})
+    manager: Final = mcp_operations.global_mcp_server_manager
+    monkeypatch.setitem(
+        manager.registry, "alpha", MCPServer(server_id="alpha", name="alpha", transport=MCPTransport.http)
+    )
+    caller: Final = UserAPIKeyAuth(api_key="scope-key", object_permission=key_grants, **identity)
+    caller.via_virtual_key = True
+    inherited: Final = caller.model_copy(
+        update={"object_permission": LiteLLM_ObjectPermissionTable(object_permission_id="key-scope", mcp_servers=[])}
+    )
+    assert await manager.get_allowed_mcp_servers(inherited) == ["alpha"]
+    if initially_nonempty:
+        await cache.async_set_cache(key="toolset_perms:empty", value={"alpha": ["read"]})
+    selected: Final = await apply_toolset_scope(caller, "empty")
+    assert await manager.get_allowed_mcp_servers(selected) == (["alpha"] if initially_nonempty else [])
+    refreshed: Final = await MCPRequestHandler.refresh_catalog_authority(selected)
+    assert refreshed is not None
+    assert await manager.get_allowed_mcp_servers(refreshed) == []
+    assert caller.object_permission == key_grants
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "selected,revoked,expected",
     [
