@@ -13228,6 +13228,151 @@ GPT_6_2_ASTRA_TIERED_PRIORITY_ABOVE_272K: Final = with_usage(
     ),
 )
 
+GPT_6_3_ASTRA_INPUT_TEXT: Final = _gpt_6_on_model(
+    GPT_6_LUNA_INPUT_TEXT,
+    "gpt-6.3-astra",
+    "input_text",
+    ExactExpected(
+        spend=0.05304, input_cost=0.025024, output_cost=0.028016, prompt_tokens=1840, completion_tokens=412
+    ),
+)
+GPT_6_3_ASTRA_STREAM: Final = _gpt_6_on_model(
+    GPT_6_LUNA_STREAM,
+    "gpt-6.3-astra",
+    "stream",
+    ExactExpected(
+        spend=0.05304, input_cost=0.025024, output_cost=0.028016, prompt_tokens=1840, completion_tokens=412
+    ),
+)
+GPT_6_3_ASTRA_REASONING: Final = _gpt_6_on_model(
+    GPT_6_LUNA_REASONING,
+    "gpt-6.3-astra",
+    "reasoning",
+    ExactExpected(
+        spend=0.291584, input_cost=0.016864, output_cost=0.27472, prompt_tokens=1240, completion_tokens=4040
+    ),
+)
+GPT_6_3_ASTRA_SERVICE_TIER_PRIORITY: Final = _gpt_6_on_model(
+    GPT_6_LUNA_SERVICE_TIER_PRIORITY,
+    "gpt-6.3-astra",
+    "service_tier_priority",
+    ExactExpected(
+        spend=0.10608, input_cost=0.050048, output_cost=0.056032, prompt_tokens=1840, completion_tokens=412
+    ),
+)
+GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON: Final = _gpt_6_on_model(
+    GPT_6_LUNA_RESPONSES_NATIVE_JSON,
+    "gpt-6.3-astra",
+    "responses_native_json",
+    ExactExpected(
+        spend=0.05304, input_cost=0.025024, output_cost=0.028016, prompt_tokens=1840, completion_tokens=412
+    ),
+)
+GPT_6_3_ASTRA_CACHE_READ: Final = _gpt_6_on_model(
+    GPT_6_LUNA_CACHE_READ,
+    "gpt-6.3-astra",
+    "cache_read",
+    ExactExpected(
+        spend=0.04289984, input_cost=0.01705984, output_cost=0.02584, prompt_tokens=12928, completion_tokens=380
+    ),
+)
+GPT_6_3_ASTRA_TOOL_CALL: Final = _gpt_6_tool_call_served_by_responses_api(
+    "gpt-6.3-astra",
+    ExactExpected(
+        spend=0.05304, input_cost=0.025024, output_cost=0.028016, prompt_tokens=1840, completion_tokens=412
+    ),
+)
+GPT_6_3_ASTRA_CACHE_WRITE_5M: Final = with_response_usage(
+    GPT_6_3_ASTRA_CACHE_READ,
+    "gpt-6.3-astra-cache_write_5m",
+    _GPT_6_CACHE_WRITE_USAGE,
+    ExactExpected(
+        spend=0.24344, input_cost=0.2176, output_cost=0.02584, prompt_tokens=12928, completion_tokens=380
+    ),
+)
+GPT_6_3_ASTRA_RESPONSES_NATIVE_STREAM: Final = _responses_stream_case(
+    GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON,
+    "gpt-6.3-astra-responses_native_stream",
+    "gpt-6.3-astra",
+    179,
+    cache_write_ttl_details=True,
+)
+GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON: Final = GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON.model_copy(
+    update={
+        "name": "gpt-6.3-astra-messages_bridged_json",
+        "endpoint": "/v1/messages",
+        "request": {
+            "model": "$MODEL",
+            "max_tokens": 412,
+            "messages": [{"role": "user", "content": "responses native fixture"}],
+        },
+    }
+)
+GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM: Final = GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON.model_copy(
+    update={
+        "name": "gpt-6.3-astra-messages_bridged_stream",
+        "request": {**GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON.request, "stream": True},
+        "response": GPT_6_3_ASTRA_RESPONSES_NATIVE_STREAM.response,
+    }
+)
+GPT_6_3_ASTRA_RESPONSES_DEPLOYMENT_JSON: Final = GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON.model_copy(
+    update={
+        "name": "gpt-6.3-astra-responses_deployment_json",
+        "deployment": Deployment(model="openai/responses/gpt-6.3-astra"),
+    }
+)
+GPT_6_3_ASTRA_CHAT_BRIDGED_JSON: Final = GPT_6_3_ASTRA_RESPONSES_DEPLOYMENT_JSON.model_copy(
+    update={
+        "name": "gpt-6.3-astra-chat_bridged_json",
+        "endpoint": "/v1/chat/completions",
+        "request": {
+            "model": "$MODEL",
+            "messages": [{"role": "user", "content": "responses native fixture"}],
+            "stream": False,
+        },
+    }
+)
+GPT_6_3_ASTRA_PROMPT_CACHE_WRITE: Final = _gpt_6_with_real_usage(
+    GPT_6_LUNA_CACHE_READ,
+    "gpt-6.3-astra",
+    "prompt_cache_write",
+    _GPT_6_PROMPT_CACHE_REQUEST,
+    {"prompt_tokens": 3315, "completion_tokens": 4, "total_tokens": 3319, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 3312, "audio_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0, "audio_tokens": 0, "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0}},
+    ExactExpected(
+        spend=0.0566168, input_cost=0.0563448, output_cost=0.000272, prompt_tokens=3315, completion_tokens=4, cache_creation_cost=0.056304
+    ),
+)
+GPT_6_3_ASTRA_PROMPT_CACHE_READ: Final = _gpt_6_with_real_usage(
+    GPT_6_LUNA_CACHE_READ,
+    "gpt-6.3-astra",
+    "prompt_cache_read",
+    _GPT_6_PROMPT_CACHE_REQUEST,
+    {"prompt_tokens": 3315, "completion_tokens": 4, "total_tokens": 3319, "prompt_tokens_details": {"cached_tokens": 3312, "cache_write_tokens": 0, "audio_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0, "audio_tokens": 0, "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0}},
+    ExactExpected(
+        spend=0.00256496, input_cost=0.00229296, output_cost=0.000272, prompt_tokens=3315, completion_tokens=4, cache_read_cost=0.00225216
+    ),
+)
+GPT_6_3_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_12H: Final = _gpt_6_with_real_usage(
+    GPT_6_LUNA_RESPONSES_CACHE_WRITE_12H,
+    "gpt-6.3-astra",
+    "responses_prompt_cache_write_12h",
+    _GPT_6_RESPONSES_CACHE_WRITE_12H_REQUEST,
+    {"input_tokens": 3311, "input_tokens_details": {"cache_write_tokens": 3308, "cache_write_tokens_details": {"ttl_12h_tokens": 3308, "ttl_30m_tokens": 0}, "cached_tokens": 0}, "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 3316},
+    ExactExpected(
+        spend=0.1128528, input_cost=0.1125128, output_cost=0.00034, prompt_tokens=3311, completion_tokens=5, cache_creation_cost=0.112472
+    ),
+)
+GPT_6_3_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_30M: Final = _gpt_6_with_real_usage(
+    GPT_6_LUNA_RESPONSES_CACHE_WRITE_12H,
+    "gpt-6.3-astra",
+    "responses_prompt_cache_write_30m",
+    _GPT_6_RESPONSES_CACHE_WRITE_30M_REQUEST,
+    {"input_tokens": 3311, "input_tokens_details": {"cache_write_tokens": 3308, "cache_write_tokens_details": {"ttl_12h_tokens": 0, "ttl_30m_tokens": 3308}, "cached_tokens": 0}, "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 3316},
+    ExactExpected(
+        spend=0.0566168, input_cost=0.0562768, output_cost=0.00034, prompt_tokens=3311, completion_tokens=5, cache_creation_cost=0.056236
+    ),
+)
+
 CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     GPT_6_1_TERRA_RESPONSES_NATIVE_STREAM,
     GPT_6_1_TERRA_MESSAGES_BRIDGED_JSON,
@@ -13570,6 +13715,23 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     GPT_6_2_ASTRA_TIERED_CACHE_READ_ABOVE_272K,
     GPT_6_2_ASTRA_TIERED_AT_272K_BOUNDARY,
     GPT_6_2_ASTRA_TIERED_PRIORITY_ABOVE_272K,
+    GPT_6_3_ASTRA_INPUT_TEXT,
+    GPT_6_3_ASTRA_STREAM,
+    GPT_6_3_ASTRA_REASONING,
+    GPT_6_3_ASTRA_TOOL_CALL,
+    GPT_6_3_ASTRA_SERVICE_TIER_PRIORITY,
+    GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON,
+    GPT_6_3_ASTRA_RESPONSES_NATIVE_STREAM,
+    GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON,
+    GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM,
+    GPT_6_3_ASTRA_RESPONSES_DEPLOYMENT_JSON,
+    GPT_6_3_ASTRA_CHAT_BRIDGED_JSON,
+    GPT_6_3_ASTRA_CACHE_READ,
+    GPT_6_3_ASTRA_CACHE_WRITE_5M,
+    GPT_6_3_ASTRA_PROMPT_CACHE_WRITE,
+    GPT_6_3_ASTRA_PROMPT_CACHE_READ,
+    GPT_6_3_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_12H,
+    GPT_6_3_ASTRA_RESPONSES_PROMPT_CACHE_WRITE_30M,
 )
 
 BILLED_AGAINST_REAL_PROVIDER_BY_COST_TRACKING_RECONCILIATION_AUTOMATION: Final[tuple[CostTrackingTestCase, ...]] = (
@@ -13702,6 +13864,9 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
     StreamParityTestCase(plain=GPT_6_2_ASTRA_INPUT_TEXT, streamed=GPT_6_2_ASTRA_STREAM),
     StreamParityTestCase(plain=GPT_6_2_ASTRA_RESPONSES_NATIVE_JSON, streamed=GPT_6_2_ASTRA_RESPONSES_NATIVE_STREAM),
     StreamParityTestCase(plain=GPT_6_2_ASTRA_MESSAGES_BRIDGED_JSON, streamed=GPT_6_2_ASTRA_MESSAGES_BRIDGED_STREAM),
+    StreamParityTestCase(plain=GPT_6_3_ASTRA_INPUT_TEXT, streamed=GPT_6_3_ASTRA_STREAM),
+    StreamParityTestCase(plain=GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON, streamed=GPT_6_3_ASTRA_RESPONSES_NATIVE_STREAM),
+    StreamParityTestCase(plain=GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON, streamed=GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM),
 )
 
 BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
@@ -13755,4 +13920,7 @@ BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
     BridgeCostParityTestCase(native=GPT_6_2_ASTRA_RESPONSES_NATIVE_JSON, bridged=GPT_6_2_ASTRA_MESSAGES_BRIDGED_JSON),
     BridgeCostParityTestCase(native=GPT_6_2_ASTRA_RESPONSES_NATIVE_STREAM, bridged=GPT_6_2_ASTRA_MESSAGES_BRIDGED_STREAM),
     BridgeCostParityTestCase(native=GPT_6_2_ASTRA_RESPONSES_DEPLOYMENT_JSON, bridged=GPT_6_2_ASTRA_CHAT_BRIDGED_JSON),
+    BridgeCostParityTestCase(native=GPT_6_3_ASTRA_RESPONSES_NATIVE_JSON, bridged=GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON),
+    BridgeCostParityTestCase(native=GPT_6_3_ASTRA_RESPONSES_NATIVE_STREAM, bridged=GPT_6_3_ASTRA_MESSAGES_BRIDGED_STREAM),
+    BridgeCostParityTestCase(native=GPT_6_3_ASTRA_RESPONSES_DEPLOYMENT_JSON, bridged=GPT_6_3_ASTRA_CHAT_BRIDGED_JSON),
 )
