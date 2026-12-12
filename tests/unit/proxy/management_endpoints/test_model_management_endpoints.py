@@ -325,7 +325,7 @@ async def test_model_creation_fails_closed_when_authoritative_policy_is_unavaila
     prisma.writer_db.litellm_uisettings.find_unique = AsyncMock(side_effect=RuntimeError("writer unavailable"))
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server, "general_settings", {"disable_model_add_for_internal_users": False})
-    with pytest.raises(ProxyException, match="Unable to verify gateway settings") as error:
+    with pytest.raises(ProxyException, match="Unable to verify model creation policy") as error:
         await add_new_model(
             Deployment(model_name="cannot-create", litellm_params={"model": "openai/test-model"}),
             UserAPIKeyAuth(user_id="test_user", user_role=LitellmUserRoles.INTERNAL_USER),

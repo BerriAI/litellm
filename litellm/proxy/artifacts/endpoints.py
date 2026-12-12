@@ -105,7 +105,11 @@ async def list_artifacts(
     ):
         if proxy_server.proxy_config.settings.owned_by_config("artifacts_enabled"):
             raise HTTPException(status_code=404, detail="artifacts_disabled_by_config")
-        await sync_ui_settings_to_general_settings(proxy_server.prisma_client, require_fresh=True)
+        await sync_ui_settings_to_general_settings(
+            proxy_server.prisma_client,
+            require_fresh=True,
+            unavailable_detail="Unable to verify gateway settings. Please retry.",
+        )
         if proxy_server.general_settings_view().get("artifacts_enabled") is not True:
             raise HTTPException(status_code=404, detail="artifacts_disabled")
     prisma_client, settings = _enabled()
