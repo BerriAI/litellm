@@ -12857,6 +12857,38 @@ async def test_managed_agent_model_policy_checks_dispatched_model(
 
 
 @pytest.mark.asyncio
+async def test_managed_agent_without_model_grants_is_refused_as_a_model_access_denial() -> None:
+    from litellm.proxy.auth.auth_checks import common_checks
+    from litellm.types.agents import AgentResponse
+
+    auth: Final = UserAPIKeyAuth(token="test-token", team_id="team")
+    auth.managed_agent_policy = AgentResponse(
+        agent_id="managed", agent_name="Managed", agent_card_params={}, object_permission={"models": []}
+    )
+
+    with pytest.raises(ModelAccessDeniedProxyException) as failure:
+        await common_checks(
+            request_body={"model": "fast", "messages": [{"role": "user", "content": "hi"}]},
+            team_object=None,
+            user_object=None,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/messages",
+            llm_router=None,
+            proxy_logging_obj=MagicMock(),
+            valid_token=auth,
+            request=MagicMock(spec=Request),
+        )
+
+    assert (failure.value.type, failure.value.code, failure.value.message) == (
+        ProxyErrorTypes.agent_model_access_denied,
+        "403",
+        "This agent has no model grants",
+    )
+
+
+@pytest.mark.asyncio
 async def test_authoritative_key_load_bypasses_warm_key_and_permission_caches(rust_auth_stores: RustAuthStores) -> None:
     permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id="current", agents=["allowed"])
     stale: Final = UserAPIKeyAuth(token="hash", team_id="old-team", object_permission_id="old")

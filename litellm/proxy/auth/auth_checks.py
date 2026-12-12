@@ -5328,7 +5328,13 @@ async def can_agent_call_model(
     if model and valid_token is not None and managed_policy is not None:
         managed_models: Final = (managed_policy.object_permission or {}).get("models", ())
         if not isinstance(managed_models, (list, tuple)) or not managed_models:
-            raise HTTPException(403, "This agent has no model grants")
+            raise ModelAccessDeniedProxyException(
+                message="This agent has no model grants",
+                internal_message=f"agent {valid_token.agent_id} has no model grants",
+                type=ProxyErrorTypes.agent_model_access_denied,
+                param="model",
+                code=status.HTTP_403_FORBIDDEN,
+            )
         can_object_call_model(
             model=_resolve_team_alias(
                 model, team_model_aliases_for_auth_check(valid_token), valid_token.team_id, llm_router

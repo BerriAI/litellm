@@ -1512,6 +1512,7 @@ def _denied_jwt_exception() -> ModelAccessDeniedHTTPException:
         "Allowed models=['internal-models']",
         status_code=status.HTTP_403_FORBIDDEN,
         detail=_DENIED_CLIENT_MESSAGE,
+        error_type=ProxyErrorTypes.key_model_access_denied,
     )
 
 
@@ -1551,18 +1552,19 @@ async def test_handle_authentication_error_keeps_internal_message_on_model_acces
     assert [r for r in caplog.records if r.levelname == "WARNING" and "internal-models" in r.getMessage()] == []
 
 
-def test_as_proxy_exception_keeps_jwt_scope_denial_message_shape():
+def test_as_proxy_exception_keeps_jwt_scope_denial_message_shape_and_types_it_as_a_model_denial():
     detail = {"error": _DENIED_CLIENT_MESSAGE}
     denial = ModelAccessDeniedHTTPException(
         internal_message="model=gpt-5.6 not allowed. Allowed_models=['internal-models']",
         status_code=status.HTTP_403_FORBIDDEN,
         detail=detail,
+        error_type=ProxyErrorTypes.key_model_access_denied,
     )
     plain = _as_proxy_exception(HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail))
 
     converted = _as_proxy_exception(denial)
 
-    assert converted.to_dict() == plain.to_dict()
+    assert converted.to_dict() == {**plain.to_dict(), "type": ProxyErrorTypes.key_model_access_denied}
     assert converted.internal_message == denial.internal_message
 
 

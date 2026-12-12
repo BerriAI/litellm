@@ -49,13 +49,20 @@ def test_plain_http_denial_is_not_marked_as_an_invalid_key() -> None:
     assert not is_invalid_virtual_key_error(error)
 
 
-def test_model_access_denial_carries_the_internal_message() -> None:
+def test_model_access_denial_carries_the_internal_message_and_its_type() -> None:
     error: Final = auth_denial.denial_error(
-        RustDenial.ModelAccess(status=401, detail="no access", internal_message="model=x")
+        RustDenial.ModelAccess(
+            status=403, detail="no access", internal_message="model=x", error_type="team_model_access_denied"
+        )
     )
 
     assert isinstance(error, ModelAccessDeniedHTTPException)
-    assert (error.status_code, error.detail, error.internal_message) == (401, "no access", "model=x")
+    assert (error.status_code, error.detail, error.internal_message, error.error_type) == (
+        403,
+        "no access",
+        "model=x",
+        ProxyErrorTypes.team_model_access_denied,
+    )
 
 
 def test_plain_denial_is_a_bare_exception() -> None:
@@ -93,7 +100,9 @@ _ERROR_CLASSES: Final[dict[RustDenial, type[Exception]]] = {
     RustDenial.Proxy(status=401, message="m", error_type="auth_error", param=None): ProxyException,
     RustDenial.Http(status=403, detail="d"): HTTPException,
     RustDenial.InvalidVirtualKey(status=401, detail="d"): HTTPException,
-    RustDenial.ModelAccess(status=401, detail="d", internal_message="i"): ModelAccessDeniedHTTPException,
+    RustDenial.ModelAccess(
+        status=403, detail="d", internal_message="i", error_type="key_model_access_denied"
+    ): ModelAccessDeniedHTTPException,
     RustDenial.Plain(message="m"): Exception,
     RustDenial.BudgetExceeded(
         current_cost=2.0, max_budget=1.0, message="m", entity_type=None, entity_id=None

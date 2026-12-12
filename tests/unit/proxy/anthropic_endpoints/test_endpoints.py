@@ -603,6 +603,30 @@ class TestProxyExceptionAnthropicEnvelope:
 
         assert response.status_code == status_code
         assert json.loads(response.body)["error"] == {"type": "api_error", "message": "scripted"}
+
+    def test_a_model_denial_raised_inside_the_handler_tells_a_chained_router_it_was_a_denial(self) -> None:
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        from litellm.litellm_core_utils.error_normalization import is_proxy_model_access_denial
+        from litellm.proxy._types import ModelAccessDeniedProxyException
+
+        response: Final = ep._anthropic_error_json_response(
+            ModelAccessDeniedProxyException(
+                message="Team member not allowed to access model. Tried to access claude-opus-5-5",
+                internal_message="Team member can only access models=['claude-sonnet-5-5']",
+                type="team_model_access_denied",
+                param="model",
+                code=403,
+            ),
+            MagicMock(headers={}),
+        )
+
+        assert response.status_code == 404
+        assert json.loads(response.body)["error"] == {
+            "type": "not_found_error",
+            "message": "Team member not allowed to access model. Tried to access claude-opus-5-5",
+            "litellm_error_type": "team_model_access_denied",
+        }
+        assert is_proxy_model_access_denial(bytes(response.body).decode())
     @staticmethod
     def _call_id_error_response(general_settings, provider_specific_fields=None):
         import litellm.proxy.anthropic_endpoints.endpoints as ep

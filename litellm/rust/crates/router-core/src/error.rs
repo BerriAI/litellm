@@ -436,8 +436,8 @@ pub struct AttemptError {
     /// `retry_skip_deployment_id`, then `failed_deployment_id`): an exception raised again keeps
     /// the id its first failure stamped, whichever deployment raised it now.
     pub failed_deployment_id: Option<String>,
-    /// The provider's error text, kept only for the cooldown record Python writes
-    /// (`exception_received`, masked past 50 characters).
+    /// The provider's error text, for the cooldown record Python writes (`exception_received`,
+    /// masked past 50 characters) and for telling a LiteLLM proxy's model denial from a provider 404.
     pub detail: Option<Arc<str>>,
     /// The exception's class names, most specific first (its `__mro__`), for the rules Python
     /// decides by `isinstance`. Empty when the host reports none; the kind then stands in.
@@ -517,6 +517,16 @@ impl AttemptError {
     /// `isinstance(error, <class named name>)`.
     pub fn is_a(&self, name: &str) -> bool {
         self.class_names().contains(&name)
+    }
+
+    /// A LiteLLM proxy's 404 for a model the caller may not use. It says nothing about the
+    /// deployment, so the router handles it as the 403 that proxy answered before.
+    pub fn is_proxy_model_access_denial(&self) -> bool {
+        self.status == Some(404)
+            && self
+                .detail
+                .as_deref()
+                .is_some_and(litellm_standard_logging::is_proxy_model_access_denial)
     }
 
     pub fn is_retried_refusal(&self) -> bool {

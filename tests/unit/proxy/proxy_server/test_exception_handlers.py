@@ -36,7 +36,12 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 import litellm
 from litellm import Router
 from litellm.caching.caching import DualCache
-from litellm.proxy._types import AwsErrorTypeProxyException, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    AwsErrorTypeProxyException,
+    ModelAccessDeniedProxyException,
+    ProxyException,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.proxy_server import (
     ProxyConfig,
@@ -279,9 +284,10 @@ async def test_openai_exception_handler_never_fabricates_a_call_id(monkeypatch):
     assert "litellm_call_id" not in body["error"]
 
 
-def _model_access_denied_exception() -> ProxyException:
-    return ProxyException(
+def _model_access_denied_exception() -> ModelAccessDeniedProxyException:
+    return ModelAccessDeniedProxyException(
         message="Team not allowed to access model. Tried to access gpt-5.6",
+        internal_message="Team not allowed to access model. This team can only access models=['gpt-5.5']",
         type="team_model_access_denied",
         param="model",
         code=403,
@@ -303,17 +309,17 @@ _ANTHROPIC_PASS_THROUGH_ROUTES: Final = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", (*_MESSAGES_ROUTES, *_ANTHROPIC_PASS_THROUGH_ROUTES))
-async def test_openai_exception_handler_answers_the_anthropic_envelope_on_the_messages_routes(path: str) -> None:
+async def test_a_model_access_denial_answers_the_anthropic_not_found_error_on_the_messages_routes(path: str) -> None:
     response: Final = await openai_exception_handler(
         request=_make_request(path=path), exc=_model_access_denied_exception()
     )
     body: Final = json.loads(response.body)
 
-    assert response.status_code == 403
+    assert response.status_code == 404
     assert body == {
         "type": "error",
         "error": {
-            "type": "permission_error",
+            "type": "not_found_error",
             "message": "Team not allowed to access model. Tried to access gpt-5.6",
             "litellm_error_type": "team_model_access_denied",
         },
@@ -391,8 +397,10 @@ async def test_a_model_list_request_answers_errors_in_the_shape_its_listing_take
         request=_make_request(path=path), exc=_model_access_denied_exception()
     )
 
-    assert json.loads(anthropic.body)["error"]["type"] == "permission_error"
+    assert anthropic.status_code == 404
+    assert json.loads(anthropic.body)["error"]["type"] == "not_found_error"
     assert json.loads(anthropic.body)["type"] == "error"
+    assert openai.status_code == 403
     assert json.loads(openai.body)["error"]["type"] == "team_model_access_denied"
     assert "type" not in json.loads(openai.body)
 

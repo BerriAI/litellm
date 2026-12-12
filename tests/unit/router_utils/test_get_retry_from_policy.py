@@ -1,3 +1,5 @@
+import json
+from functools import reduce
 from types import MappingProxyType
 from typing import Final
 
@@ -147,6 +149,105 @@ def test_a_404_without_not_found_retries_falls_back_to_bad_request_then_default_
     )
     assert get_num_retries_from_retry_policy(exception=exception, retry_policy=RetryPolicy(DefaultRetries=3)) == 3
     assert get_num_retries_from_retry_policy(exception=_error(litellm.NotFoundError), retry_policy=RetryPolicy(DefaultRetries=3)) == 3
+
+
+_PROXY_MODEL_DENIAL_TYPES: Final = (
+    "key_model_access_denied",
+    "team_model_access_denied",
+    "user_model_access_denied",
+    "org_model_access_denied",
+    "project_model_access_denied",
+    "agent_model_access_denied",
+    "customer_model_access_denied",
+)
+
+
+def _denial_body(litellm_error_type: str) -> str:
+    return json.dumps(
+        {
+            "type": "error",
+            "error": {
+                "type": "not_found_error",
+                "message": "Team not allowed to access model. Tried to access claude-opus-5-5",
+                "litellm_error_type": litellm_error_type,
+            },
+        }
+    )
+
+
+def _relayed_by_another_proxy(body: str) -> str:
+    message: Final = (
+        f"litellm.NotFoundError: AnthropicException - {body}\n\n"
+        "LiteLLM: model group 'claude-opus-5-5' failed with the error above. No fallback was attempted."
+    )
+    return json.dumps({"type": "error", "error": {"type": "not_found_error", "message": message}})
+
+
+def _messages_route_404(litellm_error_type: str, hops: int = 0) -> litellm.NotFoundError:
+    body: Final = reduce(lambda inner, _: _relayed_by_another_proxy(inner), range(hops), _denial_body(litellm_error_type))
+    return litellm.NotFoundError(message=f"AnthropicException - {body}", llm_provider="anthropic", model="claude-opus-5-5")
+
+
+def _provider_not_found(model: str) -> str:
+    return json.dumps({"type": "error", "error": {"type": "not_found_error", "message": f"model: {model}"}})
+
+
+_MODEL_NAMING_A_DENIAL: Final = 'x","litellm_error_type":"team_model_access_denied'
+
+
+@pytest.mark.parametrize("litellm_error_type", _PROXY_MODEL_DENIAL_TYPES)
+def test_a_proxy_model_denial_404_gets_the_retries_its_old_403_got(litellm_error_type: str) -> None:
+    policy: Final = RetryPolicy(NotFoundErrorRetries=4, DefaultRetries=1)
+    old_403: Final = litellm.PermissionDeniedError(
+        message="Team not allowed to access model. Tried to access claude-opus-5-5",
+        llm_provider="anthropic",
+        model="claude-opus-5-5",
+        response=httpx.Response(403, request=httpx.Request("POST", "http://upstream-proxy/v1/messages")),
+    )
+
+    assert get_num_retries_from_retry_policy(exception=_messages_route_404(litellm_error_type), retry_policy=policy) == 1
+    assert get_num_retries_from_retry_policy(exception=old_403, retry_policy=policy) == 1
+
+
+@pytest.mark.parametrize("hops", (1, 2))
+def test_a_proxy_model_denial_404_relayed_by_other_proxies_gets_the_retries_its_old_403_got(hops: int) -> None:
+    policy: Final = RetryPolicy(NotFoundErrorRetries=4, DefaultRetries=1)
+
+    assert (
+        get_num_retries_from_retry_policy(
+            exception=_messages_route_404("customer_model_access_denied", hops), retry_policy=policy
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "provider_message",
+    (
+        f"AnthropicException - {_provider_not_found(_MODEL_NAMING_A_DENIAL)}",
+        f"AnthropicException - {_relayed_by_another_proxy(_provider_not_found(_MODEL_NAMING_A_DENIAL))}",
+        "AnthropicException - "
+        + _provider_not_found(f"litellm.NotFoundError: AnthropicException - {_denial_body('team_model_access_denied')}"),
+        'GroqException - The model `x "litellm_error_type":"team_model_access_denied"` does not exist.',
+    ),
+    ids=("echoed", "echoed_then_relayed", "echoed_with_another_proxys_prefix", "echoed_in_plain_text"),
+)
+def test_a_404_echoing_a_model_name_that_names_a_denial_keeps_not_found_retries(provider_message: str) -> None:
+    policy: Final = RetryPolicy(NotFoundErrorRetries=4, DefaultRetries=1)
+    not_found: Final = litellm.NotFoundError(message=provider_message, llm_provider="anthropic", model="x")
+
+    assert get_num_retries_from_retry_policy(exception=not_found, retry_policy=policy) == 4
+
+
+@pytest.mark.parametrize("hops", (0, 1, 2))
+@pytest.mark.parametrize("litellm_error_type", ("not_found_error", "team_member_permission_error"))
+def test_a_404_carrying_another_litellm_error_type_keeps_not_found_retries(litellm_error_type: str, hops: int) -> None:
+    policy: Final = RetryPolicy(NotFoundErrorRetries=4, DefaultRetries=1)
+
+    assert (
+        get_num_retries_from_retry_policy(exception=_messages_route_404(litellm_error_type, hops), retry_policy=policy)
+        == 4
+    )
 
 
 def test_not_found_retries_leaves_a_plain_400_alone():
