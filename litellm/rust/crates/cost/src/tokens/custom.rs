@@ -99,7 +99,7 @@ pub(super) fn price<S: RowSource>(
         basis: query.header.basis.clone(),
         total: 0.0,
     };
-    apply_adjustments(source, query, candidate, receipt).into()
+    apply_adjustments(source, &query.header.adjustments, candidate, receipt).into()
 }
 
 #[cfg(test)]

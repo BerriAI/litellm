@@ -31,7 +31,7 @@ pub enum PriceQuery {
     VectorStoreSearch(Header),
     Video(Header),
     /// Realtime, Live and Responses websocket sessions
-    Session(Header),
+    Session(Box<SessionQuery>),
     BatchLine(Header),
     Guardrail(Header),
     A2a(Header),
@@ -211,6 +211,24 @@ pub struct TokensQuery {
     /// The model the client asked for, which decides the Azure AI Model Router fee
     #[cfg_attr(feature = "serde", serde(default))]
     pub requested_model: Option<Box<str>>,
+}
+
+/// The Live voice line of a realtime session, `live_voice_cost` in `handle_realtime_stream_cost_calculation`. The
+/// session's token, transcription and delegated response lines are priced as queries of their own
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct SessionQuery {
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub header: Header,
+    /// Session time the provider billed, or its wall clock estimate
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "seconds"))]
+    pub live_voice: Duration,
+}
+
+#[cfg(feature = "serde")]
+fn seconds<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    let seconds = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+    Duration::try_from_secs_f64(seconds).map_err(serde::de::Error::custom)
 }
 
 /// Billed quantities of a token call, with the overlap between cached and per-modality counts already removed
@@ -496,7 +514,7 @@ mod tests {
     #[cfg(feature = "serde")]
     #[rstest]
     #[case::tokens(serde_json::json!({"kind": "tokens", "usage": {"prompt_tokens": 3}}), Kind::Tokens)]
-    #[case::session(serde_json::json!({"kind": "session"}), Kind::Session)]
+    #[case::session(serde_json::json!({"kind": "session", "live_voice": 1.5}), Kind::Session)]
     #[case::vector_store(serde_json::json!({"kind": "vector_store_search"}), Kind::VectorStoreSearch)]
     fn a_query_deserializes_by_kind(#[case] body: serde_json::Value, #[case] expected: Kind) {
         let header = serde_json::json!({

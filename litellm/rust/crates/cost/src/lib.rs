@@ -14,6 +14,7 @@ pub mod rates;
 pub mod receipt;
 pub mod row;
 pub mod schedule;
+mod session;
 #[cfg(test)]
 mod testing;
 mod tokens;
