@@ -435,6 +435,27 @@
     "description": "PointFive Logging Integration"
   },
   {
+    "id": "corveil",
+    "displayName": "Corveil",
+    "logo": "corveil.png",
+    "supports_key_team_logging": false,
+    "dynamic_params": {
+      "CORVEIL_API_KEY": {
+        "type": "password",
+        "ui_name": "API Key",
+        "description": "Corveil API key. Conversations are attributed to the key's owner",
+        "required": true
+      },
+      "CORVEIL_URL": {
+        "type": "text",
+        "ui_name": "Corveil URL",
+        "description": "Corveil endpoint. Leave blank to use https://corveil.io",
+        "required": false
+      }
+    },
+    "description": "Corveil Logging Integration"
+  },
+  {
     "id": "zerobus",
     "displayName": "Databricks Zerobus",
     "logo": "databricks.svg",
