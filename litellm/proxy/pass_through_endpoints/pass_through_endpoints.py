@@ -2649,7 +2649,7 @@ async def pass_through_request(
         #########################################################
         request_payload: Final = _build_passthrough_failure_request_payload(
             parsed_body=_parsed_body,
-            kwargs=kwargs,
+            kwargs=kwargs or {"litellm_call_id": litellm_call_id},
             logging_obj=logging_obj,
             custom_llm_provider=custom_llm_provider,
             url=url,

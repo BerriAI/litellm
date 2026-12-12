@@ -667,6 +667,37 @@ def failed_spend_row(
     ProxyLogging._callback_capabilities_cache.clear()
 
 
+@pytest.fixture
+def failure_spend_rows(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[], tuple[tuple[str, str], ...]]]:
+    """Log failures through the real failure hook and spend logger, stubbing only the database write,
+    and return a reader for the (request_id, call_type) of every spend row written."""
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+    from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+    from litellm.proxy.utils import ProxyLogging
+
+    spend_writer: Final = MagicMock(update_database=AsyncMock())
+    monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: spend_writer)])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+
+    def rows() -> tuple[tuple[str, str], ...]:
+        payloads: Final = tuple(
+            get_logging_payload(
+                kwargs=db_call.kwargs["kwargs"],
+                response_obj=db_call.kwargs["completion_response"],
+                start_time=db_call.kwargs["start_time"],
+                end_time=db_call.kwargs["end_time"],
+            )
+            for db_call in spend_writer.update_database.call_args_list
+        )
+        return tuple((payload["request_id"], payload["call_type"]) for payload in payloads)
+
+    yield rows
+    ProxyLogging._callback_capabilities_cache.clear()
+
+
 AZURE_STREAM_CUT_ERROR: Final = "Response payload is not completed"
 
 
