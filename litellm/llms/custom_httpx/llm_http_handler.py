@@ -198,6 +198,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesWebSocketStreaming,
     SyncResponsesAPIStreamingIterator,
     TokenLimitCallback,
+    checked_responses_api_response,
     responses_ws_token_limits,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -3708,7 +3709,6 @@ class BaseLLMHTTPHandler:
             MockResponsesAPIStreamingIterator,
             model=model,
             logging_obj=logging_obj,
-            responses_api_provider_config=responses_api_provider_config,
             litellm_metadata=litellm_metadata,
             custom_llm_provider=custom_llm_provider,
             request_data=request_context,
@@ -3724,10 +3724,8 @@ class BaseLLMHTTPHandler:
                     stream=stream,
                     **body_kwargs,
                 )
-                if caller_requested_stream:
-                    if fake_stream is True:
-                        return replay_as_stream(response=response)
-                    if not (
+                if fake_stream is not True:
+                    if caller_requested_stream and not (
                         responses_api_provider_config.may_answer_stream_with_json()
                         and _is_sized_json_body(response)
                         and _is_json_document(response.read())
@@ -3742,7 +3740,7 @@ class BaseLLMHTTPHandler:
                             request_data=request_context,
                             call_type=CallTypes.responses.value,
                         )
-                response.read()
+                    response.read()
             else:
                 response = sync_httpx_client.post(
                     url=api_base,
@@ -3756,14 +3754,12 @@ class BaseLLMHTTPHandler:
                 provider_config=responses_api_provider_config,
             )
 
-        if is_stream_request and caller_requested_stream:
-            return replay_as_stream(response=response)
-
-        initial_response: Final = responses_api_provider_config.transform_response_api_response(
-            model=model,
-            raw_response=response,
-            logging_obj=logging_obj,
+        initial_response: Final = checked_responses_api_response(
+            responses_api_provider_config, model, response, custom_llm_provider, logging_obj
         )
+
+        if is_stream_request and caller_requested_stream:
+            return replay_as_stream(transformed=initial_response)
 
         if self._has_agentic_completion_hook(logging_obj):
             agentic_kwargs: Final = dict(litellm_params)
@@ -3782,7 +3778,11 @@ class BaseLLMHTTPHandler:
             )
             result: Final = final_response if final_response is not None else initial_response
             if converted_stream_requested(agentic_kwargs) and not agentic_kwargs.get("_agentic_loop_depth"):
-                return replay_as_stream(response=self._completed_result_as_raw_response(result))
+                return replay_as_stream(
+                    transformed=self._completed_result_retransformed(
+                        result, model, responses_api_provider_config, logging_obj
+                    )
+                )
             return result
 
         return initial_response
@@ -3957,7 +3957,6 @@ class BaseLLMHTTPHandler:
             MockResponsesAPIStreamingIterator,
             model=model,
             logging_obj=logging_obj,
-            responses_api_provider_config=responses_api_provider_config,
             litellm_metadata=litellm_metadata,
             custom_llm_provider=custom_llm_provider,
             request_data=request_context,
@@ -3975,10 +3974,8 @@ class BaseLLMHTTPHandler:
                     **body_kwargs,
                 )
 
-                if caller_requested_stream:
-                    if fake_stream is True:
-                        return replay_as_stream(response=response)
-                    if not (
+                if fake_stream is not True:
+                    if caller_requested_stream and not (
                         responses_api_provider_config.may_answer_stream_with_json()
                         and _is_sized_json_body(response)
                         and _is_json_document(await response.aread())
@@ -3993,7 +3990,7 @@ class BaseLLMHTTPHandler:
                             request_data=request_context,
                             call_type=CallTypes.responses.value,
                         )
-                await response.aread()
+                    await response.aread()
             else:
                 response = await async_httpx_client.post(
                     url=api_base,
@@ -4009,14 +4006,12 @@ class BaseLLMHTTPHandler:
                 provider_config=responses_api_provider_config,
             )
 
-        if is_stream_request and caller_requested_stream:
-            return replay_as_stream(response=response)
-
-        initial_response: Final = responses_api_provider_config.transform_response_api_response(
-            model=model,
-            raw_response=response,
-            logging_obj=logging_obj,
+        initial_response: Final = checked_responses_api_response(
+            responses_api_provider_config, model, response, custom_llm_provider, logging_obj
         )
+
+        if is_stream_request and caller_requested_stream:
+            return replay_as_stream(transformed=initial_response)
 
         agentic_kwargs: Final = dict(litellm_params)
         chat_completion_loop_follows: Final = bridged_from_chat_completion(agentic_kwargs)
@@ -4041,7 +4036,13 @@ class BaseLLMHTTPHandler:
             and not agentic_kwargs.get("_agentic_loop_depth")
         ):
             return replay_billed_for_every_round(
-                replay_as_stream(response=self._completed_result_as_raw_response(result)), result, logging_obj
+                replay_as_stream(
+                    transformed=self._completed_result_retransformed(
+                        result, model, responses_api_provider_config, logging_obj
+                    )
+                ),
+                result,
+                logging_obj,
             )
         return result
 
@@ -6852,9 +6853,16 @@ class BaseLLMHTTPHandler:
             )
 
     @staticmethod
-    def _completed_result_as_raw_response(result: ResponsesAPIResponse) -> httpx.Response:
+    def _completed_result_retransformed(
+        result: ResponsesAPIResponse,
+        model: str,
+        responses_api_provider_config: BaseResponsesAPIConfig,
+        logging_obj: "LiteLLMLoggingObj",
+    ) -> ResponsesAPIResponse:
         payload: Final = result.model_dump() if hasattr(result, "model_dump") else result
-        return httpx.Response(status_code=200, json=payload)
+        return responses_api_provider_config.transform_response_api_response(
+            model=model, raw_response=httpx.Response(status_code=200, json=payload), logging_obj=logging_obj
+        )
 
     def _maybe_wrap_in_fake_stream(
         self,

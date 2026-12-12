@@ -1,11 +1,18 @@
 from collections.abc import Mapping
+from datetime import datetime
 from types import MappingProxyType
 from typing import Final
 
 import pytest
 
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-from litellm.responses.mcp.round_billing import billed_for_every_round, merged_round_usage, summed_cost_breakdown
+from litellm.responses.mcp.round_billing import (
+    billed_for_every_round,
+    every_round_billed_on_failure,
+    merged_round_usage,
+    summed_cost_breakdown,
+)
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import CostBreakdown, ModelResponse, Usage
 
@@ -317,3 +324,26 @@ def test_billed_chat_usage_sums_every_provider_counter_and_adds_no_field_the_rou
         and isinstance(final_value := final_usage.prompt_tokens_details.model_dump()[key], int)
     } | {"cache_creation_token_details": {"ephemeral_5m_input_tokens": 50, "ephemeral_1h_input_tokens": 0}}
     assert billed["service_tier"] == "priority"
+
+
+@pytest.mark.parametrize("recorded_before_the_loop", [False, True])
+def test_a_later_round_that_records_nothing_bills_only_the_first_round(recorded_before_the_loop: bool):
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "hello"}],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="later-round-records-nothing",
+        function_id="later-round-records-nothing",
+    )
+    if recorded_before_the_loop:
+        logging_obj.record_partial_usage_for_failure(Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12), 0.5)
+
+    with pytest.raises(RuntimeError), every_round_billed_on_failure(logging_obj, _round("resp_first", 0.5)):
+        raise RuntimeError("the follow-up round failed")
+
+    billed_usage: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert isinstance(billed_usage, Usage)
+    assert (billed_usage.prompt_tokens, billed_usage.completion_tokens) == (10, 2)
+    assert logging_obj.model_call_details["response_cost"] == pytest.approx(0.5)

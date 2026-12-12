@@ -3814,7 +3814,8 @@ class Logging(LiteLLMLoggingBaseClass):
         self.cost_breakdown = breakdown_less_repeated_fixed_margin(failed_breakdown, repeated_fixed_margin)
 
     def record_billed_rounds_for_failure(self, spend: BilledRoundsSpend) -> None:
-        """Bill every round of a fully streamed request on the failure log when a post-call hook rejects it."""
+        """Bill the rounds the provider billed on the failure log, or on the success log of a retry that answers."""
+        self._stash_owed_on_success = True
         self.record_partial_usage_for_failure(spend.usage, spend.cost)
         self.cost_breakdown = spend.cost_breakdown
 
@@ -4029,8 +4030,6 @@ class Logging(LiteLLMLoggingBaseClass):
         return combined_usage
 
     def _add_failed_attempts_spend(self, own_usage: Usage | None) -> None:
-        if own_usage is None:
-            return
         failed_attempts: Final = self._failed_attempts_owed_on_success
         if not failed_attempts:
             return
@@ -4041,7 +4040,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.failed_attempts_billed_on_success = failed_attempts
         self.model_call_details["failed_attempts_billed_on_success"] = failed_attempts
         self.model_call_details["combined_usage_object"] = BaseTokenUsageProcessor.combine_usage_objects(
-            usage_objects=[own_usage, *(usage for usage, _ in failed_attempts)]
+            usage_objects=[*(() if own_usage is None else (own_usage,)), *(usage for usage, _ in failed_attempts)]
         )
         self.model_call_details["response_cost"] = own_cost + failed_attempts_cost
         continued_partial_logged: Final = self.model_call_details.get("failure_logged_cost_billed_on_success")
@@ -4120,12 +4119,19 @@ class Logging(LiteLLMLoggingBaseClass):
         if self._stream_success_log is not None:
             await asyncio.wait((self._stream_success_log,), timeout=LOGGING_WORKER_MAX_TIME_PER_COROUTINE)
 
-    def served_round(self, response: object) -> ServedRound | None:
+    def served_round_spend(self, response: object) -> BilledRoundsSpend | None:
         usage: Final = _billed_usage(response)
         if usage is None:
             return None
+        breakdown_before: Final = self.cost_breakdown
         price: Final = self._price_without_recording(response, cache_hit=None, ignore_stamped_cost=False)
-        return usage, price.cost or 0.0
+        return BilledRoundsSpend(
+            usage, price.cost or 0.0, None if price.cost_breakdown is breakdown_before else price.cost_breakdown
+        )
+
+    def served_round(self, response: object) -> ServedRound | None:
+        spend: Final = self.served_round_spend(response)
+        return None if spend is None else (spend.usage, spend.cost)
 
     def with_failed_attempts_owed(self, own_cost: float) -> float:
         return own_cost + sum(cost for _, cost in self._failed_attempts_owed_on_success)
