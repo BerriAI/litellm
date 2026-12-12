@@ -971,6 +971,32 @@ _NESTED_PROPERTIES_FIELD_SCHEMA: Final = {
     },
 }
 _NESTED_PALETTE_ANSWER: Final = {"properties": _PALETTE_ANSWER}
+_TREE_ANSWER: Final = {"properties": {"properties": "tall"}}
+
+
+def _schema_with_a_defined_properties_field(
+    definition: Mapping[str, object], field_schema: Mapping[str, object], section: str = "$defs"
+) -> Mapping[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "tree",
+            "schema": {
+                "type": "object",
+                section: {"Inner": definition},
+                "properties": {"properties": field_schema},
+                "required": ["properties"],
+            },
+        },
+    }
+
+
+_TREE_DEFINITION: Final = {
+    "type": "object",
+    "properties": {"properties": {"type": "string"}},
+    "required": ["properties"],
+}
+_PALETTE_DEFINITION: Final = {"type": "object", "properties": {"color": {"type": "string"}}, "required": ["color"]}
 _NAMED_PALETTE_SCHEMA: Final = {
     "type": "json_schema",
     "json_schema": {
@@ -1067,8 +1093,23 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
 @pytest.mark.parametrize("written_as_text", [True, False], ids=["written_as_text", "tool_use_block"])
 @pytest.mark.parametrize(
     ("response_format", "answer"),
-    [(_PROPERTIES_FIELD_SCHEMA, _PALETTE_ANSWER), (_NESTED_PROPERTIES_FIELD_SCHEMA, _NESTED_PALETTE_ANSWER)],
-    ids=["properties_field", "properties_field_holding_a_properties_field"],
+    [
+        (_PROPERTIES_FIELD_SCHEMA, _PALETTE_ANSWER),
+        (_NESTED_PROPERTIES_FIELD_SCHEMA, _NESTED_PALETTE_ANSWER),
+        (_schema_with_a_defined_properties_field(_TREE_DEFINITION, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(
+                _TREE_DEFINITION, {"anyOf": [{"$ref": "#/$defs/Inner"}, {"type": "null"}]}
+            ),
+            _TREE_ANSWER,
+        ),
+    ],
+    ids=[
+        "properties_field",
+        "properties_field_holding_a_properties_field",
+        "properties_field_holding_a_properties_field_by_ref",
+        "properties_field_the_schema_does_not_spell_out",
+    ],
 )
 def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_schema_declares(
     stream: bool, written_as_text: bool, response_format: Mapping[str, object], answer: Mapping[str, object]
@@ -1095,10 +1136,21 @@ def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_sch
     ],
     ids=["written_as_text", "tool_use_block"],
 )
+@pytest.mark.parametrize(
+    "response_format",
+    [
+        _PROPERTIES_FIELD_SCHEMA,
+        _schema_with_a_defined_properties_field(_PALETTE_DEFINITION, {"$ref": "#/$defs/Inner"}),
+        _schema_with_a_defined_properties_field(
+            _PALETTE_DEFINITION, {"$ref": "#/definitions/Inner"}, section="definitions"
+        ),
+    ],
+    ids=["inline_field", "field_by_ref", "field_by_draft_7_ref"],
+)
 def test_bedrock_converse_json_schema_unwraps_a_second_properties_wrapper_around_a_properties_field(
-    stream: bool, reply: str | Mapping[str, object]
+    stream: bool, reply: str | Mapping[str, object], response_format: Mapping[str, object]
 ) -> None:
-    response: Final = _llama_json_schema_reply(reply, stream, response_format=_PROPERTIES_FIELD_SCHEMA)
+    response: Final = _llama_json_schema_reply(reply, stream, response_format=response_format)
 
     choice: Final = response.choices[0]
     assert choice.message.tool_calls is None

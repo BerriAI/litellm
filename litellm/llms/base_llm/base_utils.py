@@ -213,7 +213,7 @@ class ResponseFormatSchema:
     declared_names: frozenset[str]
     required_names: frozenset[str] = frozenset()
     allows_undeclared_keys: bool = False
-    properties_field_names: frozenset[str] = frozenset()
+    properties_field_names: frozenset[str] | None = None
 
     @property
     def accepts_a_lone_undeclared_key(self) -> bool:
@@ -314,13 +314,25 @@ def response_format_schema(value: object) -> ResponseFormatSchema | None:
         declared_names=frozenset(properties) | required_names,
         required_names=required_names,
         allows_undeclared_keys=_allows_undeclared_keys(document),
-        properties_field_names=_properties_field_names(properties),
+        properties_field_names=_properties_field_names(document, properties),
     )
 
 
-def _properties_field_names(properties: Mapping[str, JsonValue]) -> frozenset[str]:
-    field_schema: Final = as_json_object(properties.get("properties")) or {}
-    field_properties: Final = as_json_object(field_schema.get("properties", {})) or {}
+def _local_definition(document: Mapping[str, JsonValue], reference: str) -> Mapping[str, JsonValue] | None:
+    section, _, name = reference.removeprefix("#/").partition("/")
+    definitions: Final = as_json_object(document.get(section)) if section in {"$defs", "definitions"} else None
+    return None if definitions is None else as_json_object(definitions.get(name))
+
+
+def _properties_field_names(
+    document: Mapping[str, JsonValue], properties: Mapping[str, JsonValue]
+) -> frozenset[str] | None:
+    written: Final = as_json_object(properties.get("properties"))
+    reference: Final = None if written is None else written.get("$ref")
+    field_schema: Final = _local_definition(document, reference) if isinstance(reference, str) else written
+    field_properties: Final = None if field_schema is None else as_json_object(field_schema.get("properties"))
+    if field_schema is None or field_properties is None:
+        return None
     return frozenset(field_properties) | _names(field_schema.get("required", ()))
 
 
