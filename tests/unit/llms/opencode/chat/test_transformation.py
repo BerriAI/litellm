@@ -293,6 +293,40 @@ async def test_unknown_chat_reasoning_effort_guard(drop_params: bool) -> None:
         assert response.choices[0].message.content == "hello"
 
 
+@pytest.mark.parametrize(
+    ("model", "sent_blocks"),
+    [
+        pytest.param("kimi-k3.1-pro", ["thinking", "tool_use"], id="non_claude_model_gets_the_reasoning"),
+        pytest.param("claude-sonnet-5-5", ["tool_use"], id="claude_model_never_gets_unsigned_reasoning"),
+    ],
+)
+def test_go_chat_replays_earlier_reasoning_only_to_non_claude_models(model: str, sent_blocks: list[str]) -> None:
+    request: Final = OpenCodeGoMessagesChatConfig().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "The user wants Paris weather, so I call get_weather first.",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny, 21C"},
+        ],
+        optional_params={"max_tokens": 1024},
+        litellm_params={},
+        headers={},
+    )
+
+    assert [block["type"] for block in request["messages"][1]["content"]] == sent_blocks
+
+
 def test_chat_supported_reasoning_params_regression(reasoning_catalog: None, go_catalog: None) -> None:
     base: Final = frozenset(litellm.get_supported_openai_params(model="opencode_go/fixture-chat") or ())
     supported: Final = frozenset(litellm.get_supported_openai_params(model="opencode_go/fixture-reasoning") or ())
