@@ -34,7 +34,6 @@ from litellm.proxy.mcp_server.contracts import ProgressCallback
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServerManager
 from litellm.proxy.mcp_server.tool_catalog_guard import (
     ToolDescriptionScan,
-    guardrails_skipped_on_openapi_tools,
     scan_tool_descriptions,
     unresolved_guardrails_reason,
 )
@@ -182,9 +181,18 @@ async def test_pre_call_tool_check_runs_only_the_guardrails_its_server_lists(
 
 
 class _CallRecordingGuardrail(CustomGuardrail):
-    def __init__(self, *, default_on: bool, event_hook: GuardrailEventHooks = GuardrailEventHooks.pre_mcp_call) -> None:
+    def __init__(
+        self,
+        *,
+        default_on: bool,
+        event_hook: GuardrailEventHooks = GuardrailEventHooks.pre_mcp_call,
+        block_substring: str | None = None,
+        wait_for: asyncio.Event | None = None,
+    ) -> None:
         super().__init__(guardrail_name=SCOPED, event_hook=event_hook, default_on=default_on)
         self.scanned_arguments: tuple[object, ...] = ()
+        self._block_substring: Final = block_substring
+        self._wait_for: Final = wait_for
 
     async def apply_guardrail(
         self,
@@ -193,7 +201,11 @@ class _CallRecordingGuardrail(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj: Logging | None = None,
     ) -> GenericGuardrailAPIInputs:
+        if self._wait_for is not None:
+            await self._wait_for.wait()
         self.scanned_arguments += (request_data.get("mcp_arguments"),)
+        if self._block_substring and any(self._block_substring in text for text in inputs.get("texts", ())):
+            raise HTTPException(status_code=400, detail={"error": f"blocked by {SCOPED}"})
         return inputs
 
 
@@ -494,22 +506,22 @@ async def test_tools_list_hides_every_tool_of_a_server_listing_an_unresolved_gua
 
 
 @pytest.mark.parametrize(
-    ("mode", "spec_path", "skipped"),
+    ("mode", "spec_path"),
     [
-        (GuardrailEventHooks.pre_mcp_call, _OPENAPI_SPEC, ()),
-        (GuardrailEventHooks.post_mcp_call, _OPENAPI_SPEC, ()),
-        (GuardrailEventHooks.during_mcp_call, None, ()),
-        (GuardrailEventHooks.during_mcp_call, _OPENAPI_SPEC, (SCOPED,)),
+        (GuardrailEventHooks.pre_mcp_call, _OPENAPI_SPEC),
+        (GuardrailEventHooks.post_mcp_call, _OPENAPI_SPEC),
+        (GuardrailEventHooks.during_mcp_call, None),
+        (GuardrailEventHooks.during_mcp_call, _OPENAPI_SPEC),
     ],
     ids=["pre-call-openapi", "post-call-openapi", "during-call-upstream", "during-call-openapi"],
 )
-def test_a_listed_guardrail_with_an_mcp_mode_is_served_and_only_a_during_one_is_skipped_on_openapi_tools(
-    monkeypatch: pytest.MonkeyPatch, mode: GuardrailEventHooks, spec_path: str | None, skipped: tuple[str, ...]
+def test_a_listed_guardrail_with_an_mcp_mode_is_served(
+    monkeypatch: pytest.MonkeyPatch, mode: GuardrailEventHooks, spec_path: str | None
 ) -> None:
     server: Final = _server((SCOPED,)).model_copy(update={"spec_path": spec_path})
     monkeypatch.setattr(litellm, "callbacks", [_guardrail(mode)])
 
-    assert (unresolved_guardrails_reason(server), guardrails_skipped_on_openapi_tools(server)) == (None, skipped)
+    assert unresolved_guardrails_reason(server) is None
 
 
 @pytest.mark.parametrize(
@@ -522,16 +534,10 @@ def test_a_listed_guardrail_with_an_mcp_mode_is_served_and_only_a_during_one_is_
                 "Guardrails added through the UI load after this check.",
             ),
         ),
-        (
-            (GuardrailEventHooks.during_mcp_call,),
-            (
-                "MCP server tickets lists scoped-guardrail, which run only during_mcp_call. On /mcp and REST its "
-                "OpenAPI tools have no during-call phase, so those calls skip these checks.",
-            ),
-        ),
+        ((GuardrailEventHooks.during_mcp_call,), ()),
         ((GuardrailEventHooks.pre_mcp_call,), ()),
     ],
-    ids=["not-loaded-refuses", "during-only-is-served-with-a-warning", "pre-call-is-silent"],
+    ids=["not-loaded-refuses", "during-call-is-silent", "pre-call-is-silent"],
 )
 def test_config_load_warns_about_an_openapi_server_guardrail_that_cannot_run(
     monkeypatch: pytest.MonkeyPatch,
@@ -987,16 +993,16 @@ async def _openapi_server_tool(
     ("loaded_mode", "expected_refusal", "expected_runs", "expected_scans"),
     [
         (GuardrailEventHooks.pre_mcp_call, None, ({"query": "ask"},), ({}, {"query": "ask"})),
-        (GuardrailEventHooks.during_mcp_call, None, ({"query": "ask"},), ()),
+        (GuardrailEventHooks.during_mcp_call, None, ({"query": "ask"},), ({"query": "ask"},)),
         (None, (403, {"error": _UNRESOLVED_REASON}), (), ()),
     ],
     ids=[
         "pre-call-guardrail-checks-the-description-and-the-call-before-it-runs",
-        "during-call-only-guardrail-is-skipped-and-the-tool-runs",
+        "during-call-only-guardrail-checks-the-call",
         "not-loaded-guardrail-refuses-the-call",
     ],
 )
-async def test_a_tool_run_from_the_local_registry_runs_its_server_pre_call_guardrails_and_refuses_unresolved_ones(
+async def test_a_tool_run_from_the_local_registry_runs_its_server_guardrails_and_refuses_unresolved_ones(
     monkeypatch: pytest.MonkeyPatch,
     seed: Callable[
         [_LocalToolRecorder, httpx2.MockTransport], Awaitable[tuple[MCPServerManager, tuple[MCPServer, ...], str]]
@@ -1037,3 +1043,122 @@ async def test_a_tool_run_from_the_local_registry_runs_its_server_pre_call_guard
 
     scans: Final = sum((guardrail.scanned_arguments for guardrail in guardrails), ())
     assert (refusal, recorder.arguments, scans) == (expected_refusal, expected_runs, expected_scans)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "seed",
+    [_legacy_tool_under_an_upstream_prefix, _legacy_tool_registered_under_a_server_prefix, _openapi_server_tool],
+    ids=["legacy-bare-name", "legacy-prefixed-name", "openapi"],
+)
+@pytest.mark.parametrize(
+    ("listed", "expected_block", "expected_scans"),
+    [
+        (
+            True,
+            (
+                400,
+                {
+                    "error": f"blocked by {SCOPED}",
+                    "guardrail_name": SCOPED,
+                    "guardrail_mode": GuardrailEventHooks.during_mcp_call,
+                },
+            ),
+            ({"query": "FORBIDDEN"},),
+        ),
+        (False, None, ()),
+    ],
+    ids=["listed-blocks", "unlisted-passes"],
+)
+async def test_a_blocking_during_call_guardrail_blocks_a_local_registry_tool_call(
+    monkeypatch: pytest.MonkeyPatch,
+    seed: Callable[
+        [_LocalToolRecorder, httpx2.MockTransport], Awaitable[tuple[MCPServerManager, tuple[MCPServer, ...], str]]
+    ],
+    listed: bool,
+    expected_block: tuple[int, Mapping[str, object]] | None,
+    expected_scans: tuple[Mapping[str, object], ...],
+) -> None:
+    recorder: Final = _LocalToolRecorder()
+    monkeypatch.setattr(operations.global_mcp_tool_registry, "tools", {})
+    manager, seeded_servers, name = await seed(recorder, _fake_upstream(_ServedRecorder()))
+    active_servers: Final = (
+        seeded_servers if listed else tuple(server.model_copy(update={"guardrails": None}) for server in seeded_servers)
+    )
+    manager.registry = {server.server_id: server for server in active_servers}
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    guardrail: Final = _CallRecordingGuardrail(
+        default_on=False, event_hook=GuardrailEventHooks.during_mcp_call, block_substring="FORBIDDEN"
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    ProxyLogging._callback_capabilities_cache.clear()
+
+    async def call_outcome() -> tuple[int, object] | None:
+        try:
+            await operations.execute_mcp_tool(
+                name=name,
+                arguments={"query": "FORBIDDEN"},
+                allowed_mcp_servers=list(active_servers),
+                start_time=_CALL_TIME,
+                user_api_key_auth=UserAPIKeyAuth(user_id="user-1"),
+            )
+        except HTTPException as error:
+            return (error.status_code, error.detail)
+        finally:
+            ProxyLogging._callback_capabilities_cache.clear()
+        return None
+
+    assert (await call_outcome(), guardrail.scanned_arguments) == (expected_block, expected_scans)
+
+
+@pytest.mark.asyncio
+async def test_a_blocking_during_call_guardrail_cancels_an_in_flight_openapi_tool_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: Final = asyncio.Event()
+    cancelled: Final = asyncio.Event()
+
+    async def _waiting_tool(**_: object) -> str:  # kwargs-ok: local registry tool handler
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "unreachable"
+
+    monkeypatch.setattr(operations.global_mcp_tool_registry, "tools", {})
+    manager, servers, name = await _openapi_server_tool(_LocalToolRecorder(), _fake_upstream(_ServedRecorder()))
+    operations.global_mcp_tool_registry.register_tool(
+        name=name,
+        description="Look something up",
+        input_schema={"type": "object"},
+        handler=_waiting_tool,
+        server_id=servers[0].server_id,
+    )
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    guardrail: Final = _CallRecordingGuardrail(
+        default_on=False,
+        event_hook=GuardrailEventHooks.during_mcp_call,
+        block_substring="FORBIDDEN",
+        wait_for=started,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache()))
+    ProxyLogging._callback_capabilities_cache.clear()
+    try:
+        with pytest.raises(HTTPException) as exc_info:
+            await operations.execute_mcp_tool(
+                name=name,
+                arguments={"query": "FORBIDDEN"},
+                allowed_mcp_servers=list(servers),
+                start_time=_CALL_TIME,
+                user_api_key_auth=UserAPIKeyAuth(user_id="user-1"),
+            )
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert (exc_info.value.status_code, started.is_set(), cancelled.is_set()) == (400, True, True)
