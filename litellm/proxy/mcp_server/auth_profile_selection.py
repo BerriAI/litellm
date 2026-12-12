@@ -343,7 +343,7 @@ async def resolve_effective_server(
     *,
     preflight_token: bool = True,
 ) -> MCPServer | UnusableProfile:
-    if server.uses_auth_profile or not has_auth_profiles(server):
+    if server.uses_auth_profile:
         return server
     carriers: Final = await _read_grants(caller, source)
     if isinstance(carriers, UnreadableGrants):
@@ -381,6 +381,9 @@ async def resolve_usable_server(
     return resolved
 
 
+_MAX_CONCURRENT_PREFLIGHTS: Final = 16
+
+
 async def resolve_effective_servers(
     servers: Sequence[MCPServer],
     caller: UserAPIKeyAuth | None,
@@ -388,10 +391,14 @@ async def resolve_effective_servers(
     *,
     preflight_token: bool = True,
 ) -> ServerResolutions:
+    slots: Final = asyncio.Semaphore(_MAX_CONCURRENT_PREFLIGHTS)
+
+    async def resolve(server: MCPServer) -> MCPServer | UnusableProfile:
+        async with slots:
+            return await resolve_effective_server(server, caller, source, preflight_token=preflight_token)
+
     with shared_grant_memo():
-        outcomes: Final = await asyncio.gather(
-            *(resolve_effective_server(server, caller, source, preflight_token=preflight_token) for server in servers)
-        )
+        outcomes: Final = await asyncio.gather(*(resolve(server) for server in servers))
     resolutions: Final = ServerResolutions(
         tuple(Resolution(server, outcome) for server, outcome in zip(servers, outcomes, strict=True))
     )

@@ -3,6 +3,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from itertools import product
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock
@@ -444,16 +445,16 @@ async def test_resolving_a_server_reports_why_the_granted_profile_is_unusable(
 
 
 @pytest.mark.asyncio
-async def test_unreadable_grants_fail_only_the_servers_with_profiles(caplog: pytest.LogCaptureFixture) -> None:
+async def test_unreadable_grants_cannot_prove_that_a_plain_server_uses_default(caplog: pytest.LogCaptureFixture) -> None:
     source: Final = _Source(UnreadableGrants())
     plain: Final = _server("plain", profiles=())
     profiled: Final = _server("profiled")
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         resolutions: Final = await resolve_effective_servers((plain, profiled), None, source)
-    assert resolutions.usable == (plain,)
-    assert resolutions.left_out == ((profiled, UnreadableGrants()),)
+    assert resolutions.usable == ()
+    assert resolutions.left_out == ((plain, UnreadableGrants()), (profiled, UnreadableGrants()))
     warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1 and "plain:" not in warnings[0] and "profiled:" in warnings[0]
+    assert len(warnings) == 1 and "plain:" in warnings[0] and "profiled:" in warnings[0]
 
 
 @pytest.mark.asyncio
@@ -467,18 +468,29 @@ async def test_every_left_out_server_is_named_in_one_warning_and_the_outcomes_ke
     warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
     assert (
         len(warnings) == 1
-        and "plain:" not in warnings[0]
-        and all(f"{name}:" in warnings[0] for name in ("a", "b", "c"))
+        and all(f"{name}:" in warnings[0] for name in ("a", "plain", "b", "c"))
     )
 
 
 @pytest.mark.asyncio
-async def test_a_server_without_profiles_skips_grant_reads_and_uses_default() -> None:
+@pytest.mark.parametrize("remaining", [(), (_PROFILES[1],)])
+async def test_removing_the_selected_profile_never_switches_accounts(
+    remaining: Sequence[Mapping[str, object]],
+) -> None:
+    source: Final = _Source((_grants({"tickets": "Build"}),))
+    target: Final = _server(profiles=remaining)
+    other: Final = _server("wiki", profiles=())
+    batch: Final = await resolve_effective_servers((target, other), UserAPIKeyAuth(), source)
+    assert batch.usable == (other,)
+    assert batch.left_out == ((target, MissingProfile("tickets", "Build")),)
+    assert len(source.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", [{}, {"tickets": "default"}, {"wiki": "Build"}])
+async def test_a_plain_server_keeps_the_default_when_no_named_grant_applies(choice: Mapping[str, str]) -> None:
     server: Final = _server(profiles=())
-    assert (
-        await resolve_effective_server(server, UserAPIKeyAuth(user_id="first", agent_id="agent-1"), _ForbiddenSource())
-        is server
-    )
+    assert await resolve_effective_server(server, None, _Source((_grants(choice),))) is server
 
 
 @pytest.mark.asyncio
@@ -818,3 +830,41 @@ def test_selecting_a_profile_clears_default_headers_including_cookies_and_custom
     assert effective.static_headers is None
     assert effective.extra_headers is None
     assert effective.env_vars is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("names", ((), ("Build",), ("ops",), ("Build", "ops")))
+async def test_first_grant_wins_even_when_its_profile_disappears(names: tuple[str, ...]) -> None:
+    server: Final = _server(profiles=tuple(p for p in (_BUILD, _OPS) if p["id"] in names))
+    before: Final = server.model_dump()
+    for grants in product((None, "default", "Build", "ops", "unknown"), repeat=3):
+        expected = next((g for g in grants if g is not None), "default")
+        source = _Source(tuple(_grants({"tickets": g}) if g else _grants() for g in grants))
+        result = await resolve_effective_server(server, None, source, preflight_token=False)
+        if expected == "default":
+            assert result is server, grants
+        elif expected in names:
+            assert isinstance(result, MCPServer) and result.auth_profile_id == expected, grants
+        else:
+            assert result == MissingProfile("tickets", expected), grants
+        assert server.model_dump() == before, grants
+
+
+@pytest.mark.asyncio
+async def test_token_preflight_has_a_per_request_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    active = peak = 0
+
+    async def preflight(server: MCPServer, caller: UserAPIKeyAuth | None) -> None:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+
+    monkeypatch.setattr(global_mcp_server_manager, "profile_token_failure", preflight)
+    servers: Final = tuple(_server(str(i)) for i in range(129))
+    source: Final = _Source((_grants({s.server_id: "ops" for s in servers}),))
+    result: Final = await resolve_effective_servers(servers, None, source)
+    assert 1 < peak <= 16
+    assert len(source.calls) == 1
+    assert [s.server_id for s in result.usable] == [s.server_id for s in servers]
