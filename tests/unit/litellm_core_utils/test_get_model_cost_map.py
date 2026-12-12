@@ -10,7 +10,9 @@ import re
 import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import Final
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Final, Literal, TypeAlias
 
 import pytest
 
@@ -27,13 +29,22 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     ModelCostMapReloaded,
     ModelCostMapReloadUnavailable,
     fetch_registration_document,
+    get_model_cost_map,
     get_model_cost_map_provenance,
+    get_model_cost_map_source_info,
     git_blob_id,
     install_model_cost_map,
+    load_model_cost_map_for_import,
     refetch_model_cost_map,
     registration_rows,
 )
-from litellm.rust_bridge._rust import ModelCostMap, RustInstalled, RustRegistered
+from litellm.rust_bridge._rust import (
+    ModelCostMap,
+    RustInstalled,
+    RustRegistered,
+    RustRejected,
+    bundled_model_cost_map,
+)
 from litellm.utils import catalog_with_runtime_registrations, get_model_cost_key, runtime_model_cost_registrations
 
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
@@ -151,6 +162,313 @@ def test_shipped_backup_marks_claude_4_6_plus_adaptive_not_4_0():
         "claude-opus-4-5",
     ]:
         assert "supports_adaptive_thinking" not in backup[non_adaptive], non_adaptive
+
+
+# ---------------------------------------------------------------------------
+# The packaged backup file
+# ---------------------------------------------------------------------------
+
+_UNFETCHABLE: Final = "not a url"
+_LOADS_WITHOUT_A_REMOTE_MAP: Final = ("local-override", "local-override-reload", "failed-fetch", "import")
+_LoadWithoutARemoteMap: TypeAlias = Literal["local-override", "local-override-reload", "failed-fetch", "import"]
+
+
+@pytest.fixture
+def package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[bytes], None]:
+    """Makes a document the packaged backup file, the way an edit of that file in an installed package does."""
+
+    def package_document(body: bytes) -> None:
+        _ = (tmp_path / "model_prices_and_context_window_backup.json").write_bytes(body)
+        monkeypatch.setattr("litellm.litellm_core_utils.get_model_cost_map.files", lambda _package: tmp_path)
+
+    return package_document
+
+
+@pytest.fixture
+def no_packaged_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An install that ships without the packaged backup file."""
+    monkeypatch.setattr("litellm.litellm_core_utils.get_model_cost_map.files", lambda _package: tmp_path)
+
+
+@pytest.fixture
+def unreadable_packaged_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A directory in the place of the packaged backup file, which no platform reads as a file."""
+    path: Final = tmp_path / "model_prices_and_context_window_backup.json"
+    path.mkdir()
+    monkeypatch.setattr("litellm.litellm_core_utils.get_model_cost_map.files", lambda _package: tmp_path)
+    return path
+
+
+def _await_refresh() -> None:
+    refreshes: Final = [thread for thread in threading.enumerate() if thread.name == "litellm-model-cost-map-refresh"]
+    for thread in refreshes:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in refreshes)
+
+
+def _installed_on_its_own(body: bytes) -> tuple[Mapping[str, object], str]:
+    """The rows and the revision the core gives a document, read from an instance that holds nothing else."""
+    instance: Final = ModelCostMap.from_bundled(0, 0.0)
+    installed: Final = instance.install(body)
+    assert isinstance(installed, RustInstalled)
+    return installed.rows, instance.provenance.revision
+
+
+def _rejected_document(kind: Literal["too-small", "does-not-parse"]) -> bytes:
+    match kind:
+        case "too-small":
+            return json.dumps({"only": {"litellm_provider": "openai"}}).encode()
+        case "does-not-parse":
+            compiled: Final = bundled_model_cost_map()
+            return compiled[: len(compiled) // 2]
+
+
+def _rejection_of(body: bytes) -> str:
+    """Why the core rejects a document, read from an instance that holds nothing else."""
+    rejected: Final = ModelCostMap.from_bundled().install(body)
+    assert isinstance(rejected, RustRejected)
+    return rejected.reason
+
+
+def _rows_loaded_without_a_remote_map(
+    load: _LoadWithoutARemoteMap, monkeypatch: pytest.MonkeyPatch
+) -> Mapping[str, object]:
+    """The rows of a load that fetches nothing, or whose fetch fails before it reaches the network."""
+    match load:
+        case "local-override":
+            monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+            return get_model_cost_map(_UNFETCHABLE)
+        case "local-override-reload":
+            monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+            asyncio.run(refetch_model_cost_map(_UNFETCHABLE))
+            return litellm.model_cost
+        case "failed-fetch":
+            monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
+            return get_model_cost_map(_UNFETCHABLE, max_attempts=1)
+        case "import":
+            monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
+            rows: Final = load_model_cost_map_for_import(_UNFETCHABLE)
+            _await_refresh()
+            return rows
+
+
+@pytest.mark.usefixtures("own_model_cost")
+@pytest.mark.parametrize("load", _LOADS_WITHOUT_A_REMOTE_MAP)
+def test_every_load_without_a_remote_map_serves_the_packaged_backup_file(
+    load: _LoadWithoutARemoteMap, package: Callable[[bytes], None], monkeypatch: pytest.MonkeyPatch
+):
+    row: Final = {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.5}
+    body: Final = _document_with(**{"lit-packaged-only": row})
+    package(body)
+
+    rows: Final = _rows_loaded_without_a_remote_map(load, monkeypatch)
+
+    assert rows["lit-packaged-only"] == row
+    assert get_model_cost_map_provenance() == {"source_revision": _installed_on_its_own(body)[1], "etag": None}
+
+
+def _first_newline_is_a_tab(compiled: bytes) -> bytes:
+    return compiled.replace(b"\n", b"\t", 1)
+
+
+def _newline_added_at_the_end(compiled: bytes) -> bytes:
+    return compiled + b"\n"
+
+
+@pytest.mark.parametrize("one_byte_away", [_first_newline_is_a_tab, _newline_added_at_the_end])
+def test_a_packaged_backup_file_one_byte_away_from_the_compiled_map_is_installed_as_itself(
+    one_byte_away: Callable[[bytes], bytes], package: Callable[[bytes], None], monkeypatch: pytest.MonkeyPatch
+):
+    body: Final = one_byte_away(bundled_model_cost_map())
+    package(body)
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+    get_model_cost_map(_UNFETCHABLE)
+
+    assert get_model_cost_map_provenance() == {"source_revision": _installed_on_its_own(body)[1], "etag": None}
+
+
+@pytest.mark.usefixtures("own_model_cost")
+@pytest.mark.parametrize("load", ["local-override", "local-override-reload"])
+def test_an_untouched_packaged_backup_file_replaces_the_installed_map_with_the_compiled_one(
+    load: _LoadWithoutARemoteMap, package: Callable[[bytes], None], monkeypatch: pytest.MonkeyPatch
+):
+    install_model_cost_map(_document_with(**{"lit-installed-before": {"litellm_provider": "openai", "mode": "chat"}}))
+    untouched: Final = bundled_model_cost_map()
+    rows_on_its_own, revision = _installed_on_its_own(untouched)
+    package(untouched)
+
+    rows: Final = _rows_loaded_without_a_remote_map(load, monkeypatch)
+
+    assert rows == rows_on_its_own
+    assert "lit-installed-before" not in GetModelCostMap.loaded_model_cost_map()
+    assert get_model_cost_map_provenance() == {"source_revision": revision, "etag": None}
+
+
+def test_an_untouched_packaged_backup_file_is_served_under_limits_that_reject_a_changed_file(
+    package: Callable[[bytes], None], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    package(bundled_model_cost_map())
+    served: Final = get_model_cost_map(_UNFETCHABLE)
+    monkeypatch.setattr(
+        "litellm.litellm_core_utils.get_model_cost_map.model_cost_inputs",
+        ModelCostMap.from_bundled(min_model_count=10**9),
+    )
+
+    assert get_model_cost_map(_UNFETCHABLE) == served
+    package(_document_with(**{"lit-packaged-only": {"litellm_provider": "openai", "mode": "chat"}}))
+    with pytest.raises(ValueError, match="the packaged model cost map was rejected"):
+        get_model_cost_map(_UNFETCHABLE)
+
+
+@pytest.mark.usefixtures("own_model_cost")
+@pytest.mark.parametrize("rejected", ["too-small", "does-not-parse"])
+@pytest.mark.parametrize("load", ["local-override", "failed-fetch", "import"])
+def test_a_packaged_backup_file_the_core_rejects_fails_a_startup_load_and_leaves_the_installed_map(
+    load: _LoadWithoutARemoteMap,
+    rejected: Literal["too-small", "does-not-parse"],
+    package: Callable[[bytes], None],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    install_model_cost_map(_document_with(**{"lit-installed-before": {"litellm_provider": "openai", "mode": "chat"}}))
+    provenance: Final = get_model_cost_map_provenance()
+    document: Final = _rejected_document(rejected)
+    package(document)
+
+    with pytest.raises(ValueError, match=re.escape(_rejection_of(document))):
+        _rows_loaded_without_a_remote_map(load, monkeypatch)
+
+    assert get_model_cost_map_provenance() == provenance
+    assert "lit-installed-before" in GetModelCostMap.loaded_model_cost_map()
+
+
+@pytest.mark.usefixtures("own_model_cost")
+@pytest.mark.parametrize("rejected", ["too-small", "does-not-parse"])
+def test_a_reload_the_packaged_backup_file_fails_is_unavailable_and_keeps_the_map_and_the_source_info(
+    rejected: Literal["too-small", "does-not-parse"], package: Callable[[bytes], None], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    install_model_cost_map(_document_with(**{"lit-installed-before": {"litellm_provider": "openai", "mode": "chat"}}))
+    installed: Final = litellm.model_cost
+    source_info: Final = get_model_cost_map_source_info()
+    document: Final = _rejected_document(rejected)
+    package(document)
+
+    reloaded: Final = asyncio.run(refetch_model_cost_map(_UNFETCHABLE))
+
+    assert reloaded == ModelCostMapReloadUnavailable(
+        reason=f"the packaged model cost map was rejected: {_rejection_of(document)}"
+    )
+    assert litellm.model_cost is installed
+    assert get_model_cost_map_source_info() == source_info
+
+
+def test_a_load_under_the_local_override_the_packaged_backup_file_fails_leaves_the_source_info(
+    package: Callable[[bytes], None], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    package(_document_with(**{"lit-installed-before": {"litellm_provider": "openai", "mode": "chat"}}))
+    get_model_cost_map(_UNFETCHABLE)
+    source_info: Final = get_model_cost_map_source_info()
+    package(_rejected_document("too-small"))
+
+    with pytest.raises(ValueError, match="the packaged model cost map was rejected"):
+        get_model_cost_map(_UNFETCHABLE)
+
+    assert get_model_cost_map_source_info() == source_info
+
+
+@pytest.mark.usefixtures("own_model_cost", "no_packaged_file")
+@pytest.mark.parametrize("load", _LOADS_WITHOUT_A_REMOTE_MAP)
+def test_every_load_without_a_remote_map_serves_the_compiled_map_where_no_packaged_backup_file_ships(
+    load: _LoadWithoutARemoteMap, monkeypatch: pytest.MonkeyPatch
+):
+    install_model_cost_map(_document_with(**{"lit-installed-before": {"litellm_provider": "openai", "mode": "chat"}}))
+    rows_on_its_own, revision = _installed_on_its_own(bundled_model_cost_map())
+
+    rows: Final = _rows_loaded_without_a_remote_map(load, monkeypatch)
+
+    assert rows == rows_on_its_own
+    assert "lit-installed-before" not in GetModelCostMap.loaded_model_cost_map()
+    assert get_model_cost_map_provenance() == {"source_revision": revision, "etag": None}
+
+
+@pytest.mark.usefixtures("own_model_cost", "unreadable_packaged_file")
+@pytest.mark.parametrize("load", ["local-override", "failed-fetch", "import"])
+def test_a_packaged_backup_file_that_cannot_be_read_fails_a_startup_load_and_leaves_the_installed_map(
+    load: _LoadWithoutARemoteMap, monkeypatch: pytest.MonkeyPatch
+):
+    install_model_cost_map(_document_with(**{"lit-installed-before": {"litellm_provider": "openai", "mode": "chat"}}))
+    provenance: Final = get_model_cost_map_provenance()
+
+    with pytest.raises(OSError, match="model_prices_and_context_window_backup"):
+        _rows_loaded_without_a_remote_map(load, monkeypatch)
+
+    assert get_model_cost_map_provenance() == provenance
+    assert "lit-installed-before" in GetModelCostMap.loaded_model_cost_map()
+
+
+@pytest.mark.usefixtures("own_model_cost")
+def test_a_reload_that_cannot_read_the_packaged_backup_file_is_unavailable_and_keeps_the_map_and_the_source_info(
+    unreadable_packaged_file: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    install_model_cost_map(_document_with(**{"lit-installed-before": {"litellm_provider": "openai", "mode": "chat"}}))
+    installed: Final = litellm.model_cost
+    source_info: Final = get_model_cost_map_source_info()
+    with pytest.raises(OSError, match="model_prices_and_context_window_backup") as unreadable:
+        _ = unreadable_packaged_file.read_bytes()
+
+    reloaded: Final = asyncio.run(refetch_model_cost_map(_UNFETCHABLE))
+
+    assert reloaded == ModelCostMapReloadUnavailable(
+        reason=f"the packaged model cost map could not be read: {unreadable.value}"
+    )
+    assert litellm.model_cost is installed
+    assert get_model_cost_map_source_info() == source_info
+
+
+@pytest.mark.usefixtures("own_model_cost")
+def test_a_refused_number_of_attempts_raises_before_the_packaged_backup_file_is_installed(
+    package: Callable[[bytes], None], monkeypatch: pytest.MonkeyPatch
+):
+    install_model_cost_map(_document_with(**{"lit-installed-before": {"litellm_provider": "openai", "mode": "chat"}}))
+    installed: Final = litellm.model_cost
+    provenance: Final = get_model_cost_map_provenance()
+    package(bundled_model_cost_map())
+    monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
+
+    with pytest.raises(ValueError, match="max_attempts must be at least 1"):
+        get_model_cost_map(_UNFETCHABLE, max_attempts=0)
+
+    assert get_model_cost_map_provenance() == provenance
+    assert litellm.model_cost is installed
+
+
+@pytest.mark.usefixtures("own_model_cost")
+@pytest.mark.parametrize("load", ["local-override", "local-override-reload"])
+def test_a_load_under_the_local_override_that_installs_the_packaged_backup_file_writes_the_source_info(
+    load: _LoadWithoutARemoteMap, package: Callable[[bytes], None], monkeypatch: pytest.MonkeyPatch
+):
+    body: Final = _document_with(**{"lit-packaged-only": {"litellm_provider": "openai", "mode": "chat"}})
+    package(body)
+    _ = _rows_loaded_without_a_remote_map("failed-fetch", monkeypatch)
+    before: Final = datetime.now(timezone.utc)
+
+    _ = _rows_loaded_without_a_remote_map(load, monkeypatch)
+
+    source_info: Final = get_model_cost_map_source_info()
+    assert {**source_info, "loaded_at": None} == {
+        "source": "local",
+        "url": None,
+        "is_env_forced": True,
+        "fallback_reason": None,
+        "loaded_at": None,
+        "source_revision": _installed_on_its_own(body)[1],
+        "etag": None,
+    }
+    assert before <= datetime.fromisoformat(str(source_info["loaded_at"])) <= datetime.now(timezone.utc)
 
 
 # ---------------------------------------------------------------------------
