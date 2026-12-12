@@ -851,3 +851,36 @@ async def test_aws_secrets_manager_v2_async_read_secret_runs_prepare_request_off
     assert result == "aws-off-loop-secret"
     assert len(prepare_threads) == 1
     assert prepare_threads[0] != main_thread_id
+
+
+@pytest.mark.asyncio
+async def test_env_fallback_skips_aws_kms_decrypt_for_plaintext_unless_hosted_keys_explicitly_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    decrypt_calls: Final[list[bytes]] = []  # mutable-ok: records KMS decrypt RPCs
+
+    class _FakeAwsKmsClient:
+        def decrypt(self, CiphertextBlob: bytes) -> dict[str, bytes]:
+            decrypt_calls.append(CiphertextBlob)
+            return {"Plaintext": b"kms-decrypted-secret"}
+
+    b64_shaped_plaintext: Final = base64.b64encode(b"plain-ms-secret").decode("ascii")
+    monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", b64_shaped_plaintext)
+    monkeypatch.setattr(litellm, "secret_manager_client", _FakeAwsKmsClient())
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.AWS_KMS)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == b64_shaped_plaintext
+    assert await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == b64_shaped_plaintext
+    assert decrypt_calls == []
+
+    monkeypatch.setattr(
+        litellm,
+        "_key_management_settings",
+        KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+    )
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "kms-decrypted-secret"
+    assert await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "kms-decrypted-secret"
+    assert len(decrypt_calls) == 2

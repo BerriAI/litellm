@@ -168,11 +168,16 @@ def sso_client_config(env: Mapping[str, str]) -> SSOClientConfig | None:
         )
     if env.get("MICROSOFT_CLIENT_ID") is not None:
         tenant: Final = env.get("MICROSOFT_TENANT")
+        microsoft_client_secret: Final = (
+            get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=env)
+            if env is os.environ
+            else env.get("MICROSOFT_CLIENT_SECRET")
+        )
         return _confidential_client(
             env.get("MICROSOFT_TOKEN_ENDPOINT")
             or (_MICROSOFT_TOKEN_ENDPOINT_TEMPLATE.format(tenant=tenant) if tenant else None),
             env.get("MICROSOFT_CLIENT_ID"),
-            get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=env),
+            microsoft_client_secret,
             "client_secret_basic",
         )
     includes_client_id: Final = env.get("GENERIC_INCLUDE_CLIENT_ID", "false").lower() == "true"
@@ -192,11 +197,16 @@ async def async_sso_client_config(env: Mapping[str, str]) -> SSOClientConfig | N
         )
     if env.get("MICROSOFT_CLIENT_ID") is not None:
         tenant: Final = env.get("MICROSOFT_TENANT")
+        microsoft_client_secret: Final = (
+            await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=env)
+            if env is os.environ
+            else env.get("MICROSOFT_CLIENT_SECRET")
+        )
         return _confidential_client(
             env.get("MICROSOFT_TOKEN_ENDPOINT")
             or (_MICROSOFT_TOKEN_ENDPOINT_TEMPLATE.format(tenant=tenant) if tenant else None),
             env.get("MICROSOFT_CLIENT_ID"),
-            await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=env),
+            microsoft_client_secret,
             "client_secret_basic",
         )
     includes_client_id: Final = env.get("GENERIC_INCLUDE_CLIENT_ID", "false").lower() == "true"

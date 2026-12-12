@@ -830,21 +830,34 @@ def test_microsoft_sso_client_config_reads_secret_from_secret_manager_and_falls_
         "_key_management_settings",
         KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
     )
+    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-cid")
+    monkeypatch.setenv("MICROSOFT_TENANT", "tenant-123")
     monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
 
-    config = sso_client_config({"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "tenant-123"})
+    config = sso_client_config(os.environ)
     assert config is not None
     assert config.client_secret.get_secret_value() == "sm-ms-secret"
     assert "MICROSOFT_CLIENT_SECRET" not in os.environ
 
+    custom_env = {
+        "MICROSOFT_CLIENT_ID": "ms-cid",
+        "MICROSOFT_TENANT": "tenant-123",
+        "MICROSOFT_CLIENT_SECRET": "custom-env-only",
+    }
+    custom_config = sso_client_config(custom_env)
+    assert custom_config is not None
+    assert custom_config.client_secret.get_secret_value() == "custom-env-only"
+    assert sso_client_config({"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "tenant-123"}) is None
+
     store.clear()
-    fallback = sso_client_config(
-        {"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "tenant-123", "MICROSOFT_CLIENT_SECRET": "env-ms-secret"}
-    )
+    monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "env-ms-secret")
+    fallback = sso_client_config(os.environ)
     assert fallback is not None
     assert fallback.client_secret.get_secret_value() == "env-ms-secret"
 
-    assert sso_client_config({"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "tenant-123"}) is None
+    monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+    assert sso_client_config(os.environ) is None
 
 
 def test_a_custom_microsoft_token_endpoint_wins_over_the_tenant_template():

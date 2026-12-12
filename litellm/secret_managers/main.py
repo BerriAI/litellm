@@ -25,7 +25,7 @@ from litellm.secret_managers.secret_manager_handler import (
     is_class_dispatched_secret_client,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.secret_managers.main import KeyManagementSettings
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 oidc_cache: Final = DualCache()
 
@@ -172,25 +172,40 @@ def get_secret_str(
     return value
 
 
+def _is_env_decrypt_kms_manager(client: object, key_management_system: KeyManagementSystem | None) -> bool:
+    if key_management_system in (KeyManagementSystem.AWS_KMS, KeyManagementSystem.GOOGLE_KMS):
+        return True
+    return key_management_system is None and client.__class__.__name__ == "KeyManagementServiceClient"
+
+
 def _resolve_secret_manager_request(
     secret_name: str,
-) -> tuple[object, str, KeyManagementSettings | None]:
+    *,
+    skip_unlisted_kms: bool = False,
+) -> tuple[object, str, KeyManagementSettings | None] | None:
     key_management_system: Final = litellm._key_management_system
     key_management_settings: Final = litellm._key_management_settings
     client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
     base_manager: Final = key_management_system.value if key_management_system is not None else "local"
-    if (
-        key_management_settings is not None
-        and key_management_settings.hosted_keys is not None
-        and secret_name not in key_management_settings.hosted_keys
-    ):
-        return client, "local", key_management_settings
+    if key_management_settings is not None and key_management_settings.hosted_keys is not None:
+        if secret_name not in key_management_settings.hosted_keys:
+            return client, "local", key_management_settings
+    elif skip_unlisted_kms and _is_env_decrypt_kms_manager(client, key_management_system):
+        return None
     return client, base_manager, key_management_settings
 
 
-def _read_secret_from_manager(secret_name: str, fallback_env: Mapping[str, str]) -> str | None:
+def _read_secret_from_manager(
+    secret_name: str,
+    fallback_env: Mapping[str, str],
+    *,
+    skip_unlisted_kms: bool = False,
+) -> str | None:
     try:
-        client, key_manager, key_management_settings = _resolve_secret_manager_request(secret_name)
+        resolved: Final = _resolve_secret_manager_request(secret_name, skip_unlisted_kms=skip_unlisted_kms)
+        if resolved is None:
+            return fallback_env.get(secret_name)
+        client, key_manager, key_management_settings = resolved
         if key_manager == "local" and not is_class_dispatched_secret_client(client):
             return fallback_env.get(secret_name)
         return get_secret_from_manager(
@@ -222,15 +237,27 @@ def get_secret_str_with_env_fallback(
     env_key: Final = secret_name.removeprefix("os.environ/")
     env_map: Final = os.environ if env is None else env
     if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
-        secret: Final = _read_secret_from_manager(secret_name=env_key, fallback_env=env_map)
+        secret: Final = _read_secret_from_manager(
+            secret_name=env_key,
+            fallback_env=env_map,
+            skip_unlisted_kms=True,
+        )
         if isinstance(secret, str) and secret:
             return secret
     return env_map.get(env_key)
 
 
-async def _async_read_secret_from_manager(secret_name: str, fallback_env: Mapping[str, str]) -> str | None:
+async def _async_read_secret_from_manager(
+    secret_name: str,
+    fallback_env: Mapping[str, str],
+    *,
+    skip_unlisted_kms: bool = False,
+) -> str | None:
     try:
-        client, key_manager, key_management_settings = _resolve_secret_manager_request(secret_name)
+        resolved: Final = _resolve_secret_manager_request(secret_name, skip_unlisted_kms=skip_unlisted_kms)
+        if resolved is None:
+            return fallback_env.get(secret_name)
+        client, key_manager, key_management_settings = resolved
         if key_manager == "local" and not is_class_dispatched_secret_client(client):
             return fallback_env.get(secret_name)
         return await async_get_secret_from_manager(
@@ -257,7 +284,11 @@ async def async_get_secret_str_with_env_fallback(
     env_key: Final = secret_name.removeprefix("os.environ/")
     env_map: Final = os.environ if env is None else env
     if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
-        secret: Final = await _async_read_secret_from_manager(secret_name=env_key, fallback_env=env_map)
+        secret: Final = await _async_read_secret_from_manager(
+            secret_name=env_key,
+            fallback_env=env_map,
+            skip_unlisted_kms=True,
+        )
         if isinstance(secret, str) and secret:
             return secret
     return env_map.get(env_key)
