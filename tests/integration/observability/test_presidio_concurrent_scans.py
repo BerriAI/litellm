@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from typing import Final
 
 import httpx
-from integration._support.client import Gateway
+import pytest
+from integration._support.client import Gateway, eventually
 from integration._support.wire import Reply, Request, Wire, wire_server
 
 CARD: Final = "4111-1111-1111-1111"
@@ -80,6 +81,8 @@ def _presidio(
     analyze_meeting: _Meeting | None = None,
     anonymize_meeting: _Meeting | None = None,
     chunk_size_bytes: int | None = None,
+    mode: str = "pre_call",
+    scope: str | None = None,
 ) -> Iterator[tuple[str, Wire, Wire]]:
     name: Final = f"presidio-{uuid.uuid4().hex}"
     with wire_server(_analyzer(analyze_meeting)) as analyzer, wire_server(_anonymizer(anonymize_meeting)) as anonymizer:
@@ -91,11 +94,12 @@ def _presidio(
                     "guardrail_name": name,
                     "litellm_params": {
                         "guardrail": "presidio",
-                        "mode": "pre_call",
+                        "mode": mode,
                         "default_on": False,
                         "presidio_analyzer_api_base": analyzer.url,
                         "presidio_anonymizer_api_base": anonymizer.url,
                         "pii_entities_config": {"CREDIT_CARD": "MASK"},
+                        **({} if scope is None else {"presidio_filter_scope": scope}),
                         **({} if chunk_size_bytes is None else {"presidio_analyze_chunk_size_bytes": chunk_size_bytes}),
                     },
                 }
@@ -190,3 +194,50 @@ def test_the_chunks_of_an_oversized_message_reach_the_analyzer_together_up_to_th
             f"the limit is {CHUNK_LIMIT}"
         )
         assert _forwarded_user_texts(gateway) == [[text]]
+
+
+@pytest.mark.parametrize(("mode", "scope"), [("during_call", None), ("post_call", "output")])
+def test_concurrent_requests_reach_the_analyzer_together_in_during_call_and_post_call_mode(
+    gateway: Gateway, mode: str, scope: str | None
+) -> None:
+    callers: Final = 3 * gateway.workers
+    meeting: Final = _Meeting(expected=callers)
+    with (
+        _presidio(gateway, analyze_meeting=meeting, mode=mode, scope=scope) as (guardrail, analyzer, _),
+        gateway.scenario() as scenario,
+        ThreadPoolExecutor(max_workers=callers) as pool,
+    ):
+        model: Final = scenario.model()
+        texts: Final = tuple(f"{uuid.uuid4().hex} caller {index}" for index in range(callers))
+        responses: Final = tuple(pool.map(lambda text: _chat(gateway, model, guardrail, text), texts))
+        assert tuple(response.status_code for response in responses) == (200,) * callers, tuple(
+            response.text for response in responses
+        )
+        assert len(analyzer.drain()) >= callers
+        assert meeting.peak == callers, (
+            f"the analyzer held {meeting.peak} of {callers} concurrent {mode} requests at once "
+            f"on a proxy with {gateway.workers} worker(s)"
+        )
+        assert sorted(_forwarded_user_texts(gateway)) == sorted([text] for text in texts)
+
+
+def test_the_messages_of_one_logging_only_request_reach_the_analyzer_together(gateway: Gateway) -> None:
+    texts: Final = tuple(f"{uuid.uuid4().hex} message {index}" for index in range(4))
+    meeting: Final = _Meeting(expected=len(texts))
+    with (
+        _presidio(gateway, analyze_meeting=meeting, mode="logging_only") as (guardrail, analyzer, _),
+        gateway.scenario() as scenario,
+    ):
+        response: Final = _chat(gateway, scenario.model(), guardrail, *texts)
+        assert response.status_code == 200, response.text
+        eventually(
+            lambda: (analyzer.received.qsize() >= len(texts), meeting.inside),
+            lambda state: state == (True, 0),
+            seconds=3 * HOLD_SECONDS,
+        )
+        scanned: Final = tuple(json.loads(request.body)["text"] for request in analyzer.drain())
+        assert tuple(scanned.count(text) for text in texts) == (1,) * len(texts), scanned
+        assert meeting.peak == len(texts), (
+            f"the analyzer held {meeting.peak} of the request's {len(texts)} messages at once"
+        )
+        assert _forwarded_user_texts(gateway) == [list(texts)]
