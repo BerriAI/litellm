@@ -732,8 +732,8 @@ def test_explicit_server_scope_setting_only_rejects_unscoped_aggregate_requests(
             assert exc_info.value.detail == {
                 "error": "mcp_server_scope_required",
                 "message": (
-                    "This gateway requires an explicit MCP server scope: connect to /mcp/<server_name> "
-                    "or send the x-mcp-servers header."
+                    "This gateway requires an explicit MCP server scope: connect to /mcp/<server_name>, "
+                    "/mcp/toolset/<toolset_name>, or send the x-mcp-servers header."
                 ),
             }
         else:

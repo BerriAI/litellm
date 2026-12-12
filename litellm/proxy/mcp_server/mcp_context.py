@@ -24,12 +24,14 @@ def get_active_mcp_request_ctx() -> "ServerRequestContext | None":
     return active_mcp_request_ctx_var.get()
 
 
-# Set server-side in proxy_server.py route handlers when a request arrives via
-# /toolset/{name}/mcp or the toolset fallback in dynamic_mcp_route.
+# Set server-side in proxy_server.py or server.py route handlers when a request arrives via
+# /toolset/{name}/mcp, /mcp/toolset/{name}, /{name}/mcp, or /mcp/{name}.
 # Never populated from client-supplied headers.
 mcp_active_toolset_id: Final[ContextVar[str | None]] = ContextVar("_mcp_active_toolset_id", default=None)
 
 _mcp_active_toolset_id: Final = mcp_active_toolset_id
+
+mcp_active_toolset_name: Final[ContextVar[str | None]] = ContextVar("_mcp_active_toolset_name", default=None)
 
 # Per-request merged InitializeResult.instructions; set in MCP HTTP/SSE handlers.
 mcp_gateway_initialize_instructions: Final[ContextVar[str | None]] = ContextVar(

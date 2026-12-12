@@ -23894,8 +23894,13 @@ async def aggregate_mcp_route(request: Request):
     return await _stream_mcp_asgi_response(handle_streamable_http_mcp, scope, request.receive)
 
 
-# Toolset-namespaced MCP routes - handle /toolset/{toolset_name}/mcp
-# Must be declared BEFORE /{mcp_server_name}/mcp to avoid being swallowed by the catchall.
+# Toolset-namespaced MCP routes - handle /toolset/{toolset_name}/mcp and /mcp/toolset/{toolset_name}
+# Must be declared BEFORE /{mcp_server_name}/mcp and the /mcp mount to avoid being swallowed.
+@app.api_route(
+    "/mcp/toolset/{toolset_name}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
+    include_in_schema=False,
+)
 @app.api_route(
     "/toolset/{toolset_name}/mcp",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
@@ -23904,7 +23909,7 @@ async def toolset_mcp_route(toolset_name: str, request: Request):
     """
     Namespace a toolset as its own MCP endpoint.
 
-    Connecting to /toolset/<name>/mcp exposes exactly the tools defined in
+    Connecting to /toolset/<name>/mcp or /mcp/toolset/<name> exposes exactly the tools defined in
     the toolset. Access is enforced: API keys other than an admin's key with no
     team must hold the toolset through one of their grant sources, or the
     request will be rejected with a 403.
@@ -23916,6 +23921,7 @@ async def toolset_mcp_route(toolset_name: str, request: Request):
         from litellm.proxy.mcp_server.server import (
             handle_streamable_http_mcp,
             mcp_active_toolset_id,
+            mcp_active_toolset_name,
         )
 
         if prisma_client is None:
@@ -23931,10 +23937,12 @@ async def toolset_mcp_route(toolset_name: str, request: Request):
         scope: Final = {**request.scope, "_original_path": request.scope.get("path", ""), "path": "/mcp"}
 
         token: Final = mcp_active_toolset_id.set(toolset.toolset_id)
+        name_token: Final = mcp_active_toolset_name.set(toolset.toolset_name)
         try:
             return await _stream_mcp_asgi_response(handle_streamable_http_mcp, scope, request.receive)
         finally:
             mcp_active_toolset_id.reset(token)
+            mcp_active_toolset_name.reset(name_token)
 
     except HTTPException as e:
         raise e
@@ -24078,6 +24086,7 @@ async def dynamic_mcp_route(mcp_server_name: str, request: Request):
             from litellm.proxy.mcp_server.server import (
                 handle_streamable_http_mcp,
                 mcp_active_toolset_id,
+                mcp_active_toolset_name,
             )
 
             toolset: Final = await global_mcp_server_manager.get_toolset_by_name_cached(prisma_client, mcp_server_name)
@@ -24086,10 +24095,12 @@ async def dynamic_mcp_route(mcp_server_name: str, request: Request):
                 scope["_original_path"] = scope.get("path", "")
                 scope["path"] = "/mcp"
                 token: Final = mcp_active_toolset_id.set(toolset.toolset_id)
+                name_token: Final = mcp_active_toolset_name.set(toolset.toolset_name)
                 try:
                     return await _stream_mcp_asgi_response(handle_streamable_http_mcp, scope, request.receive)
                 finally:
                     mcp_active_toolset_id.reset(token)
+                    mcp_active_toolset_name.reset(name_token)
 
         # 4. MCP access group tag (cached)
         if await _is_mcp_access_group_cached(mcp_server_name):
