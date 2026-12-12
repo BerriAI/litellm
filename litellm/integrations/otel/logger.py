@@ -546,10 +546,11 @@ class OpenTelemetryV2(CustomLogger):
         if not raw_payload or not is_mcp_list_tools(cast(Mapping[str, object], raw_payload)):
             return False
         payload: Final = cast("StandardLoggingPayload", raw_payload)
+        trace: Final = caller_trace_controls(kwargs)
         data: Final = MCPListToolsSpanData.from_standard_logging_payload(
             payload,
             capture_content=self._capture_span_content(),
-            trace=caller_trace_controls(kwargs),
+            trace=trace if trace.session_id else replace(trace, session_id=caller_session_id(kwargs, trace)),
         )
         if data.identity.call_id:
             self._release_carrier(self._open_llm_calls.pop(data.identity.call_id, None))

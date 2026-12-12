@@ -1483,11 +1483,10 @@ async def _get_tools_from_mcp_servers(
                 "spend_logs_metadata": spend_logs_metadata,
                 "headers": logging_safe_mcp_headers(raw_headers),
                 **(
-                    {"trace_id": caller_session_id}
+                    {"trace_id": caller_session_id, "session_id": caller_session_id}
                     if caller_session_id and caller_session_id == effective_litellm_trace_id
                     else {}
                 ),
-                **({"session_id": caller_session_id} if caller_session_id else {}),
                 **({"tags": request_tags} if request_tags else {}),
                 **({"existing_trace_id": request_trace_id} if request_trace_id else {}),
             },

@@ -442,6 +442,29 @@ def test_mcp_runs_sent_to_langsmith_never_name_the_callers_session_as_a_langsmit
     assert [run.get("session_id") for run in runs] == [None, None, None, None]
 
 
+def test_a_tool_listing_whose_only_session_is_baggage_sends_langsmith_no_session(
+    langsmith_proxy: Gateway, langsmith_runs: Wire
+) -> None:
+    session: Final = _session()
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    delivered: Final = _LangsmithRuns(langsmith_runs)
+    with scripted_peer(echo_tool("echo")) as peer, langsmith_proxy.scenario() as scenario:
+        server_id: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        caller: Final = McpCaller(langsmith_proxy, key, "mcp", alias, headers={"baggage": f"session.id={session}"})
+        assert caller.list_tools().error is None
+
+        runs: Final = eventually(
+            lambda: delivered.mcp_runs(session),
+            lambda found: (
+                [cast("Mapping[str, JsonValue]", run["inputs"])["call_type"] for run in found] == ["list_mcp_tools"]
+            ),
+            seconds=60,
+        )
+
+    assert [run.get("session_id") for run in runs] == [None]
+
+
 @on_langfuse
 @pytest.mark.parametrize("header", ["x-litellm-session-id", "x-claude-code-session-id"])
 def test_a_session_header_the_server_forwards_upstream_still_names_the_session(
