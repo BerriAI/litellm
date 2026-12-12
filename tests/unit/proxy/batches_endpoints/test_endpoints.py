@@ -3978,8 +3978,7 @@ async def test_retrieve__raw_id_read_of_a_proxy_created_batch_is_priced_by_the_d
         else None
     )
     with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "scheduler", _scheduler_running(None), create=True),
         patch.object(
             proxy_server,
             "prisma_client",
@@ -4088,8 +4087,7 @@ async def test_retrieve__every_read_of_a_batch_settles_its_cost_under_one_row(
     retrieve_harness.litellm_aretrieve.return_value = provider_batch
     retrieve_harness.router.aretrieve_batch.return_value = provider_batch
     with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "scheduler", _scheduler_running(None), create=True),
         patch.object(
             proxy_server,
             "prisma_client",
@@ -4266,8 +4264,7 @@ async def test_retrieve__a_batch_charged_under_any_of_its_ids_is_logged_at_no_co
     monkeypatch.setenv("OPENAI_API_KEY", "placeholder-openai-key")
     retrieve_harness.router.registry.return_value.all.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
     with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "scheduler", _scheduler_running(None), create=True),
         patch.object(
             proxy_server,
             "prisma_client",
@@ -4303,8 +4300,7 @@ async def test_retrieve__first_raw_id_read_of_a_proxy_created_batch_bills_whoeve
         id=_BEDROCK_JOB_ARN, status="completed", output_file_id="s3://bucket/out"
     )
     with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "scheduler", _scheduler_running(None), create=True),
         patch.object(
             proxy_server,
             "prisma_client",
@@ -4346,14 +4342,12 @@ async def test_retrieve__a_raw_read_sees_the_charge_a_model_encoded_read_logged(
     logged_batch: Final = make_batch(id=_BEDROCK_JOB_ARN, status="completed", output_file_id="s3://bucket/out")
     retrieve_harness.litellm_aretrieve.return_value = logged_batch
     with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "scheduler", _scheduler_running(None), create=True),
         patch.object(proxy_server, "prisma_client", _batch_accounting_db()),
     ):
         client_batch: Final = await call_retrieve(retrieve_harness, model_encoded_id)
     with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "scheduler", _scheduler_running(None), create=True),
         patch.object(
             proxy_server, "prisma_client", _batch_accounting_db(spend_rows=(_batch_cost_row(logged_batch.id, 0.42),))
         ),
@@ -4386,8 +4380,7 @@ async def test_retrieve__prices_a_batch_unless_one_of_its_batch_cost_rows_charge
 ):
     retrieve_harness.router.registry.return_value.all.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
     with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "scheduler", _scheduler_running(None), create=True),
         patch.object(proxy_server, "prisma_client", _batch_accounting_db(spend_rows=(spend_row,))),
     ):
         await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider="bedrock")
@@ -4413,8 +4406,7 @@ async def test_retrieve__prices_a_batch_when_it_cannot_read_who_already_charged_
 ):
     retrieve_harness.router.registry.return_value.all.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
     with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "scheduler", _scheduler_running(None), create=True),
         patch.object(proxy_server, "prisma_client", _unreadable_batch_accounting_db()),
     ):
         await call_retrieve(retrieve_harness, read_id, provider=provider)
@@ -4499,8 +4491,7 @@ async def test_retrieve__a_raw_bedrock_job_arn_is_read_as_bedrock_unless_the_cal
 ):
     retrieve_harness.provider_from_query.return_value = query_provider
     with (
-        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=False)),
-        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=False)),
+        patch.object(proxy_server, "scheduler", _scheduler_running(None), create=True),
         patch.object(proxy_server, "prisma_client", _batch_accounting_db()),
     ):
         await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider=path_provider)
