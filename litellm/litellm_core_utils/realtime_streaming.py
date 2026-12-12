@@ -1977,8 +1977,10 @@ class RealTimeStreaming:
         )
         if not isinstance(block, RealtimeGuardrailBlock):
             return block
-        await self._send_blocked_turn_to_backend(pre_block_backend_message, item_id)
-        await self.websocket.send_text(guardrail_violation_error_event(block.message))
+        try:
+            await self._send_blocked_turn_to_backend(pre_block_backend_message, item_id)
+        finally:
+            await self.websocket.send_text(guardrail_violation_error_event(block.message))
         if not self._is_transcription_session:
             await self._send_proxy_response_create(guardrail_voice_prompt_events(block.message))
 

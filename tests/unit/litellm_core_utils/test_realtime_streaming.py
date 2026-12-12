@@ -1152,6 +1152,56 @@ async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_it
     assert client_ws.close.await_args.kwargs["code"] == 1008
 
 
+def _blocking_transcription_guardrail() -> CustomGuardrail:
+    class _BlockingTranscriptionGuardrail(CustomGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            if any("zebrafruit" in text for text in inputs.get("texts", [])):
+                raise ValueError("Content blocked")
+            return inputs
+
+    return _BlockingTranscriptionGuardrail(
+        guardrail_name="test_blocking_transcription_guard",
+        event_hook=GuardrailEventHooks.realtime_input_transcription,
+        default_on=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_spoken_turn_still_reaches_the_client_as_a_violation_when_the_provider_refuses_its_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_blocking_transcription_guardrail()])
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    client_ws.close = AsyncMock()
+    client_ws.receive_text = AsyncMock(side_effect=asyncio.Event().wait)
+    events: Final = (
+        {"type": "session.created", "session": {"id": "sess_1"}},
+        {"type": "conversation.item.input_audio_transcription.completed", "transcript": "zebrafruit", "item_id": "i"},
+    )
+
+    async def refuse_the_cancel(message: str) -> None:
+        if json.loads(message)["type"] == "response.cancel":
+            raise RealtimeTranscriptionProtocolError("The provider is not taking more input")
+
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps(event).encode() for event in events])
+    backend_ws.send = AsyncMock(side_effect=refuse_the_cancel)
+    backend_ws.close = AsyncMock()
+    logging_obj: Final = _mock_logging()
+    logging_obj.model_call_details = {}
+    logging_obj.dispatch_success_handlers = AsyncMock()
+
+    await asyncio.wait_for(RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5)
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == [
+        "guardrail_violation",
+        "invalid_request_error",
+    ]
+    assert client_ws.close.await_args.kwargs["code"] == 1008
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("listens_only", "sent_into_the_call"), [(True, []), (False, ["session.update", "response.create"])]

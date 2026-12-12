@@ -111,6 +111,11 @@ async def _send_all(backend: ZoomAIVoiceAgentBackend, *events: Mapping[str, obje
         await backend.send(json.dumps(event))
 
 
+def _append_of_size(size: int) -> Mapping[str, object]:
+    envelope: Final = len(json.dumps({"type": "input_audio_buffer.append", "audio": ""}))
+    return {"type": "input_audio_buffer.append", "audio": "A" * (size - envelope)}
+
+
 async def _send_each_and_read_zoom_answer(backend: ZoomAIVoiceAgentBackend, *events: Mapping[str, object]) -> None:
     for event in events:
         await backend.send(json.dumps(event))
@@ -717,6 +722,52 @@ async def test_a_session_update_waiting_for_zoom_counts_toward_the_10_mb_limit()
 
     with pytest.raises(RealtimeTranscriptionProtocolError, match="passed 10 MB"):
         await _send_all(backend, {"type": "input_audio_buffer.append", "audio": "A" * (5 * 1024 * 1024)})
+
+
+@pytest.mark.asyncio
+async def test_input_waiting_for_zoom_may_fill_exactly_10_mb_and_the_next_event_is_refused() -> None:
+    backend: Final = ZoomAIVoiceAgentBackend(_FakeZoomSocket())
+
+    await _send_all(backend, _append_of_size(10 * 1024 * 1024))
+
+    with pytest.raises(RealtimeTranscriptionProtocolError, match="passed 10 MB"):
+        await _send_all(backend, {"type": "input_audio_buffer.commit"})
+
+
+@pytest.mark.asyncio
+async def test_input_waiting_for_zoom_is_measured_in_bytes_so_6_mb_of_two_byte_text_passes_10_mb() -> None:
+    backend: Final = ZoomAIVoiceAgentBackend(_FakeZoomSocket())
+    item: Final = {
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "é" * (6 * 1024 * 1024)}]},
+    }
+
+    with pytest.raises(RealtimeTranscriptionProtocolError, match="passed 10 MB"):
+        await backend.send(json.dumps(item, ensure_ascii=False))
+
+
+@pytest.mark.asyncio
+async def test_input_zoom_has_taken_no_longer_counts_toward_the_10_mb_limit() -> None:
+    zoom: Final = _FakeZoomSocket(_SESSION_UPDATED)
+    backend: Final = ZoomAIVoiceAgentBackend(zoom)
+    eight_mb: Final = _append_of_size(8 * 1024 * 1024)
+
+    await _send_all(backend, eight_mb)
+    await backend.recv()
+    await _send_all(backend, eight_mb)
+
+    assert zoom.sent_events()[1:] == [eight_mb, eight_mb]
+
+
+@pytest.mark.asyncio
+async def test_the_10_mb_limit_still_holds_after_the_guardrail_update_goes_to_zoom_ahead_of_waiting_input() -> None:
+    backend: Final = ZoomAIVoiceAgentBackend(_FakeZoomSocket(_SESSION_UPDATED))
+    await _send_all(backend, _APPEND, _GUARDRAIL_UPDATE)
+    await backend.recv()
+    room_left: Final = 10 * 1024 * 1024 - len(json.dumps(_APPEND))
+
+    with pytest.raises(RealtimeTranscriptionProtocolError, match="passed 10 MB"):
+        await _send_all(backend, _append_of_size(room_left + 1))
 
 
 @pytest.mark.asyncio

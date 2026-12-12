@@ -9,6 +9,7 @@ import base64
 import json
 import sys
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import reduce
@@ -36,7 +37,7 @@ ZOOM_AI_AUTO_RESPONSE_KEPT_MESSAGE: Final = (
     "Zoom AI Voice Agent kept answering speech on its own, so the realtime_input_transcription guardrail cannot run"
 )
 ZOOM_AI_HELD_INPUT_FULL_MESSAGE: Final = (
-    "Zoom AI Voice Agent has not finished setting up the session and the input waiting for it passed 10 MB, "
+    "Zoom AI Voice Agent has not answered the session settings yet and the input waiting for it passed 10 MB, "
     "so this message was not sent"
 )
 _MAX_HELD_BYTES: Final = 10 * 1024 * 1024
@@ -398,9 +399,11 @@ _HeldMessage: TypeAlias = _ClientMessage | _HonoredSessionUpdate
 
 
 def _held_size(message: _HeldMessage) -> int:
-    if isinstance(message, _ClientMessage):
+    if not isinstance(message, _ClientMessage):
+        return len(_json(message.event).encode())
+    if isinstance(message.raw, bytes):
         return len(message.raw)
-    return len(_json(message.event))
+    return len(message.raw.encode())
 
 
 class ZoomAIVoiceAgentBackend:
@@ -430,7 +433,8 @@ class ZoomAIVoiceAgentBackend:
         self._drop_params: Final = drop_params
         self._model: Final = ZOOM_AI_VOICE_AGENT_MODEL if think_provider is None else ZOOM_AI_VOICE_AGENT_BYOL_MODEL
         self._forward_lock: Final = asyncio.Lock()
-        self._held: tuple[_HeldMessage, ...] = ()
+        self._held: Final[deque[_HeldMessage]] = deque()  # mutable-ok: FIFO of waiting events, O(1) at both ends
+        self._held_bytes = 0
         self._guardrail_gate: _HonoredSessionUpdate | None = None
         self._guardrail_requested = False
         self._auto_response_off_confirmed = False
@@ -474,9 +478,11 @@ class ZoomAIVoiceAgentBackend:
         await self._hold(_HonoredSessionUpdate(event, session))
 
     async def _hold(self, message: _HeldMessage) -> None:
-        if sum(map(_held_size, (*self._held, message))) > _MAX_HELD_BYTES:
+        size: Final = _held_size(message)
+        if self._held_bytes + size > _MAX_HELD_BYTES:
             raise RealtimeTranscriptionProtocolError(ZOOM_AI_HELD_INPUT_FULL_MESSAGE)
-        self._held = (*self._held, message)
+        self._held.append(message)
+        self._held_bytes += size
         await self._forward_held()
 
     async def _forward_held(self) -> None:
@@ -485,9 +491,12 @@ class ZoomAIVoiceAgentBackend:
                 if self._needs_default_session(self._held[0]):
                     await self._send_session_update(_BARE_SESSION_UPDATE, {}, default=True)
                     continue
-                message, *rest = self._held
-                self._held = tuple(rest)
-                await self._forward(message)
+                await self._forward(self._take_held())
+
+    def _take_held(self) -> _HeldMessage:
+        message: Final = self._held.popleft()
+        self._held_bytes -= _held_size(message)
+        return message
 
     def _must_wait(self, message: _HeldMessage) -> bool:
         update_unsettled: Final = self._awaiting_answer or self._fence is not None
@@ -555,7 +564,8 @@ class ZoomAIVoiceAgentBackend:
         gate: Final = self._guardrail_gate
         self._guardrail_gate = None
         if gate is not None and not self._sent_update_carries_gate:
-            self._held = (gate, *self._held)
+            self._held.appendleft(gate)
+            self._held_bytes += _held_size(gate)
 
     def _zoom_refused_the_update(self) -> None:
         self._zoom_refused_default_session = self._zoom_refused_default_session or self._awaiting_default_answer
