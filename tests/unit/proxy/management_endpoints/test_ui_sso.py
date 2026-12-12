@@ -12062,7 +12062,10 @@ async def test_sso_sign_in_with_custom_values_missing_user_id_finds_the_existing
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["redirect", "callback"])
-async def test_microsoft_sso_rejects_an_empty_environment_secret(stage: Literal["redirect", "callback"]) -> None:
+async def test_microsoft_sso_rejects_an_empty_environment_secret(
+    stage: Literal["redirect", "callback"],
+    httpx_transport: object,
+) -> None:
     redirect_url: Final = "http://localhost:4000/sso/callback"
     request: Final = Request(
         {
@@ -12086,10 +12089,7 @@ async def test_microsoft_sso_rejects_an_empty_environment_secret(stage: Literal[
     )
     with (
         patch.dict(os.environ, {"MICROSOFT_CLIENT_SECRET": "", "MICROSOFT_TENANT": "test-tenant"}, clear=True),
-        patch(
-            "fastapi_sso.sso.base.SSOBase.verify_and_process",
-            side_effect=AssertionError("An empty Microsoft secret must be rejected before contacting Entra"),
-        ),
+        respx.mock,
         pytest.raises(ProxyException) as rejected,
     ):
         await login
