@@ -381,14 +381,31 @@ _EVERY_ROUTE_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingPro
     {"user_config": _OBJECT, "extra_body": _OBJECT}
 )
 
+_MULTIPART_ROUTE_TYPES: Final = frozenset(
+    {
+        "acreate_skill",
+        "adecisions",
+        "aextraction",
+        "aimage_edit",
+        "aocr",
+        "asystemone",
+        "atranscription",
+        "avideo_create_character",
+        "avideo_edit",
+        "avideo_extension",
+        "avideo_generation",
+    }
+)
+_MULTIPART_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
+    {"extra_body": _OBJECT_OR_JSON_FORM_FIELD}
+)
+
 BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
     {
         "acompletion": MappingProxyType({"messages": _ARRAY_OF_OBJECTS}),
         "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY_OF_OBJECTS}),
         "aresponses": MappingProxyType({"input": _RESPONSES_INPUT}),
-        "avideo_create_character": MappingProxyType({"extra_body": _OBJECT_OR_JSON_FORM_FIELD}),
-        "avideo_edit": MappingProxyType({"extra_body": _OBJECT_OR_JSON_FORM_FIELD}),
-        "avideo_extension": MappingProxyType({"extra_body": _OBJECT_OR_JSON_FORM_FIELD}),
+        **{route_type: _MULTIPART_BODY_PARAM_SHAPES for route_type in _MULTIPART_ROUTE_TYPES},
     }
 )
 

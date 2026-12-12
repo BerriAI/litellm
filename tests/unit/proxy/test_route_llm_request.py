@@ -1742,6 +1742,9 @@ def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
         ("avideo_create_character", {"extra_body": '{"custom_llm_provider": "openai"}'}),
         ("avideo_edit", {"extra_body": '{"custom_llm_provider": "openai"}'}),
         ("avideo_extension", {"extra_body": '{"custom_llm_provider": "openai"}'}),
+        ("avideo_generation", {"extra_body": '{"seed": 7}'}),
+        ("aimage_edit", {"extra_body": '{"quality": "high"}'}),
+        ("atranscription", {"extra_body": '{"prompt": "Hello"}'}),
     ],
 )
 def test_well_typed_or_unchecked_body_passes_the_type_check(route_type: str, data: dict[str, object]) -> None:
