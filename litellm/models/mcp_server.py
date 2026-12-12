@@ -10,7 +10,7 @@ import json
 from collections.abc import Mapping
 from datetime import datetime
 from types import MappingProxyType
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import Field, ValidationInfo, field_validator
 
@@ -51,6 +51,9 @@ class MCPEnvVar(LiteLLMPydanticObjectBase):
     value: str = ""
     scope: MCPEnvVarScope = MCPEnvVarScope.global_
     description: str | None = None
+
+
+RUNTIME_APPROVAL_STATUSES: Final[frozenset[str | None]] = frozenset({None, "active", "approved"})
 
 
 class LiteLLM_MCPServerTable(LiteLLMPydanticObjectBase):
