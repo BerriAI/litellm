@@ -6457,6 +6457,7 @@ def get_optional_params(
     prompt_cache_key: str | None = None,
     base_model: str | None = None,
     model_info: Mapping[str, object] | None = None,
+    _litellm_bridges_to_responses_api: bool = False,
     _litellm_reasoning_drop_logger: WarningLogger = verbose_logger,
     **kwargs: object,
 ):
@@ -6469,13 +6470,19 @@ def get_optional_params(
     # OpenAI param.
     passed_params.pop("base_model", None)
     passed_params.pop("model_info", None)
+    passed_params.pop("_litellm_bridges_to_responses_api", None)
     passed_params.pop("_litellm_reasoning_drop_logger", None)
+    bridges_bedrock_to_responses: Final = custom_llm_provider == "bedrock" and _litellm_bridges_to_responses_api
     provider_config: BaseConfig | None = None
     if custom_llm_provider is not None and custom_llm_provider in [provider.value for provider in LlmProviders]:
-        provider_config = ProviderConfigManager.get_provider_chat_config(
-            model=model,
-            provider=LlmProviders(custom_llm_provider),
-            base_model=base_model,
+        provider_config = (
+            litellm.AmazonBedrockRuntimeChatCompletionsConfig()
+            if bridges_bedrock_to_responses
+            else ProviderConfigManager.get_provider_chat_config(
+                model=model,
+                provider=LlmProviders(custom_llm_provider),
+                base_model=base_model,
+            )
         )
     non_default_params: Final = pre_process_non_default_params(
         passed_params=passed_params,
@@ -6484,6 +6491,12 @@ def get_optional_params(
         additional_drop_params=additional_drop_params,
         model=model,
         provider_config=provider_config,
+    )
+    # The bridge validates a dict reasoning_effort itself; Runtime's string-only mapping would refuse it.
+    bridged_reasoning_effort: Final = (
+        non_default_params.pop("reasoning_effort")
+        if bridges_bedrock_to_responses and isinstance(non_default_params.get("reasoning_effort"), dict)
+        else None
     )
     optional_params = pre_process_optional_params(
         passed_params=passed_params,
@@ -6509,7 +6522,9 @@ def get_optional_params(
             {
                 k: non_default_params[k]
                 for k in non_default_params
-                if k not in supported_params and k not in PROVIDER_UNVALIDATED_PARAMS and not (k == "n" and n == 1)
+                if (k not in supported_params or k in bridge_unsupported)
+                and k not in PROVIDER_UNVALIDATED_PARAMS
+                and not (k == "n" and n == 1)
             }
         )
 
@@ -6539,7 +6554,11 @@ def get_optional_params(
                 )
 
     bedrock_route: Final = (
-        _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
+        (
+            "chat_completions"
+            if bridges_bedrock_to_responses
+            else _bedrock_route_for_request(model, passed_params, additional_drop_params, model_info)
+        )
         if custom_llm_provider == "bedrock"
         else None
     )
@@ -6556,6 +6575,12 @@ def get_optional_params(
 
     supported_params = supported_params or []
     supported_params.extend(allowed_openai_param_names(allowed_openai_params))
+    # Runtime lists these but the Responses bridge cannot send them, so only an explicit opt-in passes the check.
+    bridge_unsupported: Final = (
+        frozenset(("functions", "function_call")).difference(allowed_openai_param_names(allowed_openai_params))
+        if bridges_bedrock_to_responses
+        else frozenset[str]()
+    )
 
     _check_valid_arg(
         supported_params=supported_params or [],
@@ -6757,6 +6782,8 @@ def get_optional_params(
                 optional_params = bedrock_model_info.map_claude_platform_auth_params(
                     passed_params=passed_params, optional_params=optional_params
                 )
+            if bridged_reasoning_effort is not None:
+                optional_params["reasoning_effort"] = bridged_reasoning_effort
     elif custom_llm_provider == "cloudflare":
         optional_params = litellm.CloudflareChatConfig().map_openai_params(
             model=model,

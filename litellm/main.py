@@ -6090,13 +6090,10 @@ def _responses_bridge_optional_params(
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
-    mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
     chat_choice: Final = as_str_mapping(tool_choice) or {}
     chat_name: Final = (as_str_mapping(chat_choice.get("function")) or {}).get("name")
     keeps_named_bedrock_choice: Final = (
         custom_llm_provider == "bedrock"
-        and isinstance(mapped_tool.get("name"), str)
         and chat_choice.get("type") == "function"
         and isinstance(chat_name, str)
         and bool(chat_name)
@@ -6797,6 +6794,7 @@ def completion(
             return get_optional_params(
                 **mapping_args,
                 model_info=deployment_info,
+                _litellm_bridges_to_responses_api=bridges_to_responses_api,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 **mapping_special_params,
             )
