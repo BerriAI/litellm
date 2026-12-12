@@ -23,6 +23,7 @@ from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
+from litellm.litellm_core_utils.prompt_templates.json_schema_utils import schema_has_node_matching
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.gemini.common_utils import (
@@ -1213,10 +1214,20 @@ def _root_ref_chain(
     return None if names[-1] in next_def else (schema, *(object_defs[name] for name in frozenset(names)))
 
 
+def _has_map_value_schema(node: Mapping[str, object]) -> bool:
+    value_schema: Final = node.get("additionalProperties")
+    return isinstance(value_schema, dict) and bool(value_schema)
+
+
 def needs_parameters_json_schema(parameters: Mapping[str, JsonValue]) -> bool:
     defs: Final = parameters.get("$defs")
-    chain: Final = _root_ref_chain(parameters, defs if isinstance(defs, dict) else {})
-    return chain is not None and any(_root_cannot_be_vertex_parameters(schema) for schema in chain)
+    chain: Final = (
+        _root_ref_chain(parameters, defs if isinstance(defs, dict) else {}) if "$ref" in parameters else (parameters,)
+    )
+    return chain is not None and (
+        any(_root_cannot_be_vertex_parameters(schema) for schema in chain)
+        or schema_has_node_matching(parameters, _has_map_value_schema)
+    )
 
 
 def _is_union(schema: Mapping[str, JsonValue]) -> bool:
@@ -1293,8 +1304,6 @@ def with_forced_bare_root_unions_on_parameters(
 def parameters_json_schema_for(
     parameters: Mapping[str, object], pin_consts: bool = True
 ) -> Mapping[str, JsonValue] | None:
-    if "$ref" not in parameters and not _root_cannot_be_vertex_parameters(parameters):
-        return None
     json_schema: Final = _JSON_SCHEMA.validate_python(to_jsonable_python(parameters))
     if not needs_parameters_json_schema(json_schema):
         return None
