@@ -57,14 +57,23 @@ class GradientAIConfig(OpenAILikeChatConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
         supported_params: Final = [
             "frequency_penalty",
+            "logit_bias",
+            "logprobs",
             "max_tokens",
             "max_completion_tokens",
+            "n",
             "presence_penalty",
+            "reasoning_effort",
+            "seed",
             "stop",
             "stream",
             "stream_options",
             "temperature",
+            "tool_choice",
+            "tools",
+            "top_logprobs",
             "top_p",
+            "user",
             # GradientAI specific parameters
             "k",
             "kb_filters",
