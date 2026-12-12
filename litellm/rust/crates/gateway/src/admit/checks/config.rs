@@ -299,6 +299,9 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
         background_health_checks,
         store_model_in_db: _,
         disable_error_logs,
+        use_redis_transaction_buffer,
+        use_spend_logs_ledger,
+        disable_spend_logs,
         store_prompts_in_spend_logs,
         maximum_spend_logs_retention_period: _,
         maximum_spend_logs_retention_interval: _,
@@ -373,6 +376,14 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
         set!("general_settings.", [pass_through_endpoints])
             .filter(move |_| companion == Companion::Alone),
     )
+    .chain(set!(
+        "general_settings.",
+        [
+            disable_spend_logs,
+            use_redis_transaction_buffer,
+            use_spend_logs_ledger
+        ]
+    ))
     .chain(other(
         "general_settings.",
         additional_fields

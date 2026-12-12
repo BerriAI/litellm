@@ -1,11 +1,16 @@
-//! The Postgres `LedgerStore`, over the spend log repository.
+//! Ledger accounting commits spend logs and pending deliveries in one Postgres transaction.
+
+mod flusher;
+mod statement;
+
+pub use flusher::{LedgerStore, SpendLogFlusher};
+pub(crate) use statement::spend_log_write;
+pub use statement::{Retention, RowError};
 
 use std::time::Duration;
 
 use litellm_db::Error;
 use litellm_repositories::{SpendLogRepository, SpendLogWrite};
-
-use crate::LedgerStore;
 
 /// Commits statements to Postgres through the spend log repository, which reports each
 /// statement and applies the deadlines; a ledger transaction gives up after `transaction_timeout`.
