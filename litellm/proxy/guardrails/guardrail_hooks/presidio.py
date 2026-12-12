@@ -1645,15 +1645,21 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         for token, original_text in pii_tokens.items():
             if token in text:
                 text = text.replace(token, original_text)
-            else:
-                # FALLBACK: Handle truncated tokens (token cut off by max_tokens)
-                # Only check at the very end of the text.
-                min_overlap = min(20, len(token) // 2)
-                for i in range(max(0, len(text) - len(token)), len(text)):
-                    sub = text[i:]
-                    if token.startswith(sub) and len(sub) >= min_overlap:
-                        text = text[:i] + original_text
-                        break
+            if token.startswith("<") and token.endswith(">") and len(token) > 2:
+                bare_token = token[1:-1]
+                text = re.sub(
+                    r"(?<![<\w])" + re.escape(bare_token) + r"(?![\w>])",
+                    lambda _m, orig=original_text: orig,
+                    text,
+                )
+            # FALLBACK: Handle truncated tokens (token cut off by max_tokens)
+            # Only check at the very end of the text.
+            min_overlap = min(20, len(token) // 2)
+            for i in range(max(0, len(text) - len(token)), len(text)):
+                sub = text[i:]
+                if token.startswith(sub) and len(sub) >= min_overlap:
+                    text = text[:i] + original_text
+                    break
         return text
 
     @staticmethod

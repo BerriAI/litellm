@@ -7351,3 +7351,15 @@ async def test_logging_hook_masks_pii_in_speech_metadata_style_but_keeps_the_spe
         )
 
     assert logged["messages"] == _SPEECH_STYLE_MASKED_MESSAGES
+
+
+def test_unmask_pii_text_restores_bare_and_markdown_tokens() -> None:
+    pii_tokens = {
+        "<PERSON_1>": "Ion Popescu",
+        "<IBAN_CODE_2>": "RO49AAAA",
+        "<PERSON_3>": "Maria Ionescu",
+    }
+    text = "Contract between PERSON_1, **IBAN_CODE_2**, <PERSON_3>, and MY_PERSON_10."
+    result = OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, pii_tokens)
+    assert result == "Contract between Ion Popescu, **RO49AAAA**, Maria Ionescu, and MY_PERSON_10."
+
