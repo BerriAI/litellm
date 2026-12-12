@@ -25,6 +25,8 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { CircleHelp } from "lucide-react";
 
+import { MAX_PARALLEL_REQUESTS } from "./default-user-settings/schema";
+
 const isBlank = (value: string | number | null | undefined): boolean =>
   value === null || value === undefined || String(value).trim() === "";
 const rateLimitField = (t: TFunction) => {
@@ -71,6 +73,9 @@ const userEditShape = (t: TFunction) => ({
   metadata: z.string().nullish(),
   tpm_limit: rateLimitField(t),
   rpm_limit: rateLimitField(t),
+  max_parallel_requests: rateLimitField(t).refine((limit) => limit === null || limit <= MAX_PARALLEL_REQUESTS, {
+    error: t("users.editView.errors.maxParallelRequests"),
+  }),
   mcp_servers_and_groups: MCP_SELECTION_SHAPE.optional(),
   mcp_tool_permissions: z.record(z.string(), z.array(z.string())).optional(),
   skills: z.array(z.string()).optional(),
@@ -98,6 +103,14 @@ const buildPermissionFieldValues = (objectPermission: ObjectPermission | null | 
   skills: objectPermission?.skills ?? [],
 });
 
+type StoredLimits = Partial<Record<"tpm_limit" | "rpm_limit" | "max_parallel_requests", number | null>>;
+
+const limitFormValues = (userInfo: StoredLimits | undefined) => ({
+  tpm_limit: userInfo?.tpm_limit ?? "",
+  rpm_limit: userInfo?.rpm_limit ?? "",
+  max_parallel_requests: userInfo?.max_parallel_requests ?? "",
+});
+
 // antd only reported the fields that were actually mounted, so the identity and
 // MCP keys have to stay out of the store entirely when their controls are not
 // rendered, or the request grows keys the previous form never sent.
@@ -115,8 +128,7 @@ const toFormValues = (
       : {
           user_id: userData.user_id,
           user_email: userData.user_info?.user_email,
-          tpm_limit: userData.user_info?.tpm_limit ?? "",
-          rpm_limit: userData.user_info?.rpm_limit ?? "",
+          ...limitFormValues(userData.user_info),
         }),
     user_alias: userData.user_info?.user_alias,
     user_role: userData.user_info?.user_role,
@@ -201,17 +213,25 @@ export function UserEditView({
       return;
     }
 
-    const { tpm_limit: tpmLimitInput, rpm_limit: rpmLimitInput, rollover_max_budget, ...formValues } = values;
+    const {
+      tpm_limit: tpmLimitInput,
+      rpm_limit: rpmLimitInput,
+      max_parallel_requests: maxParallelRequestsInput,
+      rollover_max_budget,
+      ...formValues
+    } = values;
     const rolloverCap = isBlank(rollover_max_budget) ? null : Number(rollover_max_budget);
     const modelBudgets = modelMaxBudgetUpdate(modelMaxBudget, userData.user_info?.model_max_budget);
     const tpmLimit = changedLimit(tpmLimitInput, userData.user_info?.tpm_limit);
     const rpmLimit = changedLimit(rpmLimitInput, userData.user_info?.rpm_limit);
+    const maxParallelRequests = changedLimit(maxParallelRequestsInput, userData.user_info?.max_parallel_requests);
     const payload = {
       ...formValues,
       ...("metadata" in values ? { metadata: metadata.value } : {}),
       ...(modelBudgets !== undefined && { model_max_budget: modelBudgets }),
       ...(tpmLimit !== undefined && { tpm_limit: tpmLimit }),
       ...(rpmLimit !== undefined && { rpm_limit: rpmLimit }),
+      ...(maxParallelRequests !== undefined && { max_parallel_requests: maxParallelRequests }),
       ...(form.getFieldState("rollover_max_budget").isDirty && { rollover_max_budget: rolloverCap }),
       max_budget:
         unlimitedBudget || values.max_budget === "" || values.max_budget === undefined ? null : values.max_budget,
@@ -384,6 +404,26 @@ export function UserEditView({
                 control={form.control}
                 name="rpm_limit"
                 label={labelWithHint(t("users.editView.fields.rpmLimit"), t("users.editView.fields.rateLimitHint"))}
+              >
+                {({ ref, value, onChange, ...control }) => (
+                  <Input
+                    {...control}
+                    ref={ref}
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={value ?? ""}
+                    onChange={(event) => onChange(event.target.value)}
+                    onWheel={(event) => event.currentTarget.blur()}
+                    placeholder={t("users.editView.fields.rateLimitPlaceholder")}
+                  />
+                )}
+              </FormField>
+
+              <FormField
+                control={form.control}
+                name="max_parallel_requests"
+                label={t("users.editView.fields.maxParallelRequests")}
               >
                 {({ ref, value, onChange, ...control }) => (
                   <Input

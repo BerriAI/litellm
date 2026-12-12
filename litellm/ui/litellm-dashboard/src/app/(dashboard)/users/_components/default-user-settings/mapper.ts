@@ -36,6 +36,7 @@ const serverValuesShape = {
   user_role: z.string().nullish().catch(null),
   max_budget: z.number().nullish().catch(null),
   budget_duration: z.string().nullish().catch(null),
+  max_parallel_requests: z.number().nullish().catch(null),
   models: z.array(z.string()).nullish().catch(null),
   teams: z.array(teamRowFromServer).nullish().catch(null),
 };
@@ -49,6 +50,7 @@ export const settingsToForm = (values: InternalUserSettings["values"]): DefaultU
     user_role: parsed.user_role ?? "",
     max_budget: parsed.max_budget?.toString() ?? "",
     budget_duration: parsed.budget_duration ?? "",
+    max_parallel_requests: parsed.max_parallel_requests?.toString() ?? "",
     models: parsed.models ?? [],
     teams: parsed.teams ?? [],
   };
@@ -75,6 +77,7 @@ export const buildBody = (values: DefaultUserSettingsSubmitValues): DefaultInter
   user_role: asDefaultUserRole(values.user_role),
   max_budget: numberOrNull(values.max_budget),
   budget_duration: textOrNull(values.budget_duration),
+  max_parallel_requests: numberOrNull(values.max_parallel_requests),
   models: listOrNull(values.models),
   teams: listOrNull(values.teams.map(toTeamBody)),
 });

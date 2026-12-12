@@ -288,6 +288,38 @@ describe("UserInfoView add-to-team form", () => {
     });
   });
 
+  it.each([
+    { typed: "10", sent: 10, stored: 10 },
+    { typed: "", sent: null, stored: 5 },
+  ])(
+    "sends max parallel requests '$typed' as $sent and reopens the form on the stored $stored",
+    async ({ typed, sent, stored }) => {
+      mockUserGetInfoV2
+        .mockResolvedValueOnce({ ...MOCK_USER_DATA, max_parallel_requests: 5 })
+        .mockResolvedValue({ ...MOCK_USER_DATA, max_parallel_requests: stored });
+      mockUserUpdateUserCall.mockResolvedValue({});
+      const user = setup();
+
+      render(<UserInfoView {...defaultProps} initialTab={1} startInEditMode />);
+
+      const input = await screen.findByRole("spinbutton", { name: /max parallel requests/i });
+      expect(input).toHaveValue(5);
+      fireEvent.change(input, { target: { value: typed } });
+      await user.click(screen.getByRole("button", { name: /save changes/i }));
+      await waitFor(() => {
+        expect(mockUserUpdateUserCall).toHaveBeenCalledWith(
+          "test-token",
+          expect.objectContaining({ max_parallel_requests: sent }),
+          null,
+        );
+      });
+
+      await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+
+      expect(await screen.findByRole("spinbutton", { name: /max parallel requests/i })).toHaveValue(stored);
+    },
+  );
+
   it("offers only the teams the user is not already a member of", async () => {
     const user = setup();
     await openAddTeam(user);

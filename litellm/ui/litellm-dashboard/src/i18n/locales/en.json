@@ -21998,6 +21998,7 @@
         "maxBudgetDescription": "Default maximum budget for new users",
         "resetBudget": "Reset Budget",
         "resetBudgetDescription": "How often the default budget resets",
+        "maxParallelRequestsDescription": "Default maximum parallel requests for new users",
         "models": "Default Models",
         "modelsDescription": "Models new users can access",
         "teams": "Default Teams"
@@ -22221,6 +22222,7 @@
     },
     "editView": {
       "errors": {
+        "maxParallelRequests": "Enter 2147483647 or less",
         "rateLimit": "Enter a non-negative whole number, or leave empty for unlimited",
         "budgetRequired": "Please enter a budget or select Unlimited Budget"
       },
@@ -22246,6 +22248,7 @@
         "noChange": "No change",
         "tpmLimit": "TPM Limit",
         "rpmLimit": "RPM Limit",
+        "maxParallelRequests": "Max Parallel Requests",
         "rateLimitHint": "Applies across all keys owned by this user. Team and key limits still apply as ceilings.",
         "rateLimitPlaceholder": "Unlimited",
         "modelMaxBudgetHint": "Cap this user's spend on individual models, each with its own reset window. Applies across every key the user holds.",

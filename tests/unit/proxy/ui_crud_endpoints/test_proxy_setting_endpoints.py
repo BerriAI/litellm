@@ -3523,6 +3523,43 @@ def test_update_internal_user_settings_without_teams_skips_team_lookup(mock_prox
     assert mock_proxy_config["save_call_count"]() == 1
 
 
+def test_update_internal_user_settings_keeps_max_parallel_requests(mock_proxy_config, mock_auth, monkeypatch):
+    import litellm
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    monkeypatch.setattr(litellm, "default_internal_user_params", {})
+
+    saved = client.patch("/update/internal_user_settings", json={"max_parallel_requests": 5})
+
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["settings"]["max_parallel_requests"] == 5
+    assert litellm.default_internal_user_params["max_parallel_requests"] == 5
+    assert client.get("/get/internal_user_settings").json()["values"]["max_parallel_requests"] == 5
+
+
+@pytest.mark.parametrize("limit", [-1, 2_147_483_648, 1.5, "unlimited"])
+def test_get_internal_user_settings_with_invalid_stored_parallel_limit(
+    mock_proxy_config, mock_auth, limit: float | str
+) -> None:
+    params: Final = mock_proxy_config["config"]["litellm_settings"]["default_internal_user_params"]
+    params["max_parallel_requests"] = limit
+
+    response: Final = client.get("/get/internal_user_settings")
+
+    assert response.status_code == 200, response.text
+    values: Final = response.json()["values"]
+    assert values["max_parallel_requests"] is None
+    assert values["max_budget"] == params["max_budget"]
+
+
+@pytest.mark.parametrize("limit", [-1, 2_147_483_648])
+def test_update_internal_user_settings_rejects_out_of_range_parallel_limit(mock_proxy_config, mock_auth, limit: int):
+    resp = client.patch("/update/internal_user_settings", json={"max_parallel_requests": limit})
+
+    assert resp.status_code == 422, resp.text
+    assert mock_proxy_config["save_call_count"]() == 0
+
+
 @pytest.fixture
 def mock_organization_lookup(monkeypatch):
     """Back /update/default_team_settings with a fake organization table.

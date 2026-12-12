@@ -1033,7 +1033,7 @@ async def get_internal_user_settings():
 
     return await _get_settings_with_schema(
         settings_key="default_internal_user_params",
-        settings_class=DefaultInternalUserParams,
+        settings_class=StoredDefaultInternalUserParams,
         config=config,
     )
 
