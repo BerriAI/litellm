@@ -584,6 +584,13 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/identity/providers/okta",
     )
 
+    change_request_routes = (
+        "/v1/change_requests",
+        "/v1/change_requests/{proposal_id}",
+        "/v1/change_requests/{proposal_id}/withdraw",
+        "/v1/change_requests/{proposal_id}/decide",
+    )
+
     # Backwards-compat union — virtual keys may be configured with
     # allowed_routes=["agent_routes"], which should cover both halves.
     agent_routes = agent_inference_routes + agent_management_routes
@@ -782,6 +789,7 @@ class LiteLLMRoutes(enum.Enum):
         + key_management_routes
         + mcp_management_routes
         + list(agent_management_routes)
+        + list(change_request_routes)
         + list(skill_hub_routes)
     )
 
@@ -1044,6 +1052,7 @@ class LiteLLMRoutes(enum.Enum):
         # Agent registry - reads are role-scoped and writes are proxy-admin-gated
         # inside agent_endpoints/endpoints.py
         *agent_management_routes,
+        *change_request_routes,
         *skill_hub_routes,
     ]  # routes that manage their own allowed/disallowed logic
 
@@ -3448,6 +3457,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "When true, a key with no agent grants on itself or its team can reach no agents instead of all agents. "
             "Proxy admins are exempt."
         ),
+    )
+    enable_change_requests: bool = Field(
+        False,
+        description="Serve /v1/change_requests, where team members propose agent changes for an admin to deploy",
     )
     user_url_validation: bool | None = Field(
         None,

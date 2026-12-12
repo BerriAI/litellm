@@ -7877,6 +7877,12 @@
       }
     }
   },
+  "change_requests": {
+    "components": {
+      "schemas": {}
+    },
+    "paths": {}
+  },
   "claude_code_gateway": {
     "components": {
       "schemas": {}
