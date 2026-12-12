@@ -11,9 +11,15 @@ from litellm.proxy.control_plane.common.fanout import Failure, Fanout
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, RetryPolicy
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
 from litellm.proxy.control_plane.fleet.access import pinned_destination, resolve_target
-from litellm.proxy.control_plane.fleet.kind import AuditEntry, Conflict
+from litellm.proxy.control_plane.fleet.kind import AuditEntry, Conflict, Inventoried
 from litellm.proxy.control_plane.fleet.managed import FleetService, Observation, Observed, progress, target_ids
-from litellm.proxy.control_plane.fleet.model_dataplanes import apply_model, compare, delete_model, lookup_model
+from litellm.proxy.control_plane.fleet.model_dataplanes import (
+    apply_model,
+    compare,
+    delete_model,
+    inventory_models,
+    lookup_model,
+)
 from litellm.proxy.control_plane.store import fleet_models
 from litellm.proxy.control_plane.store.fleet import FleetTable
 from litellm.proxy.control_plane.store.fleet_models import MappedModel, ModelTarget
@@ -36,7 +42,7 @@ from litellm.types.proxy.control_plane.fleet_models import (
 
 @dataclass(frozen=True, slots=True)
 class ModelKind:
-    label: str = "model"
+    label: Literal["model"] = "model"
     op: Literal["fleet_model"] = "fleet_model"
     table: FleetTable[MappedModel] = field(default_factory=lambda: fleet_models.TABLE)
     already_managed: str = "Deployment is already managed."
@@ -59,6 +65,9 @@ class ModelKind:
 
     async def select(self, client: DataplaneClient, dataplane: Dataplane, name: str) -> ModelTarget | Failure:
         return await lookup_model(client, dataplane, name)
+
+    async def inventory(self, client: DataplaneClient, dataplane: Dataplane) -> tuple[Inventoried, ...] | Failure:
+        return await inventory_models(client, dataplane)
 
     async def insert(
         self,
@@ -90,6 +99,11 @@ class ModelKind:
         if observed.exists and target.ownership_marker is not None and not observed.ownership_matches:
             return Failure("The generated deployment ID is already in use by another deployment.")
         return observed if _drifted(observed) else None
+
+    def fields(self, change: ModelComparison) -> tuple[str, ...]:
+        if not change.exists:
+            return ("deployment",)
+        return (*(("model_name",) if change.name_differs else ()), *sorted(change.differing_params))
 
     async def apply(
         self, client: DataplaneClient, dataplane: Dataplane, target: MappedModel, change: ModelComparison
