@@ -136,11 +136,28 @@ def _try_deepcopy(value: _T) -> _T | None:
         return None
 
 
-def copy_mapping_for_retry(request_data: Mapping[str, _T]) -> Mapping[str, _T]:
-    copied: Final = _try_deepcopy(request_data)
-    if copied is not None:
-        return copied
-    return dict(request_data)
+def record_recovered_provider_errors_safely(
+    logging_obj: "LiteLLMLoggingObj",
+    errors: Sequence[StandardLoggingRecoveredProviderError],
+    retried_request_body: Mapping[str, object] | None = None,
+) -> None:
+    try:
+        logging_obj.record_recovered_provider_errors(errors, retried_request_body=retried_request_body)
+    except (
+        TypeError,
+        copy.Error,
+        pickle.PickleError,
+        AttributeError,
+        RecursionError,
+        NotImplementedError,
+    ) as exc:
+        verbose_logger.debug(
+            "Skipping deep copy of retried_request_body for uncopyable request value: %s",
+            exc,
+        )
+        logging_obj.record_recovered_provider_errors(errors, retried_request_body=None)
+        if retried_request_body is not None:
+            logging_obj.model_call_details.update({"retried_request_body": dict(retried_request_body)})
 
 
 def copy_request_for_retry(

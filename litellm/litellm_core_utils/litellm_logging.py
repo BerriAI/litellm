@@ -1841,8 +1841,6 @@ class Logging(LiteLLMLoggingBaseClass):
         errors: Sequence[StandardLoggingRecoveredProviderError],
         retried_request_body: Mapping[str, object] | None = None,
     ) -> None:
-        from litellm.litellm_core_utils.recovered_provider_errors import copy_mapping_for_retry
-
         recorded: Final = list(errors)
         effective_retried_body: Final = (
             self._pending_retried_request_body if retried_request_body is None else retried_request_body
@@ -1854,7 +1852,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if effective_retried_body is None
             else {
                 "recovered_provider_errors": recorded,
-                "retried_request_body": copy_mapping_for_retry(effective_retried_body),
+                "retried_request_body": copy.deepcopy(effective_retried_body),
             }
         )
 

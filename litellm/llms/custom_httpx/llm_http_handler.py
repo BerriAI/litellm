@@ -135,6 +135,7 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
     build_recovered_provider_error_from_exception,
     copy_request_for_retry,
     log_recovered_provider_error_retry,
+    record_recovered_provider_errors_safely,
     snapshot_original_request_before_retry,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
@@ -1149,7 +1150,9 @@ class BaseLLMHTTPHandler:
                     request_data = provider_config.transform_request_on_unprocessable_entity_error(
                         e=e, request_data=request_data
                     )
-                    logging_obj.record_recovered_provider_errors(recovered_records, retried_request_body=request_data)
+                    record_recovered_provider_errors_safely(
+                        logging_obj, recovered_records, retried_request_body=request_data
+                    )
                     continue
                 else:
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -1226,7 +1229,9 @@ class BaseLLMHTTPHandler:
                     request_data = provider_config.transform_request_on_unprocessable_entity_error(
                         e=e, request_data=request_data
                     )
-                    logging_obj.record_recovered_provider_errors(recovered_records, retried_request_body=request_data)
+                    record_recovered_provider_errors_safely(
+                        logging_obj, recovered_records, retried_request_body=request_data
+                    )
                     continue
                 else:
                     raise self._handle_error(e=e, provider_config=provider_config)

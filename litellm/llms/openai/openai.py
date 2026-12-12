@@ -69,6 +69,7 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
     build_recovered_provider_error_from_exception,
     copy_messages_for_retry,
     log_recovered_provider_error_retry,
+    record_recovered_provider_errors_safely,
     snapshot_original_request_before_retry,
 )
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, MockResponseIterator
@@ -944,7 +945,9 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     if attempt == 0:
                         original_data = data
                     elif recovered_records:
-                        logging_obj.record_recovered_provider_errors(recovered_records, retried_request_body=data)
+                        record_recovered_provider_errors_safely(
+                            logging_obj, recovered_records, retried_request_body=data
+                        )
                     if stream is True and fake_stream is False:
                         return self.streaming(
                             logging_obj=logging_obj,
@@ -1273,7 +1276,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     max_attempts=2,
                 )
                 data = drop_params_from_unprocessable_entity_error(e, data, model=model, drop_params_gated=True)
-                logging_obj.record_recovered_provider_errors(recovered_records, retried_request_body=data)
+                record_recovered_provider_errors_safely(logging_obj, recovered_records, retried_request_body=data)
             except Exception as e:
                 exception_response: object = getattr(e, "response", None)
                 status_code = getattr(e, "status_code", 500)
@@ -1334,8 +1337,8 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
         data["stream"] = True
         data.update(self.get_stream_options(stream_options=stream_options, api_base=api_base))
         if is_retry and logging_obj.recovered_provider_errors:
-            logging_obj.record_recovered_provider_errors(
-                logging_obj.recovered_provider_errors, retried_request_body=data
+            record_recovered_provider_errors_safely(
+                logging_obj, logging_obj.recovered_provider_errors, retried_request_body=data
             )
 
         openai_client: Final[OpenAI] = self._get_openai_client(
@@ -1481,7 +1484,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                     max_attempts=2,
                 )
                 data = drop_params_from_unprocessable_entity_error(e, data, model=model, drop_params_gated=True)
-                logging_obj.record_recovered_provider_errors(recovered_records, retried_request_body=data)
+                record_recovered_provider_errors_safely(logging_obj, recovered_records, retried_request_body=data)
             except (
                 Exception
             ) as e:  # need to exception handle here. async exceptions don't get caught in sync functions.
