@@ -6,6 +6,7 @@ whose transaction id is below the oldest transaction still running, so no insert
 that was already rolled up. The watermark advances in the transaction that writes the window's rollups.
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -139,6 +140,11 @@ def _decoded(row: _LedgerRow) -> DeliveryProjection | None:
         return None
 
 
+def _decode_all(rows: tuple[_LedgerRow, ...]) -> tuple[tuple[_LedgerRow, DeliveryProjection | None], ...]:
+    """Run off the event loop: a full window takes long enough to stall the pod's requests."""
+    return tuple((row, _decoded(row)) for row in rows)
+
+
 async def _try_watermark(transaction: LedgerTransaction) -> _Watermark | None:
     """The watermark, locked for this transaction, or None while another worker holds it."""
     held: Final = _WATERMARKS.validate_python(await transaction.query_raw(_TRY_WATERMARK))
@@ -172,7 +178,7 @@ class SpendLedgerRepository:
             if not rows:
                 return LedgerWindow()
             given_up: Final = dead_letter.seq if dead_letter is not None else None
-            decoded: Final = tuple((row, _decoded(row)) for row in rows if row.seq != given_up)
+            decoded: Final = await asyncio.to_thread(_decode_all, tuple(row for row in rows if row.seq != given_up))
             undecodable: Final = tuple(row.seq for row, projection in decoded if projection is None)
             projections: Final = tuple(projection for _, projection in decoded if projection is not None)
             if undecodable:
