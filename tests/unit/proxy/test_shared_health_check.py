@@ -603,3 +603,39 @@ class TestSharedHealthCheckManager:
         assert status["redis_available"] is False
         assert status["lock_ttl"] == 60
         assert status["cache_ttl"] == 300
+
+
+@pytest.mark.asyncio
+async def test_pods_probing_different_deployment_subsets_never_reuse_each_others_shared_results(router_redis):
+    pod_a = SharedHealthCheckManager(redis_cache=router_redis[0], health_check_ttl=300)
+    pod_b = SharedHealthCheckManager(redis_cache=router_redis[0], health_check_ttl=300)
+
+    await pod_a.scoped("cheap-only", max_result_age=20).cache_health_check_results([{"model_id": "cheap"}], [])
+
+    assert await pod_b.scoped("image-only", max_result_age=20).get_cached_health_check_results() is None
+    assert await pod_b.get_cached_health_check_results() is None
+    same_subset = await pod_b.scoped("cheap-only", max_result_age=20).get_cached_health_check_results()
+    assert same_subset is not None
+    assert same_subset["healthy_endpoints"] == [{"model_id": "cheap"}]
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_lock_does_not_block_the_full_tick_or_another_subset(router_redis):
+    pod_a = SharedHealthCheckManager(redis_cache=router_redis[0])
+    pod_b = SharedHealthCheckManager(redis_cache=router_redis[0])
+
+    assert await pod_a.scoped("cheap-only", max_result_age=20).acquire_health_check_lock() is True
+
+    assert await pod_b.scoped("cheap-only", max_result_age=20).acquire_health_check_lock() is False
+    assert await pod_b.scoped("image-only", max_result_age=20).acquire_health_check_lock() is True
+    assert await pod_b.acquire_health_check_lock() is True
+
+
+def test_a_scoped_manager_keeps_its_pod_id_and_caps_result_age_at_the_subsets_interval():
+    pod = SharedHealthCheckManager(redis_cache=None, health_check_ttl=300)
+
+    scoped = pod.scoped("cheap-only", max_result_age=20)
+
+    assert (scoped.pod_id, scoped.health_check_ttl) == (pod.pod_id, 20)
+    assert pod.scoped("image-only", max_result_age=3600).health_check_ttl == 300
+    assert pod.scoped(None, max_result_age=20) is pod
