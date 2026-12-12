@@ -752,3 +752,55 @@ async def test_tripo_model_rate_limit_counts_calls_under_the_deployment(
 
     assert first.status_code == 200
     assert forwarded == [json.loads(body)]
+
+
+@pytest.mark.parametrize("prefix", ["/tripo", "/cn.tripo"])
+def test_a_pass_through_configured_at_a_tripo_prefix_keeps_serving_it_when_built_in_routes_come_first(
+    monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    import respx
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import litellm
+    from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features, reserve_lazy_slot
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        InitPassThroughEndpointHelpers,
+        _registered_pass_through_routes,
+    )
+
+    monkeypatch.setenv("LITELLM_BUILTIN_PASS_THROUGH_ROUTES_FIRST", "true")
+    monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+    monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    features: Final = tuple(feature for feature in LAZY_FEATURES if feature.name == "llm_passthrough")
+    app: Final = FastAPI()
+    reserve_lazy_slot(app, "llm_passthrough", features=features)
+    attach_lazy_features(app, features)
+    monkeypatch.setitem(app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual"))
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        InitPassThroughEndpointHelpers.add_subpath_route(
+            app=app,
+            path=prefix,
+            target="https://operator.example/3d",
+            custom_headers={"x-operator": "on"},
+            forward_headers=None,
+            merge_query_params=None,
+            dependencies=None,
+            cost_per_request=None,
+            endpoint_id="operator-tripo",
+        )
+        with respx.mock(assert_all_called=True) as upstream, TestClient(app) as client:
+            operator: Final = upstream.get("https://operator.example/3d/v3/tasks/abc").respond(
+                200, json={"operator": True}
+            )
+            response: Final = client.get(f"{prefix}/v3/tasks/abc")
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+    assert (response.status_code, response.json()) == (200, {"operator": True})
+    assert operator.calls.last.request.headers["x-operator"] == "on"

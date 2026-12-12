@@ -937,7 +937,10 @@ def _tripo_account_path(endpoint: str) -> bool:
     return endpoint.split("/")[1].lower() == "account"
 
 
-@router.api_route(
+tripo_router: Final = APIRouter(route_class=YieldsToConfiguredPassThroughRoute)
+
+
+@tripo_router.api_route(
     "/tripo/{endpoint:path}",
     methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     tags=["Tripo Pass-through", "pass-through"],
@@ -957,7 +960,7 @@ def _tripo_account_path(endpoint: str) -> bool:
         }
     },
 )
-@router.api_route(
+@tripo_router.api_route(
     "/cn.tripo/{endpoint:path}",
     methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     tags=["Tripo China Pass-through", "pass-through"],
@@ -1031,6 +1034,9 @@ async def tripo_proxy_route(
             "Authorization": authorization,
         },
     )
+
+
+router.include_router(tripo_router)
 
 
 @router.api_route(
