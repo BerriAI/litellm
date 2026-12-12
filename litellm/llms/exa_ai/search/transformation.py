@@ -10,6 +10,7 @@ from typing import Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -26,7 +27,25 @@ __all__ = ["ExaAISearchConfig", "ExaAISearchRequest"]
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_VALUES: Final = TypeAdapter(Iterable[object], config=ConfigDict(hide_input_in_errors=True))
 _STRS: Final = TypeAdapter(Iterable[str], config=ConfigDict(hide_input_in_errors=True))
-_RENAMED_RESULT_FIELDS: Final = frozenset({"text", "publishedDate", "highlightScores"})
+_RESPONSE_METADATA_FIELDS: Final = frozenset(
+    {
+        "requestId",
+        "costDollars",
+        "searchTime",
+        "decisions",
+        "warnings",
+        "notices",
+        "output",
+        "resolvedSearchType",
+        "context",
+    }
+)
+_RESULT_EXTRA_FIELDS: Final = frozenset(
+    {"author", "id", "image", "favicon", "highlights", "summary", "extras", "score"}
+)
+_SUBPAGE_FIELDS: Final = frozenset({"title", "url", "publishedDate", "author", "id", "image", "favicon"})
+_ENTITY_FIELDS: Final = frozenset({"id", "type", "version", "properties"})
+_PUBLIC_ENTITY_TYPES: Final = ("company", "person", "publication")
 
 
 class ExaAISearchConfig(BaseSearchConfig):
@@ -138,9 +157,8 @@ class ExaAISearchConfig(BaseSearchConfig):
         - results[].publishedDate → SearchResult.date
         - No last_updated field in Exa AI response (set to None)
         - results[].highlightScores → SearchResult.highlight_scores, set only when Exa returned it
-        - every other results[] field Exa returned (id, author, image, summary, highlights, score, ...)
-          → the SearchResult as is
-        - every top-level key except results (requestId, costDollars, ...) → SearchResponse.provider_metadata
+        - documented result fields and legacy score → SearchResult extras
+        - documented response fields such as requestId and costDollars → SearchResponse.provider_metadata
 
         Args:
             raw_response: Raw httpx response from Exa AI API
@@ -157,7 +175,9 @@ class ExaAISearchConfig(BaseSearchConfig):
                     for value in _JSON_VALUES.validate_python(response_json.get("results") or [])
                 ],
                 "object": "search",
-                "provider_metadata": {key: value for key, value in response_json.items() if key != "results"},
+                "provider_metadata": {
+                    key: value for key, value in response_json.items() if key in _RESPONSE_METADATA_FIELDS
+                },
             }
         )
         params: Final = _JSON_OBJECT.validate_python(kwargs.get("optional_params") or {})
@@ -169,9 +189,24 @@ class ExaAISearchConfig(BaseSearchConfig):
 
 def _transform_result(raw_result: object) -> SearchResult:
     result: Final = _JSON_OBJECT.validate_python(raw_result)
+    extra_fields: Final = {key: value for key, value in result.items() if key in _RESULT_EXTRA_FIELDS}
+    subpages: Final = result.get("subpages")
+    if isinstance(subpages, list):
+        extra_fields["subpages"] = [
+            {key: value for key, value in subpage.items() if key in _SUBPAGE_FIELDS}
+            for item in _JSON_VALUES.validate_python(subpages)
+            if (subpage := as_str_mapping(item)) is not None
+        ]
+    entities: Final = result.get("entities")
+    if isinstance(entities, list):
+        extra_fields["entities"] = [
+            {key: value for key, value in entity.items() if key in _ENTITY_FIELDS}
+            for item in _JSON_VALUES.validate_python(entities)
+            if (entity := as_str_mapping(item)) is not None and entity.get("type") in _PUBLIC_ENTITY_TYPES
+        ]
     return SearchResult.model_validate(
         {
-            **{key: value for key, value in result.items() if key not in _RENAMED_RESULT_FIELDS},
+            **extra_fields,
             "title": result.get("title", ""),
             "url": result.get("url", ""),
             "snippet": result.get("text")
