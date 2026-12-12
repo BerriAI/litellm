@@ -121,21 +121,31 @@ def _bedrock_cost_registration(model: str | None) -> tuple[str, Mapping[str, obj
     )
 
 
+def _invoked_model_id_profile(invoked_model_id: str, region_name: str | None) -> ModelInfo | None:
+    profile: Final = cost_map_model_info(invoked_model_id, "bedrock")
+    if region_name is None or _bedrock_cost_registration(invoked_model_id) is not None:
+        return profile
+    return cost_map_model_info(f"{region_name}/{invoked_model_id}", "bedrock") or profile
+
+
 def bedrock_pricing_info(
     model: str | None,
     invoked_model_id: str | None,
     custom_llm_provider: str | None,
     explicit_pricing: bool,
+    region_name: str | None,
 ) -> ModelInfo | None:
     if explicit_pricing or custom_llm_provider != "bedrock" or not model:
         return None
     registration: Final = _bedrock_cost_registration(model)
-    profile: Final = cost_map_model_info(invoked_model_id, "bedrock") if invoked_model_id else None
+    profile: Final = _invoked_model_id_profile(invoked_model_id, region_name) if invoked_model_id else None
     profile_prices: Final = cost_map_key_declared_prices(profile["key"]) if profile is not None else None
-    if profile is None or not profile_prices:
+    if not invoked_model_id or profile is None or not profile_prices:
         return cost_map_model_info(registration[0], None) if registration is not None else None
     overrides: Final = registration[1] if registration is not None and registration[0] != profile["key"] else {}
-    served_rates: Final = _served_model_rates(model, profile["key"])
+    served_rates: Final = pricing_with_overrides(
+        _served_model_rates(model, profile["key"]), _served_model_rates(invoked_model_id, profile["key"])
+    )
     if not overrides and not served_rates:
         return profile
     return cast(
@@ -282,7 +292,7 @@ def select_model_name_for_cost_calc(
         completion_response_model if isinstance(completion_response_model, str) else None
     )
     bedrock_model_info: Final = bedrock_pricing_info(
-        configured_model, invoked_model_id, custom_llm_provider, explicit_pricing
+        configured_model, invoked_model_id, custom_llm_provider, explicit_pricing, region_name
     )
     bedrock_pricing_model: Final = bedrock_model_info["key"] if bedrock_model_info is not None else None
     priced_from_response: Final = provider_response_model is not None or completion_response_model is not None
@@ -597,6 +607,7 @@ def pricing_entry_for_cost_calc(
         invoked_model_id_for_cost(None, litellm_logging_obj),
         get_provider_for_cost_calc(model, custom_llm_provider),
         custom_pricing is True or base_model_for_pricing(base_model) is not None,
+        region_name,
     )
     if bedrock_model_info is not None:
         key: Final = bedrock_model_info["key"]

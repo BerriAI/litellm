@@ -1,11 +1,9 @@
 import asyncio
 import base64
-import binascii
 import datetime
 import itertools
 import json
 import re
-import struct
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -35,6 +33,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.types.llms.bedrock import BedrockInvokeNovaRequest
 from litellm.types.utils import ModelResponseStream
+from tests.unit.llms.bedrock.event_stream import converse_event_frame, event_stream_frame, typed_event_stream_frame
 from tests.unit.llms.bedrock.slow_upstream import (
     STREAM_TIMEOUT_SECONDS,
     slow_upstream_async_client,
@@ -869,30 +868,10 @@ async def test_async_invoke_streaming_non_200_forwards_bedrock_response_headers(
     assert exc_info.value.response.headers["x-amzn-requestid"] == "req-non200-async"
 
 
-def _event_stream_frame(event_type: str, payload: bytes) -> bytes:
-    return _typed_event_stream_frame(
-        {":event-type": event_type, ":content-type": "application/json", ":message-type": "event"}, payload
-    )
-
-
-def _typed_event_stream_frame(frame_headers: Mapping[str, str], payload: bytes) -> bytes:
-    def header(name: str, value: str) -> bytes:
-        return bytes([len(name)]) + name.encode() + bytes([7]) + struct.pack(">H", len(value)) + value.encode()
-
-    headers: Final = b"".join(header(name, value) for name, value in frame_headers.items())
-    prelude: Final = struct.pack(">II", 12 + len(headers) + len(payload) + 4, len(headers))
-    body: Final = prelude + struct.pack(">I", binascii.crc32(prelude)) + headers + payload
-    return body + struct.pack(">I", binascii.crc32(body))
-
-
 def _bedrock_event_stream_frame(chunk: Mapping[str, object]) -> bytes:
-    return _event_stream_frame(
+    return event_stream_frame(
         "chunk", json.dumps({"bytes": base64.b64encode(json.dumps(chunk).encode()).decode()}).encode()
     )
-
-
-def _converse_event_frame(event_type: str, body: Mapping[str, object]) -> bytes:
-    return _event_stream_frame(event_type, json.dumps(body).encode())
 
 
 def _openai_stream_chunk(delta: Mapping[str, str], finish_reason: str | None = None) -> Mapping[str, object]:
@@ -1266,18 +1245,18 @@ async def test_converse_streaming_completion_yields_text_and_finish_reason(
 ) -> None:
     event_stream_body: Final = b"".join(
         (
-            _converse_event_frame("messageStart", {"role": "assistant"}),
-            _converse_event_frame(
+            converse_event_frame("messageStart", {"role": "assistant"}),
+            converse_event_frame(
                 "contentBlockDelta",
                 {"contentBlockIndex": 0, "delta": {"text": "Streamed "}},
             ),
-            _converse_event_frame(
+            converse_event_frame(
                 "contentBlockDelta",
                 {"contentBlockIndex": 0, "delta": {"text": "reply"}},
             ),
-            _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
-            _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
-            _converse_event_frame(
+            converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+            converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+            converse_event_frame(
                 "metadata",
                 {
                     "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5},
@@ -1732,7 +1711,7 @@ def test_converse_streaming_tool_call_arguments_are_valid_json(
     _aws_test_credentials: None,
 ) -> None:
     event_stream_body: Final = b"".join(
-        _converse_event_frame(event_type, body)
+        converse_event_frame(event_type, body)
         for event_type, body in (
             ("messageStart", {"role": "assistant"}),
             (
@@ -1824,10 +1803,10 @@ def _modeled_status(event_type: str) -> int:
 
 
 _CONVERSE_CONTENT_FRAMES: Final = (
-    _converse_event_frame("messageStart", {"role": "assistant"}),
-    _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
-    _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
-    _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+    converse_event_frame("messageStart", {"role": "assistant"}),
+    converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+    converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+    converse_event_frame("messageStop", {"stopReason": "end_turn"}),
 )
 
 
@@ -1849,7 +1828,7 @@ async def test_converse_stream_bills_the_tier_reported_in_metadata(
     assert input_rate is not None and output_rate is not None
     usage: Final = {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}
     tier_metadata: Final = {"serviceTier": {"type": served_tier}} if served_tier is not None else {}
-    metadata: Final = _converse_event_frame("metadata", {"usage": usage, "metrics": {"latencyMs": 1}, **tier_metadata})
+    metadata: Final = converse_event_frame("metadata", {"usage": usage, "metrics": {"latencyMs": 1}, **tier_metadata})
 
     def handle_request(request: httpx.Request) -> httpx.Response:
         assert request.url.path.endswith("/converse-stream")
@@ -1888,7 +1867,7 @@ async def test_converse_stream_assembled_response_keeps_served_tier(
 ) -> None:
     model: Final = "bedrock/converse/qwen.qwen3-coder-next"
     usage: Final = {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}
-    metadata: Final = _converse_event_frame(
+    metadata: Final = converse_event_frame(
         "metadata", {"usage": usage, "metrics": {"latencyMs": 1}, "serviceTier": {"type": "flex"}}
     )
 
@@ -2058,13 +2037,13 @@ def test_llama_invoke_stream_reporting_stop_streams_like_one_that_reports_no_rea
 
 
 def _unknown_event_frame() -> bytes:
-    return _converse_event_frame("somethingBedrockAddedLater", {"message": _UPSTREAM_REJECTION})
+    return converse_event_frame("somethingBedrockAddedLater", {"message": _UPSTREAM_REJECTION})
 
 
 @pytest.mark.parametrize("event_type", _modeled_exception_event_types())
 def test_iter_bytes_raises_the_modeled_error_for_an_exception_named_event_frame(event_type: str) -> None:
     decoder: Final = AWSEventStreamDecoder(model="us.moonshotai.kimi-k3")
-    frame: Final = _converse_event_frame(event_type, {"message": _UPSTREAM_REJECTION})
+    frame: Final = converse_event_frame(event_type, {"message": _UPSTREAM_REJECTION})
 
     with pytest.raises(BedrockError) as exc_info:
         list(decoder.iter_bytes(iter([frame]), response_headers=_event_stream_headers()))
@@ -2080,7 +2059,7 @@ async def test_aiter_bytes_raises_the_modeled_error_for_an_exception_named_event
     event_type: Final = _CUSTOMER_REJECTION_EVENT_TYPE
 
     async def _chunks() -> AsyncIterator[bytes]:
-        yield _converse_event_frame(event_type, {"message": _UPSTREAM_REJECTION})
+        yield converse_event_frame(event_type, {"message": _UPSTREAM_REJECTION})
 
     decoder: Final = AWSEventStreamDecoder(model="us.moonshotai.kimi-k3")
 
@@ -2142,10 +2121,10 @@ def test_iter_bytes_keeps_a_stream_whose_unknown_event_sits_beside_known_frames(
 
 _STREAM_FAILURE_BODIES: Final = (
     pytest.param(
-        _converse_event_frame("internalServerException", {"message": _UPSTREAM_REJECTION}), 500, id="exception-event"
+        converse_event_frame("internalServerException", {"message": _UPSTREAM_REJECTION}), 500, id="exception-event"
     ),
     pytest.param(
-        _typed_event_stream_frame(
+        typed_event_stream_frame(
             {
                 ":exception-type": "throttlingException",
                 ":content-type": "application/json",
@@ -2239,7 +2218,7 @@ def test_converse_stream_with_an_exception_event_frame_raises_instead_of_an_empt
     _aws_test_credentials: None,
 ) -> None:
     event_type: Final = _CUSTOMER_REJECTION_EVENT_TYPE
-    frame: Final = _converse_event_frame(event_type, {"message": _UPSTREAM_REJECTION})
+    frame: Final = converse_event_frame(event_type, {"message": _UPSTREAM_REJECTION})
     response: Final = MagicMock(status_code=200, headers=_event_stream_headers())
     response.iter_bytes = lambda chunk_size=None: iter([frame])
     client: Final = HTTPHandler()
@@ -2265,7 +2244,7 @@ async def test_async_converse_stream_with_an_exception_event_frame_raises_instea
     event_type: Final = _CUSTOMER_REJECTION_EVENT_TYPE
 
     async def _aiter_bytes(chunk_size: int | None = None) -> AsyncIterator[bytes]:
-        yield _converse_event_frame(event_type, {"message": _UPSTREAM_REJECTION})
+        yield converse_event_frame(event_type, {"message": _UPSTREAM_REJECTION})
 
     response: Final = MagicMock(status_code=200, headers=_event_stream_headers())
     response.aiter_bytes = _aiter_bytes
@@ -2588,26 +2567,26 @@ def test_invoke_stream_keeps_the_wrapper_when_the_request_body_carries_no_json_t
 @pytest.mark.asyncio
 async def test_converse_stream_thinking_merges_into_content_with_think_tags() -> None:
     frames: Final = (
-        _converse_event_frame("messageStart", {"role": "assistant"}),
-        _converse_event_frame(
+        converse_event_frame("messageStart", {"role": "assistant"}),
+        converse_event_frame(
             "contentBlockDelta",
             {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "I am a helpful assistant, "}}},
         ),
-        _converse_event_frame(
+        converse_event_frame(
             "contentBlockDelta",
             {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "the user wants to know who I am"}}},
         ),
-        _converse_event_frame(
+        converse_event_frame(
             "contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "c2lnbmF0dXJl"}}}
         ),
-        _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
-        _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "Hi I am Anthropic, "}}),
-        _converse_event_frame(
+        converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+        converse_event_frame("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "Hi I am Anthropic, "}}),
+        converse_event_frame(
             "contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "I am a helpful assistant"}}
         ),
-        _converse_event_frame("contentBlockStop", {"contentBlockIndex": 1}),
-        _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
-        _converse_event_frame(
+        converse_event_frame("contentBlockStop", {"contentBlockIndex": 1}),
+        converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+        converse_event_frame(
             "metadata",
             {"usage": {"inputTokens": 12, "outputTokens": 30, "totalTokens": 42}, "metrics": {"latencyMs": 100}},
         ),
@@ -2921,11 +2900,11 @@ async def test_a_streamed_converse_call_is_priced_for_the_region_that_served_it(
     served: Final[list[str]] = []
     events: Final = b"".join(
         (
-            _converse_event_frame("messageStart", {"role": "assistant"}),
-            _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
-            _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
-            _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
-            _converse_event_frame(
+            converse_event_frame("messageStart", {"role": "assistant"}),
+            converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+            converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+            converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+            converse_event_frame(
                 "metadata", {"usage": {"inputTokens": 1000, "outputTokens": 1000, "totalTokens": 2000}, "metrics": {}}
             ),
         )

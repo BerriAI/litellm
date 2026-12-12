@@ -773,13 +773,11 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         self._validate_aws_region_name(aws_region_name)
         ### SET REGION NAME ###
         if aws_region_name is None:
-            # check model arn #
-            if model_id is not None:
-                aws_region_name = self._get_aws_region_from_model_arn(model_id)
-            else:
-                aws_region_name = self._get_aws_region_from_model_arn(model) or self._get_aws_region_from_model_path(
-                    model
-                )
+            aws_region_name = (
+                self._get_aws_region_from_model_arn(model_id)
+                or self._get_aws_region_from_model_arn(model)
+                or self._get_aws_region_from_model_path(model)
+            )
             # check env #
             litellm_aws_region_name: Final = get_secret("AWS_REGION_NAME", None)
 

@@ -13,7 +13,7 @@ import respx
 from fastapi.testclient import TestClient
 
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Final, Optional
@@ -33,6 +33,7 @@ from litellm.llms.bedrock.base_aws_llm import (
     run_off_loop_if_aws,
 )
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe
+from tests.unit.llms.bedrock.event_stream import converse_event_frame
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.bedrock.web_identity_session_policy import (
     BEDROCK_SESSION_POLICY,
@@ -4478,6 +4479,197 @@ def test_a_chat_call_on_a_model_id_arn_is_priced_for_the_arn_region_over_the_mod
     assert response._hidden_params["response_cost"] == pytest.approx(
         price["input_cost_per_token"] + price["output_cost_per_token"]
     )
+
+
+@pytest.mark.parametrize("route", ["converse", "invoke"])
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_with_a_plain_model_id_is_priced_like_the_same_region_path_model_without_one(
+    route: str, respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    served: Final = respx_mock.post(
+        re.compile(rf"https://bedrock-runtime\.us-west-1\.amazonaws\.com/model/us\.amazon\.nova-pro-v1[^/]*/{route}$")
+    ).mock(return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE))
+    profile: Final = "us.amazon.nova-pro-v1:0"
+
+    def response_cost(model_id: str | None) -> float:
+        response: Final = litellm.completion(
+            model=f"bedrock/{route}/us-west-1/{profile}",
+            messages=[{"role": "user", "content": "hi"}],
+            aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+            aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+            client=HTTPHandler(),
+            **({} if model_id is None else {"model_id": model_id}),
+        )
+        return response._hidden_params["response_cost"]
+
+    with_model_id: Final = response_cost(profile)
+    without_model_id: Final = response_cost(None)
+
+    assert served.call_count == 2
+    assert with_model_id == pytest.approx(without_model_id)
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_a_price_registered_for_a_plain_model_id_wins_over_the_built_in_row_of_its_region_path(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    respx_mock.post(
+        re.compile(r"https://bedrock-runtime\.us-west-1\.amazonaws\.com/model/us\.amazon\.nova-pro-v1[^/]*/converse$")
+    ).mock(return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE))
+    profile: Final = "us.amazon.nova-pro-v1:0"
+    litellm.register_model(
+        {profile: {"litellm_provider": "bedrock", "input_cost_per_token": 0.5, "output_cost_per_token": 0.25}},
+        persist_across_reloads=False,
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/converse/us-west-1/team-nova-pro",
+        model_id=profile,
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+    )
+    usage: Final = response.usage
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        usage.prompt_tokens * 0.5 + usage.completion_tokens * 0.25
+    )
+
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        pytest.param({"model": "bedrock/eu-central-1/global.amazon.nova-2-lite-v1:0"}, id="region-path"),
+        pytest.param(
+            {"model": "bedrock/global.amazon.nova-2-lite-v1:0", "aws_region_name": "eu-central-1"},
+            id="aws-region-name",
+        ),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_a_plain_model_id_call_bills_cache_reads_at_the_model_id_rate_when_its_region_row_has_none(
+    deployment: dict[str, str], respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    profile: Final = "global.amazon.nova-2-lite-v1:0"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        profile,
+        {
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "cache_read_input_token_cost": 1e-07,
+        },
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"bedrock/eu-central-1/{profile}",
+        {"litellm_provider": "bedrock", "mode": "chat", "input_cost_per_token": 3e-06, "output_cost_per_token": 5e-06},
+    )
+    respx_mock.post(
+        re.compile(r"https://bedrock-runtime\.eu-central-1\.amazonaws\.com/model/global\.amazon\.nova-2-lite-v1[^/]*/converse$")
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                **_CONVERSE_SIGNED_RESPONSE,
+                "usage": {"inputTokens": 10, "outputTokens": 4, "cacheReadInputTokens": 1000, "totalTokens": 1014},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model_id=profile,
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        **deployment,
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(10 * 3e-06 + 1000 * 1e-07 + 4 * 5e-06)
+
+def _converse_signed_stream_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "application/vnd.amazon.eventstream"},
+        content=b"".join(
+            (
+                converse_event_frame("messageStart", {"role": "assistant"}),
+                converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "signed"}}),
+                converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+                converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+            )
+        ),
+    )
+
+
+@pytest.mark.parametrize("model", ["bedrock/eu-west-2/{id}", "bedrock/converse/eu-west-2/{id}"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_with_a_plain_model_id_on_a_region_path_model_calls_the_path_region_over_the_env_region(
+    model: str, stream: bool, respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    profile: Final = "eu.amazon.nova-pro-v1:0"
+    route: Final = respx_mock.post(
+        re.compile(
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/eu\.amazon\.nova-pro-v1[^/]*/"
+            + ("converse-stream$" if stream else "converse$")
+        )
+    ).mock(
+        return_value=_converse_signed_stream_response()
+        if stream
+        else httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE)
+    )
+
+    response: Final = litellm.completion(
+        model=model.format(id=profile),
+        model_id=profile,
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        stream=stream,
+    )
+    result: Final = litellm.stream_chunk_builder(list(response)) if stream else response
+
+    assert route.call_count == 1
+    assert result is not None
+    assert result.choices[0].message.content == "signed"
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_with_a_plain_model_id_on_a_model_arn_calls_the_arn_region_over_the_env_region(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    route: Final = respx_mock.post(
+        re.compile(r"https://bedrock-runtime\.eu-central-1\.amazonaws\.com/model/eu\.amazon\.nova-pro-v1[^/]*/converse$")
+    ).mock(return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE))
+
+    response: Final = litellm.completion(
+        model="bedrock/converse/arn:aws:bedrock:eu-central-1:000000000000:application-inference-profile/nova",
+        model_id="eu.amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+    )
+
+    assert route.call_count == 1
+    assert response.choices[0].message.content == "signed"
 
 
 @pytest.mark.respx(assert_all_called=True)

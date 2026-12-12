@@ -314,13 +314,13 @@ def test_bedrock_embedding_model_id_arn_region_wins_over_the_model_path_region_a
     assert route.call_count == 1
 
 
-def test_bedrock_embedding_plain_model_id_calls_the_env_region_like_chat(
+def test_bedrock_embedding_plain_model_id_calls_the_model_path_region_over_the_env_region(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AWS_REGION_NAME", "us-west-2")
     route = respx_mock.post(
-        "https://bedrock-runtime.us-west-2.amazonaws.com/model/cohere.embed-english-v3/invoke"
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/cohere.embed-english-v3/invoke"
     ).mock(return_value=httpx.Response(200, json=cohere_embedding_response))
 
     litellm.embedding(
@@ -500,6 +500,36 @@ def test_bedrock_async_invoke_embedding_with_a_region_path_posts_the_bare_id_to_
 
     assert route.call_count == 1
     assert json.loads(route.calls[0].request.content)["modelId"] == "amazon.nova-2-multimodal-embeddings-v1:0"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/us-gov-west-1/async_invoke/amazon.nova-2-multimodal-embeddings-v1:0",
+        "bedrock/async_invoke/us-gov-west-1/amazon.nova-2-multimodal-embeddings-v1:0",
+    ],
+)
+def test_bedrock_async_invoke_embedding_with_a_plain_model_id_posts_to_the_path_region_over_the_env_region(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+) -> None:
+    monkeypatch.setenv("AWS_REGION_NAME", "us-gov-east-1")
+    route: Final = respx_mock.post(f"{GOVCLOUD_WEST_RUNTIME}/async-invoke").mock(
+        return_value=httpx.Response(
+            200, json={"invocationArn": "arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:async-invoke/abc123"}
+        )
+    )
+
+    litellm.embedding(
+        model=model,
+        input=[test_input],
+        api_key="test-bearer-token",
+        model_id="amazon.nova-2-multimodal-embeddings-v1:0",
+        output_s3_uri="s3://test-bucket/async-invoke-output/",
+    )
+
+    assert route.call_count == 1
 
 
 @pytest.mark.asyncio
