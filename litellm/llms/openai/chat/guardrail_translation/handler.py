@@ -18,6 +18,7 @@ import json
 import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
+from functools import cache
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Union, cast
@@ -1666,12 +1667,17 @@ def _mirror_onto(original: Mapping[str, object], restored: object) -> None:
 
 
 def _drop_key(message: Mapping[str, object], key: str) -> None:
-    if isinstance(message, BaseModel) and key in type(message).model_fields:
+    if isinstance(message, BaseModel) and key in _blank_keys(type(message)):
         setattr(message, key, None)
     elif isinstance(message, BaseModel):
         delattr(message, key)
     elif isinstance(message, MutableMapping):
         del message[key]
+
+
+@cache
+def _blank_keys(model: type[BaseModel]) -> frozenset[str]:
+    return frozenset(model().model_dump())
 
 
 def _choice_has_content_to_scan(choice: Choices | StreamingChoices) -> bool:

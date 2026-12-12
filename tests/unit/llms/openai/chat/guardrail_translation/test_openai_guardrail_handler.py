@@ -2252,8 +2252,11 @@ class _RoleAndContentRows(CustomGuardrail):
 
 
 @pytest.mark.asyncio
-async def test_rebuilt_rows_leave_the_callers_noted_message_fields_readable() -> None:
-    noted: Final = Message(role="assistant", content="2", provider_specific_fields={"commentary": "Noting"})
+@pytest.mark.parametrize("make_noted", [Message, Delta])
+async def test_rebuilt_rows_leave_the_callers_noted_message_fields_readable(
+    make_noted: Callable[..., Message | Delta],
+) -> None:
+    noted: Final = make_noted(role="assistant", content="2", provider_specific_fields={"commentary": "Noting"})
     data: Final = {"messages": [{"role": "user", "content": "Hi"}, noted]}
 
     await OpenAIChatCompletionsHandler().process_input_messages(
