@@ -1,5 +1,4 @@
 use litellm_error::Report;
-use litellm_python_compat::flags::str_to_bool;
 use pyo3::{
     exceptions::{PyAttributeError, PyRuntimeError, PyValueError},
     prelude::*,
@@ -185,13 +184,6 @@ impl<'py> Field<'py> {
         self.strict_string()
     }
 
-    pub(crate) fn str_bool(&self) -> Result<Option<bool>, ProjectionError> {
-        if self.value.is_none() {
-            return Ok(None);
-        }
-        Ok(str_to_bool(&self.strict_string()?))
-    }
-
     pub(crate) fn optional_strict_string(&self) -> Result<Option<String>, ProjectionError> {
         if self.value.is_none() {
             return Ok(None);
@@ -342,27 +334,6 @@ mod tests {
         });
     }
 
-    #[rstest]
-    #[case("None", None)]
-    #[case("' True '", Some(true))]
-    #[case("' fAlSe '", Some(false))]
-    #[case("'yes'", None)]
-    #[case("'1'", None)]
-    #[case("'unknown'", None)]
-    fn string_boolean_tokens_remain_separate_from_truthiness(
-        #[case] source: &str,
-        #[case] expected: Option<bool>,
-    ) {
-        with_python(|py| {
-            assert_eq!(
-                Field::new("test", "flag", evaluate(py, source))
-                    .str_bool()
-                    .unwrap(),
-                expected
-            );
-        });
-    }
-
     #[test]
     fn protocol_errors_preserve_exception_identity_traceback_cause_and_context() {
         with_python(|py| {
@@ -469,7 +440,6 @@ text = Text(' False ')
             ));
             let text = Field::new("test", "flag", locals.get_item("text").unwrap().unwrap());
             assert_eq!(text.strict_string().unwrap(), " False ");
-            assert_eq!(text.str_bool().unwrap(), Some(false));
         });
     }
 
@@ -542,10 +512,6 @@ intercepted = Intercepted()
             );
             assert!(matches!(
                 hosts.string_collection(),
-                Err(ProjectionError::InvalidConfiguration(_))
-            ));
-            assert!(matches!(
-                Field::new("test", "flag", evaluate(py, "1")).str_bool(),
                 Err(ProjectionError::InvalidConfiguration(_))
             ));
         });

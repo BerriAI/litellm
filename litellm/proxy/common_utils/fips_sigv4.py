@@ -3,6 +3,8 @@ import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Final
 
+from litellm.litellm_core_utils.env_utils import str_to_bool
+
 if TYPE_CHECKING:
     from botocore.auth import BaseSigner
 
@@ -48,7 +50,7 @@ def compute_sigv4_hmac_in_fips_provider(enabled: bool) -> None:
 
 
 def fips_mode_environment_variable_is_on() -> bool:
-    return os.getenv(FIPS_MODE_ENV_VAR, "").strip().lower() == "true"
+    return str_to_bool(os.getenv(FIPS_MODE_ENV_VAR)) is True
 
 
 def compute_sigv4_hmac_in_fips_provider_from_environment() -> None:

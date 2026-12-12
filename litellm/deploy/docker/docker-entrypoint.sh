@@ -134,8 +134,11 @@ if [ -n "${PROMETHEUS_MULTIPROC_DIR:-}" ]; then
     esac
 fi
 
-case "${USE_DDTRACE:-}" in
-    [Tt][Rr][Uu][Ee])
+use_ddtrace="${USE_DDTRACE:-}"
+use_ddtrace="${use_ddtrace#"${use_ddtrace%%[![:space:]]*}"}"
+use_ddtrace="${use_ddtrace%"${use_ddtrace##*[![:space:]]}"}"
+case "$use_ddtrace" in
+    [Tt][Rr][Uu][Ee] | 1 | [Yy][Ee][Ss] | [Oo][Nn])
         export DD_TRACE_OPENAI_ENABLED="False"
         exec ddtrace-run "$@"
         ;;

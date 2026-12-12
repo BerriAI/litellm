@@ -101,8 +101,10 @@ def test_a_deployment_without_riva_offline_still_streams_the_clip(gateway: Gatew
     (
         pytest.param("true", {}, 200, (Rpc.RECOGNIZE,), id="true-on-a-streaming-deployment"),
         pytest.param("false", {"riva_offline": True}, 200, (Rpc.STREAMING,), id="false-on-an-offline-deployment"),
-        pytest.param("yes", {}, 400, (), id="malformed"),
-        pytest.param("yes", {"drop_params": True}, 200, (Rpc.STREAMING,), id="malformed-under-drop-params"),
+        pytest.param("yes", {}, 200, (Rpc.RECOGNIZE,), id="yes-on-a-streaming-deployment"),
+        pytest.param("off", {"riva_offline": True}, 200, (Rpc.STREAMING,), id="off-on-an-offline-deployment"),
+        pytest.param("maybe", {}, 400, (), id="malformed"),
+        pytest.param("maybe", {"drop_params": True}, 200, (Rpc.STREAMING,), id="malformed-under-drop-params"),
     ),
 )
 def test_an_opted_in_caller_riva_offline_picks_the_rpc(
