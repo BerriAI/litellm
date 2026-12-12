@@ -9,10 +9,11 @@ import io
 import math
 import os
 import wave
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import accumulate, pairwise, repeat, takewhile
+from types import MappingProxyType
 from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -26,6 +27,13 @@ from litellm.types.files import (
     get_file_mime_type_from_extension,
 )
 from litellm.types.utils import FileTypes
+
+# webm is an audio/video container; get_file_mime_type_from_extension returns
+# "video/webm", but this helper only ever handles audio for transcription, so a
+# .webm upload is audio. Labeling it video/webm makes Vertex Gemini
+# transcription return an empty transcript.
+# https://github.com/BerriAI/litellm/issues/38963
+_AUDIO_CONTAINER_MIME_OVERRIDES: Final[Mapping[str, str]] = MappingProxyType({"webm": "audio/webm"})
 
 
 def normalized_audio_duration_seconds(value: object) -> float | None:
@@ -145,7 +153,9 @@ def process_audio_file(audio_file: FileTypes) -> ProcessedAudioFile:
         try:
             # Extract extension from filename
             extension: Final = filename.split(".")[-1].lower() if "." in filename else "wav"
-            content_type = get_file_mime_type_from_extension(extension)
+            content_type = _AUDIO_CONTAINER_MIME_OVERRIDES.get(extension) or get_file_mime_type_from_extension(
+                extension
+            )
         except ValueError:
             # If extension is not recognized, fallback to audio/wav
             content_type = "audio/wav"
