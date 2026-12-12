@@ -458,7 +458,10 @@ def group_settings(groups: Sequence[RoutingGroup]) -> list[object]:  # mutable-o
 
 
 def member_map(groups: Sequence[RoutingGroup]) -> Mapping[str, str]:
-    """``_model_to_group``: each member model group of a non-priority routing group, to the group
-    (a model listed by two groups maps to the last)."""
-    kept: Final = [group for group in groups if group.routing_strategy != "priority"]
-    return dict(chain.from_iterable(dict.fromkeys(group.models, group.group_name).items() for group in kept))
+    """``_model_to_group``: each model listed by exactly one non-priority routing group, to that group.
+    A model listed by several groups routes by no group's strategy when it is called by its own name."""
+    from litellm.litellm_core_utils.routing_groups import member_group_name
+
+    members: Final = dict.fromkeys(chain.from_iterable(group.models for group in groups))
+    owned: Final = ((model, member_group_name(groups, model)) for model in members)
+    return {model: group_name for model, group_name in owned if group_name is not None}
