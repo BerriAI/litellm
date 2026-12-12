@@ -207,6 +207,7 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
   const httpClient = apiClient ? "http" : connectClient;
   const [toolset, setToolset] = useQueryState("toolset", parseAsString);
   const endpoint = mcpEndpoint(toolset ? gatewayBaseUrl : proxyBaseUrl, toolset);
+  const proxyToolUrl = toolset ? `litellm_proxy/mcp/${toolset}` : "litellm_proxy";
   const promptDetails = React.useRef<HTMLDetailsElement>(null);
   const promptField = React.useRef<HTMLTextAreaElement>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
@@ -285,7 +286,7 @@ const MCPConnect: React.FC<MCPConnectProps> = ({ accessToken, currentServerAcces
         {
             "type": "mcp",
             "server_label": "litellm",
-            "server_url": "${toolset ? endpoint : "litellm_proxy"}",
+            "server_url": ${JSON.stringify(proxyToolUrl).replaceAll("'", "\\u0027")},
             "require_approval": "never",
             "headers": {
                 "x-litellm-api-key": "Bearer '"$LITELLM_MCP_KEY"'"${serverHeader}

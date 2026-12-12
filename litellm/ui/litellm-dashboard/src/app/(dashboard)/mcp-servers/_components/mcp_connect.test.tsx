@@ -162,6 +162,18 @@ describe("MCP client authentication", () => {
     expect(within(activePanel()).getByRole("link", { name: "Virtual Keys" })).toHaveAttribute("href", "/ui/api-keys/");
   });
 
+  it("uses the selected toolset's gateway identifier for LiteLLM and its HTTP URL for external clients", async () => {
+    renderWithProviders(<MCPConnect accessToken={null} />, {
+      searchParams: "?toolset=Designer's+docs&connect_client=litellm",
+    });
+    expect(snippetLines(/"server_url":/)).toContain('"server_url": "litellm_proxy/mcp/Designer\\u0027s docs",');
+
+    await chooseClient("OpenAI API");
+    expect(snippetLines(/"server_url":/)).toContain(
+      '"server_url": "https://gateway.example.com/toolset/Designer%27s%20docs/mcp",',
+    );
+  });
+
   it.each([
     ["Codex CLI", "codex mcp add", "--bearer-token-env-var LITELLM_MCP_KEY"],
     ["Claude Code", "claude mcp add", "--header 'Authorization: Bearer ${LITELLM_MCP_KEY}'"],
@@ -186,6 +198,7 @@ describe("MCPConnect routing", () => {
     await chooseClient("LiteLLM Proxy");
 
     expect(within(activePanel()).getByText("https://backend.example.com/mcp")).toBeInTheDocument();
+    expect(snippetLines(/"server_url":/)).toContain('"server_url": "litellm_proxy",');
     expect(
       within(activePanel()).getByText(/curl --location 'https:\/\/gateway\.example\.com\/v1\/responses'/),
     ).toBeInTheDocument();
