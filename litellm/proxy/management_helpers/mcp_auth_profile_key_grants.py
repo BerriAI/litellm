@@ -1,7 +1,7 @@
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeAlias
 from uuid import uuid4
 
 from fastapi import HTTPException, status
@@ -10,7 +10,11 @@ from typing_extensions import assert_never
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
+from litellm.models.object_permission import (
+    DecodedProfileGrants,
+    LiteLLM_ObjectPermissionTable,
+    StoredProfileGrantError,
+)
 from litellm.proxy._types import CommonProxyErrors
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import requested_grants
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import (
@@ -37,8 +41,10 @@ from litellm.repositories.mcp_auth_profile_grant_repository import (
     NothingWritten,
     OwnerMissing,
     PermissionGrantWrite,
+    RawQueries,
     bounded_lock_wait,
     is_lock_contention,
+    stored_grants,
     write_grants_in,
 )
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -232,6 +238,22 @@ async def _stored_permission(
         else None
     )
     return stored or LiteLLM_ObjectPermissionTable(object_permission_id=object_permission_id or str(uuid4()))
+
+
+StoredKeyGrants: TypeAlias = Mapping[str, DecodedProfileGrants]
+
+
+# interface-ok: the one read key responses show stored grants from
+async def shown_key_grants(database: RawQueries, object_permission_ids: Iterable[str | None]) -> StoredKeyGrants:
+    """The stored grants of these permission rows, in one read; none and no read while no server has auth profiles."""
+    permission_ids: Final = tuple(pid for pid in object_permission_ids if pid)
+    if not permission_ids or not await _profiles_in_use():
+        return {}
+    return await stored_grants(database, permission_ids)
+
+
+def granted_profiles(grants: StoredKeyGrants, object_permission_id: str | None) -> DecodedProfileGrants | None:
+    return None if object_permission_id is None else grants.get(object_permission_id)
 
 
 class _LockContended(Exception):
