@@ -3574,9 +3574,7 @@ def backfill_missing_cache_usage_fields(usage: Usage) -> None:
 _TokenDetails = TypeVar("_TokenDetails", PromptTokensDetailsWrapper, CompletionTokensDetailsWrapper)
 
 
-def _coerce_token_details(
-    usage: dict | BaseModel, field: str, details_type: type[_TokenDetails]
-) -> _TokenDetails | None:
+def _coerce_token_details(usage: object, field: str, details_type: type[_TokenDetails]) -> _TokenDetails | None:
     raw = usage.get(field) if isinstance(usage, dict) else getattr(usage, field, None)
     if raw is None:
         return None
@@ -3608,20 +3606,21 @@ def calculate_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream])
     for chunk in chunks:
         if "usage" in chunk and chunk["usage"] is not None:
             usage = chunk["usage"]
+            reported_usage = _DECODED_JSON.validate_python(usage)
             latest_usage_chunk = usage
             if "prompt_tokens" in usage:
                 prompt_tokens = usage.get("prompt_tokens", 0) or 0
             if "completion_tokens" in usage:
                 completion_tokens = usage.get("completion_tokens", 0) or 0
             incoming_prompt_tokens_details = _coerce_token_details(
-                usage, "prompt_tokens_details", PromptTokensDetailsWrapper
+                reported_usage, "prompt_tokens_details", PromptTokensDetailsWrapper
             )
             cache_creation_token_details = capture_cache_creation_token_details(
                 incoming_prompt_tokens_details, cache_creation_token_details
             )
             prompt_tokens_details = incoming_prompt_tokens_details or prompt_tokens_details
             completion_tokens_details = (
-                _coerce_token_details(usage, "completion_tokens_details", CompletionTokensDetailsWrapper)
+                _coerce_token_details(reported_usage, "completion_tokens_details", CompletionTokensDetailsWrapper)
                 or completion_tokens_details
             )
 

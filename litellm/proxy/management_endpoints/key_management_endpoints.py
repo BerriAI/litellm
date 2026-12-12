@@ -36,7 +36,7 @@ from typing import (
 
 import fastapi
 import yaml
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
@@ -190,7 +190,7 @@ from litellm.proxy.management_helpers.access_group_key_sync import (
     sync_key_regeneration_access_group_membership,
     sync_key_update_access_group_membership,
 )
-from litellm.proxy.management_helpers.audit_logs import with_audit_actor
+from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, track_audit_task, with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_windows, build_budget_limits_usage
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint_key_owned_managed_resources
@@ -264,6 +264,13 @@ from litellm.router import Router
 from litellm.secret_managers.base_secret_manager import raise_if_unsafe_secret_name
 from litellm.secret_managers.main import get_secret
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.proxy.control_plane.fleet_keys import (
+    FleetKeyLimits,
+    RegionalFleetKey,
+    RegionalFleetKeyPage,
+    RegionalFleetKeyRef,
+    RegionalFleetKeySelector,
+)
 from litellm.types.proxy.management_endpoints.key_management_endpoints import (
     BULK_GENERATE_TEAM_ID_PLACEHOLDER,
     BULK_GENERATE_USER_ID_PLACEHOLDER,
@@ -4579,6 +4586,117 @@ async def _validate_update_key_data(
             data.object_permission = LiteLLM_ObjectPermissionBase(**normalized_object_permission)
 
 
+FLEET_KEY_PAGE_SIZE: Final = 500
+
+
+@router.get("/key/fleet/list", include_in_schema=False, tags=["key management"])
+async def fleet_key_list(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    after: str | None = None,
+) -> RegionalFleetKeyPage:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can list fleet keys.")
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    rows: Final = await _writer_verification_token_table(prisma_client).find_many(
+        where={"key_id": {"not": None, **({"gt": after} if after is not None else {})}},
+        order={"key_id": "asc"},
+        take=FLEET_KEY_PAGE_SIZE + 1,
+    )
+    page: Final = tuple(
+        RegionalFleetKeyRef(key_id=row.key_id, key_alias=row.key_alias)
+        for row in rows[:FLEET_KEY_PAGE_SIZE]
+        if row.key_id is not None
+    )
+    return RegionalFleetKeyPage(
+        keys=page, next_after=page[-1].key_id if len(rows) > FLEET_KEY_PAGE_SIZE and page else None
+    )
+
+
+@router.get("/key/fleet/info", include_in_schema=False, tags=["key management"])
+async def fleet_key_info(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    key_alias: str | None = None,
+    key_id: str | None = None,
+) -> RegionalFleetKey:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can read fleet key limits.")
+    if (key_alias is None) == (key_id is None):
+        raise HTTPException(status_code=400, detail="Specify exactly one regional key selector.")
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    where: Final = {"key_alias": key_alias} if key_alias is not None else {"key_id": key_id}
+    rows: Final = await _writer_verification_token_table(prisma_client).find_many(where=where, take=2)
+    if not rows:
+        raise HTTPException(status_code=404, detail="Regional key not found.")
+    row: Final = rows[0]
+    if len(rows) != 1 or row.key_id is None:
+        raise HTTPException(status_code=409, detail="Regional key requires one exact match with a stable ID.")
+    return RegionalFleetKey(
+        key_id=row.key_id,
+        models=tuple(row.models),
+        tpm_limit=row.tpm_limit,
+        rpm_limit=row.rpm_limit,
+        max_budget=row.max_budget,
+    )
+
+
+@router.post("/key/fleet/delete", include_in_schema=False, tags=["key management"], status_code=204)
+async def fleet_key_delete(
+    data: RegionalFleetKeySelector,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    litellm_changed_by: Annotated[str | None, Header()] = None,
+) -> Response:
+    """Delete the key with this stable ID, succeeding when it is already gone."""
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can delete fleet keys.")
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    row: Final = await _writer_verification_token_table(prisma_client).find_unique(where={"key_id": data.key_id})
+    if row is None:
+        return Response(status_code=204)
+    deleted, keys_being_deleted = await delete_verification_tokens(
+        tokens=[row.token],
+        user_api_key_cache=user_api_key_cache,
+        user_api_key_dict=user_api_key_dict,
+        litellm_changed_by=litellm_changed_by,
+    )
+    await KeyManagementEventHooks.async_key_deleted_hook(
+        data=KeyRequest(keys=[row.token]),
+        keys_being_deleted=keys_being_deleted,
+        user_api_key_dict=user_api_key_dict,
+        litellm_changed_by=litellm_changed_by,
+        response=deleted or {},
+    )
+    return Response(status_code=204)
+
+
+async def _select_fleet_key(
+    key_id: str, data: UpdateKeyRequest, prisma_client: PrismaClient | None, actor: UserAPIKeyAuth
+) -> LiteLLM_VerificationToken:
+    if actor.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can update fleet key limits.")
+    managed_fields: Final = data.model_fields_set - {"fleet_key_id"}
+    if not managed_fields or not managed_fields <= FleetKeyLimits.model_fields.keys():
+        raise HTTPException(status_code=400, detail="Only fleet-managed key limits may be updated.")
+    if "models" in managed_fields and data.models is None:
+        raise HTTPException(status_code=400, detail="Only fleet-managed key limits may be updated.")
+    if prisma_client is None:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    row: Final = await _writer_verification_token_table(prisma_client).find_unique(
+        where={"key_id": key_id}, include={"object_permission": True}
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Regional key not found.")
+    return LiteLLM_VerificationToken.model_validate(row, from_attributes=True)
+
+
 @router.post("/key/update", tags=["key management"], dependencies=[Depends(user_api_key_auth)])
 @management_endpoint_wrapper
 async def update_key_fn(
@@ -4601,6 +4719,8 @@ async def update_key_fn(
     Parameters:
     - key: Optional[str] - The key to update. Either key or key_alias must be provided.
     - key_alias: Optional[str] - User-friendly key alias. If key is omitted, also identifies the key to update (must match exactly one key, same as /key/delete's key_aliases)
+    - fleet_key_id: str | None - Proxy-admin-only regional ID selector for fleet limit updates.
+      Do not combine it with key or key_alias.
     - user_id: Optional[str] - User ID associated with key
     - team_id: Optional[str] - Team ID associated with key
     - agent_id: Optional[str] - The agent id associated with the key.
@@ -4686,6 +4806,7 @@ async def update_key_fn(
         user_api_key_cache,
     )
 
+    fleet_key_id: Final = data.fleet_key_id
     try:
         # Validate budget values are not negative and are finite numbers
         if data.max_budget is not None and (not math.isfinite(data.max_budget) or data.max_budget < 0):
@@ -4697,13 +4818,14 @@ async def update_key_fn(
         _validate_soft_budget_value(data.soft_budget)
 
         # get the row from db
-        existing_key_row: Final = await _get_and_validate_existing_key(
-            token=data.key,
-            prisma_client=prisma_client,
-            key_alias=data.key_alias,
+        existing_key_row: Final = (
+            await _get_and_validate_existing_key(token=data.key, prisma_client=prisma_client, key_alias=data.key_alias)
+            if fleet_key_id is None
+            else await _select_fleet_key(fleet_key_id, data, prisma_client, user_api_key_dict)
         )
         key: Final = _resolve_token_to_update(data=data, existing_key_row=existing_key_row)
-        data.key = key
+        if fleet_key_id is None:
+            data.key = key
 
         await _validate_update_key_data(
             data=data,
@@ -4786,6 +4908,34 @@ async def update_key_fn(
             )
         )
         changed_by: Final = user_api_key_dict.user_id or litellm_proxy_admin_name
+        if fleet_key_id is not None:
+            managed_values: Final = {
+                field: value for field, value in update_values.items() if field in FleetKeyLimits.model_fields
+            }
+            updated: Final = await _writer_verification_token_table(prisma_client).update_many(
+                where={"key_id": fleet_key_id, "token": key},
+                data=with_settings_updated_at(managed_values),
+            )
+            if updated != 1:
+                raise HTTPException(status_code=409, detail="Regional key changed during the update.")
+            await delete_cache_key_object(
+                hashed_token=key, user_api_key_cache=user_api_key_cache, proxy_logging_obj=proxy_logging_obj
+            )
+            track_audit_task(
+                asyncio.create_task(
+                    create_object_audit_log(
+                        object_id=key,
+                        action="updated",
+                        litellm_changed_by=litellm_changed_by,
+                        user_api_key_dict=user_api_key_dict,
+                        litellm_proxy_admin_name=litellm_proxy_admin_name,
+                        table_name=LitellmTableNames.KEY_TABLE_NAME,
+                        before_value=existing_key_row.model_dump_json(include=set(managed_values)),
+                        after_value=json.dumps(managed_values, default=str),
+                    )
+                )
+            )
+            return Response(status_code=204)
         response: Final = (
             await _update_key_row_with_soft_budget(
                 prisma_client=prisma_client,
@@ -4863,10 +5013,13 @@ async def update_key_fn(
 
         if response is None:
             raise ValueError("Failed to update key got response = None")
-
         return {"key": key, **response["data"]}
         # update based on remaining passed in values
     except Exception as e:
+        if fleet_key_id is not None:
+            if isinstance(e, (HTTPException, ProxyException)):
+                raise
+            raise HTTPException(status_code=500, detail="Regional key update failed.") from None
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.update_key_fn(): Exception occured - %s", e)
         if isinstance(e, ProxyException):
             raise
@@ -5016,13 +5169,12 @@ async def bulk_update_keys(
                     table_name="key",
                     query_type="find_unique",
                 )
-                if existing_key_row is not None:
-                    if has_attributes(existing_key_row, SupportsModelDump, "model_dump"):
-                        key_info = existing_key_row.model_dump()
-                    elif has_attributes(existing_key_row, SupportsDict, "dict"):
-                        key_info = existing_key_row.dict()
-                    if key_info:
-                        key_info.pop("token", None)
+                if has_attributes(existing_key_row, SupportsModelDump, "model_dump"):
+                    key_info = existing_key_row.model_dump()
+                elif has_attributes(existing_key_row, SupportsDict, "dict"):
+                    key_info = existing_key_row.dict()
+                if key_info:
+                    key_info.pop("token", None)
             except Exception:
                 pass
 

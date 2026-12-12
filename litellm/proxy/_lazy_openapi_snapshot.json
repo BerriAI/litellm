@@ -62706,6 +62706,38 @@
         "ImportSkillRequest": {
           "additionalProperties": false,
           "properties": {
+            "access_token": {
+              "anyOf": [
+                {
+                  "format": "password",
+                  "type": "string",
+                  "writeOnly": true
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional read-only access token used only for this import download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.",
+              "format": "password",
+              "title": "Access Token",
+              "writeOnly": true
+            },
+            "git_host": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "github",
+                    "gitlab"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Archive API for a host other than github.com or gitlab.com. Use 'github' for GitHub Enterprise or 'gitlab' for GitLab (default for custom hosts).",
+              "title": "Git Host"
+            },
             "metadata": {
               "anyOf": [
                 {
@@ -62748,7 +62780,7 @@
               "title": "Skill"
             },
             "url": {
-              "description": "Public skills.sh skill URL or GitHub repository URL",
+              "description": "HTTPS skills.sh skill URL, github.com or gitlab.com repository URL, or a self-hosted Git URL",
               "title": "Url",
               "type": "string"
             },
@@ -62937,6 +62969,82 @@
           "title": "PluginDownloadsResponse",
           "type": "object"
         },
+        "RefreshSkillRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "access_token": {
+              "anyOf": [
+                {
+                  "format": "password",
+                  "type": "string",
+                  "writeOnly": true
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional read-only access token used only for this refresh download. Sent as Bearer for GitHub or PRIVATE-TOKEN for GitLab, and never stored, logged, or returned.",
+              "format": "password",
+              "title": "Access Token",
+              "writeOnly": true
+            },
+            "expected_updated_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Published updated_at read by the caller. A stale value returns 409",
+              "title": "Expected Updated At"
+            },
+            "git_host": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "github",
+                    "gitlab"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional archive API override ('github' or 'gitlab') for self-hosted Git hosts, useful for legacy GitHub Enterprise imports that did not store git_host",
+              "title": "Git Host"
+            },
+            "ref": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional git commit, tag, or branch override for this refresh",
+              "title": "Ref"
+            },
+            "version": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Explicit higher SemVer, or omit/null for an automatic patch bump",
+              "title": "Version"
+            }
+          },
+          "title": "RefreshSkillRequest",
+          "type": "object"
+        },
         "SkillHubAgentSkill": {
           "properties": {
             "description": {
@@ -62946,6 +63054,16 @@
             "digest": {
               "title": "Digest",
               "type": "string"
+            },
+            "import_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SkillImportSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "name": {
               "title": "Name",
@@ -63525,6 +63643,16 @@
             "id": {
               "title": "Id",
               "type": "string"
+            },
+            "import_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SkillImportSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "keywords": {
               "anyOf": [
@@ -64302,6 +64430,67 @@
           "title": "SkillHubVersions",
           "type": "object"
         },
+        "SkillImportSource": {
+          "additionalProperties": false,
+          "properties": {
+            "git_host": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "github",
+                    "gitlab"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Archive API for a self-hosted Git host ('github' or 'gitlab'), if specified",
+              "title": "Git Host"
+            },
+            "path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Repository-relative skill directory, if specified",
+              "title": "Path"
+            },
+            "ref": {
+              "default": "HEAD",
+              "description": "Git commit, tag, or branch used to import this skill",
+              "title": "Ref",
+              "type": "string"
+            },
+            "skill": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Selected skill name in a multi-skill repository, if specified",
+              "title": "Skill"
+            },
+            "url": {
+              "description": "Original HTTPS repository or skills.sh URL used to import this skill",
+              "title": "Url",
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "title": "SkillImportSource",
+          "type": "object"
+        },
         "SkillScan": {
           "properties": {
             "archive_sha256": {
@@ -64731,7 +64920,7 @@
       },
       "/skill-hub/skills/import": {
         "post": {
-          "description": "Register a source reference, or import a public skills.sh/GitHub URL as a portable snapshot.",
+          "description": "Register a source reference, or import a GitHub, GitLab, skills.sh, or self-hosted Git URL as a cached copy.",
           "operationId": "import_skill_skill_hub_skills_import_post",
           "requestBody": {
             "content": {
@@ -65251,6 +65440,79 @@
             }
           ],
           "summary": "Publish Skill",
+          "tags": [
+            "skill_hub"
+          ]
+        }
+      },
+      "/skill-hub/skills/{name}/refresh": {
+        "post": {
+          "description": "Re-fetch a cached skill from its stored remote Git source and publish a new version when changed.",
+          "operationId": "refresh_skill_skill_hub_skills__name__refresh_post",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "name",
+              "required": true,
+              "schema": {
+                "title": "Name",
+                "type": "string"
+              }
+            }
+          ],
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/RefreshSkillRequest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Body"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/SkillHubSkill"
+                      },
+                      {
+                        "$ref": "#/components/schemas/SkillHubPendingSkill"
+                      }
+                    ],
+                    "title": "Response Refresh Skill Skill Hub Skills  Name  Refresh Post"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Refresh Skill",
           "tags": [
             "skill_hub"
           ]
