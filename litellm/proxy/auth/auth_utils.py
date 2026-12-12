@@ -35,7 +35,7 @@ from litellm.litellm_core_utils.url_utils import (
 from litellm.llms.azure.passthrough.transformation import azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.proxy._types import *
-from litellm.proxy.common_utils.http_parsing_utils import extract_nested_form_metadata
+from litellm.proxy.common_utils.http_parsing_utils import extract_nested_form_metadata, safe_get_request_parsed_body
 from litellm.router_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
@@ -773,7 +773,7 @@ def _reject_url_valued_fallback_target(value: str) -> None:
 
 
 def is_request_body_safe(
-    request_body: dict,
+    request_body: Mapping[str, object],
     general_settings: dict,
     llm_router: Router | None,
     model: str,
@@ -946,6 +946,19 @@ def _coerce_metadata_to_dict(value: object) -> dict[str, object] | None:
     return None
 
 
+def request_fields_for_body_check(request: Request, request_data: Mapping[str, object]) -> Mapping[str, object]:
+    """A user-defined pass-through forwards its query string verbatim to the admin-set target, so query-only
+    fields there are not client-side overrides. Without the parsed-body cache, provenance is unknown."""
+    if not request_dispatched_to_pass_through_endpoint(request):
+        return request_data
+    body: Final[Mapping[str, object] | None] = safe_get_request_parsed_body(request)
+    if body is None:
+        return request_data
+    return MappingProxyType(
+        {key: value for key, value in request_data.items() if key in body or key not in request.query_params}
+    )
+
+
 async def pre_db_read_auth_checks(
     request: Request,
     request_data: dict,
@@ -970,7 +983,7 @@ async def pre_db_read_auth_checks(
 
     # Check 2. Request body is safe
     is_request_body_safe(
-        request_body=request_data,
+        request_body=request_fields_for_body_check(request, request_data),
         general_settings=general_settings,
         llm_router=llm_router,
         model=request_data.get("model", ""),  # [TODO] use model passed in url as well (azure openai routes)
