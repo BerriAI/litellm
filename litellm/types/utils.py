@@ -5126,6 +5126,7 @@ TokenCountMessagesFormat: TypeAlias = Literal["openai", "anthropic"]
 @dataclass(frozen=True, slots=True)
 class FailureLoggedCost:
     cost: float
+    total_tokens: int = 0
 
 
 @dataclass(frozen=True, slots=True)

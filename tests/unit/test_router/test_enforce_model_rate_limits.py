@@ -23,6 +23,7 @@ from litellm.redis.stores.router_usage import CounterIncrement, CounterKind, Rou
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import (
     ModelRateLimitingCheck,
 )
+from litellm.types.utils import FailureLoggedCost
 from litellm.utils import get_utc_datetime
 from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, usage_store
 
@@ -77,6 +78,81 @@ def _tpm_increments(handle: FakeUsageHandle) -> tuple[tuple[object, object], ...
     """The (tokens, ttl) each success charged to test-id's gpt-4 tpm counter this minute or the next."""
     tpm_counters: Final = frozenset(_this_minute(RPM_DEPLOYMENT, "tpm", 0))
     return tuple((args[1], args[2]) for name, args in handle.calls if name == "increment" and args[0] in tpm_counters)
+
+
+_BILLED_FAILURE_KWARGS: Final = {
+    "litellm_params": {"metadata": {"model_group": "test-model", "deployment": "gpt-4"}},
+    "standard_logging_object": {
+        "status": "failure",
+        "model_group": "test-model",
+        "model_id": "test-id",
+        "total_tokens": 252,
+        "hidden_params": {"litellm_model_name": "gpt-4"},
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_billed_failure_counts_its_tokens_toward_the_deployment_limits(use_async: bool) -> None:
+    handle: Final = FakeUsageHandle(redis={})
+    check: Final = _check(usage_store(handle))
+
+    if use_async:
+        await check.async_log_failure_event(_BILLED_FAILURE_KWARGS, None, None, None)
+    else:
+        check.log_failure_event(_BILLED_FAILURE_KWARGS, None, None, None)
+
+    assert _tpm_increments(handle) == ((252, 60),)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "unrouted",
+    [
+        pytest.param({**_BILLED_FAILURE_KWARGS, "litellm_params": {"metadata": {}}}, id="no_deployment"),
+        pytest.param(
+            {
+                **_BILLED_FAILURE_KWARGS,
+                "standard_logging_object": {**_BILLED_FAILURE_KWARGS["standard_logging_object"], "model_id": None},
+            },
+            id="no_model_id",
+        ),
+    ],
+)
+async def test_a_billed_failure_that_never_reached_a_deployment_counts_nothing(
+    use_async: bool, unrouted: dict[str, object]
+) -> None:
+    handle: Final = FakeUsageHandle(redis={})
+    check: Final = _check(usage_store(handle))
+
+    if use_async:
+        await check.async_log_failure_event(unrouted, None, None, None)
+    else:
+        check.log_failure_event(unrouted, None, None, None)
+
+    assert [name for name, _ in handle.calls if name == "increment"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_retried_success_counts_only_the_tokens_its_failed_attempt_did_not_already_count(
+    use_async: bool,
+) -> None:
+    handle: Final = FakeUsageHandle(redis={})
+    check: Final = _check(usage_store(handle))
+    retried: Final = {
+        **_SUCCESS_KWARGS,
+        "failure_logged_cost_billed_on_success": FailureLoggedCost(0.5, total_tokens=20),
+    }
+
+    if use_async:
+        await check.async_log_success_event(retried, None, None, None)
+    else:
+        check.log_success_event(retried, None, None, None)
+
+    assert _tpm_increments(handle) == ((30, 60),)
 
 
 class TestModelRateLimitingCheck:

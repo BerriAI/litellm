@@ -1,11 +1,15 @@
 import asyncio, copy, importlib, os, time
 from datetime import datetime
+from typing import Final
 
+import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.router_strategy.lowest_cost import LowestCostLoggingHandler
+from litellm.types.router import RouterErrors
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
@@ -168,6 +172,68 @@ async def test_async_log_success_event_counts_a_response_with_no_completion_toke
     )
 
     assert _recorded_minute_counters(cache) == {"tpm": 12, "rpm": 1}
+
+
+PRICIER_DEPLOYMENT_ID: Final = "pricier"
+
+
+def _priced_deployment(deployment_id: str, cost_per_token: float, limit: dict[str, int]) -> dict[str, object]:
+    return {
+        "model_name": "gpt-5.5-pool",
+        "litellm_params": {
+            "model": f"azure/{deployment_id}",
+            "input_cost_per_token": cost_per_token,
+            "output_cost_per_token": cost_per_token,
+            **limit,
+        },
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _failure(total_tokens: int) -> dict[str, object]:
+    from tests.unit.create_mock_standard_logging_payload import create_standard_logging_payload
+    return {
+        "litellm_params": {"metadata": {"model_group": "gpt-5.5-pool", "deployment": f"azure/{DEPLOYMENT_ID}"}},
+        "standard_logging_object": {
+            **create_standard_logging_payload(),
+            "status": "failure",
+            "model_group": "gpt-5.5-pool",
+            "model_id": DEPLOYMENT_ID,
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+@pytest.mark.usefixtures("start_of_a_minute")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("limit", "billed_tokens", "picked"),
+    [
+        pytest.param({"tpm": 150}, 149, PRICIER_DEPLOYMENT_ID, id="billed_tokens_use_up_the_tpm"),
+        pytest.param({"rpm": 1}, 1, PRICIER_DEPLOYMENT_ID, id="billed_request_uses_up_the_rpm"),
+        pytest.param({"rpm": 1}, 0, DEPLOYMENT_ID, id="unbilled_failure_counts_nothing"),
+    ],
+)
+async def test_cost_based_routing_counts_a_billed_failure_toward_the_deployment_limits(
+    use_async: bool, limit: dict[str, int], billed_tokens: int, picked: str
+) -> None:
+    handler: Final = LowestCostLoggingHandler(router_cache=DualCache())
+
+    if use_async:
+        await handler.async_log_failure_event(_failure(billed_tokens), None, None, None)
+    else:
+        handler.log_failure_event(_failure(billed_tokens), None, None, None)
+
+    chosen: Final = await handler.async_get_available_deployments(
+        model_group="gpt-5.5-pool",
+        healthy_deployments=[
+            _priced_deployment(DEPLOYMENT_ID, 0.000001, limit),
+            _priced_deployment(PRICIER_DEPLOYMENT_ID, 0.00001, {}),
+        ],
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert chosen["model_info"]["id"] == picked
 
 
 @pytest.fixture()
@@ -467,3 +533,55 @@ async def test_cost_based_routing_prices_an_azure_deployment_through_its_base_mo
         "a cost-map priced Azure deployment must beat a $2 per token deployment, "
         "it loses only when it is scored at the $10 unmapped default"
     )
+
+
+def _gemini_image_deployment(name: str, tpm: int | None) -> dict[str, object]:
+    return {
+        "model_name": name,
+        "litellm_params": {
+            "model": "gemini/gemini-3.1-flash-image",
+            "api_key": "test-key",
+            "api_base": f"https://{name}.invalid/v1",
+            **({} if tpm is None else {"tpm": tpm}),
+        },
+        "model_info": {"id": name},
+    }
+
+
+@pytest.mark.usefixtures("start_of_a_minute")
+@pytest.mark.asyncio
+async def test_cost_based_routing_counts_an_image_refusal_from_a_fallback_after_an_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = litellm.Router(
+        model_list=[_gemini_image_deployment("outage", None), _gemini_image_deployment("image", 1000)],
+        fallbacks=[{"outage": ["image"]}],
+        routing_strategy="cost-based-routing",
+        num_retries=0,
+    )
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="aimage_generation",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="outage",
+        prompt="a single small red dot",
+        litellm_call_id="cost-image-refusal-from-a-fallback",
+    )
+    refusal: Final = {"finishReason": "IMAGE_PROHIBITED_CONTENT", "content": {"role": "model"}}
+    billed: Final = {"promptTokenCount": 777, "candidatesTokenCount": 333, "totalTokenCount": 1110}
+
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post(url__startswith="https://outage.invalid").mock(
+            return_value=httpx.Response(500, json={"error": {"code": 500, "message": "scripted outage"}})
+        )
+        refusing: Final = upstream.post(url__startswith="https://image.invalid").mock(
+            return_value=httpx.Response(200, json={"candidates": [refusal], "usageMetadata": billed})
+        )
+        with pytest.raises(litellm.ContentPolicyViolationError):
+            await router.aimage_generation(**request, litellm_logging_obj=logging_obj)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        with pytest.raises(ValueError, match=RouterErrors.no_deployments_available.value):
+            await router.aimage_generation(model="image", prompt="a single small red dot")
+
+    assert refusing.call_count == 1

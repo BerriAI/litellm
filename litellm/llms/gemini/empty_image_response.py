@@ -1,24 +1,21 @@
 from collections.abc import Mapping
-from dataclasses import dataclass
 from functools import partial
 from typing import Final
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from litellm.constants import IMAGE_CALL_TYPES
 from litellm.exceptions import (
     ContentPolicyViolationError,
     UnprocessableEntityError,
     error_response_without_credentials,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason
-from litellm.types.utils import ImageResponse, Usage
+from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.types.utils import ImageResponse
 
 _REASONS_WITHOUT_A_POLICY_VERDICT: Final = frozenset({"NO_IMAGE", "IMAGE_OTHER", "OTHER", "LANGUAGE"})
 _REFUSALS_GOOGLE_DOES_NOT_CHARGE: Final = frozenset({"IMAGE_RECITATION"})
 _ERROR_DOCS_URL: Final = "https://docs.litellm.ai/docs"
-_ATTEMPT_USAGES: Final = TypeAdapter(tuple[tuple[Usage, float], ...])
 
 
 class UnservedImageError(UnprocessableEntityError):
@@ -61,37 +58,6 @@ class ImageRefusalError(ContentPolicyViolationError):
 
 def is_answer_without_an_image(exception: object) -> bool:
     return isinstance(exception, (ImageRefusalError, UnservedImageError))
-
-
-@dataclass(frozen=True, slots=True)
-class BilledDeploymentTokens:
-    deployment_id: str
-    deployment_name: str
-    tokens: int
-
-
-def billed_deployment_tokens(kwargs: Mapping[str, object]) -> BilledDeploymentTokens | None:
-    if not is_answer_without_an_image(kwargs.get("exception")):
-        return None
-    logged: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
-    params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
-    routed: Final = ((as_str_mapping(params.get(c)) or {}).get("deployment") for c in ("litellm_metadata", "metadata"))
-    deployment_name: Final = next((name for name in routed if isinstance(name, str)), None)
-    deployment_id: Final = logged.get("model_id")
-    tokens: Final = logged.get("total_tokens")
-    if not isinstance(tokens, int) or tokens <= 0:
-        return None
-    if deployment_name is None or not isinstance(deployment_id, (str, int)):
-        return None
-    return BilledDeploymentTokens(str(deployment_id), deployment_name, tokens)
-
-
-def tokens_of_image_answers_billed_on_failure(kwargs: object) -> int:
-    fields: Final = as_str_mapping(kwargs) or {}
-    if fields.get("call_type") not in IMAGE_CALL_TYPES:
-        return 0
-    carried: Final = _ATTEMPT_USAGES.validate_python(fields.get("failed_attempts_billed_on_success", ()))
-    return sum(usage.total_tokens for usage, _ in carried)
 
 
 class _Candidate(BaseModel):
