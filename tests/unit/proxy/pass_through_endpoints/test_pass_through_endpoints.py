@@ -2081,19 +2081,25 @@ async def test_pass_through_request_strips_client_guardrail_information(allow_cl
 
 
 @pytest.mark.asyncio
-async def test_pass_through_request_refused_before_its_upstream_logs_under_the_call_id_it_answers() -> None:
+@pytest.mark.parametrize(
+    "target",
+    ["http://test.com", "http://test.com:not-a-port"],
+    ids=["refused_by_a_pre_call_hook", "failed_before_its_logging_object"],
+)
+async def test_pass_through_request_refused_before_its_upstream_logs_under_the_call_id_it_answers(target: str) -> None:
     mock_request: Final = MagicMock(spec=Request)
     mock_request.method = "POST"
     mock_request.headers = Headers({})
     mock_request.query_params = QueryParams({})
+    failure_hook: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache()).post_call_failure_hook
 
     with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
         mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=RuntimeError("refused by a pre-call hook"))
-        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.post_call_failure_hook = AsyncMock(wraps=failure_hook)
         with pytest.raises(ProxyException) as refused:
             await pass_through_request(
                 request=mock_request,
-                target="http://test.com",
+                target=target,
                 custom_headers={},
                 user_api_key_dict=UserAPIKeyAuth(),
                 custom_body={"model": "gpt-5.4-mini"},
