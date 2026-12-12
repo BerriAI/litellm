@@ -56,8 +56,12 @@ def normalize_json_schema_types(
         normalized_schema: Final[dict[str, object]] = {}
 
         for key, value in schema.items():
-            if key == "type" and isinstance(value, str) and value in type_mapping:
-                normalized_schema[key] = type_mapping[value]
+            if key == "type" and isinstance(value, str):
+                normalized_schema[key] = type_mapping.get(value.upper(), value)
+            elif key == "type" and isinstance(value, list):
+                normalized_schema[key] = [
+                    type_mapping.get(item.upper(), item) if isinstance(item, str) else item for item in value
+                ]
             elif key == "properties" and isinstance(value, dict):
                 # Recursively normalize properties
                 normalized_schema[key] = {
