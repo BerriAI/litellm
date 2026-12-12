@@ -535,6 +535,28 @@ def _first_priced_realtime_token_costs(
     )
 
 
+def _without_included_transcript_tokens(results: OpenAIRealtimeStreamList, usage: Usage) -> Usage:
+    details: Final = usage.completion_tokens_details
+    if details is None:
+        return usage
+    turn_usages: Final = RealtimeAPITokenUsageProcessor.collect_usage_from_realtime_stream_results(results)
+    turn_details: Final = (turn.completion_tokens_details for turn in turn_usages)
+    included: Final = sum(
+        detail.text_tokens or 0 for detail in turn_details if detail is not None and (detail.audio_tokens or 0) > 0
+    )
+    return usage.model_copy(
+        update={
+            "completion_tokens": max(0, usage.completion_tokens - included),
+            "total_tokens": max(0, usage.total_tokens - included),
+            "completion_tokens_details": details.model_copy(
+                update={
+                    "text_tokens": max(0, details.text_tokens - included) if details.text_tokens is not None else None
+                }
+            ),
+        }
+    )
+
+
 def handle_realtime_stream_cost_calculation(
     results: OpenAIRealtimeStreamList,
     combined_usage_object: Usage,
@@ -576,10 +598,22 @@ def handle_realtime_stream_cost_calculation(
         received_model,
         litellm_model_name,
     )
+    catalog_info: Final = _cost_map_model_info(
+        base_pricing_model or received_model or litellm_model_name, custom_llm_provider
+    )
+    include_transcript: Final = (token_model_info or {}).get("realtime_audio_output_includes_transcript")
+    billable_usage: Final = (
+        _without_included_transcript_tokens(results, combined_usage_object)
+        if include_transcript is True
+        or (
+            include_transcript is None and (catalog_info or {}).get("realtime_audio_output_includes_transcript") is True
+        )
+        else combined_usage_object
+    )
     input_cost_per_token, output_cost_per_token = (
         generic_cost_per_token(
             model=litellm_model_name,
-            usage=combined_usage_object,
+            usage=billable_usage,
             custom_llm_provider=custom_llm_provider,
             data_residency=data_residency,
             model_info=token_model_info,
@@ -587,7 +621,7 @@ def handle_realtime_stream_cost_calculation(
         if token_model_info is not None
         else _first_priced_realtime_token_costs(
             potential_model_names=potential_model_names,
-            combined_usage_object=combined_usage_object,
+            combined_usage_object=billable_usage,
             custom_llm_provider=custom_llm_provider,
             data_residency=data_residency,
         )

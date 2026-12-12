@@ -13317,6 +13317,50 @@ def test_non_xai_realtime_ignores_metered_usage(_local_model_cost_map: None) -> 
     assert cost_with_metered == pytest.approx(cost_without_metered)
 
 
+def test_realtime_audio_rate_covers_only_the_transcript_from_audio_turns(_local_model_cost_map: None) -> None:
+    model: Final = "dashscope/voice-with-included-transcript"
+    litellm.register_model(
+        {
+            model: {
+                "mode": "realtime",
+                "litellm_provider": "dashscope",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.01,
+                "output_cost_per_audio_token": 0.05,
+                "realtime_audio_output_includes_transcript": True,
+            },
+        }
+    )
+    results: Final = _live_session_results(
+        {
+            "type": "response.done",
+            "response": {
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 11,
+                    "output_tokens_details": {"text_tokens": 4, "audio_tokens": 7},
+                }
+            },
+        },
+        {
+            "type": "response.done",
+            "response": {
+                "usage": {
+                    "input_tokens": 12,
+                    "output_tokens": 5,
+                    "output_tokens_details": {"text_tokens": 5},
+                }
+            },
+        },
+    )
+    usage: Final = RealtimeAPITokenUsageProcessor.collect_and_combine_usage_from_realtime_stream_results(results)
+    cost: Final = handle_realtime_stream_cost_calculation(
+        results=results, combined_usage_object=usage, custom_llm_provider="dashscope", litellm_model_name=model
+    )
+    assert cost == pytest.approx(22 * 0.001 + 7 * 0.05 + 5 * 0.01)
+    assert usage.completion_tokens == 16
+
+
 def test_live_session_uses_wall_clock_duration_when_greater_than_reported(_local_model_cost_map: None) -> None:
     start_time: Final = datetime.datetime(2025, 1, 1)
     results: Final = _live_session_results(
