@@ -2618,7 +2618,8 @@ class _Calls:
     or its sideband leaves.
 
     Every call `runs` one model, which it names in the `session.updated` it answers a `session.update` with, as
-    OpenAI does, and it refuses a session type on a translation call. A call that runs None refuses the update.
+    OpenAI does, and it refuses a session type on a translation call with an error carrying the update's
+    `event_id`. A call that runs None refuses the update.
     """
 
     def __init__(self, answers: tuple[tuple[str, ...], ...], runs: str | None = "gpt-realtime") -> None:
@@ -2663,11 +2664,14 @@ class _Calls:
         event: Final = as_str_mapping(json_loaded(frame)) or {}
         session: Final = as_str_mapping(event.get("session"))
         if event.get("type") == "session.update" and session is not None:
-            await client.send_text(json.dumps(self._updated(call, session)))
+            await client.send_text(json.dumps(self._updated(call, session, event.get("event_id"))))
 
-    def _updated(self, call: MeteredCall, session: Mapping[str, object]) -> Mapping[str, object]:
+    def _updated(self, call: MeteredCall, session: Mapping[str, object], event_id: object) -> Mapping[str, object]:
         if self._runs is None or (call.is_translation and "type" in session):
-            return {"type": "error", "error": {"type": "invalid_request_error", "code": "unknown_parameter"}}
+            return {
+                "type": "error",
+                "error": {"type": "invalid_request_error", "code": "unknown_parameter", "event_id": event_id},
+            }
         return {"type": "session.updated", "session": {**session, "model": self._runs}}
 
     async def _stalled(self, call: MeteredCall) -> None:
@@ -2870,6 +2874,86 @@ async def test_an_attach_with_a_model_whose_deployment_runs_no_realtime_calls_an
     assert (response.status_code, response.json()["error"]["param"]) == (400, "model"), response.text
     assert "transcribe-group runs neither" in response.json()["error"]["message"]
     assert calls.opened == []
+
+
+def _attach_proxy_with(
+    monkeypatch: pytest.MonkeyPatch, app: FastAPI, model: str, model_info: Mapping[str, object] | None = None
+) -> None:
+    from litellm.proxy import proxy_server
+
+    deployment: Final = {
+        "model_name": "pinned-group",
+        "litellm_params": {"model": f"openai/{model}", "api_key": "<API_KEY>"},
+        "model_info": {"id": "deployment-p", **(model_info or {})},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[deployment]))
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["pinned-group"]),
+    )
+
+
+def _priced_realtime_model(input_cost_per_token: float) -> Mapping[str, object]:
+    return {
+        "litellm_provider": "openai",
+        "mode": "realtime",
+        "input_cost_per_token": input_cost_per_token,
+        "output_cost_per_token": 2e-05,
+    }
+
+
+@pytest.mark.parametrize(
+    ("call_model", "call_input_cost", "expected_status"),
+    [
+        ("gpt-realtime-attachqa", 4e-06, 200),
+        ("gpt-realtime-attachqa", 5e-06, 400),
+        ("gpt-realtime-otherqa", 4e-06, 400),
+    ],
+    ids=["alias-priced-the-same", "alias-priced-differently", "another-model-priced-the-same"],
+)
+async def test_an_attach_pinned_to_a_dated_snapshot_meters_a_call_created_with_its_alias_only_when_priced_the_same(
+    attach_proxy: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    call_model: str,
+    call_input_cost: float,
+    expected_status: int,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "gpt-realtime-attachqa-2030-01-01", _priced_realtime_model(4e-06))
+    monkeypatch.setitem(litellm.model_cost, call_model, _priced_realtime_model(call_input_cost))
+    _attach_proxy_with(monkeypatch, attach_proxy, "gpt-realtime-attachqa-2030-01-01")
+    async with _running_calls(runs=call_model) as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls), body={"model": "pinned-group"})
+
+    assert response.status_code == expected_status, response.text
+    assert calls.left == ([] if expected_status == 200 else ["rtc_abc"])
+
+
+async def test_an_attach_with_a_model_whose_deployment_runs_transcription_calls_answers_400_without_joining(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _attach_proxy_with(
+        monkeypatch,
+        attach_proxy,
+        "gpt-realtime-attachqa-transcribe",
+        {"mode": "audio_transcription", "supported_endpoints": ["/v1/realtime", "/v1/realtime/transcription_sessions"]},
+    )
+    async with _running_calls() as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls), body={"model": "pinned-group"})
+
+    assert (response.status_code, response.json()["error"]["param"]) == (400, "model"), response.text
+    assert "pinned-group runs transcription calls" in response.json()["error"]["message"]
+    assert calls.opened == []
+
+
+async def test_an_attach_the_proxy_turned_away_for_the_key_says_why(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _running_calls(_NOT_ADMITTED) as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls))
+
+    assert response.status_code == 429, response.text
+    assert response.json()["error"]["message"].endswith(": Rate limit exceeded")
 
 
 async def test_an_attach_with_a_model_the_cost_map_does_not_list_meters_the_call_as_a_realtime_voice_call(

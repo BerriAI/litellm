@@ -18,6 +18,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
 from litellm.litellm_core_utils.realtime_errors import refused_handshake_status
 
@@ -34,6 +35,7 @@ SIDEBAND_CLAIM_JOINING_POLL_SECONDS: Final = 0.5
 SIDEBAND_CLAIM_JOINING_WAIT_SECONDS: Final = 30.0
 _SIDEBAND_CLAIM_KEY_PREFIX: Final = "realtime_call_sideband:"
 _SIDEBAND_CLAIMS_TARGET: Final = "realtime_call_claims"
+_MODEL_QUESTION_EVENT_ID: Final = "litellm_sideband_model_question"
 
 _SIDEBAND_TASKS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds each task until it finishes
 _SIDEBAND_SUPERVISORS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds each task until it finishes
@@ -65,10 +67,13 @@ def webrtc_calls_are_metered(general_settings: Mapping[str, object]) -> bool:
 SESSION_NOT_ADMITTED_CODE: Final = "session_not_admitted"
 
 
-def _says_proxy_refused(data: str) -> bool:
-    """Whether the frame is the route's notice that the proxy turned the session away before asking the provider."""
+def _proxy_refusal(data: str) -> str | None:
+    """Why the proxy turned the session away before asking the provider, when the frame is the route's notice of it."""
     error: Final = as_str_mapping(_event(data).get("error"))
-    return error is not None and error.get("code") == SESSION_NOT_ADMITTED_CODE
+    if error is None or error.get("code") != SESSION_NOT_ADMITTED_CODE:
+        return None
+    message: Final = error.get("message")
+    return message if isinstance(message, str) else ""
 
 
 def _is_session_event(data: str) -> bool:
@@ -97,7 +102,8 @@ class SidebandClientWebSocket:
         self._joined: Final[list[bool]] = []  # mutable-ok: written once, when the first frame or the close arrives
         self._ended: Final = asyncio.Event()
         self._gone: Final = asyncio.Event()
-        self._refused_by_proxy: Final = asyncio.Event()
+        self._proxy_refusals: Final[list[str]] = []  # mutable-ok: written when the proxy turns the session away
+        self._unmetered_reasons: Final[list[Exception]] = []  # mutable-ok: written once, when the sideband leaves
         self._billed: Final[list[float]] = []  # mutable-ok: written once, when the session reports what it billed
 
     @property
@@ -108,7 +114,20 @@ class SidebandClientWebSocket:
     @property
     def refused_by_proxy(self) -> bool:
         """Whether the proxy turned this session away itself, as it does for a key at its rate limit or over budget."""
-        return self._refused_by_proxy.is_set()
+        return bool(self._proxy_refusals)
+
+    @property
+    def proxy_refusal(self) -> str | None:
+        """Why the proxy turned this session away, as it told the session."""
+        return self._proxy_refusals[0] if self._proxy_refusals and self._proxy_refusals[0] else None
+
+    @property
+    def unmetered_reason(self) -> Exception | None:
+        """Why the sideband left the call without metering it, so its session logs a refusal instead of a call."""
+        return self._unmetered_reasons[0] if self._unmetered_reasons else None
+
+    def leave_unmetered(self, reason: Exception) -> None:
+        self._unmetered_reasons.append(reason)
 
     @property
     def refused(self) -> bool:
@@ -169,8 +188,9 @@ class SidebandClientWebSocket:
             self._ended.set()
         if _says_call_is_gone(data):
             self._gone.set()
-        if _says_proxy_refused(data):
-            self._refused_by_proxy.set()
+        refusal: Final = _proxy_refusal(data)
+        if refusal is not None:
+            self._proxy_refusals.append(refusal)
         self.settle(_is_session_event(data))
         self._note_answer(data)
 
@@ -181,7 +201,7 @@ class SidebandClientWebSocket:
             case {"type": "session.updated", "session": {"model": str() as model}}:
                 self._models.append(model)
                 self._answered.set()
-            case {"type": "error"} if self._asked.is_set():
+            case {"type": "error", "error": {"event_id": str() as event_id}} if event_id == _MODEL_QUESTION_EVENT_ID:
                 self._question_refused.set()
                 self._answered.set()
             case _:
@@ -220,7 +240,7 @@ class SidebandCallGone:
 
 @dataclass(frozen=True, slots=True)
 class SidebandRefusedByProxy:
-    pass
+    reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,19 +271,28 @@ SidebandJoin: TypeAlias = (
 )
 
 
+def _no_other_name(_model: str) -> bool:
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class ExpectedCallModel:
-    """The model a call has to run for its sideband to meter it."""
+    """The model a call has to run for its sideband to meter it, which `also_named` says another name is."""
 
     name: str
     is_translation: bool
+    also_named: Callable[[str], bool] = _no_other_name
+
+    def runs(self, model: str | None) -> bool:
+        return model is not None and (model == self.name or self.also_named(model))
 
     @property
     def question(self) -> str:
         """A `session.update` that changes nothing, which the call answers with a `session.updated` naming its
-        model. A translation session refuses a session type."""
+        model. A translation session refuses a session type, and the error it answers with carries the
+        question's `event_id`, which tells it from the errors of the call's own events."""
         session: Final[Mapping[str, str]] = {} if self.is_translation else {"type": "realtime"}
-        return json.dumps({"type": "session.update", "session": session})
+        return json.dumps({"type": "session.update", "event_id": _MODEL_QUESTION_EVENT_ID, "session": session})
 
 
 CallSidebandStart: TypeAlias = SidebandJoin | SidebandAlreadyAttached | SidebandClaimsUnreachable
@@ -621,7 +650,7 @@ def _not_joined(client: SidebandClientWebSocket) -> SidebandCallGone | SidebandR
     if client.call_gone:
         return SidebandCallGone()
     if client.refused_by_proxy:
-        return SidebandRefusedByProxy()
+        return SidebandRefusedByProxy(reason=client.proxy_refusal)
     return SidebandNotJoined()
 
 
@@ -648,6 +677,12 @@ async def _left(joined: _JoinedSession, wind_down: float) -> None:
     finished, _ = await asyncio.wait({joined.task}, timeout=wind_down)
     if not finished:
         _ = joined.task.cancel()
+
+
+_UNMETERED_CALL_REASON: Final = (
+    "The proxy left this call without metering it, since the call runs another model or session type than the "
+    "deployment it was attached with"
+)
 
 
 async def join_sideband(
@@ -684,7 +719,10 @@ async def join_sideband(
         except asyncio.CancelledError:
             await _stopped(joined.task, wind_down)
             raise
-        if model != expected_model.name:
+        if not expected_model.runs(model):
+            joined.client.leave_unmetered(
+                BadRequestError(_UNMETERED_CALL_REASON, model=expected_model.name, llm_provider=None)
+            )
             await _left(joined, wind_down)
             return SidebandRunsOtherKind() if joined.client.question_refused else SidebandRunsOtherModel(model=model)
     stopped: Final = asyncio.Event()

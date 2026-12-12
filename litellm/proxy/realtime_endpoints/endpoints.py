@@ -78,6 +78,7 @@ from litellm.types.realtime import (
 
 if TYPE_CHECKING:
     from litellm.router import Router
+    from litellm.types.utils import ModelInfo
 
 router: Final = APIRouter()
 
@@ -487,16 +488,49 @@ _TRANSLATIONS_ENDPOINT: Final = "/v1/realtime/translations"
 _REALTIME_CALL_ENDPOINTS: Final = frozenset({"/v1/realtime", _TRANSLATIONS_ENDPOINT})
 
 
-def _supported_endpoints(llm_router: "Router | None", deployment: Mapping[str, object] | None) -> frozenset[str] | None:
-    """The endpoints the deployment's model info lists, or None when it lists none."""
+def _deployment_model_info(llm_router: "Router | None", deployment: Mapping[str, object] | None) -> "ModelInfo | None":
     deployment_id: Final = _deployment_id(deployment)
     litellm_params: Final = None if deployment is None else as_str_mapping(deployment.get("litellm_params"))
     backend_model: Final = None if litellm_params is None else litellm_params.get("model")
     if llm_router is None or deployment_id is None or not isinstance(backend_model, str):
         return None
-    model_info: Final = llm_router.registry().deployment_model_info(deployment_id, backend_model, cached=True)
+    return llm_router.registry().deployment_model_info(deployment_id, backend_model, cached=True)
+
+
+def _supported_endpoints(model_info: "ModelInfo | None") -> frozenset[str] | None:
+    """The endpoints the deployment's model info lists, or None when it lists none."""
     endpoints: Final = None if model_info is None else model_info.get("supported_endpoints")
     return None if endpoints is None else frozenset(endpoints)
+
+
+_DATED_SNAPSHOT: Final = re.compile(r"(?P<alias>.+)-\d{4}-\d{2}-\d{2}")
+
+
+def _alias(model: str) -> str:
+    snapshot: Final = _DATED_SNAPSHOT.fullmatch(model)
+    return model if snapshot is None else snapshot["alias"]
+
+
+def _cost_map_prices(model: str) -> Mapping[str, object] | None:
+    try:
+        model_info: Final = litellm.get_model_info(model, custom_llm_provider="openai")
+    except Exception:  # noqa: BLE001  # get_model_info raises for a model the cost map does not list
+        return None
+    return {key: value for key, value in model_info.items() if "cost" in key}
+
+
+def _same_model_by_another_name(
+    backend_model: str, prices: Callable[[str], Mapping[str, object] | None] = _cost_map_prices
+) -> Callable[[str], bool]:
+    """Tells whether a name a call reports is the alias or a dated snapshot of `backend_model`, priced the same."""
+
+    def same(model: str) -> bool:
+        if model != _alias(backend_model) and _alias(model) != backend_model:
+            return False
+        backend_prices: Final = prices(backend_model)
+        return backend_prices is not None and prices(model) == backend_prices
+
+    return same
 
 
 @dataclass(frozen=True, slots=True)
@@ -593,7 +627,11 @@ async def _start_realtime_billing_sideband(
                 headers=headers,
                 expected_model=None
                 if backend_model is None
-                else ExpectedCallModel(name=backend_model, is_translation=is_translation),
+                else ExpectedCallModel(
+                    name=backend_model,
+                    is_translation=is_translation,
+                    also_named=_same_model_by_another_name(backend_model),
+                ),
             )
     except asyncio.CancelledError:
         await sidebands.claims.release(claim)
@@ -1046,6 +1084,15 @@ def _other_model_refusal(call_model: str | None, model: str) -> ProxyException:
     )
 
 
+def _proxy_refusal_message(reason: str | None) -> str:
+    if reason is None:
+        return (
+            "The proxy turned away metering this call for the key, as it does for a key at its rate limit or over "
+            "budget"
+        )
+    return f"The proxy turned away metering this call for the key: {reason}"
+
+
 def _attached(started: CallSidebandStart, call_id: str, model: str) -> RealtimeCallAttachResponse:
     match started:
         case SidebandJoined():
@@ -1059,12 +1106,8 @@ def _attached(started: CallSidebandStart, call_id: str, model: str) -> RealtimeC
                 "rejects the API key of the model's deployment",
                 "call_id",
             )
-        case SidebandRefusedByProxy():
-            raise _attach_refusal(
-                http_status.HTTP_429_TOO_MANY_REQUESTS,
-                "The proxy turned away metering this call for the key, as it does for a key at its rate limit "
-                "or over budget",
-            )
+        case SidebandRefusedByProxy(reason=reason):
+            raise _attach_refusal(http_status.HTTP_429_TOO_MANY_REQUESTS, _proxy_refusal_message(reason))
         case SidebandNotJoined():
             raise _attach_refusal(http_status.HTTP_502_BAD_GATEWAY, "The proxy could not join this call to meter it")
         case SidebandRunsOtherModel(model=call_model):
@@ -1073,7 +1116,9 @@ def _attached(started: CallSidebandStart, call_id: str, model: str) -> RealtimeC
             raise _attach_refusal(
                 http_status.HTTP_400_BAD_REQUEST,
                 f"This call runs another session type than the deployment of {model}, such as a translation call "
-                "for a realtime voice model, so attach it with a model whose deployment runs the call's model",
+                "for a realtime voice model, so attach it with a model whose deployment runs the call's model. A "
+                "translation model the cost map does not list needs /v1/realtime/translations in its deployment's "
+                "model_info.supported_endpoints",
                 "model",
             )
         case SidebandClaimsUnreachable():
@@ -1147,11 +1192,19 @@ async def attach_realtime_call(
         raise _attach_refusal(
             http_status.HTTP_502_BAD_GATEWAY, "The proxy found no deployment of this model to join the call with"
         )
-    endpoints: Final = _supported_endpoints(llm_router, deployment)
+    model_info: Final = _deployment_model_info(llm_router, deployment)
+    endpoints: Final = _supported_endpoints(model_info)
     if endpoints is not None and endpoints.isdisjoint(_REALTIME_CALL_ENDPOINTS):
         raise _attach_refusal(
             http_status.HTTP_400_BAD_REQUEST,
             f"Attach meters realtime voice and translation calls, and the deployment of {attach.model} runs neither",
+            "model",
+        )
+    if model_info is not None and model_info.get("mode") == "audio_transcription":
+        raise _attach_refusal(
+            http_status.HTTP_400_BAD_REQUEST,
+            f"Attach meters realtime voice and translation calls, and the deployment of {attach.model} runs "
+            "transcription calls",
             "model",
         )
     started: Final = await _start_realtime_billing_sideband(

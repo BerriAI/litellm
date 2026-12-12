@@ -1,11 +1,13 @@
 import asyncio
 import contextlib
 import json
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from typing import Final
 
 import pytest
 from starlette.websockets import WebSocketDisconnect
+
+from litellm.exceptions import BadRequestError
 
 from litellm.proxy.realtime_endpoints.sideband import (
     ExpectedCallModel,
@@ -20,7 +22,9 @@ from litellm.proxy.realtime_endpoints.sideband import (
     SidebandJoined,
     SidebandNotJoined,
     SidebandRefusedByProxy,
+    SidebandRunsOtherKind,
     SidebandRunsOtherModel,
+    SidebandSession,
     join_sideband,
     realtime_call_id,
 )
@@ -80,7 +84,7 @@ _NEVER: Final = 3600.0
         (
             '{"type":"error","error":{"message":"Rate limit exceeded","code":"session_not_admitted"}}',
             False,
-            SidebandRefusedByProxy(),
+            SidebandRefusedByProxy(reason="Rate limit exceeded"),
         ),
     ],
     ids=[
@@ -154,8 +158,110 @@ async def test_a_sideband_leaves_a_call_that_does_not_name_its_model_in_time() -
     )
 
     assert joined == SidebandRunsOtherModel(model=None)
-    assert [json.loads(question) for question in asked] == [{"type": "session.update", "session": {"type": "realtime"}}]
+    assert [json.loads(question) for question in asked] == [
+        {"type": "session.update", "event_id": "litellm_sideband_model_question", "session": {"type": "realtime"}}
+    ]
     await asyncio.wait_for(left.wait(), 1)
+
+
+_UPDATED_TO_GPT_REALTIME: Final = {"type": "session.updated", "session": {"model": "gpt-realtime"}}
+_ERROR_OF_THE_CALLS_OWN_EVENT: Final = {
+    "type": "error",
+    "error": {"type": "invalid_request_error", "code": "response_cancel_not_active", "event_id": None},
+}
+_ERROR_OF_AN_EVENT_THE_APP_NAMED: Final = {
+    "type": "error",
+    "error": {"type": "invalid_request_error", "code": "response_cancel_not_active", "event_id": "app_cancel_1"},
+}
+
+
+def _call_answering(
+    clients: list[SidebandClientWebSocket], *answers: Mapping[str, object], refuses_the_question: bool = False
+) -> SidebandSession:
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        clients.append(client)
+        question: Final = json.loads(await client.receive_text())
+        for answer in answers:
+            await client.send_text(json.dumps(answer))
+        if refuses_the_question:
+            await client.send_text(json.dumps({"type": "error", "error": {"event_id": question["event_id"]}}))
+        await client.send_text(json.dumps({"type": "session.closed"}))
+
+    return _session
+
+
+@contextlib.asynccontextmanager
+async def _sideband_tasks_finished() -> AsyncIterator[None]:
+    tasks_before: Final = asyncio.all_tasks()
+    yield
+    _ = await asyncio.wait_for(asyncio.gather(*(asyncio.all_tasks() - tasks_before)), 1)
+
+
+_GPT_REALTIME: Final = ExpectedCallModel(name="gpt-realtime", is_translation=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "app_error",
+    [_ERROR_OF_THE_CALLS_OWN_EVENT, _ERROR_OF_AN_EVENT_THE_APP_NAMED],
+    ids=["event-without-id", "event-the-app-named"],
+)
+async def test_errors_of_the_calls_own_events_while_its_model_is_asked_do_not_refuse_the_call(
+    app_error: Mapping[str, object],
+) -> None:
+    clients: Final[list[SidebandClientWebSocket]] = []
+    session: Final = _call_answering(clients, app_error, app_error, _UPDATED_TO_GPT_REALTIME)
+
+    async with _sideband_tasks_finished():
+        joined: Final = await join_sideband("/v1/realtime", session, timeout=1, expected_model=_GPT_REALTIME)
+
+    assert joined == SidebandJoined()
+    assert [client.unmetered_reason for client in clients] == [None]
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_refuses_the_model_question_runs_another_session_type_and_is_left_unmetered() -> None:
+    clients: Final[list[SidebandClientWebSocket]] = []
+    session: Final = _call_answering(clients, _ERROR_OF_THE_CALLS_OWN_EVENT, refuses_the_question=True)
+
+    async with _sideband_tasks_finished():
+        joined: Final = await join_sideband("/v1/realtime", session, timeout=1, expected_model=_GPT_REALTIME)
+
+    assert joined == SidebandRunsOtherKind()
+    assert [type(client.unmetered_reason) for client in clients] == [BadRequestError]
+
+
+@pytest.mark.parametrize(
+    ("expected_model", "joined"),
+    [
+        (ExpectedCallModel(name="gpt-realtime-2025-08-28", is_translation=False), SidebandRunsOtherModel("gpt-realtime")),
+        (
+            ExpectedCallModel(
+                name="gpt-realtime-2025-08-28", is_translation=False, also_named=lambda model: model == "gpt-realtime"
+            ),
+            SidebandJoined(),
+        ),
+        (
+            ExpectedCallModel(
+                name="gpt-realtime-2025-08-28", is_translation=False, also_named=lambda model: model == "gpt-realtime-2"
+            ),
+            SidebandRunsOtherModel("gpt-realtime"),
+        ),
+    ],
+    ids=["another-model", "the-same-model-by-another-name", "another-name-of-another-model"],
+)
+@pytest.mark.asyncio
+async def test_a_call_is_metered_only_when_it_runs_the_expected_model_by_its_name_or_another_it_accepts(
+    expected_model: ExpectedCallModel, joined: SidebandJoin
+) -> None:
+    clients: Final[list[SidebandClientWebSocket]] = []
+    session: Final = _call_answering(clients, _UPDATED_TO_GPT_REALTIME)
+
+    async with _sideband_tasks_finished():
+        outcome: Final = await join_sideband("/v1/realtime", session, timeout=1, expected_model=expected_model)
+
+    assert outcome == joined
+    assert [client.unmetered_reason is None for client in clients] == [joined == SidebandJoined()]
 
 
 _DROPPED: Final = ('{"type":"session.created"}',)

@@ -5257,6 +5257,19 @@ async def test_a_client_leaving_after_the_session_started_logs_the_session_and_n
 
 
 @pytest.mark.asyncio
+async def test_a_listener_that_left_a_call_it_would_not_meter_logs_its_reason_instead_of_the_session():
+    client_ws: Final = _client_ws_leaving_once_it_gets("session.created")
+    reason: Final = litellm.BadRequestError("the call runs another model", model="gpt-realtime", llm_provider=None)
+    client_ws.unmetered_reason = reason
+    session: Final = _relay_session(client_ws, _backend_ws_sending_then_held_open(_SESSION_CREATED))
+
+    await session.run()
+
+    assert session.logging.logged_sessions == ()
+    assert session.logging.logged_failures == (reason,)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("upstream_close", "billed"),
     [
