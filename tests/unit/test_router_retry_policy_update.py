@@ -219,9 +219,7 @@ def test_update_settings_clears_omitted_encrypted_content_affinity_check():
 async def test_update_settings_drops_an_omitted_check_from_every_callback_list_a_request_copied_it_into():
     router = _build_router()
     router.update_settings(optional_pre_call_checks=["encrypted_content_affinity"])
-    await router.acompletion(
-        model="test-model", messages=[{"role": "user", "content": "hello"}], mock_response="hello"
-    )
+    await router.acompletion(model="test-model", messages=[{"role": "user", "content": "hello"}], mock_response="hello")
 
     router.update_settings(optional_pre_call_checks=[])
 
@@ -289,7 +287,11 @@ def test_update_settings_reuses_the_per_group_encrypted_content_affinity_check_a
         model_list=[
             {
                 "model_name": "test-model",
-                "litellm_params": {"model": "openai/gpt-4", "api_key": "<API_KEY>", "api_base": "http://localhost:9999"},
+                "litellm_params": {
+                    "model": "openai/gpt-4",
+                    "api_key": "<API_KEY>",
+                    "api_base": "http://localhost:9999",
+                },
             }
         ],
         optional_pre_call_checks=synced_checks,
@@ -523,3 +525,29 @@ async def test_config_update_persists_and_reads_back_retry_policy(monkeypatch):
     assert read_back.BadRequestErrorRetries == 5
     assert read_back.TimeoutErrorRetries == 3
     assert read_back.RateLimitErrorRetries == 7
+
+
+def test_update_settings_keeps_global_encrypted_content_affinity_listed_for_another_router():
+    per_group_router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4",
+                    "api_key": "<API_KEY>",
+                    "api_base": "http://localhost:9999",
+                },
+            }
+        ],
+        optional_pre_call_checks=["encrypted_content_affinity"],
+        model_group_affinity_config={"test-model": ["encrypted_content_affinity"]},
+    )
+    global_router: Final = _build_router()
+    global_router.update_settings(optional_pre_call_checks=["encrypted_content_affinity"])
+
+    per_group_router.update_settings(optional_pre_call_checks=[])
+
+    assert any(check.enable_global_affinity for check in _encrypted_content_affinity_checks(litellm.callbacks))
+    assert any(
+        check.enable_global_affinity for check in _encrypted_content_affinity_checks(global_router.optional_callbacks)
+    )

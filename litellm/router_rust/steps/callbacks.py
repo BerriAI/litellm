@@ -394,7 +394,11 @@ class OptionalChecks:
         for name, callback_cls in _RUNTIME_TOGGLEABLE.items():
             if name in requested:
                 continue
-            if callback_cls is EncryptedContentAffinityCheck and self._model_group_affinity_needs_encrypted_content():
+            if (
+                callback_cls is EncryptedContentAffinityCheck
+                and self._model_group_affinity_needs_encrypted_content()
+                and not self._another_live_router_owns(callback_cls)
+            ):
                 self._turn_off_global_encrypted_content_affinity()
                 continue
             self._remove_of_type(callback_cls)
@@ -408,16 +412,19 @@ class OptionalChecks:
             if isinstance(callback, EncryptedContentAffinityCheck):
                 callback.enable_global_affinity = False
 
+    def _another_live_router_owns(self, callback_cls: type[CustomLogger]) -> bool:
+        others: Final = tuple(
+            owner for owner in live_check_owners if id(owner) != id(self._owner) and _router_alive(owner)
+        )
+        return any(any(type(cb) is callback_cls for cb in (owner.optional_callbacks or ())) for owner in others)
+
     def _remove_of_type(self, callback_cls: type[CustomLogger]) -> None:
         """``_remove_optional_callbacks_of_type``: kept on the host while any other live router of
         the process has a check of that type."""
         if self.optional_callbacks is None or not any(type(cb) is callback_cls for cb in self.optional_callbacks):
             return
         self.optional_callbacks = [cb for cb in self.optional_callbacks if type(cb) is not callback_cls]
-        others: Final = tuple(
-            owner for owner in live_check_owners if id(owner) != id(self._owner) and _router_alive(owner)
-        )
-        if any(any(type(cb) is callback_cls for cb in (owner.optional_callbacks or ())) for owner in others):
+        if self._another_live_router_owns(callback_cls):
             return
         for cb in tuple(_callbacks(self._host)):
             if type(cb) is callback_cls:
