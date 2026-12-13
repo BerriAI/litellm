@@ -451,16 +451,27 @@ def test_coralbricks_deprecated_slug_bills_like_its_current_slug(deprecated_slug
     assert _billed_chat_cost(deprecated_slug) == pytest.approx(current_cost)
 
 
-# USD per million tokens: (input, cached input, output), from https://www.coralbricks.ai/pricing
+# USD per million tokens: (input, cached input, output), from https://www.coralbricks.ai/pricing, checked 2026-12-12
 PUBLISHED_RATES: Final = {
     "coralbricks/deepseek-v4.1-flash-fast": (0.45, 0.009, 1.80),
     "coralbricks/deepseek-v4.1-flash-fast-fp4": (0.45, 0.009, 1.80),
     "coralbricks/deepseek-v4.1-flash": (0.19, 0.008, 0.60),
     "coralbricks/deepseek-v4.1-flash-value": (0.005, 0.003, 0.57),
-    "coralbricks/amazon-ergo-1.0-value": (0.60, 0.018, 1.80),
+    "coralbricks/deepseek-v4.1-flash-abliterated": (0.29, 0.029, 0.99),
+    "coralbricks/deepseek-v4.1-flash-abliterated-value": (0.10, 0.013, 0.40),
+    "coralbricks/amazon-ergo-1.0": (0.80, 0.024, 2.40),
+    "coralbricks/amazon-ergo-1.0-value": (0.30, 0.009, 0.90),
 }
+TEXT_ONLY: Final = frozenset({"coralbricks/amazon-ergo-1.0", "coralbricks/amazon-ergo-1.0-value"})
 # Output-token limit per model; every model reads up to 1M input tokens.
-MAX_OUTPUT_TOKENS: Final = {key: 393_216 for key in PUBLISHED_RATES} | {"coralbricks/amazon-ergo-1.0-value": 131_072}
+MAX_OUTPUT_TOKENS: Final = {key: 393_216 for key in PUBLISHED_RATES} | {
+    key: 131_072
+    for key in (
+        "coralbricks/deepseek-v4.1-flash-abliterated",
+        "coralbricks/deepseek-v4.1-flash-abliterated-value",
+        *TEXT_ONLY,
+    )
+}
 
 
 def test_coralbricks_cost_map_lists_only_served_models_at_published_rates():
@@ -475,6 +486,7 @@ def test_coralbricks_cost_map_lists_only_served_models_at_published_rates():
         assert row["cache_creation_input_token_cost"] == row["input_cost_per_token"], key
         assert row["max_input_tokens"] == 1_048_576, key
         assert row["max_output_tokens"] == MAX_OUTPUT_TOKENS[key], key
+        assert row["supports_vision"] is (key not in TEXT_ONLY), key
 
 
 def test_coralbricks_streaming_chat_cost_includes_cache_write_and_cached_read():
