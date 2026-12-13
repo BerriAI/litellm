@@ -3685,6 +3685,7 @@ async def add_litellm_data_to_request(
     verbose_proxy_logger.debug("Raw Headers: %s", _raw_headers)
 
     if forward_llm_auth and "x-api-key" in _headers:
+        _reject_unopted_credential_document(_headers["x-api-key"], general_settings)
         data["api_key"] = _headers["x-api-key"]
         verbose_proxy_logger.debug(
             "Setting client-provided x-api-key as api_key parameter (will override deployment key)"
