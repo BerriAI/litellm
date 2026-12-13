@@ -15827,10 +15827,10 @@ async def test_ttft_keepalive_releases_the_upstream_when_the_client_disconnects_
     upstream_cancelled: Final = asyncio.Event()
     relayed_body_closed: Final = asyncio.Event()
     upstream_stream_closed: Final = asyncio.Event()
-    audited: Final[list[Exception]] = []
+    audited: Final = asyncio.Queue[Exception]()
 
     async def audit(exc: Exception) -> None:
-        audited.append(exc)
+        await audited.put(exc)
 
     async def upstream_stream() -> AsyncGenerator[str, None]:
         try:
@@ -15867,10 +15867,11 @@ async def test_ttft_keepalive_releases_the_upstream_when_the_client_disconnects_
     if disconnect_during == "relayed chunk":
         assert relayed_body_closed.is_set(), "the relayed response body was left open"
         assert upstream_stream_closed.is_set(), "the upstream stream was left open"
-        assert audited == []
+        assert audited.empty()
     else:
         assert upstream_cancelled.is_set(), "the in-flight upstream call kept running"
-        assert [getattr(exc, "status_code", None) for exc in audited] == [LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED]
+        assert getattr(audited.get_nowait(), "status_code", None) == LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
+        assert audited.empty()
 
 
 @pytest.mark.asyncio
