@@ -907,15 +907,9 @@ class AmazonConverseConfig(BaseConfig):
             >>> config._is_nova_2_model("amazon.nova-pro-v1:0")
             False
         """
-        # Remove provider routing prefix if present (bedrock/converse/, bedrock/, converse/, converse_like/)
+        # Remove provider routing prefix if present (bedrock/converse/, bedrock/, converse/)
         model_without_region = model
-        for routing_prefix in [
-            "bedrock/converse_like/",
-            "bedrock/converse/",
-            "bedrock/",
-            "converse_like/",
-            "converse/",
-        ]:
+        for routing_prefix in ["bedrock/converse/", "bedrock/", "converse/"]:
             if model_without_region.startswith(routing_prefix):
                 model_without_region = model_without_region[len(routing_prefix) :]
                 break
