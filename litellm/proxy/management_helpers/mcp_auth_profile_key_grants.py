@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, TypeAlias
+from typing import TYPE_CHECKING, Final
 from uuid import uuid4
 
 from fastapi import HTTPException, status
@@ -11,12 +11,10 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.object_permission import (
-    DecodedProfileGrants,
     LiteLLM_ObjectPermissionTable,
     StoredProfileGrantError,
 )
 from litellm.proxy._types import CommonProxyErrors
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_helpers.access_group_key_sync import attach_new_key_to_groups
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import requested_grants
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import (
@@ -46,7 +44,6 @@ from litellm.repositories.mcp_auth_profile_grant_repository import (
     RawQueries,
     bounded_lock_wait,
     is_lock_contention,
-    stored_grants,
     write_grants_in,
 )
 from litellm.types.mcp_server.auth_profile import MCPAuthProfile
@@ -287,21 +284,6 @@ def _tool_set(value: object) -> object:
         entries: Final[Sequence[object]] = value
         return frozenset(entries) or None
     return value or None
-
-
-StoredKeyGrants: TypeAlias = Mapping[str, DecodedProfileGrants]
-
-
-async def _read_key_grants(database: RawQueries, permission_ids: Iterable[str | None]) -> StoredKeyGrants | None:
-    """None means this database predates the grant column. Ordinary key edits still work there."""
-    from prisma.errors import RawQueryError
-
-    try:
-        return await stored_grants(database, permission_ids)
-    except RawQueryError as error:
-        if PrismaDBExceptionHandler.postgres_sqlstate(error) != "42703":
-            raise
-        return None
 
 
 class _LockContended(Exception):

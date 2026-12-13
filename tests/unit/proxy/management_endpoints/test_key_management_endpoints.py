@@ -14135,7 +14135,7 @@ def _mock_guarded_write(client: AsyncMock, existing_key: LiteLLM_VerificationTok
     transaction.litellm_objectpermissiontable = client.db.litellm_objectpermissiontable
 
 
-def _make_regenerate_mock_prisma():
+def _make_regenerate_mock_prisma(existing_key: LiteLLM_VerificationToken | None = None) -> AsyncMock:
     """Mock prisma client shaped for _execute_virtual_key_regeneration."""
 
     class DictLikeResult:
@@ -14158,7 +14158,9 @@ def _make_regenerate_mock_prisma():
     mock_prisma_client.db.litellm_verificationtoken.create = AsyncMock(
         return_value=None
     )
-    _mock_guarded_write(mock_prisma_client, _make_regenerate_existing_key())
+    _mock_guarded_write(
+        mock_prisma_client, existing_key if existing_key is not None else _make_regenerate_existing_key()
+    )
     mock_prisma_client.jsonify_object = MagicMock(side_effect=lambda data: data)
     return mock_prisma_client
 
@@ -24185,7 +24187,7 @@ async def test_regenerate_requires_caller_in_project_team(
     expected_updates: int,
 ) -> None:
     existing_key: Final = LiteLLM_VerificationToken(token="abc123", user_id="caller-user", team_id=None)
-    mock_prisma_client: Final = _make_regenerate_mock_prisma()
+    mock_prisma_client: Final = _make_regenerate_mock_prisma(existing_key)
     mock_prisma_client.writer_db = MagicMock()
     mock_prisma_client.writer_db.litellm_projecttable = MagicMock()
     mock_prisma_client.writer_db.litellm_projecttable.find_unique = AsyncMock(
@@ -24631,7 +24633,15 @@ async def test_key_regeneration_invalidates_cached_object_permission(
 
     stored_permissions = install_rust_auth_stores(monkeypatch).object_permission
     stored_permissions.seed(permission_id, _stored_row())
-    mock_prisma_client = _make_regenerate_mock_prisma()
+    existing_key: Final = _make_regenerate_existing_key().model_copy(
+        update={"object_permission_id": permission_id if key_has_permission else None}
+    )
+    mock_prisma_client: Final = _make_regenerate_mock_prisma(existing_key)
+    if key_has_permission:
+        snapshot: Final = [{"state": _stored_row().model_dump_json()}]
+        mock_prisma_client.writer_db.query_raw = AsyncMock(return_value=snapshot)
+        transaction: Final = mock_prisma_client.tx.return_value.__aenter__.return_value
+        transaction.query_raw = AsyncMock(side_effect=[snapshot, [{"locked": 1}]])
     mock_prisma_client.db.litellm_objectpermissiontable.find_unique = AsyncMock(side_effect=_row)
     mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock(
         return_value=MagicMock(object_permission_id=permission_id)
@@ -24642,9 +24652,6 @@ async def test_key_regeneration_invalidates_cached_object_permission(
         lambda: UUID(permission_id),
     )
 
-    existing_key = _make_regenerate_existing_key()
-    if key_has_permission:
-        existing_key.object_permission_id = permission_id
     user_api_key_cache = UserApiKeyCache()
     assert (
         await get_object_permission(
