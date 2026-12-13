@@ -1604,9 +1604,19 @@ class TestPanwAirsIdLength:
             ({"user": "é" * 50}, "é" * 50),
             ({"user": "alice@example.com"}, "alice@example.com"),
             ({"metadata": {"app_user": 12345}}, "12345"),
-            ({"metadata": {"app_user": float("inf")}}, "inf"),
+            ({"metadata": {"app_user": True}}, "true"),
+            ({"metadata": {"app_user": {"id": 7, "team": "é"}}}, '{"id":7,"team":"é"}'),
+            ({"metadata": {"app_user": float("inf")}}, "Infinity"),
         ],
-        ids=["user_at_the_limit", "accented_user_at_the_limit", "short_user", "non_string_app_user", "non_finite_app_user"],
+        ids=[
+            "user_at_the_limit",
+            "accented_user_at_the_limit",
+            "short_user",
+            "number_app_user",
+            "boolean_app_user",
+            "object_app_user",
+            "non_finite_app_user",
+        ],
     )
     async def test_pre_call_scan_sends_app_user_airs_accepts_as_text(
         self, monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], expected_app_user: str

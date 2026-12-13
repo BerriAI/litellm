@@ -449,8 +449,13 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         app_user: Final = (
             (metadata.get("app_user") or metadata.get("user") or "litellm_user") if metadata else "litellm_user"
         )
+        app_user_text: Final = (
+            app_user
+            if isinstance(app_user, str)
+            else json.dumps(app_user, ensure_ascii=False, separators=(",", ":"), default=str)
+        )
         panw_metadata: Final[dict[str, object]] = {
-            "app_user": _within_airs_id_limit(str(app_user)),
+            "app_user": _within_airs_id_limit(app_user_text),
             "ai_model": metadata.get("model", "unknown") if metadata else "unknown",
             "app_name": app_name_value,
             "source": "litellm_builtin_guardrail",
