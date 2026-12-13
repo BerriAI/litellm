@@ -15,6 +15,7 @@ from collections.abc import Callable, Generator, Mapping
 from typing import Final
 
 import pytest
+import tiktoken
 
 import litellm
 from litellm.router_core import RouterCore
@@ -338,6 +339,68 @@ async def test_an_embedding_input_over_the_smaller_window_in_bytes_but_not_in_to
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("as_batch", [False, True], ids=["string", "batch"])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_embedding_calls_use_exact_text_tokens_at_the_context_window(as_batch: bool, asynchronous: bool) -> None:
+    text: Final = "quarterly revenue guidance margin inventory semiconductor channel demand pricing " * 500
+    encoding: Final = tiktoken.encoding_for_model(OPENAI_EMBEDDER)
+    limit: Final = len(encoding.encode_ordinary(text))
+    longer: Final = f"{text}word word"
+    longer_count: Final = len(encoding.encode_ordinary(longer))
+    assert longer_count == limit + 1
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {"model": f"openai/{OPENAI_EMBEDDER}", "mock_response": [0.1, 0.2]},
+                "model_info": {"mode": "embedding", "max_input_tokens": limit},
+            }
+        ],
+        enable_pre_call_checks=True,
+        num_retries=0,
+    )
+
+    async def embed(value: str) -> litellm.EmbeddingResponse:
+        embedding_input: Final[str | list[object]] = ["short", value] if as_batch else value
+        if asynchronous:
+            return await router.aembedding(model="embed", input=embedding_input)
+        return router.embedding(model="embed", input=embedding_input)
+
+    try:
+        assert isinstance(await embed(text), litellm.EmbeddingResponse)
+        with pytest.raises(litellm.ContextWindowExceededError) as raised:
+            await embed(longer)
+        assert set(re.findall(r"Got=(\d+)", str(raised.value))) == {str(longer_count)}
+    finally:
+        router.retire_routing_state()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_an_embedding_string_still_checks_the_window_without_an_openai_tokenizer(asynchronous: bool) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {"model": "mistral/mistral-embed", "mock_response": [0.1, 0.2]},
+                "model_info": {"mode": "embedding", "max_input_tokens": 5},
+            }
+        ],
+        enable_pre_call_checks=True,
+        num_retries=0,
+    )
+    try:
+        if asynchronous:
+            with pytest.raises(litellm.ContextWindowExceededError):
+                await router.aembedding(model="embed", input="hello world " * 12)
+        else:
+            with pytest.raises(litellm.ContextWindowExceededError):
+                router.embedding(model="embed", input="hello world " * 12)
+    finally:
+        router.retire_routing_state()
+
+
+@pytest.mark.asyncio
 async def test_an_embedding_input_that_fits_the_window_in_characters_but_not_in_tokens_is_counted(
     make_core: MakeCore,
 ) -> None:
@@ -415,7 +478,7 @@ async def test_a_deployment_context_window_is_written_into_the_process_cost_map(
         enable_pre_call_checks=True,
     )
     with pytest.raises(litellm.ContextWindowExceededError, match="Max Input Tokens=5"):
-        await other.select("g", messages=SHORT)
+        await other.select("g", messages=LONG)
     other.retire()
 
 
@@ -581,13 +644,14 @@ def test_when_no_deployment_supports_the_param_sync_completion_raises_without_ca
 
 REQUEST_ESCAPES: Final = [
     {"allowed_openai_params": ["response_format"]},
+    {"allowed_openai_params": "response_format"},
     {"drop_params": True},
     {"additional_drop_params": ["response_format"]},
 ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("escape", REQUEST_ESCAPES, ids=["allowlist", "drop", "additional-drop"])
+@pytest.mark.parametrize("escape", REQUEST_ESCAPES, ids=["allowlist", "allowlist-string", "drop", "additional-drop"])
 async def test_a_request_that_allows_or_drops_the_param_keeps_the_only_deployment(
     make_core: MakeCore, host: ScriptedHost, escape: dict[str, object]
 ) -> None:
@@ -597,7 +661,7 @@ async def test_a_request_that_allows_or_drops_the_param_keeps_the_only_deploymen
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("escape", REQUEST_ESCAPES, ids=["allowlist", "drop", "additional-drop"])
+@pytest.mark.parametrize("escape", REQUEST_ESCAPES, ids=["allowlist", "allowlist-string", "drop", "additional-drop"])
 async def test_a_deployment_that_takes_the_param_is_preferred_over_dropping_it(
     make_core: MakeCore, host: ScriptedHost, escape: dict[str, object]
 ) -> None:
@@ -609,8 +673,12 @@ async def test_a_deployment_that_takes_the_param_is_preferred_over_dropping_it(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "deployment_escape",
-    [{"drop_params": True}, {"allowed_openai_params": ["response_format"]}],
-    ids=["drop", "allowlist"],
+    [
+        {"drop_params": True},
+        {"allowed_openai_params": ["response_format"]},
+        {"allowed_openai_params": "response_format"},
+    ],
+    ids=["drop", "allowlist", "allowlist-string"],
 )
 async def test_a_deployment_that_allows_or_drops_the_param_is_kept(
     make_core: MakeCore, host: ScriptedHost, deployment_escape: dict[str, object]

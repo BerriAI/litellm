@@ -15,6 +15,7 @@ import type { Organization } from "@/components/networking";
 import type { ModelActivityData } from "@/components/UsagePage/types";
 import * as networking from "@/components/networking";
 import { STACKED_USAGE_PALETTE } from "@/components/shared/charts";
+import { EMPTY_DAILY_ACTIVITY_METADATA, fetchDailyActivityPages } from "@/components/UsagePage/dailyActivityApi";
 import { OTHER_COLOR } from "./overview/overviewData";
 import UsagePage from "./UsagePageView";
 import type ClientUsagePanel from "./ClientUsagePanel";
@@ -244,7 +245,9 @@ vi.mock("@/components/cloudzero_export_modal", () => ({
 }));
 
 vi.mock("@/components/EntityUsageExport", () => ({
-  default: () => <div>Entity Usage Export Modal</div>,
+  default: ({ canIncludeMetadata }: { canIncludeMetadata: boolean }) => (
+    <div role="dialog" aria-label="Usage export" data-metadata-option={String(canIncludeMetadata)} />
+  ),
 }));
 
 vi.mock("@/components/liteadmin/LiteAdmin", () => ({
@@ -694,6 +697,27 @@ describe("UsagePage", () => {
     expect(overview().queryByText("1,450")).not.toBeInTheDocument();
   });
 
+  it("shows spend from the unpaged fallback when the range exceeds the automatic page limit", async () => {
+    const unpaged = {
+      results: [],
+      metadata: { ...EMPTY_DAILY_ACTIVITY_METADATA, total_spend: 125.75, total_api_requests: 1500 },
+    };
+    mockUserDailyActivityAggregatedCall.mockImplementation(() =>
+      fetchDailyActivityPages(async (page) =>
+        page === undefined
+          ? unpaged
+          : {
+              results: [],
+              metadata: { ...EMPTY_DAILY_ACTIVITY_METADATA, page, total_pages: 106, has_more: true },
+            },
+      ),
+    );
+
+    renderWithProviders(<UsagePage {...defaultProps} />);
+
+    expect(await overview().findByText("$0.0838")).toBeInTheDocument();
+  });
+
   it("should stop showing the previous range's totals while a new range is in flight", async () => {
     // The request tiles read the gateway counts and fall through to the
     // spend-derived ones. Withholding a superseded gateway result is only worth
@@ -813,7 +837,7 @@ describe("UsagePage", () => {
     const errorsTab = within(await screen.findByTestId("usage-errors-tab"));
     expect(await errorsTab.findByText("10.0%")).toBeInTheDocument();
     expect(errorsTab.getByRole("list", { name: "Failed requests by status code" })).toHaveTextContent("429");
-    const keys = errorsTab.getByRole("table", { name: "Virtual keys ranked by failed requests" });
+    const keys = errorsTab.getByRole("table", { name: "Virtual Keys ranked by failed requests" });
     expect(within(keys).getAllByRole("row")[1]).toHaveTextContent("prod-key");
   });
 
@@ -1446,6 +1470,22 @@ describe("UsagePage", () => {
       });
 
       expect(screen.getByText("Export Data")).toBeInTheDocument();
+    });
+
+    it("offers the metadata export option to an admin but not to an internal user", async () => {
+      const { unmount } = renderWithProviders(<UsagePage {...defaultProps} />);
+      expect(await screen.findByRole("dialog", { name: "Usage export" })).toHaveAttribute(
+        "data-metadata-option",
+        "true",
+      );
+      unmount();
+
+      mockUseAuthorized.mockReturnValue(nonAdminSession);
+      renderWithProviders(<UsagePage {...defaultProps} />);
+      expect(await screen.findByRole("dialog", { name: "Usage export" })).toHaveAttribute(
+        "data-metadata-option",
+        "false",
+      );
     });
   });
 

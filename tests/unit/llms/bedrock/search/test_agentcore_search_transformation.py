@@ -9,10 +9,10 @@ the sharded CI (coverage collection runs against this tree).
 import json
 import os
 from typing import Final
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from unittest.mock import AsyncMock, patch, MagicMock
 
 import litellm
 from litellm.llms.base_llm.search.transformation import SearchResponse
@@ -633,8 +633,8 @@ class TestAgentCoreSearchEdgeCases:
     def test_search_cost_lookup_is_mapped(self, monkeypatch):
         """Assert against the map in this checkout: the remote cost map litellm loads by
         default only carries providers already released."""
+        from litellm.cost.search.calculator import search_provider_cost_per_query
         from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-        from litellm.search.cost_calculator import search_provider_cost_per_query
 
         monkeypatch.setattr(litellm, "model_cost", GetModelCostMap.load_local_model_cost_map())
         price_per_query = litellm.model_cost["agentcore/search"]["input_cost_per_query"]
