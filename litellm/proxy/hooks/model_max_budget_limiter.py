@@ -2,6 +2,7 @@ import asyncio
 import functools
 import itertools
 import json
+import re
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Final,
+    Protocol,
     TypeAlias,
     cast,  # noqa: TID251  # untyped callback payload requires explicit narrowing
 )
@@ -18,6 +20,7 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
+from litellm.cost.realtime.calculator import live_delegated_model_costs
 from litellm.integrations.custom_logger import Span
 from litellm.litellm_core_utils.batch_utils import (
     ChargeOnceJob,
@@ -25,10 +28,14 @@ from litellm.litellm_core_utils.batch_utils import (
     job_charged_once_marker_key,
     job_to_charge_once,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, reconstruct_model_name, require_attributes
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
+from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.llms.bedrock.common_utils import get_bedrock_base_model, get_bedrock_cross_region_inference_regions
+from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
 from litellm.proxy.hooks.model_budget_shared_windows import (
     PROXY_SHARED_WINDOWS,
@@ -36,9 +43,13 @@ from litellm.proxy.hooks.model_budget_shared_windows import (
     SharedWindow,
     SharedWindows,
 )
-from litellm.router_strategy.budget_limiter import RouterBudgetLimiting, budget_window_seconds
+from litellm.router_strategy.budget_limiter import (
+    RouterBudgetLimiting,
+    budget_window_seconds,
+    cost_left_after_failed_attempts,
+)
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import BudgetConfig, LlmProviders, StandardLoggingPayload
+from litellm.types.utils import BudgetConfig, LiteLLMRealtimeStreamLoggingObject, LlmProviders, StandardLoggingPayload
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -48,6 +59,9 @@ END_USER_SPEND_CACHE_KEY_PREFIX: Final = "end_user_model_spend"
 USER_SPEND_CACHE_KEY_PREFIX: Final = "user_model_spend"
 TEAM_SPEND_CACHE_KEY_PREFIX: Final = "team_model_spend"
 TEAM_MEMBER_SPEND_CACHE_KEY_PREFIX: Final = "team_member_model_spend"
+ORGANIZATION_SPEND_CACHE_KEY_PREFIX: Final = "organization_model_spend"
+PROJECT_SPEND_CACHE_KEY_PREFIX: Final = "project_model_spend"
+TAG_SPEND_CACHE_KEY_PREFIX: Final = "tag_model_spend"
 
 _SPEND_CACHE_KEY_PREFIXES: Final = MappingProxyType(
     {
@@ -56,7 +70,16 @@ _SPEND_CACHE_KEY_PREFIXES: Final = MappingProxyType(
         Litellm_EntityType.END_USER: END_USER_SPEND_CACHE_KEY_PREFIX,
         Litellm_EntityType.TEAM: TEAM_SPEND_CACHE_KEY_PREFIX,
         Litellm_EntityType.TEAM_MEMBER: TEAM_MEMBER_SPEND_CACHE_KEY_PREFIX,
+        Litellm_EntityType.ORGANIZATION: ORGANIZATION_SPEND_CACHE_KEY_PREFIX,
+        Litellm_EntityType.PROJECT: PROJECT_SPEND_CACHE_KEY_PREFIX,
+        Litellm_EntityType.TAG: TAG_SPEND_CACHE_KEY_PREFIX,
     }
+)
+
+_ID_KEYED_MODEL_BUDGET_METADATA: Final = (
+    (Litellm_EntityType.ORGANIZATION, "user_api_key_organization_model_max_budgets"),
+    (Litellm_EntityType.PROJECT, "user_api_key_project_model_max_budgets"),
+    (Litellm_EntityType.TAG, "user_api_key_tag_model_max_budgets"),
 )
 
 _LEGACY_REQUEST_MODEL_SCOPES: Final = frozenset({Litellm_EntityType.KEY, Litellm_EntityType.END_USER})
@@ -80,6 +103,9 @@ _BUDGET_START_TIME_KEY_PREFIXES: Final = MappingProxyType(
         Litellm_EntityType.END_USER: "end_user_budget_start_time",
         Litellm_EntityType.TEAM: "team_model_budget_start_time",
         Litellm_EntityType.TEAM_MEMBER: "team_member_model_budget_start_time",
+        Litellm_EntityType.ORGANIZATION: "organization_model_budget_start_time",
+        Litellm_EntityType.PROJECT: "project_model_budget_start_time",
+        Litellm_EntityType.TAG: "tag_model_budget_start_time",
     }
 )
 
@@ -188,17 +214,17 @@ def routed_models_of(router: "Router", team_id: str | None = None) -> RoutedMode
         router.settings().default_deployment is not None
         or router.settings().router_general_settings.pass_through_all_models
     )
-    served_names: Final = frozenset(router.registry().names(kind="group_set")) | (
+    model_groups: Final = frozenset(router.registry().names(kind="group_set")) | (
         frozenset({_GLOB_WILDCARD}) if serves_every_name else frozenset()
     )
     team_members: Final = _team_public_names_by_group(router=router, team_id=team_id)
     return RoutedModels(
-        served_names=served_names,
+        served_names=model_groups | frozenset(router.registry().aliases()),
         group_members=MappingProxyType(
             {
                 group: frozenset(members) | team_members.get(group, frozenset())
                 for group, members in router.registry().access_groups().items()
-                if group not in served_names
+                if group not in model_groups
             }
         ),
     )
@@ -595,8 +621,23 @@ def _budget_model_candidates(model: str) -> tuple[str, ...]:
     the Bedrock base model (``anthropic.claude-opus-4-8`` governs the
     cross-region ``us.anthropic.claude-opus-4-8``), or on the bare family name
     that Bedrock id shares with its direct-provider twin (``claude-opus-4-8``).
+    A ``router_settings.model_group_alias`` name is also governed by every name
+    that budgets the model group it routes to, after the names of its own.
     """
-    return tuple(dict.fromkeys((model, model.split("/")[-1], *_bedrock_candidates(model))))
+    names: Final = (model, *_aliased_model_group(model))
+    return tuple(dict.fromkeys(itertools.chain.from_iterable(_own_name_candidates(name) for name in names)))
+
+
+def _own_name_candidates(model: str) -> tuple[str, ...]:
+    return (model, model.split("/")[-1], *_bedrock_candidates(model))
+
+
+def _aliased_model_group(model: str) -> tuple[str, ...]:
+    router: Final = _proxy_router()
+    if router is None:
+        return ()
+    target: Final = resolve_model_group_alias(router.registry().aliases(), model)
+    return () if target is None else (target,)
 
 
 def _bedrock_candidates(model: str) -> tuple[str, ...]:
@@ -620,6 +661,10 @@ def _priced_as_bedrock(cost_entry: object) -> bool:
     return str(_metadata_value(cost_entry, "litellm_provider") or "").startswith("bedrock")
 
 
+class _BudgetEntries(Protocol):
+    def items(self) -> Iterable[tuple[str, object]]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class _WindowReading:
     current_spend: float
@@ -629,7 +674,7 @@ class _WindowReading:
 async def build_model_max_budget_usage(
     entity_type: Litellm_EntityType,
     entity_id: str | None,
-    model_max_budget: Mapping[str, object] | None,
+    model_max_budget: object,
     cache: DualCache | None,
     now: datetime | None = None,
     shared_windows: SharedWindows = PROXY_SHARED_WINDOWS,
@@ -650,7 +695,7 @@ async def build_model_max_budget_usage(
 
     budgets: Final = tuple(
         (budget_model, budget_config)
-        for budget_model, raw_budget_config in model_max_budget.items()
+        for budget_model, raw_budget_config in require_attributes(model_max_budget, _BudgetEntries, "items").items()
         for budget_config in (_usable_budget_config(raw_budget_config),)
         if budget_config is not None
     )
@@ -844,11 +889,99 @@ def _resolve_entity_model_budgets(
     )
 
 
+_EntityBudgets: TypeAlias = tuple[tuple[Litellm_EntityType, str | None, object], ...]
+
+
+def _entity_budgets_for(
+    budget_model: str,
+    request_model: str,
+    request_budgets: _EntityBudgets,
+    team_model_max_budget: object,
+    key_model_max_budget: object,
+) -> _EntityBudgets:
+    """The request's entity budgets as they apply to `budget_model`, whose team entries differ per model."""
+    team_budgets: Final = as_str_mapping(team_model_max_budget)
+    if budget_model == request_model or team_budgets is None:
+        return request_budgets
+    team_budget: Final = team_model_budget_entries(
+        model=budget_model,
+        team_model_max_budget=team_budgets,
+        key_model_max_budget=as_str_mapping(key_model_max_budget),
+    )
+    return tuple(
+        (entity_type, entity_id, team_budget if entity_type is Litellm_EntityType.TEAM else budget)
+        for entity_type, entity_id, budget in request_budgets
+    )
+
+
+def _id_keyed_entity_budgets(entity_type: Litellm_EntityType, budgets_by_id: object) -> _EntityBudgets:
+    return tuple(
+        (entity_type, entity_id, model_max_budget)
+        for entity_id, model_max_budget in (as_str_mapping(budgets_by_id) or {}).items()
+    )
+
+
+def _live_delegated_costs(kwargs: Mapping[str, object], response_obj: object) -> tuple[tuple[str, float], ...]:
+    """What each model a GPT-Live session delegated to cost, which that model's budget pays, not the session's."""
+    if not isinstance(response_obj, LiteLLMRealtimeStreamLoggingObject):
+        return ()
+    custom_llm_provider: Final = kwargs.get("custom_llm_provider")
+    if not isinstance(custom_llm_provider, str):
+        return ()
+    data_residency: Final = (as_str_mapping(kwargs.get("litellm_params")) or {}).get("data_residency")
+    return live_delegated_model_costs(
+        tuple(result for result in response_obj.results if isinstance(result, Mapping)),  # pyright: ignore[reportUnknownVariableType, reportUnnecessaryIsInstance]  # realtime results are typed dicts
+        custom_llm_provider,
+        data_residency if isinstance(data_residency, str) else None,
+    )
+
+
+_DATED_SNAPSHOT: Final = re.compile(r"-\d{4}-\d{2}-\d{2}")
+
+
+def _names_provider_model(deployment_model: object, provider_model: str) -> bool:
+    if not isinstance(deployment_model, str):
+        return False
+    name: Final = deployment_model.rsplit("/", 1)[-1]
+    return provider_model == name or (
+        provider_model.startswith(f"{name}-") and _DATED_SNAPSHOT.fullmatch(provider_model[len(name) :]) is not None
+    )
+
+
+def budget_names_of(provider_model: str) -> tuple[str, ...]:
+    """Every name a budget can know a provider's model by. The provider reports only its own name for a delegated
+    response, so each budgeted name is charged, which can over-count but never lets a delegation skip its budget."""
+    router: Final = _proxy_router()
+    if router is None:
+        return (provider_model,)
+    deployments: Final = tuple(
+        deployment for raw in router.registry().deployments() or () if (deployment := as_str_mapping(raw)) is not None
+    )
+    serving: Final = tuple(
+        deployment
+        for deployment in deployments
+        if _names_provider_model((as_str_mapping(deployment.get("litellm_params")) or {}).get("model"), provider_model)
+    )
+    names: Final = itertools.chain.from_iterable(
+        (
+            deployment.get("model_name"),
+            (as_str_mapping(deployment.get("model_info")) or {}).get("team_public_model_name"),
+        )
+        for deployment in serving
+    )
+    serving_groups: Final = sorted({name for name in names if isinstance(name, str)})
+    return (*serving_groups, provider_model)
+
+
 def _requested_model_name(
-    metadata: Mapping[str, object], standard_logging_payload: StandardLoggingPayload
+    metadata: Mapping[str, object],
+    standard_logging_payload: StandardLoggingPayload,
+    kwargs: Mapping[str, object],
+    response_obj: object,
 ) -> str | None:
     """The model name the request was gated on: a team-scoped deployment's public name, since the router renames
-    its model group to a unique internal one, else the model group, else the deployment's model."""
+    its model group to a unique internal one, else the model group, else the deployment's model, which for a
+    FireRouter call is the model the call asked for, since the logged model is the one FireRouter served."""
     team_public_model_name: Final = _metadata_value(metadata.get("model_info"), "team_public_model_name")
     if (
         isinstance(team_public_model_name, str)
@@ -856,7 +989,23 @@ def _requested_model_name(
         and _GLOB_WILDCARD not in team_public_model_name
     ):
         return team_public_model_name
-    return standard_logging_payload.get("model_group") or standard_logging_payload.get("model")
+    called_model: Final = kwargs.get("model")
+    response_hidden_params: Final[object] = getattr(response_obj, HIDDEN_PARAMS_ATTR, None)
+    return (
+        standard_logging_payload.get("model_group")
+        or (
+            reconstruct_model_name(called_model, "fireworks_ai", metadata)
+            if isinstance(called_model, str)
+            and kwargs.get("custom_llm_provider") == "fireworks_ai"
+            and (
+                get_fireworks_served_model(response_hidden_params)
+                or get_fireworks_served_model(standard_logging_payload.get("hidden_params"))
+            )
+            is not None
+            else None
+        )
+        or standard_logging_payload.get("model")
+    )
 
 
 def _metadata_value(metadata: object, key: str) -> object | None:
@@ -1029,6 +1178,57 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             ),
         )
 
+    @with_service_target("model_budgets")
+    async def is_organization_within_model_budget(
+        self,
+        organization_id: str,
+        organization_model_max_budget: Mapping[str, object],
+        model: str,
+        team_id: str | None = None,
+    ) -> bool:
+        return await self._is_entity_within_model_budget(
+            entity_type=Litellm_EntityType.ORGANIZATION,
+            entity_id=organization_id,
+            team_id=team_id,
+            model_max_budget=organization_model_max_budget,
+            model=model,
+            exceeded_message=f"LiteLLM Organization: {organization_id}, exceeded budget for model={model}",
+        )
+
+    @with_service_target("model_budgets")
+    async def is_project_within_model_budget(
+        self,
+        project_id: str,
+        project_model_max_budget: Mapping[str, object],
+        model: str,
+        team_id: str | None = None,
+    ) -> bool:
+        return await self._is_entity_within_model_budget(
+            entity_type=Litellm_EntityType.PROJECT,
+            entity_id=project_id,
+            team_id=team_id,
+            model_max_budget=project_model_max_budget,
+            model=model,
+            exceeded_message=f"LiteLLM Project: {project_id}, exceeded budget for model={model}",
+        )
+
+    @with_service_target("model_budgets")
+    async def is_tag_within_model_budget(
+        self,
+        tag: str,
+        tag_model_max_budget: Mapping[str, object],
+        model: str,
+        team_id: str | None = None,
+    ) -> bool:
+        return await self._is_entity_within_model_budget(
+            entity_type=Litellm_EntityType.TAG,
+            entity_id=tag,
+            team_id=team_id,
+            model_max_budget=tag_model_max_budget,
+            model=model,
+            exceeded_message=f"LiteLLM Tag: {tag}, exceeded budget for model={model}",
+        )
+
     async def _is_entity_within_model_budget(
         self,
         entity_type: Litellm_EntityType,
@@ -1167,13 +1367,13 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         model: str,
         healthy_deployments: list,
         messages: list[AllMessageValues] | None,
-        request_kwargs: dict | None = None,
+        request_kwargs: dict[str, object] | None = None,
         parent_otel_span: Span | None = None,
-    ) -> list[dict]:
+    ) -> list[dict[str, object]]:
         return healthy_deployments
 
     @with_service_target("model_budgets")
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_success_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
         """
         Track spend for virtual key + model in DualCache
 
@@ -1191,16 +1391,18 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         _metadata: Final[dict] = StandardLoggingPayloadSetup.merge_litellm_metadata(
             _litellm_params  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
         )
-        payload_metadata: Final = standard_logging_payload.get("metadata") or {}
+        payload_metadata: Final = standard_logging_payload.get("metadata") or _metadata
 
         model: Final = _requested_model_name(
             metadata=_metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
             standard_logging_payload=standard_logging_payload,
+            kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
+            response_obj=response_obj,
         )
         if model is None:
             return
 
-        response_cost: Final[float] = standard_logging_payload.get("response_cost", 0)
+        response_cost: Final = cost_left_after_failed_attempts(kwargs, standard_logging_payload.get("response_cost", 0))
         key_model_max_budget: Final = _metadata.get("user_api_key_model_max_budget")
         team_member_user_id: Final = _metadata_string_value(
             payload_metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
@@ -1219,6 +1421,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             if team_member_user_id is not None and team_member_team_id is not None
             else None
         )
+
         entity_budgets: Final = (
             (
                 Litellm_EntityType.KEY,
@@ -1258,34 +1461,85 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
                     "user_api_key_team_member_model_max_budget",
                 ),
             ),
+            *itertools.chain.from_iterable(
+                _id_keyed_entity_budgets(
+                    entity_type,
+                    _metadata_value(
+                        _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                        metadata_key,
+                    ),
+                )
+                for entity_type, metadata_key in _ID_KEYED_MODEL_BUDGET_METADATA
+            ),
         )
 
-        resolved_budgets: Final = _resolve_entity_model_budgets(
-            model=model,
-            entity_budgets=entity_budgets,
-            model_access_groups=self._model_access_groups,
-            team_id=team_member_team_id,
+        def _entity_budgets(budget_model: str) -> _EntityBudgets:
+            return _entity_budgets_for(
+                budget_model,
+                model,
+                entity_budgets,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                team_model_max_budget,
+                key_model_max_budget,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+            )
+
+        delegated_costs: Final = _live_delegated_costs(
+            kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
+            response_obj,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback response
         )
-        if not resolved_budgets:
+        charges: Final = (
+            ((model,), max(response_cost - sum(cost for _, cost in delegated_costs), 0.0)),
+            *((budget_names_of(delegated_model), cost) for delegated_model, cost in delegated_costs),
+        )
+
+        def _counters(budget_names: tuple[str, ...]) -> tuple[tuple[Litellm_EntityType, str, ResolvedModelBudget], ...]:
+            resolved_per_name: Final = itertools.chain.from_iterable(
+                _resolve_entity_model_budgets(
+                    model=budget_name,
+                    entity_budgets=_entity_budgets(budget_name),
+                    model_access_groups=self._model_access_groups,
+                    team_id=team_member_team_id,
+                )
+                for budget_name in budget_names
+            )
+            return tuple(
+                {
+                    (entity_type, entity_id, resolved.budget_model): (entity_type, entity_id, resolved)
+                    for entity_type, entity_id, resolved in resolved_per_name
+                }.values()
+            )
+
+        resolved_charges: Final = tuple((_counters(budget_names), cost) for budget_names, cost in charges)
+        budgeted_charges: Final = tuple(charge for charge in resolved_charges if charge[0])
+        if not budgeted_charges:
             verbose_proxy_logger.debug(
                 "Not running _PROXY_VirtualKeyModelMaxBudgetLimiter.async_log_success_event: "
-                "no key, team, user or end-user model_max_budget covers model=%s",
+                "no model_max_budget covers model=%s",
                 model,
             )
             return
 
         if defers_batch_cost(kwargs, response_obj):
             return
-
         job: Final = job_to_charge_once(kwargs=kwargs, response_obj=response_obj, response_cost=response_cost)
-        for entity_type, entity_id, resolved in resolved_budgets:
-            await self._charge_entity(
-                entity_type=entity_type,
-                entity_id=entity_id,
-                resolved=resolved,
-                response_cost=response_cost,
-                job=job,
-            )
+        batch_cost_is_already_recorded: Final = (
+            job is not None
+            and job.kind == "batch"
+            and getattr(kwargs.get("litellm_logging_obj"), "recorded_batch_cost", None)  # pyright: ignore[reportUnknownMemberType]  # callback kwargs are untyped
+            is not None
+        )
+        if batch_cost_is_already_recorded:
+            verbose_proxy_logger.debug("Batch cost is already recorded, so this retrieve charges no model budget")
+            return
+
+        for resolved_budgets, cost in budgeted_charges:
+            for entity_type, entity_id, resolved in resolved_budgets:
+                await self._charge_entity(
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    resolved=resolved,
+                    response_cost=cost,
+                    job=job,
+                )
 
         if self.dual_cache.redis_cache is not None:
             await self._push_in_memory_increments_to_redis()
