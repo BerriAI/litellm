@@ -329,6 +329,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   const { t } = useTranslation();
   const [callbacks, setCallbacks] = useState<AlertingObject[]>([]);
   const [isLoadingCallbacks, setIsLoadingCallbacks] = useState(true);
+  const [callbacksLoadFailed, setCallbacksLoadFailed] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [alerts, setAlerts] = useState<any[]>([]);
   const [selectedCallback, setSelectedCallback] = useState<string | null>(null);
@@ -435,6 +436,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   const webhooksReadOnly = Object.entries(alertToWebhooks ?? {}).some(
     ([key, url]) => !Object.hasOwn(alerts_to_UI_NAME, key) || Array.isArray(url),
   );
+  const callbacksLoaded = !isLoadingCallbacks && !callbacksLoadFailed;
 
   useEffect(() => {
     let cancelled = false;
@@ -444,6 +446,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
         return;
       }
       setIsLoadingCallbacks(true);
+      setCallbacksLoadFailed(false);
       setAlertToWebhooks(undefined);
       try {
         const data = await getCallbacksCall(accessToken, userID, userRole);
@@ -456,6 +459,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
         setAlertToWebhooks(slack ? (slack.alerts_to_webhook ?? {}) : undefined);
         setAlerts(data.alerts ?? []);
       } catch (error) {
+        if (!cancelled) setCallbacksLoadFailed(true);
         if (!cancelled) toast.fromError(error);
       } finally {
         if (!cancelled) setIsLoadingCallbacks(false);
@@ -629,7 +633,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
           </PageHeaderTitle>
           <PageHeaderDescription>{t("shell.pageDescriptions.loggingAndAlerts")}</PageHeaderDescription>
         </PageHeader>
-        {!isLoadingCallbacks && !alertToWebhooks && userRole && userID && (
+        {callbacksLoadFailed && (
           <Button variant="outline" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>
             {t("loggingAndAlerts.alertTypes.retry")}
           </Button>
@@ -682,6 +686,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
                 />
               </p>
               {webhooksReadOnly && <p>{t("loggingAndAlerts.alertTypes.webhooksReadOnly")}</p>}
+              {callbacksLoaded && !alertToWebhooks && <p>{[SLACK_SERVICE.toUpperCase(), t("loggingSettingsView.disabled"), t("loggingAndAlerts.page.tabs.alertingSettings")].join(". ")}</p>}
               <Table>
                 <TableHeader>
                   <TableRow>

@@ -191,6 +191,8 @@ describe("Settings", () => {
 
     const save = await screen.findByRole("button", { name: "Save Changes" });
     expect(save).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+    expect(screen.getByText(/SLACK.*Disabled.*Alerting Settings/)).toBeInTheDocument();
     fireEvent.click(save);
     expect(setCallbacksCall).not.toHaveBeenCalled();
   });
