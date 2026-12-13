@@ -294,7 +294,7 @@ pub struct JwtAuthSettings {
     pub org_alias_jwt_field: Option<ClaimPath>,
     pub user_id_jwt_field: Option<ClaimPath>,
     pub user_email_jwt_field: Option<ClaimPath>,
-    pub user_allowed_email_domain: Option<String>,
+    pub user_allowed_email_domain: Option<OneOrMany>,
     pub user_roles_jwt_field: Option<ClaimPath>,
     pub user_allowed_roles: Option<Box<[String]>>,
     pub user_id_upsert: bool,
@@ -497,7 +497,7 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
 
-    use super::{JwtAuthSettings, JwtIssuerConfig, UnregisteredJwtClientBehavior};
+    use super::{JwtAuthSettings, JwtIssuerConfig, OneOrMany, UnregisteredJwtClientBehavior};
 
     fn trust_domain(value: serde_json::Value) -> Result<Option<String>, String> {
         serde_json::from_value::<JwtIssuerConfig>(
@@ -655,5 +655,35 @@ mod tests {
                 .is_some_and(|error| error.to_string().contains("listed more than once")),
             refused
         );
+    }
+
+    #[rstest]
+    #[case::unset("{}", None)]
+    #[case::single_string(
+        "user_allowed_email_domain: example.com",
+        Some(OneOrMany::One("example.com".to_owned()))
+    )]
+    #[case::list_of_strings(
+        "user_allowed_email_domain:\n  - example.com\n  - example.com.br",
+        Some(OneOrMany::Many(Box::new([
+            "example.com".to_owned(),
+            "example.com.br".to_owned(),
+        ])))
+    )]
+    #[case::empty_list("user_allowed_email_domain: []", Some(OneOrMany::Many(Box::new([]))))]
+    fn user_allowed_email_domain_deserializes_string_or_list(
+        #[case] yaml: &str,
+        #[case] expected: Option<OneOrMany>,
+    ) {
+        let settings: JwtAuthSettings = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(settings.user_allowed_email_domain, expected);
+    }
+
+    #[rstest]
+    #[case::number("user_allowed_email_domain: 123")]
+    #[case::list_with_number("user_allowed_email_domain: [example.com, 123]")]
+    #[case::mapping("user_allowed_email_domain: {domain: example.com}")]
+    fn user_allowed_email_domain_rejects_invalid_types(#[case] yaml: &str) {
+        assert!(serde_yaml_ng::from_str::<JwtAuthSettings>(yaml).is_err());
     }
 }
