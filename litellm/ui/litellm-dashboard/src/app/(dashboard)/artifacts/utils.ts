@@ -82,23 +82,53 @@ const asAttribute = (value: string): string =>
  */
 export const artifactFrameDocument = (html: string, policy?: ArtifactDomains | null): string =>
   frame(
-    policy?.allowed_link_domains.length ? withLinkRequests(html) : html,
+    withFrameLinks(html, Boolean(policy?.allowed_link_domains.length)),
     policy?.allowed_image_domains ?? [],
     policy?.allowed_data_origins ?? [],
   );
 
-const withLinkRequests = (html: string) =>
-  html.replace(
-    /^(\s*<!doctype\s+html\s*>)?/i,
-    `$&<script>
+const withFrameLinks = (html: string, allowExternalLinks: boolean) => {
+  const externalLinkListener = allowExternalLinks
+    ? `
   document.addEventListener("click", event => {
     const href = event.target.closest?.("a[href]")?.getAttribute("href");
     if (!href || /^\\s*(#|javascript:)/i.test(href)) return;
     event.preventDefault();
     if (event.isTrusted) parent.parent.postMessage({type:"artifact-link", href}, "*");
-  }, true);
+  }, true);`
+    : "";
+  return html.replace(
+    /^(?:\s|<!--[\s\S]*?-->)*(?:<!doctype\s[^>]*>)?/i,
+    `$&<script>
+(() => {
+  const decode = value => { try { return decodeURIComponent(value); } catch { return value; } };
+  const findAnchor = id => Array.from(document.getElementsByName(id)).find(el => el.tagName === "A") || null;
+  const focusTarget = target => {
+    if (typeof target.focus !== "function") return;
+    if (target.tabIndex < 0 && !target.hasAttribute("tabindex")) {
+      target.setAttribute("tabindex", "-1");
+      target.addEventListener("blur", () => target.removeAttribute("tabindex"), { once: true });
+    }
+    target.focus({ preventScroll: true });
+  };
+  window.addEventListener("click", event => {
+    if (event.defaultPrevented) return;
+    const href = event.target.closest?.("a[href]")?.getAttribute("href")?.trim();
+    if (!href || !href.startsWith("#")) return;
+    event.preventDefault();
+    const id = decode(href.slice(1));
+    const target = id ? document.getElementById(id) || findAnchor(id) : null;
+    if (target) {
+      target.scrollIntoView();
+      focusTarget(target);
+    } else if (!id || id.toLowerCase() === "top") {
+      window.scrollTo(0, 0);
+    }
+  });${externalLinkListener}
+})();
 </script>`,
   );
+};
 
 export const markdownImageDocument = (url: URL, domains: string[]) =>
   frame(
