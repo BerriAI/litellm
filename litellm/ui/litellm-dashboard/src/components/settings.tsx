@@ -453,7 +453,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
         setAllCallbacks(data.available_callbacks);
         setSlackValue("activeAlerts", slack?.active_alerts ?? []);
         setCatchAllWebhookURL(slack?.variables?.SLACK_WEBHOOK_URL ?? "");
-        setAlertToWebhooks(slack?.alerts_to_webhook ?? {});
+        setAlertToWebhooks(slack ? (slack.alerts_to_webhook ?? {}) : undefined);
         setAlerts(data.alerts ?? []);
       } catch (error) {
         if (!cancelled) toast.fromError(error);

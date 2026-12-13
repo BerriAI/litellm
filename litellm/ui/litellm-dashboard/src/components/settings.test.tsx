@@ -181,6 +181,20 @@ describe("Settings", () => {
     );
   });
 
+  it("does not replace saved alert settings when the response omits Slack", async () => {
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [{ name: "email", active_alerts: ["llm_exceptions"] }],
+    });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const save = await screen.findByRole("button", { name: "Save Changes" });
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(setCallbacksCall).not.toHaveBeenCalled();
+  });
+
   it("opens callback creation from inside the Logging Callbacks tab only", async () => {
     const user = userEvent.setup();
     renderWithProviders(<Settings {...defaultProps} />);
@@ -625,6 +639,11 @@ describe("Settings", () => {
   });
 
   it("should send the typed webhook url for an alert type when the alerting tab is saved", async () => {
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [{ name: "slack", active_alerts: [], alerts_to_webhook: {} }],
+    });
     const user = userEvent.setup();
     renderWithProviders(<Settings {...defaultProps} />);
 
