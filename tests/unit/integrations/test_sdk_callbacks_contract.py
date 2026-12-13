@@ -14,6 +14,7 @@ from prometheus_client import REGISTRY
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from tests._support.sdk_blackbox import disable_aiohttp_transport, openai_chat_response, openai_sse_response
 
@@ -134,6 +135,7 @@ class FunctionCallbackRecorder:
 def isolated_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in CALLBACK_GLOBALS:
         monkeypatch.setattr(litellm, name, [])
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
     disable_aiohttp_transport(monkeypatch)
 
 
