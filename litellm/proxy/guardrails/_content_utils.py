@@ -399,36 +399,47 @@ def json_contained_in(part: JsonValue, whole: JsonValue) -> bool:
     return True
 
 
-def map_content_image_urls(content: JsonValue, transform: Callable[[str], str]) -> JsonValue:
+def media_part_data(part: object) -> str | None:
+    """The image URL or file data a chat content part carries, the payload ``send_images`` withholds."""
+    match part:
+        case {"type": "image_url", "image_url": str() as url}:
+            return url
+        case {"type": "image_url", "image_url": {"url": str() as url}}:
+            return url
+        case {"type": "file", "file": {"file_data": str() as data}}:
+            return data
+        case _:
+            return None
+
+
+def map_content_media_data(content: JsonValue, transform: Callable[[str], str]) -> JsonValue:
     if not isinstance(content, list):
         return content
-    return [_image_part_with_mapped_url(part, transform) for part in content]
+    return [_media_part_with_mapped_data(part, transform) for part in content]
 
 
-def _image_part_with_mapped_url(part: JsonValue, transform: Callable[[str], str]) -> JsonValue:
-    if not isinstance(part, dict) or part.get("type") != "image_url":
-        return part
-    image_url: Final = part.get("image_url")
-    if isinstance(image_url, str):
-        return {**part, "image_url": transform(image_url)}
-    if not isinstance(image_url, dict):
-        return part
-    url: Final = image_url.get("url")
-    if not isinstance(url, str):
-        return part
-    return {**part, "image_url": {**image_url, "url": transform(url)}}
+def _media_part_with_mapped_data(part: JsonValue, transform: Callable[[str], str]) -> JsonValue:
+    match part:
+        case {"type": "image_url", "image_url": str() as url}:
+            return {**part, "image_url": transform(url)}
+        case {"type": "image_url", "image_url": {"url": str() as url} as image_url}:
+            return {**part, "image_url": {**image_url, "url": transform(url)}}
+        case {"type": "file", "file": {"file_data": str() as data} as file}:
+            return {**part, "file": {**file, "file_data": transform(data)}}
+        case _:
+            return part
 
 
-def map_messages_image_urls(messages: JsonValue, transform: Callable[[str], str]) -> JsonValue:
+def map_messages_media_data(messages: JsonValue, transform: Callable[[str], str]) -> JsonValue:
     if not isinstance(messages, list):
         return messages
-    return [_message_with_mapped_image_urls(message, transform) for message in messages]
+    return [_message_with_mapped_media_data(message, transform) for message in messages]
 
 
-def _message_with_mapped_image_urls(message: JsonValue, transform: Callable[[str], str]) -> JsonValue:
+def _message_with_mapped_media_data(message: JsonValue, transform: Callable[[str], str]) -> JsonValue:
     if not isinstance(message, dict) or not isinstance(message.get("content"), list):
         return message
-    return {**message, "content": map_content_image_urls(message["content"], transform)}
+    return {**message, "content": map_content_media_data(message["content"], transform)}
 
 
 def _is_tool_message(message: object) -> bool:

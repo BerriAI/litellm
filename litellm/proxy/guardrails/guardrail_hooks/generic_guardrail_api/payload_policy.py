@@ -13,14 +13,12 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
-    GENERIC_GUARDRAIL_IMAGE_OMITTED_PLACEHOLDER,
+    GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER,
     GENERIC_GUARDRAIL_UNAPPLIABLE_REWRITE,
     GenericGuardrailUnappliableRewrite,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import image_part_url
 from litellm.llms.base_llm.guardrail_translation.utils import unappliable_request_rewrite
-from litellm.proxy.guardrails._content_utils import json_contained_in, map_messages_image_urls
+from litellm.proxy.guardrails._content_utils import json_contained_in, map_messages_media_data, media_part_data
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.config_parsing import config_strings
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import (
@@ -141,7 +139,7 @@ def _resolve_exclude_fields(raw: Sequence[str], *, guardrail_name: str | None) -
 
 
 def _omit_image(_url: str) -> str:
-    return GENERIC_GUARDRAIL_IMAGE_OMITTED_PLACEHOLDER
+    return GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER
 
 
 def _content(row: Mapping[str, object]) -> object:
@@ -153,8 +151,7 @@ def _part_list(value: object) -> tuple[object, ...] | None:
 
 
 def _holds_placeholder(part: object) -> bool:
-    fields: Final = as_str_mapping(part)
-    return fields is not None and image_part_url(fields) == GENERIC_GUARDRAIL_IMAGE_OMITTED_PLACEHOLDER
+    return media_part_data(part) == GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER
 
 
 def _altered_message_indices(unshaped: JsonValue, sent: JsonValue) -> frozenset[int]:
@@ -167,7 +164,7 @@ def shape_payload(dumped: Mapping[str, JsonValue], policy: PayloadPolicy) -> Sha
     omitted: Final = policy.omitted_fields
     dumped_messages: Final = dumped.get("structured_messages")
     sent_messages: Final = (
-        map_messages_image_urls(dumped_messages, _omit_image) if policy.shapes_messages else dumped_messages
+        map_messages_media_data(dumped_messages, _omit_image) if policy.shapes_messages else dumped_messages
     )
     shaped: Final = MappingProxyType({**dumped, "structured_messages": sent_messages})
     return ShapedPayload(

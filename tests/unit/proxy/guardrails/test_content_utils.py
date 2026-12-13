@@ -18,9 +18,10 @@ from litellm.proxy.guardrails._content_utils import (
     is_string_batch_input,
     iter_message_text,
     iter_tool_json_text,
-    map_content_image_urls,
-    map_messages_image_urls,
+    map_content_media_data,
+    map_messages_media_data,
     map_tool_json_text,
+    media_part_data,
     walk_user_text,
 )
 
@@ -1241,14 +1242,14 @@ def test_walk_user_text_rewrites_the_speech_style_but_not_the_speaker():
     ]
 
 
-# ── map_content_image_urls / map_messages_image_urls ─────────────────────────────
+# ── map_content_media_data / map_messages_media_data ─────────────────────────────
 
 
 def _omit(url: str) -> str:
     return f"[omitted {len(url)}]"
 
 
-def test_map_messages_image_urls_covers_every_image_part_shape():
+def test_map_messages_media_data_covers_every_media_part_shape():
     messages = [
         {
             "role": "user",
@@ -1256,52 +1257,72 @@ def test_map_messages_image_urls_covers_every_image_part_shape():
                 {"type": "text", "text": "describe"},
                 {"type": "image_url", "image_url": {"url": "data:AAA", "detail": "low"}},
                 {"type": "image_url", "image_url": "data:BBBB"},
+                {"type": "file", "file": {"file_data": "data:CCCCCC", "filename": "a.pdf"}},
+                {"type": "file", "file": {"file_id": "file-1"}},
             ],
         }
     ]
 
-    assert map_messages_image_urls(messages, _omit) == [
+    assert map_messages_media_data(messages, _omit) == [
         {
             "role": "user",
             "content": [
                 {"type": "text", "text": "describe"},
                 {"type": "image_url", "image_url": {"url": "[omitted 8]", "detail": "low"}},
                 {"type": "image_url", "image_url": "[omitted 9]"},
+                {"type": "file", "file": {"file_data": "[omitted 11]", "filename": "a.pdf"}},
+                {"type": "file", "file": {"file_id": "file-1"}},
             ],
         }
     ]
 
 
-def test_map_messages_image_urls_does_not_mutate_its_input():
+def test_map_messages_media_data_does_not_mutate_its_input():
     messages = [
         {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:AAA"}}]},
         {"role": "user", "content": [{"type": "image_url", "image_url": "data:BBB"}]},
     ]
     snapshot = copy.deepcopy(messages)
 
-    map_messages_image_urls(messages, _omit)
+    map_messages_media_data(messages, _omit)
 
     assert messages == snapshot
 
 
-def test_map_content_image_urls_passes_non_image_parts_through_by_identity():
+def test_map_content_media_data_passes_non_image_parts_through_by_identity():
     text_part = {"type": "text", "text": "describe"}
     audio_part = {"type": "input_audio", "input_audio": {"data": "AAA", "format": "wav"}}
     file_id_image = {"type": "input_image", "file_id": "file-1"}
     content = [text_part, "bare text", audio_part, file_id_image]
 
-    mapped = map_content_image_urls(content, _omit)
+    mapped = map_content_media_data(content, _omit)
 
     assert all(after is before for after, before in zip(mapped, content, strict=True))
 
 
-def test_map_messages_image_urls_passes_messages_without_list_content_through_by_identity():
+def test_map_messages_media_data_passes_messages_without_list_content_through_by_identity():
     string_message = {"role": "user", "content": "just text"}
     tool_call_message = {"role": "assistant", "content": None, "tool_calls": []}
     messages = [string_message, tool_call_message]
 
-    mapped = map_messages_image_urls(messages, _omit)
+    mapped = map_messages_media_data(messages, _omit)
 
     assert mapped[0] is string_message
     assert mapped[1] is tool_call_message
-    assert map_messages_image_urls(None, _omit) is None
+    assert map_messages_media_data(None, _omit) is None
+
+
+@pytest.mark.parametrize(
+    ("part", "data"),
+    [
+        ({"type": "image_url", "image_url": {"url": "data:AAA", "detail": "low"}}, "data:AAA"),
+        ({"type": "image_url", "image_url": "data:BBB"}, "data:BBB"),
+        ({"type": "file", "file": {"file_data": "data:CCC", "filename": "a.pdf"}}, "data:CCC"),
+        ({"type": "file", "file": {"file_id": "file-1"}}, None),
+        ({"type": "input_audio", "input_audio": {"data": "DDD", "format": "wav"}}, None),
+        ({"type": "text", "text": "data:EEE"}, None),
+    ],
+    ids=["image_object", "image_string", "file_data", "file_id", "audio", "text"],
+)
+def test_media_part_data_reads_the_payload_send_images_withholds(part: dict[str, object], data: str | None) -> None:
+    assert media_part_data(part) == data

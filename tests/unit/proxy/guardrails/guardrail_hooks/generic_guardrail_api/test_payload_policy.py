@@ -7,7 +7,7 @@ from typing import Final
 import httpx
 import pytest
 
-from litellm.constants import GENERIC_GUARDRAIL_IMAGE_OMITTED_PLACEHOLDER
+from litellm.constants import GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER
 from litellm.exceptions import GuardrailRaisedException
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
@@ -182,9 +182,9 @@ async def test_send_images_false_withholds_every_image_but_keeps_the_parts():
                 {"type": "text", "text": f"my ssn is {SSN}"},
                 {
                     "type": "image_url",
-                    "image_url": {"url": GENERIC_GUARDRAIL_IMAGE_OMITTED_PLACEHOLDER, "detail": "low"},
+                    "image_url": {"url": GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER, "detail": "low"},
                 },
-                {"type": "image_url", "image_url": GENERIC_GUARDRAIL_IMAGE_OMITTED_PLACEHOLDER},
+                {"type": "image_url", "image_url": GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER},
             ],
         },
         _text_message(),
@@ -214,7 +214,7 @@ async def test_send_images_false_withholds_the_image_in_a_row_forwarded_as_sent(
             "role": "user",
             "content": [
                 {"type": "guarded_text", "text": "hi"},
-                {"type": "image_url", "image_url": {"url": GENERIC_GUARDRAIL_IMAGE_OMITTED_PLACEHOLDER}},
+                {"type": "image_url", "image_url": {"url": GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER}},
             ],
         }
     ]
@@ -318,6 +318,42 @@ async def test_send_images_false_masks_the_anthropic_messages_and_keeps_the_call
 
 
 @pytest.mark.asyncio
+async def test_send_images_false_masks_the_anthropic_messages_and_keeps_the_callers_base64_document():
+    endpoint: Final = _GuardrailEndpoint(_masking_guardrail)
+    guardrail: Final = _guardrail(endpoint, send_images=False)
+    document_block: Final = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": "SECRETPDFBYTES"},
+    }
+    data: Final = {
+        "model": "claude-x",
+        "max_tokens": 5,
+        "messages": [{"role": "user", "content": [{"type": "text", "text": f"my ssn is {SSN}"}, document_block]}],
+    }
+
+    result: Final = await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert "SECRETPDFBYTES" not in json.dumps(endpoint.payloads[0])
+    assert result["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": "my ssn is [SSN]"}, document_block]}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_send_images_false_masks_the_chat_text_and_keeps_the_callers_file_data():
+    endpoint: Final = _GuardrailEndpoint(_masking_guardrail)
+    guardrail: Final = _guardrail(endpoint, send_images=False)
+    file_part: Final = {"type": "file", "file": {"file_data": "data:application/pdf;base64,SECRETPDF", "filename": "a.pdf"}}
+
+    messages: Final = await _chat_messages_reaching_the_llm(
+        guardrail, [{"role": "user", "content": [{"type": "text", "text": f"my ssn is {SSN}"}, file_part]}]
+    )
+
+    assert "SECRETPDF" not in json.dumps(endpoint.payloads[0])
+    assert messages == [{"role": "user", "content": [{"type": "text", "text": "my ssn is [SSN]"}, file_part]}]
+
+
+@pytest.mark.asyncio
 async def test_a_rewritten_image_row_gets_the_callers_images_back():
     messages: Final = [_image_message(), _text_message()]
     endpoint: Final = _GuardrailEndpoint(_rewrite_rows(lambda i, row: _masked_row(row) if i == 0 else row))
@@ -358,9 +394,9 @@ async def test_an_echoed_placeholder_row_is_restored_to_the_callers_row():
 _TEXT_PART: Final = {"type": "text", "text": "my ssn is [SSN]"}
 _OBJECT_PLACEHOLDER: Final = {
     "type": "image_url",
-    "image_url": {"url": GENERIC_GUARDRAIL_IMAGE_OMITTED_PLACEHOLDER, "detail": "low"},
+    "image_url": {"url": GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER, "detail": "low"},
 }
-_BARE_PLACEHOLDER: Final = {"type": "image_url", "image_url": GENERIC_GUARDRAIL_IMAGE_OMITTED_PLACEHOLDER}
+_BARE_PLACEHOLDER: Final = {"type": "image_url", "image_url": GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER}
 
 
 def _with_content(content: object) -> Callable[[int, dict], dict]:
@@ -408,8 +444,19 @@ async def test_misaligned_rows_block_the_request_when_an_image_was_withheld():
         )
 
 
+def _file_message() -> dict:
+    return {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": f"my ssn is {SSN}"},
+            {"type": "file", "file": {"file_data": "data:application/pdf;base64,SECRETPDF", "filename": "a.pdf"}},
+        ],
+    }
+
+
 @pytest.mark.asyncio
-async def test_a_placeholder_copied_to_a_row_without_images_blocks_the_request():
+@pytest.mark.parametrize("media_message", [_image_message, _file_message], ids=["image", "file"])
+async def test_a_placeholder_copied_to_a_row_without_media_blocks_the_request(media_message):
     endpoint: Final = _GuardrailEndpoint(
         lambda payload: {
             "action": "GUARDRAIL_INTERVENED",
@@ -420,7 +467,7 @@ async def test_a_placeholder_copied_to_a_row_without_images_blocks_the_request()
     with pytest.raises(UnappliableRequestRewrite):
         await _apply(
             _guardrail(endpoint, send_images=False),
-            {"texts": _texts(), "structured_messages": [_image_message(), _text_message()]},
+            {"texts": _texts(), "structured_messages": [media_message(), _text_message()]},
         )
 
 
