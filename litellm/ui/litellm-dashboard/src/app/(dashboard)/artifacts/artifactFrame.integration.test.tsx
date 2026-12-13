@@ -104,6 +104,8 @@ describe("artifactFrameDocument", () => {
           '<a id="ext" href="https://tickets.example.org/1">Ticket</a>' +
           '<h2 id="section">Section</h2>' +
           '<div id="my section">Encoded Section</div>' +
+          '<meta name="named-target" content="ignore">' +
+          '<meta name="top" content="ignore">' +
           '<a name="named-target">Named Section</a>',
         {
           allowed_link_domains: ["tickets.example.org"],
@@ -120,15 +122,22 @@ describe("artifactFrameDocument", () => {
     const scrollTo = vi.fn();
     const postMessage = vi.fn();
     const sectionScroll = vi.fn();
+    const sectionFocus = vi.fn();
     const encodedScroll = vi.fn();
     const namedScroll = vi.fn();
+    const metaScroll = vi.fn();
     const documentTabHandler = vi.fn();
 
     const section = inner.getElementById("section");
     const encoded = inner.getElementById("my section");
-    const named = inner.getElementsByName("named-target")[0];
-    if (section) section.scrollIntoView = sectionScroll;
+    const metaTarget = inner.querySelector('meta[name="named-target"]');
+    const named = inner.querySelector('a[name="named-target"]');
+    if (section) {
+      section.scrollIntoView = sectionScroll;
+      section.focus = sectionFocus;
+    }
     if (encoded) encoded.scrollIntoView = encodedScroll;
+    if (metaTarget) metaTarget.scrollIntoView = metaScroll;
     if (named) named.scrollIntoView = namedScroll;
 
     const windowClickListeners: EventListener[] = [];
@@ -159,11 +168,16 @@ describe("artifactFrameDocument", () => {
 
     expect(click("jump")).toBe(true);
     expect(sectionScroll).toHaveBeenCalledTimes(1);
+    expect(sectionFocus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(section?.getAttribute("tabindex")).toBe("-1");
+    section?.dispatchEvent(new FocusEvent("blur"));
+    expect(section?.hasAttribute("tabindex")).toBe(false);
 
     expect(click("jump-encoded")).toBe(true);
     expect(encodedScroll).toHaveBeenCalledTimes(1);
 
     expect(click("jump-named")).toBe(true);
+    expect(metaScroll).not.toHaveBeenCalled();
     expect(namedScroll).toHaveBeenCalledTimes(1);
 
     expect(click("jump-top")).toBe(true);
@@ -179,5 +193,17 @@ describe("artifactFrameDocument", () => {
     expect(click("js-upper")).toBe(false);
     expect(click("ext")).toBe(true);
     expect(postMessage).not.toHaveBeenCalled();
+  });
+
+  it("inserts the helper script after leading comments and legacy doctypes to preserve standards mode", () => {
+    const legacy =
+      '<!-- generated -->\n<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><h1>Report</h1>';
+    const outer = framed(legacy);
+    const srcdoc = outer.querySelector("iframe")?.getAttribute("srcdoc") ?? "";
+
+    expect(srcdoc).toMatch(
+      /^<!-- generated -->\n<!DOCTYPE HTML PUBLIC "-\/\/W3C\/\/DTD HTML 4\.01\/\/EN" "http:\/\/www\.w3\.org\/TR\/html4\/strict\.dtd"><script>/,
+    );
+    expect(srcdoc.endsWith("<h1>Report</h1>")).toBe(true);
   });
 });
