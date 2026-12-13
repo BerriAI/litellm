@@ -256,12 +256,15 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         )
 
         # Store configuration with env var fallbacks
-        self.api_key = api_key or os.getenv("PANW_PRISMA_AIRS_API_KEY")
+        env_api_key: Final = os.getenv("PANW_PRISMA_AIRS_API_KEY")
+        self.api_key = api_key or env_api_key
         self.api_base = (
             api_base or os.getenv("PANW_PRISMA_AIRS_API_BASE") or "https://service.api.aisecurity.paloaltonetworks.com"
         )
         self.profile_name = profile_name
-        self.env_profile_name: Final = os.getenv("PANW_PRISMA_AIRS_PROFILE_NAME")
+        self.env_profile_name: Final = (
+            os.getenv("PANW_PRISMA_AIRS_PROFILE_NAME") if self.api_key == env_api_key else None
+        )
 
         # Handle app_name: Default to "LiteLLM", or prefix user's app_name with "LiteLLM-"
         if app_name:
@@ -279,7 +282,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         # Warn if no profile is configured (user must have API key with linked profile)
         if not (self.profile_name or self.env_profile_name):
             verbose_proxy_logger.warning(
-                "PANW Prisma AIRS Guardrail '%s': No profile_name configured and PANW_PRISMA_AIRS_PROFILE_NAME is unset. Ensure your API key has a linked profile in Strata Cloud Manager, or provide 'profile_name'/'profile_id' via config or per-request metadata. Requests will fail if the API key is not linked to a profile.",
+                "PANW Prisma AIRS Guardrail '%s': No profile_name configured. Ensure your API key has a linked profile in Strata Cloud Manager, or provide 'profile_name'/'profile_id' via config or per-request metadata. Requests will fail if the API key is not linked to a profile.",
                 guardrail_name,
             )
 

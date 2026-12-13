@@ -15,6 +15,7 @@ import logging
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import datetime
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -117,6 +118,11 @@ def _simple_data(**extra):
     return d
 
 
+ENV_KEY_AND_PROFILE: Final = MappingProxyType(
+    {"PANW_PRISMA_AIRS_API_KEY": "env-key", "PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"}
+)
+
+
 def make_handler(**overrides) -> PanwPrismaAirsHandler:
     """Factory for test handlers with standard defaults."""
     defaults = dict(
@@ -211,39 +217,54 @@ class TestPanwAirsInitialization:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("environ", "config_profile_name", "request_metadata", "expected_ai_profile"),
+        ("environ", "config_api_key", "config_profile_name", "request_metadata", "expected_ai_profile"),
         [
+            pytest.param(ENV_KEY_AND_PROFILE, None, None, {}, {"profile_name": "env-profile"}, id="env_used_without_config"),
             pytest.param(
-                {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
+                ENV_KEY_AND_PROFILE,
+                "env-key",
                 None,
                 {},
                 {"profile_name": "env-profile"},
-                id="env_used_without_config",
+                id="env_used_when_config_key_is_the_env_key",
             ),
+            pytest.param(ENV_KEY_AND_PROFILE, "other-tenant-key", None, {}, None, id="env_ignored_for_another_key"),
             pytest.param(
                 {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
+                "other-tenant-key",
+                None,
+                {},
+                None,
+                id="env_ignored_for_a_config_key_without_env_key",
+            ),
+            pytest.param(
+                ENV_KEY_AND_PROFILE,
+                None,
                 "config-profile",
                 {},
                 {"profile_name": "config-profile"},
                 id="config_wins_over_env",
             ),
-            pytest.param({}, None, {}, None, id="no_profile_without_env_or_config"),
+            pytest.param({}, "test_api_key", None, {}, None, id="no_profile_without_env_or_config"),
             pytest.param(
-                {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
+                ENV_KEY_AND_PROFILE,
+                None,
                 None,
                 {"profile_id": "request-id"},
                 {"profile_id": "request-id"},
                 id="request_profile_id_drops_env_name",
             ),
             pytest.param(
-                {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
+                ENV_KEY_AND_PROFILE,
+                None,
                 None,
                 {"profile_name": "request-profile"},
                 {"profile_name": "request-profile"},
                 id="request_profile_name_wins_over_env",
             ),
             pytest.param(
-                {"PANW_PRISMA_AIRS_PROFILE_NAME": "env-profile"},
+                ENV_KEY_AND_PROFILE,
+                None,
                 "config-profile",
                 {"profile_id": "request-id"},
                 {"profile_id": "request-id", "profile_name": "config-profile"},
@@ -255,6 +276,7 @@ class TestPanwAirsInitialization:
         self,
         user_api_key_dict: UserAPIKeyAuth,
         environ: Mapping[str, str],
+        config_api_key: str | None,
         config_profile_name: str | None,
         request_metadata: Mapping[str, str],
         expected_ai_profile: Mapping[str, str] | None,
@@ -264,7 +286,9 @@ class TestPanwAirsInitialization:
         )
         http_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(transport))
         with patch.dict("os.environ", environ, clear=True):
-            handler: Final = make_handler(profile_name=config_profile_name, http_client=http_client)
+            handler: Final = make_handler(
+                api_key=config_api_key, profile_name=config_profile_name, http_client=http_client
+            )
 
         await handler.async_pre_call_hook(
             user_api_key_dict=user_api_key_dict,
