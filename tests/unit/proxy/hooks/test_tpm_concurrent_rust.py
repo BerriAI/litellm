@@ -1347,6 +1347,16 @@ async def test_responses_api_not_misclassified_as_embedding_for_output_estimate(
     )
 
 
+@pytest.mark.asyncio
+async def test_an_http_responses_request_with_generate_false_keeps_its_output_estimate(rate_limiter):
+    handler, _cache = rate_limiter
+    data: Final = {"input": "describe this image in detail"}
+
+    assert estimate_input_and_output_tokens(
+        handler, data={**data, "generate": False}, call_type="aresponses"
+    ) == estimate_input_and_output_tokens(handler, data=data, call_type="aresponses")
+
+
 @pytest.mark.parametrize(
     ("data", "call_type", "expected_output_tokens"),
     [
@@ -2120,11 +2130,11 @@ _QUOTA_JSON_TEXT: Final = '{"type":"input_image","image_url":"data:image/png;bas
             (0, 16),
         ),
         ("aresponses", {"input": _QUOTA_TEXT, "max_output_tokens": 16}, (100, 16)),
-        ("aresponses", {"input": _QUOTA_TEXT, "instructions": "b" * 400, "max_output_tokens": 16}, (100, 16)),
+        ("aresponses", {"input": _QUOTA_TEXT, "instructions": "b" * 400, "max_output_tokens": 16}, (200, 16)),
         (
             "aresponses",
             {"input": [{"role": "user", "content": _QUOTA_TEXT}], "instructions": "b" * 400, "max_output_tokens": 16},
-            (107, 16),
+            (207, 16),
         ),
         (
             "aresponses",
@@ -2158,7 +2168,7 @@ _QUOTA_JSON_TEXT: Final = '{"type":"input_image","image_url":"data:image/png;bas
             },
             (32, 16),
         ),
-        ("aresponses", {"input": "", "instructions": "b" * 400}, (0, 0)),
+        ("aresponses", {"input": "", "instructions": "b" * 400}, (100, 1024)),
         ("aembedding", {"input": [_QUOTA_TEXT]}, (100, 0)),
         ("atext_completion", {"prompt": [_QUOTA_TEXT], "max_tokens": 16}, (100, 16)),
     ],
@@ -2484,6 +2494,31 @@ async def test_project_token_limit_admits_image_embedding_through_an_alias_of_an
             user_api_key_dict=auth,
             cache=cache,
             data={**request, "input": "word " * 100_000},
+            call_type="aembedding",
+        )
+    assert error.value.status_code == 429
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
+@pytest.mark.parametrize(
+    "backend",
+    ["bedrock/us.twelvelabs.marengo-embed-2-7-v1:0", "bedrock/twelvelabs.marengo-embed-3-0-v1:0"],
+    ids=["marengo_2_7", "marengo_3"],
+)
+@pytest.mark.parametrize("input_type_field", ["input_type", "inputType"])
+async def test_project_token_limit_admits_an_image_marengo_is_asked_to_read_as_an_image(
+    limit_field: str, backend: str, input_type_field: str
+) -> None:
+    handler, cache, auth, request = _project_limited_embedding_call(limit_field, (backend,))
+    image_request: Final = {**request, input_type_field: "image"}
+
+    await handler.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=image_request, call_type="aembedding")
+    with pytest.raises(HTTPException) as error:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth,
+            cache=cache,
+            data={**image_request, "input": "word " * 100_000},
             call_type="aembedding",
         )
     assert error.value.status_code == 429

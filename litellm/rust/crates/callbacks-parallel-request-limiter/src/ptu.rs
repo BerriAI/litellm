@@ -27,7 +27,7 @@ impl Ceiling {
         ((self.tpm_limit as f64 / self.output_to_input_ratio.max(1.0)).trunc() as i64).max(1)
     }
 
-    pub fn normalized(
+    pub fn normalized_tokens(
         &self,
         prompt_tokens: i64,
         completion_tokens: i64,
@@ -42,12 +42,12 @@ impl Ceiling {
 
     pub fn estimate(&self, input_tokens: i64, output_tokens: i64) -> i64 {
         (self
-            .normalized(input_tokens, output_tokens, 0)
+            .normalized_tokens(input_tokens, output_tokens, 0)
             .round_ties_even() as i64)
             .max(1)
     }
 
-    pub fn needed(&self, input_tokens: f64, output_tokens: f64) -> f64 {
+    pub fn needed_tokens(&self, input_tokens: f64, output_tokens: f64) -> f64 {
         (input_tokens.max(0.0)
             + self.cached_input_ratio * 0.0
             + self.output_to_input_ratio * output_tokens.max(0.0))
@@ -55,7 +55,7 @@ impl Ceiling {
         .max(1.0)
     }
 
-    pub fn exceeded(&self, needed_tokens: &str) -> String {
+    pub fn exceeded_message(&self, needed_tokens: &str) -> String {
         format!(
             "This request needs {needed_tokens} normalized tokens, more than your team's PTU share of {} allows in a minute ({}), so it can never be admitted. Lower max_tokens or shorten the prompt.",
             self.model_group, self.tpm_limit
@@ -69,7 +69,7 @@ pub fn beyond_i64(tokens: f64) -> bool {
     tokens >= I64_END
 }
 
-pub fn saturated(tokens: f64) -> i64 {
+pub fn saturate_to_i64(tokens: f64) -> i64 {
     if beyond_i64(tokens) {
         i64::MAX
     } else {
@@ -80,7 +80,7 @@ pub fn saturated(tokens: f64) -> i64 {
 pub fn settlement_tokens(ceiling: Option<&Ceiling>, usage: Option<&Usage>, raw_total: i64) -> i64 {
     match (ceiling, usage) {
         (Some(ceiling), Some(usage)) => ceiling
-            .normalized(
+            .normalized_tokens(
                 usage.prompt_tokens,
                 usage.completion_tokens,
                 usage.cached_tokens,

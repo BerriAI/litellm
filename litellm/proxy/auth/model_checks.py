@@ -19,6 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
@@ -108,7 +109,7 @@ _PROVIDERS_LISTED_ONLY_THROUGH_A_DEPLOYMENT: Final = frozenset(
     {LlmProviders.OPENROUTER.value, LlmProviders.HOSTED_VLLM.value, LlmProviders.LITELLM_PROXY.value}
 )
 
-_Listed: Final = TypeVar("_Listed")
+_Listed = TypeVar("_Listed")
 
 
 async def run_model_listing(listing: Callable[[], _Listed]) -> _Listed:
@@ -148,7 +149,7 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
     if ProviderConfigManager.get_provider_model_info(model=None, provider=llm_provider) is None:
         return None
     return get_valid_models(
-        check_provider_endpoint=llm_provider == LlmProviders.LITELLM_PROXY,
+        check_provider_endpoint=True if llm_provider == LlmProviders.LITELLM_PROXY else None,
         custom_llm_provider=provider,
         litellm_params=litellm_params,
     )
@@ -300,9 +301,9 @@ def get_complete_model_list(
     If list contains wildcard -> return known provider models
     """
 
-    unique_models: Final = []
+    unique_models: Final[list[str]] = []
 
-    def append_unique(models):
+    def append_unique(models: Iterable[str]) -> None:
         for model in models:
             if model not in unique_models and model != SpecialModelNames.no_default_models.value:
                 unique_models.append(model)
@@ -441,7 +442,7 @@ def _provider_base_url_is_set_in_env(provider: str) -> bool:
 def _endpoint_serves_the_provider_catalog(provider: str, litellm_params: LiteLLM_Params | None) -> bool:
     if provider in _PROVIDERS_CHECKED_AGAINST_THE_CATALOG_BEHIND_AN_API_BASE:
         return True
-    deployment_api_base: Final = litellm_params.api_base if litellm_params is not None else None
+    deployment_api_base: Final = configured_api_base(litellm_params) if litellm_params is not None else None
     return not (deployment_api_base or litellm.api_base or _provider_base_url_is_set_in_env(provider))
 
 
@@ -1074,10 +1075,10 @@ def _get_wildcard_models(
     team_id: str | None = None,
     expand_wildcard_routes: bool = True,
 ) -> list[str]:
-    models_to_remove: Final = set()
+    models_to_remove: Final[set[str]] = set()
     routes_to_model: Final = _routes_to_model(_cached_wildcard_routing(llm_router), team_id)
     rival_patterns: Final = _rival_patterns(llm_router, team_id)
-    all_wildcard_models: Final = []
+    all_wildcard_models: Final[list[str]] = []
     for model in unique_models:
         if _check_wildcard_routing(model=model):
             if return_wildcard_routes:

@@ -198,7 +198,9 @@ async fn insert_timeout_environment_child() {
     )
     .await;
     match value.as_str() {
-        "1" => assert!(matches!(result, Err(Error::Transport(error)) if error.dispatched())),
+        "1" => assert!(
+            matches!(result, Err(Error::Transport(error)) if error.may_have_reached_provider())
+        ),
         "3" => assert!(result.is_ok()),
         _ => assert!(matches!(
             result,
@@ -226,7 +228,7 @@ async fn unreachable_server_keeps_the_transport_cause() {
     let cause = std::error::Error::source(&error)
         .and_then(|cause| cause.downcast_ref::<litellm_http::Error>())
         .expect("transport cause");
-    assert!(!cause.dispatched());
+    assert!(!cause.may_have_reached_provider());
     assert_ne!(
         litellm_error::Report::new(&error).to_string(),
         error.to_string()

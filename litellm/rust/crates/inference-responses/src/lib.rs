@@ -134,7 +134,7 @@ impl ResponsesRoute {
                 },
                 config,
             };
-            litellm_inference::diagnostic::provider(
+            litellm_inference::diagnostic::record_provider(
                 &provider.identity.model,
                 &provider.identity.provider,
             );

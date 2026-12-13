@@ -1,8 +1,11 @@
 "use client";
 
 import { useState } from "react";
+import { useWatch } from "react-hook-form";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Checkbox } from "@/components/ui/checkbox";
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { ErrorState } from "@/components/shared/ErrorState";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -11,12 +14,15 @@ import { fetchClient } from "@/lib/http/api";
 import { extractProxyErrorMessage } from "@/lib/http/client";
 import { appDefinitionKey, appResourcesKey, loadAppDefinition, loadAppResources } from "./appApi";
 import { APP_RESOURCE_LABELS, type AppResourceType } from "./appForms";
+import { appDefinitionTypeBody, appDefinitionWithoutAppBody, initialAppDefinitionValues } from "./appDefinitionMapper";
+import { appDefinitionSchema, appResourceTypeSchema } from "./appDefinitionSchema";
 
 export default function AppDefinitionSetting() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const definition = useQuery({ queryKey: appDefinitionKey, queryFn: loadAppDefinition });
-  const [draft, setDraft] = useState<AppResourceType | null>(null);
+  const form = useZodForm(appDefinitionSchema, { defaultValues: initialAppDefinitionValues });
+  const draft = useWatch({ control: form.control, name: "draft" });
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const selected = draft ?? definition.data?.resource_type ?? null;
@@ -29,8 +35,8 @@ export default function AppDefinitionSetting() {
   const resourcesUnavailable = resources.isPending || resources.isError;
   const saveUnavailable = pending || !selected || unchanged;
   const selectResourceType = (value: string | null) => {
-    const resourceType = (Object.keys(APP_RESOURCE_LABELS) as AppResourceType[]).find((type) => type === value);
-    if (resourceType) setDraft(resourceType);
+    const resourceType = appResourceTypeSchema.safeParse(value);
+    if (resourceType.success) form.setValue("draft", resourceType.data);
     setError(null);
   };
   const save = async () => {
@@ -38,12 +44,29 @@ export default function AppDefinitionSetting() {
     setPending(true);
     setError(null);
     try {
-      const response = await fetchClient.PUT("/management/v1/apps/definition", { body: { resource_type: selected } });
+      const response = await fetchClient.PUT("/management/v1/apps/definition", {
+        body: appDefinitionTypeBody(selected, definition.data),
+      });
       if (!response.data) throw new Error(t("apps.saveFailed"));
       queryClient.setQueryData(appDefinitionKey, response.data);
       await queryClient.invalidateQueries({ queryKey: ["app-resources"] });
       await queryClient.invalidateQueries({ queryKey: ["apps"] });
-      setDraft(null);
+      form.setValue("draft", null);
+    } catch (failure) {
+      setError(extractProxyErrorMessage(failure));
+    } finally {
+      setPending(false);
+    }
+  };
+  const saveWithoutApp = async (allowed: boolean) => {
+    setPending(true);
+    setError(null);
+    try {
+      const response = await fetchClient.PUT("/management/v1/apps/definition", {
+        body: appDefinitionWithoutAppBody(allowed, definition.data),
+      });
+      if (!response.data) throw new Error(t("apps.saveFailed"));
+      queryClient.setQueryData(appDefinitionKey, response.data);
     } catch (failure) {
       setError(extractProxyErrorMessage(failure));
     } finally {
@@ -123,6 +146,11 @@ export default function AppDefinitionSetting() {
             )}
           </div>
           <p className="text-xs text-muted-foreground">{t("apps.definition.lockHint")}</p>
+          <CustomersWithoutAppSwitch
+            checked={definition.data.auto_create_customers_without_app}
+            disabled={pending}
+            onChange={(allowed) => void saveWithoutApp(allowed)}
+          />
         </>
       )}
       {error && (
@@ -131,5 +159,26 @@ export default function AppDefinitionSetting() {
         </p>
       )}
     </section>
+  );
+}
+
+function CustomersWithoutAppSwitch({
+  checked,
+  disabled,
+  onChange,
+}: {
+  checked?: boolean;
+  disabled: boolean;
+  onChange: (allowed: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="space-y-1.5 border-t pt-4">
+      <label className="flex items-center gap-2 text-sm font-medium">
+        <Checkbox checked={checked ?? true} disabled={disabled} onCheckedChange={(value) => onChange(value === true)} />
+        {t("apps.definition.autoCreateWithoutApp")}
+      </label>
+      <p className="text-xs text-muted-foreground">{t("apps.definition.autoCreateWithoutAppHint")}</p>
+    </div>
   );
 }

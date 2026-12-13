@@ -22,6 +22,8 @@ pub enum Mode {
     Search,
     VectorStore,
     VideoGeneration,
+    #[serde(rename = "3d_generation")]
+    ThreeDGeneration,
 }
 
 /// Gemini audio generation API the model is served through.
@@ -99,6 +101,8 @@ pub enum Endpoint {
     RealtimeTranslationCalls,
     #[serde(rename = "/v1/realtime/translations/client_secrets")]
     RealtimeTranslationClientSecrets,
+    #[serde(rename = "/v1/live/sessions")]
+    LiveSessions,
     #[serde(rename = "/v1/videos")]
     Videos,
     #[serde(rename = "/v1/ocr")]

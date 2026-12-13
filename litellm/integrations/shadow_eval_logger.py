@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.llm_judge import (
     judge_acompletion,
     parse_json_verdict,
 )
+from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.llms.base_llm.base_utils import type_to_response_format_param
@@ -92,16 +93,27 @@ def _chat_messages(kwargs: Mapping[str, object]) -> tuple[Mapping[str, object], 
 
 def _proxy_wire_body(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     litellm_params: Final = kwargs.get("litellm_params")
-    request: Final = litellm_params.get("proxy_server_request") if isinstance(litellm_params, Mapping) else None
-    body: Final = request.get("body") if isinstance(request, Mapping) else None
+    request: Final[object] = litellm_params.get("proxy_server_request") if isinstance(litellm_params, Mapping) else None
+    body: Final[object] = request.get("body") if isinstance(request, Mapping) else None
     return body if isinstance(body, Mapping) else _EMPTY_METADATA
 
 
 def _chat_request_from_chat(
     kwargs: Mapping[str, object], model_parameters: Mapping[str, object]
 ) -> Mapping[str, object]:
-    """Chat requests are already chat-shaped: the logged model_parameters forward as-is."""
-    return MappingProxyType({**model_parameters, "messages": _chat_messages(kwargs)})
+    """Chat requests are already chat-shaped: the logged model_parameters forward as-is,
+    minus image settings, which a text arm rejects and the text-only judge never sees."""
+    image_only_params: Final = ModelParamHelper.get_image_only_llm_api_params()
+    return MappingProxyType(
+        {
+            **{
+                k: v
+                for k, v in model_parameters.items()
+                if k not in image_only_params and not ModelParamHelper.is_image_config_form_field(k)
+            },
+            "messages": _chat_messages(kwargs),
+        }
+    )
 
 
 # Anthropic params the adapter copies through untranslated; the translatable set comes
@@ -272,7 +284,9 @@ def _responses_final_text(response_obj: object) -> str:
     output: Final = getattr(response, "output", None)
     if not isinstance(output, Sequence):
         return ""
-    items: Final = tuple(item.model_dump() if isinstance(item, BaseModel) else item for item in output)
+    items: Final[tuple[object, ...]] = tuple(
+        item.model_dump() if isinstance(item, BaseModel) else item for item in output
+    )
     if any(not isinstance(item, Mapping) for item in items):
         return ""
     calls: Final = tuple(
@@ -328,7 +342,7 @@ def _guardrail_is_non_mutating(entry: Mapping[str, object], allowed_modes: froze
 
 def _request_mutating_guardrail_ran(request_metadata: Mapping[str, object]) -> bool:
     raw: Final = request_metadata.get("standard_logging_guardrail_information")
-    entries: Final = raw if isinstance(raw, Sequence) else ()
+    entries: Final[Sequence[object]] = raw if isinstance(raw, Sequence) else ()
     return any(
         not _guardrail_is_non_mutating(entry, _NON_MUTATING_GUARDRAIL_MODES)
         for entry in entries
@@ -338,7 +352,7 @@ def _request_mutating_guardrail_ran(request_metadata: Mapping[str, object]) -> b
 
 def request_guardrail_fingerprint(request_metadata: Mapping[str, object]) -> str | None:
     raw: Final = request_metadata.get("standard_logging_guardrail_information")
-    entries: Final = raw if isinstance(raw, Sequence) else ()
+    entries: Final[Sequence[object]] = raw if isinstance(raw, Sequence) else ()
     replay_safe_modes: Final = _NON_MUTATING_GUARDRAIL_MODES - frozenset(("logging_only",))
     relevant: Final = tuple(
         entry
@@ -380,7 +394,7 @@ def _post_guardrail_kwargs(
         return None
     raw_params: Final = kwargs.get("litellm_params")
     litellm_params: Final = raw_params if isinstance(raw_params, Mapping) else _EMPTY_METADATA
-    raw_request: Final = litellm_params.get("proxy_server_request")
+    raw_request: Final[object] = litellm_params.get("proxy_server_request")
     request: Final = raw_request if isinstance(raw_request, Mapping) else _EMPTY_METADATA
     body: Final = guardrail_snapshot.body
     return MappingProxyType(
@@ -656,7 +670,7 @@ def _tool_definitions_text(tools: object) -> str:
     forwarding parameter schemas it does not need to score that."""
     if not isinstance(tools, Sequence) or isinstance(tools, str):
         return ""
-    entries: Final = tuple(
+    entries: Final[tuple[object, ...]] = tuple(
         _field_reader(t)("function") or _field_reader(t)("custom") or t for t in tools if not isinstance(t, str)
     )
     lines: Final = tuple(
