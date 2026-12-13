@@ -498,7 +498,16 @@ def _agent_from_registry(agent_id_or_name: str) -> "AgentResponse | None":
 
 
 async def get_agent_with_read_through(agent_id_or_name: str) -> "AgentResponse | None":
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints.agent_registry import current_agent, global_agent_registry
+    from litellm.proxy.change_requests.routes import change_requests_enabled
+
     agent: Final = _agent_from_registry(agent_id_or_name)
+    review_db_agents: Final = change_requests_enabled() and _db_backed_registries_enabled("agents")
+    if review_db_agents and (agent is None or agent.agent_name in global_agent_registry.db_agent_names):
+        client: Final = proxy_server.prisma_client
+        assert client is not None
+        return await current_agent(client, agent_id_or_name)
     if agent is not None:
         return agent
     if not await agent_registry_read_through.attempt(agent_id_or_name):

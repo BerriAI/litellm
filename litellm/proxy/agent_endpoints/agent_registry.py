@@ -912,6 +912,15 @@ def _readable_agent(db_agent: Mapping[str, object]) -> AgentResponse | None:
         return None
 
 
+async def current_agent(client: PrismaClient, key: str) -> AgentResponse | None:
+    """Read the writer even when a peer cached a miss, an old name or a deleted row."""
+    table: Final = agents_table(client, use_writer=True)
+    row: Final = await table.find_unique(where={"agent_id": key}, include=AGENT_INCLUDE) or await table.find_unique(
+        where={"agent_name": key}, include=AGENT_INCLUDE
+    )
+    return _readable_agent(row.model_dump()) if row is not None else None
+
+
 class AgentRegistry:
     def __init__(self):
         self.agent_list: list[AgentResponse] = []

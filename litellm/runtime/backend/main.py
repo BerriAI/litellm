@@ -24,7 +24,6 @@ DatabaseURLSettings.from_env().apply_to_env()
 
 from litellm.proxy.common_utils.openapi_route import proxy_documentation_route_name
 from litellm.proxy.proxy_server import app
-
 from litellm.runtime.backend.routes.allowlist import (
     BACKEND_EXACT_PATHS,
     BACKEND_MOUNT_PATHS,
@@ -55,6 +54,7 @@ _proxy_lifespan: Final = app.router.lifespan_context
 async def _backend_lifespan(
     app_: Starlette, lifespan: Lifespan[Starlette] = _proxy_lifespan
 ) -> AsyncGenerator[Mapping[str, object], None]:
+    app_.state.component_route_filter = _is_backend_route
     async with lifespan(app_) as state:
         app_.router.routes = [r for r in app_.router.routes if _is_backend_route(r)]
         yield state if state is not None else {}

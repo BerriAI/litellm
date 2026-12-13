@@ -20,7 +20,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
-from starlette.routing import BaseRoute, Match
+from starlette.routing import BaseRoute, Match, Route
 from starlette.types import ASGIApp, Lifespan, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
@@ -91,6 +91,14 @@ def _mount_app(prefix: str, app_of: Callable[[object], ASGIApp] = _module_app) -
     return _register
 
 
+def _include_component_router(app: "FastAPI", module: object) -> None:
+    """A lazy router can arrive after the component has trimmed the startup routes."""
+    router: Final = _module_router(module)
+    allowed: Final[Callable[[BaseRoute], bool] | None] = getattr(app.state, "component_route_filter", None)
+    if allowed is None or all(allowed(route) for route in router.routes):
+        app.include_router(router)
+
+
 def _include_skill_hub(app: "FastAPI", module: object) -> None:
     from litellm.proxy.discovery_endpoints.skill_hub_submissions import router
     from litellm.proxy.discovery_endpoints.skill_scanning import router as scan_router
@@ -154,6 +162,13 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.agent_endpoints.endpoints",
         path_prefixes=("/v1/agents", "/agents", "/agent/"),
+    ),
+    LazyFeature(
+        name="change_requests",
+        route_category=RouteCategory.MANAGEMENT,
+        module_path="litellm.proxy.change_requests.routes",
+        path_prefixes=("/v1/change_requests",),
+        register_fn=_include_component_router,
     ),
     LazyFeature(
         name="gemini_agents",
@@ -770,6 +785,18 @@ def lazy_owned_routes(app: "FastAPI") -> frozenset[int]:
     one of their paths (a config pass-through at /v1/decisions) goes ahead of them, the
     precedence lazy mode gives it when the feature has not loaded by the time the config is read."""
     return frozenset(id(route) for route in chain.from_iterable(_lazy_routes(app).values()))
+
+
+def openapi_features(app: "FastAPI") -> tuple[LazyFeature, ...]:
+    allowed: Final[Callable[[BaseRoute], bool] | None] = getattr(app.state, "component_route_filter", None)
+    if allowed is None:
+        return LAZY_FEATURES
+    return tuple(
+        feature
+        for feature in LAZY_FEATURES
+        if feature.register_fn is not _include_component_router
+        or all(allowed(Route(prefix, endpoint=app)) for prefix in feature.path_prefixes)
+    )
 
 
 def loaded_lazy_modules(app: "FastAPI") -> frozenset[str]:

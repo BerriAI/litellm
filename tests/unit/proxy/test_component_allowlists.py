@@ -422,6 +422,27 @@ def test_component_serves_expected_documentation(
                 assert "/scalar/reference.js" in reference.text
 
 
+@pytest.mark.parametrize(
+    ("component_lifespan", "available"),
+    ((None, True), (_backend_lifespan, True), (_gateway_lifespan, False)),
+    ids=("proxy", "backend", "gateway"),
+)
+def test_cold_change_request_schema(
+    monkeypatch: pytest.MonkeyPatch, component_lifespan: Lifespan[Starlette] | None, available: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    application: Final = FastAPI()
+    if component_lifespan is not None:
+        application.router.lifespan_context = partial(component_lifespan, lifespan=application.router.lifespan_context)
+    monkeypatch.setattr(proxy_server, "app", application)
+    monkeypatch.setattr(application, "openapi", proxy_server.get_openapi_schema)
+    with TestClient(application) as client:
+        schema: Final = client.get("/openapi.json")
+        assert schema.status_code == 200
+        assert ("/v1/change_requests" in schema.json()["paths"]) is available
+
+
 def test_gateway_keeps_memory_summary_and_trims_the_other_debug_routes():
     """The gateway serves /debug/memory/summary, since the RSS that matters is the
     serving worker's and the memory regression e2e test reads it on every gateway

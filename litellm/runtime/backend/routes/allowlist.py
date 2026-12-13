@@ -65,6 +65,7 @@ BACKEND_PATH_PREFIXES: tuple[str, ...] = (
     "/artifact/",
     "/v1/tool/",
     "/v1/agents",
+    "/v1/change_requests/",
     "/agent/daily/activity/",
     # Guardrails admin
     "/v2/guardrails/",
@@ -158,6 +159,7 @@ BACKEND_EXACT_PATHS: frozenset[str] = frozenset(
         "/lens",
         "/alerts",
         "/wrapped/summary",
+        "/v1/change_requests",
         "/openapi.json",
         "/docs",
         "/docs/oauth2-redirect",
