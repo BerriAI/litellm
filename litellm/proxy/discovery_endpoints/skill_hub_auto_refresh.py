@@ -55,12 +55,12 @@ class SkillRefreshSummary:
 def _stored_archive_url(existing: PluginSnapshot) -> Callable[[str, str], str] | None:
     """A scheduled run has no request to read the proxy's public URL from, so the new archive URL keeps the
     base the skill was last published under"""
-    source: Final = existing.manifest.get("source")
-    url: Final = source.get("url") if isinstance(source, dict) else None
-    if not isinstance(url, str) or "/" not in url:
-        return None
-    base: Final = url.rpartition("/")[0]
-    return lambda _name, digest: f"{base}/{digest}.zip"
+    match existing.manifest.get("source"):
+        case {"url": str() as url} if "/" in url:
+            base: Final = url.rpartition("/")[0]
+            return lambda _name, digest: f"{base}/{digest}.zip"
+        case _:
+            return None
 
 
 async def _refresh_skill(name: str, store: PluginUploadStore, client: httpx.AsyncClient) -> _Outcome | str:
@@ -97,47 +97,47 @@ async def refresh_cached_skills(store: PluginUploadStore, client: httpx.AsyncCli
     """Re-fetch every published skill that was imported from a remote Git source, without credentials, and
     publish a new version of each one whose source changed"""
     names: Final = [metadata.name async for metadata in store.public_metadata() if metadata.has_agent_skill_metadata]
-    refreshed: Final[list[str]] = []
-    unchanged: Final[list[str]] = []
-    failed: Final[list[str]] = []
-    for name in names:
-        outcome = await _refresh_skill(name, store, client)
-        if outcome is _Outcome.REFRESHED:
-            refreshed.append(name)
-        elif outcome is _Outcome.UNCHANGED:
-            unchanged.append(name)
-        elif isinstance(outcome, str):
-            failed.append(name)
+    outcomes: Final = [(name, await _refresh_skill(name, store, client)) for name in names]
+    for name, outcome in outcomes:
+        if isinstance(outcome, str):
             verbose_proxy_logger.warning("Skills Hub auto refresh skipped %s: %s", name, outcome)
-    return SkillRefreshSummary(tuple(refreshed), tuple(unchanged), tuple(failed))
+    return SkillRefreshSummary(
+        refreshed=tuple(name for name, outcome in outcomes if outcome is _Outcome.REFRESHED),
+        unchanged=tuple(name for name, outcome in outcomes if outcome is _Outcome.UNCHANGED),
+        failed=tuple(name for name, outcome in outcomes if isinstance(outcome, str)),
+    )
+
+
+async def _run_when_due(prisma_client: "PrismaClient") -> SkillRefreshSummary | None:
+    schedule: Final = await read_reload_schedule(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME)
+    current_time: Final = utc_now()
+    if schedule is None or not shared_run_is_due(schedule, current_time):
+        return None
+    if not await claim_shared_run(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME, schedule, current_time):
+        return None
+
+    from litellm.proxy.discovery_endpoints.skill_hub_endpoints import (  # noqa: PLC0415  # lazy: keeps the Skills Hub routes out of proxy startup
+        import_http_client,
+    )
+    from litellm.repositories.plugin_upload_repository import (  # noqa: PLC0415  # lazy: keeps the Skills Hub routes out of proxy startup
+        PluginUploadRepository,
+    )
+
+    summary: Final = await refresh_cached_skills(PluginUploadRepository(prisma_client), import_http_client())
+    verbose_proxy_logger.info(
+        "Skills Hub auto refresh finished. Refreshed: %s, unchanged: %s, failed: %s",
+        len(summary.refreshed),
+        len(summary.unchanged),
+        len(summary.failed),
+    )
+    return summary
 
 
 async def run_scheduled_skill_refresh(prisma_client: "PrismaClient") -> SkillRefreshSummary | None:
     """Runs the admin-configured refresh when its interval has elapsed. The skills live in the database, so
     one pod claims each interval and the others skip it"""
     try:
-        schedule: Final = await read_reload_schedule(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME)
-        current_time: Final = utc_now()
-        if schedule is None or not shared_run_is_due(schedule, current_time):
-            return None
-        if not await claim_shared_run(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME, schedule, current_time):
-            return None
-
-        from litellm.proxy.discovery_endpoints.skill_hub_endpoints import (  # noqa: PLC0415  # lazy: keeps the Skills Hub routes out of proxy startup
-            import_http_client,
-        )
-        from litellm.repositories.plugin_upload_repository import (  # noqa: PLC0415  # lazy: keeps the Skills Hub routes out of proxy startup
-            PluginUploadRepository,
-        )
-
-        summary: Final = await refresh_cached_skills(PluginUploadRepository(prisma_client), import_http_client())
-        verbose_proxy_logger.info(
-            "Skills Hub auto refresh finished. Refreshed: %s, unchanged: %s, failed: %s",
-            len(summary.refreshed),
-            len(summary.unchanged),
-            len(summary.failed),
-        )
-        return summary
+        return await _run_when_due(prisma_client)
     except Exception as e:  # noqa: BLE001  # a failed refresh must not stop the other periodic reloads
         verbose_proxy_logger.exception("Error in Skills Hub auto refresh: %s", e)
         return None

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import (
     TYPE_CHECKING,
+    Final,
     Protocol,
     TypedDict,
     cast,  # noqa: TID251  # prisma table access is untyped (PrismaWrapper.__getattr__)
@@ -37,7 +38,7 @@ if TYPE_CHECKING:
     from prisma.models import LiteLLM_Config
 
 MODEL_COST_MAP_RELOAD_PARAM_NAME = "model_cost_map_reload_config"
-SKILL_HUB_REFRESH_PARAM_NAME = "skill_hub_refresh_config"
+SKILL_HUB_REFRESH_PARAM_NAME: Final = "skill_hub_refresh_config"
 
 
 class _RevisionIncrement(TypedDict):
@@ -247,7 +248,7 @@ async def claim_shared_run(
 ) -> bool:
     """Job-owned write before a shared run: stamps the last run only while it still holds the value this
     pod read, so of the pods and workers that find the same interval due, exactly one runs it"""
-    claimed = await _config_table(prisma_client).update_many(
+    claimed: Final = await _config_table(prisma_client).update_many(
         data={"last_run_at": ran_at},
         where={"param_name": param_name, "last_run_at": schedule.last_run_at},
     )
