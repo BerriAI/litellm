@@ -1630,9 +1630,9 @@ async def test_delete_cache_access_object_drops_the_group_on_a_peer_worker(monke
     from litellm.proxy.auth.auth_checks import delete_cache_access_object
     from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 
-    handling = UserApiKeyCache()
-    peer = UserApiKeyCache()
-    key = AuthObject.access_group("ag-peer")
+    handling: Final = UserApiKeyCache()
+    peer: Final = UserApiKeyCache()
+    key: Final = AuthObject.access_group("ag-peer")
     for cache in (handling, peer):
         await cache.async_set_cache(
             key=key, value=LiteLLM_AccessGroupTable(access_group_id="ag-peer", access_group_name="peer"), ttl=60

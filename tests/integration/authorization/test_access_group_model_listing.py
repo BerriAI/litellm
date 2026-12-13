@@ -381,6 +381,12 @@ def test_access_group_revocation_reaches_a_warmed_peer_before_the_cache_ttl(
                 model,
                 "key_model_access_denied",
             )
+        _reset_observations(upstream)
+        revoked_keys: Final = {"team": (team_key,), "key": (assigned_key,), "delete": (team_key, assigned_key)}
+        after_revocation: Final = [_chat(peer, model, key, "after revocation") for key in revoked_keys[revocation]]
+        assert [response.status_code for response in after_revocation] == [403] * len(after_revocation), [
+            response.text for response in after_revocation
+        ]
         assert _observed(upstream) == []
 
 
