@@ -19,6 +19,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.callback_utils import CALLBACK_VAR_ENCRYPTED_PREFIX
@@ -808,6 +809,10 @@ async def register_guardrail(
             status_code=400,
             detail="litellm_params.api_base must contain a valid hostname",
         )
+    try:
+        await async_validate_outbound_url(api_base)
+    except SSRFError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     mode: Final = params.get("mode")
     if mode is None:
         raise HTTPException(

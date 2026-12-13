@@ -1937,6 +1937,8 @@ TEAM_B = "team-b"
 
 def _team_scoped_callback(monkeypatch):
     monkeypatch.setattr(litellm, "callbacks", [])
+    # These tests cover which team's requests reach the callback; its address check has its own tests
+    monkeypatch.setattr(litellm, "user_url_validation", False)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
     handler = InMemoryGuardrailHandler()
     handler.initialize_guardrail(

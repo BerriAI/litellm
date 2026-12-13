@@ -194,6 +194,11 @@ def _team_scope(team_id: object) -> str | None:
     return None if applies_to_all_teams else str(team_id)
 
 
+def _apply_team_origin(callback: CustomGuardrail, team_id: object) -> None:
+    callback.team_id = _team_scope(team_id)  # rebind-ok: records the team on the guardrail being loaded
+    callback.team_submitted = bool(team_id)  # rebind-ok: records the team on the guardrail being loaded
+
+
 async def _rotate_guardrail_row(
     prisma_client: PrismaClient,
     row: "prisma_models.LiteLLM_GuardrailsTable | None",
@@ -802,10 +807,9 @@ class InMemoryGuardrailHandler:
             config_file_path=config_file_path,
             llm_router=llm_router,
         )
-        scoped_team_id: Final = _team_scope(team_id)
         try:
             for custom_guardrail_callback in created_callbacks:
-                custom_guardrail_callback.team_id = scoped_team_id
+                _apply_team_origin(custom_guardrail_callback, team_id)
                 _configure_callback_scoping(
                     custom_guardrail_callback,
                     guardrail["guardrail_name"],
@@ -1247,7 +1251,7 @@ class InMemoryGuardrailHandler:
         # (e.g. a config entry whose UUID later collided with a DB row).
         self._sources[guardrail_id] = "db"
         for tracked_callback in self._tracked_callbacks(guardrail_id):
-            tracked_callback.team_id = _team_scope(synced.get("team_id"))
+            _apply_team_origin(tracked_callback, synced.get("team_id"))
         return self.IN_MEMORY_GUARDRAILS.get(guardrail_id)
 
 

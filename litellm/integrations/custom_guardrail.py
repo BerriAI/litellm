@@ -368,6 +368,7 @@ class CustomGuardrail(CustomLogger):
     logging_only_scope: LoggingOnlyScope | None
     logging_only_continue_on_input_failure: bool
     team_id: str | None = None
+    team_submitted: bool = False
 
     stream_scope_default: GuardrailStreamScope = DEFAULT_GUARDRAIL_STREAM_SCOPE
     stream_scope_by_hook: tuple[tuple[str, GuardrailStreamScope], ...] = ()
