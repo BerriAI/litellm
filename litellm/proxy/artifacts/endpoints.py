@@ -1,16 +1,20 @@
-"""JSON routes for artifacts. The dashboard's Artifacts tab and its viewer page are the only clients: a browser
-never loads an artifact's HTML from the gateway as a document."""
+"""Artifact JSON routes and the write-only file transfer for an MCP publish."""
 
-from collections.abc import Mapping
+import asyncio
+from collections.abc import AsyncGenerator, Mapping
 from typing import TYPE_CHECKING, Annotated, Final, Literal, NoReturn, TypeAlias
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
-from pydantic import BaseModel, ConfigDict
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from litellm._logging import verbose_proxy_logger
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.artifacts import limits, service
+from litellm.proxy.artifacts import files, limits, service, uploads
+from litellm.proxy.artifacts.domains import ArtifactDomains
+from litellm.proxy.artifacts.files import MAX_FILES
 from litellm.proxy.artifacts.limits import Audience, StoredLimit
 from litellm.proxy.artifacts.service import (
     ARTIFACT_NOT_FOUND,
@@ -23,6 +27,7 @@ from litellm.proxy.artifacts.service import (
     Viewer,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.route_metadata import RouteCategory, route_category
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -39,6 +44,8 @@ class ArtifactListResponse(BaseModel):
     allow_public_links: bool
     allow_sharing_with_everyone: bool
     recommend_object_storage: bool = False
+    viewer_policy: ArtifactDomains | None = None
+    managed_viewer_fields: tuple[str, ...] = ()
 
 
 async def _enabled(*, library: bool = False) -> "tuple[PrismaClient, ArtifactSettings]":
@@ -112,7 +119,10 @@ async def list_artifacts(
     page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search, scope=scope)
     if isinstance(page, Refused):
         _raise_public(page)
+    can_configure: Final = viewer.is_admin and offset == 0 and scope in ("library", "shared")
     return ArtifactListResponse(
+        viewer_policy=sharing.viewer_policy if can_configure else None,
+        managed_viewer_fields=tuple(sorted(settings.viewer_domains.model_fields_set)) if can_configure else (),
         artifacts=page.artifacts,
         has_more=page.has_more,
         next_offset=page.next_offset,
@@ -122,7 +132,12 @@ async def list_artifacts(
     )
 
 
-@router.get("/public/artifact", tags=["artifacts"], dependencies=_UNCACHED)
+@router.get(
+    "/public/artifact",
+    openapi_extra=route_category(RouteCategory.PUBLIC),
+    tags=["artifacts"],
+    dependencies=_UNCACHED,
+)
 async def open_public_artifact(artifact_id: str) -> OpenedArtifact:
     """An artifact its owner made public, for a visitor who is not signed in. Answers 404 for every other
     artifact, and for all of them unless the admin set ``allow_public_links``."""
@@ -130,6 +145,75 @@ async def open_public_artifact(artifact_id: str) -> OpenedArtifact:
     if not settings.allow_public_links:
         raise HTTPException(status_code=404, detail=ARTIFACT_NOT_FOUND)
     return await _opened(prisma_client, settings, None, artifact_id)
+
+
+async def _bounded_body(request: Request, limit: int) -> AsyncGenerator[bytes, None]:
+    received = 0  # rebind-ok: enforce the total while streaming, even without Content-Length
+    async for chunk in request.stream():
+        received += len(chunk)
+        if received > limit:
+            raise MultiPartException("Upload too large")
+        yield chunk
+
+
+def _upload_error(error: Refused) -> NoReturn:
+    if error == uploads.UNAVAILABLE:
+        raise HTTPException(status_code=503, detail=error.reason)
+    raise HTTPException(status_code=404, detail=error.reason)
+
+
+class _UploadBody(BaseModel, frozen=True):
+    files: tuple[bytes, ...] = Field(min_length=1, max_length=MAX_FILES)
+
+
+@router.post(
+    "/public/artifact/upload",
+    tags=["artifacts"],
+    openapi_extra={
+        **route_category(RouteCategory.PUBLIC),
+        "requestBody": {
+            "required": True,
+            "content": {"multipart/form-data": {"schema": _UploadBody.model_json_schema()}},
+        },
+    },
+)
+async def upload_artifact_files(
+    request: Request, upload_id: Annotated[str, Query(pattern=uploads.UPLOAD_ID)]
+) -> uploads.Completion:
+    """Upload the exact files reserved by litellm_publish_files within five minutes.
+
+    Send one files field per file in the declared order. Do not send gateway credentials.
+    To publish, pass the returned upload_id back to the same MCP tool as the original caller.
+    """
+    await _enabled()
+    reservation: Final = await uploads.pending(upload_id)
+    if isinstance(reservation, Refused):
+        _upload_error(reservation)
+    manifest: Final = reservation.manifest
+    limit: Final = sum(file.size for file in manifest.files) + 64 * 1024
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "multipart/form-data":
+        raise HTTPException(status_code=415, detail="Send multipart/form-data.")
+    try:
+        form: Final = await MultiPartParser(
+            request.headers, _bounded_body(request, limit), max_files=len(manifest.files), max_fields=0
+        ).parse()
+    except (MultiPartException, ValueError) as error:
+        raise HTTPException(status_code=400, detail="Invalid or oversized multipart upload.") from error
+    try:
+        items: Final = form.multi_items()
+        parts: Final = tuple(part for name, part in items if name == "files" and isinstance(part, UploadFile))
+        if len(parts) != len(items) or len(parts) != len(manifest.files):
+            raise HTTPException(status_code=400, detail="Send the declared files in order using the files field.")
+        contents: Final = await asyncio.gather(*(part.read() for part in parts))
+    finally:
+        await form.close()
+    page: Final = await asyncio.to_thread(files.pack, manifest, contents)
+    if isinstance(page, Refused):
+        raise HTTPException(status_code=400, detail=page.reason)
+    refused: Final = await uploads.stage(upload_id, reservation, page)
+    if refused is not None:
+        _upload_error(refused)
+    return uploads.Completion(upload_id=upload_id)
 
 
 @router.get("/artifact/{artifact_id}", tags=["artifacts"], dependencies=_UNCACHED)

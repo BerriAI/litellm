@@ -39,13 +39,13 @@ import { teamDetailHref } from "@/utils/entityLinks";
 import { BadgeLink } from "@/components/shared/BadgeLink";
 import { UserEditView } from "../user_edit_view";
 import OnboardingModal, { InvitationLink } from "@/components/onboarding_link";
-import { formatNumberWithCommas, copyToClipboard as utilCopyToClipboard } from "@/utils/dataUtils";
+import { copyToClipboard as utilCopyToClipboard } from "@/utils/dataUtils";
 import { ArrowLeft, CheckIcon, CopyIcon, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
 import { addTeamToMember, emptyAddTeam } from "./add_team_form/mapper";
 import { addTeamSchema } from "./add_team_form/schema";
-import { getBudgetDurationLabel } from "@/components/common_components/budget_duration_dropdown";
+import { UserBudgetDetails } from "./UserBudgetDetails";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import MCPServerPermissions from "@/components/permissions/MCPServerPermissions";
@@ -84,6 +84,28 @@ interface TeamOption {
 
 const shouldRefreshBudget = (user: UserInfoV2Response, changes: Record<string, unknown>) =>
   user.rollover_max_budget != null || changes.rollover_max_budget !== undefined;
+
+const mergeUpdatedUserData = (
+  userData: UserInfoV2Response,
+  formValues: Partial<UserInfoV2Response>,
+  objectPermission: Record<string, unknown> | null,
+): UserInfoV2Response => ({
+  ...userData,
+  user_email: formValues.user_email ?? userData.user_email,
+  user_alias: formValues.user_alias ?? userData.user_alias,
+  user_role: formValues.user_role ?? userData.user_role,
+  models: formValues.models ?? userData.models,
+  max_budget: formValues.max_budget === undefined ? userData.max_budget : formValues.max_budget,
+  tpm_limit: formValues.tpm_limit === undefined ? userData.tpm_limit : formValues.tpm_limit,
+  rpm_limit: formValues.rpm_limit === undefined ? userData.rpm_limit : formValues.rpm_limit,
+  budget_duration: formValues.budget_duration === undefined ? userData.budget_duration : formValues.budget_duration,
+  budget_limits: formValues.budget_limits === undefined ? userData.budget_limits : formValues.budget_limits,
+  metadata: formValues.metadata ?? userData.metadata,
+  model_max_budget: formValues.model_max_budget ?? userData.model_max_budget,
+  object_permission: objectPermission
+    ? { ...userData.object_permission, ...objectPermission }
+    : userData.object_permission,
+});
 
 export default function UserInfoView({
   userId,
@@ -346,24 +368,9 @@ export default function UserInfoView({
       // Update local state with new values
       if (shouldRefreshBudget(userData, formValues)) {
         setUserData(await userGetInfoV2(accessToken, userData.user_id));
-      } else
-        setUserData({
-          ...userData,
-          user_email: formValues.user_email ?? userData.user_email,
-          user_alias: formValues.user_alias ?? userData.user_alias,
-          user_role: formValues.user_role ?? userData.user_role,
-          models: formValues.models ?? userData.models,
-          max_budget: formValues.max_budget === undefined ? userData.max_budget : formValues.max_budget,
-          tpm_limit: formValues.tpm_limit === undefined ? userData.tpm_limit : formValues.tpm_limit,
-          rpm_limit: formValues.rpm_limit === undefined ? userData.rpm_limit : formValues.rpm_limit,
-          budget_duration:
-            formValues.budget_duration === undefined ? userData.budget_duration : formValues.budget_duration,
-          metadata: formValues.metadata ?? userData.metadata,
-          model_max_budget: formValues.model_max_budget ?? userData.model_max_budget,
-          object_permission: objectPermission
-            ? { ...userData.object_permission, ...objectPermission }
-            : userData.object_permission,
-        });
+      } else {
+        setUserData(mergeUpdatedUserData(userData, formValues, objectPermission));
+      }
 
       toast.success(t("users.userInfo.toasts.updated"));
       setIsEditing(false);
@@ -424,6 +431,7 @@ export default function UserInfoView({
       tpm_limit: userData.tpm_limit,
       rpm_limit: userData.rpm_limit,
       budget_duration: userData.budget_duration,
+      budget_limits: userData.budget_limits,
       metadata: userData.metadata,
       // Without these the per-model budget editor mounts empty and a save
       // replaces the user's existing budgets with whatever was typed.
@@ -710,19 +718,7 @@ export default function UserInfoView({
                   </div>
                 </div>
 
-                <div>
-                  <p className="font-medium">{t("users.userInfo.details.maxBudget")}</p>
-                  <p>
-                    {userData.max_budget !== null && userData.max_budget !== undefined
-                      ? `$${formatNumberWithCommas(userData.max_budget, 4)}`
-                      : unlimited}
-                  </p>
-                </div>
-
-                <div>
-                  <p className="font-medium">{t("users.userInfo.details.budgetReset")}</p>
-                  <p>{getBudgetDurationLabel(userData.budget_duration ?? null)}</p>
-                </div>
+                <UserBudgetDetails userData={userData} />
 
                 <div>
                   <p className="font-medium">{t("users.userInfo.details.metadata")}</p>
