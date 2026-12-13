@@ -1,5 +1,6 @@
 "use client";
 
+import { displayTimestamp } from "@/i18n/displayDate";
 import { ColumnDef } from "@tanstack/react-table";
 
 import { DataTableSortHeader } from "@/components/shared/DataTable";
@@ -30,6 +31,8 @@ export interface ModelGroupInfo {
   health_status?: string;
   health_response_time?: number;
   health_checked_at?: string;
+  pass_through_path?: string | null;
+  pass_through_methods?: string[] | null;
   description?: string;
   custom_tags?: string[] | null;
   custom_metadata?: Record<string, ModelCustomMetadataValue> | null;
@@ -90,6 +93,11 @@ const formatCapabilityName = (key: string) =>
 
 const formatCost = (cost: number) => `$${(cost * 1_000_000).toFixed(4)}`;
 
+const tokenCostLabel = (model: ModelGroupInfo, cost: number | null | undefined): string => {
+  if (model.pass_through_path) return "n/a";
+  return cost ? formatCost(cost) : i18n.t("aiHub.publicModelHubColumns.free");
+};
+
 const formatTokens = (tokens: number | undefined) => {
   if (!tokens) return i18n.t("aiHub.publicModelHubColumns.notAvailable");
   if (tokens >= 1000) return `${(tokens / 1000).toFixed(0)}K`;
@@ -112,6 +120,8 @@ const getModeIcon = (mode: string) => {
       return "🔄";
     case "embedding":
       return "📄";
+    case "passthrough":
+      return "🔀";
     default:
       return "🤖";
   }
@@ -173,12 +183,10 @@ function OverflowChips({ items }: { items: string[] }) {
 }
 
 interface PublicModelHubColumnsDeps {
-  onModelClick: (model: ModelGroupInfo) => void;
   showProviderLogos?: boolean;
 }
 
 export const getPublicModelHubColumns = ({
-  onModelClick,
   showProviderLogos = false,
 }: PublicModelHubColumnsDeps): ColumnDef<ModelGroupInfo>[] => {
   const columns: ColumnDef<ModelGroupInfo>[] = [
@@ -223,7 +231,6 @@ export const getPublicModelHubColumns = ({
           }
           titleClassName="font-mono text-xs font-normal"
           className="max-w-72"
-          onClick={() => onModelClick(row.original)}
         />
       ),
     },
@@ -304,25 +311,17 @@ export const getPublicModelHubColumns = ({
           <div className="flex flex-col gap-0.5 text-xs tabular-nums">
             <span>
               {i18n.t("aiHub.publicModelHubColumns.inputCost", {
-                cost: row.original.input_cost_per_token
-                  ? formatCost(row.original.input_cost_per_token)
-                  : i18n.t("aiHub.publicModelHubColumns.free"),
+                cost: tokenCostLabel(row.original, row.original.input_cost_per_token),
               })}
             </span>
             <span className="text-muted-foreground">
               {i18n.t("aiHub.publicModelHubColumns.outputCost", {
-                cost: row.original.output_cost_per_token
-                  ? formatCost(row.original.output_cost_per_token)
-                  : i18n.t("aiHub.publicModelHubColumns.free"),
+                cost: tokenCostLabel(row.original, row.original.output_cost_per_token),
               })}
             </span>
           </div>
         ) : (
-          <span className="text-sm">
-            {row.original.input_cost_per_token
-              ? formatCost(row.original.input_cost_per_token)
-              : i18n.t("aiHub.publicModelHubColumns.free")}
-          </span>
+          <span className="text-sm">{tokenCostLabel(row.original, row.original.input_cost_per_token)}</span>
         ),
     },
     {
@@ -334,11 +333,7 @@ export const getPublicModelHubColumns = ({
       ),
       size: 110,
       cell: ({ row }) => (
-        <span className="text-sm">
-          {row.original.output_cost_per_token
-            ? formatCost(row.original.output_cost_per_token)
-            : i18n.t("aiHub.publicModelHubColumns.free")}
-        </span>
+        <span className="text-sm">{tokenCostLabel(row.original, row.original.output_cost_per_token)}</span>
       ),
     },
     {
@@ -375,7 +370,7 @@ export const getPublicModelHubColumns = ({
           : i18n.t("aiHub.publicModelHubColumns.notAvailable");
         const lastCheckedLabel = model.health_checked_at
           ? i18n.t("aiHub.publicModelHubColumns.lastChecked", {
-              date: new Date(model.health_checked_at).toLocaleString(),
+              date: displayTimestamp(new Date(model.health_checked_at)),
             })
           : i18n.t("aiHub.publicModelHubColumns.notAvailable");
         return (
@@ -429,11 +424,7 @@ export const getPublicModelHubColumns = ({
     }));
 };
 
-interface PublicAgentHubColumnsDeps {
-  onAgentClick: (agent: AgentCard) => void;
-}
-
-export const getPublicAgentHubColumns = ({ onAgentClick }: PublicAgentHubColumnsDeps): ColumnDef<AgentCard>[] => [
+export const getPublicAgentHubColumns = (): ColumnDef<AgentCard>[] => [
   {
     id: "name",
     accessorKey: "name",
@@ -445,12 +436,7 @@ export const getPublicAgentHubColumns = ({ onAgentClick }: PublicAgentHubColumns
     enableSorting: true,
     sortingFn: "alphanumeric",
     cell: ({ row }) => (
-      <IdentityCell
-        title={row.original.name}
-        titleClassName="font-mono text-xs font-normal"
-        className="max-w-72"
-        onClick={() => onAgentClick(row.original)}
-      />
+      <IdentityCell title={row.original.name} titleClassName="font-mono text-xs font-normal" className="max-w-72" />
     ),
   },
   {
@@ -525,11 +511,7 @@ export const getPublicAgentHubColumns = ({ onAgentClick }: PublicAgentHubColumns
   },
 ];
 
-interface PublicMCPHubColumnsDeps {
-  onServerClick: (server: MCPServerData) => void;
-}
-
-export const getPublicMCPHubColumns = ({ onServerClick }: PublicMCPHubColumnsDeps): ColumnDef<MCPServerData>[] => [
+export const getPublicMCPHubColumns = (): ColumnDef<MCPServerData>[] => [
   {
     id: "server_name",
     accessorKey: "server_name",
@@ -545,7 +527,6 @@ export const getPublicMCPHubColumns = ({ onServerClick }: PublicMCPHubColumnsDep
         title={row.original.server_name}
         titleClassName="font-mono text-xs font-normal"
         className="max-w-72"
-        onClick={() => onServerClick(row.original)}
       />
     ),
   },

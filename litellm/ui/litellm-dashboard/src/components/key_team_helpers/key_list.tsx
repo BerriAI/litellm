@@ -58,6 +58,7 @@ export interface KeyResponse {
   budget_reset_at: string;
   allowed_cache_controls: string[];
   allowed_routes: string[];
+  allowed_ips?: string[] | null;
   key_type: string | null;
   permissions: Record<string, unknown>;
   model_spend: Record<string, number>;
@@ -121,6 +122,7 @@ export interface KeyResponse {
     user_alias: string | null;
     max_budget?: number | null;
     budget_duration?: string | null;
+    spend?: number | null;
   };
   created_by_user?: {
     user_id: string;

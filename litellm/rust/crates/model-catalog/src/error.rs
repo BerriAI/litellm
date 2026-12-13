@@ -49,6 +49,9 @@ pub(crate) enum Repr {
     #[error("must be a JSON object")]
     #[strum_discriminants(strum(serialize = "not_an_object"))]
     NotAnObject,
+    #[error("a host table cannot serve a top-level value that is not a JSON object")]
+    #[strum_discriminants(strum(serialize = "unservable_value"))]
+    UnservableValue,
     #[error("invalid value")]
     #[strum_discriminants(strum(serialize = "invalid"))]
     Invalid(#[source] serde_json::Error),
@@ -118,6 +121,9 @@ pub(crate) enum Repr {
     #[error("not a field litellm reads")]
     #[strum_discriminants(strum(serialize = "unread_field"))]
     UnreadField,
+    #[error("litellm bills some {provider} calls in Rust, which never reads this price")]
+    #[strum_discriminants(strum(serialize = "unbilled_price"))]
+    UnbilledPrice { provider: String },
     #[error("has no rules")]
     #[strum_discriminants(strum(serialize = "no_fallback_rules"))]
     NoFallbackRules,
@@ -138,9 +144,11 @@ impl Error {
 
     pub fn rejects(&self) -> Rejects {
         match self.repr() {
-            Repr::Json(_) | Repr::Empty | Repr::BelowMinimum { .. } | Repr::Shrunk { .. } => {
-                Rejects::Document
-            }
+            Repr::Json(_)
+            | Repr::Empty
+            | Repr::BelowMinimum { .. }
+            | Repr::Shrunk { .. }
+            | Repr::UnservableValue => Rejects::Document,
             Repr::NotAnObject
             | Repr::Invalid(_)
             | Repr::UnknownBlockKey
@@ -162,7 +170,10 @@ impl Error {
             | Repr::NoOffPeakHours
             | Repr::EmptyList
             | Repr::InvalidDate { .. } => Rejects::Row,
-            Repr::MissingProvider | Repr::UnreadField | Repr::NoFallbackRules => Rejects::Nothing,
+            Repr::MissingProvider
+            | Repr::UnreadField
+            | Repr::UnbilledPrice { .. }
+            | Repr::NoFallbackRules => Rejects::Nothing,
         }
     }
 }
@@ -174,6 +185,7 @@ impl Error {
             Repr::Empty | Repr::BelowMinimum { .. } | Repr::Shrunk { .. } => true,
             Repr::Json(_)
             | Repr::NotAnObject
+            | Repr::UnservableValue
             | Repr::Invalid(_)
             | Repr::UnknownBlockKey
             | Repr::UnknownTimezone { .. }
@@ -196,6 +208,7 @@ impl Error {
             | Repr::InvalidDate { .. }
             | Repr::MissingProvider
             | Repr::UnreadField
+            | Repr::UnbilledPrice { .. }
             | Repr::NoFallbackRules => false,
         }
     }
@@ -213,6 +226,7 @@ impl Error {
             | Repr::BelowMinimum { .. }
             | Repr::Shrunk { .. }
             | Repr::NotAnObject
+            | Repr::UnservableValue
             | Repr::UnknownBlockKey
             | Repr::UnknownTimezone { .. }
             | Repr::DuplicatePrice { .. }
@@ -230,6 +244,7 @@ impl Error {
             | Repr::InvalidDate { .. }
             | Repr::MissingProvider
             | Repr::UnreadField
+            | Repr::UnbilledPrice { .. }
             | Repr::NoFallbackRules => false,
         }
     }
@@ -397,6 +412,7 @@ mod tests {
     #[case::below_minimum(Repr::BelowMinimum { actual: 1, minimum: 2 }, Rejects::Document)]
     #[case::shrunk(Repr::Shrunk { actual: 1, reference: 3, ratio: 0.5 }, Rejects::Document)]
     #[case::not_an_object(Repr::NotAnObject, Rejects::Row)]
+    #[case::unservable_value(Repr::UnservableValue, Rejects::Document)]
     #[case::invalid(Repr::Invalid(serde_json::from_str::<Value>("x").unwrap_err()), Rejects::Row)]
     #[case::unknown_block_key(Repr::UnknownBlockKey, Rejects::Row)]
     #[case::missing_provider(Repr::MissingProvider, Rejects::Nothing)]
@@ -419,6 +435,7 @@ mod tests {
     #[case::empty_list(Repr::EmptyList, Rejects::Row)]
     #[case::invalid_date(Repr::InvalidDate { cause: None }, Rejects::Row)]
     #[case::unread_field(Repr::UnreadField, Rejects::Nothing)]
+    #[case::unbilled_price(Repr::UnbilledPrice { provider: "anthropic".into() }, Rejects::Nothing)]
     #[case::no_fallback_rules(Repr::NoFallbackRules, Rejects::Nothing)]
     fn policy_classifies_each_error(#[case] error: Repr, #[case] expected: Rejects) {
         assert_eq!(Error::from(error).rejects(), expected);

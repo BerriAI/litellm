@@ -80,6 +80,9 @@ vi.mock("@/components/networking", async (importOriginal) => {
     getProxyBaseUrl: () => "https://litellm.test",
     fetchMCPServers: (...args: unknown[]) => mockFetchMCPServers(...args),
     fetchMCPToolsets: vi.fn().mockResolvedValue([]),
+    getClaudeCodePluginsList: vi
+      .fn()
+      .mockResolvedValue({ plugins: [{ id: "private-skill", name: "private-skill", enabled: false, source: {} }] }),
     listMCPTools: (...args: unknown[]) => mockListMCPTools(...args),
   };
 });
@@ -122,6 +125,44 @@ describe("UserInfoView add-to-team form", () => {
     mockFetchMCPServers.mockResolvedValue([MCP_SERVER]);
     mockListMCPTools.mockResolvedValue({ tools: [] });
   });
+
+  it.each(["grant", "revoke", "keep"])("saves direct user skills on %s without dropping MCP grants", async (action) => {
+    mockUserGetInfoV2.mockResolvedValue({
+      ...MOCK_USER_DATA,
+      object_permission: {
+        ...MOCK_USER_DATA.object_permission,
+        skills: action === "grant" ? [] : ["private-skill"],
+      },
+    });
+    const user = userEvent.setup();
+    render(<UserInfoView {...defaultProps} initialTab={1} startInEditMode />);
+    const selector = await screen.findByRole("combobox", { name: "Select skills (optional)" });
+    if (action === "grant") {
+      await user.click(selector);
+      await user.click(await screen.findByRole("option", { name: /private-skill/ }));
+      await user.keyboard("{Escape}");
+    } else if (action === "revoke") {
+      await user.click(screen.getByRole("button", { name: "Clear all skills" }));
+    }
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(1));
+    const payload = mockUserUpdateUserCall.mock.calls[0][1];
+    expect(payload).not.toHaveProperty("skills");
+    expect(payload.object_permission).toEqual({
+      ...MOCK_USER_DATA.object_permission,
+      mcp_toolsets: [],
+      skills: action === "revoke" ? [] : ["private-skill"],
+    });
+  });
+
+  it.each(["Internal User", "proxy_admin_viewer", "org_admin"])(
+    "does not expose the Skills writer to %s",
+    async (userRole) => {
+      render(<UserInfoView {...defaultProps} userRole={userRole} initialTab={1} startInEditMode />);
+      await screen.findByRole("button", { name: "Save Changes" });
+      expect(screen.queryByRole("combobox", { name: "Select skills (optional)" })).not.toBeInTheDocument();
+    },
+  );
 
   it("loads only the selected user's Activity, after opening the tab", async () => {
     mockUserDailyActivityAggregatedCall.mockResolvedValue(EMPTY_DAILY_ACTIVITY_RESPONSE);
@@ -189,7 +230,7 @@ describe("UserInfoView add-to-team form", () => {
 
     const openEditor = async (user: ReturnType<typeof userEvent.setup>) => {
       await user.click(await screen.findByRole("button", { name: /edit settings/i }));
-      return screen.findByPlaceholderText("Max spend ($)");
+      return screen.findByPlaceholderText("Max Budget");
     };
 
     beforeEach(() => {
@@ -244,6 +285,44 @@ describe("UserInfoView add-to-team form", () => {
       expect(mockUserUpdateUserCall.mock.calls[0][1]).toMatchObject({ budget_duration: null });
       await openEditor(user);
       expect(screen.getByRole("combobox", { name: "Reset Budget" })).toHaveTextContent("Never resets");
+    });
+
+    it("renders configured budget_limits and model_max_budget in Details and persists budget_limits edits and clears", async () => {
+      mockUserGetInfoV2.mockResolvedValue({
+        ...MOCK_USER_DATA,
+        budget_limits: [{ budget_duration: "24h", max_budget: 15, reset_at: "2026-12-12T00:00:00Z" }],
+        budget_limits_usage: { "24h": { current_spend: 1.5 } },
+        model_max_budget: { "gpt-4": { budget_limit: 5, time_period: "30d" } },
+        model_max_budget_usage: { "gpt-4": { current_spend: 0.75, budget_limit: 5, time_period: "30d" } },
+      });
+
+      const user = setup();
+      render(<UserInfoView {...budgetProps} />);
+
+      await user.click(await screen.findByRole("tab", { name: "Details" }));
+      expect(await screen.findByText(/\$15 per 24h, spent \$1\.5/i)).toBeVisible();
+      expect(screen.getByText(/gpt-4: \$5 per 30d, spent \$0\.75/i)).toBeVisible();
+
+      await user.click(screen.getByRole("button", { name: /edit settings/i }));
+      const inputs = await screen.findAllByPlaceholderText("Max Budget");
+      expect(inputs[0]).toHaveValue(15);
+
+      fireEvent.change(inputs[0], { target: { value: "30" } });
+      await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(1));
+      expect(mockUserUpdateUserCall.mock.calls[0][1].budget_limits).toEqual([
+        { budget_duration: "24h", max_budget: 30 },
+      ]);
+      expect(await screen.findByText(/\$30 per 24h/i)).toBeVisible();
+
+      await user.click(screen.getByRole("button", { name: /edit settings/i }));
+      await user.click(await screen.findByRole("button", { name: "✕" }));
+      await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+      await waitFor(() => expect(mockUserUpdateUserCall).toHaveBeenCalledTimes(2));
+      expect(mockUserUpdateUserCall.mock.calls[1][1].budget_limits).toEqual([]);
+      expect(screen.queryByText(/\$30 per 24h/i)).not.toBeInTheDocument();
     });
   });
 

@@ -89,23 +89,13 @@ shows as `redis.incr router_cooldowns` followed by `redis.ttl router_cooldowns` 
 way (`pod_lock`, `budget_reset`, `spend_queue`, `health_check`, `scheduler_queue`,
 `managed_files`, `mcp_servers`, ...), so a job tick renders `redis.set pod_lock`
 rather than a bare `redis.set`; `tests/unit/test_internal_context.py` scans every
-module under `litellm/` and `enterprise/` that calls a shared cache or declares a
-read or write on the request batch (`reserve_redis_batch_reads`,
-`batch.mget`, `batch.set`, `batch.script`) and fails when
+module under `litellm/` and `enterprise/` that calls a shared cache and fails when
 one has no declared family, with the process-local `InMemoryCache` callers listed
 as the only exemptions. A batch op carries the family that was active when it was
 declared, so the routing prefetch armed before deployment selection
 (`RoutingPrefetch.arm`) is `router_cooldowns` when only cooldown keys go out,
 `router_usage` when only usage counters do, and `router_cooldowns_usage` when both
-ride the same MGET, whichever pipeline or standalone read later settles it. A
-per-request pipeline (`RedisBatch`) that carries ops of
-one family is `"redis.pipeline auth_objects"`; one that carries several owners'
-ops is `"redis.pipeline mixed"` with the sorted family list on
-`litellm.redis.families` and the op count on `litellm.metadata.op_count` (an int,
-never stringified). A cluster client cannot pipeline across slots, so there every
-batch op settles on its own and one write-back of three auth objects shows as three
-parallel `redis.set auth_objects` spans with the same caller, not one pipeline
-span. Every `call_type` the Redis cache layer emits maps to a verb,
+ride the same MGET, whichever pipeline or standalone read later settles it. Every `call_type` the Redis cache layer emits maps to a verb,
 so the `{service} {call_type}` fallback is unreachable for Redis (a test asserts
 it). Postgres helpers are `postgres.{verb} {table}`
 (`"postgres.select LiteLLM_VerificationToken"`, `"postgres.update LiteLLM_TeamTable"`,
@@ -130,12 +120,9 @@ Redis it is also `db.operation.name`), the target lands on
 `litellm.service.target`, and the litellm call chain that issued the call
 (`_retrieve_from_cache <- _async_get_cache`) travels as
 `ServiceLoggerPayload.caller` onto `litellm.service.caller`, with the forwarding
-frames (cache facades, circuit-breaker guards, batch retry wrappers, the native
-execution's `lifecycle`/`streams` drivers) skipped so it names the code that wanted
-the call. A call whose own frames are all forwarders
-(a batch op settled in a task of its own, on a cluster client or a NOSCRIPT retry)
-reports the chain its declaring code captured and threaded through
-`service_caller(...)`, never the forwarders, and `unknown` when there is none.
+frames (cache facades, circuit-breaker guards, the native execution's
+`lifecycle`/`streams` drivers) skipped so it names the code that wanted the call,
+and `unknown` when its own frames are all forwarders.
 The cache key itself is never on the span: it is unbounded and carries key hashes
 and session ids, and the span is already named by key family. Like every other
 span they parent to the
@@ -221,7 +208,7 @@ becomes the global, so server spans export to that backend too.
    can't wait for startup). It binds to the OTel global `ProxyTracerProvider`. Noisy
    non-LLM routes are excluded by default (`mount._DEFAULT_EXCLUDED_ROUTES`): health
    checks (`/health*`), the Prometheus scrape (`/metrics`), and static UI/docs assets
-   (`/litellm-asset-prefix`, `/_next`, `/ui`, `/swagger`, `/docs`, `/redoc`,
+   (`/litellm-asset-prefix`, `/_next`, `/ui`, `/swagger`, `/scalar`, `/docs`,
    `/openapi.json`, favicons, `/.well-known`) — so load-balancer polling, metric
    scrapes, and asset fetches don't flood traces. Entries are substring-matched, so
    `/metrics` also drops the `/model/metrics` admin-analytics spans. Set
@@ -309,20 +296,51 @@ nothing here imports outside it:
   `config.yaml` — the latter reach the config through the logger's constructor
   kwargs. `baggage_team_metadata_keys` is empty by default, so none of a team's
   free-form metadata is promoted until each sub-key is explicitly allowlisted.
+  To suppress service spans that would start their own trace, set `LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS=false`
+  or `emit_background_service_spans: false` under `callback_settings.otel`. That covers background jobs with no
+  request parent and the post-response work (the response-cache write, the Redis batch flush, success-callback DB
+  reads) that would otherwise become a root linked to its request. Model call spans are always exported, and one
+  made after the response, like a shadow eval's classifier call, stays in its request's trace.
   `excluded_services` withholds datastore spans from key/team `callback_vars`
-  destinations while the operator's own exporters keep them: set
+  destinations or the operator's own exporters: set
   `LITELLM_OTEL_EXCLUDED_SERVICES` (comma-separated) or `excluded_services`
   (a YAML list) under `callback_settings.otel`, naming the datastore services
   to withhold (`redis`, `postgres`, `batch_write_to_db`, `redis_*`, or their
-  `db.system.name` spellings `redis` / `postgresql`). Unknown global names are logged
-  as an error and ignored. Team and key callback values are validated when saved,
-  and invalid values are rejected. A span is withheld when its `db.system.name` /
+  `db.system.name` spellings `redis` / `postgresql`). Set
+  `LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE` or `callback_settings.otel.excluded_services_scope`
+  to one of `tenant` (the default), `operator`, or `all` (both). The YAML settings
+  override their environment equivalents. With scope `operator` or `all`, a YAML
+  `excluded_services: null` or `excluded_services: []` clears the global list;
+  omit the YAML list to inherit the environment list. Unknown names are logged and ignored;
+  invalid scopes are logged and use `tenant`. Team and key callback values are
+  validated when saved, and invalid values are rejected. A tenant span is withheld when its `db.system.name` /
   `db.system` attribute is in the set, so request root, auth, guardrail and
   model spans can never be excluded. Team and key destinations can replace the
   global set with `excluded_services` in their own `callback_vars`; `"none"`
   means no datastore spans are excluded, while an omitted value follows the
-  global set. These destination overrides require OTel v2 and are accepted only
-  on `langfuse_otel`, `arize`, `weave_otel` and `newrelic` callbacks.
+  tenant default. Destination overrides do not change the operator policy or set
+  the scope. They require OTel v2 and are accepted only
+  on `langfuse_otel`, `arize`, `weave_otel`, `newrelic` and `mixpanel` callbacks.
+  Restart the proxy to apply changes. The operator policy matches LiteLLM service
+  identity even if the SDK drops span attributes. It applies to LiteLLM-managed
+  OTel v2 operator exporters, including generic OTLP
+  and vendor presets. It filters LiteLLM datastore service calls, not third-party
+  instrumentation, legacy OTel v1, or caller-supplied tracer providers. Request,
+  auth, route, cache phase, and model spans are kept under the default full scope.
+  To also suppress standalone LiteLLM service and job traces, set
+  `LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS=false`. If an operator and a tenant export to the same account, the account
+  can still receive one copy of a span the operator excludes if tenant routing
+  allows it. Tenant exclusions still identify datastores by span attributes, so
+  this can happen even when both exclude the datastore if SDK limits drop or
+  truncate the identifying attributes. With a low SDK span attribute limit,
+  a Postgres tenant copy can retain endpoint metadata, such as the database
+  namespace, that the tenant export normally strips. Without operator filtering,
+  the same account already receives that metadata in the operator copy.
+  If you embed LiteLLM, keep this setting constant across operator logger
+  instances. With different policies in one process, shared-account deduplication
+  can skip the tenant copy based on a sibling logger that does not receive service
+  events, leaving the account without that datastore span. Manually configured
+  SDK destinations pointing to the same account can send duplicate tenant copies.
 - [`baggage.py`](./model/baggage.py) — the single definition of which request-identity
   values are promoted into Baggage (so child spans inherit them) and under which
   attribute keys. A team or key destination can list extra `requester_metadata.<key>`
@@ -347,7 +365,7 @@ nothing here imports outside it:
   - `genai` — the canonical OpenTelemetry GenAI vocabulary, always present.
   - `legacy` — an additional vocabulary using the older semconv-ai / Traceloop
     attribute key names, for backends that read those.
-  - `openinference`, `langfuse`, `weave`, `langtrace` — vendor vocabularies.
+  - `openinference`, `langfuse`, `weave`, `langtrace`, `mixpanel` — vendor vocabularies.
   - `resolve_mappers(names)` turns config names into mapper instances.
 
 ### Plumbing (`plumbing/`)
@@ -388,7 +406,15 @@ lives in [`plumbing/`](./plumbing):
   bills per request on a hosted backend and leaves a histogram that cannot be
   aggregated. So client-supplied and per-request metadata (`requester_metadata`,
   `spend_logs_metadata`, `user_api_key_end_user_id`, `requester_ip_address`) is
-  metric-ineligible and stays on the span, where cardinality is free, and the
+  metric-ineligible and stays on the span, where cardinality is free, unless the
+  operator lists a `requester_metadata.<key>` in `metric_metadata_keys`
+  (`LITELLM_OTEL_METRIC_METADATA_KEYS`). Each listed key is added on top of the
+  ceiling, after the filter, as `litellm.metadata.<key>`. A worker keeps the first 100
+  label sets that carry listed values, each counted with the metric's other labels;
+  later requests are recorded without the listed keys, so the setting adds at most 100
+  series per metric, 200 on token usage, which records input and output apart. Values
+  over 128 characters are dropped.
+  Header paths and identity names are refused there. The
   `hidden_params` label carries only `model_id`, the deployment identity a
   per-deployment panel joins on. `api_base` is excluded despite naming the same
   deployment, because it is a documented per-call parameter and so is caller-chosen

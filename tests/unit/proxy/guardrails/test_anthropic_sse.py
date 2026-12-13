@@ -7,6 +7,7 @@ import pytest
 
 from litellm.proxy.guardrails.anthropic_sse import (
     anthropic_sse_chunks_from_response,
+    anthropic_sse_chunks_with_calls_replaced,
     assemble_anthropic_sse_stream,
 )
 from litellm.types.utils import Choices, ModelResponse
@@ -130,6 +131,7 @@ def _safeguard_results(tool_uses: dict[str, dict[str, str]]) -> list[dict[str, o
 
 SAFEGUARD_RESULTS: Final = _safeguard_results({})
 REFUSAL_STOP_DETAILS: Final = {"type": "refusal", "category": "cyber", "explanation": None}
+CONTAINER: Final = {"id": "container_1", "expires_at": "2026-12-01T00:00:00Z"}
 
 
 @pytest.mark.parametrize(
@@ -137,9 +139,10 @@ REFUSAL_STOP_DETAILS: Final = {"type": "refusal", "category": "cyber", "explanat
     [
         ("end_turn", {"safeguard_results": SAFEGUARD_RESULTS}),
         ("refusal", {"stop_details": REFUSAL_STOP_DETAILS}),
+        ("pause_turn", {"container": CONTAINER}),
         ("pause_turn", {}),
     ],
-    ids=["safeguard_results", "refusal_stop_details", "pause_turn"],
+    ids=["safeguard_results", "refusal_stop_details", "container", "pause_turn"],
 )
 def test_rewritten_stream_keeps_the_upstream_message_delta_fields(stop_reason: str, delta_fields: dict[str, object]):
     """A guardrail that rewrites a streamed response assembles it into the OpenAI shape, which has no
@@ -429,3 +432,16 @@ def test_healthy_stream_with_a_tool_input_that_is_not_json_still_raises():
 
     with pytest.raises(ValueError, match="Failed to parse tool call arguments"):
         anthropic_sse_chunks_from_response(assembled, upstream)
+
+
+@pytest.mark.parametrize(
+    "replacement_texts",
+    [{"toolu_missing": "denied"}, {"toolu_bash": "denied", "toolu_missing": "denied"}],
+    ids=["only-a-missing-call", "a-present-and-a-missing-call"],
+)
+def test_replacing_a_call_the_stream_does_not_carry_is_declined(replacement_texts: dict[str, str]):
+    upstream: Final = _upstream_stream(
+        {"stop_reason": "tool_use", "stop_sequence": None}, tool_uses=(("toolu_bash", "Bash"),)
+    )
+
+    assert anthropic_sse_chunks_with_calls_replaced(upstream, replacement_texts) is None

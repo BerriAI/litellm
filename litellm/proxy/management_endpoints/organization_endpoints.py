@@ -27,11 +27,13 @@ from typing import (
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import ConfigDict, TypeAdapter
+from fastapi.exceptions import RequestValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.models.budget import CUSTOMER_ONLY_BUDGET_FIELDS
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
@@ -41,7 +43,7 @@ from litellm.proxy.auth.auth_checks import (
     get_user_object,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.auth_cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -61,6 +63,8 @@ from litellm.proxy.management_helpers.object_permission_utils import (
     handle_update_object_permission_common,
     prepare_object_permission_upsert,
     reject_ambiguous_mcp_tool_permission_keys,
+    reject_app_grant_change,
+    reject_clearing_app_grants,
 )
 from litellm.proxy.management_helpers.ptu_share_guard import raise_if_teams_hold_ptu_shares
 from litellm.proxy.management_helpers.utils import (
@@ -409,6 +413,7 @@ async def new_organization(
     - budget_id: *Optional[str]* - The id for a budget (tpm/rpm/max budget) for the organization.
     ### IF NO BUDGET ID - CREATE ONE WITH THESE PARAMS ###
     - max_budget: *Optional[float]* - Max budget for org
+    - rollover_max_budget: *Optional[float]* - Does not enable rollover for organization spend. Leave unset for organization budgets.
     - tpm_limit: *Optional[int]* - Max tpm limit for org
     - rpm_limit: *Optional[int]* - Max rpm limit for org
     - tpd_limit: *Optional[int]* - Max tokens per day stored on the org budget. Batch submissions enforce tpd_limit at the key, team and end user scopes only.
@@ -418,7 +423,13 @@ async def new_organization(
     - soft_budget: *Optional[float]* - [Not Implemented Yet] Get a slack alert when this soft budget is reached. Don't block requests.
     - model_max_budget: *Optional[dict]* - Max budget for a specific model
     - budget_duration: *Optional[str]* - Frequency of reseting org budget
-    - metadata: *Optional[dict]* - Metadata for organization, store information for organization. Example metadata - {"extra_info": "some info"}
+    - metadata: *Optional[dict]* - Set `max_budget_alert_emails` to a map such as
+      `{"50": ["finance@example.com"], "100": ["ops@example.com"]}` to email these recipients
+      when combined organization spend reaches each percentage of a positive max_budget.
+      Enable `email` in `general_settings.alerting` and configure an email provider.
+      LiteLLM queues one alert per recipient and threshold in each organization budget period.
+      Removing an address from a threshold cancels pending retries for that address.
+      New recipients only receive alerts for future crossings.
     - blocked: *bool* - Flag indicating if the org is blocked or not - will stop all calls from keys with this org_id.
     - tags: *Optional[List[str]]* - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
     - organization_id: *Optional[str]* - The organization id of the team. Default is None. Create via `/organization/new`.
@@ -507,6 +518,9 @@ async def new_organization(
         except Exception:
             pass
 
+    from litellm.proxy.management_helpers.utils import validate_scalar_budget_attachment
+
+    await validate_scalar_budget_attachment(prisma_client, data.budget_id)
     if data.budget_id is None:
         """
         Every organization needs a budget attached.
@@ -537,6 +551,7 @@ async def new_organization(
     object_permission_id: Final = await _set_object_permission(
         data=data,
         prisma_client=prisma_client,
+        can_grant_apps=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
     )
 
     """
@@ -567,7 +582,7 @@ async def new_organization(
             set_object_metadata_field(
                 object_data=organization_row,
                 field_name=field,
-                value=getattr(data, field),
+                value=attribute_or_none(data, field),
             )
 
     new_organization_row: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(
@@ -695,6 +710,7 @@ async def resolve_organization_daily_activity_scope(
 async def _set_object_permission(
     data: NewOrganizationRequest,
     prisma_client: PrismaClient | None,
+    can_grant_apps: bool = False,
 ) -> str | None:
     """
     Creates the LiteLLM_ObjectPermissionTable record for the organization.
@@ -706,6 +722,7 @@ async def _set_object_permission(
         return None
 
     if data.object_permission is not None:
+        reject_app_grant_change(data.object_permission.apps, None, can_grant_apps)
         await reject_ambiguous_mcp_tool_permission_keys(
             new_mcp_tool_permissions=data.object_permission.mcp_tool_permissions,
             existing_mcp_tool_permissions=None,
@@ -717,6 +734,28 @@ async def _set_object_permission(
         del data.object_permission
         return created_object_permission.object_permission_id
     return None
+
+
+async def _require_assignable_budget(
+    prisma_client: PrismaClient, user_api_key_dict: UserAPIKeyAuth, budget_id: str
+) -> None:
+    from litellm.proxy.management_helpers.utils import validate_scalar_budget_attachment
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Only proxy admins can assign a different budget_id to an organization"},
+        )
+    if await validate_scalar_budget_attachment(prisma_client, budget_id) is None:
+        raise HTTPException(status_code=400, detail={"error": f"Budget not found for budget_id={budget_id}"})
+
+
+def _parse_organization_update(payload: dict[str, object]) -> LiteLLM_OrganizationTableUpdate:
+    flattened: Final = handle_nested_budget_structure_in_organization_update_request(payload)
+    try:
+        return LiteLLM_OrganizationTableUpdate.model_validate(flattened)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors(include_input=False, include_context=False)) from exc
 
 
 @router.patch(
@@ -748,12 +787,8 @@ async def update_organization(
             },
         )
 
-    # Transform UI payload to expected format
     raw_data: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(await request.json())
-    raw_data_with_flat_budget_fields: Final = handle_nested_budget_structure_in_organization_update_request(raw_data)
-
-    # Create validated data model
-    data: Final = LiteLLM_OrganizationTableUpdate(**raw_data_with_flat_budget_fields)
+    data: Final = _parse_organization_update(raw_data)
 
     # Validate budget values are not negative
     if data.max_budget is not None and (not math.isfinite(data.max_budget) or data.max_budget < 0):
@@ -792,6 +827,10 @@ async def update_organization(
     if existing_organization_row is None:
         raise ValueError(f"Organization not found for organization_id={data.organization_id}")
 
+    reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_organization_row.budget_id else None
+    if reassigned_budget_id is not None:
+        await _require_assignable_budget(prisma_client, user_api_key_dict, reassigned_budget_id)
+
     updated_organization_row_json: Final = data.model_dump(exclude_none=True)
     # Merge metadata from existing organization with updated metadata
     if updated_organization_row_json.get("metadata") is not None:
@@ -814,6 +853,7 @@ async def update_organization(
         updated_organization_row = await handle_update_object_permission(
             data_json=updated_organization_row,
             existing_organization_row=existing_organization_row,
+            can_grant_apps=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
 
     budget_fields: Final = {
@@ -822,17 +862,17 @@ async def update_organization(
         if k in _BUDGET_SETTABLE_FIELDS and k in data.model_fields_set
     }
 
-    if budget_fields and existing_organization_row.budget_id:
+    target_budget_id: Final = reassigned_budget_id or existing_organization_row.budget_id
+    if budget_fields and target_budget_id:
         await update_budget(
-            budget_obj=BudgetNewRequest.model_validate(
-                {"budget_id": existing_organization_row.budget_id, **budget_fields}
-            ),
+            budget_obj=BudgetNewRequest.model_validate({"budget_id": target_budget_id, **budget_fields}),
             user_api_key_dict=user_api_key_dict,
         )
 
-    # Remove budget fields from organization update data
     for field in LiteLLM_BudgetTable.model_fields:
         updated_organization_row.pop(field, None)
+    if reassigned_budget_id is not None:
+        updated_organization_row["budget_id"] = reassigned_budget_id
 
     response: Final = await _table(OrganizationRepository(prisma_client)).update(
         where={"organization_id": data.organization_id},
@@ -851,6 +891,7 @@ async def update_organization(
 async def handle_update_object_permission(
     data_json: dict[str, object],
     existing_organization_row: _ObjectPermissionRow,
+    can_grant_apps: bool = False,
 ) -> dict[str, object]:
     """
     Handle the update of object permission for an organization.
@@ -866,6 +907,7 @@ async def handle_update_object_permission(
         data_json=data_json,
         existing_object_permission_id=existing_organization_row.object_permission_id,
         prisma_client=prisma_client,
+        can_grant_apps=can_grant_apps,
     )
 
     # Add the object_permission_id to data_json if one was created/updated
@@ -985,11 +1027,20 @@ async def update_organization_v2(
     }
 
     object_permission_cleared: Final = "object_permission" in present_fields and data.object_permission is None
+    can_grant_apps: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+    await reject_clearing_app_grants(
+        existing_object_permission_id=(
+            existing_organization_row.object_permission_id if object_permission_cleared else None
+        ),
+        can_grant_apps=can_grant_apps,
+        prisma_client=prisma_client,
+    )
     object_permission_upsert: Final = (
         await prepare_object_permission_upsert(
             new_object_permission=data.object_permission.model_dump(exclude_none=True),
             existing_object_permission_id=existing_organization_row.object_permission_id,
             prisma_client=prisma_client,
+            can_grant_apps=can_grant_apps,
         )
         if data.object_permission is not None
         else None
@@ -1074,7 +1125,7 @@ async def delete_organization(
     team_ids_in_deleted_orgs: Final = tuple(team.team_id for team in teams_in_deleted_orgs)
     raise_if_teams_hold_ptu_shares(team_ids_in_deleted_orgs, llm_router)
 
-    deleted_orgs: Final = []
+    deleted_orgs: Final[list[PrismaOrganizationTable]] = []
     for organization_id in data.organization_ids:
         async with prisma_client.tx() as transaction:
             _ = await transaction.query_raw(_LOCK_ORG_TEAMS_SQL, organization_id)
@@ -1660,14 +1711,19 @@ async def organization_member_delete(
             prisma_client=prisma_client,
         )
 
-        if data.user_email is not None and data.user_id is None:
-            existing_user_email_row: Final = await find_member_if_email(data.user_email, prisma_client)
-            data.user_id = existing_user_email_row.user_id
+        member_user_id: Final = await _member_delete_user_id(data, prisma_client)
+
+        await _remove_user_from_organization_teams(
+            user_id=member_user_id,
+            organization_id=data.organization_id,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+        )
 
         member_to_delete: Final = await _table(OrganizationMembershipRepository(prisma_client)).delete(
             where={
                 "user_id_organization_id": {
-                    "user_id": data.user_id,
+                    "user_id": member_user_id,
                     "organization_id": data.organization_id,
                 }
             }
@@ -1677,6 +1733,49 @@ async def organization_member_delete(
     except Exception as e:
         verbose_proxy_logger.exception("Error deleting member from organization: %s", e)
         raise e
+
+
+async def _member_delete_user_id(data: OrganizationMemberDeleteRequest, prisma_client: PrismaClient) -> str:
+    if data.user_id is not None:
+        return data.user_id
+    assert data.user_email is not None, "MemberDeleteRequest.check_user_info requires user_id or user_email"
+    return (await find_member_if_email(data.user_email, prisma_client)).user_id
+
+
+async def _remove_user_from_organization_teams(
+    user_id: str,
+    organization_id: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+) -> None:
+    """Membership in an organization's teams is granted through the organization, so leaving it takes the user off
+    every one of its teams."""
+    organization_teams: Final = await TeamRepository(prisma_client, use_writer=True).find_by_organization_id(
+        organization_id
+    )
+    user: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(where={"user_id": user_id})
+    user_team_ids: Final = frozenset(user.teams if user is not None else ())
+    member_team_ids: Final = tuple(
+        team.team_id
+        for team in organization_teams
+        if team.team_id in user_team_ids or any(member.user_id == user_id for member in team.members_with_roles)
+    )
+    for team_id in member_team_ids:
+        await _remove_user_from_team_unless_already_gone(team_id, user_id, user_api_key_dict)
+
+
+async def _remove_user_from_team_unless_already_gone(
+    team_id: str, user_id: str, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import UserNotInTeamError, team_member_delete
+
+    try:
+        await team_member_delete(
+            data=TeamMemberDeleteRequest(team_id=team_id, user_id=user_id),
+            user_api_key_dict=user_api_key_dict,
+        )
+    except UserNotInTeamError:
+        return
 
 
 async def add_member_to_organization(

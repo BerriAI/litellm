@@ -55,6 +55,7 @@ if [ $? -eq 0 ]; then
 
     # Specify the destination directory
     destination_dir="../../proxy/_experimental/out"
+    mkdir -p "$destination_dir"
 
     # Remove existing files in the destination directory
     rm -rf "$destination_dir"/*

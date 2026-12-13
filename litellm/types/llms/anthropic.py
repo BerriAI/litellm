@@ -3,7 +3,7 @@ from enum import Enum
 from typing import Final, Literal, TypeAlias
 
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
-from pydantic import ConfigDict
+from pydantic import ConfigDict, NonNegativeInt, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -86,6 +86,8 @@ class AnthropicWebSearchTool(TypedDict, total=False):
     cache_control: dict | ChatCompletionCachedContent | None
     max_uses: int | None
     user_location: AnthropicWebSearchUserLocation | None
+    allowed_domains: ReadOnly[Sequence[str] | None]
+    blocked_domains: ReadOnly[Sequence[str] | None]
     defer_loading: bool | None
     allowed_callers: list[str] | None
     input_examples: list[dict[str, object]] | None
@@ -137,6 +139,35 @@ class AnthropicToolSearchToolBM25(TypedDict, total=False):
 
 
 ANTHROPIC_ADVISOR_TOOL_TYPE: Final = "advisor_20260301"
+
+
+class AnthropicAdvisorCacheCreation(TypedDict):
+    ephemeral_5m_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    ephemeral_1h_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+
+
+class AnthropicAdvisorIteration(TypedDict):
+    type: ReadOnly[Literal["advisor_message"]]
+    model: ReadOnly[str]
+    input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    output_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    cache_creation_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    cache_read_input_tokens: ReadOnly[NotRequired[NonNegativeInt | None]]
+    cache_creation: ReadOnly[NotRequired[AnthropicAdvisorCacheCreation | None]]
+
+
+_ADVISOR_ITERATION: Final[TypeAdapter[AnthropicAdvisorIteration]] = TypeAdapter(AnthropicAdvisorIteration)
+
+
+def advisor_iteration(iteration: object) -> AnthropicAdvisorIteration | None:
+    """A ``usage.iterations`` entry read as an advisor sub-inference, the model that ran it and its token counts.
+
+    None for any other entry, and for an advisor entry that names no model or reports counts that are not whole
+    non-negative numbers: such an entry stays in the executor's counts, so its tokens are still billed."""
+    try:
+        return _ADVISOR_ITERATION.validate_python(iteration)
+    except ValidationError:
+        return None
 
 
 class AnthropicAdvisorTool(TypedDict, total=False):
@@ -224,6 +255,7 @@ AllAnthropicToolsValues = (
 
 class AnthropicMcpServerToolConfiguration(TypedDict, total=False):
     allowed_tools: list[str] | None
+    enabled: ReadOnly[bool | None]
 
 
 class AnthropicMcpServerTool(TypedDict, total=False):
@@ -232,6 +264,18 @@ class AnthropicMcpServerTool(TypedDict, total=False):
     name: Required[str]
     tool_configuration: AnthropicMcpServerToolConfiguration
     authorization_token: str
+
+
+class AnthropicMcpToolConfig(TypedDict, total=False):
+    enabled: ReadOnly[bool]
+    defer_loading: ReadOnly[bool]
+
+
+class AnthropicMcpToolset(TypedDict, total=False):
+    type: Required[ReadOnly[Literal["mcp_toolset"]]]
+    mcp_server_name: Required[ReadOnly[str]]
+    default_config: ReadOnly[AnthropicMcpToolConfig]
+    configs: ReadOnly[Mapping[str, AnthropicMcpToolConfig]]
 
 
 class AnthropicMessagesTextParam(TypedDict, total=False):
@@ -252,7 +296,7 @@ class AnthropicMessagesToolUseParam(TypedDict, total=False):
     type: Required[Literal["tool_use"]]
     id: str
     name: str
-    input: dict
+    input: ReadOnly[object]
     cache_control: dict | ChatCompletionCachedContent | None
     caller: ToolCaller | None
 
@@ -456,6 +500,10 @@ class AnthropicMessageThread(TypedDict, total=False):
     previous_message_id: ReadOnly[str]
 
 
+class AnthropicMessagesDiagnostics(TypedDict):
+    previous_message_id: ReadOnly[str | None]
+
+
 class AnthropicMessagesRequestOptionalParams(TypedDict, total=False):
     max_tokens: int | None
     metadata: AnthropicMetadata | dict | None
@@ -472,7 +520,7 @@ class AnthropicMessagesRequestOptionalParams(TypedDict, total=False):
     mcp_servers: list[AnthropicMcpServerTool] | None
     context_management: dict[str, object] | None
     compaction: ReadOnly[AnthropicCompaction | None]
-    container: dict[str, object] | None  # Container config with skills for code execution
+    container: ReadOnly[str | dict[str, object] | None]  # Container id, or config with skills for code execution
     output_format: AnthropicOutputSchema | None  # Structured outputs support
     speed: str | None  # Fast mode support for Opus models
     output_config: AnthropicOutputConfig | None  # Configuration for Claude's output behavior
@@ -481,6 +529,7 @@ class AnthropicMessagesRequestOptionalParams(TypedDict, total=False):
     safeguards: ReadOnly[list[dict[str, object]] | None]
     service_tier: ReadOnly[str | None]
     thread: ReadOnly[AnthropicMessageThread | None]
+    diagnostics: ReadOnly[AnthropicMessagesDiagnostics | None]
 
 
 class AnthropicMessagesRequest(AnthropicMessagesRequestOptionalParams, total=False):
@@ -747,7 +796,7 @@ class AnthropicResponseContentBlockToolUse(LiteLLMBaseModel):
 class AnthropicResponseContentBlockThinking(LiteLLMBaseModel):
     type: Literal["thinking"]
     thinking: str
-    signature: str | None
+    signature: str
 
 
 class AnthropicResponseContentBlockRedactedThinking(LiteLLMBaseModel):
@@ -855,7 +904,7 @@ class AnthropicThinkingBlockBinding(TypedDict, total=False):
 
 
 class AnthropicThinkingParam(TypedDict, total=False):
-    type: ReadOnly[Literal["enabled", "adaptive", "disabled"]]
+    type: ReadOnly[Literal["enabled", "adaptive", "disabled", "between_tools"]]
     budget_tokens: int
     display: ReadOnly[Literal["summarized", "omitted", "updates"]]
     block_binding: ReadOnly[AnthropicThinkingBlockBinding]
@@ -874,6 +923,9 @@ class ANTHROPIC_HOSTED_TOOLS(str, Enum):
     TOOL_SEARCH_TOOL = "tool_search_tool"
 
 
+ANTHROPIC_UNRENDERED_BLOCK_TYPES: Final = frozenset({"fallback"})
+
+
 class ANTHROPIC_BETA_HEADER_VALUES(str, Enum):
     """
     Known beta header values for Anthropic.
@@ -890,6 +942,7 @@ class ANTHROPIC_BETA_HEADER_VALUES(str, Enum):
     FAST_MODE_2026_02_01 = "fast-mode-2026-02-01"
     ADVISOR_TOOL_2026_03_01 = "advisor-tool-2026-03-01"
     PER_TURN_CONTROL_2026_07_01 = "per-turn-control-2026-07-01"
+    SERVER_SIDE_FALLBACK_2026_06_01 = "server-side-fallback-2026-06-01"
     DANGEROUS_TOOL_USE_2026_09_03 = "dangerous-tool-use-2026-09-03"
     MCP_CLIENT_2025_04_04 = "mcp-client-2025-04-04"
     MESSAGE_THREADS_2026_08_12 = "message-threads-2026-08-12"

@@ -1,6 +1,7 @@
 "use client";
 import { useResetDetailState } from "@/hooks/useUrlTab";
 import { useKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
+import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useTeamMemberBudgets } from "@/app/(dashboard)/hooks/teams/useTeamMemberBudgets";
 import { teamMemberBudgetGate } from "@/components/shared/InheritedBudgetHint";
 import { SimpleTooltip } from "@/components/ui/tooltip";
@@ -14,6 +15,7 @@ import {
 } from "@/components/shared/table_cells";
 import {
   DataTable,
+  createSelectionColumn,
   DataTableFilterDrawer,
   DataTableFilterField,
   DataTableSortHeader,
@@ -38,11 +40,15 @@ import { KEY_RATE_LIMIT_SORT_FIELDS } from "../key_team_helpers/key_sorting";
 import { KeyResponse, Team } from "../key_team_helpers/key_list";
 import { Organization } from "../networking";
 import KeyInfoView from "../templates/key_info_view";
+import { TeamKeysBulkActions } from "./TeamKeysBulkActions";
+import { useTeamKeySelection } from "./useTeamKeySelection";
 
 interface TeamVirtualKeysTableProps {
   teamId: string;
   teamAlias?: string;
   organization: Organization | null;
+  initialOwnerFilter?: string;
+  canManageKeys?: boolean;
 }
 
 /**
@@ -51,8 +57,15 @@ interface TeamVirtualKeysTableProps {
  */
 const DEFAULT_SORTING: SortingState = [{ id: "created_at", desc: true }];
 
-export function TeamVirtualKeysTable({ teamId, teamAlias, organization }: TeamVirtualKeysTableProps) {
+export function TeamVirtualKeysTable({
+  teamId,
+  teamAlias,
+  organization,
+  initialOwnerFilter,
+  canManageKeys = false,
+}: TeamVirtualKeysTableProps) {
   const { t } = useTranslation();
+  const { accessToken } = useAuthorized();
   const resetKeyDetailState = useResetDetailState("key_tab");
   const [selectedKey, setSelectedKey] = useState<KeyResponse | null>(null);
   const [sorting, setSorting] = useState<SortingState>(DEFAULT_SORTING);
@@ -60,7 +73,9 @@ export function TeamVirtualKeysTable({ teamId, teamAlias, organization }: TeamVi
     pageIndex: 0,
     pageSize: 50,
   });
-  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
+  const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>(
+    initialOwnerFilter ? [{ id: "user_id", value: initialOwnerFilter }] : [],
+  );
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [searchInput, setSearchInput] = useState("");
   const [searchQuery] = useDebouncedValue(searchInput, { wait: DEBOUNCE_WAIT_MS });
@@ -84,25 +99,37 @@ export function TeamVirtualKeysTable({ teamId, teamAlias, organization }: TeamVi
   const pageIndex = tablePagination.pageIndex;
   const pageSize = tablePagination.pageSize;
 
+  const userFilter = getFilterValue("user_id");
+  const ownerFilter = userFilter === initialOwnerFilter ? initialOwnerFilter : undefined;
   const keyListOptions = {
     teamID: teamId,
     search: searchQuery.trim() || undefined,
-    userID: getFilterValue("user_id"),
+    userID: ownerFilter ? undefined : userFilter,
+    ownerUserID: ownerFilter,
     keyHash: getFilterValue("key_hash"),
     sortBy: sortBy || undefined,
     sortOrder: sortOrder || undefined,
     expand: "user",
   };
 
-  const { data: keys, isPending: isLoading, isFetching, refetch } = useKeys(pageIndex + 1, pageSize, keyListOptions);
+  const {
+    data: keys,
+    isPending: isLoading,
+    isFetching,
+    isPlaceholderData,
+    refetch,
+  } = useKeys(pageIndex + 1, pageSize, keyListOptions);
 
-  const displayKeys = useMemo(() => keys?.keys ?? [], [keys?.keys]);
-
-  const teamMemberBudgetTeamIds = useMemo(
-    () => (displayKeys.some((key) => key.max_budget == null && Boolean(key.user_id)) ? [teamId] : []),
-    [displayKeys, teamId],
+  const displayKeys = useMemo(
+    () => (ownerFilter && isPlaceholderData ? [] : keys?.keys ?? []),
+    [isPlaceholderData, keys?.keys, ownerFilter],
   );
-  const teamMemberBudgets = useTeamMemberBudgets(teamMemberBudgetTeamIds);
+
+  const memberBudgetUserIds = useMemo((): Record<string, string[]> => {
+    const userIds = displayKeys.flatMap((key) => (key.max_budget == null && key.user_id ? [key.user_id] : []));
+    return userIds.length > 0 ? { [teamId]: userIds } : {};
+  }, [displayKeys, teamId]);
+  const teamMemberBudgets = useTeamMemberBudgets(memberBudgetUserIds);
 
   const rowCount = keys?.total_count ?? 0;
   const [expandedAccordions, setExpandedAccordions] = useState<Record<string, boolean>>({});
@@ -549,6 +576,28 @@ export function TeamVirtualKeysTable({ teamId, teamAlias, organization }: TeamVi
     [expandedAccordions, teamMemberBudgets, teamId, organization?.organization_id, t, resetKeyDetailState],
   );
 
+  const keySelectionOptions = {
+    scope: JSON.stringify([teamId, searchInput, columnFilters]),
+    rows: displayKeys,
+    allowed: canManageKeys && Boolean(accessToken),
+    rowsSettled: [!isLoading, !isFetching, !isPlaceholderData, searchInput === searchQuery].every(Boolean),
+  };
+  const keySelection = useTeamKeySelection(keySelectionOptions);
+  const { selectionMode } = keySelection;
+  const tableColumns = useMemo(
+    () =>
+      selectionMode
+        ? [
+            createSelectionColumn<KeyResponse>({
+              rowAriaLabel: ({ original }) =>
+                t("apiKeys.virtualKeysTable.bulkDelete.selectKey", { key: original.key_alias || original.token }),
+            }),
+            ...columns,
+          ]
+        : columns,
+    [selectionMode, columns, t],
+  );
+
   const handleSortingChange = useCallback((updaterOrValue: React.SetStateAction<SortingState>) => {
     setSorting(updaterOrValue);
     setTablePagination((prev) => ({ ...prev, pageIndex: 0 }));
@@ -572,7 +621,11 @@ export function TeamVirtualKeysTable({ teamId, teamAlias, organization }: TeamVi
         <div className="py-4">
           <DataTable
             data={displayKeys}
-            columns={columns}
+            columns={tableColumns}
+            getRowId={(row) => row.token}
+            enableRowSelection={keySelection.rowsSelectable}
+            rowSelection={keySelection.rowSelection}
+            onRowSelectionChange={keySelection.onRowSelectionChange}
             sortingMode="server"
             sorting={sorting}
             onSortingChange={handleSortingChange}
@@ -602,7 +655,19 @@ export function TeamVirtualKeysTable({ teamId, teamAlias, organization }: TeamVi
                     user_id: t("teams.virtualKeysTable.filters.userId"),
                     key_hash: t("teams.virtualKeysTable.filters.keyId"),
                   }}
-                />
+                >
+                  {canManageKeys && accessToken && (
+                    <TeamKeysBulkActions
+                      teamId={teamId}
+                      accessToken={accessToken}
+                      selected={keySelection.selectedKeys}
+                      selectionMode={selectionMode}
+                      disabled={!keySelection.rowsSettled}
+                      onSelectionModeChange={keySelection.setSelectionMode}
+                      onKeysChanged={keySelection.deselect}
+                    />
+                  )}
+                </DataTableToolbar>
                 <DataTableFilterDrawer
                   table={table}
                   open={filtersOpen}

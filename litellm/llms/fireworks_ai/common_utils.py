@@ -3,6 +3,7 @@ from types import MappingProxyType
 from typing import Final
 
 from httpx import Headers
+from pydantic import TypeAdapter
 
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.secret_managers.main import get_secret_str
@@ -24,14 +25,15 @@ def get_fireworks_session_id(litellm_params: Mapping[str, object]) -> str | None
     pins every request to a different Fireworks node and prompt caching never hits.
     """
     params: Final = litellm_params
-    metadata: Final = params.get("metadata")
-    if isinstance(metadata, Mapping) and metadata.get(SESSION_ID_GENERATED_METADATA_KEY):
+    raw_metadata: Final = params.get("metadata")
+    metadata: Final[Mapping[object, object] | None] = raw_metadata if isinstance(raw_metadata, Mapping) else None
+    if metadata is not None and metadata.get(SESSION_ID_GENERATED_METADATA_KEY):
         return None
     for key in ("litellm_session_id", "session_id"):
         value = params.get(key)
         if value:
             return str(value)
-    if isinstance(metadata, Mapping):
+    if metadata is not None:
         value = metadata.get("session_id")
         if value:
             return str(value)
@@ -53,7 +55,8 @@ FIREWORKS_FORWARD_USER_ID_PARAM: Final = "fireworks_forward_user_id"
 
 
 def _authenticated_user_id(metadata: object) -> str | None:
-    user_id: Final = metadata.get("user_api_key_user_id") if isinstance(metadata, Mapping) else None
+    mapping: Final[Mapping[object, object] | None] = metadata if isinstance(metadata, Mapping) else None
+    user_id: Final = mapping.get("user_api_key_user_id") if mapping is not None else None
     return user_id if isinstance(user_id, str) and user_id else None
 
 
@@ -106,7 +109,9 @@ class FireworksAIMixin:
     Common Base Config functions across Fireworks AI Endpoints
     """
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | Headers
+    ) -> BaseLLMException:
         return FireworksAIException(
             status_code=status_code,
             message=error_message,
@@ -118,14 +123,14 @@ class FireworksAIMixin:
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         api_key = self._get_api_key(api_key)
         if api_key is None:
             raise ValueError("FIREWORKS_API_KEY is not set")
@@ -136,6 +141,31 @@ class FireworksAIMixin:
         )
         return self._add_session_affinity_header({**auth_headers, **content_type_header}, litellm_params)
 
-    def _add_session_affinity_header(self, headers: dict, litellm_params: dict) -> dict:
+    def _add_session_affinity_header(self, headers: dict, litellm_params: dict[str, object]) -> dict[str, object]:
         pinned: Final = with_fireworks_session_affinity(headers, litellm_params)
         return dict(pinned)
+
+
+FIREWORKS_SERVED_MODEL_HEADER: Final = "llm_provider-x-firerouter-served-model"
+_ADDITIONAL_HEADERS: Final = TypeAdapter(Mapping[object, object])
+
+
+def get_fireworks_served_model(hidden_params: object) -> str | None:
+    """Return the model that actually served a FireRouter turn from forwarded response headers."""
+    if not isinstance(hidden_params, Mapping):
+        return None
+    additional_headers: Final = _ADDITIONAL_HEADERS.validate_python(hidden_params).get("additional_headers")
+    if not isinstance(additional_headers, Mapping):
+        return None
+    headers: Final = _ADDITIONAL_HEADERS.validate_python(additional_headers)
+    return next(
+        (
+            value.strip()
+            for key, value in headers.items()
+            if isinstance(key, str)
+            and key.lower() == FIREWORKS_SERVED_MODEL_HEADER
+            and isinstance(value, str)
+            and value.strip()
+        ),
+        None,
+    )

@@ -2,37 +2,56 @@
 
 import hashlib
 import json
+import logging
 import re
+import secrets
+import time
 from base64 import urlsafe_b64encode
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from typing import Final
 from urllib.parse import parse_qs, urlparse
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 from starlette.requests import Request
 from starlette.responses import Response
 
 from litellm.caching.caching import DualCache
-from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.llms.base_llm.auth.jwt_signing import rfc7638_thumbprint
+from litellm.proxy.auth.dpop import access_token_hash
+from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
+    encrypt_bearer_token,
+    encrypt_value_helper,
+)
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     _AUTH_CODE_DEBUG_KEY,
     ACCESS_TOKEN_TOKEN_TYPE,
     CONNECT_FLOW_COOKIE_PREFIX,
     GATEWAY_AUTH_CODE_PREFIX,
     GATEWAY_AUTH_CODE_TTL_SECONDS,
+    HOSTED_CLIENT_ROUTES,
+    HOSTED_CREDENTIAL_TTL_SECONDS,
     JWT_BEARER_GRANT_TYPE,
     MANUAL_DELIVERY_AUTH_CODE_TTL_SECONDS,
     MAX_CLIENT_ID_LENGTH,
     SUBJECT_TOKEN_TYPES,
     TOKEN_EXCHANGE_GRANT_TYPE,
     AssertionIdentity,
+    ClaimOutcome,
     ConsentTeam,
+    LookupServerReachability,
     MintedProxyCredential,
+    ProxyCredentialMintFailure,
     SubjectIdentity,
     SubjectTokenRefusal,
+    _claim_refusal,
     _ConnectFlow,
     _GatewayAuthCode,
+    _oauth_error,
     _open_sealed,
     _seal,
     aggregate_authorize,
@@ -46,6 +65,7 @@ from litellm.proxy.mcp_server.gateway_dcr_flow import (
     native_client_authorize,
     open_gateway_dcr_client,
     register_aggregate_client,
+    require_dpop_proof,
     revoke_refresh_token,
     supported_grant_types,
 )
@@ -63,6 +83,8 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
     mint_session_refresh_token,
     mint_session_token,
 )
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.proxy.agent_identity import AgentStamp
 
 MASTER_KEY = "sk-gateway-dcr-flow-tests"
 REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback"
@@ -82,7 +104,7 @@ def _salt_key(monkeypatch):
     monkeypatch.setenv("LITELLM_SALT_KEY", MASTER_KEY)
 
 
-def _request(path="/authorize", query="", cookies=None, method="GET"):
+def _request(path="/authorize", query="", cookies=None, method="GET", headers=()):
     cookie_header = []
     if cookies:
         cookie = SimpleCookie()
@@ -96,7 +118,7 @@ def _request(path="/authorize", query="", cookies=None, method="GET"):
             "scheme": "https",
             "path": path,
             "query_string": query.encode(),
-            "headers": [(b"host", b"llm.example.com"), *cookie_header],
+            "headers": [(b"host", b"llm.example.com"), *cookie_header, *headers],
         }
     )
 
@@ -323,7 +345,7 @@ async def test_authorize_with_session_hands_browser_to_connect_page_with_flow_co
     response = _authorize(client_id, session_user_id="u1")
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     params = parse_qs(location.query)
     handle = params["connect_flow"][0]
     assert set(params) == {"connect_flow"}
@@ -1054,8 +1076,8 @@ class _VendorCredential:
         self.calls = []
         self.state = state
 
-    async def __call__(self, user_id, server_id):
-        self.calls.append((user_id, server_id))
+    async def __call__(self, user_id, server):
+        self.calls.append((user_id, server.server_id))
         return self.state
 
 
@@ -1109,7 +1131,11 @@ async def _finish_connect_page(response, scoped_server=None):
 def _sealed_wire_json(sealed, prefix, debug_key):
     from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 
-    raw = decrypt_value_helper(sealed.removeprefix(prefix), debug_key, return_original_value=False)
+    raw = (
+        decrypt_bearer_token(sealed, prefix=prefix)
+        if prefix == GATEWAY_AUTH_CODE_PREFIX
+        else decrypt_value_helper(sealed.removeprefix(prefix), debug_key, return_original_value=False)
+    )
     assert isinstance(raw, str)
     return json.loads(raw)
 
@@ -1146,23 +1172,25 @@ def test_legacy_server_scope_payloads_open_as_single_server_ids():
         "exp": 2,
         "resource_server_id": "server-1",
     }
-    encrypted_code_payload: Final = encrypt_value_helper(json.dumps(code_payload))
-    assert isinstance(encrypted_code_payload, str)
+    encrypted_code_payload: Final = encrypt_bearer_token(
+        json.dumps(code_payload),
+        prefix=GATEWAY_AUTH_CODE_PREFIX,
+    )
     opened_code: Final = _open_sealed(
-        f"{GATEWAY_AUTH_CODE_PREFIX}{encrypted_code_payload}",
+        encrypted_code_payload,
         GATEWAY_AUTH_CODE_PREFIX,
         _GatewayAuthCode,
         _AUTH_CODE_DEBUG_KEY,
     )
     assert opened_code is not None
     assert opened_code.resource_server_ids == ("server-1",)
-    rejected_code_payload: Final = encrypt_value_helper(
-        json.dumps(code_payload | {"resource_server_ids": ["server-1"]})
+    rejected_code_payload: Final = encrypt_bearer_token(
+        json.dumps(code_payload | {"resource_server_ids": ["server-1"]}),
+        prefix=GATEWAY_AUTH_CODE_PREFIX,
     )
-    assert isinstance(rejected_code_payload, str)
     assert (
         _open_sealed(
-            f"{GATEWAY_AUTH_CODE_PREFIX}{rejected_code_payload}",
+            rejected_code_payload,
             GATEWAY_AUTH_CODE_PREFIX,
             _GatewayAuthCode,
             _AUTH_CODE_DEBUG_KEY,
@@ -1229,7 +1257,7 @@ async def test_scoped_authorize_runs_connect_page_with_sealed_scope():
         response = _scoped_authorize(client_id, SCOPED_RESOURCE)
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     _, cookies = _flow_cookie_from(response)
     assert _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")["resource_server_id"] == (
@@ -1508,7 +1536,7 @@ async def test_unscoped_resources_leave_flow_and_token_byte_identical(resource, 
         response = _scoped_authorize(client_id, resource)
     assert response.status_code == 303
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     _, cookies = _flow_cookie_from(response)
     assert "resource_server_ids" not in _sealed_wire_json(next(iter(cookies.values())), "", "gateway_connect_flow")
@@ -1541,7 +1569,7 @@ async def test_scoped_authorize_delegate_server_stays_unscoped():
         manager.get_mcp_server_by_identifier.return_value = _scoped_mcp_server(delegate_auth_to_upstream=True)
         response = _scoped_authorize(client_id, SCOPED_RESOURCE)
     location = urlparse(response.headers["location"])
-    assert location.path == "/ui/connect"
+    assert location.path == "/ui/connect/"
     assert set(parse_qs(location.query)) == {"connect_flow"}
     assert json.loads((await _describe_page(response)).body)["server_id"] is None
     code = await _finish_connect_page(response)
@@ -1772,17 +1800,37 @@ CONSENT_TEAMS = (ConsentTeam(team_id="team-a", team_alias="Team A"), ConsentTeam
 
 
 class _Minter:
-    def __init__(self, result=None):
-        self.calls = []
-        self.allowed_routes = []
-        self.result = result
+    def __init__(self, result: "MintedProxyCredential | ProxyCredentialMintFailure | None" = None) -> None:
+        self.calls: Final[list[tuple[str, str | None]]] = []
+        self.allowed_routes: Final[list[Sequence[str] | None]] = []
+        self.server_held: Final[list[tuple[int | None, str | None]]] = []
+        self.agents: Final[list[AgentStamp | None]] = []
+        self.result: Final = result
 
-    async def __call__(self, user_id, team_id, allowed_routes=None):
+    async def __call__(
+        self,
+        user_id: str,
+        team_id: str | None,
+        allowed_routes: Sequence[str] | None = None,
+        expires_in: int | None = None,
+        dpop_jkt: str | None = None,
+        agent: AgentStamp | None = None,
+    ) -> "MintedProxyCredential | ProxyCredentialMintFailure":
         self.calls.append((user_id, team_id))
         self.allowed_routes.append(allowed_routes)
+        self.server_held.append((expires_in, dpop_jkt))
+        self.agents.append(agent)
         if self.result is not None:
             return self.result
-        return MintedProxyCredential(key=f"sk-cli-{user_id}", expires_in=3600, user_id=user_id, team_id=team_id)
+        return MintedProxyCredential(
+            key=f"sk-cli-{user_id}",
+            expires_in=3600,
+            user_id=user_id,
+            team_id=team_id,
+            user_role="proxy_admin",
+            user_email=f"{user_id}@example.com",
+            user_alias="Ada Lovelace",
+        )
 
 
 class _ConsentTeams:
@@ -1806,6 +1854,7 @@ async def _native_authorize(client_id, session_user_id="u1", lookup=None, **over
         "response_type": "code",
         "session_user_id": session_user_id,
         "lookup_consent_teams": lookup if lookup is not None else _ConsentTeams(),
+        "lookup_teams_from_database": lookup if lookup is not None else _ConsentTeams(),
     }
     return await native_client_authorize(**{**arguments, **overrides})
 
@@ -1918,6 +1967,26 @@ async def test_native_authorize_without_session_redirects_to_login_before_any_lo
 
 
 @pytest.mark.asyncio
+async def test_a_signed_out_caller_is_sent_to_login_before_the_moyai_connection_is_looked_up():
+    """Anyone can register a client, so a request with no session must cost no connection lookup,
+    whether or not a Moyai deployment is connected."""
+    callback = "https://moyai.example/auth/litellm/callback"
+    client_id = (await _register([callback]))["client_id"]
+    looked_up = []
+
+    async def lookup():
+        looked_up.append(1)
+        return "https://moyai.example"
+
+    response = await _native_authorize(
+        client_id, session_user_id=None, redirect_uri=callback, lookup_hosted_redirect_origin=lookup
+    )
+    assert response.status_code == 303
+    assert response.headers["location"].startswith("https://llm.example.com/sso/key/generate?return_to=")
+    assert looked_up == []
+
+
+@pytest.mark.asyncio
 async def test_native_authorize_validation_failures_never_reach_consent():
     client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
     lookup = _ConsentTeams()
@@ -1935,21 +2004,385 @@ async def test_native_authorize_validation_failures_never_reach_consent():
     assert lookup.calls == []
 
 
+def _connected(moyai_url):
+    async def lookup():
+        return moyai_url
+
+    return lookup
+
+
 @pytest.mark.asyncio
-async def test_native_authorize_refuses_a_hosted_redirect_for_the_proxy_api():
+@pytest.mark.parametrize(
+    ("hosted", "connected_moyai_url"),
+    [
+        ("https://evil.example/cb", None),
+        ("https://evil.example/cb", "https://moyai.example"),
+        ("https://evil.example/cb", "https://evil.example.attacker.test"),
+        ("https://moyai.example/auth/litellm/callback", "https://moyai.example/next"),
+        ("https://moyai.example/cb", "https://moyai.example"),
+        ("https://moyai.example/ui?tab=1/auth/litellm/callback", "https://moyai.example/ui?tab=1"),
+    ],
+)
+async def test_native_authorize_refuses_a_hosted_redirect_for_the_proxy_api(hosted, connected_moyai_url):
     """Registration accepts any https redirect because MCP clients can be hosted, but a
-    proxy-API grant hands out the user's personal key, so it only ever goes back to loopback."""
-    hosted = "https://evil.example/cb"
+    proxy-API grant hands out the user's personal key, so it only goes back to loopback or to
+    the sign-in callback of the one Moyai deployment an admin connected. Another deployment on the
+    same host is not that deployment, and neither is any other address on it."""
     client_id = (await _register([hosted]))["client_id"]
     lookup = _ConsentTeams()
-    response = await _native_authorize(client_id, redirect_uri=hosted, lookup=lookup)
+    response = await _native_authorize(
+        client_id, redirect_uri=hosted, lookup=lookup, lookup_hosted_redirect_origin=_connected(connected_moyai_url)
+    )
     assert response.status_code == 400
     assert json.loads(response.body) == {
         "error": "invalid_request",
-        "error_description": "a proxy-API grant may only redirect to a loopback address",
+        "error_description": (
+            "a proxy-API grant may only redirect to a loopback address or the Moyai deployment an admin connected"
+        ),
     }
     assert "set-cookie" not in response.headers
     assert lookup.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_moyai_deployment_served_under_a_path_signs_in_at_its_own_callback():
+    """Moyai builds its callback from its public URL, so a deployment an admin connected under a path
+    signs in at the callback under that path."""
+    callback = "https://moyai.example/next/auth/litellm/callback"
+    client_id = (await _register([callback]))["client_id"]
+    returned = await _native_authorize(
+        client_id,
+        redirect_uri=callback,
+        lookup=_ConsentTeams(()),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example/next/"),
+    )
+    assert returned.status_code == 303
+    assert returned.headers["location"].startswith(f"{callback}?code=")
+
+
+MOYAI_KEY = ec.generate_private_key(ec.SECP256R1())
+MOYAI_JKT = rfc7638_thumbprint(MOYAI_KEY.public_key())
+
+
+def _token_request(key=MOYAI_KEY, **claims):
+    """A token request carrying an RFC 9449 proof signed by ``key``, or none at all."""
+    if key is None:
+        return _request("/token", method="POST")
+    proof = jwt.encode(
+        {
+            "jti": secrets.token_urlsafe(8),
+            "htm": "POST",
+            "htu": "https://llm.example.com/token",
+            "iat": int(time.time()),
+            **claims,
+        },
+        key,
+        algorithm="ES256",
+        headers={"typ": "dpop+jwt", "jwk": json.loads(jwt.algorithms.ECAlgorithm.to_jwk(key.public_key()))},
+    )
+    return _request("/token", method="POST", headers=[(b"dpop", proof.encode())])
+
+
+async def _moyai_code(cache, also_registered=()):
+    """A hosted Moyai client, its approved authorization code, and the rest of its token request."""
+    callback = "https://moyai.example/auth/litellm/callback"
+    client_id = (await _register([callback, *also_registered]))["client_id"]
+    consent = await _native_authorize(
+        client_id, redirect_uri=callback, lookup_hosted_redirect_origin=_connected("https://moyai.example/")
+    )
+    assert consent.status_code == 200
+    approved = await _complete_consent(consent, cache=cache, team_id="team-b")
+    assert approved.status_code == 303
+    assert approved.headers["location"].startswith(f"{callback}?code=")
+    return (
+        client_id,
+        _code_from(approved),
+        {
+            "redirect_uri": callback,
+            "resource": PROXY_API_RESOURCE,
+            "lookup_hosted_redirect_origin": _connected("https://moyai.example/"),
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_cannot_record_a_proof_answers_unavailable_and_leaves_the_grant_usable():
+    """A shared store outage is a 503 on the token endpoint and the API alike, never a bad-proof
+    refusal, so the client retries with its still-valid code instead of sending the user to sign in."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from fastapi import HTTPException
+
+    cache, minter, down = DualCache(), _Minter(), DualCache()
+    down.redis_cache = MagicMock()
+    down.redis_cache.async_increment = AsyncMock(side_effect=ConnectionError("redis down"))
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "mint_proxy_credential": minter}
+    outage = await _redeem(code, client_id, request=_token_request(), cache=down, **grant)
+    assert (outage.status_code, json.loads(outage.body)["error"]) == (503, "temporarily_unavailable")
+    assert (await _redeem(code, client_id, request=_token_request(), cache=cache, **grant)).status_code == 200
+    proven = _token_request(ath=access_token_hash("credential"))
+    with pytest.raises(HTTPException) as unavailable:
+        await require_dpop_proof(proven, "/token", "credential", MOYAI_JKT, down)
+    assert unavailable.value.status_code == 503
+    assert await require_dpop_proof(proven, "/token", "credential", MOYAI_JKT, cache) is None
+
+
+@pytest.mark.asyncio
+async def test_connected_moyai_login_mints_a_short_lived_key_bound_team_credential_for_inference_routes():
+    """The Moyai deployment an admin connected signs a user in through the same consent flow as
+    ``lite login``. Its credential lives on Moyai's server, so it is minted for the inference routes
+    only, for ten minutes, and bound to the key Moyai proves at the token endpoint. A refresh keeps the
+    team, the limits and the key, and neither grant is answered without a proof from that key."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+
+    unproven = await _redeem(code, client_id, request=_token_request(None), **grant)
+    assert (unproven.status_code, json.loads(unproven.body)["error"]) == (400, "invalid_dpop_proof")
+    redeemed = await _redeem(code, client_id, request=_token_request(), **grant)
+    assert redeemed.status_code == 200
+    payload = json.loads(redeemed.body)
+    assert (payload["token_type"], payload["user_id"], payload["team_id"]) == ("DPoP", "u1", "team-b")
+    assert payload["user_role"] == "proxy_admin"
+    assert (payload["user_email"], payload["user_alias"]) == ("u1@example.com", "Ada Lovelace")
+
+    renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
+    for stranger in (None, ec.generate_private_key(ec.SECP256R1())):
+        refused = await _redeem(None, client_id, request=_token_request(stranger), **renewal)
+        assert (refused.status_code, json.loads(refused.body)["error"]) == (400, "invalid_dpop_proof")
+    proven = _token_request()
+    refreshed = await _redeem(None, client_id, request=proven, **renewal)
+    assert refreshed.status_code == 200
+    assert json.loads(refreshed.body)["token_type"] == "DPoP"
+    replayed = await _redeem(
+        None, client_id, request=proven, **{**renewal, "refresh_token": json.loads(refreshed.body)["refresh_token"]}
+    )
+    assert (replayed.status_code, json.loads(replayed.body)["error"]) == (400, "invalid_dpop_proof")
+    assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
+    assert minter.allowed_routes == [HOSTED_CLIENT_ROUTES, HOSTED_CLIENT_ROUTES]
+    assert minter.server_held == [(HOSTED_CREDENTIAL_TTL_SECONDS, MOYAI_JKT)] * 2
+
+
+MOYAI_CALLBACK = "https://moyai.example/auth/litellm/callback"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "teams, team_id",
+    [((), None), ((ConsentTeam(team_id="team-b"),), "team-b")],
+    ids=["no team", "one team"],
+)
+async def test_a_user_returns_to_the_connected_moyai_without_an_approval_page(teams, team_id):
+    """The admin approved Moyai's sign-in callback by connecting it, so someone with nothing to choose
+    goes straight back with a code for their team, and that code buys the same key-bound credential."""
+    client_id = (await _register([MOYAI_CALLBACK]))["client_id"]
+    returned = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup=_ConsentTeams(teams),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example/"),
+    )
+    assert returned.status_code == 303
+    assert returned.headers["location"].startswith(f"{MOYAI_CALLBACK}?code=")
+    assert "state=client-state-123" in returned.headers["location"]
+    assert returned.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in returned.headers
+    minter = _Minter()
+    redeemed = await _redeem(
+        _code_from(returned),
+        client_id,
+        request=_token_request(),
+        redirect_uri=MOYAI_CALLBACK,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=minter,
+        lookup_hosted_redirect_origin=_connected("https://moyai.example/"),
+    )
+    assert (redeemed.status_code, json.loads(redeemed.body)["token_type"]) == (200, "DPoP")
+    assert minter.calls == [("u1", team_id)]
+
+
+@pytest.mark.asyncio
+async def test_a_user_with_several_teams_only_chooses_one_for_the_connected_moyai():
+    client_id = (await _register([MOYAI_CALLBACK]))["client_id"]
+    chooser = await _native_authorize(
+        client_id, redirect_uri=MOYAI_CALLBACK, lookup_hosted_redirect_origin=_connected("https://moyai.example")
+    )
+    page = chooser.body.decode()
+    assert chooser.status_code == 200
+    assert "Choose a team for Moyai" in page
+    assert '<select id="team_id" name="team_id" required>' in page
+    assert '<button type="submit" class="approve">Continue</button>' in page
+    assert 'name="decision"' not in page
+    continued = await _complete_consent(chooser, team_id="team-a")
+    assert continued.status_code == 303
+    assert continued.headers["location"].startswith(f"{MOYAI_CALLBACK}?code=")
+
+
+@pytest.mark.asyncio
+async def test_the_connected_moyai_sign_in_picks_from_the_teams_in_the_database():
+    """Nobody reviews a team picked without an approval page, so it comes from the database row the
+    minter re-checks: a user the cache still shows with no team returns with the team they just joined,
+    and one it shows with a single team is asked which of their two to use. Every other sign-in keeps
+    reading the cached user."""
+    client_id = (await _register([MOYAI_CALLBACK, LOOPBACK_REDIRECT_URI]))["client_id"]
+    cached, moyai = _ConsentTeams(()), {"lookup_hosted_redirect_origin": _connected("https://moyai.example")}
+    joined_first_team = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup_consent_teams=cached,
+        lookup_teams_from_database=_ConsentTeams((ConsentTeam(team_id="team-b"),)),
+        **moyai,
+    )
+    minter = _Minter()
+    await _redeem(
+        _code_from(joined_first_team),
+        client_id,
+        request=_token_request(),
+        redirect_uri=MOYAI_CALLBACK,
+        resource=PROXY_API_RESOURCE,
+        mint_proxy_credential=minter,
+        **moyai,
+    )
+    assert minter.calls == [("u1", "team-b")]
+    joined_second_team = await _native_authorize(
+        client_id,
+        redirect_uri=MOYAI_CALLBACK,
+        lookup_consent_teams=cached,
+        lookup_teams_from_database=_ConsentTeams(),
+        **moyai,
+    )
+    assert (
+        '<option value="team-a">Team A</option><option value="team-b">team-b</option>'
+        in joined_second_team.body.decode()
+    )
+    assert cached.calls == []
+    database = _ConsentTeams()
+    await _native_authorize(client_id, lookup_consent_teams=cached, lookup_teams_from_database=database, **moyai)
+    assert (cached.calls, database.calls) == (["u1"], [])
+
+
+@pytest.mark.asyncio
+async def test_a_client_on_the_users_own_machine_is_still_asked_to_approve_while_moyai_is_connected():
+    """The admin approved one callback, the connected deployment's. A loopback client still needs the
+    user's own Approve before a code is sent there."""
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    consent = await _native_authorize(
+        client_id,
+        lookup=_ConsentTeams((ConsentTeam(team_id="team-b"),)),
+        lookup_hosted_redirect_origin=_connected("https://moyai.example"),
+    )
+    assert consent.status_code == 200
+    assert '<button type="submit" name="decision" value="approve"' in consent.body.decode()
+    assert '<button type="submit" name="decision" value="deny"' in consent.body.decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grant_type", ["authorization_code", "refresh_token"])
+async def test_a_token_request_without_its_dpop_proof_never_looks_up_the_moyai_connection(grant_type):
+    """Holding a code or a refresh token is not enough to make the gateway read the connection: the
+    request must first prove the key, on redemption as on renewal."""
+    cache, minter, looked_up = DualCache(), _Minter(), []
+
+    async def lookup():
+        looked_up.append(1)
+        return "https://moyai.example"
+
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    if grant_type == "refresh_token":
+        payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+        grant = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
+        code = None
+    unproven = await _redeem(
+        code, client_id, request=_token_request(key=None), **{**grant, "lookup_hosted_redirect_origin": lookup}
+    )
+    assert (unproven.status_code, json.loads(unproven.body)["error"]) == (400, "invalid_dpop_proof")
+    assert looked_up == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example", "https://moyai.example/next"])
+async def test_a_code_issued_before_moyai_was_disconnected_is_not_redeemed(connected_now):
+    """A code an admin's disconnect overtakes buys no credential, and neither does one overtaken by
+    a different deployment being connected, on another host or on the same one. The refusal spends
+    nothing, so the same code is redeemed once the deployment is connected again."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+
+    disconnected = {**grant, "lookup_hosted_redirect_origin": _connected(connected_now)}
+    refused = await _redeem(code, client_id, request=_token_request(), **disconnected)
+    assert json.loads(refused.body) == {
+        "error": "invalid_grant",
+        "error_description": "the Moyai deployment this sign-in was issued to is not connected",
+    }
+    assert refused.status_code == 400
+    assert minter.calls == []
+
+    reconnected = await _redeem(code, client_id, request=_token_request(), **grant)
+    assert reconnected.status_code == 200
+    assert minter.calls == [("u1", "team-b")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", [None, "https://another-moyai.example", "https://moyai.example/next"])
+async def test_disconnecting_moyai_ends_its_sign_ins_at_their_next_renewal(connected_now):
+    """Once an admin disconnects Moyai, or connects a different deployment on another host or on the
+    same one, the sign-ins the old one holds stop renewing, so its access ends when the ten-minute
+    credential runs out. A refused renewal spends nothing: reconnecting the same deployment lets the
+    same sign-in continue."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache)
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+    renewal = {**grant, "grant_type": "refresh_token", "refresh_token": payload["refresh_token"]}
+
+    disconnected = {**renewal, "lookup_hosted_redirect_origin": _connected(connected_now)}
+    refused = await _redeem(None, client_id, request=_token_request(), **disconnected)
+    assert json.loads(refused.body) == {
+        "error": "invalid_grant",
+        "error_description": "the Moyai deployment this sign-in was issued to is not connected",
+    }
+    assert refused.status_code == 400
+    assert minter.calls == [("u1", "team-b")]
+
+    reconnected = await _redeem(None, client_id, request=_token_request(), **renewal)
+    assert reconnected.status_code == 200
+    assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected_now", ["https://moyai.example", "https://next-moyai.example"])
+async def test_a_sign_in_whose_client_lists_another_deployment_is_never_renewed(connected_now):
+    """A sign-in does not record which callback it used. A client that registers the next deployment's
+    address next to the current one must not carry its sign-in across the switch, so it is not renewed
+    under either."""
+    cache, minter = DualCache(), _Minter()
+    client_id, code, grant = await _moyai_code(cache, ["https://next-moyai.example/auth/litellm/callback"])
+    grant = {**grant, "cache": cache, "mint_proxy_credential": minter}
+    payload = json.loads((await _redeem(code, client_id, request=_token_request(), **grant)).body)
+    renewal = {
+        **grant,
+        "grant_type": "refresh_token",
+        "refresh_token": payload["refresh_token"],
+        "lookup_hosted_redirect_origin": _connected(connected_now),
+    }
+    refused = await _redeem(None, client_id, request=_token_request(), **renewal)
+    assert (refused.status_code, json.loads(refused.body)["error"]) == (400, "invalid_grant")
+    assert minter.calls == [("u1", "team-b")]
+
+
+@pytest.mark.asyncio
+async def test_loopback_login_still_mints_the_unrestricted_credential():
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    cache, minter = DualCache(), _Minter()
+    redeemed = await _redeem_native(await _native_code(client_id, cache=cache), client_id, minter, cache=cache)
+    refreshed = await _refresh_native(json.loads(redeemed.body)["refresh_token"], client_id, minter, cache)
+    assert (redeemed.status_code, refreshed.status_code) == (200, 200)
+    assert json.loads(redeemed.body)["token_type"] == "Bearer"
+    assert minter.allowed_routes == [None, None]
+    assert minter.server_held == [(None, None), (None, None)]
 
 
 @pytest.mark.asyncio
@@ -2090,7 +2523,7 @@ async def test_native_code_redeems_for_the_proxy_credential_and_a_rotating_refre
     rotated = json.loads(refreshed.body)
     assert minter.calls[-1] == ("u1", "team-b")
     assert rotated["access_token"] == "sk-cli-u1"
-    assert rotated["team_id"] == "team-b"
+    assert (rotated["team_id"], rotated["user_role"]) == ("team-b", "proxy_admin")
     assert rotated["refresh_token"] != payload["refresh_token"]
     assert _opened_refresh(rotated["refresh_token"], client_id).team_id == "team-b"
 
@@ -2497,6 +2930,7 @@ def test_native_client_auth_contract_points_every_endpoint_at_this_proxy():
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "revocation_endpoint_auth_methods_supported": ["none"],
+        "dpop_signing_alg_values_supported": ["ES256"],
     }
 
 
@@ -2969,7 +3403,7 @@ async def test_connect_flow_retains_step_up_scope_until_the_vendor_grants_it():
     described = await _describe_page(response, scoped_server=server, vendor=vendor)
     assert json.loads(described.body)["requested_scopes"] == ["tools.write"]
     assert json.loads(described.body)["connected"] is False
-    vendor.assert_awaited_once_with("u1", server.server_id, ("tools.write",))
+    vendor.assert_awaited_once_with("u1", server)
     premature = await _complete_page(response, scoped_server=server, vendor=vendor)
     assert premature.status_code == 400
     vendor.return_value = "present"
@@ -3049,9 +3483,9 @@ async def test_step_up_validates_every_target_before_credential_reads_and_preser
         pending = await describe_connect_flow(_request(cookies=cookies), handle, "u1", vendor, reachable)
         assert json.loads(pending.body)["server_id"] == second.server_id
         assert json.loads(pending.body)["requested_scopes"] == ["second.write"]
-        assert [call.args for call in vendor.await_args_list] == [
-            ("u1", first.server_id, ("first.write",)),
-            ("u1", second.server_id, ("second.write",)),
+        assert [(user, target.server_id) for user, target in (call.args for call in vendor.await_args_list)] == [
+            ("u1", first.server_id),
+            ("u1", second.server_id),
         ]
         vendor.reset_mock()
         wrong_user = await describe_connect_flow(_request(cookies=cookies), handle, "u2", vendor, reachable)
@@ -3303,7 +3737,7 @@ async def test_gateway_scope_still_narrows_when_the_resource_does_not_resolve() 
     assert sealed_flow["resource_server_id"] == "alpha-id"
 
 
-ID_JAG = "eyJhbGciOiJSUzI1NiIsInR5cCI6Im9hdXRoLWlkLWphZytqd3QifQ.eyJzdWIiOiJ1MSJ9.idp-signature"
+ID_JAG: Final = "fake-jwt"
 REQUESTING_APP = "0oa-requesting-app"
 ASSERTED = AssertionIdentity(
     user_id="u1",
@@ -3499,3 +3933,498 @@ def test_aggregate_metadata_advertises_basic_client_auth_only_with_the_grant_tha
     assert isinstance(methods, list)
     assert ("client_secret_basic" in methods) is jwt_bearer_available
     assert "none" in methods and "client_secret_post" in methods
+
+
+async def _authorized_flow(servers: Sequence[MCPServer], scope: str | None = None) -> tuple[str, Response]:
+    from unittest.mock import patch
+
+    client_id: Final = (await _register([REDIRECT_URI]))["client_id"]
+    with patch(_MANAGER_PATCH) as manager:
+        manager.get_mcp_server_by_identifier.side_effect = {server.name: server for server in servers}.get
+        return client_id, _scoped_authorize(client_id, "https://llm.example.com/mcp", scope=scope)
+
+
+async def _finish(
+    authorized: Response,
+    selected: Sequence[str],
+    servers: Sequence[MCPServer],
+    cache: DualCache,
+    decision: str | None = None,
+    reachable: LookupServerReachability | None = None,
+) -> Response:
+    from unittest.mock import patch
+
+    handle, cookies = _flow_cookie_from(authorized)
+
+    async def vendor_credential(user_id: str, server: MCPServer, requested_scopes: tuple[str, ...] = ()) -> str:
+        return "present"
+
+    with patch(_MANAGER_PATCH) as manager:
+        manager.get_mcp_server_by_identifier.side_effect = {server.name: server for server in servers}.get
+        manager.get_mcp_server_by_id.side_effect = {server.server_id: server for server in servers}.get
+        manager.get_registry.return_value = {server.server_id: server for server in servers}
+        return await complete_connect_flow(
+            request=_request("/authorize/complete", cookies=cookies, method="POST"),
+            flow_handle=handle,
+            session_user_id="u1",
+            cache=cache,
+            decision=decision,
+            lookup_vendor_credential=vendor_credential,
+            lookup_server_reachability=reachable or _ServerReachability(),
+            selected_server_ids=selected,
+            master_key=MASTER_KEY,
+        )
+
+
+async def _complete_with_selection(
+    selected: Sequence[str],
+    servers: Sequence[MCPServer],
+    decision: str | None = None,
+    scope: str | None = None,
+    reachable: LookupServerReachability | None = None,
+) -> tuple[str, Response]:
+    client_id, authorized = await _authorized_flow(servers, scope)
+    return client_id, await _finish(authorized, selected, servers, DualCache(), decision, reachable)
+
+
+def _sealed_code_from(completed: Response) -> tuple[str, Mapping[str, object]]:
+    code: Final = parse_qs(urlparse(completed.headers["location"]).query)["code"][0]
+    return code, _sealed_wire_json(code, GATEWAY_AUTH_CODE_PREFIX, "gateway_authorization_code")
+
+
+async def _session_servers(code: str, client_id: str) -> tuple[str, ...] | None:
+    token_response: Final = await _redeem(code, client_id, resource="https://llm.example.com/mcp")
+    assert token_response.status_code == 200
+    return _opened_principal(json.loads(token_response.body)).resource_server_ids
+
+
+CATALOG: Final = _scoped_mcp_server(name="catalog", auth_type="api_key")
+WAREHOUSE: Final = _scoped_mcp_server(name="warehouse", oauth2_flow="client_credentials")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "picked",
+    [
+        _scoped_mcp_server(name="tracker"),
+        _scoped_mcp_server(name="delegated", delegate_auth_to_upstream=True),
+        _scoped_mcp_server(name="relayed", per_server_oauth_discovery=True),
+        _scoped_mcp_server(name="headers", auth_type="api_key", extra_headers=["Authorization"]),
+        WAREHOUSE,
+    ],
+)
+async def test_picked_servers_scope_the_session_token(picked: MCPServer) -> None:
+    inventory: Final = _scoped_mcp_server(name="inventory", auth_type="api_key")
+    client_id, completed = await _complete_with_selection(
+        ("catalog-id", picked.server_id, "catalog-id"), (CATALOG, picked, inventory)
+    )
+    assert completed.status_code == 303
+    code, sealed = _sealed_code_from(completed)
+    assert sealed["resource_server_ids"] == ["catalog-id", picked.server_id]
+    assert await _session_servers(code, client_id) == ("catalog-id", picked.server_id)
+
+
+@pytest.mark.asyncio
+async def test_servers_that_were_not_picked_stay_out() -> None:
+    unpicked: Final = _scoped_mcp_server(name="tracker")
+    client_id, completed = await _complete_with_selection(("catalog-id",), (CATALOG, WAREHOUSE, unpicked))
+    assert completed.status_code == 303
+    code, _ = _sealed_code_from(completed)
+    assert await _session_servers(code, client_id) == ("catalog-id",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", [(), ("",), (" ", "\t")])
+async def test_without_a_pick_the_unscoped_flow_mints_an_unscoped_code(selected: tuple[str, ...]) -> None:
+    _, completed = await _complete_with_selection(selected, (CATALOG, WAREHOUSE))
+    assert completed.status_code == 303
+    _, sealed = _sealed_code_from(completed)
+    assert "resource_server_ids" not in sealed
+    assert "resource_server_id" not in sealed
+
+
+@pytest.mark.asyncio
+async def test_picks_of_deleted_servers_are_dropped() -> None:
+    client_id, completed = await _complete_with_selection(("deleted-id", "catalog-id"), (CATALOG,))
+    assert completed.status_code == 303
+    code, _ = _sealed_code_from(completed)
+    assert await _session_servers(code, client_id) == ("catalog-id",)
+
+
+@pytest.mark.asyncio
+async def test_finish_refuses_when_every_pick_is_gone() -> None:
+    _, completed = await _complete_with_selection(("deleted-id",), (CATALOG, WAREHOUSE))
+    assert completed.status_code == 400
+    assert json.loads(completed.body) == {
+        "error": "invalid_request",
+        "error_description": "the requested MCP server is no longer available",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_refused_finish_can_be_retried_with_picks_that_can_be_granted() -> None:
+    client_id, authorized = await _authorized_flow((CATALOG,))
+    cache: Final = DualCache()
+    refused: Final = await _finish(authorized, ("deleted-id",), (CATALOG,), cache)
+    assert refused.status_code == 400
+
+    retried: Final = await _finish(authorized, ("catalog-id",), (CATALOG,), cache)
+
+    assert retried.status_code == 303
+    code, _ = _sealed_code_from(retried)
+    assert await _session_servers(code, client_id) == ("catalog-id",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", [("catalog-id",), ("deleted-id", "catalog-id")])
+async def test_finish_refuses_when_every_known_pick_is_inaccessible(selected: tuple[str, ...]) -> None:
+    _, completed = await _complete_with_selection(selected, (CATALOG, WAREHOUSE), reachable=_ServerReachability(False))
+    assert completed.status_code == 400
+    assert json.loads(completed.body) == {
+        "error": "invalid_request",
+        "error_description": "you do not have access to the requested MCP server",
+    }
+
+
+@pytest.mark.asyncio
+async def test_inaccessible_picks_are_dropped() -> None:
+    orders: Final = _scoped_mcp_server(name="orders", auth_type="api_key")
+
+    async def reachable(user_id: str, server_id: str) -> bool:
+        return user_id == "u1" and server_id == CATALOG.server_id
+
+    client_id, completed = await _complete_with_selection(
+        ("catalog-id", "orders-id", "deleted-id"), (CATALOG, orders, WAREHOUSE), reachable=reachable
+    )
+    assert completed.status_code == 303
+    code, _ = _sealed_code_from(completed)
+    assert await _session_servers(code, client_id) == (CATALOG.server_id,)
+
+
+@pytest.mark.asyncio
+async def test_a_server_picked_twice_is_checked_once() -> None:
+    reachable: Final = _ServerReachability()
+    client_id, completed = await _complete_with_selection(
+        ("catalog-id", "catalog-id"), (CATALOG, WAREHOUSE), reachable=reachable
+    )
+    assert completed.status_code == 303
+    assert reachable.calls == [("u1", "catalog-id")]
+    code, _ = _sealed_code_from(completed)
+    assert await _session_servers(code, client_id) == ("catalog-id",)
+
+
+@pytest.mark.asyncio
+async def test_a_pick_grants_only_that_server_when_another_shares_its_name() -> None:
+    twin: Final = CATALOG.model_copy(update={"server_id": "catalog-db-id"})
+    client_id, completed = await _complete_with_selection((twin.server_id,), (CATALOG, twin))
+    assert completed.status_code == 303
+    code, _ = _sealed_code_from(completed)
+    assert await _session_servers(code, client_id) == (twin.server_id,)
+
+
+@pytest.mark.asyncio
+async def test_a_server_name_is_not_taken_as_a_pick() -> None:
+    _, completed = await _complete_with_selection((CATALOG.name,), (CATALOG,))
+    assert completed.status_code == 400
+    assert json.loads(completed.body)["error_description"] == "the requested MCP server is no longer available"
+
+
+def _fleet_server(index: int) -> MCPServer:
+    return _scoped_mcp_server(name=f"tool{index}", auth_type="api_key").model_copy(
+        update={"server_id": f"00000000-0000-4000-8000-{index:012d}"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_picks_too_many_for_a_session_token_are_refused() -> None:
+    picked: Final = tuple(_fleet_server(index) for index in range(80))
+    _, completed = await _complete_with_selection(tuple(server.server_id for server in picked), picked)
+    assert completed.status_code == 400
+    assert json.loads(completed.body)["error_description"] == (
+        "too many MCP servers are turned on for one connection, turn some off and try again"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_grant_is_refused_exactly_when_its_refresh_tokens_would_not_fit() -> None:
+    fleet: Final = tuple(_fleet_server(index) for index in range(69))
+    finishes: Final = tuple(
+        [
+            await _complete_with_selection(tuple(server.server_id for server in fleet[:count]), fleet[:count])
+            for count in (66, 67, 68, 69)
+        ]
+    )
+    assert [completed.status_code for _, completed in finishes] == [303, 303, 400, 400]
+    client_id, largest_fit = finishes[1]
+    code, _ = _sealed_code_from(largest_fit)
+    cache: Final = DualCache()
+    redeemed: Final = await _redeem(code, client_id, cache=cache, resource="https://llm.example.com/mcp")
+    assert redeemed.status_code == 200
+    rotated: Final = await _redeem(
+        None,
+        client_id,
+        cache=cache,
+        grant_type="refresh_token",
+        refresh_token=json.loads(redeemed.body)["refresh_token"],
+        resource="https://llm.example.com/mcp",
+    )
+    assert rotated.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_an_already_scoped_flow_ignores_picks() -> None:
+    alpha: Final = _scoped_mcp_server(name="alpha", auth_type="api_key")
+    client_id, completed = await _complete_with_selection(
+        ("catalog-id",), (alpha, CATALOG), scope="litellm:mcp_server:alpha"
+    )
+    assert completed.status_code == 303
+    code, sealed = _sealed_code_from(completed)
+    assert sealed["resource_server_id"] == "alpha-id"
+    assert await _session_servers(code, client_id) == ("alpha-id",)
+
+
+@pytest.mark.asyncio
+async def test_the_native_client_consent_flow_ignores_picks() -> None:
+    client_id: Final = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    consent: Final = await _native_authorize(client_id)
+    completed: Final = await _complete_consent(consent, team_id="team-b", selected_server_ids=("catalog-id",))
+    assert completed.status_code == 303
+    sealed: Final = _sealed_wire_json(_code_from(completed), GATEWAY_AUTH_CODE_PREFIX, "gateway_authorization_code")
+    assert "resource_server_ids" not in sealed
+    assert "resource_server_id" not in sealed
+
+
+@pytest.mark.asyncio
+async def test_selection_on_an_upstream_step_up_keeps_the_step_up_server() -> None:
+    from litellm.proxy.mcp_server.oauth_utils import encode_upstream_scope
+
+    tracker: Final = _scoped_mcp_server(name="tracker")
+    client_id, completed = await _complete_with_selection(
+        ("catalog-id",), (tracker, CATALOG), scope=encode_upstream_scope(tracker.server_id, "write")
+    )
+    assert completed.status_code == 303
+    code, sealed = _sealed_code_from(completed)
+    assert sealed["resource_server_ids"] == ["tracker-id", "catalog-id"]
+    assert await _session_servers(code, client_id) == ("tracker-id", "catalog-id")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resource", "step_up", "selectable", "required"),
+    [
+        ("https://llm.example.com/mcp/alpha,beta", False, False, "absent"),
+        ("https://llm.example.com/mcp/alpha,beta", True, False, "absent"),
+        ("https://llm.example.com/mcp", True, "absent", ["tracker-id"]),
+        ("https://llm.example.com/mcp", False, "absent", "absent"),
+    ],
+)
+async def test_the_page_is_told_which_switches_it_cannot_change(
+    resource: str, step_up: bool, selectable: bool | str, required: list[str] | str
+) -> None:
+    from unittest.mock import patch
+
+    from litellm.proxy.mcp_server.oauth_utils import encode_upstream_scope
+
+    tracker: Final = _scoped_mcp_server(name="tracker")
+    client_id: Final = (await _register([REDIRECT_URI]))["client_id"]
+    with patch(_MANAGER_PATCH) as manager:
+        manager.get_mcp_server_by_identifier.return_value = None
+        manager.get_mcp_server_by_id.return_value = tracker
+        authorized: Final = _scoped_authorize(
+            client_id, resource, scope=encode_upstream_scope(tracker.server_id, "write") if step_up else None
+        )
+
+    async def vendor_credential(user_id: str, server: MCPServer, requested_scopes: tuple[str, ...] = ()) -> str:
+        return "present"
+
+    described: Final = await _describe_page(authorized, scoped_server=tracker, vendor=vendor_credential)
+
+    body: Final = json.loads(described.body)
+    assert (body["state"], body.get("selectable", "absent")) == ("unscoped", selectable)
+    assert body.get("required_server_ids", "absent") == required
+
+
+@pytest.mark.asyncio
+async def test_deny_ignores_the_selection() -> None:
+    _, completed = await _complete_with_selection(("deleted-id",), (), decision="deny")
+    assert completed.status_code == 303
+    assert parse_qs(urlparse(completed.headers["location"]).query)["error"] == ["access_denied"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resource", "error"),
+    [("https://llm.example.com/mcp", None), (None, None), ("https://other.example.com/x", "invalid_target")],
+)
+async def test_a_picked_code_redeems_only_for_the_resource_it_was_authorized_for(
+    resource: str | None, error: str | None
+) -> None:
+    client_id, completed = await _complete_with_selection(("catalog-id",), (CATALOG,))
+    assert completed.status_code == 303
+    code, _ = _sealed_code_from(completed)
+    redeemed: Final = await _redeem(code, client_id, resource=resource)
+    assert (redeemed.status_code, json.loads(redeemed.body).get("error")) == (
+        (200, None) if error is None else (400, error)
+    )
+
+
+def test_an_oauth_error_response_is_logged_with_its_code_and_description(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="LiteLLM")
+    response: Final = _oauth_error(400, "invalid_grant", "the refresh token was already used")
+    assert response.status_code == 400
+    assert json.loads(response.body) == {
+        "error": "invalid_grant",
+        "error_description": "the refresh token was already used",
+    }
+    assert "400 invalid_grant: the refresh token was already used" in caplog.text
+
+
+@pytest.mark.parametrize("outcome", ["first", "unavailable"])
+def test_a_replay_error_is_not_built_when_no_replay_happened(
+    caplog: pytest.LogCaptureFixture, outcome: ClaimOutcome
+) -> None:
+    def replayed() -> Response:
+        raise AssertionError("the replay body must not be built")
+
+    caplog.set_level(logging.WARNING, logger="LiteLLM")
+    refusal: Final = _claim_refusal(outcome, replayed)
+    assert (refusal.status_code if refusal is not None else None) == (None if outcome == "first" else 503)
+    assert "invalid_grant" not in caplog.text
+
+
+def _oauth_error_log_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if "MCP OAuth error response" in record.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_the_token_endpoint_logs_only_refused_requests(caplog: pytest.LogCaptureFixture) -> None:
+    client_id: Final = (await _register([REDIRECT_URI]))["client_id"]
+    handle, cookies = _flow_cookie_from(_authorize(client_id, session_user_id="u1"))
+    completed: Final = await complete_connect_flow(
+        request=_request("/authorize/complete", cookies=cookies, method="POST"),
+        flow_handle=handle,
+        session_user_id="u1",
+        cache=DualCache(),
+    )
+    code: Final = parse_qs(urlparse(completed.headers["location"]).query)["code"][0]
+    cache: Final = DualCache()
+
+    async def token(**overrides: object) -> Response:
+        arguments: dict[str, object] = {
+            "request": _request("/token", method="POST"),
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": REDIRECT_URI,
+            "client_id": client_id,
+            "code_verifier": CODE_VERIFIER,
+            "refresh_token": None,
+            "master_key": MASTER_KEY,
+            "reload_user": _reload_user_active,
+            "cache": cache,
+        }
+        return await aggregate_token(**{**arguments, **overrides})
+
+    caplog.set_level(logging.WARNING, logger="LiteLLM")
+    issued: Final = await token()
+    refresh_token: Final = json.loads(issued.body)["refresh_token"]
+    refreshed: Final = await token(grant_type="refresh_token", code=None, refresh_token=refresh_token)
+    assert (issued.status_code, refreshed.status_code, _oauth_error_log_lines(caplog)) == (200, 200, [])
+
+    replayed: Final = await token(grant_type="refresh_token", code=None, refresh_token=refresh_token)
+    assert replayed.status_code == 400
+    assert _oauth_error_log_lines(caplog) == [
+        f"MCP OAuth error response: 400 invalid_grant: {json.loads(replayed.body)['error_description']}"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_register_endpoint_logs_a_rejected_registration(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="LiteLLM")
+    rejected: Final = await _register([])
+    assert rejected["error"] == "invalid_redirect_uri"
+    assert _oauth_error_log_lines(caplog) == [
+        f"MCP OAuth error response: 400 invalid_redirect_uri: {rejected['error_description']}"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_stamped_assertion_mints_for_its_agent_and_names_it_in_the_response() -> None:
+    stamp: Final = AgentStamp(agent_id="invoice-bot", binding_revision="r1")
+    minter: Final = _Minter()
+    response: Final = await _redeem_assertion_native(
+        minter, _Redeemer(ASSERTED.model_copy(update={"agent": stamp})), cache=DualCache()
+    )
+
+    assert response.status_code == 200
+    assert json.loads(response.body)["agent_id"] == "invoice-bot"
+    assert minter.agents == [stamp]
+
+
+@pytest.mark.asyncio
+async def test_an_unstamped_assertion_response_is_unchanged() -> None:
+    minter: Final = _Minter()
+    response: Final = await _redeem_assertion_native(minter, _Redeemer(), cache=DualCache())
+
+    assert set(json.loads(response.body)) == {
+        "access_token",
+        "token_type",
+        "expires_in",
+        "user_id",
+        "team_id",
+        "user_role",
+        "scope",
+    }
+    assert minter.agents == [None]
+
+
+@pytest.mark.asyncio
+async def test_an_agent_refusal_at_redemption_leaves_the_assertion_unused() -> None:
+    cache: Final = DualCache()
+    refused: Final = await _redeem_assertion_native(
+        _Minter(),
+        _Redeemer(SubjectTokenRefusal(error="invalid_grant", description="the assertion could not be redeemed")),
+        cache=cache,
+    )
+    served: Final = await _redeem_assertion_native(_Minter(), _Redeemer(), cache=cache)
+
+    assert (refused.status_code, served.status_code) == (400, 200)
+
+
+@pytest.mark.asyncio
+async def test_gateway_auth_code_rejects_generic_and_reprefixed_ciphertexts() -> None:
+    now: Final = int(datetime.now(timezone.utc).timestamp())
+    payload: Final = json.dumps(
+        {
+            "user_id": "u1",
+            "client_id": "llm_dcrc_x",
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": CODE_CHALLENGE,
+            "jti": "forged-jti",
+            "iat": now,
+            "exp": now + GATEWAY_AUTH_CODE_TTL_SECONDS,
+        }
+    )
+    generic_ciphertext: Final = encrypt_value_helper(payload)
+    assert isinstance(generic_ciphertext, str)
+    forged_from_generic: Final = f"{GATEWAY_AUTH_CODE_PREFIX}{generic_ciphertext}"
+    other_purpose_ciphertext: Final = encrypt_bearer_token(payload, prefix="llm_other_")
+    reprefixed: Final = f"{GATEWAY_AUTH_CODE_PREFIX}{other_purpose_ciphertext.removeprefix('llm_other_')}"
+
+    assert _open_sealed(forged_from_generic, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
+    assert _open_sealed(reprefixed, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
+
+    for bad_code in (forged_from_generic, reprefixed):
+        response: Final = await aggregate_token(
+            request=_request("/token", method="POST"),
+            grant_type="authorization_code",
+            code=bad_code,
+            redirect_uri=REDIRECT_URI,
+            client_id="llm_dcrc_x",
+            code_verifier=CODE_VERIFIER,
+            refresh_token=None,
+            master_key=MASTER_KEY,
+            reload_user=_reload_user_active,
+            cache=DualCache(),
+        )
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"] == "invalid_grant"
