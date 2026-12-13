@@ -554,6 +554,22 @@ def _analyze_items(
     return analyze_results
 
 
+_PLACEHOLDER_NAME: Final = re.compile(r"(?<!\w)\w+_\d+(?!\w)")
+_UNSCANNED_KEYS: Final = frozenset({"metadata", "litellm_metadata", "proxy_server_request"})
+
+
+def _placeholder_names(value: object) -> Iterator[str]:
+    """Every word shaped like a numbered token (``PERSON_1``) in the strings of a request."""
+    if isinstance(value, str):
+        yield from _PLACEHOLDER_NAME.findall(value)
+    elif isinstance(value, Mapping):
+        values: Final = cast("Mapping[object, object]", value).values()  # cast-ok: isinstance leaves the items unknown
+        yield from chain.from_iterable(map(_placeholder_names, values))
+    elif isinstance(value, (list, tuple)):
+        items: Final = cast("Sequence[object]", value)  # cast-ok: isinstance leaves the items unknown
+        yield from chain.from_iterable(map(_placeholder_names, items))
+
+
 def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> tuple[_Detection, ...]:
     """
     Collapse each run of overlapping detections into one detection covering the whole run.
@@ -1223,20 +1239,28 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         runs: Final = _resolve_overlapping_spans(_analyze_items(analyze_results))
         # Every message and content part numbers its runs from 1 into this one map, so a
         # token another part already holds for a different value takes a spare number, and
-        # so does one whose name the text already spells out, which unmasking would rewrite.
+        # so does one whose name the caller wrote in the request, which unmasking would rewrite.
+        metadata: Final = cast("dict[str, object]", request_data["metadata"])  # cast-ok: this hook's keys
+        if "pii_names_in_request" not in metadata:
+            body: Final = cast("dict[str, object]", request_data)  # cast-ok: the parameter is a bare dict
+            metadata["pii_names_in_request"] = sorted(
+                set(_placeholder_names([value for key, value in body.items() if key not in _UNSCANNED_KEYS]))
+            )
+        written_names: Final = frozenset(
+            chain(cast("list[str]", metadata["pii_names_in_request"]), _placeholder_names(text))  # cast-ok: set above
+        )
         # No token in the map is numbered above its size, so spares start above both.
         spare_numbers: Final = count(max(len(pii_tokens), len(runs)) + 1)
 
         for seq, run in reversed(tuple(enumerate(runs, start=1))):
             original = text[run.start : run.end]
-            entity_type = run.entity_type
             replacement = next(
                 token
                 for token in chain(
-                    (f"<{entity_type}_{seq}>",),
-                    (f"<{entity_type}_{spare}>" for spare in spare_numbers),
+                    (f"<{run.entity_type}_{seq}>",),
+                    (f"<{run.entity_type}_{spare}>" for spare in spare_numbers),
                 )
-                if pii_tokens.get(token, original) == original and token[1:-1] not in text
+                if pii_tokens.get(token) == original or (token not in pii_tokens and token[1:-1] not in written_names)
             )
             pii_tokens[replacement] = original
             new_text = new_text[: run.start] + replacement + new_text[run.end :]

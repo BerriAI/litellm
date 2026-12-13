@@ -6002,6 +6002,37 @@ def test_numbered_tokens_collapse_overlapping_detections_into_one_token_per_run(
 
 
 @pytest.mark.parametrize(
+    "request_body",
+    [
+        pytest.param(
+            {"messages": [{"role": "system", "content": "The header is always the literal text PERSON_1."}]},
+            id="system-message",
+        ),
+        pytest.param(
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "Keep <PERSON_1> as written."}]}]},
+            id="content-part-with-brackets",
+        ),
+        pytest.param({"instructions": "Call print(PERSON_1, name)."}, id="responses-instructions"),
+    ],
+)
+def test_a_name_never_takes_a_token_the_caller_wrote_elsewhere_in_the_request(request_body: dict[str, object]) -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    request_data: Final = {**request_body, "metadata": {}}
+
+    masked: Final = guardrail._finalize_presidio_anonymize_numbered_tokens(
+        "The signer is Ion Popescu.",
+        [{"entity_type": "PERSON", "start": 14, "end": 25, "score": 0.85}],
+        request_data,
+        {},
+    )
+
+    assert masked == "The signer is <PERSON_2>."
+    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(
+        "header=PERSON_1; signer=PERSON_2", request_data["metadata"]["pii_tokens"]
+    ) == "header=PERSON_1; signer=Ion Popescu"
+
+
+@pytest.mark.parametrize(
     ("parts", "expected_masked", "expected_tokens"),
     [
         pytest.param(
