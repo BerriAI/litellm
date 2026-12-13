@@ -3,13 +3,24 @@ from typing import Final
 
 import pytest
 
-from .checks import COMPLETE, FATAL, GATED, assert_completed, start_replicas
-from .containers import Containers, failed, ready, until, waiting
-from .database import PRISMA_LOCK, Database, Databases, restricted_user
+from .checks import (
+    COMPLETE,
+    FATAL,
+    GATED,
+    GATED_WITH_SHORT_LOCK_TIMEOUT,
+    assert_completed,
+    assert_completed_after_lock_timeouts,
+    blocked_through_two_retries,
+    rolled_back_by_another_replica,
+    start_replicas,
+)
+from .containers import Containers, failed, ready, until
+from .database import COORDINATOR_LOCK, PRISMA_LOCK, Database, Databases, restricted_user
 from .startup_models import Migration
 from e2e_metadata import Domain, Subject, meta
 
 pytestmark: Final = [pytest.mark.e2e, pytest.mark.migration_startup]
+BOOT_SECONDS: Final = 300
 
 
 class TestMigrationStartup:
@@ -42,16 +53,49 @@ class TestMigrationStartup:
             domain=Domain.DB,
         )
     )
-    def test_waiters_survive_prolonged_contention(self, containers: Containers, database: Database) -> None:
+    def test_waiters_retry_lock_timeouts_until_contention_clears(
+        self, containers: Containers, database: Database
+    ) -> None:
         with ExitStack() as stack:
             with database.lock():
-                owner: Final = stack.enter_context(containers.start(database, (GATED,)))
-                until("owner blocked in migration SQL", lambda: bool(database.blocked()))
-                followers: Final = start_replicas(stack, containers, database, (GATED,), count=2)
-                until("both followers attempted Prisma locking", lambda: len(database.blocked(PRISMA_LOCK)) == 2)
-                waiting((owner, *followers), 120)
-            ready((owner, *followers), database)
-            assert_completed(database, GATED)
+                with database.lock(PRISMA_LOCK):
+                    replicas: Final = start_replicas(stack, containers, database, (GATED,))
+                    until(
+                        "every replica waiting for the Prisma migration lock",
+                        lambda: all("Waiting for the Prisma migration lock" in replica.logs() for replica in replicas),
+                        BOOT_SECONDS,
+                    )
+                rolled_back_by_another_replica(database, replicas)
+                blocked_through_two_retries(database, replicas)
+            ready(replicas, database)
+            assert_completed_after_lock_timeouts(database, GATED)
+
+    @meta(
+        Subject(
+            domain=Domain.DB,
+        )
+    )
+    def test_replicas_joining_mid_migration_retry_lock_timeouts_until_contention_clears(
+        self, containers: Containers, database: Database
+    ) -> None:
+        with ExitStack() as stack:
+            with database.lock():
+                first: Final = start_replicas(stack, containers, database, (GATED,), count=1)
+                until(
+                    "the first replica's migration lock timeout",
+                    lambda: "timed out waiting for a table lock" in first[0].logs(),
+                )
+                with database.lock(PRISMA_LOCK):
+                    joiners: Final = start_replicas(stack, containers, database, (GATED,), count=2)
+                    until(
+                        "both joining replicas waiting for the Prisma migration lock",
+                        lambda: all("Waiting for the Prisma migration lock" in replica.logs() for replica in joiners),
+                        BOOT_SECONDS,
+                    )
+                replicas: Final = first + joiners
+                blocked_through_two_retries(database, replicas)
+            ready(replicas, database)
+            assert_completed_after_lock_timeouts(database, GATED)
 
     @meta(
         Subject(
@@ -64,13 +108,33 @@ class TestMigrationStartup:
             with containers.start(
                 database, (COMPLETE,), environment={"LITELLM_MIGRATION_LOCK_TIMEOUT": "12"}
             ) as replica:
-                until("Prisma lock contention", lambda: bool(database.blocked(PRISMA_LOCK)))
-                failed((replica,), "Timed out waiting for")
+                until("Prisma lock contention", lambda: "Waiting for the Prisma migration lock" in replica.logs())
+                failed((replica,), "Timed out waiting for another Prisma migration")
+                assert database.holders(COORDINATOR_LOCK) == ()
                 assert database.history() == history
                 assert not database.exists("migration_effect")
         with containers.start(database, (COMPLETE,)) as restarted:
             ready((restarted,), database)
             assert_completed(database)
+
+    @meta(
+        Subject(
+            domain=Domain.DB,
+        )
+    )
+    def test_lock_timeout_exhaustion_then_restart(self, containers: Containers, database: Database) -> None:
+        with database.lock():
+            with containers.start(database, (GATED_WITH_SHORT_LOCK_TIMEOUT,)) as replica:
+                until("owner blocked in migration SQL", lambda: bool(database.blocked()))
+                failed((replica,), "attempts that made no progress")
+            assert not database.exists("migration_effect")
+            assert database.query(
+                "SELECT count(*) FROM _prisma_migrations WHERE migration_name = %s AND finished_at IS NOT NULL",
+                (GATED_WITH_SHORT_LOCK_TIMEOUT.name,),
+            ) == ((0,),)
+        with containers.start(database, (GATED_WITH_SHORT_LOCK_TIMEOUT,)) as restarted:
+            ready((restarted,), database)
+        assert_completed_after_lock_timeouts(database, GATED_WITH_SHORT_LOCK_TIMEOUT)
 
     @meta(
         Subject(

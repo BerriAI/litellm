@@ -1,10 +1,10 @@
 import json
 import os
 import re
-import signal
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 from typing import Final
@@ -14,6 +14,7 @@ import httpx
 import psutil
 import psycopg
 import pytest
+import yaml
 from integration._support.client import (
     JSON_OBJECT,
     Gateway,
@@ -24,15 +25,44 @@ from integration._support.client import (
     string_value,
 )
 from integration._support.database import read_rows, write_rows
-from integration._support.process import group_members, owned_proxy, owned_proxy_process
+from integration._support.process import (
+    CONFIGURATION,
+    OwnedProxy,
+    group_members,
+    owned_proxy,
+    owned_proxy_process,
+    pool_limit_for_prisma,
+)
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
+pytestmark: Final = pytest.mark.shares_worker_state
+
 _OWNED_PROXY_SALT_KEY: Final = "sk-integration-salt"
+_OWNERSHIP_PRISMA_CONNECTIONS: Final = 4
+_CONNECTION_BUDGET: Final = re.compile(
+    r"Postgres connection budget per pod = \d+ worker\(s\) x \(?writer connection_limit (\d+)"
+)
 _OWNERSHIP_MARKER: Final = re.compile(rb"ownership-[0-9a-f]{32}")
+
+
+def _ownership_config(directory: Path) -> Path:
+    source: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
+    settings: Final = CONFIGURATION.validate_python(yaml.safe_load(source.read_text()))
+    general: Final = CONFIGURATION.validate_python(settings["general_settings"])
+    configured: Final = {
+        **settings,
+        "general_settings": {
+            **general,
+            "database_connection_pool_limit": pool_limit_for_prisma(_OWNERSHIP_PRISMA_CONNECTIONS),
+        },
+    }
+    destination: Final = directory / "ownership-proxy-config.yaml"
+    destination.write_text(yaml.safe_dump(configured, sort_keys=False))
+    return destination
 
 
 def _project_rows(project_id: str) -> list[dict[str, JsonValue]]:
@@ -806,7 +836,12 @@ def test_ownership_rejections_during_concurrent_traffic_burst(ownership_gateway:
             assert _project_state_rows(project_a) == project_before
 
 
-def test_ownership_checks_wait_for_row_locks_without_failing_readiness(ownership_gateway: Gateway) -> None:
+def test_ownership_checks_wait_for_row_locks_without_failing_readiness(
+    ownership_gateway: Gateway, ownership_proxy: OwnedProxy
+) -> None:
+    budget: Final = _CONNECTION_BUDGET.search(ownership_proxy.log.read_text())
+    assert budget is not None, ownership_proxy.log.read_text()
+    assert int(budget.group(1)) == _OWNERSHIP_PRISMA_CONNECTIONS
     with ownership_gateway.scenario() as scenario:
         model: Final = scenario.model()
         team: Final = scenario.team(models=[model])
@@ -935,14 +970,12 @@ def test_ownership_enforced_after_worker_kill(ownership_gateway: Gateway, tmp_pa
                 assert len(workers) == 2, tuple(process.pid for process in workers)
                 victim: Final = workers[0]
                 survivor: Final = workers[1]
-                with ThreadPoolExecutor(max_workers=24) as pool:
+                with owned.replacing_worker(victim.pid) as kill, ThreadPoolExecutor(max_workers=24) as pool:
                     futures: Final = tuple(pool.submit(serve, index) for index in range(24))
                     try:
                         assert started.wait(timeout=10)
-                        os.kill(victim.pid, signal.SIGKILL)
+                        kill()
                         release_stream.set()
-                        psutil.wait_procs((victim,), timeout=10)
-                        assert not psutil.pid_exists(victim.pid), victim.pid
                     finally:
                         release_stream.set()
                     burst: Final = tuple(future.result(timeout=90) for future in futures)
@@ -986,15 +1019,22 @@ def test_ownership_enforced_after_worker_kill(ownership_gateway: Gateway, tmp_pa
 
 
 @pytest.fixture(scope="module")
-def ownership_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+def ownership_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[OwnedProxy]:
+    directory: Final = tmp_path_factory.mktemp("project-team-ownership")
     with gateway_from_environment() as gateway:
-        with owned_proxy(
+        with owned_proxy_process(
             gateway,
-            tmp_path_factory.mktemp("project-team-ownership"),
+            directory,
             {"LITELLM_SALT_KEY": _OWNED_PROXY_SALT_KEY},
+            config=_ownership_config(directory),
             workers=2,
-        ) as candidate:
-            yield candidate
+        ) as owned:
+            yield owned
+
+
+@pytest.fixture(scope="module")
+def ownership_gateway(ownership_proxy: OwnedProxy) -> Gateway:
+    return ownership_proxy.gateway
 
 
 @pytest.mark.covers("mgmt.project.new.real_route_persists")
@@ -1062,6 +1102,79 @@ def test_project_update_persists_real_state(gateway: Gateway) -> None:
         assert object_value(blocked.json()["error"])["type"] == "auth_error"
         gateway.post("/project/update", {"project_id": project, "blocked": False})
         assert object_value(gateway.chat(model, key=key)["usage"])["total_tokens"] == 40
+
+
+def test_project_update_copies_budget_row_shared_with_another_project(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        team_a: Final = scenario.team(models=[model])
+        team_b: Final = scenario.team(models=[model])
+        shared_budget: Final = scenario.budget(max_budget=50, rpm_limit=40)
+        untouched_project: Final = scenario.project(team_b, budget_id=shared_budget, models=[model])
+        own_budget_cleanup: Final = scenario.cleanups.enter_context(ExitStack())
+        edited_project: Final = scenario.project(team_a, budget_id=shared_budget, models=[model])
+        shared_before: Final = _budget_rows(shared_budget)
+
+        gateway.post("/project/update", {"project_id": edited_project, "max_budget": 9})
+        edited: Final = _project_rows(edited_project)
+        own_budget: Final = string_value(edited[0]["budget_id"])
+        if own_budget != shared_budget:
+            own_budget_cleanup.callback(scenario.delete_budget, own_budget)
+        gateway.post("/project/update", {"project_id": edited_project, "max_budget": 12})
+
+        assert _budget_rows(shared_budget) == shared_before, "the edit rewrote the row another project shares"
+        assert own_budget != shared_budget
+        assert edited[0]["max_budget"] == 9.0
+        assert object_value(_budget_rows(own_budget)[0]["row"])["rpm_limit"] == 40
+        assert [(row["budget_id"], row["max_budget"]) for row in _project_rows(edited_project)] == [(own_budget, 12.0)]
+        assert [(row["budget_id"], row["max_budget"]) for row in _project_rows(untouched_project)] == [
+            (shared_budget, 50.0)
+        ]
+
+
+def test_concurrent_project_budget_edits_on_a_shared_row_all_land_on_one_copy(gateway: Gateway) -> None:
+    edits: Final[tuple[dict[str, JsonValue], ...]] = (
+        {"max_budget": 9},
+        {"rpm_limit": 7},
+        {"tpm_limit": 700},
+        {"max_parallel_requests": 3},
+    )
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        team_a: Final = scenario.team(models=[model])
+        team_b: Final = scenario.team(models=[model])
+        shared_budget: Final = scenario.budget(max_budget=50, rpm_limit=40)
+        scenario.project(team_b, budget_id=shared_budget, models=[model])
+        copies_cleanup: Final = scenario.cleanups.enter_context(ExitStack())
+        edited_project: Final = scenario.project(team_a, budget_id=shared_budget, models=[model])
+        shared_before: Final = _budget_rows(shared_budget)
+
+        with ThreadPoolExecutor(max_workers=len(edits)) as pool:
+            responses: Final = tuple(
+                pool.map(
+                    lambda edit: gateway.request("POST", "/project/update", {"project_id": edited_project, **edit}),
+                    edits,
+                )
+            )
+        copies: Final = read_rows(
+            'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE created_at >= %s AND budget_id <> %s',
+            (object_value(shared_before[0]["row"])["created_at"], shared_budget),
+        )
+        own_budget: Final = string_value(_project_rows(edited_project)[0]["budget_id"])
+        for copy in copies:
+            copies_cleanup.callback(scenario.delete_budget, string_value(copy["budget_id"]))
+
+        assert [response.status_code for response in responses] == [200] * len(edits), [r.text for r in responses]
+        assert _budget_rows(shared_budget) == shared_before, "an edit rewrote the row another project shares"
+        own_row: Final = object_value(_budget_rows(own_budget)[0]["row"])
+        assert {
+            field: own_row[field] for field in ("max_budget", "rpm_limit", "tpm_limit", "max_parallel_requests")
+        } == {
+            "max_budget": 9,
+            "rpm_limit": 7,
+            "tpm_limit": 700,
+            "max_parallel_requests": 3,
+        }
 
 
 @pytest.mark.covers("mgmt.project.delete.attached_key_refusal_preserves_state")

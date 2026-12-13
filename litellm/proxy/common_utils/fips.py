@@ -1,150 +1,111 @@
-import hashlib
 import os
-from collections.abc import Callable
-from dataclasses import dataclass
+import threading
 from typing import Final
 
-from typing_extensions import assert_never
+from litellm.llms.custom_httpx.http_handler import exclude_rsa_key_exchange_and_chacha20
+from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
+from litellm.proxy.common_utils.fips_jwt import compute_jwt_hmac_in_fips_provider
+from litellm.proxy.common_utils.fips_sigv4 import (
+    MIN_HMAC_KEY_BYTES,
+    compute_sigv4_hmac_in_fips_provider,
+    fips_build,
+)
 
-from litellm.secret_managers.main import str_to_bool
-
-FIPS_MODE_ENV_VAR: Final = "LITELLM_FIPS_MODE"
-SSL_VERIFY_ENV_VAR: Final = "SSL_VERIFY"
-SSL_VERIFY_SETTING: Final = "litellm_settings.ssl_verify"
-REFUSAL_PREFIX: Final = "LiteLLM proxy refused to start"
-
-_TRUE_VALUES: Final = frozenset({"true", "1", "yes", "on"})
-_FALSE_VALUES: Final = frozenset({"false", "0", "no", "off", ""})
-
-
-@dataclass(frozen=True, slots=True)
-class FipsModeOff:
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class FipsModeOn:
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class MalformedFipsMode:
-    value: str
-
-
-FipsModeSetting = FipsModeOff | FipsModeOn | MalformedFipsMode
-
-
-@dataclass(frozen=True, slots=True)
-class ProviderDoesNotEnforceFips:
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class TlsVerificationDisabled:
-    sources: tuple[str, ...]
-
-
-FipsBootRefusal = MalformedFipsMode | ProviderDoesNotEnforceFips | TlsVerificationDisabled
-FipsBootVerdict = FipsModeOff | FipsModeOn | FipsBootRefusal
+KEY_DERIVATION_KEY_RULE: Final = f"at least {MIN_HMAC_KEY_BYTES * 8} bits ({MIN_HMAC_KEY_BYTES} bytes)"
+_NEW_SALT_KEY: Final = f"{SALT_KEY_ENV_VAR}=sk-$(openssl rand -hex 32)"
+_FIPS_MODE_ACTIVE: Final = threading.Event()
 
 
 class FipsModeError(Exception):
     pass
 
 
-def parse_fips_mode(raw: str | None) -> FipsModeSetting:
-    if raw is None:
-        return FipsModeOff()
-    normalized: Final = raw.strip().lower()
-    if normalized in _TRUE_VALUES:
-        return FipsModeOn()
-    if normalized in _FALSE_VALUES:
-        return FipsModeOff()
-    return MalformedFipsMode(value=raw)
-
-
-def is_fips_mode(environ: Callable[[str], str | None] = os.environ.get) -> bool:
-    return isinstance(parse_fips_mode(environ(FIPS_MODE_ENV_VAR)), FipsModeOn)
+def key_derivation_key(salt_key: str) -> bytes | None:
+    """The key fips_mode derives its keys from, the UTF-8 bytes of salt_key as given (bytes an environment variable
+    could not decode are kept as they were). None when that is under 112 bits (14 bytes)."""
+    key: Final = salt_key.encode("utf-8", "surrogateescape")
+    return key if len(key) >= MIN_HMAC_KEY_BYTES else None
 
 
 def openssl_enforces_fips() -> bool:
-    """MD5 is not an approved digest, so an enforcing FIPS provider refuses it even when asked for security use."""
+    """Python's OpenSSL runs with FIPS-only defaults and itself refuses scrypt."""
     try:
-        hashlib.md5(b"", usedforsecurity=True)
+        import _hashlib
+
+        if _hashlib.get_fips_mode() != 1:
+            return False
+    except (ImportError, AttributeError, ValueError):
+        return False
+    try:
+        _hashlib.scrypt(b"", salt=b"\0" * 16, n=2, r=1, p=1, dklen=16)
     except ValueError:
         return True
     return False
 
 
-def fips_boot_verdict(
-    *,
-    raw_fips_mode: str | None,
-    provider_enforces_fips: Callable[[], bool],
-    ssl_verify_environment: str | None,
-    ssl_verify_setting: object,
-) -> FipsBootVerdict:
-    setting: Final = parse_fips_mode(raw_fips_mode)
-    match setting:
-        case FipsModeOff() | MalformedFipsMode():
-            return setting
-        case FipsModeOn():
-            pass
-        case _:
-            assert_never(setting)
-    disabled: Final = tuple(
-        source
-        for source, off in (
-            (SSL_VERIFY_ENV_VAR, _is_off(ssl_verify_environment)),
-            (SSL_VERIFY_SETTING, _is_off(ssl_verify_setting)),
+def cryptography_enforces_fips() -> bool:
+    """The cryptography library's own OpenSSL runs with FIPS-only defaults and its FIPS provider can hash SHA-256."""
+    try:
+        from cryptography.exceptions import InternalError, UnsupportedAlgorithm
+        from cryptography.hazmat.bindings._rust import openssl as rust_openssl
+        from cryptography.hazmat.primitives import hashes
+    except ImportError:
+        return False
+    try:
+        if not rust_openssl.is_fips_enabled():
+            return False
+        hashes.Hash(hashes.SHA256()).finalize()
+    except (AttributeError, InternalError, UnsupportedAlgorithm):
+        return False
+    return True
+
+
+def fips_mode_refusal() -> str | None:
+    """Why a FIPS build must not start: Python's or the cryptography library's OpenSSL does not enforce FIPS, or
+    LITELLM_SALT_KEY is not set or gives a key_derivation_key under 112 bits. None when it may start, and always for a
+    standard build."""
+    if not fips_build():
+        return None
+    if not openssl_enforces_fips():
+        return (
+            "This FIPS build of LiteLLM needs an OpenSSL that enforces FIPS. Run it on an OpenSSL with its FIPS "
+            "provider active and default_properties = fips=yes."
         )
-        if off
-    )
-    if disabled:
-        return TlsVerificationDisabled(sources=disabled)
-    if not provider_enforces_fips():
-        return ProviderDoesNotEnforceFips()
-    return setting
+    if not cryptography_enforces_fips():
+        return (
+            "This FIPS build of LiteLLM needs the cryptography library's OpenSSL to have a working FIPS provider. "
+            "Build it against the system OpenSSL (pip install --no-binary cryptography cryptography)."
+        )
+    salt_key: Final = os.getenv(SALT_KEY_ENV_VAR)
+    if salt_key is None:
+        return (
+            f"This FIPS build of LiteLLM needs {SALT_KEY_ENV_VAR}. fips_mode derives its encryption keys from it and "
+            f"never from the master key, which also signs tokens. Set {_NEW_SALT_KEY}."
+        )
+    if key_derivation_key(salt_key) is None:
+        return (
+            f"{SALT_KEY_ENV_VAR} is too short for this FIPS build of LiteLLM. fips_mode derives its encryption keys "
+            f"from it, so it must be {KEY_DERIVATION_KEY_RULE}. Set {_NEW_SALT_KEY}."
+        )
+    return None
 
 
-def enforce_fips_boot_verdict(verdict: FipsBootVerdict, announce: Callable[[str], object]) -> None:
-    match verdict:
-        case FipsModeOff() | FipsModeOn():
-            return
-        case MalformedFipsMode() | ProviderDoesNotEnforceFips() | TlsVerificationDisabled():
-            message: Final = render_refusal(verdict)
-            announce(f"\n{message}\n\n")
-            raise FipsModeError(message)
-        case _:
-            assert_never(verdict)
+def enforce_fips_mode() -> None:
+    """Turns fips_mode on in a FIPS build and off in a standard one, or raises FipsModeError when a FIPS build must
+    not start."""
+    refusal: Final = fips_mode_refusal()
+    if refusal is not None:
+        raise FipsModeError(refusal)
+    active: Final = fips_build()
+    exclude_rsa_key_exchange_and_chacha20(active)
+    if active:
+        _FIPS_MODE_ACTIVE.set()
+    else:
+        _FIPS_MODE_ACTIVE.clear()
+    compute_jwt_hmac_in_fips_provider(fips_mode_active())
+    compute_sigv4_hmac_in_fips_provider(fips_mode_active())
 
 
-def render_refusal(refusal: FipsBootRefusal) -> str:
-    match refusal:
-        case MalformedFipsMode():
-            return (
-                f"{REFUSAL_PREFIX}: {FIPS_MODE_ENV_VAR}={refusal.value} is not a boolean.\n"
-                f"Set {FIPS_MODE_ENV_VAR} to true or false, or unset it."
-            )
-        case ProviderDoesNotEnforceFips():
-            return (
-                f"{REFUSAL_PREFIX}: {FIPS_MODE_ENV_VAR} is on but this Python does not enforce FIPS.\n"
-                "Its OpenSSL still allows non-approved algorithms (MD5 succeeded), so passwords and keys would be\n"
-                "protected with algorithms the FIPS 140-3 policy forbids. Run the proxy from a FIPS image whose\n"
-                f"OpenSSL FIPS provider is enabled, or unset {FIPS_MODE_ENV_VAR} on a non-FIPS runtime."
-            )
-        case TlsVerificationDisabled():
-            return (
-                f"{REFUSAL_PREFIX}: {FIPS_MODE_ENV_VAR} is on but TLS certificate verification is disabled by "
-                f"{' and '.join(refusal.sources)}.\nFIPS deployments must verify upstream certificates, so remove the "
-                "override or point ssl_verify at a CA bundle instead."
-            )
-    return assert_never(refusal)
-
-
-def _is_off(value: object) -> bool:
-    if isinstance(value, bool):
-        return value is False
-    if isinstance(value, str):
-        return str_to_bool(value) is False
-    return False
+def fips_mode_active() -> bool:
+    """Whether enforce_fips_mode last accepted a FIPS build."""
+    return _FIPS_MODE_ACTIVE.is_set()

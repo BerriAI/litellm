@@ -3,7 +3,6 @@ import base64
 import json
 import os
 import re
-import signal
 import threading
 import time
 import uuid
@@ -29,6 +28,8 @@ from integration._support.vertex import service_account_json
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue, TypeAdapter
 
+pytestmark: Final = pytest.mark.shares_worker_state
+
 _IMAGE_BACKEND: Final = "gemini-scripted-image"
 _CHAT_BACKEND: Final = "gemini-scripted-chat"
 _PROJECT: Final = "scripted-project"
@@ -50,8 +51,8 @@ _CONFIG_MODEL: Final = "vertex-image-chaos"
 _BURST: Final = 30
 
 
-def _image_body(*, images: int, usage: bool) -> bytes:
-    parts: Final = [{"inlineData": {"mimeType": "image/png", "data": _PNG_B64}} for _ in range(images)]
+def _image_body(*, usage: bool) -> bytes:
+    parts: Final = [{"inlineData": {"mimeType": "image/png", "data": _PNG_B64}}]
     usage_metadata: Final = {
         "promptTokenCount": 12,
         "candidatesTokenCount": 1290,
@@ -74,13 +75,13 @@ _CHAT_BODY: Final = json.dumps(
 ).encode()
 
 
-def _scripted(*, images: int = 1, usage: bool = True, delay: float = 0) -> Callable[[Request], Reply]:
+def _scripted(*, usage: bool = True, delay: float = 0) -> Callable[[Request], Reply]:
     def respond(request: Request) -> Reply:
         assert (request.method, request.target) == ("POST", _IMAGE_TARGET), (request.method, request.target)
         assert _PROMPT in request.body.decode(), request.body
         if delay:
             time.sleep(delay)
-        return Reply(body=_image_body(images=images, usage=usage))
+        return Reply(body=_image_body(usage=usage))
 
     return respond
 
@@ -99,6 +100,7 @@ def _deployment(
     location: Mapping[str, JsonValue],
     multiplier: JsonValue = 1.1,
     backend: str = _IMAGE_BACKEND,
+    clientside_params: tuple[str, ...] = (),
 ) -> str:
     return scenario.model(
         model=f"vertex_ai/{backend}",
@@ -110,6 +112,7 @@ def _deployment(
         output_cost_per_token=4e-5,
         output_cost_per_image=0.05,
         **({} if multiplier is None else {"regional_endpoint_uplift_multiplier": multiplier}),
+        **({"configurable_clientside_auth_params": list(clientside_params)} if clientside_params else {}),
         **location,
     )
 
@@ -168,13 +171,18 @@ def _assert_images(response: httpx.Response, call_id: str, expected: float, *, i
     assert _spend(call_id) == pytest.approx(expected)
 
 
-def _assert_one_upstream_image_call(wire: Wire, *, prompt: str = _PROMPT) -> None:
-    received: Final = wire.drain()
-    assert len(received) == 1, [request.target for request in received]
-    body: Final = _JSON_OBJECT.validate_json(received[0].body)
+def _assert_image_request(request: Request, prompt: str) -> None:
+    body: Final = _JSON_OBJECT.validate_json(request.body)
     contents: Final = body["contents"]
     assert isinstance(contents, list) and prompt in json.dumps(contents), body
     assert "IMAGE" in json.dumps(body["generationConfig"]), body
+
+
+def _assert_upstream_image_calls(wire: Wire, *, calls: int = 1, prompt: str = _PROMPT) -> None:
+    received: Final = wire.drain()
+    assert len(received) == calls, [request.target for request in received]
+    for request in received:
+        _assert_image_request(request, prompt)
 
 
 def _generate(
@@ -227,11 +235,11 @@ def test_image_generation_bills_the_deployment_location(
     images: int,
     expected: float,
 ) -> None:
-    with wire_server(_scripted(images=images, usage=usage)) as wire, gateway.scenario() as scenario:
+    with wire_server(_scripted(usage=usage)) as wire, gateway.scenario() as scenario:
         model: Final = _deployment(gateway, scenario, wire, location=location, multiplier=multiplier)
         call_id, response = _generate(gateway, model, extra={"n": images})
         _assert_images(response, call_id, expected, images=images)
-        _assert_one_upstream_image_call(wire)
+        _assert_upstream_image_calls(wire, calls=images)
 
 
 @pytest.mark.parametrize(
@@ -239,7 +247,7 @@ def test_image_generation_bills_the_deployment_location(
     [
         pytest.param("global", False, _GLOBAL_IMAGE_COST, id="global-edit"),
         pytest.param(_REGION, False, _REGIONAL_IMAGE_COST, id="regional-edit"),
-        pytest.param(_REGION, True, _REGIONAL_IMAGE_COST, id="regional-edit-usage-is-per-image"),
+        pytest.param(_REGION, True, _REGIONAL_TOKEN_COST, id="regional-edit-usage-bills-tokens"),
     ],
 )
 def test_image_edit_bills_the_deployment_location(
@@ -267,7 +275,7 @@ def test_openai_sdk_image_generation_bills_the_regional_uplift(gateway: Gateway)
         assert image.b64_json == _PNG_B64
         assert float(raw.headers["x-litellm-response-cost"]) == pytest.approx(_REGIONAL_TOKEN_COST), raw.headers
         assert _spend(call_id) == pytest.approx(_REGIONAL_TOKEN_COST)
-        _assert_one_upstream_image_call(wire)
+        _assert_upstream_image_calls(wire)
 
 
 async def test_async_openai_sdk_image_generation_keeps_global_flat(gateway: Gateway) -> None:
@@ -285,7 +293,7 @@ async def test_async_openai_sdk_image_generation_keeps_global_flat(gateway: Gate
         assert image.b64_json == _PNG_B64
         assert float(raw.headers["x-litellm-response-cost"]) == pytest.approx(_GLOBAL_TOKEN_COST), raw.headers
         assert await asyncio.to_thread(_spend, call_id) == pytest.approx(_GLOBAL_TOKEN_COST)
-        _assert_one_upstream_image_call(wire)
+        _assert_upstream_image_calls(wire)
 
 
 def test_openai_sdk_image_edit_bills_the_regional_uplift(gateway: Gateway) -> None:
@@ -379,10 +387,16 @@ def test_request_body_location_overrides_the_deployment(
     gateway: Gateway, deployment_location: str, extra: Mapping[str, JsonValue], expected: float
 ) -> None:
     with wire_server(_scripted()) as wire, gateway.scenario() as scenario:
-        model: Final = _deployment(gateway, scenario, wire, location={"vertex_location": deployment_location})
+        model: Final = _deployment(
+            gateway,
+            scenario,
+            wire,
+            location={"vertex_location": deployment_location},
+            clientside_params=("vertex_location", "vertex_ai_location"),
+        )
         call_id, response = _generate(gateway, model, extra=extra)
         _assert_images(response, call_id, expected)
-        _assert_one_upstream_image_call(wire)
+        _assert_upstream_image_calls(wire)
         control_id, control = _generate(gateway, model)
         _assert_images(
             control, control_id, _GLOBAL_TOKEN_COST if deployment_location == "global" else _REGIONAL_TOKEN_COST
@@ -393,8 +407,32 @@ def test_stream_flag_on_image_generation_prices_the_regional_uplift(gateway: Gat
     with wire_server(_scripted()) as wire, gateway.scenario() as scenario:
         model: Final = _deployment(gateway, scenario, wire, location={"vertex_location": _REGION})
         _, response = _generate(gateway, model, extra={"stream": True})
-        _assert_image_response(response, _REGIONAL_TOKEN_COST)
-        _assert_one_upstream_image_call(wire)
+        assert response.status_code == 200, response.text
+        assert response.headers["content-type"].startswith("text/event-stream"), response.headers
+        event, data, *rest = response.text.split("\n")
+        assert (event, rest) == ("event: image_generation.completed", ["", ""]), response.text
+        completed: Final = _JSON_OBJECT.validate_json(data.removeprefix("data: "))
+        assert isinstance(completed.pop("created_at"), int), response.text
+        assert completed == {
+            "type": "image_generation.completed",
+            "usage": {
+                "total_tokens": 1302,
+                "input_tokens": 12,
+                "input_tokens_details": {
+                    "image_tokens": 0,
+                    "text_tokens": 12,
+                    "cached_tokens": 0,
+                    "cached_tokens_details": None,
+                },
+                "output_tokens": 1290,
+                "output_tokens_details": {},
+            },
+            "b64_json": _PNG_B64,
+        }, response.text
+        assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(_REGIONAL_TOKEN_COST), (
+            response.headers
+        )
+        _assert_upstream_image_calls(wire)
 
 
 def test_openai_style_image_deployment_is_untouched(gateway: Gateway) -> None:
@@ -480,8 +518,8 @@ def _burst_calls(global_model: str, regional_model: str) -> tuple[_Call, ...]:
     kinds: Final = (
         ("/v1/images/generations", global_model, _GLOBAL_TOKEN_COST),
         ("/v1/images/generations", regional_model, _REGIONAL_TOKEN_COST),
-        ("/v1/images/edits", global_model, _GLOBAL_IMAGE_COST),
-        ("/v1/images/edits", regional_model, _REGIONAL_IMAGE_COST),
+        ("/v1/images/edits", global_model, _GLOBAL_TOKEN_COST),
+        ("/v1/images/edits", regional_model, _REGIONAL_TOKEN_COST),
     )
     return tuple(
         _Call(call_id=uuid.uuid4().hex, route=route, model=model, expected=expected)
@@ -625,27 +663,28 @@ async def test_worker_sigkill_mid_burst_leaves_the_sibling_billing_the_uplift(ga
                 held_by: Final = {pid: _open_upstream_connections(pid, wire.url) for pid in workers}
                 assert sum(held_by.values()) == len(call_ids), held_by
                 victim_pid, survivor_pid = sorted(workers, key=held_by.__getitem__)
-                psutil.Process(victim_pid).send_signal(signal.SIGKILL)
-                release.set()
-                served: Final = await burst
-                succeeded: Final = tuple(item.call_id for item in served if item.status == 200)
-                _artifact(
-                    tmp_path,
-                    "worker-sigkill.json",
-                    {
-                        "held_by_killed_worker": held_by[victim_pid],
-                        "held_by_surviving_worker": held_by[survivor_pid],
-                        "served": len(served),
-                        "succeeded": len(succeeded),
-                        "transport_errors": len(call_ids) - len(served),
-                    },
-                )
-                assert len(succeeded) == held_by[survivor_pid], (
-                    held_by,
-                    [(item.status, item.text[:80]) for item in served],
-                )
-                follow_up_id, follow_up = _generate(owned.gateway, _CONFIG_MODEL)
-                _assert_images(follow_up, follow_up_id, _REGIONAL_TOKEN_COST)
+                with owned.replacing_worker(victim_pid) as kill:
+                    await asyncio.to_thread(kill)
+                    release.set()
+                    served: Final = await burst
+                    succeeded: Final = tuple(item.call_id for item in served if item.status == 200)
+                    _artifact(
+                        tmp_path,
+                        "worker-sigkill.json",
+                        {
+                            "held_by_killed_worker": held_by[victim_pid],
+                            "held_by_surviving_worker": held_by[survivor_pid],
+                            "served": len(served),
+                            "succeeded": len(succeeded),
+                            "transport_errors": len(call_ids) - len(served),
+                        },
+                    )
+                    assert len(succeeded) == held_by[survivor_pid], (
+                        held_by,
+                        [(item.status, item.text[:80]) for item in served],
+                    )
+                    follow_up_id, follow_up = _generate(owned.gateway, _CONFIG_MODEL)
+                    _assert_images(follow_up, follow_up_id, _REGIONAL_TOKEN_COST)
                 rows: Final = await asyncio.to_thread(_spend_rows, succeeded, seconds=120)
                 assert rows == {call_id: pytest.approx(_REGIONAL_TOKEN_COST) for call_id in succeeded}
                 await asyncio.to_thread(
@@ -670,7 +709,7 @@ async def test_proxy_restart_mid_burst_bills_each_landed_call_once(gateway: Gate
             )
             async with _gated_burst(base_url, gateway.key, call_ids, release) as burst:
                 await asyncio.to_thread(eventually, held.qsize, lambda size: size == len(call_ids), 120)
-                owned.process.terminate()
+                owned.begin_shutdown()
                 release.set()
                 served: Final = await burst
                 await asyncio.to_thread(owned.process.wait, 240)

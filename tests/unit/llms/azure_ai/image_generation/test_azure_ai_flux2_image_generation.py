@@ -6,8 +6,9 @@ import httpx
 import pytest
 
 import litellm
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.llm_cost_calc.utils import CostCalculatorUtils
+from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.azure.azure import AzureChatCompletion
 from litellm.llms.azure.image_generation import get_azure_image_generation_config
 from litellm.llms.azure.image_generation.http_utils import azure_deployment_image_generation_json_body
@@ -15,17 +16,17 @@ from litellm.llms.azure_ai.image_generation.flux_transformation import (
     AzureFoundryFluxImageGenerationConfig,
 )
 from litellm.types.utils import ImageObject, ImageResponse
-from litellm.utils import _invalidate_model_cost_lowercase_map, get_optional_params_image_gen
+from litellm.utils import get_optional_params_image_gen
 
 
 @pytest.fixture(autouse=True)
 def use_local_model_cost_map(monkeypatch):
     monkeypatch.setattr(litellm, "model_cost", GetModelCostMap.load_local_model_cost_map())
     litellm.get_model_info.cache_clear()
-    _invalidate_model_cost_lowercase_map()
+    publish(litellm.model_cost)
     yield
     litellm.get_model_info.cache_clear()
-    _invalidate_model_cost_lowercase_map()
+    publish(litellm.model_cost)
 
 
 @pytest.mark.parametrize(

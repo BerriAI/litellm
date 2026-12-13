@@ -3,12 +3,16 @@ Tests for litellm.acount_tokens() public API.
 """
 
 import asyncio
-import os
+import json
+from typing import Final
 from unittest.mock import AsyncMock, patch
 
+import httpx
+import pytest
+import respx
 
 import litellm
-from litellm.types.utils import TokenCountResponse
+from litellm.litellm_core_utils.token_counter import REPLY_PRIMER_TOKENS
 
 
 def test_acount_tokens_routes_to_openai():
@@ -55,7 +59,7 @@ def test_acount_tokens_fallback_to_local():
     """Test that unsupported providers fall back to local tiktoken counting."""
     result = asyncio.run(
         litellm.acount_tokens(
-            model="together_ai/meta-llama/Llama-3-8b-chat-hf",
+            model="together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo",
             messages=[{"role": "user", "content": "Hello"}],
         )
     )
@@ -97,7 +101,7 @@ def test_acount_tokens_with_tools():
         assert result.total_tokens == 30
         mock_handler.assert_called_once()
         call_kwargs = mock_handler.call_args
-        assert call_kwargs.kwargs.get("tools") == tools
+        assert list(call_kwargs.kwargs.get("tools") or ()) == tools
 
 
 def test_acount_tokens_with_system():
@@ -157,3 +161,163 @@ def test_acount_tokens_no_api_key_falls_back(monkeypatch):
     assert result.tokenizer_type == "local_tokenizer"
 
 
+@pytest.fixture
+def httpx_transport_clients(monkeypatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    for name in ("ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    yield
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+def test_acount_tokens_sends_chat_tool_use_to_anthropic_in_the_shape_claude_inference_sends(httpx_transport_clients):
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}}
+    with respx.mock(assert_all_called=True) as router:
+        route = router.post("https://api.anthropic.com/v1/messages/count_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 52})
+        )
+        result = asyncio.run(
+            litellm.acount_tokens(
+                model="anthropic/claude-opus-5-5",
+                messages=[
+                    {"role": "user", "content": "Weather in SF?"},
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+                ],
+                tools=[{"type": "function", "function": {"name": "get_weather", "parameters": schema}}],
+                api_key="sk-ant-test-key",
+            )
+        )
+
+    assert (result.error, result.total_tokens) == (False, 52)
+    sent = json.loads(route.calls.last.request.content)
+    assert sent["tools"] == [{"name": "get_weather", "input_schema": schema, "type": "custom"}]
+    assert [message["role"] for message in sent["messages"]] == ["user", "assistant", "user"]
+    assert sent["messages"][2]["content"] == [{"type": "tool_result", "tool_use_id": "call_1", "content": "sunny"}]
+
+
+def test_acount_tokens_adds_the_cost_map_framing_to_an_xai_count(httpx_transport_clients):
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.x.ai/v1/tokenize-text").mock(
+            return_value=httpx.Response(200, json={"token_ids": [{"token_id": i} for i in range(5)]})
+        )
+        result = asyncio.run(
+            litellm.acount_tokens(model="xai/grok-4.7", messages=[{"role": "user", "content": "hi"}], api_key="k")
+        )
+
+    framing = litellm.get_model_info("xai/grok-4.7")["token_count_framing"]
+    assert isinstance(framing, int) and framing > 0
+    assert (result.total_tokens, result.tokenizer_type) == (5 + REPLY_PRIMER_TOKENS + framing, "xai_api")
+
+
+def test_acount_tokens_adds_the_cost_map_framing_to_the_local_estimate_when_xai_fails(httpx_transport_clients):
+    messages = [{"role": "user", "content": "hi"}]
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.x.ai/v1/tokenize-text").mock(
+            return_value=httpx.Response(401, json={"error": "Incorrect API key provided"})
+        )
+        result = asyncio.run(litellm.acount_tokens(model="xai/grok-4.7", messages=messages, api_key="bad"))
+
+    framing = litellm.get_model_info("xai/grok-4.7")["token_count_framing"]
+    assert isinstance(framing, int) and framing > 0
+    assert result.tokenizer_type == "local_tokenizer"
+    assert result.total_tokens == litellm.token_counter(model="xai/grok-4.7", messages=messages) + framing
+
+
+def test_acount_tokens_estimates_an_xai_model_without_known_framing_locally(httpx_transport_clients):
+    with respx.mock(assert_all_called=False) as router:
+        route = router.post("https://api.x.ai/v1/tokenize-text").mock(
+            return_value=httpx.Response(200, json={"token_ids": [{"token_id": i} for i in range(5)]})
+        )
+        result = asyncio.run(
+            litellm.acount_tokens(
+                model="xai/grok-not-in-the-cost-map", messages=[{"role": "user", "content": "hi"}], api_key="k"
+            )
+        )
+
+    assert route.call_count == 0
+    assert result.tokenizer_type == "local_tokenizer"
+
+
+def test_acount_tokens_adds_the_tool_framing_to_an_xai_count_that_carries_tools(httpx_transport_clients):
+    tool = {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.x.ai/v1/tokenize-text").mock(
+            return_value=httpx.Response(200, json={"token_ids": [{"token_id": i} for i in range(5)]})
+        )
+        result = asyncio.run(
+            litellm.acount_tokens(
+                model="xai/grok-4.3", messages=[{"role": "user", "content": "hi"}], tools=[tool], api_key="k"
+            )
+        )
+
+    info = litellm.get_model_info("xai/grok-4.3")
+    tool_framing = info["token_count_tool_framing"]
+    assert isinstance(tool_framing, int) and tool_framing != info["token_count_framing"]
+    assert result.total_tokens == 5 + REPLY_PRIMER_TOKENS + tool_framing
+
+
+def test_acount_tokens_counts_mistral_on_the_mistral_count_endpoint(httpx_transport_clients, monkeypatch):
+    for name in ("MISTRAL_API_BASE", "MISTRAL_AZURE_API_BASE", "MISTRAL_AZURE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    with respx.mock(assert_all_called=True) as router:
+        route = router.post("https://api.mistral.ai/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 25})
+        )
+        result = asyncio.run(
+            litellm.acount_tokens(
+                model="mistral/mistral-large-4",
+                messages=[{"role": "user", "content": "Hello Mistral!"}],
+                api_key="test-mistral-key",
+            )
+        )
+
+    assert (result.total_tokens, result.tokenizer_type, result.request_model) == (
+        25,
+        "mistral_api",
+        "mistral/mistral-large-4",
+    )
+    assert route.calls.last.request.headers["authorization"] == "Bearer test-mistral-key"
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "mistral-large-4",
+        "input": [{"role": "user", "content": "Hello Mistral!"}],
+    }
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    ("https://vpce-0a1b2c3d.bedrock-mantle.us-east-1.vpce.amazonaws.com", None),
+    ids=("private-api-base", "no-api-base"),
+)
+def test_acount_tokens_counts_a_bedrock_mantle_route_model_on_mantle_in_one_request(
+    httpx_transport_clients: None, monkeypatch: pytest.MonkeyPatch, api_base: str | None
+) -> None:
+    for name in ("AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_MANTLE_API_BASE", "AWS_BEDROCK_RUNTIME_ENDPOINT", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "<AWS_ACCESS_KEY_ID>")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "<AWS_SECRET_ACCESS_KEY>")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "<AWS_SESSION_TOKEN>")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    with respx.mock(assert_all_called=True) as router:
+        route: Final = router.post(path="/anthropic/v1/messages/count_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 20})
+        )
+        result: Final = asyncio.run(
+            litellm.acount_tokens(
+                model="bedrock/mantle/anthropic.claude-opus-5-5",
+                messages=[{"role": "user", "content": "Hello, how many tokens is this?"}],
+                api_base=api_base,
+            )
+        )
+        sent_paths: Final = [call.request.url.path for call in router.calls]
+
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 20, "bedrock_mantle_api")
+    assert sent_paths == ["/anthropic/v1/messages/count_tokens"]
+    assert json.loads(route.calls.last.request.content)["model"] == "anthropic.claude-opus-5-5"

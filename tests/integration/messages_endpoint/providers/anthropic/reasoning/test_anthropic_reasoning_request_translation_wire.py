@@ -1,5 +1,6 @@
 import uuid
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -15,7 +16,15 @@ def _claude_code_turn(sent: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     return {**without_reasoning, "stream": False, **sent}
 
 
-def _forward(gateway: Gateway, upstream_model: str, sent: Mapping[str, JsonValue]) -> cc.Forwarded:
+def _forward(
+    gateway: Gateway,
+    upstream_model: str,
+    sent: Mapping[str, JsonValue],
+    *,
+    deployment: Mapping[str, JsonValue] = MappingProxyType({}),
+    gateway_only: Mapping[str, JsonValue] = MappingProxyType({}),
+    from_claude_code: bool = True,
+) -> cc.Forwarded:
     client_body: Final = _claude_code_turn(sent)
 
     def respond(request: Request) -> Reply:
@@ -30,13 +39,13 @@ def _forward(gateway: Gateway, upstream_model: str, sent: Mapping[str, JsonValue
 
     with wire_server(respond) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(
-            model=f"anthropic/{upstream_model}", api_base=wire.url, api_key=cc.ANTHROPIC_API_KEY
+            model=f"anthropic/{upstream_model}", api_base=wire.url, api_key=cc.ANTHROPIC_API_KEY, **deployment
         )
         response: Final = gateway.request(
             "POST",
             "/v1/messages",
-            {**client_body, "model": model},
-            headers=cc.cli_headers(gateway.key, cc.FRONTIER_CLI_BETA),
+            {**client_body, **gateway_only, "model": model},
+            headers=cc.cli_headers(gateway.key, cc.FRONTIER_CLI_BETA) if from_claude_code else None,
         )
         assert response.status_code == 200, response.text
         received: Final = wire.drain()
@@ -86,22 +95,6 @@ def _forward(gateway: Gateway, upstream_model: str, sent: Mapping[str, JsonValue
             },
             {"thinking": {"type": "enabled", "budget_tokens": 3999}},
             id="haiku-4.5-budget-capped-below-max-tokens",
-        ),
-        pytest.param(
-            "claude-haiku-4-5",
-            {
-                "thinking": {"type": "adaptive", "display": "omitted"},
-                "output_config": {"effort": "high"},
-                "max_tokens": 1024,
-            },
-            {},
-            id="haiku-4.5-max-tokens-below-minimum-budget",
-        ),
-        pytest.param(
-            "claude-opus-4-5",
-            {"thinking": {"type": "adaptive", "display": "omitted"}, "output_config": {"effort": "high"}},
-            {"output_config": {"effort": "high"}},
-            id="opus-4.5-keeps-effort-drops-adaptive",
         ),
         pytest.param(
             "claude-opus-4-5",
@@ -194,12 +187,58 @@ def test_legacy_thinking_budget_becomes_adaptive_effort_only_on_models_that_reje
     assert forwarded.reasoning_betas == cc.CLAUDE_CODE_REASONING_BETAS, forwarded.reasoning_betas
 
 
+UNKNOWN_THINKING_KEY: Final = MappingProxyType({"not_a_thinking_key": True})
+BLOCK_BINDING: Final = MappingProxyType({"prefix_mismatch_behavior": "error"})
+
+
 @pytest.mark.parametrize(
-    ("upstream_model", "sent", "received"),
+    ("from_claude_code", "deployment", "gateway_only", "carried_unknown_key"),
+    (
+        pytest.param(False, {}, {"drop_params": True}, {}, id="request-drop-params-drops-the-unknown-key"),
+        pytest.param(False, {"drop_params": True}, {}, {}, id="deployment-drop-params-drops-the-unknown-key"),
+        pytest.param(
+            False, {}, {}, dict(UNKNOWN_THINKING_KEY), id="without-drop-params-the-unknown-key-reaches-anthropic"
+        ),
+        pytest.param(True, {}, {}, {}, id="claude-code-gets-drop-params-by-default-and-drops-the-unknown-key"),
+    ),
+)
+def test_rebuilt_legacy_thinking_drops_unknown_keys_only_under_drop_params(
+    gateway: Gateway,
+    from_claude_code: bool,
+    deployment: dict[str, JsonValue],
+    gateway_only: dict[str, JsonValue],
+    carried_unknown_key: dict[str, JsonValue],
+) -> None:
+    sent: Final = {
+        "thinking": {
+            "type": "enabled",
+            "budget_tokens": 2048,
+            "block_binding": dict(BLOCK_BINDING),
+            **UNKNOWN_THINKING_KEY,
+        }
+    }
+    forwarded: Final = _forward(
+        gateway,
+        "claude-opus-4-7",
+        sent,
+        deployment=deployment,
+        gateway_only=gateway_only,
+        from_claude_code=from_claude_code,
+    )
+    assert forwarded.reasoning == {
+        "thinking": {"type": "adaptive", "block_binding": dict(BLOCK_BINDING), **carried_unknown_key},
+        "output_config": {"effort": "medium"},
+    }, forwarded
+    assert forwarded.other_changes == {}, forwarded.other_changes
+
+
+@pytest.mark.parametrize(
+    ("upstream_model", "sent", "received", "other_changes"),
     (
         pytest.param(
             "claude-fable-5-1",
             {"thinking": {"type": "disabled"}},
+            {},
             {},
             id="fable-5.1-always-thinks-so-disabled-is-dropped",
         ),
@@ -207,16 +246,21 @@ def test_legacy_thinking_budget_becomes_adaptive_effort_only_on_models_that_reje
             "claude-opus-4-7",
             {"thinking": {"type": "disabled"}},
             {"thinking": {"type": "disabled"}},
-            id="opus-4.7-keeps-disabled",
+            {"context_management": {"expected": cc.CONTEXT_MANAGEMENT, "upstream": None}},
+            id="opus-4.7-keeps-disabled-and-claude-codes-default-drop-params-drops-the-edit",
         ),
     ),
 )
 def test_disabled_thinking_is_dropped_only_for_always_on_thinking_models(
-    gateway: Gateway, upstream_model: str, sent: dict[str, JsonValue], received: dict[str, JsonValue]
+    gateway: Gateway,
+    upstream_model: str,
+    sent: dict[str, JsonValue],
+    received: dict[str, JsonValue],
+    other_changes: dict[str, JsonValue],
 ) -> None:
     forwarded: Final = _forward(gateway, upstream_model, sent)
     assert forwarded.reasoning == received, forwarded
-    assert forwarded.other_changes == {}, forwarded.other_changes
+    assert forwarded.other_changes == other_changes, forwarded.other_changes
     assert forwarded.reasoning_betas == cc.CLAUDE_CODE_REASONING_BETAS, forwarded.reasoning_betas
 
 
@@ -303,22 +347,6 @@ def test_disabled_thinking_is_dropped_only_for_always_on_thinking_models(
         ),
         pytest.param(
             "claude-haiku-4-5",
-            {"reasoning_effort": "high", "max_tokens": 1024},
-            {},
-            id="haiku-4.5-max-tokens-below-minimum-budget",
-        ),
-        pytest.param(
-            "claude-opus-4-7",
-            {
-                "reasoning_effort": "none",
-                "thinking": {"type": "adaptive", "display": "omitted"},
-                "output_config": {"effort": "high"},
-            },
-            {},
-            id="none-clears-thinking-and-effort",
-        ),
-        pytest.param(
-            "claude-haiku-4-5",
             {"reasoning_effort": "high", "thinking": {"type": "enabled", "budget_tokens": 2000}},
             {"thinking": {"type": "enabled", "budget_tokens": 2000}},
             id="callers-thinking-wins",
@@ -354,16 +382,6 @@ def test_reasoning_effort_becomes_the_thinking_shape_each_model_accepts(
             id="haiku-4.5-drops-temperature-0-with-effort",
         ),
         pytest.param(
-            "claude-opus-4-5",
-            {
-                "temperature": 0,
-                "thinking": {"type": "adaptive", "display": "omitted"},
-                "output_config": {"effort": "high"},
-            },
-            {"output_config": {"effort": "high"}},
-            id="opus-4.5-drops-temperature-0-with-effort",
-        ),
-        pytest.param(
             "claude-haiku-4-5",
             {"temperature": 0, "thinking": {"type": "enabled", "budget_tokens": 2048}},
             {"thinking": {"type": "enabled", "budget_tokens": 2048}},
@@ -389,15 +407,14 @@ def test_reasoning_effort_becomes_the_thinking_shape_each_model_accepts(
                 "output_config": {"effort": "high"},
             },
             {
-                "temperature": 0,
                 "thinking": {"type": "adaptive", "display": "omitted"},
                 "output_config": {"effort": "high"},
             },
-            id="opus-4.6-adaptive-keeps-temperature",
+            id="opus-4.6-adaptive-drops-temperature-under-drop-params",
         ),
     ),
 )
-def test_temperature_is_dropped_only_when_a_non_adaptive_model_thinks(
+def test_temperature_is_dropped_when_thinking_requires_it_under_drop_params(
     gateway: Gateway, upstream_model: str, sent: dict[str, JsonValue], received: dict[str, JsonValue]
 ) -> None:
     forwarded: Final = _forward(gateway, upstream_model, sent)
@@ -418,6 +435,64 @@ def _tool_loop(assistant_content: list[JsonValue]) -> dict[str, JsonValue]:
             {"role": "user", "content": [tool_result]},
         ],
     }
+
+
+@pytest.mark.parametrize(
+    ("upstream_model", "sent", "received"),
+    (
+        pytest.param(
+            "claude-haiku-4-5",
+            {
+                "thinking": {"type": "adaptive", "display": "omitted"},
+                "output_config": {"effort": "high"},
+                "max_tokens": 1024,
+            },
+            {},
+            id="haiku-4.5-adaptive-max-tokens-below-minimum-budget",
+        ),
+        pytest.param(
+            "claude-opus-4-5",
+            {"thinking": {"type": "adaptive", "display": "omitted"}, "output_config": {"effort": "high"}},
+            {"output_config": {"effort": "high"}},
+            id="opus-4.5-keeps-effort-drops-adaptive",
+        ),
+        pytest.param(
+            "claude-haiku-4-5",
+            {"reasoning_effort": "high", "max_tokens": 1024},
+            {},
+            id="haiku-4.5-effort-max-tokens-below-minimum-budget",
+        ),
+        pytest.param(
+            "claude-opus-4-7",
+            {
+                "reasoning_effort": "none",
+                "thinking": {"type": "adaptive", "display": "omitted"},
+                "output_config": {"effort": "high"},
+            },
+            {},
+            id="none-clears-thinking-and-effort",
+        ),
+        pytest.param(
+            "claude-opus-4-5",
+            {
+                "temperature": 0,
+                "thinking": {"type": "adaptive", "display": "omitted"},
+                "output_config": {"effort": "high"},
+            },
+            {"output_config": {"effort": "high"}},
+            id="opus-4.5-drops-temperature-0-with-effort",
+        ),
+    ),
+)
+def test_clear_thinking_edit_is_dropped_with_the_thinking_litellm_drops(
+    gateway: Gateway, upstream_model: str, sent: dict[str, JsonValue], received: dict[str, JsonValue]
+) -> None:
+    forwarded: Final = _forward(gateway, upstream_model, sent)
+    assert forwarded.reasoning == received, forwarded
+    assert forwarded.other_changes == {"context_management": {"expected": cc.CONTEXT_MANAGEMENT, "upstream": None}}, (
+        forwarded.other_changes
+    )
+    assert forwarded.reasoning_betas == cc.CLAUDE_CODE_REASONING_BETAS, forwarded.reasoning_betas
 
 
 @pytest.mark.parametrize(
@@ -443,10 +518,23 @@ def _tool_loop(assistant_content: list[JsonValue]) -> dict[str, JsonValue]:
                 {"type": "tool_use", "id": "toolu_01", "name": "Read", "input": {"file_path": "/repo/config.yaml"}},
             ],
             [
+                {"type": "thinking", "thinking": "", "signature": "EqQBCkgIBRABGAIiQM"},
                 {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"},
                 {"type": "tool_use", "id": "toolu_01", "name": "Read", "input": {"file_path": "/repo/config.yaml"}},
             ],
-            id="empty-thinking-stripped-redacted-thinking-kept",
+            id="signed-empty-thinking-and-redacted-thinking-kept",
+        ),
+        pytest.param(
+            [
+                {"type": "thinking", "thinking": ""},
+                {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"},
+                {"type": "tool_use", "id": "toolu_01", "name": "Read", "input": {"file_path": "/repo/config.yaml"}},
+            ],
+            [
+                {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"},
+                {"type": "tool_use", "id": "toolu_01", "name": "Read", "input": {"file_path": "/repo/config.yaml"}},
+            ],
+            id="unsigned-empty-thinking-stripped-redacted-thinking-kept",
         ),
     ),
 )

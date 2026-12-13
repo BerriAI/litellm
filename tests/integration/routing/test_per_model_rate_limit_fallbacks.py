@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-import signal
 import uuid
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
@@ -16,20 +15,18 @@ from typing import Final
 import anthropic
 import httpx
 import openai
-import psutil
 import pytest
 import yaml
 from integration._support.client import (
     JSON_OBJECT,
     Gateway,
     Scenario,
-    eventually,
     gateway_from_environment,
     object_value,
     string_value,
 )
 from integration._support.openai_wire import chat_reply, responses_reply
-from integration._support.process import graceful_stop_seconds, owned_proxy_process
+from integration._support.process import OwnedProxy, graceful_stop_seconds, owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
 from integration.routing.test_payment_required_mapping import OPENAI_MODEL, is_model_info_probe, model_list_reply
 from pydantic import JsonValue, TypeAdapter
@@ -39,15 +36,14 @@ pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 SETTING: Final = "disable_fallbacks_on_per_model_rate_limits"
 FRESH_CONNECTION: Final = MappingProxyType({"Connection": "close"})
 MARKER: Final = re.compile(rb"pmrl-[0-9a-f]{32}")
-WORKER_STARTED: Final = re.compile(r"Started server process \[(\d+)\]")
-STARTUP_COMPLETE: Final = "Application startup complete."
 CONFIG_LIST: Final = TypeAdapter(list[dict[str, JsonValue]])
-WORKER_PIDS: Final = TypeAdapter(tuple[int, ...])
 BURST: Final = 8
 TOKEN_LIMIT: Final = 100
 INPUT_TOKEN_LIMIT: Final = 120
 MAX_TOKENS: Final = 60
+HEALTHY_OUTPUT_TOKENS: Final = 3
 METERED_USAGE: Final = MappingProxyType({"prompt_tokens": 900, "completion_tokens": 100, "total_tokens": 1000})
+OUTPUT_LIMIT_UNDER_METERED_USAGE: Final = METERED_USAGE["completion_tokens"] - 10
 MALFORMED_VALUES: Final[tuple[tuple[str, JsonValue], ...]] = (
     ("word", "sometimes"),
     ("empty", ""),
@@ -66,18 +62,32 @@ class Groups:
     metered: str
     gated_hard: str
     gated_soft: str
+    gated_output: str
     capped: str
 
     def names(self) -> tuple[str, ...]:
-        return (self.primary, self.fallback, self.last, self.metered, self.gated_hard, self.gated_soft, self.capped)
+        return (
+            self.primary,
+            self.fallback,
+            self.last,
+            self.metered,
+            self.gated_hard,
+            self.gated_soft,
+            self.gated_output,
+            self.capped,
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class Rig:
     gateway: Gateway
-    log: Path
+    owned: OwnedProxy
     groups: Groups
     wires: Mapping[str, Wire]
+
+    @property
+    def log(self) -> Path:
+        return self.owned.log
 
     def traffic(self) -> dict[str, tuple[str, ...]]:
         return {group: markers_on(wire) for group, wire in self.wires.items()}
@@ -99,6 +109,7 @@ def new_groups() -> Groups:
         metered=f"per-model-metered-{suffix}",
         gated_hard=f"per-model-gated-hard-{suffix}",
         gated_soft=f"per-model-gated-soft-{suffix}",
+        gated_output=f"per-model-gated-output-{suffix}",
         capped=f"per-model-capped-{suffix}",
     )
 
@@ -141,6 +152,12 @@ def metered_reply(request: Request) -> Reply:
         "usage": dict(METERED_USAGE),
     }
     return Reply(body=json.dumps(body).encode())
+
+
+def provider_outage_reply(request: Request) -> Reply:
+    if is_model_info_probe(request):
+        return model_list_reply()
+    return Reply(status=500, body=b'{"error": {"message": "scripted provider outage", "type": "server_error"}}')
 
 
 def model_entry(group: str, wire: Wire, **extra: JsonValue) -> dict[str, JsonValue]:
@@ -191,6 +208,7 @@ def enforcing_config(directory: Path, groups: Groups, wires: Mapping[str, Wire])
             model_entry(groups.metered, wires[groups.metered]),
             model_entry(groups.gated_hard, wires[groups.gated_hard], rpm=1),
             model_entry(groups.gated_soft, wires[groups.gated_soft], rpm=1),
+            model_entry(groups.gated_output, wires[groups.gated_output], rpm=1),
             model_entry(groups.capped, wires[groups.capped]),
         ),
         fallbacks=(
@@ -198,6 +216,7 @@ def enforcing_config(directory: Path, groups: Groups, wires: Mapping[str, Wire])
             {groups.metered: [groups.fallback]},
             {groups.gated_hard: [groups.capped, groups.last]},
             {groups.gated_soft: [groups.fallback]},
+            {groups.gated_output: [groups.capped, groups.last]},
         ),
         general_settings={SETTING: True},
         callbacks=("dynamic_rate_limiter_v3",),
@@ -221,7 +240,33 @@ def enforcing(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                 rig_gateway, directory, {}, config=enforcing_config(directory, groups, wires), workers=2
             )
         )
-        yield Rig(owned.gateway, owned.log, groups, wires)
+        yield Rig(owned.gateway, owned, groups, wires)
+
+
+@pytest.fixture(scope="module")
+def unset(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
+    directory: Final = tmp_path_factory.mktemp("per-model-limits-unset")
+    groups: Final = new_groups()
+    with ExitStack() as stack:
+        rig_gateway: Final = stack.enter_context(gateway_from_environment())
+        outage: Final = stack.enter_context(wire_server(provider_outage_reply))
+        wires: Final = MappingProxyType(
+            {
+                groups.metered: stack.enter_context(wire_server(metered_reply)),
+                groups.last: stack.enter_context(wire_server(healthy_reply)),
+            }
+        )
+        config: Final = proxy_config(
+            directory,
+            model_list=(
+                model_entry(groups.primary, outage),
+                *(model_entry(group, wire) for group, wire in wires.items()),
+            ),
+            fallbacks=({groups.primary: [groups.metered, groups.last]},),
+            general_settings={},
+        )
+        owned: Final = stack.enter_context(owned_proxy_process(rig_gateway, directory, {}, config=config, workers=2))
+        yield Rig(owned.gateway, owned, groups, wires)
 
 
 def chat(gateway: Gateway, key: str, group: str, content: str, **extra: JsonValue) -> httpx.Response:
@@ -324,11 +369,6 @@ def served_once_in_a_burst(rig: Rig, markers: Sequence[str], responses: Sequence
         assert_refused(response, "model_per_key", rig.groups.primary)
     (served,) = (marker for marker, response in zip(markers, responses) if response.status_code == 200)
     return served
-
-
-def worker_startups(log: Path) -> tuple[tuple[int, ...], int]:
-    text: Final = log.read_text(errors="replace")
-    return WORKER_PIDS.validate_python(WORKER_STARTED.findall(text)), text.count(STARTUP_COMPLETE)
 
 
 def listed_setting(gateway: Gateway) -> tuple[dict[str, JsonValue], ...]:
@@ -503,6 +543,64 @@ def test_chat_over_key_model_tpm_gets_429_instead_of_the_fallback(enforcing: Rig
     assert enforcing.traffic() == enforcing.expected({metered: (first,)})
 
 
+def test_chat_over_key_model_otpm_gets_429_instead_of_the_fallback(enforcing: Rig) -> None:
+    enforcing.traffic()
+    metered: Final = enforcing.groups.metered
+    first, second = new_marker(), new_marker()
+    with enforcing.gateway.scenario() as scenario:
+        key: Final = scenario.key(metadata={"model_otpm_limit": {metered: TOKEN_LIMIT}})
+        assert_served(chat(enforcing.gateway, key, metered, first, max_tokens=MAX_TOKENS), metered, f"chatcmpl-{first}")
+        assert_refused(
+            chat(enforcing.gateway, key, metered, second, max_tokens=MAX_TOKENS),
+            "model_per_key_otpm",
+            metered,
+            kind="tokens",
+            limit=TOKEN_LIMIT,
+        )
+    assert enforcing.traffic() == enforcing.expected({metered: (first,)})
+
+
+def test_a_fallback_over_the_key_model_otpm_answers_429_and_leaves_no_reservation_on_it(enforcing: Rig) -> None:
+    enforcing.traffic()
+    groups: Final = enforcing.groups
+    warm, spend, refused, after = new_marker(), new_marker(), new_marker(), new_marker()
+    over_the_room_left: Final = TOKEN_LIMIT - HEALTHY_OUTPUT_TOKENS + 1
+    with enforcing.gateway.scenario() as scenario:
+        key: Final = scenario.key(metadata={"model_otpm_limit": {groups.capped: TOKEN_LIMIT}})
+        assert_served(chat(enforcing.gateway, key, groups.gated_output, warm), groups.gated_output, f"chatcmpl-{warm}")
+        assert_served(
+            chat(enforcing.gateway, key, groups.capped, spend, max_tokens=MAX_TOKENS),
+            groups.capped,
+            f"chatcmpl-{spend}",
+        )
+        assert_refused(
+            chat(enforcing.gateway, key, groups.gated_output, refused, max_tokens=over_the_room_left),
+            "model_per_key_otpm",
+            groups.capped,
+            kind="tokens",
+            limit=TOKEN_LIMIT,
+        )
+        assert_served(
+            chat(enforcing.gateway, key, groups.capped, after, max_tokens=TOKEN_LIMIT - MAX_TOKENS),
+            groups.capped,
+            f"chatcmpl-{after}",
+        )
+    assert enforcing.traffic() == enforcing.expected({groups.gated_output: (warm,), groups.capped: (spend, after)})
+
+
+def test_a_provider_error_skips_a_fallback_over_the_key_model_otpm_and_is_served_by_the_next_one(unset: Rig) -> None:
+    unset.traffic()
+    groups: Final = unset.groups
+    spend, moved = new_marker(), new_marker()
+    with unset.gateway.scenario() as scenario:
+        key: Final = scenario.key(metadata={"model_otpm_limit": {groups.metered: OUTPUT_LIMIT_UNDER_METERED_USAGE}})
+        assert_served(
+            chat(unset.gateway, key, groups.metered, spend, max_tokens=MAX_TOKENS), groups.metered, f"chatcmpl-{spend}"
+        )
+        assert_served(chat(unset.gateway, key, groups.primary, moved), groups.last, f"chatcmpl-{moved}")
+    assert unset.traffic() == unset.expected({groups.metered: (spend,), groups.last: (moved,)})
+
+
 def test_key_router_settings_fallbacks_are_skipped_on_a_per_model_429(enforcing: Rig) -> None:
     enforcing.traffic()
     primary: Final = enforcing.groups.primary
@@ -604,16 +702,7 @@ def test_yaml_owned_setting_refuses_a_database_write_and_keeps_enforcing(enforci
 
 def test_worker_sigkill_and_replacement_keeps_refusing_per_model_overflow_without_fallback(enforcing: Rig) -> None:
     enforcing.traffic()
-    pids, ready = eventually(
-        lambda: worker_startups(enforcing.log), lambda found: len(found[0]) >= 2 and found[1] >= 2, seconds=60
-    )
-    victim: Final = next(pid for pid in pids if psutil.pid_exists(pid))
-    psutil.Process(victim).send_signal(signal.SIGKILL)
-    eventually(
-        lambda: worker_startups(enforcing.log),
-        lambda found: len(found[0]) > len(pids) and found[1] > ready,
-        seconds=graceful_stop_seconds(),
-    )
+    enforcing.owned.kill_worker(min(enforcing.owned.worker_pids()))
     primary: Final = enforcing.groups.primary
     markers: Final = tuple(new_marker() for _ in range(BURST))
     with enforcing.gateway.scenario() as scenario:
