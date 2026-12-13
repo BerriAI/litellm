@@ -219,50 +219,6 @@ async def _end_statements_after(transaction: LedgerTransaction, timeout: timedel
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _CutoffTransaction:
-    """A spend transaction whose statements each get only the time left until the batch's cutoff, since the
-    database's statement timeout restarts with every statement and would otherwise let a late one outlive it."""
-
-    _transaction: LedgerTransaction
-    _ends: float
-    _clock: Callable[[], float]
-
-    @property
-    def litellm_dailycustomermemberspend(self) -> TableActions[object]:
-        return self._transaction.litellm_dailycustomermemberspend
-
-    @property
-    def litellm_customerorganizationtable(self) -> TableActions[object]:
-        return self._transaction.litellm_customerorganizationtable
-
-    @property
-    def litellm_customerteamtable(self) -> TableActions[object]:
-        return self._transaction.litellm_customerteamtable
-
-    @property
-    def litellm_customermembertable(self) -> TableActions[object]:
-        return self._transaction.litellm_customermembertable
-
-    @property
-    def litellm_dailyguardrailusageunits(self) -> TableActions[object]:
-        return self._transaction.litellm_dailyguardrailusageunits
-
-    async def _end_statements_at_the_cutoff(self) -> None:
-        await _end_statements_after(self._transaction, timedelta(seconds=self._ends - self._clock()))
-
-    async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
-        await self._end_statements_at_the_cutoff()
-        return await self._transaction.query_raw(query, *args)
-
-    async def execute_raw(self, query: str, *args: object) -> int:
-        await self._end_statements_at_the_cutoff()
-        return await self._transaction.execute_raw(query, *args)
-
-    def batch_(self) -> "SpendBatchManager":
-        return self._transaction.batch_()
-
-
 def _is_lock_timeout(error: Exception) -> bool:
     from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
@@ -447,9 +403,9 @@ class AccountingDeliveryRepository:
             return None
         try:
             async with self._database.tx(timeout=timeout) as transaction:
-                bounded: Final = _CutoffTransaction(transaction, self._clock() + timeout.total_seconds(), self._clock)
-                claimed, parked = await claim(bounded)  # rebind-ok: retain claimed identities after rollback
-                committed: Final = await _apply(bounded, claimed, apply) if claimed else ()
+                await _end_statements_after(transaction, timeout)
+                claimed, parked = await claim(transaction)  # rebind-ok: retain claimed identities after rollback
+                committed: Final = await _apply(transaction, claimed, apply) if claimed else ()
             return DeliveryBatchResult(applied=len(claimed), parked=parked, committed=committed)
         except Exception as error:  # noqa: BLE001  # roll back all destinations before recording a retry
             if not claimed:

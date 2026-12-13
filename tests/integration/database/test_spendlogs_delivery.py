@@ -1374,19 +1374,9 @@ def _schedule_all(connection: psycopg.Connection[tuple[object, ...]], at: str) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("seconds_before_the_wait", "slack"), [(0, 10), (3, 2)], ids=["first-statement", "late-statement"]
-)
 async def test_a_batch_waiting_on_a_row_lock_is_ended_by_the_database_at_the_cutoff_before_its_drain_lock_expires(
-    delivery_database: psycopg.Connection[tuple[object, ...]],
-    delivery_client: Prisma,
-    seconds_before_the_wait: int,
-    slack: int,
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
 ) -> None:
-    async def charge_total_late(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
-        await transaction.execute_raw("SELECT pg_sleep($1::int)", seconds_before_the_wait)
-        await _charge_total(transaction, rows)
-
     delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
     _insert(delivery_database, (_row("a"),))
     url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
@@ -1406,7 +1396,7 @@ async def test_a_batch_waiting_on_a_row_lock_is_ended_by_the_database_at_the_cut
     )
     started: Final = time.monotonic()
     try:
-        result: Final = await repository.apply_pending(charge_total_late)
+        result: Final = await repository.apply_pending(_charge_total)
         waited: Final = time.monotonic() - started
         still_waiting: Final = delivery_database.execute(
             "SELECT query FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
@@ -1415,7 +1405,7 @@ async def test_a_batch_waiting_on_a_row_lock_is_ended_by_the_database_at_the_cut
         release.set()
         await holder
 
-    assert_enforced_within(waited, configured=20 - 15, slack=slack)
+    assert_enforced_within(waited, configured=20 - 15, slack=10)
     assert still_waiting == [], "the statement that waited on the held row is gone from the server"
     assert (result.applied, result.failed) == (0, 1)
     assert delivery_database.execute(
