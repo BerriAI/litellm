@@ -18,6 +18,7 @@ use litellm_redis_resolve::{Expected, Surface};
 use litellm_redis_store::{Remote, RouterTiers};
 use litellm_redis_types::Resolution;
 use litellm_secrets::SecretResolver;
+use serde::Deserialize;
 
 use crate::{Error, Resources, services::RedisCalls};
 

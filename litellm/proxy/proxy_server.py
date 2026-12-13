@@ -6874,7 +6874,10 @@ class ProxyConfig:
                         )
 
                     # users can pass os.environ/ variables on the proxy - we should read them from the env
-                    cache_params.update(_resolved_cache_params(_CACHE_PARAMS.validate_python(cache_params)))
+                    cache_params = {
+                        **cache_params,
+                        **_resolved_cache_params(_CACHE_PARAMS.validate_python(cache_params)),
+                    }
 
                     ## to pass a complete url, or set ssl=True, etc. just set it as `os.environ[REDIS_URL] = <your-redis-url>`, _redis.py checks for REDIS specific environment variables
                     _set_redis_usage_cache(
