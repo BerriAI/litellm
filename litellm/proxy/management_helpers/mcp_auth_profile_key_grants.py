@@ -166,16 +166,14 @@ async def key_update_grant_write(
     sent_permission: Final = as_str_mapping(sent.get("object_permission")) or {}
     current: Final[Mapping[str, object]] = key.model_dump(include=set(_KEY_OWNER_FIELDS))
     moves: Final = _sends_change(current, sent, _KEY_OWNER_FIELDS)
-    selected: Mapping[str, str] = grants or {}
-    if grants is None:
-        if not moves and _MCP_REACH_FIELDS.isdisjoint(sent_permission):
-            return KeyUpdateGuard(permission, check_settings=sends_owner)
-        current_grants: Final = await _read_key_grants(prisma_client.writer_db, (key.object_permission_id,))
-        if not current_grants:
-            return KeyUpdateGuard(permission)
-        retained: Final = current_grants.get(key.object_permission_id or "")
-        if isinstance(retained, Mapping):
-            selected = retained
+    if grants is None and not moves and _MCP_REACH_FIELDS.isdisjoint(sent_permission):
+        return KeyUpdateGuard(permission, check_settings=sends_owner)
+    retained: Final = (
+        await _read_key_grants(prisma_client.writer_db, (key.object_permission_id,)) if grants is None else None
+    )
+    if grants is None and not retained:
+        return KeyUpdateGuard(permission)
+    selected: Final = grants if grants is not None else (retained or {}).get(key.object_permission_id or "")
     stored: Final = await _stored_permission(prisma_client, key.object_permission_id)
     if (
         grants is None
@@ -197,7 +195,7 @@ async def key_update_grant_write(
         permission={field: value for field, value in record.items() if field != "object_permission_id"},
         grants=grants or {},
         reachable=reach,
-        config_profiles=_config_profiles(selected),
+        config_profiles=_config_profiles(selected if isinstance(selected, Mapping) else ()),
         keep_stored=grants is None,
     )
 
