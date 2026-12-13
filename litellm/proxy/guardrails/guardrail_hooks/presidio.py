@@ -1633,7 +1633,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     @staticmethod
     def _unmask_pii_text(text: str, pii_tokens: dict[str, str]) -> str:
         """
-        Replace PII tokens in *text* with their original values.
+        Replace PII tokens in *text* with their original values, also when the
+        model echoed a token without its angle brackets (``PERSON_1``).
 
         Includes a fallback for tokens that were truncated by ``max_tokens``:
         if the *end* of ``text`` matches the *beginning* of a token and the
@@ -1643,8 +1644,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         when multiple tokens share a common prefix.
         """
         for token, original_text in pii_tokens.items():
-            if token in text:
-                text = text.replace(token, original_text)
+            unmasked = text.replace(token, original_text)
+            if token.startswith("<") and token.endswith(">"):
+                unmasked = re.sub(
+                    rf"(?<![\w<]){re.escape(token[1:-1])}(?![\w>])",
+                    lambda _, original_text=original_text: original_text,
+                    unmasked,
+                )
+            if unmasked != text:
+                text = unmasked
             else:
                 # FALLBACK: Handle truncated tokens (token cut off by max_tokens)
                 # Only check at the very end of the text.

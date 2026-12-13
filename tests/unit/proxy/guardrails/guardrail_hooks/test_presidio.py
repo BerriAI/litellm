@@ -2016,6 +2016,28 @@ def test_unmask_graceful_degradation():
     assert result == text
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Contract between PERSON_1 and <PERSON_2>.", "Contract between Ion Popescu and Maria Ionescu."),
+        ("PERSON_1, PERSON_10, and PERSON_1.", "Ion Popescu, Ana Pop, and Ion Popescu."),
+        ("Keep MY_PERSON_1, xPERSON_1, PERSON_1x, PERSON_11, and PERSON_3.",) * 2,
+        ("Signed by <PERSON_1", "Signed by Ion Popescu"),
+    ],
+)
+def test_unmask_tokens_without_angle_brackets(text: str, expected: str):
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import (
+        OPTIONAL_PresidioPIIMasking,
+    )
+
+    pii_tokens = {
+        "<PERSON_1>": "Ion Popescu",
+        "<PERSON_2>": "Maria Ionescu",
+        "<PERSON_10>": "Ana Pop",
+    }
+    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, pii_tokens) == expected
+
+
 # ---------------------------------------------------------------------------
 # Fix 1: Position bug — reverse sort + original text coordinates
 # ---------------------------------------------------------------------------
