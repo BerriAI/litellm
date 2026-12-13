@@ -14319,13 +14319,21 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert provider.read_after_the_cut is True
         assert provider.closed is True
 
+    @pytest.mark.parametrize(
+        ("graceful_shutdown_timeout", "provider_finishes"),
+        [("30", True), ("1", False)],
+        ids=["provider-finishes-in-the-shutdown-window", "shutdown-window-spent"],
+    )
     @pytest.mark.asyncio
-    async def test_a_bridged_messages_read_on_running_when_sigterm_arrives_bills_what_was_sent_right_away(self) -> None:
+    async def test_a_bridged_messages_read_on_running_when_sigterm_arrives_reads_on_only_within_the_shutdown_window(
+        self, monkeypatch: pytest.MonkeyPatch, graceful_shutdown_timeout: str, provider_finishes: bool
+    ) -> None:
         import signal
 
         from litellm.proxy.common_request_processing import stop_reading_on_at_sigterm
         from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
+        monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", graceful_shutdown_timeout)
         sse, request_data, provider, recorder = await self._cut_a_messages_stream_bridged_to_the_responses_api()
         finalizing: Final = asyncio.ensure_future(
             ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
@@ -14345,6 +14353,9 @@ class TestStreamingDisconnectDrainsProviderUsage:
                 on_sigterm=stop_reading_on_at_sigterm(asyncio.get_running_loop())
             ):
                 signal.raise_signal(signal.SIGTERM)
+            await asyncio.sleep(0.2)
+            if provider_finishes:
+                provider.released.set()
             await asyncio.wait_for(finalizing, timeout=5)
         finally:
             _ = signal.signal(signal.SIGTERM, server_handler)
@@ -14352,19 +14363,22 @@ class TestStreamingDisconnectDrainsProviderUsage:
         await asyncio.wait_for(recorder.logged.wait(), timeout=10)
 
         assert reading_on_before_sigterm is True
-        assert len(recorder.success_events) == 1, recorder.success_events
-        assert 0 < recorder.success_events[0]["kwargs"]["standard_logging_object"]["completion_tokens"] < 900
-        assert provider.read_after_the_cut is False
-        assert provider.closed is True
+        _assert_billed_within_the_shutdown_window(recorder, provider, provider_finishes)
 
+    @pytest.mark.parametrize(
+        ("graceful_shutdown_timeout", "provider_finishes"),
+        [("30", True), ("1", False)],
+        ids=["provider-finishes-in-the-shutdown-window", "shutdown-window-spent"],
+    )
     @pytest.mark.asyncio
-    async def test_a_bridged_messages_read_on_running_when_the_pod_starts_draining_bills_what_was_sent_right_away(
-        self, monkeypatch: pytest.MonkeyPatch
+    async def test_a_bridged_messages_read_on_running_when_the_pod_starts_draining_reads_on_only_within_the_window(
+        self, monkeypatch: pytest.MonkeyPatch, graceful_shutdown_timeout: str, provider_finishes: bool
     ) -> None:
         from litellm.proxy import proxy_server
         from litellm.proxy.health_endpoints._health_endpoints import health_drain
         from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
+        monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", graceful_shutdown_timeout)
         monkeypatch.setitem(proxy_server.general_settings, "enable_drain_endpoint", True)
         monkeypatch.delitem(proxy_server.general_settings, "drain_endpoint_token", raising=False)
         monkeypatch.delenv("DRAIN_ENDPOINT_TOKEN", raising=False)
@@ -14382,6 +14396,9 @@ class TestStreamingDisconnectDrainsProviderUsage:
         reading_on_before_the_drain: Final = not finalizing.done()
         try:
             drained: Final = await health_drain(MagicMock(spec=Request))
+            await asyncio.sleep(0.2)
+            if provider_finishes:
+                provider.released.set()
             await asyncio.wait_for(finalizing, timeout=5)
         finally:
             GracefulShutdownManager.reset()
@@ -14389,18 +14406,25 @@ class TestStreamingDisconnectDrainsProviderUsage:
 
         assert reading_on_before_the_drain is True
         assert drained["status"] == "drained"
-        assert len(recorder.success_events) == 1, recorder.success_events
-        assert 0 < recorder.success_events[0]["kwargs"]["standard_logging_object"]["completion_tokens"] < 900
-        assert provider.read_after_the_cut is False
-        assert provider.closed is True
+        _assert_billed_within_the_shutdown_window(recorder, provider, provider_finishes)
 
+    @pytest.mark.parametrize(
+        ("graceful_shutdown_timeout", "provider_finishes"),
+        [("30", True), ("1", False)],
+        ids=["provider-finishes-in-the-shutdown-window", "shutdown-window-spent"],
+    )
     @pytest.mark.parametrize("served_through", _MESSAGES_STREAM_WRAPPERS.values(), ids=_MESSAGES_STREAM_WRAPPERS.keys())
     @pytest.mark.asyncio
-    async def test_a_bridged_messages_stream_cut_during_shutdown_bills_what_was_sent_without_reading_on(
-        self, served_through: Callable[[AsyncIterator[bytes]], object]
+    async def test_a_bridged_messages_stream_cut_during_shutdown_reads_on_only_within_the_shutdown_window(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        served_through: Callable[[AsyncIterator[bytes]], object],
+        graceful_shutdown_timeout: str,
+        provider_finishes: bool,
     ) -> None:
         from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
+        monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", graceful_shutdown_timeout)
         GracefulShutdownManager.start_shutdown()
         try:
             sse, request_data, provider, recorder = await self._cut_a_messages_stream_bridged_to_the_responses_api(
@@ -14421,13 +14445,17 @@ class TestStreamingDisconnectDrainsProviderUsage:
         finally:
             GracefulShutdownManager.reset()
 
-        assert len(recorder.success_events) == 1, recorder.success_events
-        assert 0 < recorder.success_events[0]["kwargs"]["standard_logging_object"]["completion_tokens"] < 900
-        assert provider.read_after_the_cut is False
-        assert provider.closed is True
+        _assert_billed_within_the_shutdown_window(recorder, provider, provider_finishes)
 
+    @pytest.mark.parametrize(
+        ("graceful_shutdown_timeout", "provider_finishes"),
+        [("30", True), ("1", False)],
+        ids=["provider-finishes-in-the-shutdown-window", "shutdown-window-spent"],
+    )
     @pytest.mark.asyncio
-    async def test_a_responses_stream_cut_during_shutdown_before_any_output_bills_the_counted_prompt(self) -> None:
+    async def test_a_responses_stream_cut_during_shutdown_before_any_output_bills_the_provider_usage_or_the_prompt(
+        self, monkeypatch: pytest.MonkeyPatch, graceful_shutdown_timeout: str, provider_finishes: bool
+    ) -> None:
         from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
         from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
         from litellm.responses.streaming_iterator import (
@@ -14435,12 +14463,22 @@ class TestStreamingDisconnectDrainsProviderUsage:
             keep_responses_stream_open_for_disconnect_drain,
         )
 
+        monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", graceful_shutdown_timeout)
+        completed: Final = {
+            "type": "response.completed",
+            "sequence_number": 1,
+            "response": {
+                **_LATE_RESPONSE,
+                "status": "completed",
+                "usage": {"input_tokens": 1200, "output_tokens": 900, "total_tokens": 2100},
+            },
+        }
         provider: Final = _ProviderStreamThatPausesAfterItsFirstWord(
             deployment=MappingProxyType({}),
             url_pattern="",
             events=_SentAroundThePause(
                 before=({"type": "response.created", "sequence_number": 0, "response": dict(_LATE_RESPONSE)},),
-                after=(),
+                after=(completed,),
             ),
         )
         recorder: Final = _RecordingSuccessLogger()
@@ -14476,6 +14514,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
 
         GracefulShutdownManager.start_shutdown()
         try:
+            provider.released.set()
             await asyncio.wait_for(
                 ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
                     request=None,
@@ -14492,10 +14531,26 @@ class TestStreamingDisconnectDrainsProviderUsage:
 
         assert len(recorder.success_events) == 1, recorder.success_events
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
-        assert logged["prompt_tokens"] > 0
-        assert logged["completion_tokens"] == 0
-        assert provider.read_after_the_cut is False
+        if provider_finishes:
+            assert (logged["prompt_tokens"], logged["completion_tokens"]) == (1200, 900)
+        else:
+            assert 0 < logged["prompt_tokens"] < 1200
+            assert logged["completion_tokens"] == 0
+        assert provider.read_after_the_cut is provider_finishes
         assert provider.closed is True
+
+
+def _assert_billed_within_the_shutdown_window(
+    recorder: _RecordingSuccessLogger, provider: "_ProviderStreamThatPausesAfterItsFirstWord", provider_finishes: bool
+) -> None:
+    assert len(recorder.success_events) == 1, recorder.success_events
+    logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+    if provider_finishes:
+        assert (logged["prompt_tokens"], logged["completion_tokens"]) == (1200, 900)
+    else:
+        assert 0 < logged["completion_tokens"] < 900
+    assert provider.read_after_the_cut is provider_finishes
+    assert provider.closed is True
 
 
 @dataclass(frozen=True, slots=True)

@@ -880,9 +880,13 @@ async def _bill_drained_stream_after_disconnect(stream: CustomStreamWrapper, dis
         await _settle_detached_stream(disconnected, drained=drained)
 
 
+def _stop_reading_on_before_the_shutdown_window_ends() -> int:
+    return stop_reading_on_after_consumer_left(GracefulShutdownManager.read_on_seconds_left())
+
+
 def stop_reading_on_at_sigterm(loop: asyncio.AbstractEventLoop) -> Callable[[], object]:
-    """A SIGTERM hook that cuts the read-ons on the event loop, since a signal handler may only schedule loop work."""
-    return partial(loop.call_soon_threadsafe, stop_reading_on_after_consumer_left)
+    """A SIGTERM hook that bounds the read-ons on the event loop, since a signal handler may only schedule loop work."""
+    return partial(loop.call_soon_threadsafe, _stop_reading_on_before_the_shutdown_window_ends)
 
 
 async def bill_detached_stream_drains_on_shutdown(timeout: float) -> None:
@@ -6132,7 +6136,11 @@ class ProxyBaseLLMRequestProcessing:
             drained_to_provider_usage: Final = await settle_responses_stream_after_consumer_left(
                 response,
                 drain=recorded_client_disconnect,
-                drain_timeout_seconds=0 if GracefulShutdownManager.is_shutting_down() else None,
+                drain_timeout_seconds=(
+                    GracefulShutdownManager.read_on_seconds_left()
+                    if GracefulShutdownManager.is_shutting_down()
+                    else None
+                ),
             )
             if recorded_client_disconnect:
                 await _bill_in_flight_round_on_disconnect(_REQUEST_FIELDS.validate_python(request_data))

@@ -2441,7 +2441,8 @@ async def health_drain(request: Request):
     from service) and blocks until the in-flight request counter drains to
     zero or ``GRACEFUL_SHUTDOWN_TIMEOUT`` elapses. Unlike a fixed ``sleep``,
     this returns as soon as real in-flight work is done. A stream still being
-    read after its client hung up stops at once and bills what already arrived.
+    read after its client hung up keeps reading until just before
+    ``GRACEFUL_SHUTDOWN_TIMEOUT`` runs out, then stops and bills what arrived.
 
     Wire it up as:
 
@@ -2460,7 +2461,7 @@ async def health_drain(request: Request):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
     _authorize_drain_request(request)
     GracefulShutdownManager.start_shutdown()
-    _ = stop_reading_on_after_consumer_left()
+    _ = stop_reading_on_after_consumer_left(GracefulShutdownManager.read_on_seconds_left())
     drained: Final = await GracefulShutdownManager.wait_for_drain(exclude_self=True)
     return {"status": "drained", "drained_requests": drained}
 

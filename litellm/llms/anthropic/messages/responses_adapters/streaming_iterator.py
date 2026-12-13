@@ -853,7 +853,7 @@ class AnthropicResponsesSSEByteStream:
             drain_timeout_seconds=(
                 ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS
                 if drain_timeout_seconds is None
-                else drain_timeout_seconds
+                else min(ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS, drain_timeout_seconds)
             ),
         )
 

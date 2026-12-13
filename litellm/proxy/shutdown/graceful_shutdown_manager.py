@@ -30,6 +30,7 @@ from types import FrameType
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     get_in_flight_requests,
 )
@@ -96,6 +97,12 @@ class GracefulShutdownManager:
         elapsed: Final = 0.0 if cls._shutdown_started_at is None else clock() - cls._shutdown_started_at
         remaining: Final = max(0.0, cls.get_timeout() - elapsed)
         return remaining if cap is None else min(max(0.0, cap), remaining)
+
+    @classmethod
+    def read_on_seconds_left(cls, *, clock: Callable[[], float] = time.monotonic) -> float:
+        """How long a stream read on after its client left may keep reading, so it still bills before the shutdown
+        window ends and uvicorn cancels its request."""
+        return max(0.0, cls.remaining(clock=clock) - DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS)
 
     @classmethod
     @contextmanager

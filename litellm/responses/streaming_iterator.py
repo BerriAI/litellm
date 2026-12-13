@@ -292,12 +292,14 @@ def _spawn_rooted(coroutine: Coroutine[object, object, None]) -> asyncio.Task[No
 _READS_ON: Final[set[tuple[asyncio.AbstractEventLoop, anyio.CancelScope]]] = set()  # mutable-ok: shutdown cuts these
 
 
-def stop_reading_on_after_consumer_left() -> int:
-    """Cut every read-on still running so it closes its stream and its caller bills what arrived; returns how many."""
+def stop_reading_on_after_consumer_left(within_seconds: float = 0.0) -> int:
+    """Have every read-on still running stop within the given seconds, so it closes its stream and its caller bills
+    what arrived; returns how many."""
     running_loop: Final = asyncio.get_running_loop()
+    stop_by: Final = running_loop.time() + within_seconds
     deadlines: Final = tuple(deadline for loop, deadline in _READS_ON if loop is running_loop)
     for deadline in deadlines:
-        deadline.cancel()
+        deadline.deadline = min(deadline.deadline, stop_by)
     return len(deadlines)
 
 
@@ -1474,7 +1476,9 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             return drain and self._success_handed_to_logging
         self._reading_on_after_consumer_left = True
         time_limit: Final = (
-            RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS if drain_timeout_seconds is None else drain_timeout_seconds
+            RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS
+            if drain_timeout_seconds is None
+            else min(RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS, drain_timeout_seconds)
         )
         with anyio.move_on_after(time_limit) as deadline, _cut_short_at_shutdown(deadline):
             try:

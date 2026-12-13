@@ -8215,7 +8215,8 @@ export interface paths {
          *     from service) and blocks until the in-flight request counter drains to
          *     zero or ``GRACEFUL_SHUTDOWN_TIMEOUT`` elapses. Unlike a fixed ``sleep``,
          *     this returns as soon as real in-flight work is done. A stream still being
-         *     read after its client hung up stops at once and bills what already arrived.
+         *     read after its client hung up keeps reading until just before
+         *     ``GRACEFUL_SHUTDOWN_TIMEOUT`` runs out, then stops and bills what arrived.
          *
          *     Wire it up as:
          *
