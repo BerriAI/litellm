@@ -2405,6 +2405,13 @@ async def _sanitized_late_failure(
     return replacement if replacement is not None else exc
 
 
+async def _first_chunk_then_rest(first_chunk: bytes, rest: AsyncGenerator[bytes, None]) -> AsyncGenerator[bytes, None]:
+    async with contextlib.aclosing(rest):
+        yield first_chunk
+        async for chunk in rest:
+            yield chunk
+
+
 async def open_sse_before_first_byte(
     produce_response: Awaitable[_LateResponseT],
     ping_interval_seconds: float | str | None,
@@ -2490,10 +2497,15 @@ async def open_sse_before_first_byte(
     verbose_proxy_logger.info(
         "no upstream response after %ss, opening the SSE response early and sending keepalives", interval
     )
-    return StreamingResponse(
-        keepalive_then_relay(),
+    # aclose() on a never-started generator skips its body, so the relay is started here
+    # for a disconnect before the first ping to still reach its cleanup.
+    relay: Final = keepalive_then_relay()
+    first_ping: Final = await anext(relay)
+    return _UpstreamClosingStreamingResponse(
+        _first_chunk_then_rest(first_ping, relay),
         media_type=media_type,
         headers=_TTFT_KEEPALIVE_HEADERS,
+        upstream_generator=relay,
     )
 
 

@@ -28,6 +28,8 @@ import respx
 from fastapi import HTTPException, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.requests import ClientDisconnect
+from starlette.types import Message, Scope
 
 import litellm
 from litellm._uuid import uuid
@@ -35,6 +37,7 @@ from litellm.anthropic_interface.exceptions import AnthropicErrorSseFrame, anthr
 from litellm.caching.caching import DualCache
 from litellm.constants import (
     CLIENT_REQUESTED_MODEL_SCOPE_KEY,
+    LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
     MAX_LITELLM_CALL_ID_LENGTH,
     RETURN_RAW_MODEL_NAME_METADATA_KEY,
     STREAM_SSE_KEEPALIVE_PING_BYTES,
@@ -15783,6 +15786,91 @@ async def test_ttft_keepalive_cancels_the_in_flight_call_when_the_client_gives_u
     await asyncio.sleep(0)
 
     assert upstream_cancelled.is_set()
+
+
+async def _serve_until_the_client_disconnects(
+    response: StreamingResponse, asgi_spec: str, disconnect_during: str, upstream_may_answer: asyncio.Event
+) -> None:
+    disconnected: Final = asyncio.Event()
+
+    async def receive() -> Message:
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            if disconnect_during != "response start":
+                return
+        elif message["body"] == TTFT_PING and disconnect_during == "relayed chunk":
+            upstream_may_answer.set()
+            return
+        if asgi_spec == "2.4":
+            raise OSError("client socket closed")
+        disconnected.set()
+        await asyncio.Event().wait()
+
+    scope: Final[Scope] = {"type": "http", "asgi": {"version": "3.0", "spec_version": asgi_spec}}
+    if asgi_spec == "2.4":
+        with pytest.raises(ClientDisconnect):
+            await response(scope, receive, send)
+    else:
+        await response(scope, receive, send)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asgi_spec", ["2.3", "2.4"])
+@pytest.mark.parametrize("disconnect_during", ["response start", "keepalive ping", "relayed chunk"])
+async def test_ttft_keepalive_releases_the_upstream_when_the_client_disconnects_while_starlette_serves_it(
+    asgi_spec: str, disconnect_during: str
+) -> None:
+    upstream_may_answer: Final = asyncio.Event()
+    upstream_cancelled: Final = asyncio.Event()
+    relayed_body_closed: Final = asyncio.Event()
+    upstream_stream_closed: Final = asyncio.Event()
+    audited: Final[list[Exception]] = []
+
+    async def audit(exc: Exception) -> None:
+        audited.append(exc)
+
+    async def upstream_stream() -> AsyncGenerator[str, None]:
+        try:
+            yield 'data: {"a": 1}\n\n'
+            await asyncio.Event().wait()
+        finally:
+            upstream_stream_closed.set()
+
+    async def slow_upstream() -> StreamingResponse:
+        try:
+            await upstream_may_answer.wait()
+        except asyncio.CancelledError:
+            upstream_cancelled.set()
+            raise
+        stream: Final = upstream_stream()
+        first_chunk: Final = await stream.__anext__()
+
+        async def body() -> AsyncGenerator[str, None]:
+            try:
+                yield first_chunk
+                async for chunk in stream:
+                    yield chunk
+            finally:
+                relayed_body_closed.set()
+
+        return _UpstreamClosingStreamingResponse(body(), media_type="text/event-stream", upstream_generator=stream)
+
+    response: Final = await open_sse_before_first_byte(
+        slow_upstream(), ping_interval_seconds=0.01, on_late_failure=audit
+    )
+    assert isinstance(response, StreamingResponse)
+    await _serve_until_the_client_disconnects(response, asgi_spec, disconnect_during, upstream_may_answer)
+
+    if disconnect_during == "relayed chunk":
+        assert relayed_body_closed.is_set(), "the relayed response body was left open"
+        assert upstream_stream_closed.is_set(), "the upstream stream was left open"
+        assert audited == []
+    else:
+        assert upstream_cancelled.is_set(), "the in-flight upstream call kept running"
+        assert [getattr(exc, "status_code", None) for exc in audited] == [LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED]
 
 
 @pytest.mark.asyncio
