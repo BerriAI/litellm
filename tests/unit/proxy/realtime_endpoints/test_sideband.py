@@ -1,14 +1,16 @@
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from typing import Final
 
 import pytest
 from starlette.websockets import WebSocketDisconnect
 
+from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import BadRequestError
-
+from litellm.litellm_core_utils.realtime_errors import close_after_upstream_handshake_refusal
 from litellm.proxy.realtime_endpoints.sideband import (
     ExpectedCallModel,
     RedisScript,
@@ -107,7 +109,7 @@ async def test_a_sideband_has_joined_once_the_relay_to_the_provider_runs(
             with pytest.raises(WebSocketDisconnect):
                 await client.receive_text()
 
-    assert await join_sideband("/v1/realtime", _session, rejoin_delays=(_NEVER,)) == joined
+    assert await join_sideband("/v1/realtime", "rtc_test", _session, rejoin_delays=(_NEVER,)) == joined
 
 
 @pytest.mark.asyncio
@@ -121,7 +123,7 @@ async def test_a_sideband_that_never_reaches_the_provider_is_given_up_on_and_sto
             outcome.set_result("stopped")
             raise
 
-    assert await join_sideband("/v1/realtime", _session, timeout=0, wind_down=0) == SidebandNotJoined()
+    assert await join_sideband("/v1/realtime", "rtc_test", _session, timeout=0, wind_down=0) == SidebandNotJoined()
     assert await asyncio.wait_for(outcome, 1) == "stopped"
 
 
@@ -138,7 +140,7 @@ async def test_a_refused_sideband_finishes_releasing_its_holds_before_it_is_stop
             outcome.set_result("stopped")
             raise
 
-    assert await join_sideband("/v1/realtime", _session) == SidebandNotJoined()
+    assert await join_sideband("/v1/realtime", "rtc_test", _session) == SidebandNotJoined()
     assert await asyncio.wait_for(outcome, 1) == "released"
 
 
@@ -154,7 +156,7 @@ async def test_a_sideband_leaves_a_call_that_does_not_name_its_model_in_time() -
         left.set()
 
     joined: Final = await join_sideband(
-        "/v1/realtime", _session, timeout=0.05, expected_model=ExpectedCallModel(name="gpt-realtime", is_translation=False)
+        "/v1/realtime", "rtc_test", _session, timeout=0.05, expected_model=ExpectedCallModel(name="gpt-realtime", is_translation=False)
     )
 
     assert joined == SidebandRunsOtherModel(model=None)
@@ -226,7 +228,9 @@ async def test_errors_of_the_calls_own_events_while_its_model_is_asked_do_not_re
     session: Final = _call_answering(clients, app_error, app_error, _UPDATED_TO_GPT_REALTIME)
 
     async with _sideband_tasks_finished():
-        joined: Final = await join_sideband("/v1/realtime", session, timeout=1, expected_model=_GPT_REALTIME)
+        joined: Final = await join_sideband(
+            "/v1/realtime", "rtc_test", session, timeout=1, expected_model=_GPT_REALTIME
+        )
 
     assert joined == SidebandJoined()
     assert [client.unmetered_reason for client in clients] == [None]
@@ -292,7 +296,7 @@ async def test_a_call_that_names_its_model_after_an_error_of_its_own_events_is_m
 
     async with _sideband_tasks_finished():
         joined: Final = await join_sideband(
-            "/v1/realtime", session, timeout=1, expected_model=_GPT_REALTIME, refusal_grace=refusal_grace
+            "/v1/realtime", "rtc_test", session, timeout=1, expected_model=_GPT_REALTIME, refusal_grace=refusal_grace
         )
 
     assert joined == SidebandJoined()
@@ -329,7 +333,9 @@ async def test_a_call_whose_app_errs_before_the_relay_reads_its_question_is_join
     session: Final = _call_whose_app_errs_before_the_relay_reads(clients)
 
     async with _sideband_tasks_finished():
-        joined: Final = await join_sideband("/v1/realtime", session, timeout=1, expected_model=_GPT_REALTIME)
+        joined: Final = await join_sideband(
+            "/v1/realtime", "rtc_test", session, timeout=1, expected_model=_GPT_REALTIME
+        )
 
     assert joined == SidebandJoined()
     assert [client.unmetered_reason for client in clients] == [None]
@@ -342,7 +348,7 @@ async def test_an_error_naming_no_event_before_the_model_is_asked_does_not_refus
 
     async with _sideband_tasks_finished():
         joined: Final = await join_sideband(
-            "/v1/realtime", session, timeout=1, expected_model=_GPT_REALTIME, refusal_grace=0.01
+            "/v1/realtime", "rtc_test", session, timeout=1, expected_model=_GPT_REALTIME, refusal_grace=0.01
         )
 
     assert joined == SidebandJoined()
@@ -358,7 +364,13 @@ async def test_a_call_that_answers_the_model_question_with_an_error_naming_no_ev
 
     async with _sideband_tasks_finished():
         joined: Final = await join_sideband(
-            "/v1/realtime", session, timeout=1, wind_down=1, expected_model=_GPT_REALTIME, refusal_grace=0.05
+            "/v1/realtime",
+            "rtc_test",
+            session,
+            timeout=1,
+            wind_down=1,
+            expected_model=_GPT_REALTIME,
+            refusal_grace=0.05,
         )
 
     assert joined == SidebandRunsOtherKind()
@@ -371,7 +383,9 @@ async def test_a_call_that_refuses_the_model_question_runs_another_session_type_
     session: Final = _call_answering(clients, _ERROR_OF_THE_CALLS_OWN_EVENT, refuses_the_question=True)
 
     async with _sideband_tasks_finished():
-        joined: Final = await join_sideband("/v1/realtime", session, timeout=1, expected_model=_GPT_REALTIME)
+        joined: Final = await join_sideband(
+            "/v1/realtime", "rtc_test", session, timeout=1, expected_model=_GPT_REALTIME
+        )
 
     assert joined == SidebandRunsOtherKind()
     assert [type(client.unmetered_reason) for client in clients] == [BadRequestError]
@@ -404,7 +418,9 @@ async def test_a_call_is_metered_only_when_it_runs_the_expected_model_by_its_nam
     session: Final = _call_answering(clients, _UPDATED_TO_GPT_REALTIME)
 
     async with _sideband_tasks_finished():
-        outcome: Final = await join_sideband("/v1/realtime", session, timeout=1, expected_model=expected_model)
+        outcome: Final = await join_sideband(
+            "/v1/realtime", "rtc_test", session, timeout=1, expected_model=expected_model
+        )
 
     assert outcome == joined
     assert [client.unmetered_reason is None for client in clients] == [joined == SidebandJoined()]
@@ -413,6 +429,7 @@ async def test_a_call_is_metered_only_when_it_runs_the_expected_model_by_its_nam
 _DROPPED: Final = ('{"type":"session.created"}',)
 _REFUSED: Final = ('{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 404"}}',)
 _RATE_LIMITED: Final = ('{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 429"}}',)
+_UNAUTHORIZED: Final = ('{"type":"error","error":{"message":"Upstream realtime handshake rejected with HTTP 401"}}',)
 _UNREACHABLE: Final = ('{"type":"error","error":{"message":"Cannot connect to host"}}',)
 _NOT_ADMITTED: Final = ('{"type":"error","error":{"message":"Rate limit exceeded","code":"session_not_admitted"}}',)
 _CLOSED_BY_PROVIDER: Final = ('{"type":"session.started"}', '{"type":"session.closed"}')
@@ -455,7 +472,7 @@ async def test_a_joined_sideband_is_reopened_when_it_drops_while_the_call_still_
         if len(opened) == sessions_opened:
             idle.set()
 
-    assert await join_sideband("/v1/realtime", _session, rejoin_delays=(0, 0, 0, 0, 0)) == SidebandJoined()
+    assert await join_sideband("/v1/realtime", "rtc_test", _session, rejoin_delays=(0, 0, 0, 0, 0)) == SidebandJoined()
     await asyncio.wait_for(idle.wait(), 1)
     for _ in range(20):
         await asyncio.sleep(0)
@@ -479,7 +496,9 @@ async def test_a_sideband_its_holder_stops_leaves_the_call_and_does_not_rejoin_i
         stop()
         await supervisor
 
-    joined: Final = await join_sideband("/v1/realtime", _session, rejoin_delays=(0, 0), hold=_stopped_at_once)
+    joined: Final = await join_sideband(
+        "/v1/realtime", "rtc_test", _session, rejoin_delays=(0, 0), hold=_stopped_at_once
+    )
     await asyncio.wait_for(left.wait(), 1)
     for _ in range(20):
         await asyncio.sleep(0)
@@ -505,7 +524,7 @@ async def test_a_sideband_its_holder_stops_while_it_waits_to_rejoin_does_not_rej
         await supervisor
         supervised.set()
 
-    joined: Final = await join_sideband("/v1/realtime", _session, rejoin_delays=(60,), hold=_held)
+    joined: Final = await join_sideband("/v1/realtime", "rtc_test", _session, rejoin_delays=(60,), hold=_held)
     await asyncio.wait_for(dropped.wait(), 1)
     for _ in range(20):
         await asyncio.sleep(0)
@@ -583,7 +602,7 @@ async def test_a_rejoined_session_is_told_the_seconds_the_sessions_before_it_bil
         client.bill_seconds(billed_seconds)
 
     tasks_before_join: Final = asyncio.all_tasks()
-    assert await join_sideband("/v1/live/sessions", _session, rejoin_delays=(0, 0, 0)) == SidebandJoined()
+    assert await join_sideband("/v1/live/sessions", "sess_test", _session, rejoin_delays=(0, 0, 0)) == SidebandJoined()
     await asyncio.gather(*(asyncio.all_tasks() - tasks_before_join))
 
     assert told == [0.0, 6.5, 6.5, 15.75]
@@ -602,5 +621,184 @@ async def test_a_sideband_given_up_on_while_it_connects_is_stopped_before_it_can
             outcome.set_result("stopped")
             raise
 
-    assert await join_sideband("/v1/live/sessions", _session, timeout=0) == SidebandNotJoined()
+    assert await join_sideband("/v1/live/sessions", "sess_test", _session, timeout=0) == SidebandNotJoined()
     assert await asyncio.wait_for(outcome, 1) == "stopped"
+
+
+async def _refused_by_the_provider(client: SidebandClientWebSocket) -> None:
+    await close_after_upstream_handshake_refusal(client, 404)
+
+
+async def _connect_failed(client: SidebandClientWebSocket) -> None:
+    await client.close(code=1011, reason="Internal server error: [Errno 111] Connect call failed ('10.0.0.9', 443)")
+
+
+async def _not_admitted_by_the_proxy(client: SidebandClientWebSocket) -> None:
+    await client.send_text(_NOT_ADMITTED[0])
+    await client.close(code=1011, reason="Pre-call error")
+
+
+async def _never_answers(_client: SidebandClientWebSocket) -> None:
+    await asyncio.Event().wait()
+
+
+async def _ends_without_a_word(_client: SidebandClientWebSocket) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session", "timeout", "reason", "outcome"),
+    [
+        (
+            _refused_by_the_provider,
+            1.0,
+            "Upstream realtime handshake rejected with HTTP 404",
+            SidebandCallGone(),
+        ),
+        (
+            _connect_failed,
+            1.0,
+            "Internal server error: [Errno 111] Connect call failed ('10.0.0.9', 443)",
+            SidebandNotJoined(),
+        ),
+        (
+            _not_admitted_by_the_proxy,
+            1.0,
+            "Rate limit exceeded",
+            SidebandRefusedByProxy(reason="Rate limit exceeded"),
+        ),
+        (_never_answers, 0.0, "the session did not start within 0s", SidebandNotJoined()),
+        (_ends_without_a_word, 1.0, "the session ended before it started", SidebandNotJoined()),
+    ],
+    ids=["provider-refused-the-handshake", "connect-failed", "proxy-did-not-admit", "no-answer", "ended-silently"],
+)
+async def test_a_sideband_that_does_not_join_logs_the_call_and_why(
+    session: Callable[[SidebandClientWebSocket], Awaitable[None]],
+    timeout: float,
+    reason: str,
+    outcome: SidebandCallGone | SidebandRefusedByProxy | SidebandNotJoined,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        joined: Final = await join_sideband(
+            "/v1/realtime", "rtc_abc123", lambda client, _metered_seconds: session(client), timeout=timeout, wind_down=0
+        )
+
+    assert joined == outcome
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == [
+        f"The proxy's sideband could not join rtc_abc123 on /v1/realtime to meter it: {reason}"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_sideband_that_joins_logs_no_warning(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        await client.send_text('{"type":"session.created"}')
+        await client.send_text('{"type":"session.closed"}')
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        assert await join_sideband("/v1/realtime", "rtc_abc123", _session, rejoin_delays=()) == SidebandJoined()
+
+    assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+async def _background_work_done() -> None:
+    _, pending = await asyncio.wait(asyncio.all_tasks() - {asyncio.current_task()}, timeout=1)
+    assert not pending, "the sideband kept rejoining the call"
+
+
+_STOPPED_REJOINING: Final = (
+    "The proxy's sideband stopped rejoining rtc_abc123 on /v1/realtime, so the call is not metered if it is still running: "
+)
+
+
+def _sideband_logs(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    return [(record.levelno, record.getMessage()) for record in caplog.records if record.module == "sideband"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sessions", "logged"),
+    [
+        (
+            (_DROPPED, _NOT_ADMITTED, _NOT_ADMITTED, _UNREACHABLE, _UNREACHABLE, _UNREACHABLE),
+            [(logging.WARNING, _STOPPED_REJOINING + "Cannot connect to host")],
+        ),
+        (
+            (_DROPPED, _UNREACHABLE, _NOT_ADMITTED, _NOT_ADMITTED, _NOT_ADMITTED),
+            [
+                (
+                    logging.INFO,
+                    "The proxy's own limits turned away the sideband's rejoins of rtc_abc123 on /v1/realtime, "
+                    "so the call has either ended or is running unmetered: Rate limit exceeded",
+                )
+            ],
+        ),
+        (
+            (_DROPPED, _UNREACHABLE, _UNAUTHORIZED),
+            [(logging.WARNING, _STOPPED_REJOINING + "Upstream realtime handshake rejected with HTTP 401")],
+        ),
+        ((_DROPPED, _UNREACHABLE, _REFUSED), []),
+        ((_DROPPED, _DROPPED, _CLOSED_BY_PROVIDER), []),
+    ],
+    ids=[
+        "no-rejoin-joined-by-the-last-delay",
+        "the-proxy-refused-three-rejoins",
+        "the-provider-refused-a-rejoin-with-401",
+        "call-ended-at-the-provider",
+        "session-closed",
+    ],
+)
+async def test_a_sideband_that_stops_rejoining_a_call_that_may_still_run_logs_the_call_and_why(
+    sessions: tuple[tuple[str, ...], ...],
+    logged: list[tuple[int, str]],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    remaining: Final = iter(sessions)
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        for frame in next(remaining):
+            await client.send_text(frame)
+
+    with caplog.at_level(logging.INFO, logger=verbose_proxy_logger.name):
+        assert await join_sideband(
+            "/v1/realtime", "rtc_abc123", _session, rejoin_delays=(0, 0, 0, 0, 0)) == SidebandJoined(
+        )
+        await _background_work_done()
+
+    assert next(remaining, None) is None
+    assert _sideband_logs(caplog) == logged
+
+
+@pytest.mark.asyncio
+async def test_a_sideband_that_keeps_dropping_stops_rejoining_and_notes_how_often_it_rejoined_below_warning(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    opened: Final[list[str]] = []
+
+    async def _session(client: SidebandClientWebSocket, _metered_seconds: float) -> None:
+        opened.append(client.url.path)
+        await client.send_text(_DROPPED[0])
+
+    with caplog.at_level(logging.INFO, logger=verbose_proxy_logger.name):
+        assert await join_sideband("/v1/live/sessions", "sess_test", _session, rejoin_delays=(0,)) == SidebandJoined()
+        await _background_work_done()
+
+    assert _sideband_logs(caplog) == [
+        (
+            logging.INFO,
+            "The proxy's sideband stopped rejoining sess_test on /v1/live/sessions, "
+            f"so the call is not metered if it is still running: it dropped again after {len(opened) - 1} rejoins",
+        )
+    ]

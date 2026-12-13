@@ -53,7 +53,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, ProxyBaseLLMRequestProcessing
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     BaseOpenAIPassThroughHandler,
@@ -367,6 +367,7 @@ class TestVertexAIPassThroughHandler:
                 is_streaming_request=False,
                 upstream_headers_filter=mock.ANY,
                 upstream_request_filter=mock.ANY,
+                late_sse_framing=OPENAI_LATE_SSE_FRAMING,
             )
 
     @pytest.mark.asyncio
@@ -460,6 +461,7 @@ class TestVertexAIPassThroughHandler:
                 is_streaming_request=False,
                 upstream_headers_filter=mock.ANY,
                 upstream_request_filter=mock.ANY,
+                late_sse_framing=OPENAI_LATE_SSE_FRAMING,
             )
 
     @pytest.mark.parametrize(
@@ -553,6 +555,7 @@ class TestVertexAIPassThroughHandler:
                 is_streaming_request=False,
                 upstream_headers_filter=mock.ANY,
                 upstream_request_filter=mock.ANY,
+                late_sse_framing=OPENAI_LATE_SSE_FRAMING,
             )
 
     @pytest.mark.asyncio
@@ -4728,7 +4731,9 @@ def test_deleting_a_tracked_background_response_still_forwards_when_settling_it_
             id="still_running",
         ),
         pytest.param("v1/responses/resp_untracked", FINISHED_BACKGROUND_RESPONSE, 0, id="untracked"),
-        pytest.param(f"v1/responses/{DELETED_RESPONSE_ID}/input_items", FINISHED_BACKGROUND_RESPONSE, 0, id="sub_route"),
+        pytest.param(
+            f"v1/responses/{DELETED_RESPONSE_ID}/input_items", FINISHED_BACKGROUND_RESPONSE, 0, id="sub_route"
+        ),
     ],
 )
 def test_a_delete_with_nothing_finished_to_settle_bills_nobody_and_forwards(
@@ -9990,9 +9995,7 @@ async def test_bedrock_native_count_tokens_counts_a_mantle_deployment_once_on_th
         respx_mock,
         httpx.Response(400, json={"message": "The provided model identifier is invalid."}),
         Response(),
-        model_list=(
-            _bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),
-        ),
+        model_list=(_bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),),
     )
 
     assert result == {"input_tokens": 20}
@@ -10082,7 +10085,9 @@ async def test_bedrock_native_count_tokens_signs_a_mantle_count_for_the_region_o
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("deployment_model", ("bedrock/mantle/openai.gpt-oss-120b", "bedrock_mantle/openai.gpt-oss-120b"))
+@pytest.mark.parametrize(
+    "deployment_model", ("bedrock/mantle/openai.gpt-oss-120b", "bedrock_mantle/openai.gpt-oss-120b")
+)
 async def test_bedrock_native_count_tokens_keeps_a_non_claude_mantle_deployment_on_the_runtime_count_path(
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: None,
@@ -10096,9 +10101,7 @@ async def test_bedrock_native_count_tokens_keeps_a_non_claude_mantle_deployment_
         respx_mock,
         httpx.Response(200, json={"inputTokens": 12}),
         Response(),
-        model_list=(
-            _bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),
-        ),
+        model_list=(_bedrock_count_deployment(_BEDROCK_COUNT_ALIAS, deployment_model, {"id": "mantle-deployment"}),),
     )
 
     assert result == {"input_tokens": 12}

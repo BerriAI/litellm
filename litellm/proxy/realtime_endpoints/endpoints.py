@@ -622,6 +622,7 @@ async def _start_realtime_billing_sideband(
         async with sidebands.claims.renewed(claim, stop=lambda: None, joined=False):
             joined: Final = await join_sideband(
                 call.path,
+                call.call_id,
                 lambda client, _metered_seconds: sidebands.session(client, call),
                 hold=lambda supervisor, stop: sidebands.claims.held_while(claim, supervisor, stop),
                 headers=headers,

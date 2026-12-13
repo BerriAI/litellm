@@ -13,9 +13,15 @@ from litellm.proxy.control_plane.common.fanout import Failure, Fanout
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, RetryPolicy
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane, DataplaneRegistry
 from litellm.proxy.control_plane.fleet.access import is_unreachable, pinned_destination
-from litellm.proxy.control_plane.fleet.kind import AuditEntry, Conflict
+from litellm.proxy.control_plane.fleet.kind import AuditEntry, Conflict, Inventoried
 from litellm.proxy.control_plane.fleet.managed import FleetService, Observation, Observed
-from litellm.proxy.control_plane.fleet.team_dataplanes import delete_team, differences, lookup_alias, write_budget
+from litellm.proxy.control_plane.fleet.team_dataplanes import (
+    delete_team,
+    differences,
+    list_teams,
+    lookup_alias,
+    write_budget,
+)
 from litellm.proxy.control_plane.store import fleet_teams
 from litellm.proxy.control_plane.store.fleet import FleetTable
 from litellm.proxy.control_plane.store.fleet_teams import MappedTeam, TeamMapping
@@ -37,7 +43,7 @@ BudgetChanges: TypeAlias = Mapping[str, float | str | None]
 
 @dataclass(frozen=True, slots=True)
 class TeamKind:
-    label: str = "team"
+    label: Literal["team"] = "team"
     op: Literal["fleet_team"] = "fleet_team"
     table: FleetTable[MappedTeam] = field(default_factory=lambda: fleet_teams.TABLE)
     already_managed: str = "Team is already mapped."
@@ -60,6 +66,9 @@ class TeamKind:
 
     async def select(self, client: DataplaneClient, dataplane: Dataplane, name: str) -> TeamMapping | Failure:
         return await lookup_alias(client, dataplane, name)
+
+    async def inventory(self, client: DataplaneClient, dataplane: Dataplane) -> tuple[Inventoried, ...] | Failure:
+        return await list_teams(client, dataplane)
 
     async def insert(
         self,
@@ -86,6 +95,9 @@ class TeamKind:
 
     def compare(self, target: MappedTeam, observed: BudgetChanges) -> BudgetChanges | None:
         return observed or None
+
+    def fields(self, change: BudgetChanges) -> tuple[str, ...]:
+        return tuple(sorted(change))
 
     async def apply(
         self, client: DataplaneClient, dataplane: Dataplane, target: MappedTeam, change: BudgetChanges

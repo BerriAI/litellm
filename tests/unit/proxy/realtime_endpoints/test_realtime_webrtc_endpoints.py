@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import functools
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import datetime, timezone
@@ -24,7 +25,9 @@ from starlette.routing import Match
 from starlette.websockets import WebSocketDisconnect
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
+from litellm.litellm_core_utils.realtime_errors import close_after_upstream_handshake_refusal
 from litellm.litellm_core_utils.realtime_streaming import TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE
 from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import UserAPIKeyAuth
@@ -2139,6 +2142,55 @@ def test_realtime_calls_refuse_a_call_the_proxy_could_not_join_to_meter(
     assert response.status_code == 503, response.text
     assert b"v=0" not in response.content, "without the SDP answer the browser cannot start an unmetered call"
     assert "could not join this call to meter it" in response.text
+
+
+def test_realtime_calls_log_why_the_proxy_could_not_join_a_call_to_meter(
+    proxy_app,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mock_add_litellm_data,
+    mock_pre_call_hook,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    async def _provider_refuses_the_sideband(client: SidebandClientWebSocket, *_args: object, **_kwargs: object) -> None:
+        await close_after_upstream_handshake_refusal(client, 404)
+
+    monkeypatch.setattr(proxy_server, "_route_realtime_websocket_session", _provider_refuses_the_sideband)
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    encrypted_token: Final = encrypt_value_helper(
+        _encode_realtime_token_payload(
+            ephemeral_key="fake_upstream_epk",
+            model_id="gpt-realtime",
+            user_id=None,
+            team_id=None,
+            expires_at=int(time.time()) + 3600,
+            caller_auth={"token": "caller-key-hash"},
+        )
+    )
+
+    with (
+        patch(
+            "litellm.proxy.proxy_server.route_request",
+            side_effect=_upstream_sdp_answer_route("/v1/realtime/calls/rtc_abc"),
+        ),
+        patch("litellm.proxy.proxy_server.add_litellm_data_to_request", side_effect=mock_add_litellm_data),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_logging,
+    ):
+        mock_logging.pre_call_hook = AsyncMock(side_effect=mock_pre_call_hook)
+        mock_logging.post_call_failure_hook = AsyncMock()
+        with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+            response: Final = TestClient(proxy_app).post(
+                "/v1/realtime/calls", headers={"Authorization": f"Bearer {encrypted_token}"}, content=b"v=0\r\n"
+            )
+
+    assert response.status_code == 503, response.text
+    assert b"v=0" not in response.content, "without the SDP answer the browser cannot start an unmetered call"
+    assert "could not join this call to meter it" in response.text
+    assert (
+        "The proxy's sideband could not join rtc_abc on /v1/realtime to meter it: "
+        "Upstream realtime handshake rejected with HTTP 404"
+    ) in [record.getMessage() for record in caplog.records]
 
 
 def _post_realtime_call(proxy_app, mock_add_litellm_data, mock_pre_call_hook, token_payload: str) -> httpx.Response:

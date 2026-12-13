@@ -47,9 +47,13 @@ async def committed_snapshot(runtime: RuntimeConfig, transaction: PostgresTransa
     return snapshot
 
 
-def require_scope(snapshot: Snapshot, principal: Principal, scope: Scope) -> None:
+def has_scope(snapshot: Snapshot, principal: Principal, scope: Scope) -> bool:
     granted: Final = principal.token_kind == "master_key" or scope in snapshot.policy.grant(principal.roles)
-    if not principal.has_scope(scope) or not granted:
+    return principal.has_scope(scope) and granted
+
+
+def require_scope(snapshot: Snapshot, principal: Principal, scope: Scope) -> None:
+    if not has_scope(snapshot, principal, scope):
         raise ControlPlaneException(forbidden(f"Missing scope in the committed policy: {scope.value}."))
 
 
