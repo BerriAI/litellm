@@ -14165,9 +14165,20 @@ async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_ca
     monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
     config_file: Final = tmp_path / "config.yaml"
     config_file.write_text(yaml.dump({"model_list": [], "litellm_settings": litellm_settings}))
-    monkeypatch.setattr(redis.Redis, "info", MagicMock(return_value={"redis_version": "7.0.0"}))
-    monkeypatch.setattr(redis.Redis, "ping", MagicMock(return_value=True))
-    monkeypatch.setattr(redis.asyncio.Redis, "ping", AsyncMock(return_value=True))
+
+    class StartupRedis(redis.Redis):
+        def info(self, section: str | None = None) -> dict[str, str]:
+            return {"redis_version": "7.0.0"}
+
+        def ping(self) -> bool:
+            return True
+
+    class AsyncStartupRedis(redis.asyncio.Redis):
+        async def ping(self) -> bool:
+            return True
+
+    monkeypatch.setattr(redis, "Redis", StartupRedis)
+    monkeypatch.setattr(redis.asyncio, "Redis", AsyncStartupRedis)
     monkeypatch.setattr(proxy_server_module, "redis_usage_cache", None)
 
     await ProxyConfig().load_config(router=None, config_file_path=str(config_file), attach_coordination_redis=False)
