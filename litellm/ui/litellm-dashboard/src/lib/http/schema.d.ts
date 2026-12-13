@@ -27646,6 +27646,28 @@ export interface paths {
         patch: operations["watsonx_proxy_route_watsonx__endpoint__patch"];
         trace?: never;
     };
+    "/factory/ticket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Factory Ticket
+         * @description Sign a short-lived ticket that lets the caller open their LiteLLM Factory.
+         *
+         *     Returns 404 until `LITELLM_FACTORY_URL` and `LITELLM_FACTORY_SIGNING_KEY` are set on the proxy.
+         */
+        get: operations["factory_ticket_factory_ticket_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/wrapped/summary": {
         parameters: {
             query?: never;
@@ -58034,6 +58056,15 @@ export interface components {
             } | null;
             /** Status */
             status?: ("pending" | "running" | "paused" | "completed" | "failed") | null;
+        };
+        /** FactoryTicketResponse */
+        FactoryTicketResponse: {
+            /** Expires In */
+            expires_in: number;
+            /** Ticket */
+            ticket: string;
+            /** Factory Url */
+            factory_url: string;
         };
         /** WrappedDay */
         WrappedDay: {
@@ -100409,6 +100440,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    factory_ticket_factory_ticket_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryTicketResponse"];
                 };
             };
         };

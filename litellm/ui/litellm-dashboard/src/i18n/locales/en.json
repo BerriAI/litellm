@@ -6358,6 +6358,11 @@
           "label": "Use the new Chat",
           "description": "Chat in the workspace switcher opens the new standalone Chat, with conversations saved on the gateway. When off, it opens the existing Chat page."
         },
+        "enableFactory": {
+          "ariaLabel": "Enable Factory",
+          "label": "[BETA] Enable Factory",
+          "description": "Shows Factory in the workspace switcher dropdown. When off, Factory stays hidden."
+        },
         "enableMoyai": {
           "ariaLabel": "Enable Moyai",
           "label": "[BETA] Enable Moyai",
@@ -9504,6 +9509,7 @@
       "chatDescription": "Chat UI for using LLMs, MCPs, Agents",
       "chatDisabled": "Admins can enable in Settings",
       "lensDescription": "Agent traces and findings",
+      "factoryDescription": "Hosted coding agent sessions",
       "trigger": "Switch workspace, current: {{workspace}}"
     },
     "navDisplayName": {
@@ -22929,6 +22935,19 @@
       "infrastructure": "One place, your infrastructure",
       "findProblems": "Find what needs fixing",
       "nextRun": "Insights for the next run"
+    }
+  },
+  "factory": {
+    "loading": "Loading Factory",
+    "retry": "Try again",
+    "disclaimer": "The OpenCode harness in Factory runs OpenCode, an open source coding agent. This feature is not built by or affiliated with the OpenCode team.",
+    "unconfigured": {
+      "body": "Factory gives developers hosted coding agent sessions in the browser, each on its own machine, with every model call going through this gateway. It is not set up on this deployment yet.",
+      "setup": "Ask your LiteLLM admin to deploy the Factory service and set these on the proxy:"
+    },
+    "unreachable": {
+      "title": "Factory is not reachable",
+      "body": "The Factory service did not answer. Check that it is running and that it allows this dashboard's address."
     }
   }
 }

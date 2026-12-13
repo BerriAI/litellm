@@ -27,6 +27,7 @@ const CHAT = "chat";
 const CHAT_PAGE = "conversations";
 const MOYAI = "moyai";
 const LENS = "lens";
+const FACTORY = "factory";
 
 function isWorkspaceRoute(pathname: string, workspace: string): boolean {
   return routeSegmentForPathname(pathname) === workspace;
@@ -40,6 +41,7 @@ function routeWorkspaceLabel(pathname: string): string | undefined {
   if (isChatWorkspace(pathname)) return i18n.t("shell.viewSwitcher.chat");
   if (isWorkspaceRoute(pathname, MOYAI)) return productNames.moyai;
   if (isWorkspaceRoute(pathname, LENS)) return productNames.lens;
+  if (isWorkspaceRoute(pathname, FACTORY)) return productNames.factory;
   return undefined;
 }
 
@@ -118,14 +120,16 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
 
   const chatEnabled = Boolean(uiSettings?.values?.enable_chat_ui);
   const chatHref = uiHref(uiSettings?.values?.enable_new_chat_ui ? CHAT_PAGE : CHAT);
+  const factoryEnabled = Boolean(uiSettings?.values?.enable_factory_ui);
   const { isProxyAdmin, opensCustomerManagement } = useGrantedApps();
 
   const normalizedPathname = (pathname ?? "").replace(/\/+$/, "");
   const isChatRoute = isChatWorkspace(normalizedPathname);
   const isMoyaiRoute = isWorkspaceRoute(normalizedPathname, MOYAI);
   const isLensRoute = isWorkspaceRoute(normalizedPathname, LENS);
+  const isFactoryRoute = isWorkspaceRoute(normalizedPathname, FACTORY);
   const isStandaloneRoute = isChatRoute || isMoyaiRoute;
-  const isGatewayModeActive = !isStandaloneRoute && !isLensRoute;
+  const isGatewayModeActive = !isStandaloneRoute && !isLensRoute && !isFactoryRoute;
 
   const gatewayLabel = term(t("shell.viewSwitcher.aiGateway"));
   const activeLabel =
@@ -152,7 +156,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
       window.location.assign(uiHref(""));
       return;
     }
-    if (isLensRoute) router.push(uiHref(""));
+    if (isLensRoute || isFactoryRoute) router.push(uiHref(""));
   };
 
   const openLens = () => {
@@ -162,6 +166,15 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
       return;
     }
     router.push(uiHref(LENS));
+  };
+
+  const openFactory = () => {
+    if (!BUILT_IN_MODES.has(mode)) setMode(GATEWAY);
+    if (isStandaloneRoute) {
+      window.location.assign(uiHref(FACTORY));
+      return;
+    }
+    router.push(uiHref(FACTORY));
   };
 
   const chatItem: ViewSwitcherItem = {
@@ -197,6 +210,23 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
     ),
     onClick: () => selectMode(CUSTOMER_PORTAL),
   };
+  const factoryItem: ViewSwitcherItem = {
+    key: FACTORY,
+    label: (
+      <div className="flex w-full items-center justify-between gap-6 py-0.5">
+        <span className="flex flex-col">
+          <span className="font-medium">
+            {productNames.factory} <BetaBadge />
+          </span>{" "}
+          <span className="text-xs leading-snug text-muted-foreground">
+            {t("shell.viewSwitcher.factoryDescription")}
+          </span>
+        </span>
+        {isFactoryRoute && <Check className="size-4 text-info" />}
+      </div>
+    ),
+    onClick: openFactory,
+  };
   const items: ViewSwitcherItem[] = [
     ...modeEntries.map((e) => ({
       key: e.key,
@@ -227,6 +257,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
       ),
       onClick: openLens,
     },
+    ...[factoryItem].filter(() => factoryEnabled),
   ];
 
   return (

@@ -6077,6 +6077,11 @@
           "label": "使用新版聊天",
           "description": "工作区切换器中的聊天将打开新版独立聊天页面，对话保存在网关上。关闭时打开现有聊天页面。"
         },
+        "enableFactory": {
+          "ariaLabel": "启用 Factory",
+          "label": "[BETA] 启用 Factory",
+          "description": "在工作区切换器下拉菜单中显示 Factory。关闭时保持隐藏。"
+        },
         "enableMoyai": {
           "ariaLabel": "启用 Moyai",
           "label": "[BETA] 启用 Moyai",
@@ -9220,6 +9225,7 @@
       "chatDescription": "用于 LLM、MCP 和智能体的聊天 UI",
       "chatDisabled": "管理员可在设置中启用",
       "lensDescription": "智能体追踪与发现结果",
+      "factoryDescription": "托管编码智能体会话",
       "trigger": "切换工作区，当前为 {{workspace}}"
     },
     "navDisplayName": {
@@ -22537,6 +22543,19 @@
       "infrastructure": "集中管理，运行于您的基础设施",
       "findProblems": "找到需要修复的问题",
       "nextRun": "为下次运行提供洞察"
+    }
+  },
+  "factory": {
+    "loading": "正在加载 Factory",
+    "retry": "重试",
+    "disclaimer": "Factory 中的 OpenCode 界面运行开源编码智能体 OpenCode。此功能并非由 OpenCode 团队构建，也与其无关联。",
+    "unconfigured": {
+      "body": "Factory 为开发者提供浏览器中的托管编码智能体会话，每个会话运行在独立的机器上，所有模型调用都经过此网关。此部署尚未配置该功能。",
+      "setup": "请让你的 LiteLLM 管理员部署 Factory 服务，并在代理上设置："
+    },
+    "unreachable": {
+      "title": "无法连接 Factory",
+      "body": "Factory 服务没有响应。请确认它正在运行，并且允许此控制台的地址。"
     }
   }
 }

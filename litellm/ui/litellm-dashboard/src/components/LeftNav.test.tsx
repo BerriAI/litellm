@@ -873,6 +873,14 @@ describe("Sidebar (leftnav)", () => {
     expect(screen.getByRole("link", { name: "Home" })).not.toHaveAttribute("data-active");
   });
 
+  it("replaces AI Gateway navigation on /ui/factory", () => {
+    navState.pathname = "/ui/factory";
+    renderWithProviders(<Sidebar {...defaultProps} />);
+
+    expect(screen.getByRole("button", { name: "Switch workspace, current: Factory" })).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Virtual Keys" })).not.toBeInTheDocument();
+  });
+
   it.each(["/ui/lens", "/ui/lens/"])("shows only the workspace switcher, no gateway pages, at %s", (pathname) => {
     navState.pathname = pathname;
     renderWithProviders(<Sidebar {...defaultProps} />);
@@ -1013,6 +1021,10 @@ describe("getBreadcrumb", () => {
   it("resolves the Lens settings page under Settings and the Lens page under Observability", () => {
     expect(getBreadcrumb("/ui/lens-settings")).toMatchObject({ title: "Lens Settings" });
     expect(getBreadcrumb("/ui/lens")).toMatchObject({ title: "Lens" });
+  });
+
+  it("resolves Factory with no section", () => {
+    expect(getBreadcrumb("/ui/factory")).toEqual({ section: null, title: "Factory" });
   });
 
   it("falls back to a prettified title with no section for unknown routes", () => {

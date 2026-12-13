@@ -1,4 +1,6 @@
 export const codeSamples = {
+  factoryUrlEnv: "LITELLM_FACTORY_URL",
+  factorySigningKeyEnv: "LITELLM_FACTORY_SIGNING_KEY",
   agents: {
     identityScope: "Agent.Invoke",
     killSwitchAuthHeader: "X-API-Key",

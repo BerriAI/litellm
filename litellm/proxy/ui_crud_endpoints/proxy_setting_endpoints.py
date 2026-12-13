@@ -432,6 +432,11 @@ class UISettings(LiteLLMBaseModel):
         description="Opts into the new Chat. When on, Chat in the workspace switcher opens the standalone Chat with saved conversations, served by the /v1/litellm-chat endpoints. When off, those endpoints return 404 and Chat opens the existing Chat page.",
     )
 
+    enable_factory_ui: bool = Field(
+        default=False,
+        description="Opts into Factory in the workspace switcher dropdown. When off, the Factory entry stays hidden.",
+    )
+
     enable_moyai_ui: bool = Field(
         default=True,
         description="Enables the Moyai page and its connection link in Admin Settings.",
@@ -521,6 +526,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "disable_key_generate_for_org_admin",
     "enable_chat_ui",
     "enable_new_chat_ui",
+    "enable_factory_ui",
     "enable_moyai_ui",
     "disable_aria",
     "aria_internal_user_access",

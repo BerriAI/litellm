@@ -79,6 +79,7 @@ export default function UISettings() {
   const forwardLLMProviderAuthHeadersProperty = schema?.properties?.forward_llm_provider_auth_headers;
   const enableChatUIProperty = schema?.properties?.enable_chat_ui;
   const enableNewChatUIProperty = schema?.properties?.enable_new_chat_ui;
+  const enableFactoryUIProperty = schema?.properties?.enable_factory_ui;
   const enableMoyaiUIProperty = schema?.properties?.enable_moyai_ui;
   const enabledPagesProperty = schema?.properties?.enabled_ui_pages_internal_users;
   const disableAgentsProperty = schema?.properties?.disable_agents_for_internal_users;
@@ -188,6 +189,20 @@ export default function UISettings() {
   const handleToggleEnableNewChatUI = (checked: boolean) => {
     updateSettings(
       { enable_new_chat_ui: checked },
+      {
+        onSuccess: () => {
+          toast.success(t("adminPanel.uiSettings.toasts.updated"));
+        },
+        onError: (error) => {
+          toast.fromError(error);
+        },
+      },
+    );
+  };
+
+  const handleToggleEnableFactoryUI = (checked: boolean) => {
+    updateSettings(
+      { enable_factory_ui: checked },
       {
         onSuccess: () => {
           toast.success(t("adminPanel.uiSettings.toasts.updated"));
@@ -568,6 +583,17 @@ export default function UISettings() {
               label={t("adminPanel.uiSettings.settings.enableNewChat.label")}
               description={
                 enableNewChatUIProperty?.description ?? t("adminPanel.uiSettings.settings.enableNewChat.description")
+              }
+            />
+            <SettingRow
+              checked={Boolean(values.enable_factory_ui)}
+              disabled={isUpdating}
+              onCheckedChange={handleToggleEnableFactoryUI}
+              ariaLabel={t("adminPanel.uiSettings.settings.enableFactory.ariaLabel")}
+              label={t("adminPanel.uiSettings.settings.enableFactory.label")}
+              description={
+                enableFactoryUIProperty?.description ??
+                t("adminPanel.uiSettings.settings.enableFactory.description")
               }
             />
             <div className="space-y-1">

@@ -1165,6 +1165,7 @@ from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     update_spend,
 )
 from litellm.proxy.video_endpoints.endpoints import router as video_router
+from litellm.proxy.factory_endpoints import router as factory_router
 from litellm.repositories.base_repository import SupportsModelDump
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -23796,6 +23797,7 @@ include_router(app, debugging_endpoints_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, rust_control_plane_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, ui_crud_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, moyai_router, RouteCategory.AUTH)
+include_router(app, factory_router, RouteCategory.MANAGEMENT)
 include_router(app, user_banner_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, latest_release_endpoints_router, RouteCategory.MANAGEMENT)
 include_router(app, wrapped_endpoints_router, RouteCategory.MANAGEMENT)
