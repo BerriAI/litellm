@@ -1954,7 +1954,7 @@ async def test_pass_through_request_strips_client_guardrail_information(allow_cl
             )
 
     hooked_body: Final = mock_proxy_logging.pre_call_hook.call_args.kwargs["data"]
-    assert hooked_body["metadata"] == {"trace_id": "keep-me"}
+    assert hooked_body["metadata"] == {"trace_id": "keep-me", "user_api_key_team_id": None}
     assert ("input_cost_per_token" in hooked_body) is allow_client_pricing_override
 
 
@@ -2359,7 +2359,7 @@ async def test_streaming_pass_through_drops_marker_after_hook_rebuilds_body_from
                     request=mock_request,
                     target="https://api.openai.com/v1/chat/completions",
                     custom_headers={},
-                    user_api_key_dict=MagicMock(),
+                    user_api_key_dict=MagicMock(team_id=None),
                 )
 
                 upstream_json = async_client.build_request.call_args.kwargs["json"]
@@ -7049,6 +7049,64 @@ async def test_websocket_passthrough_forwards_non_ascii_first_frame():
     forwarded = json.loads(websocket.send_text.await_args.args[0])
     assert forwarded["session"]["instructions"] == "Hablas español, ¿sí?"
     assert all(call.kwargs.get("code") != 1011 for call in websocket.close.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key_team", "runs"), [("team-a", True), ("team-b", False), (None, False)])
+async def test_websocket_passthrough_team_guardrail_follows_the_key_team(key_team, runs):
+    from starlette.websockets import WebSocketState
+
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    guardrail = CustomGuardrail(
+        guardrail_name="team-guard",
+        event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+        default_on=True,
+    )
+    guardrail.team_id = "team-a"
+    decisions = []
+
+    def _pre_call(*, user_api_key_dict, data, call_type, endpoint_type=None):
+        decisions.append(guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call))
+        return data
+
+    def _post_call(*, data, user_api_key_dict, response):
+        decisions.append(guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call))
+
+    websocket = MagicMock()
+    websocket.accept = AsyncMock()
+    websocket.send_text = AsyncMock()
+    websocket.close = AsyncMock()
+    websocket.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
+    websocket.headers = {}
+    websocket.client_state = WebSocketState.CONNECTED
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
+            return_value=FakeUpstreamConnect(FakeUpstreamWebSocket("{}")),
+        ),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as mock_worker,
+    ):
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_pre_call)
+        mock_proxy_logging.post_call_success_hook = AsyncMock(side_effect=_post_call)
+        mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: async_coroutine.close()
+        )
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://api.openai.com/v1/realtime?model=gpt-realtime",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(team_id=key_team),
+            forward_headers=False,
+            endpoint="/openai/v1/realtime",
+            accept_websocket=True,
+        )
+
+    assert decisions == [runs, runs]
 
 
 @pytest.mark.asyncio

@@ -98,6 +98,12 @@ def _build_litellm_metadata(kwargs: dict) -> dict[str, object]:
     guardrails: Final = (kwargs.get("metadata") or {}).get("guardrails") or kwargs.get("guardrails") or []
     if guardrails:
         metadata["guardrails"] = guardrails
+    # The proxy sets the key's team in `metadata`; it replaces any client value, a missing team included
+    team_id: Final = (kwargs.get("metadata") or {}).get("user_api_key_team_id")
+    if isinstance(team_id, str):
+        metadata["user_api_key_team_id"] = team_id
+    else:
+        metadata.pop("user_api_key_team_id", None)
     return metadata
 
 
