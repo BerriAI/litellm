@@ -14148,6 +14148,7 @@ def test_cache_params_keep_a_refreshed_password_as_a_reference_only_for_the_redi
 async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_cache_from_the_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
     litellm_settings: dict[str, object],
     expected_password: str | None,
 ) -> None:
@@ -14155,6 +14156,9 @@ async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_ca
     password_refresh must not turn that into an in-memory cache."""
     from litellm.proxy.proxy_server import ProxyConfig
 
+    clear_password_providers: Final = litellm._redis._refreshing_password_provider.cache_clear
+    clear_password_providers()
+    request.addfinalizer(clear_password_providers)
     monkeypatch.setenv("REDIS_HOST", "redis-host")
     monkeypatch.setenv("REDIS_PORT", "6379")
     monkeypatch.setenv("REDIS_PASSWORD", "environment-password")
