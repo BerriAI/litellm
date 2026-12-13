@@ -1114,3 +1114,21 @@ def test_truncate_is_rated_by_every_table_it_names() -> None:
     )
     only_fresh = _classify('TRUNCATE TABLE "Fresh", "AlsoFresh" RESTART IDENTITY', fresh=fresh, schema=_base_schema())
     assert (mixed.severity, only_fresh.severity) == (impact.LOCK, impact.INFO)
+
+
+def test_truncate_with_only_before_each_fresh_table_is_informational() -> None:
+    fresh = frozenset({"Fresh", "AlsoFresh"})
+    rated = _classify('TRUNCATE "Fresh", ONLY "AlsoFresh"', fresh=fresh, schema=_base_schema())
+    assert rated.severity == impact.INFO, rated
+
+
+@pytest.mark.parametrize("statement", ['TRUNCATE TABLE "Scratch"', 'DELETE FROM "Scratch" WHERE "id" = 1'])
+def test_removing_rows_from_a_table_the_old_client_does_not_know_is_informational(statement: str) -> None:
+    assert _classify(statement, schema=_base_schema()).severity == impact.INFO
+
+
+def test_a_function_body_is_not_split_into_statements_but_a_do_block_is() -> None:
+    function = 'CREATE OR REPLACE FUNCTION purge() RETURNS void AS $$ BEGIN DELETE FROM "T"; END $$ LANGUAGE plpgsql;'
+    block = 'DO $$ BEGIN DELETE FROM "T"; END $$;'
+    assert [s for s in impact.split_statements(function) if "DELETE" in s] == []
+    assert [s for s in impact.split_statements(block) if "DELETE" in s] == ['BEGIN DELETE FROM "T"']

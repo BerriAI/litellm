@@ -154,6 +154,7 @@ _TRUNCATE_LIST: Final = re.compile(
     r"(?:\s+(?:RESTART|CONTINUE)\s+IDENTITY)?(?:\s+(?:CASCADE|RESTRICT))?\s*;?\s*$",
     re.IGNORECASE | re.DOTALL,
 )
+_ONLY: Final = re.compile(r"\bONLY\b", re.IGNORECASE)
 _SCHEMA_PREFIX: Final = re.compile(r'"?\w+"?\.')
 _DELETE: Final = re.compile(r'\bDELETE\s+FROM\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
 _DROP_VIEW: Final = re.compile(r"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\b", re.IGNORECASE)
@@ -382,6 +383,9 @@ def _sql_tokens(sql: str) -> Iterator[tuple[str, str]]:
     yield "text", sql[position:]
 
 
+_CREATE_ROUTINE: Final = re.compile(r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\b", re.IGNORECASE)
+
+
 def split_statements(sql: str) -> tuple[str, ...]:
     """Split a migration into single-line statements, descending into dollar-quoted bodies."""
     tokens: Final = tuple(_sql_tokens(sql))
@@ -390,9 +394,15 @@ def split_statements(sql: str) -> tuple[str, ...]:
         normalize("".join(" " if kind == "dollar" else text for kind, text in tokens[start : end - 1]))
         for start, end in zip(ends, ends[1:])
     )
+    # A function's body runs when the function is called, not when the migration is applied.
+    executed: Final = chain.from_iterable(
+        tokens[start : end - 1]
+        for start, end, statement in zip(ends, ends[1:], top_level)
+        if _CREATE_ROUTINE.match(statement) is None
+    )
     bodies: Final = (
         match.group("body")
-        for kind, text in tokens
+        for kind, text in executed
         if kind == "dollar" and (match := _DOLLAR_QUOTED.fullmatch(text)) is not None
     )
     nested: Final = tuple(chain.from_iterable(split_statements(body) for body in bodies))
@@ -876,15 +886,20 @@ def _rule_other_objects(site: _Site) -> Finding | None:
 def _rule_delete(site: _Site) -> Finding | None:
     truncated: Final = _TRUNCATE_LIST.search(site.statement)
     if truncated is not None:
-        targets: Final = frozenset(_identifiers(_SCHEMA_PREFIX.sub("", truncated.group("tables"))))
+        listed: Final = _ONLY.sub("", _SCHEMA_PREFIX.sub("", truncated.group("tables")))
+        targets: Final = frozenset(_identifiers(listed))
         if targets <= site.context.fresh_tables:
             return site.rate(INFO, "Empties tables created by this same upgrade, so no old pod reads or writes them.")
+        if not any(site.context.knows_table(table) for table in targets):
+            return site.rate(INFO, "Empties tables the previous version's schema does not declare.")
         return site.rate(
             LOCK,
             "Empties the table under an exclusive lock, so reads and writes wait, and rows the previous version "
             "wrote are gone.",
         )
     if _DELETE.search(site.statement) is not None:
+        if not site.context.knows_table(site.table):
+            return site.rate(INFO, "Deletes rows from a table the previous version's schema does not declare.")
         return site.rate(LOCK, "Deletes existing rows, so it holds row locks for as long as the delete runs.")
     return None
 
