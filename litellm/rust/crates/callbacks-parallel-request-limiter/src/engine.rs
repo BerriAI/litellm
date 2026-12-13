@@ -52,6 +52,7 @@ pub struct Unverifiable;
 pub struct SlotAcquisition {
     pub slot_id: String,
     pub gauges: Vec<Scope>,
+    pub force_grouping: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -782,15 +783,8 @@ impl Engine {
         let slot_ttl = Duration::from_secs(SLOT_TTL_SECONDS as u64);
         if read_only {
             let counts = if self.store.has_redis() {
-                let reply = match self.store.parallel_count(RedisSend::Now, &scopes, slot_ttl) {
-                    Some(pending) => self
-                        .run_with_call_tag("parallel_count_script", pending)
-                        .await
-                        .map_err(Failure::from),
-                    None => Err(Failure::no_redis()),
-                };
-                match reply {
-                    Ok(values) => values.into_iter().map(|value| value.max(0)).collect(),
+                match self.count_in_redis(&scopes, slot_ttl, ctx.policy).await {
+                    Ok(values) => values,
                     Err(error) => {
                         self.unverifiable(ctx.policy, "parallel_count_script", &error)?;
                         tracing::warn!("parallel_count_script failed, using local mirror: {error}");
@@ -822,21 +816,64 @@ impl Engine {
                 windows: None,
             });
         }
-        for (gauge, in_flight) in gauges.iter().zip(self.local_gauge_counts(&scopes)) {
-            if in_flight >= gauge.limit {
-                return Ok(Response::over(gauge_status(
-                    gauge,
-                    in_flight,
-                    Code::OverLimit,
-                )));
+        if self.store.has_redis() {
+            return self
+                .acquire_in_redis(gauges, slot_id, slot_ttl, ctx.policy)
+                .await;
+        }
+        let now = self.now();
+        let _guard = self.store.memory_guard();
+        Ok(self.acquire_in_memory(gauges, slot_id, now))
+    }
+
+    /// Every gauge's in-flight count, one script per cluster slot since a script may only touch
+    /// keys of one slot.
+    async fn count_in_redis(
+        &self,
+        scopes: &[Scope],
+        slot_ttl: Duration,
+        policy: Policy,
+    ) -> Result<Vec<i64>, Failure> {
+        let mut counts = vec![0; scopes.len()];
+        for group in self.slot_groups(scopes, policy) {
+            let members: Vec<Scope> = group.iter().map(|&index| scopes[index].clone()).collect();
+            let values = match self
+                .store
+                .parallel_count(RedisSend::Now, &members, slot_ttl)
+            {
+                Some(pending) => self
+                    .run_with_call_tag("parallel_count_script", pending)
+                    .await
+                    .map_err(Failure::from)?,
+                None => return Err(Failure::no_redis()),
+            };
+            for (&index, value) in group.iter().zip(values) {
+                counts[index] = value.max(0);
             }
         }
-        if self.store.has_redis() {
-            let specs: Vec<Gauge> = gauges
+        Ok(counts)
+    }
+
+    /// Takes a slot on every gauge, one cluster slot at a time. Only the gauges of a slot whose
+    /// script fails fall back to memory, as windows do, so a healthy slot still holds across pods.
+    /// A refused request gives back every slot it already took.
+    async fn acquire_in_redis(
+        &self,
+        gauges: &[GaugeSpec],
+        slot_id: &str,
+        slot_ttl: Duration,
+        policy: Policy,
+    ) -> Result<Response, Unverifiable> {
+        let scopes: Vec<Scope> = gauges.iter().map(|gauge| gauge.scope.clone()).collect();
+        let mut statuses: Vec<Option<Status>> = vec![None; gauges.len()];
+        let mut in_redis: Vec<(usize, i64)> = Vec::new();
+        let mut in_memory: Vec<Scope> = Vec::new();
+        for group in self.slot_groups(&scopes, policy) {
+            let specs: Vec<Gauge> = group
                 .iter()
-                .map(|gauge| Gauge {
-                    scope: gauge.scope.clone(),
-                    limit: gauge.limit,
+                .map(|&index| Gauge {
+                    scope: gauges[index].scope.clone(),
+                    limit: gauges[index].limit,
                 })
                 .collect();
             let reply = match self
@@ -849,43 +886,85 @@ impl Engine {
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
             };
-            return match reply {
-                Err(error) => {
-                    self.unverifiable(ctx.policy, "parallel_acquire_script", &error)?;
-                    tracing::warn!(
-                        "parallel_acquire_script failed, falling back to in-memory gauge: {error}"
-                    );
-                    let now = self.now();
-                    let _guard = self.store.memory_guard();
-                    Ok(self.acquire_in_memory(gauges, slot_id, now))
+            let refused = match reply {
+                Ok(AcquireReply::Acquired(group_counts)) => {
+                    in_redis.extend(group.iter().copied().zip(group_counts));
+                    None
                 }
                 Ok(AcquireReply::OverLimit {
                     index, in_flight, ..
-                }) => Ok(Response::over(gauge_status(
-                    &gauges[index],
+                }) => Some(Ok(gauge_status(
+                    &gauges[group[index]],
                     in_flight,
                     Code::OverLimit,
                 ))),
-                Ok(AcquireReply::Acquired(counts)) => {
-                    let statuses = gauges
-                        .iter()
-                        .zip(counts)
-                        .map(|(gauge, in_flight)| {
-                            self.set_local(
-                                Entry::Gauge(gauge.scope.clone()),
-                                Local::Number(Number::Int(in_flight)),
-                                Some(slot_ttl),
-                            );
-                            gauge_status(gauge, in_flight, Code::Ok)
-                        })
-                        .collect();
-                    Ok(Response::ok(statuses))
-                }
+                Err(error) => match self.unverifiable(policy, "parallel_acquire_script", &error) {
+                    Err(unverifiable) => Some(Err(unverifiable)),
+                    Ok(()) => {
+                        tracing::warn!(
+                            "parallel_acquire_script failed, falling back to in-memory gauge: {error}"
+                        );
+                        let members: Vec<GaugeSpec> =
+                            group.iter().map(|&index| gauges[index].clone()).collect();
+                        let local = {
+                            let _guard = self.store.memory_guard();
+                            self.acquire_in_memory(&members, slot_id, self.now())
+                        };
+                        if local.is_over() {
+                            local.statuses.into_iter().next().map(Ok)
+                        } else {
+                            for (&index, status) in group.iter().zip(local.statuses) {
+                                statuses[index] = Some(status);
+                            }
+                            in_memory.extend(specs.into_iter().map(|spec| spec.scope));
+                            None
+                        }
+                    }
+                },
             };
+            if let Some(refused) = refused {
+                let taken = in_redis
+                    .iter()
+                    .map(|&(index, _)| gauges[index].scope.clone())
+                    .collect();
+                self.give_back(taken, in_memory, slot_id, policy).await;
+                return refused.map(Response::over);
+            }
         }
-        let now = self.now();
-        let _guard = self.store.memory_guard();
-        Ok(self.acquire_in_memory(gauges, slot_id, now))
+        for (index, in_flight) in in_redis {
+            self.set_local(
+                Entry::Gauge(gauges[index].scope.clone()),
+                Local::Number(Number::Int(in_flight)),
+                Some(slot_ttl),
+            );
+            statuses[index] = Some(gauge_status(&gauges[index], in_flight, Code::Ok));
+        }
+        Ok(Response::ok(statuses.into_iter().flatten().collect()))
+    }
+
+    async fn give_back(
+        &self,
+        in_redis: Vec<Scope>,
+        in_memory: Vec<Scope>,
+        slot_id: &str,
+        policy: Policy,
+    ) {
+        if !in_redis.is_empty() {
+            self.release_slots(&SlotAcquisition {
+                slot_id: slot_id.to_owned(),
+                gauges: in_redis,
+                force_grouping: policy.force_grouping,
+            })
+            .await;
+        }
+        if !in_memory.is_empty() {
+            self.release_in_memory(&SlotAcquisition {
+                slot_id: slot_id.to_owned(),
+                gauges: in_memory,
+                force_grouping: policy.force_grouping,
+            })
+            .await;
+        }
     }
 
     fn acquire_in_memory(&self, gauges: &[GaugeSpec], slot_id: &str, now: f64) -> Response {
@@ -929,42 +1008,64 @@ impl Engine {
         Response::ok(statuses)
     }
 
+    /// Gives back the slots grouped the way they were taken. A gauge whose script fails is released
+    /// in memory only, and Redis frees it when the slot expires.
     pub async fn release_slots(&self, acquisition: &SlotAcquisition) {
         if acquisition.gauges.is_empty() || acquisition.slot_id.is_empty() {
             return;
         }
-        if self.store.has_redis() {
-            let reply = match self.store.parallel_release(
-                RedisSend::Now,
-                &acquisition.gauges,
-                &acquisition.slot_id,
-            ) {
-                Some(pending) => self
-                    .run_with_call_tag("parallel_release_script", pending)
-                    .await
-                    .map_err(Failure::from),
-                None => Err(Failure::no_redis()),
-            };
+        if !self.store.has_redis() {
+            self.release_in_memory(acquisition).await;
+            return;
+        }
+        let ttl = Some(Duration::from_secs(SLOT_TTL_SECONDS as u64));
+        let mut unreleased: Vec<Scope> = Vec::new();
+        for group in self
+            .store
+            .slot_groups(&acquisition.gauges, acquisition.force_grouping)
+        {
+            let members: Vec<Scope> = group
+                .iter()
+                .map(|&index| acquisition.gauges[index].clone())
+                .collect();
+            let reply =
+                match self
+                    .store
+                    .parallel_release(RedisSend::Now, &members, &acquisition.slot_id)
+                {
+                    Some(pending) => self
+                        .run_with_call_tag("parallel_release_script", pending)
+                        .await
+                        .map_err(Failure::from),
+                    None => Err(Failure::no_redis()),
+                };
             match reply {
                 Ok(remaining) => {
-                    let ttl = Some(Duration::from_secs(SLOT_TTL_SECONDS as u64));
-                    for (scope, remaining) in acquisition.gauges.iter().zip(remaining) {
+                    for (scope, remaining) in members.iter().zip(remaining) {
                         self.set_local(
                             Entry::Gauge(scope.clone()),
                             Local::Number(Number::Int(remaining.max(0))),
                             ttl,
                         );
                     }
-                    return;
                 }
                 Err(error) => {
                     tracing::warn!(
                         "parallel_release_script failed, falling back to in-memory release: {error}"
                     );
+                    unreleased.extend(members);
                 }
             }
         }
-        self.release_in_memory(acquisition).await;
+        if unreleased.is_empty() {
+            return;
+        }
+        self.release_in_memory(&SlotAcquisition {
+            slot_id: acquisition.slot_id.clone(),
+            gauges: unreleased,
+            force_grouping: acquisition.force_grouping,
+        })
+        .await;
     }
 
     pub async fn defer_release(&self, acquisition: &SlotAcquisition, ctx: Ctx<'_>) -> bool {
@@ -975,8 +1076,20 @@ impl Engine {
             return false;
         }
         self.release_in_memory(acquisition).await;
-        self.store
-            .parallel_release_post_call(request, &acquisition.gauges, &acquisition.slot_id)
+        let declared: Vec<bool> = self
+            .store
+            .slot_groups(&acquisition.gauges, acquisition.force_grouping)
+            .into_iter()
+            .map(|group| {
+                let members: Vec<Scope> = group
+                    .iter()
+                    .map(|&index| acquisition.gauges[index].clone())
+                    .collect();
+                self.store
+                    .parallel_release_post_call(request, &members, &acquisition.slot_id)
+            })
+            .collect();
+        declared.into_iter().all(|declared| declared)
     }
 
     async fn release_in_memory(&self, acquisition: &SlotAcquisition) {

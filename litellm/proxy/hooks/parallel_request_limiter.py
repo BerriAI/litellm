@@ -1,6 +1,6 @@
 import asyncio
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -88,6 +88,7 @@ def _response_total_tokens(kwargs: Mapping[str, object], response_obj: object) -
 
 _CONNECTION_SCOPED_CALL_TYPES: Final = frozenset({CallTypes.aresponses_websocket.value})
 _CACHED_REQUEST_COUNT: Final = TypeAdapter(object)
+_CALLBACK_KEY_METADATA: Final = TypeAdapter(dict[str, object])
 
 
 def _is_websocket_passthrough_row(kwargs: Mapping[str, object]) -> bool:
@@ -154,6 +155,10 @@ def _reached_limit(scope: _RateLimitScope) -> RateLimitType | None:
         (limit_type for limit_type, counter, limit in dimensions if _limit_reached(scope.current, counter, limit)),
         None,
     )
+
+
+def _first_refusal(scopes: Iterable[_RateLimitScope]) -> tuple[_RateLimitScope, RateLimitType] | None:
+    return next(((scope, reached) for scope in scopes if (reached := _reached_limit(scope)) is not None), None)
 
 
 def _token_limit_reached(scope: _RateLimitScope) -> bool:
@@ -449,7 +454,7 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                 rate_limit_type="team",
                 counter_key=team_counter,
                 current=cache_objects["request_count_team_id"],
-                max_parallel_requests=sys.maxsize,
+                max_parallel_requests=_limit_or_unlimited(user_api_key_dict.team_max_parallel_requests),
                 tpm_limit=_limit_or_unlimited(user_api_key_dict.team_tpm_limit),
                 rpm_limit=_limit_or_unlimited(user_api_key_dict.team_rpm_limit),
             )
@@ -515,7 +520,12 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         _model: Final = data.get("model", None)
         model_limits: Final = _key_model_limits(user_api_key_dict, _model)
 
-        for scope in await self._rate_limit_scopes(user_api_key_dict, _model, model_limits):
+        scopes: Final = await self._rate_limit_scopes(user_api_key_dict, _model, model_limits)
+        refusal: Final = _first_refusal(scopes)
+        if refusal is not None:
+            refused_scope, reached = refusal
+            self._raise_limit_reached(refused_scope, reached, _model if isinstance(_model, str) else None)
+        for scope in scopes:
             await self._admit_scope(
                 user_api_key_dict, cache, data, call_type, scope, model_limits, values_to_update_in_cache
             )
@@ -824,12 +834,14 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
             _metadata: Final = kwargs["litellm_params"].get("metadata", {}) or {}
             released: Final = _slots_released(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
             global_max_parallel_requests: Final = _metadata.get("global_max_parallel_requests", None)
-            user_api_key: Final = get_litellm_metadata_from_kwargs(
-                kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
-            ).get("user_api_key", None)
+            key_metadata: Final = _CALLBACK_KEY_METADATA.validate_python(
+                get_litellm_metadata_from_kwargs(
+                    kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+                )
+            )
+            user_api_key: Final = key_metadata.get("user_api_key", None)
+            team_id: Final = key_metadata.get("user_api_key_team_id", None)
             self.print_verbose(f"user_api_key: [set={user_api_key is not None}]")
-            if user_api_key is None:
-                return
 
             ## decrement call count if call failed
             if CommonProxyErrors.max_parallel_request_limit_reached.value in str(kwargs["exception"]):
@@ -857,39 +869,36 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
                         litellm_parent_otel_span=litellm_parent_otel_span,
                     )
 
+                if _admission_write.get() is None:
+                    return
                 precise_minute: Final = _precise_minute(self._clock())
-
-                request_count_api_key: Final = f"{user_api_key}::{precise_minute}::request_count"
-
-                # ------------
-                # Update usage
-                # ------------
-                current: Final = await self.internal_usage_cache.async_get_cache(
-                    key=request_count_api_key,
-                    litellm_parent_otel_span=litellm_parent_otel_span,
-                ) or {
-                    "current_requests": _request_count_for_an_uncounted_minute(
-                        kwargs  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
-                    ),
-                    "current_tpm": 0,
-                    "current_rpm": 0,
-                }
-
-                new_val: Final = {
-                    "current_requests": max(current["current_requests"] - released, 0),
-                    "current_tpm": current["current_tpm"],
-                    "current_rpm": current["current_rpm"],
-                }
-
-                self.print_verbose(f"updated_value in failure call: {new_val}")
-                await self.internal_usage_cache.async_set_cache(
-                    request_count_api_key,
-                    new_val,
-                    ttl=60,
-                    litellm_parent_otel_span=litellm_parent_otel_span,
-                )  # save in cache for up to 1 min.
+                counter_owners: Final = tuple(owner for owner in (user_api_key, team_id) if owner is not None)
+                for owner in counter_owners:
+                    await self._free_failed_request_slot(
+                        f"{owner}::{precise_minute}::request_count",
+                        released,
+                        kwargs,  # pyright: ignore[reportUnknownArgumentType]  # legacy callback kwargs are untyped
+                        litellm_parent_otel_span,
+                    )
         except Exception as e:
             verbose_proxy_logger.exception("Inside Parallel Request Limiter: An exception occurred - %s", e)
+
+    async def _free_failed_request_slot(
+        self, counter_key: str, released: int, kwargs: Mapping[str, object], span: Span | None
+    ) -> None:
+        current: Final = await self.internal_usage_cache.async_get_cache(
+            key=counter_key, litellm_parent_otel_span=span
+        ) or {"current_requests": _request_count_for_an_uncounted_minute(kwargs), "current_tpm": 0, "current_rpm": 0}
+        await self.internal_usage_cache.async_set_cache(
+            counter_key,
+            {
+                "current_requests": max(current["current_requests"] - released, 0),
+                "current_tpm": current["current_tpm"],
+                "current_rpm": current["current_rpm"],
+            },
+            ttl=60,
+            litellm_parent_otel_span=span,
+        )
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_release_max_parallel_requests_on_disconnect(self, user_api_key_dict: UserAPIKeyAuth) -> None:

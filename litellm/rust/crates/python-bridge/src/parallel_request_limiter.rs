@@ -637,13 +637,16 @@ impl PyParallelRequestLimiter {
         py: Python<'py>,
         slot_id: String,
         gauges: Vec<(String, String)>,
+        policy: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let policy: PolicyFacts = decoded(py, policy)?;
         let acquisition = SlotAcquisition {
             slot_id,
             gauges: gauges
                 .into_iter()
                 .map(|(descriptor, value)| Scope { descriptor, value })
                 .collect(),
+            force_grouping: policy.force_grouping,
         };
         let limiter = Arc::clone(&self.limiter);
         let in_memory = !limiter.engine().has_redis();
