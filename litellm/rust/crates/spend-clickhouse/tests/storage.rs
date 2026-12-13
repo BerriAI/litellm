@@ -1332,3 +1332,237 @@ async fn session_a_filter_keeps_one_request_of_is_counted_whole_by_name_inside_t
     assert_eq!(integer(&whole[0]["session_total_count"]), 3);
     sessions.database.close().await;
 }
+
+const DENSE_ROWS: usize = 60_000;
+const DENSE_INSERT_ROWS: usize = 30_000;
+const DENSE_STEP_MS: i64 = 7;
+const DENSE_MODELS: [&str; 3] = ["claude", "gemini", "gpt"];
+
+struct DenseRow {
+    id: String,
+    start: i64,
+    end: i64,
+    first_token: Option<i64>,
+    spend_units: i64,
+    total_tokens: i64,
+    model: &'static str,
+}
+
+impl DenseRow {
+    fn new(index: usize, window_start: i64) -> Self {
+        let mix = |salt: u64| {
+            let seed = (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (salt << 56);
+            let mixed = (seed ^ (seed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            ((mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB) >> 33) as i64
+        };
+        let start = window_start + (index / 2) as i64 * DENSE_STEP_MS;
+        let duration = 200 + mix(1) % 3_800;
+        let end = start + duration;
+        Self {
+            id: format!("req-{index:06}"),
+            start,
+            end,
+            first_token: match index % 11 {
+                0 => None,
+                1 => Some(end),
+                _ => Some(start + 1 + mix(2) % (duration - 1)),
+            },
+            spend_units: mix(3) % 2_000,
+            total_tokens: 6 + mix(4) % 795,
+            model: DENSE_MODELS[(mix(5) % 3) as usize],
+        }
+    }
+
+    fn insert(&self) -> BTreeMap<String, Value> {
+        let mut row = spend_row(
+            self.id.trim_start_matches("req-"),
+            self.start,
+            json!({"call_type":"acompletion","team_id":"team-1","api_key":"key-1","status":"success",
+                "model":self.model,"spend":self.spend_units as f64 / 1024.0,
+                "total_tokens":self.total_tokens,"end_time":self.end}),
+        );
+        row.extend(
+            self.first_token
+                .map(|at| ("completion_start_time".to_owned(), json!(at))),
+        );
+        row
+    }
+
+    /// Whether the row has no time to first token, then the number and the model `sort_by` reads.
+    fn sort_key(&self, sort_by: &str) -> (bool, i64, &'static str) {
+        match sort_by {
+            "spend" => (false, self.spend_units, ""),
+            "total_tokens" => (false, self.total_tokens, ""),
+            "endTime" => (false, self.end, ""),
+            "request_duration_ms" => (false, self.end - self.start, ""),
+            "ttft_ms" => (
+                self.first_token.is_none_or(|at| at == self.end),
+                self.first_token.unwrap_or(0) - self.start,
+                "",
+            ),
+            "model" => (false, 0, self.model),
+            _ => (false, self.start, ""),
+        }
+    }
+}
+
+/// A database holding one team's requests, two to a start time, in parts of
+/// `DENSE_INSERT_ROWS` rows.
+struct Dense {
+    database: Database,
+    rows: Vec<DenseRow>,
+}
+
+impl Dense {
+    fn window(&self, sort_by: &str) -> SpendLogFilter {
+        SpendLogFilter {
+            start_ms: self.rows[0].start,
+            end_ms: self.rows[self.rows.len() - 1].start,
+            sort_by: sort_by.into(),
+            ..SpendLogFilter::default()
+        }
+    }
+
+    /// The request ids of one page in the order `order` gives two rows in the ascending sort.
+    fn expected(
+        &self,
+        descending: bool,
+        offset: u64,
+        limit: u64,
+        order: impl Fn(&DenseRow, &DenseRow, bool) -> std::cmp::Ordering,
+    ) -> Vec<&str> {
+        let mut sorted = self.rows.iter().collect::<Vec<_>>();
+        sorted.sort_by(|left, right| order(left, right, descending));
+        sorted
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .map(|row| row.id.as_str())
+            .collect()
+    }
+}
+
+fn directed(ordering: std::cmp::Ordering, descending: bool) -> std::cmp::Ordering {
+    if descending {
+        ordering.reverse()
+    } else {
+        ordering
+    }
+}
+
+#[fixture]
+async fn dense(#[future(awt)] database: Database) -> Dense {
+    let window_start =
+        (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64 - 3_600_000;
+    ensure_schema(&database.client, &database.config)
+        .await
+        .unwrap();
+    let storage = database.config.storage();
+    let rows = (0..DENSE_ROWS)
+        .map(|index| DenseRow::new(index, window_start))
+        .collect::<Vec<_>>();
+    for batch in rows.chunks(DENSE_INSERT_ROWS) {
+        insert_rows(
+            &database.client,
+            storage.writer(),
+            storage.database(),
+            batch.iter().map(DenseRow::insert).collect(),
+        )
+        .await
+        .unwrap();
+    }
+    Dense { database, rows }
+}
+
+const DENSE_SORTS: [&str; 7] = [
+    "startTime",
+    "spend",
+    "total_tokens",
+    "endTime",
+    "request_duration_ms",
+    "model",
+    "ttft_ms",
+];
+
+#[rstest]
+#[tokio::test]
+async fn spend_log_page_deep_in_large_parts_follows_the_sort(#[future(awt)] dense: Dense) {
+    let (client, config) = (&dense.database.client, &dense.database.config);
+    let mut wrong = Vec::new();
+    for sort_by in DENSE_SORTS {
+        for descending in [true, false] {
+            for offset in [0, 4_950, 9_950] {
+                let page = SpendLogPage {
+                    filter: dense.window(sort_by),
+                    limit: 50,
+                    offset,
+                };
+                let body = if descending {
+                    read::<SpendLogsNewestFirst>(client, config, &page).await
+                } else {
+                    read::<SpendLogsOldestFirst>(client, config, &page).await
+                }
+                .unwrap();
+                let expected = dense.expected(descending, offset, 50, |left, right, descending| {
+                    let (left_key, right_key) = (left.sort_key(sort_by), right.sort_key(sort_by));
+                    left_key
+                        .0
+                        .cmp(&right_key.0)
+                        .then(directed(
+                            (left_key.1, left_key.2, left.start).cmp(&(
+                                right_key.1,
+                                right_key.2,
+                                right.start,
+                            )),
+                            descending,
+                        ))
+                        .then(left.id.cmp(&right.id))
+                });
+                if request_ids(&body) != expected {
+                    wrong.push((sort_by, descending, offset));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong pages: {wrong:?}");
+    dense.database.close().await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn session_page_deep_in_large_parts_follows_the_sort(#[future(awt)] dense: Dense) {
+    let (client, config) = (&dense.database.client, &dense.database.config);
+    let offset = 4_950;
+    let mut wrong = Vec::new();
+    for sort_by in DENSE_SORTS {
+        for descending in [true, false] {
+            let page = SpendLogSessionPage {
+                sessions: SessionFilter {
+                    filter: dense.window(sort_by),
+                    ..SessionFilter::default()
+                },
+                limit: 50,
+                offset,
+                ..SpendLogSessionPage::default()
+            };
+            let body = if descending {
+                read::<SpendLogSessionsNewestFirst>(client, config, &page).await
+            } else {
+                read::<SpendLogSessionsOldestFirst>(client, config, &page).await
+            }
+            .unwrap();
+            let expected = dense.expected(descending, offset, 50, |left, right, descending| {
+                let (left_key, right_key) = (left.sort_key(sort_by), right.sort_key(sort_by));
+                left_key.0.cmp(&right_key.0).then(directed(
+                    (left_key.1, left_key.2, &left.id).cmp(&(right_key.1, right_key.2, &right.id)),
+                    descending,
+                ))
+            });
+            if request_ids(&body) != expected {
+                wrong.push((sort_by, descending));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong pages: {wrong:?}");
+    dense.database.close().await;
+}
