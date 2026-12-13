@@ -11,6 +11,12 @@ Database integration tests are ignored by default, but still compile in workspac
 DATABASE_URL=postgresql://... cargo test -p litellm-db --locked -- --include-ignored
 ```
 
+A pooler in front of Postgres refuses startup parameters a direct connection accepts, so the pool's startup packet is judged by real poolers. `crates/repositories/tests/pooler.rs` reads a virtual key through PgBouncer 1.19.1 with no `ignore_startup_parameters` and through Supavisor, each in session and transaction mode, on containers from `litellm-db-testing`, with the tables in `public` and in a custom `schema`. Run it after a sqlx bump or a change to `connect_options`:
+
+```sh
+cargo test -p litellm-repositories --test pooler --locked
+```
+
 # Boundary with the hosts
 
 The Python gateway and the Rust gateway both host this crate during the migration, so it takes only what both can hand it:
@@ -31,10 +37,10 @@ Python and SQLx run side by side until every repository operation is native, so 
 | `connection_limit` | `proxy_cli.py`, `connection_budget.py` | Split, not added: `ConnectionBudget.split` gives the Rust pool the hard-coded `RUST_RESERVED_CONNECTIONS` and Prisma the rest, so an upgrade never grows the budget. No setting names Rust, SQLx or Prisma. The reserve is 2, for the auth reads the Rust stores answer on a cache miss, and the writer's grows by `SPEND_LOG_WRITER_RESERVED_CONNECTIONS` (2) for the Rust spend log writer while it runs (the spend logs ledger on). Prisma connections are tagged `application_name=litellm-prisma` and native ones `litellm-native` |
 | `pool_timeout`, `max_idle_connection_lifetime` | `proxy_cli.py`, `db_url_settings.py` | `PoolLimits`, with Prisma's 10s default. `pool_timeout=0` waits forever |
 | `socket_timeout` | `proxy_cli.py` | `PoolLimits::socket_timeout_seconds`, a deadline on each native operation |
-| `connect_timeout` | `proxy_cli.py` | Not carried over: SQLx has no per-connect timeout, so a black-holed connect fails at `pool_timeout` |
+| `connect_timeout` | `proxy_cli.py` | `PoolLimits::connect_timeout_seconds`, with Prisma's 5s default. `connect_timeout=0` never times out. SQLx has no per-connect timeout, so an acquire that has waited 100ms dials the server on a socket of its own, like the refusal check, and fails as unreachable when the TCP handshake is not answered within the timeout. A server that answers TCP and then stalls TLS or startup still fails at `pool_timeout`, until sqlx bounds its own connect |
 | `options` (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`) | `proxy_cli.py` | `Endpoint::options`, sent as startup `-c` settings. Tokens that are not `-c name=value` are logged at boot and dropped |
-| `schema` | URL param | `search_path` startup setting when not `public`; a custom schema behind PgBouncer is rejected by PgBouncer |
-| `statement_cache_size`, `pgbouncer=true`, `DATABASE_DISABLE_PREPARED_STATEMENTS` | URL params, `db_url_settings.py` | `statement_cache_capacity`: `statement_cache_size` (Prisma's default 100), 0 under `pgbouncer=true`. Repositories run every query through `Statements::new(executor, endpoint.names_statements())`, via `Session::executor`, so a 0 capacity sends unnamed statements like Prisma, until a sqlx release carries transact-rs/sqlx#4337 |
+| `schema` | URL param | `Endpoint::schema` is applied inside each repository transaction and stays out of the startup packet. Without an explicit schema, Prisma model operations use `public` and unqualified raw queries use the connection default |
+| `statement_cache_size`, `pgbouncer=true`, `DATABASE_DISABLE_PREPARED_STATEMENTS` | URL params, `db_url_settings.py` | `statement_cache_capacity`: `statement_cache_size` (Prisma's default 100), 0 under `pgbouncer=true`. Repositories run every query through `Statements::new(executor, endpoint.names_statements())`, via the repository transaction, so a 0 capacity sends unnamed statements like Prisma, until a sqlx release carries transact-rs/sqlx#4337 |
 | `application_name` | URL param | A value the operator set is used on both pools; Prisma's `litellm-prisma` default becomes `litellm-native` |
 | Rotating RDS IAM / Entra token | `token_auth.py`, `PrismaWrapper` | Python mints per side, `NativeDatabase.set_writer_password` / `set_reader_password` swap connect options |
 | In-container PgBouncer | `pgbouncer.py` | Inherited: the pooled URL carries PgBouncer's credential |
@@ -44,7 +50,7 @@ Python and SQLx run side by side until every repository operation is native, so 
 | Recreate the client after 25006 (writer became read-only) or a stale cached plan | `exception_handler.py`, `_query_first_with_cached_plan_fallback` | `Pools::recycle_after` drops every pooled connection opened before the error, so the next acquire reconnects and prepares fresh. Callers retry a `StalePlan` once |
 | `ServiceTypes.DB` events per round trip | `db_span.py`, `log_db_metrics.py`, `prometheus_services.py`, `otel/model/spans.py` | Python host only. Wrap each native operation in `observe` with the call type and table its Prisma version uses, and the bridge forwards events to `ServiceLoggingEvents`. Nesting under an outer Python `db_span` is not detected. A Rust host has no sink yet and must emit the names below |
 | Auth lookup gate, fail open on DB outage, reader choice per query | `db_lookup_gate.py`, `allow_requests_on_db_unavailable` | The Python caller keeps the gate and deadline around each Python repository call over `litellm-repositories`; reads use `Pools::read` and `check_db_only` reads `read_after_write`; `NativeDatabaseFailure.unavailable` drives the fail-open check |
-| Connect at boot, so a database that cannot be reached is reported before traffic | `PrismaClient.connect` | The pool stays lazy and never fails boot. `Database.open` pings it once in the background and logs a warning when it cannot connect, so a mistranslated endpoint is not first found by a ported query |
+| Connect at boot, so a database that cannot be reached is reported before traffic | `PrismaClient.connect` | Startup checks both pools before serving. `allow_requests_on_db_unavailable` tolerates a connection outage, not a rejected Rust TLS handshake. `DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP=true` skips the checks |
 | Health watchdog, engine reaper, drain tracker, engine recreation | `utils.py`, `query_engine_reaper.py`, `prisma_client.py` | Not needed: SQLx pools reconnect per connection and `close` waits for checked-out connections |
 | Migrations, `check_migration`, views | `prisma_client.py`, `create_views.py` | Prisma keeps them until the SQLx cutover |
 

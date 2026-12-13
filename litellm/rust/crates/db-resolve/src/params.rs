@@ -26,6 +26,7 @@ pub(crate) struct Params {
     pub sslidentity: Option<String>,
     pub connection_limit: Option<String>,
     pub pool_timeout: Option<String>,
+    pub connect_timeout: Option<String>,
     pub socket_timeout: Option<String>,
     pub max_idle_connection_lifetime: Option<String>,
     pub pgbouncer: Option<String>,

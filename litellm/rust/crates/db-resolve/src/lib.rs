@@ -10,7 +10,7 @@ use litellm_db::Endpoint;
 use litellm_env::Lookup;
 use litellm_secrets::SecretResolver;
 
-pub use endpoint::{Limits, Overlay, Rule};
+pub use endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule};
 pub use error::{Error, Expected};
 pub use location::{REPLICA_URL, WRITER_URL};
 
