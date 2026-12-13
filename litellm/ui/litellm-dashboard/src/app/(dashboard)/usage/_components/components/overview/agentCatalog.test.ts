@@ -121,6 +121,20 @@ describe("topAgents", () => {
     expect(agents[1].kind).toBe("sdk");
   });
 
+  it("should rank agents by the selected metric", () => {
+    const rows = [
+      row("User-Agent: Cursor/1.0", 1, 900, { requests: 2 }),
+      row("User-Agent: claude-code/2.1.263", 5, 300, { requests: 4 }),
+      row("User-Agent: codex_cli_rs/0.50.0", 3, 100, { requests: 9 }),
+    ];
+    const order = (...args: Parameters<typeof topAgents>) => topAgents(...args).map((agent) => agent.label);
+
+    expect(order(rows)).toEqual(["Cursor", "Claude Code", "Codex"]);
+    expect(order(rows, "tokens")).toEqual(["Cursor", "Claude Code", "Codex"]);
+    expect(order(rows, "spend")).toEqual(["Claude Code", "Codex", "Cursor"]);
+    expect(order(rows, "requests")).toEqual(["Codex", "Claude Code", "Cursor"]);
+  });
+
   it("sums distinct products in a family, each read once from its own rollup (prod shape)", () => {
     const agents = topAgents([
       row("User-Agent: python", 61081, 30508),

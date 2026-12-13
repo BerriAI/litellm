@@ -4081,3 +4081,74 @@ def test_sse_events_keeps_a_data_line_whose_json_holds_unicode_line_separators()
     sse: Final = f"event: content_block_delta\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
 
     assert _sse_events(sse) == (event,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["invoke", "invoke-with-response-stream"])
+async def test_bedrock_translates_the_question_and_preserves_the_scanned_attachments(action: str) -> None:
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}}
+    search = {
+        "type": "search_result",
+        "title": "Weather",
+        "source": "catalog",
+        "content": [{"type": "text", "text": "Calm"}],
+    }
+    question = "What color is the lighthouse?"
+    messages = [{"role": "user", "content": [pdf, search, {"type": "text", "text": question}]}]
+    body = {"anthropic_version": "bedrock-2023-05-31", "messages": messages}
+    data = {"endpoint": f"model/claude/{action}", "custom_llm_provider": "bedrock", "data": body}
+    original = copy.deepcopy(body)
+    scanned = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        scanned.extend(item["text"]["text"] for item in json.loads(request.content)["content"])
+        return httpx.Response(200, json={"action": "NONE", "outputs": [], "assessments": []})
+
+    guardrail = BedrockGuardrail(
+        guardrail_name="pdf",
+        guardrailIdentifier="test",
+        guardrailVersion="1",
+        skip_unscannable_attachments=True,
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(record)),
+    )
+    await guardrail.async_scan_request_attachments(data=data, call_type="allm_passthrough_route")
+    result = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+
+    assert scanned == ["catalog\nWeather\nCalm", question]
+    assert result["data"] == original
+
+
+class _InspectApplyInput(BedrockGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        self.scanned_text = "\n".join(inputs["texts"])
+        return inputs
+
+
+class _InspectBedrockMessages(BedrockGuardrail):
+    async def make_bedrock_api_request(self, source, messages=None, **kwargs):
+        self.scanned_text = json.dumps(messages)
+        return {"action": "NONE"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guardrail_type", [_InspectApplyInput, _InspectBedrockMessages])
+@pytest.mark.parametrize("action", ["invoke", "invoke-with-response-stream"])
+async def test_custom_bedrock_guardrail_receives_search_result_text(guardrail_type, action: str) -> None:
+    guardrail = guardrail_type(guardrail_name="weather", guardrailIdentifier="test", guardrailVersion="1")
+    content = [
+        {"type": "text", "text": "Summarize the forecast"},
+        {
+            "type": "search_result",
+            "title": "Forecast",
+            "source": "local",
+            "content": [{"type": "text", "text": "Weather bulletin"}],
+        },
+    ]
+    body = {"anthropic_version": "bedrock-2023-05-31", "messages": [{"role": "user", "content": content}]}
+    data = {"endpoint": f"model/claude/{action}", "custom_llm_provider": "bedrock", "data": body}
+    result = await BedrockPassthroughGuardrailHandler().process_input_messages(data, guardrail)
+    assert result == data
+    assert "Weather bulletin" in guardrail.scanned_text

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import shlex
 import threading
 import time
 from collections.abc import Iterator, Mapping
@@ -336,6 +337,38 @@ async def test_strip_base64_keeps_non_file_content(monkeypatch: pytest.MonkeyPat
     stripped: Final = await _stripped(monkeypatch, bucket, payload)
 
     assert stripped["messages"][0]["content"] == payload["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_strip_base64_preserves_responses_api_text_parts(
+    monkeypatch: pytest.MonkeyPatch, bucket: ScriptedBucket
+) -> None:
+    payload: Final = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Summarize the attached contract"},
+                    {
+                        "type": "input_file",
+                        "file_data": "data:application/pdf;base64,JVBERi0xLjQK",
+                        "filename": "c.pdf",
+                    },
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Here is the summary."}],
+            },
+        ]
+    }
+
+    stripped: Final = await _stripped(monkeypatch, bucket, payload)
+
+    assert stripped["messages"] == [
+        {"role": "user", "content": [{"type": "input_text", "text": "Summarize the attached contract"}]},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "Here is the summary."}]},
+    ]
 
 
 @pytest.mark.asyncio
@@ -2584,7 +2617,9 @@ def rotating_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
         )
     )
     profile: Final = f"rotating-{uuid.uuid4().hex}"
-    (tmp_path / "config").write_text(f"[profile {profile}]\ncredential_process = {sys.executable} {script}\n")
+    (tmp_path / "config").write_text(
+        f"[profile {profile}]\ncredential_process = {shlex.quote(sys.executable)} {shlex.quote(str(script))}\n"
+    )
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     return profile
 

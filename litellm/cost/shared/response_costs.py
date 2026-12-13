@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Final
 
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
-from litellm.cost.shared.utils import get_token_type_cost_breakdown
+from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_ms_since_logging_start
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.types.utils import ModelInfo, Usage
@@ -39,12 +39,18 @@ def response_time_ms_for_cost(
     return litellm_logging_obj.get_response_ms()
 
 
-def model_is_none_error(completion_response_text: str, litellm_logging_obj: LitellmLoggingObject | None) -> ValueError:
+def _response_text(completion_response: object) -> str:
+    if isinstance(completion_response, (bytes, bytearray)):
+        return f"<{len(completion_response)} bytes>"
+    return str(completion_response)
+
+
+def model_is_none_error(completion_response: object, litellm_logging_obj: LitellmLoggingObject | None) -> ValueError:
     message: Final = "Model is None and does not exist in passed completion_response."
     model_call_details: Final = {} if litellm_logging_obj is None else litellm_logging_obj.model_call_details
     if should_redact_message_logging(model_call_details) or model_call_details.get("query_image") is not None:
         return ValueError(message)
-    return ValueError(f"{message} Passed completion_response={completion_response_text}, model=None")
+    return ValueError(f"{message} Passed completion_response={_response_text(completion_response)}, model=None")
 
 
 def breakdown_total(litellm_logging_obj: LitellmLoggingObject | None) -> float | None:
