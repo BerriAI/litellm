@@ -149,6 +149,12 @@ _UPDATE: Final = re.compile(r'\bUPDATE\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\
 _INSERT: Final = re.compile(r'\bINSERT\s+INTO\s+(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
 
 _TRUNCATE: Final = re.compile(r'\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
+_TRUNCATE_LIST: Final = re.compile(
+    r"\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?(?P<tables>.*?)"
+    r"(?:\s+(?:RESTART|CONTINUE)\s+IDENTITY)?(?:\s+(?:CASCADE|RESTRICT))?\s*;?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_SCHEMA_PREFIX: Final = re.compile(r'"?\w+"?\.')
 _DELETE: Final = re.compile(r'\bDELETE\s+FROM\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
 _DROP_VIEW: Final = re.compile(r"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\b", re.IGNORECASE)
 _DROP_TYPE: Final = re.compile(r"\bDROP\s+TYPE\s+(?:IF\s+EXISTS\s+)?(?P<types>.*)", re.IGNORECASE)
@@ -669,6 +675,8 @@ class _Site:
 def _rule_new_table(site: _Site) -> Finding | None:
     if _CREATE_TABLE.search(site.statement) is not None:
         return site.rate(INFO, "New table. The previous version does not read or write it.")
+    if _TRUNCATE.search(site.statement) is not None:
+        return None
     if site.table and site.table in site.context.fresh_tables:
         return site.rate(INFO, "Table is created by this same upgrade, so no old pod reads or writes it yet.")
     return None
@@ -866,7 +874,11 @@ def _rule_other_objects(site: _Site) -> Finding | None:
 
 
 def _rule_delete(site: _Site) -> Finding | None:
-    if _TRUNCATE.search(site.statement) is not None:
+    truncated: Final = _TRUNCATE_LIST.search(site.statement)
+    if truncated is not None:
+        targets: Final = frozenset(_identifiers(_SCHEMA_PREFIX.sub("", truncated.group("tables"))))
+        if targets <= site.context.fresh_tables:
+            return site.rate(INFO, "Empties tables created by this same upgrade, so no old pod reads or writes them.")
         return site.rate(
             LOCK,
             "Empties the table under an exclusive lock, so reads and writes wait, and rows the previous version "

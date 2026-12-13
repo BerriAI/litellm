@@ -1105,3 +1105,12 @@ def test_base_older_than_the_migrations_directory_still_owns_its_schema_tables(t
 
     by_statement = {finding.statement: finding.severity for finding in report.findings}
     assert by_statement['ALTER TABLE "LiteLLM_VerificationToken" DROP COLUMN "key_name"'] == impact.BREAKING
+
+
+def test_truncate_is_rated_by_every_table_it_names() -> None:
+    fresh = frozenset({"Fresh", "AlsoFresh"})
+    mixed = _classify(
+        'TRUNCATE "Fresh", "public"."LiteLLM_VerificationToken" CASCADE', fresh=fresh, schema=_base_schema()
+    )
+    only_fresh = _classify('TRUNCATE TABLE "Fresh", "AlsoFresh" RESTART IDENTITY', fresh=fresh, schema=_base_schema())
+    assert (mixed.severity, only_fresh.severity) == (impact.LOCK, impact.INFO)
