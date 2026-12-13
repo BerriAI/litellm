@@ -206,6 +206,7 @@ async def test_azure_ai_mixed_image_and_text_embeds_each_on_its_own_route(
     text_route: Final = respx.post("https://my-foundry.services.ai.azure.com/models/embeddings").mock(
         return_value=httpx.Response(
             200,
+            headers={"num_tokens": "16"},
             json={
                 "object": "list",
                 "data": [{"object": "embedding", "embedding": [0.3, 0.4], "index": 0}],

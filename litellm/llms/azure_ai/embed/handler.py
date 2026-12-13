@@ -109,13 +109,15 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 _at_index(next(image_items) if idx in image_embeddings_idx else next(text_items), idx)
                 for idx in range(len(input))
             ]
-            model_response.usage = _summed_usage(model_response.usage, image_usage)
-        else:
-            single_route_data: Final = (
-                image_embedding_responses if image_embedding_responses is not None else text_embedding_responses
-            )
-            if single_route_data is not None:
-                model_response.data = single_route_data
+            combined: Final = AzureAICohereConfig().transform_response(response=model_response)
+            combined.usage = _summed_usage(combined.usage, image_usage)
+            return combined
+
+        single_route_data: Final = (
+            image_embedding_responses if image_embedding_responses is not None else text_embedding_responses
+        )
+        if single_route_data is not None:
+            model_response.data = single_route_data
 
         response: Final = AzureAICohereConfig().transform_response(response=model_response)
 
