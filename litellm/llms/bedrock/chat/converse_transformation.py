@@ -1178,11 +1178,10 @@ class AmazonConverseConfig(BaseConfig):
     def _supports_sampling_params(cls, model: str) -> bool:
         from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
-        routed_model: Final = model.removeprefix("converse_like/")
-        base_model: Final = BedrockModelInfo.get_base_model(routed_model)
+        base_model: Final = BedrockModelInfo.get_base_model(model)
         if base_model.startswith("anthropic"):
             return True
-        candidates: Final = (model, routed_model, *(f"{prefix}{base_model}" for prefix in ("global.", "us.", "eu.")))
+        candidates: Final = (model, *(f"{prefix}{base_model}" for prefix in ("global.", "us.", "eu.")))
         for candidate in candidates:
             if (
                 flag := AnthropicModelInfo._get_model_capability(  # pyright: ignore[reportPrivateUsage]  # Shared API
@@ -1190,7 +1189,8 @@ class AmazonConverseConfig(BaseConfig):
                 )
             ) is not None:
                 return flag
-        return True
+        routed_model: Final = model.removeprefix("converse_like/")
+        return routed_model == model or cls._supports_sampling_params(routed_model)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         from litellm.utils import supports_function_calling

@@ -9750,13 +9750,15 @@ def test_converse_sampling_params_raise_without_drop_params(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("row_key", ["converse_like/sampling-free-test-model", "bedrock/converse_like/sampling-free-test-model"])
+@pytest.mark.parametrize("row_prefix", ["", "bedrock/"])
+@pytest.mark.parametrize("model_id", ["sampling-free-test-model", "us.anthropic.claude-haiku-4-5-20251001-v1:0"])
 def test_converse_like_honors_a_sampling_row_registered_under_the_prefixed_name(
-    monkeypatch: pytest.MonkeyPatch, row_key: str
+    monkeypatch: pytest.MonkeyPatch, row_prefix: str, model_id: str
 ) -> None:
+    model: Final = f"converse_like/{model_id}"
     monkeypatch.setitem(
         litellm.model_cost,
-        row_key,
+        f"{row_prefix}{model}",
         {
             "litellm_provider": "bedrock_converse",
             "mode": "chat",
@@ -9765,7 +9767,7 @@ def test_converse_like_honors_a_sampling_row_registered_under_the_prefixed_name(
     )
 
     dropped: Final = litellm.utils.get_optional_params(
-        model="converse_like/sampling-free-test-model",
+        model=model,
         custom_llm_provider="bedrock",
         temperature=0.2,
         top_p=0.9,
