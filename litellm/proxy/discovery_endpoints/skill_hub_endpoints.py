@@ -577,6 +577,17 @@ async def refresh_skill(
     return await _mutate(request, publication, existing, _require_store(uploads), submissions, caller)
 
 
+RESTORED_OVER_DIGEST_KEY: Final = "_litellm_restored_over_digest"
+
+
+def published_skill_digest(manifest: Mapping[str, object]) -> str | None:
+    match manifest.get("agent_skill"):
+        case {"digest": str() as digest}:
+            return digest
+        case _:
+            return None
+
+
 @dataclass(frozen=True, slots=True)
 class SourceRefresh:
     archive: SkillArchive
@@ -628,8 +639,12 @@ async def prepare_source_refresh(
     version: str | None,
     created_by: str | None,
 ) -> PluginPublication:
-    return await _prepare_agent_skill_replacement(
+    publication: Final = await _prepare_agent_skill_replacement(
         archive_url, refresh.archive, refresh.declared, existing, version, created_by, refresh.source
+    )
+    return replace(
+        publication,
+        manifest={key: value for key, value in publication.manifest.items() if key != RESTORED_OVER_DIGEST_KEY},
     )
 
 
@@ -1113,12 +1128,14 @@ async def restore_skill_version(
         raise HTTPException(409, "This version has no verified retained archive to restore")
     digest: Final = hashlib.sha256(content).hexdigest()
     review: Final = read_plugin_review(version.manifest)
+    replaced_digest: Final = published_skill_digest(MANIFEST_FIELDS.validate_json(metadata.manifest_json or "{}"))
     publication: Final = PluginPublication(
         name=name,
         version=body.version,
         description=version.description,
         manifest={
-            **version.manifest,
+            **{key: value for key, value in version.manifest.items() if key != RESTORED_OVER_DIGEST_KEY},
+            **({RESTORED_OVER_DIGEST_KEY: replaced_digest} if replaced_digest is not None else {}),
             "source": {
                 "source": "archive",
                 "url": plugin_archive_url(request, name, digest),

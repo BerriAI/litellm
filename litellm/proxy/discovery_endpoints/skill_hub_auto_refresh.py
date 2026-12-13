@@ -13,7 +13,6 @@ from litellm.models.plugin_upload import (
     PluginPublicationError,
     PluginSnapshot,
     PluginUploadStore,
-    PluginVersion,
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -43,7 +42,6 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 AUTO_REFRESH_PUBLISHER: Final = "skill-hub-auto-refresh"
-_RESTORE_HISTORY_LIMIT: Final = 100
 
 router: Final = APIRouter(prefix="/skill-hub/refresh-schedule", tags=["Skills Hub"])
 
@@ -65,28 +63,10 @@ def _stored_archive_url(existing: PluginSnapshot) -> Callable[[str, str], str] |
             return None
 
 
-def _published_digest(version: PluginVersion) -> str | None:
-    match version.manifest.get("agent_skill"):
-        case {"digest": str() as digest}:
-            return digest
-        case _:
-            return None
-
-
-async def _an_admin_restored_past(source_digest: str, name: str, store: PluginUploadStore) -> bool:
-    """True while the source still holds the content an admin moved the skill off by restoring an earlier
-    version, so a scheduled run does not undo that restore"""
-    metadata: Final = await store.get_metadata(name)
-    history: Final = await store.versions(metadata, _RESTORE_HISTORY_LIMIT, 0) if metadata is not None else ()
-    if len(history) < 3 or history[0].published_by == AUTO_REFRESH_PUBLISHER:
-        return False
-    current, replaced, *earlier = (_published_digest(version) for version in history)
-    return replaced == source_digest and current in earlier
-
-
 async def _refresh_skill(name: str, store: PluginUploadStore, client: httpx.AsyncClient) -> _Outcome | str:
     """Returns the outcome, or the reason the skill could not be refreshed"""
     from litellm.proxy.discovery_endpoints.skill_hub_endpoints import (  # noqa: PLC0415  # lazy: keeps the Skills Hub routes out of proxy startup
+        RESTORED_OVER_DIGEST_KEY,
         SourceRefresh,
         fetch_source_refresh,
         prepare_source_refresh,
@@ -111,7 +91,7 @@ async def _refresh_skill(name: str, store: PluginUploadStore, client: httpx.Asyn
         return fetched.message
     if not fetched.changed:
         return _Outcome.UNCHANGED
-    if await _an_admin_restored_past(fetched.archive.digest, name, store):
+    if existing.manifest.get(RESTORED_OVER_DIGEST_KEY) == fetched.archive.digest:
         return "an admin restored an earlier version and the source has not changed since, so refresh it by hand to follow the source again"
     try:
         publication: Final = await prepare_source_refresh(archive_url, fetched, existing, None, AUTO_REFRESH_PUBLISHER)

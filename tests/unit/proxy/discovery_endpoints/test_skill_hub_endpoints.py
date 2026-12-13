@@ -2581,43 +2581,59 @@ async def test_scheduled_refresh_does_not_publish_changes_to_a_skill_approved_fr
     hub.plugins.update.assert_not_awaited()
 
 
+def _published_update(hub: HubClient, updated_at: datetime) -> prisma_models.LiteLLM_ClaudeCodePluginTable:
+    published: Final = hub.plugins.find_unique.return_value.model_copy(
+        update={**hub.plugins.update.await_args.kwargs["data"], "updated_at": updated_at}
+    )
+    hub.plugins.find_unique.return_value = published
+    hub.plugins.find_many.return_value = [published]
+    return published
+
+
 @pytest.mark.asyncio
 async def test_scheduled_refresh_does_not_undo_a_restore_until_the_source_changes_again(
     scheduled_hub: HubClient,
 ) -> None:
-    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
-        AUTO_REFRESH_PUBLISHER,
-        run_scheduled_skill_refresh,
-    )
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import run_scheduled_skill_refresh
 
     hub: Final = scheduled_hub
     prisma: Final = proxy_server.prisma_client
-    imported: Final = hub.plugins.find_unique.return_value
-    first_manifest: Final = json.loads(imported.manifest_json)
-    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    history: Final = hub.database.litellm_claudecodepluginversion
+    first: Final = prisma_models.LiteLLM_ClaudeCodePluginVersion.model_validate(
+        {"id": "first", **history.create.await_args.kwargs["data"]}
+    )
+    second_source: Final = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    hub.upstream.return_value = second_source
     await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
     assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
-    second_manifest: Final = json.loads(hub.plugins.update.await_args.kwargs["data"]["manifest_json"])
+    _published_update(hub, datetime(2026, 1, 2))
 
-    def version(version_id: str, manifest: dict[str, object], published_by: str) -> dict[str, object]:
-        return {
-            "id": version_id,
-            "version": version_id,
-            "description": None,
-            "manifest": manifest,
-            "published_at": REFRESH_NOW,
-            "published_by": published_by,
+    history.find_first.return_value = first
+    hub.database.query_raw.return_value = [
+        {
+            "id": first.id,
+            "version": first.version,
+            "description": first.description,
+            "manifest": json.loads(first.manifest_json),
+            "published_at": first.published_at,
+            "published_by": first.published_by,
             "archive_available": True,
         }
-
-    hub.database.query_raw.return_value = [
-        version("1.0.2", first_manifest, "proxy-admin"),
-        version("1.0.1", second_manifest, AUTO_REFRESH_PUBLISHER),
-        version("1.0.0", first_manifest, "proxy-admin"),
     ]
-    restored: Final = imported.model_copy(update={"version": "1.0.2"})
-    hub.plugins.find_unique.return_value = restored
-    hub.plugins.find_many.return_value = [restored]
+    restored: Final = await hub.client.post(
+        f"{HUB}/{NAME}/versions/first/restore", headers=_headers(MASTER_KEY), json=_restore_body()
+    )
+    assert restored.status_code == 200, restored.text
+    assert _published_update(hub, datetime(2026, 1, 3)).description == "First description."
+    edited: Final = await hub.client.put(
+        f"{HUB}/{NAME}",
+        headers=_headers(MASTER_KEY),
+        json={"description": "Edited after the restore", "expected_updated_at": "2026-01-03T00:00:00"},
+    )
+    assert edited.status_code == 200, edited.text
+    _published_update(hub, datetime(2026, 1, 5))
+    updates_after_restore: Final = hub.plugins.update.await_count
+
     await _make_refresh_overdue(hub)
     assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(
         skipped=(
@@ -2627,58 +2643,16 @@ async def test_scheduled_refresh_does_not_undo_a_restore_until_the_source_change
             ),
         )
     )
-    assert hub.plugins.update.await_count == 1
+    assert hub.plugins.update.await_count == updates_after_restore
 
     hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Third"), "repository/"))
     await _make_refresh_overdue(hub)
     assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
-    assert hub.plugins.update.await_args.kwargs["data"]["description"] == "Third description."
+    _published_update(hub, datetime(2026, 1, 6))
 
-
-@pytest.mark.asyncio
-async def test_scheduled_refresh_follows_a_source_that_reverts_to_earlier_content(scheduled_hub: HubClient) -> None:
-    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
-        run_scheduled_skill_refresh,
-    )
-
-    hub: Final = scheduled_hub
-    prisma: Final = proxy_server.prisma_client
-    imported: Final = hub.plugins.find_unique.return_value
-    first_manifest: Final = json.loads(imported.manifest_json)
-    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
-    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
-    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
-    second: Final = hub.plugins.update.await_args.kwargs["data"]
-    refreshed: Final = imported.model_copy(
-        update={"manifest_json": second["manifest_json"], "version": second["version"]}
-    )
-    hub.plugins.find_unique.return_value = refreshed
-    hub.plugins.find_many.return_value = [refreshed]
-    hub.database.query_raw.return_value = [
-        {
-            "id": version_id,
-            "version": version_id,
-            "description": None,
-            "manifest": manifest,
-            "published_at": REFRESH_NOW,
-            "published_by": published_by,
-            "archive_available": True,
-        }
-        for version_id, manifest, published_by in (
-            ("1.0.2", json.loads(second["manifest_json"]), "proxy-admin"),
-            ("1.0.1", first_manifest, "proxy-admin"),
-            (
-                "1.0.0",
-                first_manifest | {"agent_skill": first_manifest["agent_skill"] | {"digest": "sha256:older"}},
-                "proxy-admin",
-            ),
-        )
-    ]
-
-    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("First"), "repository/"))
+    hub.upstream.return_value = second_source
     await _make_refresh_overdue(hub)
     assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
-    assert hub.plugins.update.await_args.kwargs["data"]["description"] == "First description."
 
 
 @pytest.mark.asyncio
