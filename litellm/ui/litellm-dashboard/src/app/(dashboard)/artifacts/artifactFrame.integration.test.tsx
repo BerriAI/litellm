@@ -101,7 +101,10 @@ describe("artifactFrameDocument", () => {
       ),
       "text/html",
     );
-    const inner = new DOMParser().parseFromString(outer.querySelector("iframe")?.getAttribute("srcdoc") ?? "", "text/html");
+    const inner = new DOMParser().parseFromString(
+      outer.querySelector("iframe")?.getAttribute("srcdoc") ?? "",
+      "text/html",
+    );
     const script = inner.querySelector("script")?.textContent ?? "";
     new Function("document", "parent", script)(inner, { parent: { postMessage: () => undefined } });
 
