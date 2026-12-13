@@ -177,8 +177,8 @@ def _resolve_secret_manager_request(
     *,
     skip_unlisted_kms: bool = False,
 ) -> tuple[object, str, KeyManagementSettings | None] | None:
-    key_management_system: Final = litellm._key_management_system
-    key_management_settings: Final = litellm._key_management_settings
+    key_management_system: Final = configured_key_management_system()
+    key_management_settings: Final = _configured_key_management_settings()
     client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
     configured_manager: Final = (key_management_system or KeyManagementSystem.LOCAL).value
     key_manager: Final = resolve_secret_manager_type(client, configured_manager)
