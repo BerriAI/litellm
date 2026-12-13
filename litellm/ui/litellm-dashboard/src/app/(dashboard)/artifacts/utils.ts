@@ -100,18 +100,19 @@ const withFrameLinks = (html: string, allowExternalLinks: boolean) => {
   return html.replace(
     /^(\s*<!doctype\s+html\s*>)?/i,
     `$&<script>
-  document.addEventListener("click", event => {
+(() => {
+  const decode = value => { try { return decodeURIComponent(value); } catch { return value; } };
+  window.addEventListener("click", event => {
     if (event.defaultPrevented) return;
     const href = event.target.closest?.("a[href]")?.getAttribute("href")?.trim();
     if (!href || !href.startsWith("#")) return;
     event.preventDefault();
-    const raw = href.slice(1);
-    let id = raw;
-    try { id = decodeURIComponent(raw); } catch {}
+    const id = decode(href.slice(1));
     const target = id ? document.getElementById(id) || document.getElementsByName(id)[0] : null;
     if (target) target.scrollIntoView();
     else if (!id || id.toLowerCase() === "top") window.scrollTo(0, 0);
   });${externalLinkListener}
+})();
 </script>`,
   );
 };

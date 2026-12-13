@@ -122,6 +122,7 @@ describe("artifactFrameDocument", () => {
     const sectionScroll = vi.fn();
     const encodedScroll = vi.fn();
     const namedScroll = vi.fn();
+    const documentTabHandler = vi.fn();
 
     const section = inner.getElementById("section");
     const encoded = inner.getElementById("my section");
@@ -130,16 +131,29 @@ describe("artifactFrameDocument", () => {
     if (encoded) encoded.scrollIntoView = encodedScroll;
     if (named) named.scrollIntoView = namedScroll;
 
-    inner.getElementById("jump-custom")?.addEventListener("click", (event) => {
-      event.preventDefault();
-    });
+    const windowClickListeners: EventListener[] = [];
+    const fakeWindow = {
+      scrollTo,
+      addEventListener: (type: string, listener: EventListener) => {
+        if (type === "click") windowClickListeners.push(listener);
+      },
+    };
 
     const script = inner.querySelector("script")?.textContent ?? "";
-    new Function("document", "window", "parent", script)(inner, { scrollTo }, { parent: { postMessage } });
+    new Function("document", "window", "parent", script)(inner, fakeWindow, { parent: { postMessage } });
+
+    inner.addEventListener("click", (event) => {
+      if (event.defaultPrevented) return;
+      if ((event.target as Element | null)?.id === "jump-custom") {
+        event.preventDefault();
+        documentTabHandler();
+      }
+    });
 
     const click = (id: string) => {
       const event = new MouseEvent("click", { bubbles: true, cancelable: true });
       inner.getElementById(id)?.dispatchEvent(event);
+      for (const listener of windowClickListeners) listener(event);
       return event.defaultPrevented;
     };
 
@@ -158,6 +172,7 @@ describe("artifactFrameDocument", () => {
     expect(click("jump-missing")).toBe(true);
 
     expect(click("jump-custom")).toBe(true);
+    expect(documentTabHandler).toHaveBeenCalledTimes(1);
     expect(sectionScroll).toHaveBeenCalledTimes(1);
 
     expect(click("js")).toBe(false);
