@@ -1,4 +1,5 @@
 import json
+import socket
 import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -71,6 +72,15 @@ from litellm.types.guardrails import (
     LitellmParams,
 )
 from litellm.types.utils import GenericGuardrailAPIInputs
+
+
+@pytest.fixture(autouse=True)
+def _hostnames_resolve_to_a_public_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    def getaddrinfo(host: str, port: int, *args: object, **kwargs: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr("litellm.litellm_core_utils.url_utils.socket.getaddrinfo", getaddrinfo)
+
 
 # Mock data for testing
 MOCK_DB_GUARDRAIL = {
