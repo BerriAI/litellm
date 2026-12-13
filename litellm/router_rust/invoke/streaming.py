@@ -2523,19 +2523,21 @@ def _open_responses_stream(
     source: BaseResponsesAPIStreamingIterator,
     deadline: float | None,
     expired: Callable[[], MidStreamFallbackError],
-) -> BaseResponsesAPIStreamingIterator:
-    requested: Final = bool(attempt.request.get("stream"))
+) -> object:
     hold_slot: Final = attempt.slot is not None and not is_cached_stream_response(source)
-    if not requested and not (hold_slot and isinstance(source, _OwnsAsyncStreamCleanup)):
-        return source
-    opened: Final = wrap_responses_stream(attempt, source, deadline, expired) if requested else source
+    if not attempt.request.get("stream"):
+        if not hold_slot:
+            return source
+        attempt.hold_stream_slot(source)
+        return _hold_async_stream_lease(attempt, source)
+    wrapper: Final = wrap_responses_stream(attempt, source, deadline, expired)
     if hold_slot:
         attempt.hold_stream_slot(source)
     if isinstance(source, _OwnsAsyncStreamCleanup):
         _transfer_async_pod_lease(attempt, source.async_stream_cleanup)
     else:
         attempt.hold_pod_lease()
-    return opened
+    return wrapper
 
 
 def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it ports
