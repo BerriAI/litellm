@@ -1178,10 +1178,11 @@ class AmazonConverseConfig(BaseConfig):
     def _supports_sampling_params(cls, model: str) -> bool:
         from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
-        base_model: Final = BedrockModelInfo.get_base_model(model)
+        routed_model: Final = model.removeprefix("converse_like/")
+        base_model: Final = BedrockModelInfo.get_base_model(routed_model)
         if base_model.startswith("anthropic"):
             return True
-        candidates: Final = (model, *(f"{prefix}{base_model}" for prefix in ("global.", "us.", "eu.")))
+        candidates: Final = (routed_model, *(f"{prefix}{base_model}" for prefix in ("global.", "us.", "eu.")))
         for candidate in candidates:
             if (
                 flag := AnthropicModelInfo._get_model_capability(  # pyright: ignore[reportPrivateUsage]  # Shared API
