@@ -16,7 +16,7 @@ def stream_drops_rewrites(
     that resolver so the two cannot disagree, and a route it cannot resolve drops the rewrite the same way
     the resolver does.
     """
-    if request_data is None or not _is_streamed(request_data):
+    if request_data is None or not is_streamed(request_data):
         return False
     if streaming_transform_mode != "incremental_diff":
         return True
@@ -33,7 +33,7 @@ def stream_drops_rewrites(
     return not (isinstance(handler, type) and issubclass(handler, OpenAIChatCompletionsHandler))
 
 
-def _is_streamed(request_data: Mapping[str, object]) -> bool:
+def is_streamed(request_data: Mapping[str, object]) -> bool:
     if request_data.get("stream") is True:
         return True
     proxy_request: Final = _as_object(request_data.get("proxy_server_request"))

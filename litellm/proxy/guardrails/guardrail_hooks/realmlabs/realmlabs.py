@@ -16,7 +16,7 @@ from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guar
     HEADER_PRESENT_PLACEHOLDER,
     GenericGuardrailAPI,
 )
-from litellm.proxy.guardrails.stream_rewrites import stream_drops_rewrites
+from litellm.proxy.guardrails.stream_rewrites import is_streamed, stream_drops_rewrites
 from litellm.types.guardrails import Mode
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPIRequest
@@ -39,6 +39,30 @@ class _RealmGuardVerdict(BaseModel):
 
 
 _CHECKED_TEXTS: Final = TypeAdapter(tuple[str, ...])
+
+
+class _CheckedFunction(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    name: str | None = None
+    arguments: str | None = None
+
+
+class _CheckedToolCall(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    function: _CheckedFunction | None = None
+
+
+_CHECKED_TOOL_CALLS: Final = TypeAdapter(tuple[_CheckedToolCall, ...])
+
+
+def _rewrote_tool_calls(inputs: GenericGuardrailAPIInputs, checked: GenericGuardrailAPIInputs) -> bool:
+    returned: Final = checked.get("tool_calls")
+    if returned is None:
+        return False
+    sent: Final = inputs.get("tool_calls") or ()
+    return _CHECKED_TOOL_CALLS.validate_python(returned) != _CHECKED_TOOL_CALLS.validate_python(sent)
 
 
 def _known_app_runs_a_policy(payload: Mapping[str, object]) -> bool:
@@ -66,6 +90,8 @@ def _names_an_app(guardrail_request: GenericGuardrailAPIRequest) -> bool:
 
 class RealmLabsGuardrail(GenericGuardrailAPI):
     """Realm Labs guardrail via the LiteLLM Generic Guardrail API contract."""
+
+    streaming_hold_tool_calls: Final = True
 
     def __init__(
         self,
@@ -116,11 +142,7 @@ class RealmLabsGuardrail(GenericGuardrailAPI):
         checked: Final = await super().apply_guardrail(
             inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
         )
-        if (
-            input_type == "request"
-            or checked.get("texts") == inputs.get("texts")
-            or not stream_drops_rewrites(request_data, self.streaming_transform_mode)
-        ):
+        if input_type == "request" or not self._stream_drops_rewrite(inputs, checked, request_data):
             return checked
         raise GuardrailRaisedException(
             guardrail_name=self.guardrail_name,
@@ -131,6 +153,18 @@ class RealmLabsGuardrail(GenericGuardrailAPI):
             should_wrap_with_default_message=False,
             blocked_content=True,
         )
+
+    def _stream_drops_rewrite(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        checked: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+    ) -> bool:
+        if checked.get("texts") != inputs.get("texts") and stream_drops_rewrites(
+            request_data, self.streaming_transform_mode
+        ):
+            return True
+        return is_streamed(request_data) and _rewrote_tool_calls(inputs, checked)
 
     def get_guardrail_dynamic_request_body_params(
         self,

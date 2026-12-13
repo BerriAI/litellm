@@ -17,14 +17,15 @@ class RealmLabsGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
             "How Realm Labs redactions reach a streamed reply. incremental_diff (default when unset) withholds the raw "
             "chunks and streams the redacted text instead, on /v1/chat/completions only. A streamed reply Realm Labs "
             "redacts on any other route, or under block_only, is blocked, since that stream cannot carry the "
-            "redacted text."
+            "redacted text. A streamed tool call is held until Realm Labs checks it, and blocked if Realm Labs "
+            "redacts its arguments."
         ),
     )
     streaming_buffer_until_moderated: bool | None = Field(
         default=None,
         description=(
-            "When True (default when unset), withhold streamed chunks until the Realm Labs check passes on routes "
-            "that cannot carry redacted text, so a reply that gets blocked shows the client nothing."
+            "When True (default when unset), withhold the streamed reply until Realm Labs has checked all of it, so "
+            "a reply that gets blocked shows the client nothing and the first token waits for the whole answer."
         ),
     )
     streaming_end_of_stream_only: bool | None = Field(

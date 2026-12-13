@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import reduce
 from http import HTTPStatus
+from itertools import chain
 from typing import Final
 
 import httpx
@@ -76,6 +77,10 @@ def _rewritten(text: str) -> str:
     return reduce(lambda rewritten, rule: rewritten.replace(*rule), SERVICE_REWRITES.items(), text)
 
 
+def _with_rewritten_arguments(call: Mapping[str, Mapping[str, str]]) -> Mapping[str, object]:
+    return {**call, "function": {**call["function"], "arguments": _rewritten(call["function"]["arguments"])}}
+
+
 class _RealmLabsService:
     """Stands in for the service behind ``api_base``: records every check and answers it by one fixed policy."""
 
@@ -86,11 +91,12 @@ class _RealmLabsService:
         check: Final = json.loads(request.content)
         self.checks = (*self.checks, check)
         texts: Final[list[str]] = check["texts"] or []
+        tool_calls: Final[list[dict[str, dict[str, str]]]] = check.get("tool_calls") or []
         if _app_named(check) != APP_ID or (check["input_type"] == "request" and not any(texts)):
             return httpx.Response(
                 HTTPStatus.OK, json={"action": "NONE", "enforcement_time_per_policy": [], "texts": texts}
             )
-        checked: Final = " ".join(texts)
+        checked: Final = " ".join([*texts, *(call["function"]["arguments"] for call in tool_calls)])
         blocked_reason: Final = next((reason for word, reason in SERVICE_BLOCKS.items() if word in checked), None)
         if blocked_reason is not None:
             return httpx.Response(
@@ -101,6 +107,7 @@ class _RealmLabsService:
             "action": "NONE" if _rewritten(checked) == checked else "GUARDRAIL_INTERVENED",
             "texts": [_rewritten(text) for text in texts],
             "enforcement_time_per_policy": APP_POLICIES,
+            **({"tool_calls": [_with_rewritten_arguments(call) for call in tool_calls]} if tool_calls else {}),
         }
         return httpx.Response(HTTPStatus.OK, json=answer)
 
@@ -471,6 +478,31 @@ async def test_reply_reaches_the_client_with_the_text_the_service_answered() -> 
     assert choice.message.content == "The receipt was sent to [email]."
 
 
+@pytest.mark.usefixtures("service")
+async def test_reply_with_a_tool_call_reaches_the_client_with_the_arguments_the_service_redacted() -> None:
+    tool_call_reply: Final = _chat_reply(
+        Message(
+            role="assistant",
+            content=None,
+            tool_calls=[
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "send", "arguments": '{"to": "alex@example.com"}'},
+                }
+            ],
+        ),
+        finish_reason="tool_calls",
+    )
+
+    replied: Final = await CHAT.post_call(CHAT.request("Send it on."), tool_call_reply)
+
+    assert isinstance(replied, ModelResponse)
+    choice: Final = replied.choices[0]
+    assert isinstance(choice, Choices)
+    assert [call.function.arguments for call in choice.message.tool_calls or ()] == ['{"to": "[email]"}']
+
+
 async def test_streamed_request_reaches_the_model_with_the_prompt_the_service_redacted() -> None:
     _customer_guardrail(_RealmLabsService().respond, CUSTOMER_CONFIG + "  streaming_transform_mode: block_only\n")
 
@@ -614,3 +646,74 @@ async def test_streamed_reply_the_service_leaves_alone_reaches_the_client_on_a_r
 
     assert '"text": "The receipt is "' in "".join(streamed)
     assert '"text": "in your inbox."' in "".join(streamed)
+
+
+async def _streamed_tool_call(*arguments: str) -> AsyncIterator[ModelResponseStream]:
+    yield ModelResponseStream(
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(
+                    role="assistant",
+                    tool_calls=[
+                        {"index": 0, "id": "call_1", "type": "function", "function": {"name": "send", "arguments": ""}}
+                    ],
+                ),
+                finish_reason=None,
+            )
+        ]
+    )
+    for part in arguments:
+        yield ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(tool_calls=[{"index": 0, "function": {"arguments": part}}]),
+                    finish_reason=None,
+                )
+            ]
+        )
+    yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")])
+
+
+@pytest.mark.parametrize(
+    ("arguments", "refusal"),
+    [
+        pytest.param(('{"to": "alex@', 'example.com"}'), "cannot carry the redacted text", id="redacted"),
+        pytest.param(('{"count": "seven', 'teen"}'), "Blocked by policy: forbidden number", id="blocked"),
+    ],
+)
+@pytest.mark.usefixtures("service")
+async def test_streamed_tool_call_the_service_acts_on_never_reaches_the_client(
+    arguments: tuple[str, ...], refusal: str
+) -> None:
+    released: Final[list[str]] = []  # mutable-ok: what the client received before the stream was refused
+
+    with pytest.raises(GuardrailRaisedException, match=refusal):
+        await _released_before_refusal(
+            ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+                response=_streamed_tool_call(*arguments),
+                user_api_key_dict=CHAT.caller(),
+                request_data={**CHAT.request("Send it on."), "stream": True},
+            ),
+            released,
+        )
+
+    assert released == []
+
+
+@pytest.mark.usefixtures("service")
+async def test_streamed_tool_call_the_service_leaves_alone_reaches_the_client() -> None:
+    streamed: Final = [
+        chunk
+        async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=_streamed_tool_call('{"to": "the ', 'front desk"}'),
+            user_api_key_dict=CHAT.caller(),
+            request_data={**CHAT.request("Send it on."), "stream": True},
+        )
+    ]
+
+    chunks: Final = TypeAdapter(list[ModelResponseStream]).validate_python(streamed)
+    calls: Final = chain.from_iterable(chunk.choices[0].delta.tool_calls or () for chunk in chunks)
+    arguments: Final = "".join(call.function.arguments or "" for call in calls)
+    assert arguments == '{"to": "the front desk"}'
