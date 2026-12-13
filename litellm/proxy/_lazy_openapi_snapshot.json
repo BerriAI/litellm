@@ -64169,6 +64169,25 @@
           "title": "SkillHubSyncFailure",
           "type": "object"
         },
+        "SkillHubSyncRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "ref": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional Git branch, tag, or commit override for this manual sync.",
+              "title": "Ref"
+            }
+          },
+          "title": "SkillHubSyncRequest",
+          "type": "object"
+        },
         "SkillHubSyncResult": {
           "properties": {
             "added": {
@@ -66907,6 +66926,23 @@
         "post": {
           "description": "Immediately pull skills from the configured Git repository and publish new or changed versions.",
           "operationId": "trigger_skill_hub_sync_skill_hub_sync_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/SkillHubSyncRequest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Body"
+                }
+              }
+            }
+          },
           "responses": {
             "200": {
               "content": {
@@ -66917,6 +66953,16 @@
                 }
               },
               "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
             }
           },
           "security": [

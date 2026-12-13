@@ -54,6 +54,7 @@ from litellm.types.proxy.claude_code_endpoints import RegisterPluginRequest
 from litellm.types.proxy.skill_hub import SkillHubAgentSkill, SkillImportSource
 from litellm.types.proxy.skill_hub_sync import (
     SkillHubSyncFailure,
+    SkillHubSyncRequest,
     SkillHubSyncResult,
     SkillHubSyncSettings,
     SkillHubSyncStatus,
@@ -177,6 +178,17 @@ def _skill_import_source(source: GitHubSkillSource, discovered: DiscoveredSkill)
             "path": discovered.relative_path or None,
             "skill": discovered.archive.declared_name,
         }
+    )
+
+
+def _matches_import_source(existing: SkillHubAgentSkill, incoming: SkillImportSource) -> bool:
+    recorded: Final = existing.import_source
+    if recorded is None:
+        return False
+    return (
+        recorded.url.rstrip("/") == incoming.url.rstrip("/")
+        and (recorded.path or "") == (incoming.path or "")
+        and recorded.git_host == incoming.git_host
     )
 
 
@@ -372,6 +384,11 @@ class SkillHubSync:
                     skill=name, error="Existing skill is not an Agent Skill archive and cannot be overwritten"
                 )
             declared: Final = SkillHubAgentSkill.model_validate(existing.manifest["agent_skill"])
+            if not _matches_import_source(declared, import_source):
+                return SkillHubSyncFailure(
+                    skill=name,
+                    error="Existing skill is managed by a different source and cannot be overwritten automatically",
+                )
             if declared.name != discovered.archive.declared_name:
                 return SkillHubSyncFailure(
                     skill=name, error="Synced SKILL.md declared name does not match existing skill"
@@ -555,13 +572,22 @@ async def trigger_skill_hub_sync(
     uploads: PluginUploadRepositoryDep,
     caller: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     client: Annotated[httpx.AsyncClient, Depends(_sync_http_client)],
+    body: SkillHubSyncRequest | None = None,
 ) -> SkillHubSyncResult:
     """Immediately pull skills from the configured Git repository and publish new or changed versions."""
     if not is_proxy_admin(caller):
         raise HTTPException(403, "Only proxy admins may trigger a Skills Hub repository sync.")
-    settings: Final = _current_sync_settings()
-    if settings is None:
+    base_settings: Final = _current_sync_settings()
+    if base_settings is None:
         raise HTTPException(400, "Skills Hub repository sync is not enabled in general_settings.skill_hub_sync.")
+    try:
+        settings: Final = (
+            SkillHubSyncSettings.model_validate({**base_settings.model_dump(), "ref": body.ref})
+            if body is not None and body.ref is not None
+            else base_settings
+        )
+    except ValidationError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if uploads is None:
         raise HTTPException(503, "Skills Hub requires a connected database")
     service: Final = SkillHubSync(settings, uploads, _current_prisma_client(), http_client=client)

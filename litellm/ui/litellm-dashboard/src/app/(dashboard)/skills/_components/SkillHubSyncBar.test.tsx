@@ -21,28 +21,14 @@ const baseStatus: SkillHubSyncStatus = {
 
 describe("SkillHubSyncBar", () => {
   it("renders nothing when sync is disabled", () => {
-    render(
-      <SkillHubSyncBar
-        status={{ enabled: false }}
-        canSync
-        isSyncing={false}
-        onSyncNow={vi.fn()}
-      />,
-    );
+    render(<SkillHubSyncBar status={{ enabled: false }} canSync isSyncing={false} onSyncNow={vi.fn()} />);
     expect(screen.queryByTestId("skill-hub-sync-bar")).not.toBeInTheDocument();
   });
 
   it("shows repo, branch, short commit SHA, interval, and triggers Sync now for admins", async () => {
     const user = userEvent.setup();
     const onSyncNow = vi.fn();
-    render(
-      <SkillHubSyncBar
-        status={baseStatus}
-        canSync
-        isSyncing={false}
-        onSyncNow={onSyncNow}
-      />,
-    );
+    render(<SkillHubSyncBar status={baseStatus} canSync isSyncing={false} onSyncNow={onSyncNow} />);
 
     expect(screen.getByRole("link", { name: "acme/agent-skills" })).toHaveAttribute(
       "href",
@@ -57,26 +43,12 @@ describe("SkillHubSyncBar", () => {
   });
 
   it("hides Sync now button for non-admins", () => {
-    render(
-      <SkillHubSyncBar
-        status={baseStatus}
-        canSync={false}
-        isSyncing={false}
-        onSyncNow={vi.fn()}
-      />,
-    );
+    render(<SkillHubSyncBar status={baseStatus} canSync={false} isSyncing={false} onSyncNow={vi.fn()} />);
     expect(screen.queryByRole("button", { name: "Sync now" })).not.toBeInTheDocument();
   });
 
   it("shows pulling state while syncing and change summary after manual sync", () => {
-    const { rerender } = render(
-      <SkillHubSyncBar
-        status={baseStatus}
-        canSync
-        isSyncing
-        onSyncNow={vi.fn()}
-      />,
-    );
+    const { rerender } = render(<SkillHubSyncBar status={baseStatus} canSync isSyncing onSyncNow={vi.fn()} />);
 
     expect(screen.getByRole("status")).toHaveTextContent("Pulling main");
     expect(screen.getByRole("button", { name: "Syncing…" })).toBeDisabled();

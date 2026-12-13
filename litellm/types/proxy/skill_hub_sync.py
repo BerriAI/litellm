@@ -38,6 +38,15 @@ class SkillHubSyncSettings(BaseModel):
         return self
 
 
+class SkillHubSyncRequest(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ref: str | None = Field(
+        default=None,
+        description="Optional Git branch, tag, or commit override for this manual sync.",
+    )
+
+
 class SkillHubSyncFailure(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 

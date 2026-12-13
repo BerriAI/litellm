@@ -4,7 +4,7 @@ import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls 
 import { Blocks } from "lucide-react";
 import { SkillFilters } from "@/components/claude_code_plugins/SkillFilters";
 import { useSkillFilters, skillSortQuery } from "@/components/claude_code_plugins/skillCatalog";
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import { useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
 import { Trans, useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -18,25 +18,15 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import {
-  listSkillHubSkills,
-  getSkillHubSkill,
-  deleteSkillHubSkill,
-  getSkillHubSyncStatus,
-  triggerSkillHubSync,
-} from "@/components/networking";
+import { listSkillHubSkills, getSkillHubSkill, deleteSkillHubSkill } from "@/components/networking";
 import AddPluginForm from "./add_plugin_form";
 import PluginTable from "./PluginTable";
 import { SkillHubSyncBar } from "./SkillHubSyncBar";
+import { useSkillHubSync } from "./useSkillHubSync";
 import SkillDetail, { skillHubDetail } from "@/components/claude_code_plugins/skill_detail";
 import { isProxyAdminRole, isProxyAdminTierRole, isViewOnlySessionRole } from "@/utils/roles";
 import { toast } from "@/lib/toast";
-import {
-  isPendingSkill,
-  type SkillHubSkill,
-  type SkillHubSyncResult,
-  type SkillMutationResponse,
-} from "@/components/claude_code_plugins/types";
+import { isPendingSkill, type SkillHubSkill, type SkillMutationResponse } from "@/components/claude_code_plugins/types";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import SkillSubmissions from "./SkillSubmissions";
 import { useUserIdentityLookup } from "@/app/(dashboard)/hooks/users/useUsers";
@@ -143,8 +133,6 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
   const [isAddModalVisible, setIsAddModalVisible] = useState(false);
   const [editingSkill, setEditingSkill] = useState<SkillHubSkill>();
   const [isDeleting, setIsDeleting] = useState(false);
-  const [isSyncing, setIsSyncing] = useState(false);
-  const [lastManualSync, setLastManualSync] = useState<SkillHubSyncResult | null>(null);
   const [pluginToDelete, setPluginToDelete] = useState<{
     name: string;
     displayName: string;
@@ -169,17 +157,6 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
     queryFn: () => listSkillHubSkills(accessToken!, catalogQuery),
     enabled: Boolean(accessToken),
   });
-  const syncStatus = useQuery({
-    queryKey: [...queryScope, "sync"],
-    queryFn: () => getSkillHubSyncStatus(accessToken!),
-    enabled: Boolean(accessToken),
-    retry: false,
-  });
-  const highlightedSkillNames = useMemo(() => {
-    if (!lastManualSync || lastManualSync.status !== "success") return undefined;
-    const names = [...(lastManualSync.added ?? []), ...(lastManualSync.updated ?? [])];
-    return names.length > 0 ? new Set(names) : undefined;
-  }, [lastManualSync]);
   const pluginsList = plugins.data?.skills ?? [];
   const users = useUserIdentityLookup(
     pluginsList.flatMap((skill) => [skill.created_by, skill.approved_by]),
@@ -192,6 +169,12 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
       queryClient.invalidateQueries({ queryKey: ["skill-versions"], refetchType: "all" }),
     ]);
   };
+  const { syncStatus, isSyncing, lastManualSync, highlightedSkillNames, handleSyncNow } = useSkillHubSync(
+    accessToken,
+    isAdmin,
+    queryScope,
+    refreshSkills,
+  );
   const handleSaved = async (response: SkillMutationResponse) => {
     if (isPendingSkill(response)) {
       await queryClient.invalidateQueries({ queryKey: [...queryScope, "submissions"], refetchType: "all" });
@@ -202,24 +185,6 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
 
   const handleDeleteClick = (pluginName: string, displayName: string) => {
     setPluginToDelete({ name: pluginName, displayName });
-  };
-
-  const handleSyncNow = async () => {
-    if (!accessToken || !isAdmin || isSyncing) return;
-    setIsSyncing(true);
-    try {
-      const result = await triggerSkillHubSync(accessToken);
-      setLastManualSync(result);
-      await refreshSkills();
-      if (result.status === "error") {
-        toast.error(result.error || t("skills.sync.failed"));
-      }
-    } catch (error) {
-      console.error("Error syncing skills from repository:", error);
-      toast.error(t("skills.sync.failed"));
-    } finally {
-      setIsSyncing(false);
-    }
   };
 
   const handleDeleteConfirm = async () => {
@@ -281,15 +246,13 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
               </TabsTrigger>
             </TabsList>
             <TabsContent value="skills">
-              {syncStatus.data?.enabled && (
-                <SkillHubSyncBar
-                  status={syncStatus.data}
-                  canSync={isAdmin}
-                  isSyncing={isSyncing}
-                  lastManualResult={lastManualSync}
-                  onSyncNow={() => void handleSyncNow()}
-                />
-              )}
+              <SkillHubSyncBar
+                status={syncStatus}
+                canSync={isAdmin}
+                isSyncing={isSyncing}
+                lastManualResult={lastManualSync}
+                onSyncNow={() => void handleSyncNow()}
+              />
               <div className="my-4">
                 <SkillFilters {...filters} tags={plugins.data?.tags ?? []} />
               </div>

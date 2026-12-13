@@ -16,7 +16,7 @@ import {
 } from "./skillHubSyncFormat";
 
 interface SkillHubSyncBarProps {
-  status: SkillHubSyncStatus;
+  status?: SkillHubSyncStatus;
   canSync: boolean;
   isSyncing: boolean;
   lastManualResult?: SkillHubSyncResult | null;
@@ -70,6 +70,21 @@ function SyncTiming({
   );
 }
 
+function resolveSyncDisplay(
+  status: SkillHubSyncStatus,
+  lastManualResult: SkillHubSyncResult | null | undefined,
+  t: ReturnType<typeof useTranslation>["t"],
+) {
+  const sha = shortCommitSha(lastManualResult?.commit_sha ?? status.last_commit_sha);
+  const syncedAt = lastManualResult?.synced_at ?? status.last_synced_at;
+  const errorMessage = lastManualResult?.status === "error" ? lastManualResult.error : status.last_error;
+  const changeSummary =
+    lastManualResult?.status === "success"
+      ? formatSyncChangeSummary(lastManualResult.added, lastManualResult.updated, t)
+      : null;
+  return { sha, syncedAt, errorMessage, changeSummary };
+}
+
 export const SkillHubSyncBar: React.FC<SkillHubSyncBarProps> = ({
   status,
   canSync,
@@ -79,15 +94,9 @@ export const SkillHubSyncBar: React.FC<SkillHubSyncBarProps> = ({
 }) => {
   const { t } = useTranslation();
 
-  if (!status.enabled || !status.repo) return null;
+  if (!status?.enabled || !status.repo) return null;
 
-  const sha = shortCommitSha(lastManualResult?.commit_sha ?? status.last_commit_sha);
-  const syncedAt = lastManualResult?.synced_at ?? status.last_synced_at;
-  const errorMessage = lastManualResult?.status === "error" ? lastManualResult.error : status.last_error;
-  const changeSummary =
-    lastManualResult?.status === "success"
-      ? formatSyncChangeSummary(lastManualResult.added, lastManualResult.updated, t)
-      : null;
+  const { sha, syncedAt, errorMessage, changeSummary } = resolveSyncDisplay(status, lastManualResult, t);
 
   return (
     <div

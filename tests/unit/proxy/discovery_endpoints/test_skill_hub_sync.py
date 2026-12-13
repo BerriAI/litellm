@@ -276,3 +276,68 @@ def test_initialize_skill_hub_sync_registers_interval_job() -> None:
     assert added_jobs[0]["minutes"] == 10
     assert added_jobs[0]["max_instances"] == 1
     assert added_jobs[0]["coalesce"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("existing_import_source",),
+    [
+        pytest.param(None, id="manually-uploaded"),
+        pytest.param(
+            {"url": "https://github.com/other-org/skills", "ref": "main", "path": "docx", "skill": "docx"},
+            id="different-repository",
+        ),
+        pytest.param(
+            {"url": "https://github.com/acme/skills", "ref": "main", "path": "other-dir/docx", "skill": "docx"},
+            id="different-path",
+        ),
+    ],
+)
+async def test_sync_now_refuses_to_overwrite_skill_from_different_source(
+    existing_import_source: dict[str, str] | None,
+) -> None:
+    repo: Final = _MemoryUploadRepo()
+    existing_agent_skill: dict[str, object] = {
+        "name": "docx",
+        "description": "Original docx skill",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "origin": existing_import_source["url"] if existing_import_source is not None else "upload",
+    }
+    if existing_import_source is not None:
+        existing_agent_skill["import_source"] = existing_import_source
+    fixed_now: Final = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+    repo.skills["docx"] = PluginSnapshot(
+        id="existing-docx",
+        name="docx",
+        version="1.0.0",
+        description="Original docx skill",
+        manifest={"name": "docx", "agent_skill": existing_agent_skill},
+        enabled=True,
+        created_by="admin",
+        created_at=fixed_now,
+        updated_at=fixed_now,
+    )
+    repo.versions["docx"] = [repo.skills["docx"]]
+
+    payload: Final = _repo_zip(((f"acme-skills-{COMMIT_SHA_1}/docx/SKILL.md", DOCX_V2),))
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=payload)
+
+    settings: Final = SkillHubSyncSettings(enabled=True, url="https://github.com/acme/skills", ref="main")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        service: Final = SkillHubSync(
+            settings=settings,
+            uploads=repo,
+            prisma_client=_FakePrismaClient(),
+            http_client=client,
+        )
+        result: Final = await service.sync_now()
+
+    assert result.added == ()
+    assert result.updated == ()
+    assert len(result.failed) == 1
+    assert result.failed[0].skill == "docx"
+    assert "different source" in result.failed[0].error
+    assert repo.skills["docx"].version == "1.0.0"
+    assert len(repo.versions["docx"]) == 1

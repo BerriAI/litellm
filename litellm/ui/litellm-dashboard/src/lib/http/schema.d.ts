@@ -52460,6 +52460,14 @@ export interface components {
             /** Skill */
             skill: string;
         };
+        /** SkillHubSyncRequest */
+        SkillHubSyncRequest: {
+            /**
+             * Ref
+             * @description Optional Git branch, tag, or commit override for this manual sync.
+             */
+            ref?: string | null;
+        };
         /** SkillHubSyncResult */
         SkillHubSyncResult: {
             /**
@@ -85434,7 +85442,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SkillHubSyncRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -85443,6 +85455,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SkillHubSyncResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
