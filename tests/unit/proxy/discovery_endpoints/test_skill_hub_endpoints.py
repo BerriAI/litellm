@@ -2436,11 +2436,11 @@ async def test_refresh_schedule_is_admin_only_and_bounded(scheduled_hub: HubClie
         ("POST", REFRESH_SCHEDULE, VIEWER_KEY),
         ("DELETE", REFRESH_SCHEDULE, MEMBER_KEY),
     ):
-        denied = await hub.client.request(method, path, headers=_headers(key))
-        assert denied.status_code in {401, 403}, denied.text
+        assert (await hub.client.request(method, path, headers=_headers(key))).status_code in {401, 403}
     for hours in (0, 169):
-        rejected = await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": hours})
-        assert rejected.status_code == 422
+        assert (
+            await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": hours})
+        ).status_code == 422
     unscheduled: Final = await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))
     assert unscheduled.json() == {"scheduled": False, "interval_hours": None, "last_run": None, "next_run": None}
 

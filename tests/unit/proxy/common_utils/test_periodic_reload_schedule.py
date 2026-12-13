@@ -68,7 +68,7 @@ class _FakeConfigTable:
 
     async def update_many(self, data, where):
         row = self._rows.get(where["param_name"])
-        expected = {
+        expected: Final = {
             field: value["equals"] if isinstance(value, dict) else value
             for field, value in where.items()
             if field != "param_name"
