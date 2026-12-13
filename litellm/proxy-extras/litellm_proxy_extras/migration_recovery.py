@@ -158,6 +158,9 @@ def baseline_current_schema(
         ) from exc
 
     coordinator.check_connection()
+    # Prisma's schema diff cannot verify CHECK constraints. Install them in the ledger transaction.
+    _ = coordinator.connection.execute(sql.SQL("SET LOCAL search_path TO {}").format(sql.Identifier(schema)))
+    _ = coordinator.connection.execute(RESOURCE_VERSION_MIGRATION.read_bytes())
     ledger: Final = sql.Identifier(schema, "_prisma_migrations")
     coordinator.connection.execute(
         sql.SQL(
@@ -176,7 +179,7 @@ def baseline_current_schema(
         )
     logger.warning(
         "Legacy migration history was missing. The existing Prisma schema matches this build; "
-        "adopted %s packaged migrations as a baseline. No schema changes were applied, and "
+        "adopted %s packaged migrations as a baseline. Resource version checks were enforced, and "
         "historical data backfills were not replayed or verified. Continuing startup; "
         "review any feature-specific backfill requirements.",
         len(migrations),

@@ -129,7 +129,8 @@ _EQUIVALENT_INDEXES_SQL: Final = (
     "FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_am am ON am.oid = i.relam "
     "WHERE x.indrelid = to_regclass(%s) AND i.relname <> %s AND am.amname = 'btree' AND NOT x.indisunique "
     "AND x.indexprs IS NULL AND pg_get_expr(x.indpred, x.indrelid) IS NOT DISTINCT FROM %s "
-    "AND x.indnkeyatts = x.indnatts "
+    # indclass counts only key columns and is available on PostgreSQL 10.
+    "AND cardinality(x.indclass) = x.indnatts "
     "AND NOT EXISTS (SELECT 1 FROM unnest(x.indoption::int2[]) o WHERE o <> 0) "
     "AND NOT EXISTS (SELECT 1 FROM unnest(x.indclass::oid[]) c JOIN pg_opclass oc ON oc.oid = c WHERE NOT oc.opcdefault) "
     "AND NOT EXISTS (SELECT 1 FROM unnest(x.indcollation::oid[]) WITH ORDINALITY c(coll, ord) "

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 from litellm_proxy_extras import prisma_toolchain
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras._redaction import _redact_credentials
-from litellm_proxy_extras.migration_dry_run import dry_run
+from litellm_proxy_extras.migration_dry_run import dry_run, resource_version_refusal
 from litellm_proxy_extras.migration_dry_run import report as dry_run_report
 from litellm_proxy_extras.migration_lock import held_migration_lock
 from litellm_proxy_extras.migration_recovery import RESOURCE_VERSION_MIGRATION
@@ -54,7 +54,7 @@ def str_to_bool(value: str | None) -> bool:
     return value.lower() in ("true", "1", "t", "y", "yes")
 
 
-def _get_prisma_env() -> dict:
+def _get_prisma_env() -> dict[str, str]:
     """Get environment variables for Prisma, handling offline mode if configured."""
     prisma_env = os.environ.copy()
     if str_to_bool(os.getenv("PRISMA_OFFLINE_MODE")):
@@ -253,6 +253,26 @@ def _get_prisma_command() -> str:
     return "prisma"
 
 
+def push_schema(prisma_command: str, *, timeout: float, env: Mapping[str, str], skip_generate: bool = False) -> None:
+    """Push the schema, then apply the history CHECK constraints Prisma cannot express."""
+    ProxyExtrasDBManager.check_resource_version_storage(env, use_migrate=False)
+    flags: Final = ("--skip-generate",) if skip_generate else ()
+    command: Final = (prisma_command, "db", "push", "--accept-data-loss", *flags)
+    prisma_toolchain.run_prisma(command, timeout=timeout, env=env, stdout=None, stderr=None)
+    _apply_resource_version_migration(prisma_command, "schema.prisma", timeout, env)
+
+
+def _apply_resource_version_migration(
+    prisma_command: str, schema_path: str, timeout: float, env: Mapping[str, str]
+) -> None:
+    prisma_toolchain.run_prisma(
+        [prisma_command, "db", "execute", "--schema", schema_path, "--file", str(RESOURCE_VERSION_MIGRATION)],
+        timeout=timeout,
+        env=env,
+        stderr=None,
+    )
+
+
 class ProxyExtrasDBManager:
     @staticmethod
     def _get_prisma_dir() -> str:
@@ -317,20 +337,6 @@ class ProxyExtrasDBManager:
                 env=prisma_env,
             )
 
-            # 3. Mark the migration as applied since it represents current state
-            logger.info("Marking baseline migration as applied...")
-            prisma_toolchain.run_prisma(
-                [
-                    _get_prisma_command(),
-                    "migrate",
-                    "resolve",
-                    "--applied",
-                    "0_init",
-                ],
-                timeout=prisma_command_timeout(),
-                env=prisma_env,
-            )
-
             return True
         except subprocess.TimeoutExpired:
             logger.warning("Migration timed out - the database might be under heavy load.")
@@ -343,7 +349,7 @@ class ProxyExtrasDBManager:
             raise e
 
     @staticmethod
-    def _get_migration_names(migrations_dir: str) -> list:
+    def _get_migration_names(migrations_dir: str) -> list[str]:
         """Get all migration directory names from the migrations folder"""
         migration_paths = glob.glob(f"{migrations_dir}/migrations/*/migration.sql")
         logger.info(f"Found {len(migration_paths)} migrations at {migrations_dir}")
@@ -624,9 +630,20 @@ class ProxyExtrasDBManager:
 
     @staticmethod
     def _mark_migrations_applied(migrations_dir: str) -> None:
-        migration_names = ProxyExtrasDBManager._get_migration_names(migrations_dir)
-        logger.info(f"Resolving {len(migration_names)} migrations")
-        for migration_name in migration_names:
+        migration_names: Final = ProxyExtrasDBManager._get_migration_names(migrations_dir)
+        if RESOURCE_VERSION_MIGRATION.parent.name in migration_names:
+            _apply_resource_version_migration(
+                _get_prisma_command(),
+                str(Path(migrations_dir) / "schema.prisma"),
+                prisma_command_timeout(),
+                _get_prisma_env(),
+            )
+        # Recording 0_init before validation sends a failed retry through historical migrations.
+        if "0_init" in migration_names:
+            ProxyExtrasDBManager._resolve_specific_migration("0_init")
+        remaining: Final = tuple(name for name in migration_names if name != "0_init")
+        logger.info(f"Resolving {len(remaining)} migrations")
+        for migration_name in remaining:
             try:
                 logger.info(f"Resolving migration: {migration_name}")
                 prisma_toolchain.run_prisma(
@@ -1115,13 +1132,7 @@ class ProxyExtrasDBManager:
             original_dir = os.getcwd()
             os.chdir(migrations_dir)
             try:
-                prisma_toolchain.run_prisma(
-                    [_get_prisma_command(), "db", "push", "--accept-data-loss"],
-                    timeout=prisma_command_timeout(),
-                    env=_get_prisma_env(),
-                    stdout=None,
-                    stderr=None,
-                )
+                push_schema(_get_prisma_command(), timeout=prisma_command_timeout(), env=_get_prisma_env())
                 return True
             except (
                 subprocess.CalledProcessError,
@@ -1648,6 +1659,37 @@ class ProxyExtrasDBManager:
         )
 
     @staticmethod
+    def check_resource_version_storage(env: Mapping[str, str], *, use_migrate: bool) -> None:
+        database_url: Final = env.get("DATABASE_URL")
+        if not database_url:
+            return
+        try:
+            import psycopg
+        except ImportError as exc:
+            if not use_migrate:
+                raise RuntimeError("Install psycopg to verify resource version storage before prisma db push.") from exc
+            logger.warning("Skipping the resource version storage check because psycopg could not be imported.")
+            return
+
+        direct_url: Final = ProxyExtrasDBManager._strip_prisma_query_params(env.get("DIRECT_URL") or database_url)
+        schema: Final = ProxyExtrasDBManager._prisma_schema_param(database_url) or "public"
+        try:
+            connection: Final = psycopg.connect(direct_url, connect_timeout=10, autocommit=True, client_encoding="utf8")
+        except psycopg.OperationalError as exc:
+            if not use_migrate:
+                raise RuntimeError(f"Cannot verify resource version storage: {_redact_credentials(str(exc))}") from None
+            # Prisma can create a missing database on first deploy.
+            logger.warning("Could not connect for the resource version check before migration.")
+            return
+        try:
+            with connection:
+                refusal: Final = ProxyExtrasDBManager._resource_version_drift(connection, schema)
+        except psycopg.Error as exc:
+            raise RuntimeError(f"Cannot verify resource version storage: {_redact_credentials(str(exc))}") from None
+        if refusal:
+            raise RuntimeError(refusal)
+
+    @staticmethod
     def setup_database(use_migrate: bool = False, use_v2_resolver: bool = False) -> bool:
         """
         Set up the database using either prisma migrate or prisma db push
@@ -1719,18 +1761,23 @@ class ProxyExtrasDBManager:
         (False, Postgres's own error) when one does not."""
         import psycopg
 
-        if not use_migrate:
-            return (True, "The schema is pushed rather than migrated, there is nothing to dry-run.")
+        push_summary: Final = (True, "The schema is pushed rather than migrated, there is nothing to dry-run.")
         database_url: Final = os.environ.get("DATABASE_URL")
         if not database_url:
-            return (False, "DATABASE_URL is not set.")
+            return (False, "DATABASE_URL is not set.") if use_migrate else push_summary
         direct_url: Final = ProxyExtrasDBManager._strip_prisma_query_params(
             os.environ.get("DIRECT_URL") or database_url
         )
         schema: Final = ProxyExtrasDBManager._prisma_schema_param(database_url) or "public"
-        prisma_dir: Final = Path(ProxyExtrasDBManager._get_prisma_dir())
         try:
             with psycopg.connect(direct_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as connection:
+                refusal: Final = ProxyExtrasDBManager._resource_version_drift(connection, schema)
+                if refusal:
+                    return (False, refusal)
+                if not use_migrate:
+                    push_error: Final = resource_version_refusal(connection, schema)
+                    return (False, push_error) if push_error else push_summary
+                prisma_dir: Final = Path(ProxyExtrasDBManager._get_prisma_dir())
                 result: Final = dry_run(
                     connection,
                     schema,
@@ -1739,6 +1786,8 @@ class ProxyExtrasDBManager:
                 )
         except psycopg.OperationalError as exc:
             return (False, f"Could not reach the database: {_redact_credentials(str(exc))}")
+        except psycopg.Error as exc:
+            return (False, f"Cannot verify resource version storage: {_redact_credentials(str(exc))}")
         return (result.ok, dry_run_report(result))
 
     @staticmethod
@@ -1780,6 +1829,8 @@ class ProxyExtrasDBManager:
 
     @staticmethod
     def _run_migrations(use_migrate: bool, use_v2_resolver: bool) -> bool:
+        if use_migrate:
+            ProxyExtrasDBManager.check_resource_version_storage(os.environ, use_migrate=True)
         if use_v2_resolver:
             logger.info("Using v2 migration resolver (--use_v2_migration_resolver)")
             return ProxyExtrasDBManager._setup_database_v2(use_migrate=use_migrate)
@@ -1968,13 +2019,7 @@ class ProxyExtrasDBManager:
                     # Use prisma db push with increased timeout
                     ProxyExtrasDBManager.raise_if_lens_rename_pending()
                     ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()
-                    prisma_toolchain.run_prisma(
-                        [_get_prisma_command(), "db", "push", "--accept-data-loss"],
-                        timeout=prisma_command_timeout(),
-                        stdout=None,
-                        stderr=None,
-                        env=_get_prisma_env(),
-                    )
+                    push_schema(_get_prisma_command(), timeout=prisma_command_timeout(), env=_get_prisma_env())
                     return True
             except subprocess.TimeoutExpired:
                 logger.error(

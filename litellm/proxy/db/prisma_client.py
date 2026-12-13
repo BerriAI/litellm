@@ -1318,32 +1318,16 @@ class PrismaManager:
                     )
                 else:
                     try:
-                        from litellm_proxy_extras.prisma_toolchain import (
-                            prisma_command_timeout,
-                            run_prisma,
-                        )
+                        from litellm_proxy_extras.prisma_toolchain import prisma_command_timeout
+                        from litellm_proxy_extras.utils import ProxyExtrasDBManager, push_schema
                     except ImportError as e:
                         verbose_proxy_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
                         return False
 
-                    from litellm_proxy_extras.utils import ProxyExtrasDBManager
-
                     ProxyExtrasDBManager.raise_if_lens_rename_pending()
                     ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
                     PrismaManager._raise_if_partitioned_spend_logs()
-                    run_prisma(
-                        [
-                            "prisma",
-                            "db",
-                            "push",
-                            "--accept-data-loss",
-                            "--skip-generate",
-                        ],
-                        timeout=prisma_command_timeout(),
-                        env=os.environ.copy(),
-                        stdout=None,
-                        stderr=None,
-                    )
+                    push_schema("prisma", timeout=prisma_command_timeout(), env=os.environ.copy(), skip_generate=True)
                     PrismaManager._apply_environment_variables_revision_trigger()
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
