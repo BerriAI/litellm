@@ -112,6 +112,7 @@ if TYPE_CHECKING:
     from litellm.redis.stores.router_pod_sessions import PodAttemptLease
     from litellm.router_python_host import PythonHost
     from litellm.router_rust.core import RustCore
+    from litellm.router_rust.invoke.distributed_slots import DeploymentLease
     from litellm.router_utils.pre_call_checks.continuation_prefill_check import ContinuationOutput, ContinuedPartial
     from litellm.types.llms.openai import ResponseAPIUsage, ResponseIncompleteEvent, ResponsesAPIResponse
 
@@ -179,7 +180,7 @@ class StreamAttempt:
     # The background recording of the stream's failure, which a same-group retry waits for so it
     # picks with the failed deployment already cooled down.
     failure_recording: "asyncio.Task[None] | None" = None
-    pod_lease: "PodAttemptLease | None" = None
+    pod_lease: "PodAttemptLease | DeploymentLease | None" = None
 
     def hold_pod_lease(self) -> None:
         if self.pod_lease is not None:
@@ -3280,7 +3281,7 @@ def is_cached_stream_response(response: object) -> bool:
     return served_from_cache(response) or served_from_cache(getattr(response, "completion_stream", None))
 
 
-def hold_sync_text_stream_lease(response: object, lease: "PodAttemptLease") -> bool:
+def hold_sync_text_stream_lease(response: object, lease: "PodAttemptLease | DeploymentLease") -> bool:
     from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 
     if not isinstance(response, TextCompletionStreamWrapper) or is_cached_stream_response(response):
