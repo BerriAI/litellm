@@ -7302,7 +7302,9 @@ async def test_pass_through_forwards_litellm_named_body_keys_only_when_the_route
     )
 
     stripped: Final = {k: v for k, v in _SERVICE_BODY.items() if k not in types_utils.all_litellm_params}
-    assert relayed == (stripped if strip_litellm_params else _SERVICE_BODY)
+    expected: Final = stripped if strip_litellm_params else _SERVICE_BODY
+    assert relayed == expected
+    assert list(relayed) == list(expected)
     assert stripped != _SERVICE_BODY
 
 
@@ -7330,6 +7332,80 @@ async def test_opted_out_pass_through_scans_the_forwarded_metadata(field: str) -
         )
 
     assert blocked.value.code == "400"
+
+
+@pytest.mark.asyncio
+async def test_opted_out_pass_through_targeted_guardrail_fields_read_the_forwarded_values() -> None:
+    guardrail: Final = _BlockedWordGuardrail(guardrail_name="route-guard", event_hook=GuardrailEventHooks.pre_call)
+    client_body: Final = MappingProxyType({**_SERVICE_BODY, "metadata": {"guardrails": ["forbiddenword"]}})
+
+    with patch.object(litellm, "callbacks", [guardrail]), pytest.raises(ProxyException) as blocked:
+        await _relay_through_pass_through(
+            client_body,
+            _SERVICE_TARGET,
+            guardrails_config={"route-guard": {"request_fields": ["metadata.guardrails"]}},
+            strip_litellm_params=False,
+        )
+
+    assert blocked.value.code == "400"
+
+
+class _MaskingPreCallHook(CustomLogger):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: str,
+    ) -> dict:
+        data["metadata"]["source"] = "[MASKED]"
+        data["metadata"]["hook_state"] = "internal"
+        data["params"]["q"] = "[MASKED]"
+        del data["tags"]
+        return data
+
+
+@pytest.mark.asyncio
+async def test_opted_out_pass_through_forwards_a_pre_call_hook_edit_to_the_client_keys() -> None:
+    guardrail: Final = _BlockedWordGuardrail(guardrail_name="route-guard", event_hook=GuardrailEventHooks.pre_call)
+
+    with patch.object(litellm, "callbacks", [guardrail, _MaskingPreCallHook()]):
+        relayed: Final = await _relay_through_pass_through(
+            _SERVICE_BODY, _SERVICE_TARGET, guardrails_config={"route-guard": {}}, strip_litellm_params=False
+        )
+
+    expected: Final = {
+        **{k: v for k, v in _SERVICE_BODY.items() if k != "tags"},
+        "metadata": {"source": "[MASKED]", "tags": ["svc"]},
+        "params": {"q": "[MASKED]"},
+    }
+    assert relayed == expected
+    assert list(relayed) == list(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "strips"),
+    [(False, False), ("false", False), ("0", False), ("off", False), (True, True), ("true", True), (1, True)],
+)
+async def test_config_strip_litellm_params_parses_yaml_style_booleans(configured: object, strips: bool) -> None:
+    endpoint: Final = {
+        "id": "orders-route",
+        "path": "/orders",
+        "target": "http://orders.test",
+        "strip_litellm_params": configured,
+    }
+    with (
+        patch.dict(_registered_pass_through_routes, clear=True),
+        patch("litellm.proxy.proxy_server.app", FastAPI()),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.config_passthrough_endpoints", None),
+    ):
+        await initialize_pass_through_endpoints([endpoint])
+        registered: Final = tuple(_registered_pass_through_routes.values())
+
+    assert registered
+    assert all(route["passthrough_params"]["strip_litellm_params"] is strips for route in registered)
 
 
 _MISTRAL_CHAT_BODY: Final = MappingProxyType(

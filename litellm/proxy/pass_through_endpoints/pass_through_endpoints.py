@@ -1572,6 +1572,11 @@ def _with_client_metadata(
 
 
 _LITELLM_PARAM_NAMES: Final = frozenset(types_utils.all_litellm_params)
+_BOOL_SETTING: Final = TypeAdapter(bool)
+
+
+def _strip_litellm_params_setting(value: object) -> bool:
+    return True if value is None else _BOOL_SETTING.validate_python(value)
 
 
 def _litellm_params_to_forward(body: Mapping[str, object], strip_litellm_params: bool) -> Mapping[str, object]:
@@ -1580,12 +1585,54 @@ def _litellm_params_to_forward(body: Mapping[str, object], strip_litellm_params:
     return MappingProxyType(copy.deepcopy({k: v for k, v in body.items() if k in _LITELLM_PARAM_NAMES}))
 
 
+_LITELLM_OWNED_BODY_KEYS: Final = frozenset({"litellm_logging_obj"})
+_ABSENT: Final = object()
+
+
+def _client_params_before_hooks(
+    body: Mapping[str, object], client_params: Mapping[str, object]
+) -> Mapping[str, object]:
+    return MappingProxyType(
+        copy.deepcopy({k: body[k] for k in client_params if k in body and k not in _LITELLM_OWNED_BODY_KEYS})
+    )
+
+
+def _json_object_or_none(value: object) -> Mapping[str, object] | None:
+    return cast("Mapping[str, object]", value) if isinstance(value, Mapping) else None  # cast-ok: json
+
+
+def _with_hook_edit(client: object, before: object, after: object) -> object:
+    if after == before:
+        return client
+    client_object, before_object, after_object = map(_json_object_or_none, (client, before, after))
+    if client_object is None or before_object is None or after_object is None:
+        return after
+    return _with_hook_edits(client_object, before_object, after_object)
+
+
+def _with_hook_edits(
+    client: Mapping[str, object], before: Mapping[str, object], after: Mapping[str, object]
+) -> Mapping[str, object]:
+    edited: Final = {k: _with_hook_edit(v, before.get(k, _ABSENT), after.get(k, _ABSENT)) for k, v in client.items()}
+    return {k: v for k, v in edited.items() if v is not _ABSENT}
+
+
+def _forwarded_litellm_params(
+    client_params: Mapping[str, object], before_hooks: Mapping[str, object], hooked_body: Mapping[str, object]
+) -> Mapping[str, object]:
+    if not client_params:
+        return client_params
+    after_hooks: Final = {k: v for k, v in hooked_body.items() if k not in _LITELLM_OWNED_BODY_KEYS}
+    return _with_hook_edits(client_params, before_hooks, after_hooks)
+
+
 def _with_client_litellm_params(
-    body: Mapping[str, object] | None, params: Mapping[str, object]
+    body: Mapping[str, object] | None, params: Mapping[str, object], client_key_order: tuple[str, ...]
 ) -> Mapping[str, object] | None:
     if body is None or not params:
         return body
-    return {**body, **params}
+    merged: Final = {**body, **params}
+    return {**{k: merged[k] for k in client_key_order if k in merged}, **merged}
 
 
 def _eu_jev_client_body(custom_llm_provider: str | None, body: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -1604,6 +1651,7 @@ class _PassthroughClientBody:
     eu_jev_body: Mapping[str, object] | None
     metadata: Mapping[str, object]
     forwarded_litellm_params: Mapping[str, object]
+    key_order: tuple[str, ...]
 
 
 def _prepare_passthrough_client_body(
@@ -1627,7 +1675,11 @@ def _prepare_passthrough_client_body(
         checkpoint: Final = validate_oss_request(custom_llm_provider, scoped_body)
         scoped_body["model"] = f"{custom_llm_provider}/{checkpoint}"
     return _PassthroughClientBody(
-        scoped_body, eu_jev_body, dict(_json_object(scoped_body.get("metadata"))), forwarded_litellm_params
+        scoped_body,
+        eu_jev_body,
+        dict(_json_object(scoped_body.get("metadata"))),
+        forwarded_litellm_params,
+        tuple(body),
     )
 
 
@@ -1907,9 +1959,15 @@ async def pass_through_request(
             )
         )
         typed_body: Final[Mapping[str, object]] = cast(Mapping[str, object], _parsed_body)  # cast-ok: json
-        _parsed_body = guardrail_request_data_with_streaming(typed_body, is_streaming=is_streaming_pass_through)
+        guardrail_body: Final = guardrail_request_data_with_streaming(
+            typed_body, is_streaming=is_streaming_pass_through
+        )
+        _parsed_body = guardrail_body
 
         _check_opaque_content(raw_response)
+        client_params_before_hooks: Final = _client_params_before_hooks(
+            guardrail_body, client_body.forwarded_litellm_params
+        )
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
         _parsed_body = await proxy_logging_obj.pre_call_hook(
@@ -1958,6 +2016,9 @@ async def pass_through_request(
         hooked_body: Final = _json_object(_parsed_body)
         forwarded_client_metadata: Final = _client_metadata_to_forward(
             client_body.metadata, hooked_body, str(url), proxy_logging_obj.request_has_pre_call_guardrails
+        )
+        upstream_litellm_params: Final = _forwarded_litellm_params(
+            client_body.forwarded_litellm_params, client_params_before_hooks, hooked_body
         )
         kwargs = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(  # rebind-ok: pre-existing rebinding on a rename-only line
             user_api_key_dict=user_api_key_dict,
@@ -2132,7 +2193,9 @@ async def pass_through_request(
             upstream_request_filter,
             upstream_headers,
             _with_client_litellm_params(
-                _with_client_metadata(outgoing_body, forwarded_client_metadata), client_body.forwarded_litellm_params
+                _with_client_metadata(outgoing_body, forwarded_client_metadata),
+                upstream_litellm_params,
+                client_body.key_order,
             ),
             _METADATA_ADAPTER.validate_python(kwargs["litellm_params"]),
         )
@@ -4936,7 +4999,7 @@ async def _register_pass_through_endpoint(
     custom_headers: Final = await set_env_variables_in_header(custom_headers=endpoint_data.get("headers"))
     forward_headers: Final = endpoint_data.get("forward_headers")
     preserve_trace_context: Final = endpoint_data.get("preserve_trace_context") is True
-    strip_litellm_params: Final = endpoint_data.get("strip_litellm_params") is not False
+    strip_litellm_params: Final = _strip_litellm_params_setting(endpoint_data.get("strip_litellm_params"))
     merge_query_params: Final = endpoint_data.get("merge_query_params")
     default_query_params: Final = endpoint_data.get("default_query_params")
     auth: Final[bool | str | None] = endpoint_data.get("auth")

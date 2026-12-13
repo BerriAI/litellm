@@ -76,7 +76,7 @@ class PassThroughEndpointHandler(BaseTranslation):
 
         if field_expressions:
             text: Final = JsonPathExtractor.extract_fields(
-                data=data,
+                data={**data, **(forwarded_client_params or {})},
                 jsonpath_expressions=field_expressions,
             )
             verbose_proxy_logger.debug(
