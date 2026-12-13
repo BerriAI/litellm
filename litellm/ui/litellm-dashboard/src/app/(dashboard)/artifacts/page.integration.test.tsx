@@ -79,7 +79,11 @@ const respond = async (request: Request): Promise<Response> => {
     const search = (url.searchParams.get("search") ?? "").toLowerCase();
     return json(USERS.filter((user) => `${user.user_id} ${user.user_email ?? ""}`.includes(search)));
   }
-  if (artifactsOff) return json({ detail: "Artifact not found" }, 404);
+  if (request.method === "PATCH" && url.pathname === "/update/ui_settings") {
+    artifactsOff = false;
+    return json({ status: "success" });
+  }
+  if (artifactsOff) return json({ detail: "artifacts_disabled" }, 404);
   const sharing = { allow_public_links: false, allow_sharing_with_everyone: true };
   if (request.method === "GET") {
     const term = url.searchParams.get("search")?.toLowerCase() ?? "";
@@ -121,6 +125,133 @@ describe("Artifacts page", () => {
     );
   });
 
+  it("lets a gateway admin enable a specific data origin without changing links or images", async () => {
+    const user = userEvent.setup();
+    useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
+    const listing = {
+      artifacts: [],
+      has_more: false,
+      managed_viewer_fields: [],
+      viewer_policy: {
+        allowed_link_domains: ["*"],
+        allowed_image_domains: ["images.example.org"],
+        allowed_data_origins: [],
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+    );
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const control = dialog.getByRole("combobox", { name: "External data" });
+    expect(control).toHaveTextContent("Off");
+    await user.click(control);
+    expect(screen.queryByRole("option", { name: "Any HTTPS destination" })).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("option", { name: "Specific HTTPS origins" }));
+    const input = dialog.getByRole("textbox", { name: "Data origins" });
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    fireEvent.change(input, { target: { value: "https://*.example.org" } });
+    expect(save).toBeDisabled();
+    fireEvent.change(input, { target: { value: "https://Data.example.org:443/\nhttps://data.example.org" } });
+    await user.click(save);
+    await waitFor(() =>
+      expect(requests("PATCH")).toEqual([
+        {
+          method: "PATCH",
+          path: "/update/ui_settings",
+          body: { artifact_allowed_data_origins: ["https://data.example.org"] },
+        },
+      ]),
+    );
+  });
+
+  it("only lets admins edit the fields not managed by config and saves just the changed list", async () => {
+    const user = userEvent.setup();
+    const listing = {
+      artifacts: [],
+      has_more: false,
+      managed_viewer_fields: ["allowed_link_domains", "allowed_data_origins"],
+      viewer_policy: {
+        allowed_link_domains: ["*"],
+        allowed_image_domains: [],
+        allowed_data_origins: ["https://data.example.org"],
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+    );
+    const reader = renderPage();
+    await screen.findByText("No artifacts yet");
+    expect(screen.queryByRole("button", { name: "Artifact settings" })).not.toBeInTheDocument();
+    reader.unmount();
+    useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getAllByText("Managed by config")).toHaveLength(2);
+    expect(dialog.getByRole("combobox", { name: "External data" })).toBeDisabled();
+    expect(dialog.getByRole("textbox", { name: "Data origins" })).toBeDisabled();
+    expect(dialog.getByRole("combobox", { name: "External links" })).toBeDisabled();
+    await user.click(dialog.getByRole("combobox", { name: "External images" }));
+    expect(screen.queryByRole("option", { name: "Any HTTPS destination" })).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("option", { name: "Specific domains" }));
+    const images = dialog.getByRole("textbox", { name: "Image domains" });
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    fireEvent.change(images, { target: { value: "*" } });
+    expect(save).toBeDisabled();
+    fireEvent.change(images, { target: { value: "*.Images.Example.org" } });
+    await user.click(save);
+    await waitFor(() =>
+      expect(requests("PATCH")).toEqual([
+        {
+          method: "PATCH",
+          path: "/update/ui_settings",
+          body: { artifact_allowed_image_domains: ["*.images.example.org"] },
+        },
+      ]),
+    );
+  });
+
+  it.each([
+    ["Admin", true, true],
+    ["Admin", false, false],
+    ["Admin", undefined, false],
+    ["Internal User", true, false],
+  ] as const)(
+    "shows storage setup for role %s and recommendation %s: %s",
+    async (userRole, recommendation, visible) => {
+      useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => json({ artifacts: [], has_more: false, recommend_object_storage: recommendation })),
+      );
+      renderPage();
+
+      await screen.findByText("No artifacts yet");
+      const link = screen.queryByRole("link", { name: "Set up S3 or Azure Blob Storage" });
+      if (visible) {
+        expect(link).toHaveAttribute("href", "https://docs.litellm.ai/docs/mcp_artifacts#storage");
+      } else {
+        expect(link).not.toBeInTheDocument();
+      }
+    },
+  );
+
+  it("opens the Artifacts feedback discussion in a new tab without sending the gateway URL", async () => {
+    renderPage();
+
+    const feedback = await screen.findByRole("link", { name: "Share feedback" });
+    expect(feedback).toHaveAttribute(
+      "href",
+      "https://github.com/BerriAI/litellm/discussions/58344#discussion-11540951",
+    );
+    expect(feedback).toHaveAttribute("target", "_blank");
+    expect(feedback).toHaveAttribute("rel", "noreferrer");
+  });
+
   it("lists artifacts as links to the viewer page, with model-written titles as text and never as markup", async () => {
     renderPage();
 
@@ -153,9 +284,24 @@ describe("Artifacts page", () => {
     renderPage();
 
     expect(await screen.findByText("Artifacts are off on this gateway")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Enable Artifacts" })).not.toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(requests("GET").map((request) => request.path)).toEqual(["/artifact/list?scope=library"]);
+  });
+
+  it("lets a proxy admin enable artifacts and enter the library in one click", async () => {
+    artifactsOff = true;
+    useAuthorizedMock.mockReturnValue({ accessToken: "test-token", userId: "u1", userRole: "Admin" });
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(await screen.findByText(/Anyone using a shared key/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Enable Artifacts" }));
+    expect(await screen.findByRole("link", { name: "Roadmap" })).toBeInTheDocument();
+    expect(requests("PATCH")).toEqual([
+      { method: "PATCH", path: "/update/ui_settings", body: { artifacts_enabled: true } },
+    ]);
   });
 
   it("finds a title on an unloaded page without requiring Load more", async () => {
