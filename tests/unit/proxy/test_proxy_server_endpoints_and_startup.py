@@ -14161,20 +14161,26 @@ async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_ca
     monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
     config_file: Final = tmp_path / "config.yaml"
     config_file.write_text(yaml.dump({"model_list": [], "litellm_settings": litellm_settings}))
-    built_with: Final[list[dict[str, object]]] = []
+    monkeypatch.setattr(redis.Redis, "info", MagicMock(return_value={"redis_version": "7.0.0"}))
+    monkeypatch.setattr(redis.Redis, "ping", MagicMock(return_value=True))
+    monkeypatch.setattr(redis.asyncio.Redis, "ping", AsyncMock(return_value=True))
+    monkeypatch.setattr(proxy_server_module, "redis_usage_cache", None)
 
-    def record_cache_params(self: ProxyConfig, cache_params: dict[str, object], enable_redis_auth_cache: bool) -> None:
-        built_with.append(dict(cache_params))
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file), attach_coordination_redis=False)
 
-    with (
-        patch.object(ProxyConfig, "init_cache", record_cache_params),
-        patch.object(proxy_server_module, "redis_usage_cache", None),
-    ):
-        await ProxyConfig().load_config(router=MagicMock(), config_file_path=str(config_file))
-
-    assert [(params.get("type"), params.get("host"), params.get("password")) for params in built_with] == [
-        ("redis", "redis-host", expected_password)
-    ]
+    response_cache: Final = litellm.cache
+    assert response_cache is not None
+    backend: Final = response_cache.cache
+    assert isinstance(backend, RedisCache)
+    pool: Final = backend.async_redis_conn_pool
+    assert pool is not None
+    connection: Final = pool.connection_kwargs
+    assert (connection["host"], connection["port"], connection.get("password")) == (
+        "redis-host",
+        6379,
+        expected_password,
+    )
+    assert (connection.get("credential_provider") is not None) is (expected_password is None)
 
 
 def test_config_load_hands_its_redis_clients_the_url_it_resolved_without_reading_it_again(
