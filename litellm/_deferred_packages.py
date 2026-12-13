@@ -227,10 +227,13 @@ class _DeferredPackage(ModuleType):
                 _give_package_as_module(self, pending, origin[0])
             return self.__dict__.setdefault(name, value)
         _run_init(self)
-        if name not in self.__dict__:
-            raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
-        found: Final[object] = self.__dict__[name]
-        return found
+        if name in self.__dict__:
+            found: Final[object] = self.__dict__[name]
+            return found
+        module_getattr: Final[object] = self.__dict__.get("__getattr__")
+        if callable(module_getattr):
+            return module_getattr(name)
+        raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
 
     @override
     def __setattr__(self, name: str, value: object) -> None:

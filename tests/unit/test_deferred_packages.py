@@ -152,6 +152,21 @@ def test_a_missing_attribute_raises_attribute_error_like_a_plain_module() -> Non
     assert "setting" in dir(package)
 
 
+def test_the_first_read_of_a_name_the_init_serves_through_its_own_getattr_hook_returns_it(package_dir: Path) -> None:
+    init: Final = package_dir / "__init__.py"
+    init.write_text(
+        init.read_text()
+        + "def __getattr__(name):\n"
+        + "    if name == 'served_by_hook':\n"
+        + "        return 'from the hook'\n"
+        + "    raise AttributeError(name)\n"
+    )
+    package: Final = importlib.import_module(_PACKAGE)
+
+    assert package.served_by_hook == "from the hook"
+    assert not hasattr(package, "absent")
+
+
 def test_an_init_that_fails_is_run_again_on_the_next_access(package_dir: Path) -> None:
     init: Final = package_dir / "__init__.py"
     working_source: Final = init.read_text()
