@@ -2782,7 +2782,7 @@ async def test_scheduled_refresh_sends_a_configured_token_only_to_its_own_git_ho
     assert [skip.name for skip in rejected.skipped] == [NAME]
     assert host_token not in rejected.skipped[0].reason
 
-    for unusable in ("os.environ/SKILL_HUB_TEST_UNSET_TOKEN", ""):
+    for unusable in ("os.environ/SKILL_HUB_TEST_UNSET_TOKEN", "", None, 12345678):
         await _make_refresh_overdue(hub)
         monkeypatch.setattr(proxy_server.proxy_config, "skill_hub_refresh_tokens", {"github.com": unusable})
         hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Third"), "repository/"))
@@ -2795,6 +2795,16 @@ async def test_scheduled_refresh_sends_a_configured_token_only_to_its_own_git_ho
     )
     assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
     assert hub.upstream.call_args.args[0].headers["authorization"] == f"Bearer {literal_token}"
+
+    await _make_refresh_overdue(hub)
+    monkeypatch.setenv("SKILL_HUB_TEST_HOST_TOKEN", f" {host_token}\n")
+    monkeypatch.setattr(
+        proxy_server.proxy_config,
+        "skill_hub_refresh_tokens",
+        {"gitlab.example.com": None, "github.com": "os.environ/SKILL_HUB_TEST_HOST_TOKEN"},
+    )
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
+    assert hub.upstream.call_args.args[0].headers["authorization"] == f"Bearer {host_token}"
 
     await _make_refresh_overdue(hub)
     monkeypatch.setattr(proxy_server.proxy_config, "skill_hub_refresh_tokens", ["not", "a", "mapping"])

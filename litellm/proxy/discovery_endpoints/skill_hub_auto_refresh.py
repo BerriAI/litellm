@@ -47,33 +47,36 @@ AUTO_REFRESH_PUBLISHER: Final = "skill-hub-auto-refresh"
 router: Final = APIRouter(prefix="/skill-hub/refresh-schedule", tags=["Skills Hub"])
 
 
-_HOST_TOKENS: Final[TypeAdapter[Mapping[str, SecretStr]]] = TypeAdapter(Mapping[str, SecretStr])
+_HOST_TOKEN_ENTRIES: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_SETTING: Final = "general_settings.skill_hub_refresh_tokens"
 
 
 def _configured_host_tokens() -> Mapping[str, SecretStr]:
     from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # lazy: proxy_server imports this module's job
 
     try:
-        configured: Final = _HOST_TOKENS.validate_python(proxy_config.skill_hub_refresh_tokens or {})
+        entries: Final = _HOST_TOKEN_ENTRIES.validate_python(proxy_config.skill_hub_refresh_tokens or {})
     except ValidationError:
-        verbose_proxy_logger.warning(
-            "general_settings.skill_hub_refresh_tokens must map each Git host to a token, so it is ignored"
-        )
+        verbose_proxy_logger.warning("%s must map each Git host to a token, so it is ignored", _SETTING)
         return {}
-    resolved: Final = {
-        host.strip().lower(): _resolve_token(token.get_secret_value()) for host, token in configured.items()
-    }
-    unresolved: Final = sorted(host for host, token in resolved.items() if not token)
-    if unresolved:
+    resolved: Final = {host: _resolve_token(value) for host, value in entries.items()}
+    unusable: Final = sorted(host for host, token in resolved.items() if not token)
+    if unusable:
         verbose_proxy_logger.warning(
-            "general_settings.skill_hub_refresh_tokens has no token value for %s, so those hosts are read without one",
-            ", ".join(unresolved),
+            "%s has no token value for %s, so those hosts are read without one", _SETTING, ", ".join(unusable)
         )
-    return {host: SecretStr(token) for host, token in resolved.items() if token}
+    return {host.strip().lower(): SecretStr(token) for host, token in resolved.items() if token}
 
 
-def _resolve_token(value: str) -> str | None:
-    return get_secret_str(value) if value.startswith("os.environ/") else value
+def _resolve_token(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if not value.startswith("os.environ/"):
+        return value.strip()
+    try:
+        return (get_secret_str(value) or "").strip()
+    except Exception:  # noqa: BLE001  # a secret manager error for one host must not stop the other hosts
+        return None
 
 
 class _Outcome(Enum):
