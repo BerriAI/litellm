@@ -579,17 +579,18 @@ def _image_model_family(model: str) -> str | None:
     )
 
 
-def _voyage_image_tokens(dimensions: tuple[int, int] | None) -> int:
+def _voyage_image_tokens(dimensions: tuple[int, int] | None, inline: bool) -> int:
     fewest, most = _VOYAGE_BILLED_PIXEL_RANGE
-    pixels: Final = most if dimensions is None else min(max(dimensions[0] * dimensions[1], fewest), most)
+    unread_pixels: Final = most if inline else fewest
+    pixels: Final = unread_pixels if dimensions is None else min(max(dimensions[0] * dimensions[1], fewest), most)
     return math.ceil(pixels / _VOYAGE_PIXELS_PER_TOKEN)
 
 
-def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str) -> int:
+def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str, inline: bool) -> int:
     if family is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
     if family == "voyage":
-        return _voyage_image_tokens(dimensions)
+        return _voyage_image_tokens(dimensions, inline)
     anthropic_limits: Final = _ANTHROPIC_IMAGE_LIMITS.get(family)
     if anthropic_limits is not None:
         return _anthropic_image_tokens(dimensions, anthropic_limits)
@@ -633,7 +634,8 @@ def estimate_image_tokens(
     if all(family is None for family in families):
         return DEFAULT_IMAGE_TOKEN_COUNT
     dimensions: Final = _inline_image_dimensions(data)
-    return max(_image_policy_tokens(family, dimensions, detail) for family in families)
+    inline: Final = data.startswith("data:")
+    return max(_image_policy_tokens(family, dimensions, detail, inline) for family in families)
 
 
 _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4

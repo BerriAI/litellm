@@ -2596,7 +2596,7 @@ def _voyage_content(shape: str) -> object:
 # Voyage bills one token per 560 pixels and each image as 50,000 to 2,000,000 pixels, verified 2026-12-12:
 # https://docs.voyageai.com/docs/multimodal-embeddings and https://docs.voyageai.com/docs/pricing
 _VOYAGE_SQUARE_PHOTO_TOKENS: Final = math.ceil(1024 * 1024 / 560)
-_VOYAGE_LARGEST_BILLED_IMAGE_TOKENS: Final = math.ceil(2_000_000 / 560)
+_VOYAGE_SMALLEST_BILLED_IMAGE_TOKENS: Final = math.ceil(50_000 / 560)
 
 
 @pytest.mark.asyncio
@@ -2606,7 +2606,7 @@ _VOYAGE_LARGEST_BILLED_IMAGE_TOKENS: Final = math.ceil(2_000_000 / 560)
     [
         ("image_url", _VOYAGE_SQUARE_PHOTO_TOKENS),
         ("image_url_object", _VOYAGE_SQUARE_PHOTO_TOKENS),
-        ("image_url_remote", _VOYAGE_LARGEST_BILLED_IMAGE_TOKENS),
+        ("image_url_remote", _VOYAGE_SMALLEST_BILLED_IMAGE_TOKENS),
         ("image_base64", _VOYAGE_SQUARE_PHOTO_TOKENS),
         ("data_label_and_image", _VOYAGE_SQUARE_PHOTO_TOKENS),
         ("text_and_image", _VOYAGE_SQUARE_PHOTO_TOKENS),
@@ -2619,6 +2619,25 @@ async def test_project_token_limit_reserves_a_voyage_content_part_as_media(
     await _assert_reserved_as_media(
         limit_field, ("voyage/voyage-multimodal-3.5",), {"input": _voyage_content(shape)}, minimum=minimum
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_field", ["model_tpm_limit", "model_itpm_limit"])
+async def test_project_token_limit_admits_a_remote_voyage_image_under_a_limit_below_the_largest_billed_image(
+    limit_field: str,
+) -> None:
+    handler, cache, auth, request = _project_limited_embedding_call(
+        limit_field, ("voyage/voyage-multimodal-3.5",), limit=1_000
+    )
+    await handler.async_pre_call_hook(
+        user_api_key_dict=auth,
+        cache=cache,
+        data={**request, "input": _voyage_content("image_url_remote")},
+        call_type="aembedding",
+    )
+    stash: Final = get_request_stash()
+    reserved: Final = stash.itpm_reserved_tokens if limit_field == "model_itpm_limit" else stash.reserved_tokens
+    assert _VOYAGE_SMALLEST_BILLED_IMAGE_TOKENS <= reserved < _VOYAGE_SMALLEST_BILLED_IMAGE_TOKENS + 50
 
 
 @pytest.mark.asyncio

@@ -4036,9 +4036,10 @@ def test_image_estimate_uses_model_resolution_and_detail(
         (_png_data_url(1024, 768), 1405),
         (_png_data_url(100, 100), 90),
         (_png_data_url(4000, 4000), 3572),
-        ("https://example.com/photo.png", 3572),
+        ("https://example.com/photo.png", 90),
+        ("data:image/png;base64,AAAA", 3572),
     ],
-    ids=["mid_size", "below_billed_minimum", "above_billed_maximum", "remote_url"],
+    ids=["mid_size", "below_billed_minimum", "above_billed_maximum", "remote_url", "unreadable_inline"],
 )
 def test_voyage_image_estimate_follows_voyage_pixel_billing(data: str, expected: int) -> None:
     assert estimate_image_tokens(("voyage/voyage-multimodal-3.5",), data) == expected
@@ -4059,6 +4060,16 @@ def test_routing_counts_a_voyage_photo_by_its_pixels_however_the_deployment_name
     photo: Final = [{"content": [{"type": "image_base64", "image_base64": _png_data_url(1024, 768)}]}]
     counted: Final = deployment_input_tokens(None, photo, (deployment,))(deployment)
     assert 1405 <= counted < 1405 + 50
+
+
+def test_routing_admits_a_remote_voyage_image_under_a_deployment_tpm_main_admitted() -> None:
+    deployment: Final = {
+        "model_name": "photos",
+        "litellm_params": {"model": "voyage/voyage-multimodal-3.5", "api_key": "k", "tpm": 2000},
+    }
+    remote: Final = [{"content": [{"type": "image_url", "image_url": "https://example.com/photo.png"}]}]
+    counted: Final = deployment_input_tokens(None, remote, (deployment,))(deployment)
+    assert 90 <= counted < 90 + 50
 
 
 def test_routing_counts_a_voyage_content_photo_by_its_pixels_beside_a_text_that_starts_with_data() -> None:
