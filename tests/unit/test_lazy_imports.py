@@ -336,6 +336,18 @@ def test_process_forked_while_another_thread_loads_a_lazy_name_can_load_lazy_nam
         ("litellm.files.main", "CustomPricingLiteLLMParams", "litellm.types.router"),
         ("litellm.fine_tuning.main", "CustomPricingLiteLLMParams", "litellm.types.router"),
         ("litellm.rerank_api.main", "CustomPricingLiteLLMParams", "litellm.types.router"),
+        ("litellm.llms.anthropic.common_utils", "is_claude_model_target", "litellm.litellm_core_utils.claude_targets"),
+        ("litellm.llms.anthropic.common_utils", "is_claude_tool_target", "litellm.litellm_core_utils.claude_targets"),
+        (
+            "litellm.llms.anthropic.common_utils",
+            "ANTHROPIC_OAUTH_FORWARD_PROVIDERS",
+            "litellm.litellm_core_utils.anthropic_oauth_forwarding",
+        ),
+        (
+            "litellm.llms.anthropic.common_utils",
+            "resolve_used_client_oauth_token",
+            "litellm.litellm_core_utils.anthropic_oauth_forwarding",
+        ),
         (
             "litellm.integrations.anthropic_cache_control_hook",
             "supports_anthropic_cache_control",

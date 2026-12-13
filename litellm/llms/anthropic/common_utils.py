@@ -180,21 +180,6 @@ _CLAUDE_CODE_USER_AGENT_PREFIXES: Final = ("claude-cli/", "claude-code/")
 NATIVE_COMPACTION_PROVIDERS: Final = frozenset({"anthropic", "azure_ai", "vertex_ai"})
 
 
-def is_claude_tool_target(custom_llm_provider: str | None, model: str) -> bool:
-    if custom_llm_provider == "anthropic":
-        return True
-    model_lower: Final = model.lower()
-    if custom_llm_provider == "bedrock":
-        return "claude" in model_lower or ("arn:" in model_lower and ":bedrock:" in model_lower)
-    if custom_llm_provider == "azure_ai" or custom_llm_provider == "vertex_ai":
-        return "claude" in model_lower
-    return False
-
-
-def is_claude_model_target(custom_llm_provider: str | None, model: str) -> bool:
-    return "claude" in model.lower() and is_claude_tool_target(custom_llm_provider, model)
-
-
 _UNSIGNED_THINKING_DOMAINS: Final = (
     "deepseek.com",
     "minimax.io",
@@ -649,15 +634,6 @@ def is_anthropic_oauth_key(value: str | None) -> bool:
     # Handle both raw token and "Bearer <token>" format
     value = value.removeprefix("Bearer ")
     return value.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
-
-
-ANTHROPIC_OAUTH_FORWARD_PROVIDERS: Final[frozenset[str]] = frozenset((LlmProviders.ANTHROPIC.value,))
-
-
-def resolve_used_client_oauth_token(client_sent_oauth_token: object, custom_llm_provider: str | None) -> bool | None:
-    if not isinstance(client_sent_oauth_token, bool):
-        return None
-    return client_sent_oauth_token and custom_llm_provider in ANTHROPIC_OAUTH_FORWARD_PROVIDERS
 
 
 def _beta_header_values(side: str | Sequence[str] | None) -> tuple[str, ...]:

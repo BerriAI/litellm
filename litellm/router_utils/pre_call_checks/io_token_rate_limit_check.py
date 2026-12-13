@@ -32,6 +32,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm._uuid import uuid
 from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
+from litellm.litellm_core_utils.anthropic_usage_shape import is_anthropic_usage_object
 from litellm.litellm_core_utils.attempt_settlement import current_attempt_id, release_in_background, released
 from litellm.litellm_core_utils.core_helpers import coerce_token_limit
 from litellm.litellm_core_utils.internal_call_metadata import (
@@ -429,7 +430,7 @@ def _extract_response_usage(response_obj: object) -> object:
 
 
 def _openai_shaped_usage(usage: object) -> object:
-    if isinstance(usage, dict) and litellm.AnthropicConfig.is_anthropic_usage_object(usage):
+    if isinstance(usage, dict) and is_anthropic_usage_object(usage):
         return litellm.AnthropicConfig().calculate_usage(usage_object=usage, reasoning_content=None)
     return usage
 

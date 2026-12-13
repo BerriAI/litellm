@@ -96,6 +96,9 @@ if TYPE_CHECKING:
         azure_text_completions as azure_text_completions,  # noqa: PLC0414  # public re-export
     )
     from litellm._providers import (
+        base_llm_aiohttp_handler as base_llm_aiohttp_handler,  # noqa: PLC0414  # public re-export
+    )
+    from litellm._providers import (
         base_llm_http_handler as base_llm_http_handler,  # noqa: PLC0414  # public re-export
     )
     from litellm._providers import (
@@ -417,7 +420,6 @@ from .litellm_core_utils.prompt_templates.factory import (
 from .litellm_core_utils.streaming_chunk_builder_utils import (
     ChunkProcessor as ChunkProcessor,  # noqa: PLC0414  # public re-export
 )
-from .llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
 from .llms.custom_llm import custom_chat_llm_router
 from .types.llms.anthropic import AnthropicThinkingParam
 from .types.llms.openai import (
@@ -443,7 +445,6 @@ from .types.utils import (
 
 ####### ENVIRONMENT VARIABLES ###################
 # vertex_text_to_speech is now replaced by VertexAITextToSpeechConfig
-base_llm_aiohttp_handler = BaseLLMAIOHTTPHandler()
 
 MOCK_RESPONSE_TYPE = str | Exception | dict | ModelResponse | ModelResponseStream
 
@@ -2846,7 +2847,7 @@ def _complete_aiohttp_openai(
 
     if extra_headers is not None:
         optional_params["extra_headers"] = extra_headers
-    return base_llm_aiohttp_handler.completion(
+    return _providers.base_llm_aiohttp_handler.completion(
         model=model,
         messages=messages,
         headers=headers,

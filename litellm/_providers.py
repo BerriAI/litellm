@@ -12,14 +12,16 @@ from litellm._lazy_imports import BoundAttributes
 from litellm._provider_install import ProviderNotInstalledError, import_provider_module, provider_of
 
 if TYPE_CHECKING:
+    from litellm.litellm_core_utils.claude_targets import is_claude_tool_target
     from litellm.llms.anthropic.chat import AnthropicChatCompletion
     from litellm.llms.anthropic.common_utils import (
         AnthropicModelInfo,
         anthropic_server_tool_call_params,
         anthropic_server_tool_calls,
-        is_claude_tool_target,
+        is_claude_code_one_shot_subagent_request,
         merge_anthropic_beta_headers,
         supports_anthropic_cache_control,
+        tool_call_is_rebuilt_as_server_tool_use,
         validated_object_mapping,
     )
     from litellm.llms.anthropic.messages.native.utils import anthropic_stop_reason, openai_chat_refusal_text
@@ -88,6 +90,7 @@ if TYPE_CHECKING:
     from litellm.llms.codestral.completion.handler import CodestralTextCompletion
     from litellm.llms.cohere.common_utils import CohereModelInfo
     from litellm.llms.cohere.embed import handler as cohere_embed
+    from litellm.llms.custom_httpx.aiohttp_handler import BaseLLMAIOHTTPHandler
     from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
     from litellm.llms.databricks.common_utils import DatabricksBase
     from litellm.llms.databricks.embed.handler import DatabricksEmbeddingHandler
@@ -221,11 +224,13 @@ if TYPE_CHECKING:
     vertex_partner_models_chat_completion: VertexAIPartnerModels
     watsonx_chat_completion: WatsonXChatHandler
 
+    base_llm_aiohttp_handler: BaseLLMAIOHTTPHandler
     base_llm_http_handler: BaseLLMHTTPHandler
 
 
 PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
     {
+        "BaseLLMAIOHTTPHandler": ("litellm.llms.custom_httpx.aiohttp_handler", "BaseLLMAIOHTTPHandler"),
         "BaseLLMHTTPHandler": ("litellm.llms.custom_httpx.llm_http_handler", "BaseLLMHTTPHandler"),
         "get_fireworks_served_model": ("litellm.llms.fireworks_ai.common_utils", "get_fireworks_served_model"),
         "AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY": (
@@ -386,7 +391,11 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         ),
         "infer_openai_data_residency": ("litellm.llms.openai.data_residency", "infer_openai_data_residency"),
         "is_bedrock_service_tier_rejection": ("litellm.llms.bedrock.common_utils", "is_bedrock_service_tier_rejection"),
-        "is_claude_tool_target": ("litellm.llms.anthropic.common_utils", "is_claude_tool_target"),
+        "is_claude_code_one_shot_subagent_request": (
+            "litellm.llms.anthropic.common_utils",
+            "is_claude_code_one_shot_subagent_request",
+        ),
+        "is_claude_tool_target": ("litellm.litellm_core_utils.claude_targets", "is_claude_tool_target"),
         "is_foundry_project_agent": ("litellm.llms.azure_ai.common_utils", "is_foundry_project_agent"),
         "is_native_vertex_batch_output_row": (
             "litellm.llms.vertex_ai.batches.transformation",
@@ -430,6 +439,10 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         "run_aws_signing": ("litellm.llms.bedrock.base_aws_llm", "run_aws_signing"),
         "run_off_loop_if_aws": ("litellm.llms.bedrock.base_aws_llm", "run_off_loop_if_aws"),
         "supports_anthropic_cache_control": ("litellm.llms.anthropic.common_utils", "supports_anthropic_cache_control"),
+        "tool_call_is_rebuilt_as_server_tool_use": (
+            "litellm.llms.anthropic.common_utils",
+            "tool_call_is_rebuilt_as_server_tool_use",
+        ),
         "titan_embedding_usage_from_batch_output": (
             "litellm.llms.bedrock.batches.transformation",
             "titan_embedding_usage_from_batch_output",
@@ -445,6 +458,7 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
 
 PROVIDER_INSTANCES: Final[Mapping[str, str]] = MappingProxyType(
     {
+        "base_llm_aiohttp_handler": "BaseLLMAIOHTTPHandler",
         "base_llm_http_handler": "BaseLLMHTTPHandler",
         "anthropic_chat_completions": "AnthropicChatCompletion",
         "azure_ai_embedding": "AzureAIEmbedding",
@@ -652,6 +666,7 @@ __all__ = [
     "import_provider_module",
     "infer_openai_data_residency",
     "is_bedrock_service_tier_rejection",
+    "is_claude_code_one_shot_subagent_request",
     "is_claude_tool_target",
     "is_foundry_project_agent",
     "is_native_vertex_batch_output_row",
@@ -683,6 +698,7 @@ __all__ = [
     "run_off_loop_if_aws",
     "supports_anthropic_cache_control",
     "titan_embedding_usage_from_batch_output",
+    "tool_call_is_rebuilt_as_server_tool_use",
     "uses_azure_entra_id_auth",
     "validated_object_mapping",
     "vertex_ai_non_gemini",
