@@ -16,6 +16,14 @@ _apply_process_defaults()
 
 ### INIT VARIABLES #########################
 import os
+
+if os.getenv("LITELLM_LAZY_LOADING", "").lower() in ("1", "true", "yes", "on") and os.getenv(
+    "LITELLM_DISABLE_LAZY_LOADING", ""
+).lower() not in ("1", "true", "yes", "on"):
+    from litellm._deferred_packages import defer as _defer_packages
+
+    _defer_packages(frozenset({"openai"}), ("openai.types",))
+
 import threading
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from itertools import groupby
