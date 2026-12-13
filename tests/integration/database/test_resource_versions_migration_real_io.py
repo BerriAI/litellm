@@ -447,6 +447,25 @@ def test_replaying_migration_adds_checks_missing_from_a_schema_push() -> None:
         _assert_history_checks(database_url)
 
 
+def test_schema_owner_needs_ledger_access_before_upgrading(monkeypatch: pytest.MonkeyPatch) -> None:
+    with scratch_database("history_ledger") as database_url, psycopg.connect(database_url, autocommit=True) as owner:
+        owner.execute(
+            "CREATE TABLE _prisma_migrations (migration_name text, finished_at timestamp, rolled_back_at timestamp)"
+        )
+        owner.execute("GRANT CREATE ON SCHEMA public TO pg_monitor")
+        monkeypatch.setenv("PGOPTIONS", "-c role=pg_monitor")
+        with psycopg.connect(database_url) as checker:
+            checker.execute('CREATE TABLE "LiteLLM_AgentsTable" (agent_id text PRIMARY KEY)')
+        env: Final = {"DATABASE_URL": database_url}
+        with pytest.raises(RuntimeError, match="SELECT on .*_prisma_migrations"):
+            utils.ProxyExtrasDBManager.check_resource_version_storage(env, use_migrate=False)
+        owner.execute("GRANT SELECT ON _prisma_migrations TO pg_monitor")
+        utils.ProxyExtrasDBManager.check_resource_version_storage(env, use_migrate=False)
+        owner.execute("INSERT INTO _prisma_migrations VALUES (%s, now(), NULL)", (MIGRATION,))
+        with pytest.raises(RuntimeError, match="LiteLLM_AgentsTable.version"):
+            utils.ProxyExtrasDBManager.check_resource_version_storage(env, use_migrate=False)
+
+
 @pytest.mark.parametrize("quoting", ("on", "off"))
 def test_provisioned_push_preflight_needs_no_ledger_select(
     upgraded: tuple[str, Rows], monkeypatch: pytest.MonkeyPatch, quoting: str
