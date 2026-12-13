@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 from collections.abc import Mapping
 from typing import Final
@@ -39,7 +40,14 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_exception_handler import UserAPIKeyAuthExceptionHandler, _as_proxy_exception
+from litellm.proxy.auth.auth_utils import is_invalid_virtual_key_error
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
+from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.request_error_tracking import RequestErrorAccumulator
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+from litellm.proxy.utils import PrismaClient, dequeue_spend_logs
+from litellm.responses.streaming_iterator import drain_logging_tasks
+from tests.unit.proxy.rust_auth_stores import native_database_failure
 
 
 class _EngineHttp500:
@@ -218,22 +226,12 @@ async def test_handle_authentication_error_transient_outage_503_keeps_retry_word
     "prisma_error",
     [
         DataError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
-        UniqueViolationError(
-            data={"user_facing_error": {"meta": {"table": "test_table"}}}
-        ),
-        ForeignKeyViolationError(
-            data={"user_facing_error": {"meta": {"table": "test_table"}}}
-        ),
-        MissingRequiredValueError(
-            data={"user_facing_error": {"meta": {"table": "test_table"}}}
-        ),
+        UniqueViolationError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
+        ForeignKeyViolationError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
+        MissingRequiredValueError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
         RawQueryError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
-        TableNotFoundError(
-            data={"user_facing_error": {"meta": {"table": "test_table"}}}
-        ),
-        RecordNotFoundError(
-            data={"user_facing_error": {"meta": {"table": "test_table"}}}
-        ),
+        TableNotFoundError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
+        RecordNotFoundError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
     ],
 )
 async def test_handle_authentication_error_data_layer_errors_do_not_fall_back(
@@ -270,6 +268,8 @@ async def test_handle_authentication_error_data_layer_errors_do_not_fall_back(
         TimeoutError("timed out"),
         asyncio.TimeoutError(),
         OSError("network is unreachable"),
+        native_database_failure("unreachable"),
+        native_database_failure("capacity"),
         HTTPClientClosedError(),
         PrismaError("can't reach database server"),
         RawQueryError(
@@ -436,9 +436,7 @@ async def test_handle_authentication_error_budget_exceeded():
     # Test with budget exceeded error
     from litellm.exceptions import BudgetExceededError
 
-    budget_error = BudgetExceededError(
-        message="Budget exceeded", current_cost=100, max_budget=100
-    )
+    budget_error = BudgetExceededError(message="Budget exceeded", current_cost=100, max_budget=100)
 
     with pytest.raises(ProxyException) as exc_info:
         await handler.handle_authentication_error(
@@ -945,9 +943,10 @@ async def test_auth_failure_logs_requester_ip_address(
 
 
 @pytest.mark.asyncio
-async def test_auth_failure_keeps_existing_requester_ip_address():
-    """An IP already recorded upstream (e.g. a trusted-proxy resolved value) wins over
-    the socket peer."""
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+async def test_auth_failure_replaces_a_client_supplied_requester_ip_address(metadata_key):
+    """Auth rejections run before the proxy records the caller, so an IP or User-Agent in the
+    body's metadata came from the client and is replaced by the request's own."""
     with (
         patch("litellm.proxy.auth.auth_exception_handler.seed_request_identity"),
         patch(
@@ -969,14 +968,15 @@ async def test_auth_failure_keeps_existing_requester_ip_address():
                     code=status.HTTP_401_UNAUTHORIZED,
                 ),
                 _http_request(),
-                {"metadata": {"requester_ip_address": "198.51.100.4"}},
+                {metadata_key: {"requester_ip_address": "198.51.100.4", "user_agent": "forged/1"}},
                 "/v1/chat/completions",
                 None,
                 "sk-bad-key",
             )
 
-    logged_request_data = mock_hook.call_args[1]["request_data"]
-    assert logged_request_data["metadata"]["requester_ip_address"] == "198.51.100.4"
+    logged_metadata = mock_hook.call_args[1]["request_data"][metadata_key]
+    assert logged_metadata["requester_ip_address"] == "10.1.2.3"
+    assert "user_agent" not in logged_metadata
 
 
 @pytest.mark.asyncio
@@ -1097,6 +1097,116 @@ async def test_auth_failure_logs_user_agent(request_data: dict[str, object], met
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, body",
+    [
+        pytest.param("/v1/responses", {"input": "hi", "metadata": {"native": "keep-me"}}, id="responses"),
+        pytest.param("/v1/messages", {"messages": [], "metadata": {"native": "keep-me"}}, id="messages"),
+    ],
+)
+async def test_auth_failure_client_context_survives_spend_logs_header_on_litellm_metadata_routes(
+    route: str, body: dict[str, object]
+) -> None:
+    """Callbacks on these routes read `litellm_metadata`, which the spend-logs header creates,
+    so the caller's IP and User-Agent must land there and not only in `metadata`."""
+    with (
+        patch(  # test-quality-ok: handler reads proxy_server globals at call time
+            "litellm.proxy.auth.auth_exception_handler.seed_request_identity"
+        ),
+        patch(  # test-quality-ok: handler reads proxy_server globals at call time
+            "litellm.proxy.proxy_server.proxy_logging_obj.post_call_failure_hook",
+            new_callable=AsyncMock,
+            return_value=None,
+        ) as mock_hook,
+        patch(  # test-quality-ok: handler reads proxy_server globals at call time
+            "litellm.proxy.proxy_server.general_settings",
+            {"allow_requests_on_db_unavailable": False},
+        ),
+    ):
+        with pytest.raises(ProxyException):
+            await UserAPIKeyAuthExceptionHandler._handle_authentication_error(
+                ProxyException(
+                    message="Invalid API key",
+                    type=ProxyErrorTypes.auth_error,
+                    param=None,
+                    code=status.HTTP_401_UNAUTHORIZED,
+                ),
+                _http_request(
+                    headers={
+                        "user-agent": "abusive-client/9.9",
+                        "x-litellm-spend-logs-metadata": '{"marker": "routed"}',
+                    }
+                ),
+                {"model": "gpt-4o", **body},
+                route,
+                None,
+                "sk-bad-key",
+            )
+
+    logged: Final = mock_hook.call_args[1]["request_data"]
+    assert logged["litellm_metadata"] == {
+        "requester_ip_address": "10.1.2.3",
+        "user_agent": "abusive-client/9.9",
+        "spend_logs_metadata": {"marker": "routed"},
+    }
+    assert logged["metadata"]["native"] == "keep-me"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_data, metadata_key, route, header",
+    [
+        pytest.param(
+            {"model": "gpt-4o"}, "metadata", "/v1/completions", "litellm-enable-message-redaction", id="metadata"
+        ),
+        pytest.param(
+            {"litellm_metadata": {}},
+            "litellm_metadata",
+            "/v1/responses",
+            "x-litellm-enable-message-redaction",
+            id="litellm_metadata",
+        ),
+    ],
+)
+async def test_auth_failure_logs_the_redaction_header(
+    request_data: dict[str, object], metadata_key: str, route: str, header: str
+) -> None:
+    """Auth gate rejections never reach `add_litellm_data_to_request`, which is what
+    records the request headers, so the failure log could not tell that the caller
+    asked for redaction."""
+    with (
+        patch(  # test-quality-ok: handler reads proxy_server globals at call time
+            "litellm.proxy.auth.auth_exception_handler.seed_request_identity"
+        ),
+        patch(  # test-quality-ok: handler reads proxy_server globals at call time
+            "litellm.proxy.proxy_server.proxy_logging_obj.post_call_failure_hook",
+            new_callable=AsyncMock,
+            return_value=None,
+        ) as mock_hook,
+        patch(  # test-quality-ok: handler reads proxy_server globals at call time
+            "litellm.proxy.proxy_server.general_settings",
+            {"allow_requests_on_db_unavailable": False},
+        ),
+    ):
+        with pytest.raises(ProxyException):
+            await UserAPIKeyAuthExceptionHandler._handle_authentication_error(
+                ProxyException(
+                    message="Invalid API key",
+                    type=ProxyErrorTypes.auth_error,
+                    param=None,
+                    code=status.HTTP_401_UNAUTHORIZED,
+                ),
+                _http_request(headers={header: "true", "authorization": "Bearer sk-bad-key"}),
+                request_data,
+                route,
+                None,
+                "sk-bad-key",
+            )
+
+    assert mock_hook.call_args[1]["request_data"][metadata_key]["headers"] == {header: "true"}
+
+
+@pytest.mark.asyncio
 async def test_auth_failure_without_headers_scope_still_raises_original_error() -> None:
     """A request scope with no `headers` entry must surface the auth error itself, not a
     `KeyError` from reading the User-Agent."""
@@ -1140,14 +1250,165 @@ def _marked_malformed_key_error() -> HTTPException:
     return error
 
 
+async def _reject_and_read_failure_row(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    route: str,
+    headers: dict[str, str],
+    request_data: dict[str, object],
+    recorder: _AuthFailureRecorder | None = None,
+) -> tuple[ProxyException, Mapping[str, object]]:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.db import db_spend_update_writer as writer_module
+
+    database: Final = PrismaClient(database_url="postgresql://unused", proxy_logging_obj=proxy_server.proxy_logging_obj)
+    monkeypatch.setattr(database, "spend_log_transactions", [])
+    monkeypatch.setattr(database, "_spend_log_transactions_lock", asyncio.Lock())
+    spend_writer: Final = DBSpendUpdateWriter()
+    monkeypatch.setattr(writer_module, "request_error_accumulator", RequestErrorAccumulator())
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [*([recorder] if recorder is not None else []), ProxyDBLogger(spend_writer=lambda: spend_writer)],
+    )
+    monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": False})
+    try:
+        with pytest.raises(ProxyException) as exc_info:
+            await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+                error, _http_request(headers=headers), request_data, route, None, "sk-test"
+            )
+    finally:
+        await drain_logging_tasks()
+        rows: Final = await dequeue_spend_logs(database, len(database.spend_log_transactions))
+    (row,) = rows
+    row_metadata: Final = json.loads(row["metadata"])
+    assert isinstance(row_metadata, dict)
+    return exc_info.value, row_metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_kind, expect_invalid_key",
+    [("budget", False), ("unauthorized", False), ("malformed_key", True)],
+)
+async def test_auth_failure_row_keeps_spend_logs_metadata_header(
+    monkeypatch: pytest.MonkeyPatch, error_kind: str, expect_invalid_key: bool
+) -> None:
+    monkeypatch.setattr(litellm, "budget_exceeded_status_code", 429)
+    errors: Final = {
+        "budget": BudgetExceededError(current_cost=2, max_budget=1),
+        "unauthorized": HTTPException(status_code=401, detail="Invalid API key"),
+        "malformed_key": _marked_malformed_key_error(),
+    }
+    error: Final = errors[error_kind]
+    expected: Final = _as_proxy_exception(error)
+
+    raised, row_metadata = await _reject_and_read_failure_row(
+        monkeypatch,
+        error,
+        "/v1/chat/completions",
+        {"x-litellm-spend-logs-metadata": '{"marker": "rejected-call", "attempt": 2}'},
+        {"model": "gpt-4o"},
+    )
+
+    assert (raised.code, raised.type, raised.message) == (expected.code, expected.type, expected.message)
+    assert is_invalid_virtual_key_error(raised) is expect_invalid_key
+    assert row_metadata["status"] == "failure"
+    assert row_metadata["spend_logs_metadata"] == {"marker": "rejected-call", "attempt": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header, body, expected",
+    [
+        pytest.param(
+            '{"marker": "header"}',
+            {"metadata": {"spend_logs_metadata": {"marker": "body"}}},
+            {"marker": "header"},
+            id="header_overrides_body_like_successful_requests",
+        ),
+        pytest.param(
+            '{"marker": "header"}',
+            {"metadata": {}, "litellm_metadata": {"spend_logs_metadata": {"marker": "body"}}},
+            {"marker": "header"},
+            id="chat_body_with_both_metadata_buckets",
+        ),
+        pytest.param("{}", {"metadata": {"spend_logs_metadata": {"marker": "body"}}}, {}, id="empty_object_header"),
+        pytest.param(
+            "{not json", {"metadata": {"spend_logs_metadata": {"marker": "body"}}}, {"marker": "body"}, id="malformed"
+        ),
+        pytest.param(
+            '["marker"]', {"metadata": {"spend_logs_metadata": {"marker": "body"}}}, {"marker": "body"}, id="non_object"
+        ),
+        pytest.param(None, {"metadata": {"spend_logs_metadata": {"marker": "body"}}}, {"marker": "body"}, id="missing"),
+        pytest.param("{not json", {"metadata": {}}, None, id="malformed_without_body_value"),
+        pytest.param(None, {"metadata": {}}, None, id="missing_without_body_value"),
+    ],
+)
+async def test_auth_failure_row_spend_logs_metadata_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    header: str | None,
+    body: dict[str, object],
+    expected: dict[str, object] | None,
+) -> None:
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o", **body}
+    original_request_data: Final = copy.deepcopy(request_data)
+
+    _, row_metadata = await _reject_and_read_failure_row(
+        monkeypatch,
+        HTTPException(status_code=401, detail="Invalid API key"),
+        "/v1/chat/completions",
+        {"x-litellm-spend-logs-metadata": header} if header is not None else {},
+        request_data,
+    )
+
+    assert row_metadata["spend_logs_metadata"] == expected
+    assert request_data == original_request_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, body",
+    [
+        pytest.param("/v1/responses", {"input": "hi", "metadata": {"native": "keep-me"}}, id="responses"),
+        pytest.param("/v1/messages", {"messages": [], "metadata": {"native": "keep-me"}}, id="messages"),
+    ],
+)
+async def test_auth_failure_row_keeps_spend_logs_metadata_header_on_litellm_metadata_routes(
+    monkeypatch: pytest.MonkeyPatch, route: str, body: dict[str, object]
+) -> None:
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o", **body}
+    original_request_data: Final = copy.deepcopy(request_data)
+    recorder: Final = _AuthFailureRecorder()
+
+    _, row_metadata = await _reject_and_read_failure_row(
+        monkeypatch,
+        BudgetExceededError(current_cost=2, max_budget=1),
+        route,
+        {"x-litellm-spend-logs-metadata": '{"marker": "routed"}'},
+        request_data,
+        recorder,
+    )
+
+    assert row_metadata["spend_logs_metadata"] == {"marker": "routed"}
+    assert recorder.data is not None
+    litellm_metadata: Final = recorder.data["litellm_metadata"]
+    metadata: Final = recorder.data["metadata"]
+    assert isinstance(litellm_metadata, Mapping)
+    assert isinstance(metadata, Mapping)
+    assert litellm_metadata["spend_logs_metadata"] == {"marker": "routed"}
+    assert metadata["native"] == "keep-me"
+    assert request_data == original_request_data
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "auth_error,expect_traceback,expect_level",
     [
         pytest.param(
-            ProxyException(
-                message="Authentication Error", type=ProxyErrorTypes.auth_error, param=None, code=401
-            ),
+            ProxyException(message="Authentication Error", type=ProxyErrorTypes.auth_error, param=None, code=401),
             False,
             "WARNING",
             id="proxy_exception_401_warning_no_traceback",
@@ -1179,7 +1440,9 @@ def _marked_malformed_key_error() -> HTTPException:
         ),
     ],
 )
-async def test_handle_authentication_error_traceback_only_for_unexpected_errors(auth_error, expect_traceback, expect_level, caplog):
+async def test_handle_authentication_error_traceback_only_for_unexpected_errors(
+    auth_error, expect_traceback, expect_level, caplog
+):
     """Regression for LIT-6043: expected 4xx auth rejections must not format a
     traceback via logger.exception; malformed virtual keys log at WARNING."""
     handler = UserAPIKeyAuthExceptionHandler()
@@ -1203,7 +1466,10 @@ async def test_handle_authentication_error_traceback_only_for_unexpected_errors(
             try:
                 raise auth_error
             except Exception as caught:
-                with caplog.at_level(expect_level, logger="LiteLLM Proxy"), pytest.raises((ProxyException, HTTPException)):
+                with (
+                    caplog.at_level(expect_level, logger="LiteLLM Proxy"),
+                    pytest.raises((ProxyException, HTTPException)),
+                ):
                     await handler.handle_authentication_error(
                         caught,
                         MagicMock(),

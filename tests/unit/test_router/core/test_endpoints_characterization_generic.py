@@ -10,6 +10,7 @@ The Python core binds litellm's own functions for some of these endpoints instea
 ``endpoints_helpers.py``), so every call shows up in ``host.calls``.
 """
 
+import asyncio
 import re
 import inspect
 import uuid
@@ -20,13 +21,22 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.constants import REALTIME_SESSION_ENDED_ABNORMALLY_KEY, REALTIME_SESSION_SUCCESS_LOGGED_KEY
+from litellm.constants import (
+    REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
+    REALTIME_SESSION_FAILURE_LOGGED_KEY,
+    REALTIME_SESSION_REFUSAL_KEY,
+    REALTIME_SESSION_SUCCESS_LOGGED_KEY,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
+from litellm.redis.stores.connection import RedisStores
+from litellm.redis.stores.router_usage import RouterUsage, RouterUsageStore, UsageCounter
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_core import RouterCore
+from litellm.router_utils import cooldown_handlers
 from litellm.types.videos.utils import encode_video_id_with_provider
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost, patch_direct_endpoints
-from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment
+from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rust_core
 
 MESSAGES: Final = [{"role": "user", "content": "hi"}]
 MakeCore = Callable[..., RouterCore]
@@ -195,7 +205,7 @@ async def test_sync_generic_endpoints_set_no_routing_hidden_params(
     assert response._hidden_params == {}
 
 
-@pytest.mark.parametrize("endpoint", ["ocr", "generate_content"])
+@pytest.mark.parametrize("endpoint", ["ocr", "video_generation"])
 async def test_sync_generic_endpoints_are_not_retried(make_core: MakeCore, host: EndpointHost, endpoint: str):
     host.answer("openai/d1", litellm.InternalServerError(message="boom", llm_provider="openai", model="d1"))
     _, request = ROUTED_SYNC[endpoint]
@@ -383,6 +393,83 @@ async def test_a_realtime_session_counts_a_deployment_success_only_when_it_ended
     assert core.health().store.get_cache("d1:successes", local_only=True) == counted
 
 
+async def test_a_realtime_session_refused_for_a_rejected_key_cools_its_deployment_down(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("g", "d1"), deployment("g", "d2")], num_retries=0)
+    rejected_key: Final = litellm.AuthenticationError(
+        message="Incorrect API key provided", llm_provider="openai", model="gpt-realtime-2.1"
+    )
+    await core._arealtime(
+        model="g",
+        litellm_logging_obj=_realtime_session_logging(
+            {REALTIME_SESSION_FAILURE_LOGGED_KEY: True, REALTIME_SESSION_REFUSAL_KEY: rejected_key}
+        ),
+    )
+    for _ in range(20):
+        await core._arealtime(
+            model="g", litellm_logging_obj=_realtime_session_logging({REALTIME_SESSION_SUCCESS_LOGGED_KEY: True})
+        )
+    refused_deployment: Final = host.calls[0].deployment_id
+    assert refused_deployment in {"d1", "d2"}
+    assert refused_deployment not in {call.deployment_id for call in host.calls[1:]}
+
+
+async def test_a_realtime_session_refused_for_a_rejected_key_fires_the_cooldown_event(
+    make_core: MakeCore, host: EndpointHost, monkeypatch: pytest.MonkeyPatch
+):
+    fired: Final[list[tuple[str, object, object]]] = []  # mutable-ok: appended as the events fire
+
+    async def record(ctx: object, deployment_id: str, exception_status: object, cooldown_time: object) -> None:
+        fired.append((deployment_id, exception_status, cooldown_time))
+
+    monkeypatch.setattr(cooldown_handlers, "router_cooldown_event_callback", record)
+    core: Final = make_core(model_list=[deployment("g", "d1"), deployment("g", "d2")], num_retries=0, cooldown_time=7)
+    rejected_key: Final = litellm.AuthenticationError(
+        message="Incorrect API key provided", llm_provider="openai", model="gpt-realtime-2.1"
+    )
+    await core._arealtime(
+        model="g",
+        litellm_logging_obj=_realtime_session_logging(
+            {REALTIME_SESSION_FAILURE_LOGGED_KEY: True, REALTIME_SESSION_REFUSAL_KEY: rejected_key}
+        ),
+    )
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    assert fired == [(host.calls[0].deployment_id, 401, 7)]
+
+
+class _RefusingUsage(RouterUsageStore):
+    async def increment(self, counter: UsageCounter, value: float, ttl: int) -> float | None:
+        raise ConnectionError("the usage store is down")
+
+
+class _RefusingUsageHost(EndpointHost):
+    __slots__ = ()
+
+    def router_usage(self, redis: RedisStores) -> RouterUsage:
+        return _RefusingUsage(redis.router_usage())
+
+
+async def test_a_refused_realtime_session_whose_failure_cannot_be_recorded_still_ends_normally(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    refusing_host: Final = _RefusingUsageHost()
+    patch_direct_endpoints(monkeypatch, refusing_host)
+    core: Final = rust_core(refusing_host, model_list=[deployment("g", "d1", rpm=5)], num_retries=0)
+    rejected_key: Final = litellm.AuthenticationError(
+        message="Incorrect API key provided", llm_provider="openai", model="gpt-realtime-2.1"
+    )
+    await core._arealtime(
+        model="g",
+        litellm_logging_obj=_realtime_session_logging(
+            {REALTIME_SESSION_FAILURE_LOGGED_KEY: True, REALTIME_SESSION_REFUSAL_KEY: rejected_key}
+        ),
+    )
+    assert refusing_host.deployments_called() == ["d1"]
+
+
 async def test_generic_endpoint_with_an_unknown_group_raises_without_calling_the_host(
     make_core: MakeCore, host: EndpointHost
 ):
@@ -429,6 +516,32 @@ async def test_a_plain_response_id_without_a_model_fails_with_type_error(make_co
     with pytest.raises(TypeError, match="missing 1 required positional argument: 'model'"):
         await core.aget_responses(response_id="resp_plain")
     assert host.calls == []
+
+
+@pytest.mark.parametrize("retrieval_query_param", ["retrievalQuery", "retrieval_query"])
+@pytest.mark.parametrize("endpoint", ["avector_store_search", "vector_store_search"])
+async def test_a_deployments_raw_retrieval_query_never_reaches_a_routed_vector_store_search(
+    make_core: MakeCore, host: EndpointHost, endpoint: str, retrieval_query_param: str
+):
+    from_deployment: Final = {"text": "from the deployment"}
+    core: Final = make_core(
+        model_list=[
+            deployment(
+                "g",
+                "d1",
+                **{
+                    retrieval_query_param: from_deployment,
+                    "extra_body": {retrieval_query_param: from_deployment, "kept": 1},
+                },
+            )
+        ]
+    )
+
+    await _call(core, endpoint, {"model": "g", "vector_store_id": "v", "query": "q"})
+
+    sent: Final = host.calls[0].kwargs
+    assert retrieval_query_param not in sent
+    assert sent["extra_body"] == {"kept": 1}
 
 
 # --- container ids ------------------------------------------------------------------------
@@ -548,6 +661,84 @@ async def test_llm_passthrough_rewrites_the_group_name_in_the_endpoint_to_the_pr
         "/model/us.anthropic.claude/invoke",
         "bedrock",
     )
+
+
+@pytest.mark.parametrize(
+    "model, endpoint, expected",
+    [
+        (
+            "bedrock/invoke/us.anthropic.claude-sonnet-5-5",
+            "/model/g/invoke-with-response-stream",
+            "/model/us.anthropic.claude-sonnet-5-5/invoke-with-response-stream",
+        ),
+        (
+            "bedrock/converse/us.anthropic.claude-sonnet-5-5",
+            "/model/g/converse-stream",
+            "/model/us.anthropic.claude-sonnet-5-5/converse-stream",
+        ),
+        ("hosted_vllm/openai/gpt-oss-20b", "/v1/models/g", "/v1/models/openai/gpt-oss-20b"),
+    ],
+)
+async def test_llm_passthrough_sends_the_provider_model_id_without_a_bedrock_route_marker(
+    make_core: MakeCore, host: EndpointHost, model: str, endpoint: str, expected: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model=model)])
+    await core.allm_passthrough_route(model="g", method="POST", endpoint=endpoint)
+    assert host.calls[0].kwargs["endpoint"] == expected
+
+
+@pytest.mark.parametrize("route", ["bedrock/", "bedrock/invoke/", "bedrock/converse/"])
+async def test_llm_passthrough_drops_the_region_path_from_a_bedrock_model(
+    make_core: MakeCore, host: EndpointHost, route: str
+):
+    core: Final = make_core(
+        model_list=[deployment("g", "d1", model=f"{route}us-west-2/us.anthropic.claude-sonnet-5-5")]
+    )
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/model/g/invoke")
+    assert host.calls[0].kwargs["endpoint"] == "/model/us.anthropic.claude-sonnet-5-5/invoke"
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        (
+            "bedrock/llama/arn:aws:bedrock:us-east-1:123456789012:imported-model/abc123def456",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:imported-model%2Fabc123def456/invoke",
+        ),
+        (
+            "bedrock/invoke/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc123def456",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment%2Fabc123def456/invoke",
+        ),
+        (
+            "bedrock/us-west-2/arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123",
+            "/model/arn:aws:bedrock:us-west-2:123456789012:application-inference-profile%2Fabc123/invoke",
+        ),
+    ],
+)
+async def test_llm_passthrough_sends_a_bedrock_arn_model_as_one_path_segment_without_its_spec_marker(
+    make_core: MakeCore, host: EndpointHost, model: str, expected: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model=model)])
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/model/g/invoke")
+    assert host.calls[0].kwargs["endpoint"] == expected
+
+
+@pytest.mark.parametrize("route", ["bedrock/", "bedrock/invoke/", "bedrock/converse/"])
+async def test_llm_passthrough_sends_the_cost_map_target_of_a_bedrock_latest_alias(
+    make_core: MakeCore, host: EndpointHost, route: str
+):
+    target: Final = get_model_latest_aliases()["bedrock"]["claude-haiku-latest"]
+    core: Final = make_core(model_list=[deployment("g", "d1", model=f"{route}claude-haiku-latest")])
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/model/g/invoke")
+    assert host.calls[0].kwargs["endpoint"] == f"/model/{target}/invoke"
+
+
+async def test_llm_passthrough_sends_a_callback_routed_model_with_no_provider_as_written(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="arize/my-prompt")])
+    await core.allm_passthrough_route(model="g", method="POST", endpoint="/model/g/invoke")
+    assert host.calls[0].kwargs["endpoint"] == "/model/arize/my-prompt/invoke"
 
 
 async def test_llm_passthrough_forwards_the_request_client(make_core: MakeCore, host: EndpointHost):

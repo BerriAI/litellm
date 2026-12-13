@@ -1,9 +1,13 @@
 import asyncio
 import base64
 import importlib
+import logging
 import os
 import shutil
+import sys
 import tempfile
+import threading
+import time
 from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -133,13 +137,28 @@ HOST_ONLY_ENVIRONMENT: Final = frozenset(
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
+
+def run_in_utc() -> None:
+    os.environ["TZ"] = "UTC"  # test-quality-ok: the clock zone must be set before litellm imports
+    time.tzset()
+
+
+run_in_utc()
+
+
 import litellm  # noqa: E402  # litellm reads LITELLM_LOCAL_MODEL_COST_MAP at import
-import litellm.utils as litellm_utils_module  # noqa: E402  # same import-time dependency
 from litellm._logging import ALL_LOGGERS  # noqa: E402  # same import-time dependency
 from litellm.anthropic_beta_headers_manager import (
     reload_beta_headers_config,  # noqa: E402  # same import-time dependency
 )
+from litellm.litellm_core_utils.cached_imports import (  # noqa: E402  # same import-time dependency
+    clear_cached_imports,
+)
+from litellm.litellm_core_utils.get_model_cost_map import (  # noqa: E402  # same import-time dependency
+    model_cost_inputs,
+)
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER  # noqa: E402  # same import-time dependency
+from litellm.litellm_core_utils.model_cost_table import publish  # noqa: E402  # same import-time dependency
 from litellm.litellm_core_utils.prompt_templates import (
     factory as prompt_factory_module,  # noqa: E402  # same import-time dependency
 )
@@ -233,6 +252,12 @@ RESTORED_GLOBALS: Final = (
     "anthropic_models",
     "token_counter",
     "initialized_langfuse_clients",
+)
+IMPORTED_LISTS: Final = MappingProxyType(
+    {
+        name: (getattr(litellm, name), tuple(getattr(litellm, name)))
+        for name in ("_known_custom_logger_compatible_callbacks",)
+    }
 )
 MODULE_LEVEL_CLIENTS: Final = ("module_level_client", "module_level_aclient")
 SESSION_CLIENTS: Final = ("base_llm_aiohttp_handler", "httpx_client", "aclient", "client")
@@ -388,6 +413,16 @@ def isolate_host_environment(isolated_aws_config_files: tuple[Path, Path]) -> It
 
 
 @pytest.fixture(autouse=True)
+def isolate_exception_hooks() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as hooks:
+        hooks.setattr(sys, "excepthook", sys.excepthook)
+        hooks.setattr(sys, "unraisablehook", sys.unraisablehook)
+        hooks.setattr(threading, "excepthook", threading.excepthook)
+        hooks.setattr(logging, "lastResort", logging.lastResort)
+        yield
+
+
+@pytest.fixture(autouse=True)
 def isolate_litellm_globals() -> Iterator[None]:
     original_callbacks: Final = {name: list(getattr(litellm, name) or []) for name in CALLBACK_LISTS}
     original_callback_holders: Final = frozenset(routers_holding_global_callbacks)
@@ -402,6 +437,7 @@ def isolate_litellm_globals() -> Iterator[None]:
     }
     original_tool_policy_registry: Final = tool_registry_writer_module._tool_policy_registry
     _flush_client_caches()
+    clear_cached_imports()
     for name in CALLBACK_LISTS:
         setattr(litellm, name, [])
     routers_holding_global_callbacks.clear()
@@ -410,8 +446,12 @@ def isolate_litellm_globals() -> Iterator[None]:
     for name in MODULE_LEVEL_CLIENTS:
         litellm.__dict__.pop(name, None)
     tool_registry_writer_module._tool_policy_registry = None
+    for name, (imported_list, entries) in IMPORTED_LISTS.items():
+        imported_list[:] = entries
+        setattr(litellm, name, imported_list)
     yield
     _flush_client_caches()
+    clear_cached_imports()
     leaked_clients: Final = tuple(litellm.__dict__.pop(name, None) for name in MODULE_LEVEL_CLIENTS)
     for name, client in zip(MODULE_LEVEL_CLIENTS, leaked_clients):
         if client is not original_clients.get(name):
@@ -430,22 +470,21 @@ def isolate_litellm_globals() -> Iterator[None]:
     tool_registry_writer_module._tool_policy_registry = original_tool_policy_registry
 
 
+_IMPORTED_MODEL_COST_INPUTS: Final = model_cost_inputs.snapshot()
+
+
 @pytest.fixture(autouse=True)
 def isolate_router_model_cost_state() -> Iterator[None]:
     original_live_registries: Final = frozenset(live_router_registries)
-    original_runtime_registered_model_cost: Final = {
-        model_key: dict(model_value)
-        for model_key, model_value in litellm_utils_module._runtime_registered_model_cost.items()
-    }
-    litellm_utils_module._invalidate_model_cost_lowercase_map()
+    original_model_cost_inputs: Final = model_cost_inputs.snapshot()
+    model_cost_inputs.restore(_IMPORTED_MODEL_COST_INPUTS)
+    publish(litellm.model_cost)
     live_router_registries.clear()
-    litellm_utils_module._runtime_registered_model_cost.clear()
     yield
     live_router_registries.clear()
     live_router_registries.update(original_live_registries)
-    litellm_utils_module._runtime_registered_model_cost.clear()
-    litellm_utils_module._runtime_registered_model_cost.update(original_runtime_registered_model_cost)
-    litellm_utils_module._invalidate_model_cost_lowercase_map()
+    model_cost_inputs.restore(original_model_cost_inputs)
+    publish(litellm.model_cost)
     litellm.get_model_info.cache_clear()
 
 
@@ -461,6 +500,9 @@ def isolate_model_catalog() -> Iterator[None]:
     models_by_provider: Final = litellm.models_by_provider
     models_by_provider_entries: Final = dict(models_by_provider)
     provider_model_sets: Final = tuple((models, frozenset(models)) for models in _provider_model_sets())
+    model_list_entries: Final = tuple(litellm.model_list)
+    model_list_set: Final = litellm.model_list_set
+    model_list_set_entries: Final = frozenset(model_list_set)
     yield
     model_cost.clear()
     model_cost.update(model_cost_entries)
@@ -469,7 +511,10 @@ def isolate_model_catalog() -> Iterator[None]:
     for models, entries in provider_model_sets:
         models.clear()
         models.update(entries)
-    litellm_utils_module._invalidate_model_cost_lowercase_map()
+    litellm.model_list[:] = model_list_entries
+    model_list_set.clear()
+    model_list_set.update(model_list_set_entries)
+    publish(litellm.model_cost)
     litellm.get_model_info.cache_clear()
 
 
