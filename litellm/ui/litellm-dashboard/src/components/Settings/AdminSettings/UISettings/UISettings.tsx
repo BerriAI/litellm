@@ -592,8 +592,7 @@ export default function UISettings() {
               ariaLabel={t("adminPanel.uiSettings.settings.enableFactory.ariaLabel")}
               label={t("adminPanel.uiSettings.settings.enableFactory.label")}
               description={
-                enableFactoryUIProperty?.description ??
-                t("adminPanel.uiSettings.settings.enableFactory.description")
+                enableFactoryUIProperty?.description ?? t("adminPanel.uiSettings.settings.enableFactory.description")
               }
             />
             <div className="space-y-1">

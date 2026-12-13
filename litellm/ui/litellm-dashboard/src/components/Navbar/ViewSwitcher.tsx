@@ -53,7 +53,7 @@ interface ViewSwitcherItem {
 }
 
 function factoryItems(
-  settings: { enable_factory_ui?: boolean } | undefined,
+  settings: { enable_factory_ui?: unknown } | undefined,
   active: boolean,
   onClick: () => void,
 ): ViewSwitcherItem[] {

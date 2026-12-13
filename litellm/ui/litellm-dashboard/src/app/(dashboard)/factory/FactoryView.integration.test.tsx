@@ -67,7 +67,8 @@ it("frames the page and the sidebar from the Factory service, each signed in wit
 
 it("offers a retry instead of a broken frame when the Factory service does not answer", async () => {
   network.mockImplementation(async (input) => {
-    if (String(input instanceof Request ? input.url : input).startsWith(SERVICE)) throw new TypeError("Failed to fetch");
+    if (String(input instanceof Request ? input.url : input).startsWith(SERVICE))
+      throw new TypeError("Failed to fetch");
     return ticket();
   });
 
