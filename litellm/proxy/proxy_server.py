@@ -2062,8 +2062,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     ## resolved the file, cache, or REDIS_* Redis without attaching it, since a
     ## consumer keeps the first Redis it is given. Attach exactly one here: the
     ## saved block when there is one, else what config load resolved.
+    coordination_settings: Final = as_str_mapping(proxy_config.get_config_state().get("litellm_settings")) or {}
     db_coordination_redis_cache: Final = await ProxyStartupEvent.init_coordination_redis_from_db(
-        litellm_settings=proxy_config.get_config_state().get("litellm_settings") or {},
+        litellm_settings=coordination_settings,
         llm_router=llm_router,
     )
     if db_coordination_redis_cache is not None:
@@ -2071,7 +2072,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     elif redis_usage_cache is not None:
         _attach_coordination_redis(
             redis_usage_cache,
-            litellm_settings=proxy_config.get_config_state().get("litellm_settings") or {},
+            litellm_settings=coordination_settings,
             llm_router=llm_router,
         )
 
