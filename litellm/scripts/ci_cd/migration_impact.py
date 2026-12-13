@@ -273,7 +273,7 @@ class UpgradeContext:
 
     # Enum types the old client's schema declares; None when that schema could not be read.
     base_enums: frozenset[str] | None = None
-    # The table of every unique index the base migrations ever created, by index name.
+    # The table of every unique index that exists at the base, by index name.
     base_unique_tables: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
     def column(self, table: str, column: str) -> Column | None:
@@ -536,14 +536,15 @@ def _index_statements(repo: Path, ref: str) -> tuple[str, ...]:
 
 
 def unique_index_tables(statements: Sequence[str]) -> Mapping[str, str]:
-    """The table of every unique index the base migrations ever created, by index name."""
-    return MappingProxyType(
-        {
-            named.group("index"): statement_table(statement)
-            for statement in statements
-            if _UNIQUE_INDEX.search(statement) is not None and (named := _INDEX_NAME.search(statement)) is not None
-        }
+    """The table of every unique index the base migrations created and did not drop afterwards, by index name."""
+    events: Final = (
+        (named.group("index"), statement_table(statement) if _UNIQUE_INDEX.search(statement) is not None else None)
+        for statement in statements
+        if (named := _INDEX_NAME.search(statement) or _DROP_INDEX_NAME.search(statement)) is not None
     )
+    # Statements come in migration order, so the last one to name an index decides whether it still exists.
+    latest: Final = dict(events)
+    return MappingProxyType({name: table for name, table in latest.items() if table is not None})
 
 
 def unique_indexes(statements: Sequence[str]) -> Mapping[str, tuple[str, tuple[str, ...]]]:

@@ -1214,3 +1214,15 @@ def test_report_row_shows_a_trigger_statement_from_its_start(tmp_path: Path) -> 
     _git(repo, "commit", "-q", "-m", "trigger")
     rendered = impact.render_markdown(impact.build_report(repo, "v1.1.0", "HEAD"))
     assert '| **UNRATED** | `20250301000000_trigger` | `CREATE TRIGGER "audit" AFTER INSERT OR UPDATE' in rendered
+
+
+def test_a_unique_index_the_base_history_already_dropped_is_not_a_live_key() -> None:
+    history = (
+        'CREATE UNIQUE INDEX "gone_key" ON "LiteLLM_VerificationToken"("key_name")',
+        'DROP INDEX IF EXISTS "gone_key"',
+    )
+    assert dict(impact.unique_index_tables(history)) == {}
+    context = dataclasses.replace(
+        _context(schema=_base_schema()), base_unique_tables=impact.unique_index_tables(history)
+    )
+    assert impact.classify("m", 'DROP INDEX IF EXISTS "gone_key"', context).severity == impact.INFO
