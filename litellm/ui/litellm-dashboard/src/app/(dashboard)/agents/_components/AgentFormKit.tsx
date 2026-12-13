@@ -201,10 +201,14 @@ export const AgentFormField = ({
 export interface CollapsiblePanelsState {
   readonly openPanels: readonly string[];
   readonly mountedPanels: readonly string[];
+  readonly hiddenPanels: readonly string[];
   readonly toggle: (panelKey: string) => void;
 }
 
-export const useCollapsiblePanels = (initiallyOpen: readonly string[]): CollapsiblePanelsState => {
+export const useCollapsiblePanels = (
+  initiallyOpen: readonly string[],
+  hiddenPanels: readonly string[] = [],
+): CollapsiblePanelsState => {
   const [openPanels, setOpenPanels] = React.useState<readonly string[]>(initiallyOpen);
   const [mountedPanels, setMountedPanels] = React.useState<readonly string[]>(initiallyOpen);
 
@@ -215,7 +219,7 @@ export const useCollapsiblePanels = (initiallyOpen: readonly string[]): Collapsi
     setMountedPanels((current) => (current.includes(panelKey) ? current : [...current, panelKey]));
   }, []);
 
-  return { openPanels, mountedPanels, toggle };
+  return { openPanels, mountedPanels, hiddenPanels, toggle };
 };
 
 interface AgentFormPanelProps {
@@ -225,7 +229,7 @@ interface AgentFormPanelProps {
   children: React.ReactNode;
 }
 
-export const AgentFormPanel = ({ panelKey, title, panels, children }: AgentFormPanelProps) => (
+const VisibleAgentFormPanel = ({ panelKey, title, panels, children }: AgentFormPanelProps) => (
   <Collapsible
     open={panels.openPanels.includes(panelKey)}
     onOpenChange={() => panels.toggle(panelKey)}
@@ -240,6 +244,9 @@ export const AgentFormPanel = ({ panelKey, title, panels, children }: AgentFormP
     </CollapsibleContent>
   </Collapsible>
 );
+
+export const AgentFormPanel = (props: AgentFormPanelProps) =>
+  props.panels.hiddenPanels.includes(props.panelKey) ? null : <VisibleAgentFormPanel {...props} />;
 
 export const omitFieldValues = (values: AgentFormValues, names: readonly string[]): AgentFormValues =>
   Object.fromEntries(Object.entries(values).filter(([key]) => !names.includes(key)));

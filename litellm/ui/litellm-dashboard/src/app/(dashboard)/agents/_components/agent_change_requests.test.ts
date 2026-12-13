@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { ChangeRequest } from "@/components/networking";
 
+import { buildAgentDataFromForm, parseAgentForForm } from "./agent_config";
 import {
   canProposeRole,
   diffProposal,
@@ -10,6 +11,7 @@ import {
   proposalDraft,
   proposalKind,
 } from "./agent_change_requests";
+import { mapAgentEdit } from "./mapper";
 
 const proposal = (overrides: Partial<ChangeRequest> = {}): ChangeRequest => ({
   id: "cr-1",
@@ -185,6 +187,39 @@ describe("diffProposal", () => {
   });
 });
 
+describe("admin edits after opening Cost Configuration", () => {
+  const settings = { guardrails: ["pii"], extra_body: { locale: "en" } };
+  const edit = (price: number, changes: { description?: string; cost_per_query?: string }) => {
+    const agent = {
+      agent_id: "agent-1",
+      agent_name: "billing",
+      agent_card_params: {},
+      object_permission: null,
+      litellm_params: { ...settings, cost_per_query: price },
+    };
+    const options = {
+      dynamicInfo: undefined,
+      mountedPanels: ["basic", "cost"],
+      appliedDiscoveredSelection: null,
+      isDirty: (name: string) => name in changes,
+    };
+    return mapAgentEdit({ ...parseAgentForForm(agent), ...changes }, agent, options);
+  };
+
+  it.each([0, 0.25])("omits unchanged settings when the price is %s", (price) => {
+    const payload = edit(price, { description: "Updated" });
+    expect(payload).toMatchObject({ agent_card_params: { description: "Updated" } });
+    expect(payload).not.toHaveProperty("litellm_params");
+  });
+
+  it("keeps unrelated settings when setting or clearing a price", () => {
+    expect(edit(0.25, { cost_per_query: "0" })).toMatchObject({ litellm_params: { ...settings, cost_per_query: 0 } });
+    const cleared = edit(0, { cost_per_query: "" });
+    expect(cleared).toMatchObject({ litellm_params: settings });
+    expect(cleared).not.toHaveProperty("litellm_params.cost_per_query");
+  });
+});
+
 describe("proposalDraft", () => {
   const rejected = proposal({
     status: "rejected",
@@ -202,15 +237,25 @@ describe("proposalDraft", () => {
   });
 
   it("recovers only editable fields, excluding credentials and the proxy's substitute URL", () => {
-    expect(proposalDraft(rejected)).toStrictEqual({
+    const expected = {
       team_id: "team-1",
       agent_name: "billing-v2",
       name: "Billing",
       description: "New description",
       streaming: false,
       cost_per_query: 0,
-    });
+    };
+    expect(proposalDraft(rejected)).toStrictEqual(expected);
   });
+
+  it.each(["cost_per_query", "input_cost_per_token", "output_cost_per_token"])(
+    "keeps a zero %s without adding omitted prices when resubmitting a rejected create",
+    (field) => {
+      const prices = { [field]: 0 };
+      const draft = proposalDraft({ ...rejected, is_create: true, config: { litellm_params: prices } });
+      expect(buildAgentDataFromForm(draft).litellm_params).toStrictEqual(prices);
+    },
+  );
 
   it("restores guardrails, tracing and session budgets only when revising a creation", () => {
     const settings = {

@@ -1,14 +1,24 @@
 import React from "react";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import AddAgentForm from "./add_agent_form";
+import { PROPOSABLE_FIELDS } from "./agent_change_requests";
 import * as networking from "@/components/networking";
 import type { AgentCreateInfo } from "@/components/networking";
-import { chooseSelectOption, renderWithProviders as render } from "../../../../../tests/test-utils";
+import type { Team } from "@/components/key_team_helpers/key_list";
+import { registerControlPlaneProxy } from "@/lib/http/controlPlaneProxy";
+import { toast } from "@/lib/toast";
+import { chooseSelectOption, jsonResponse, renderWithProviders as render } from "../../../../../tests/test-utils";
 
 vi.mock("@/components/networking", () => ({
   apiClient: { get: vi.fn() },
+  getGlobalLitellmHeaderName: () => "Authorization",
+  getGuardrailsList: vi.fn(async () => ({ guardrails: [] })),
+  fetchMCPServers: vi.fn(async () => []),
+  fetchMCPAccessGroups: vi.fn(async () => []),
+  fetchMCPToolsets: vi.fn(async () => []),
+  listMCPTools: vi.fn(async () => ({ tools: [] })),
   createAgentCall: vi.fn(),
   getProxyBaseUrl: () => "http://admin.test:4000/",
   getGatewayBaseUrl: () => "http://gw.test:4000/",
@@ -18,16 +28,8 @@ vi.mock("@/components/networking", () => ({
   keyListCall: vi.fn(),
   keyUpdateCall: vi.fn(),
   modelAvailableCall: vi.fn(),
+  proposeAgentChangeCall: vi.fn(),
 }));
-
-vi.mock("./agent_card_discovery", () => ({ default: () => <div data-testid="agent-card-discovery" /> }));
-vi.mock("@/components/mcp_server_management/MCPServerSelector", () => ({ default: () => <div /> }));
-vi.mock("@/components/mcp_server_management/MCPToolPermissions", () => ({ default: () => <div /> }));
-vi.mock("@/components/guardrails/GuardrailSelector", () => ({ default: () => <div /> }));
-vi.mock("@/app/(dashboard)/hooks/accessGroups/useAccessGroups", () => ({
-  useAccessGroups: () => ({ data: [], isLoading: false, isError: false }),
-}));
-vi.mock("@/components/common_components/team_dropdown", () => ({ default: () => <div /> }));
 
 const a2aInfo: AgentCreateInfo = {
   agent_type: "a2a",
@@ -78,11 +80,33 @@ const selectAgentType = async (user: ReturnType<typeof userEvent.setup>, label: 
 };
 
 describe("AddAgentForm submit payload", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   beforeEach(() => {
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/v2/team/list")) return jsonResponse({ teams: [], total_pages: 1 });
+      if (url.pathname.endsWith("/key/list")) return jsonResponse({ keys: [], total_pages: 1 });
+      return jsonResponse([]);
+    });
     vi.mocked(networking.getAgentCreateMetadata).mockReset().mockResolvedValue([a2aInfo, langgraphInfo]);
     vi.mocked(networking.getAgentsList)
       .mockReset()
-      .mockResolvedValue({ agents: [{ agent_id: "sub-1", agent_name: "Sub Agent One" }] });
+      .mockResolvedValue({
+        agents: [
+          {
+            agent_id: "sub-1",
+            agent_name: "Sub Agent One",
+            agent_card_params: {},
+            litellm_params: {},
+            object_permission: null,
+            enabled: true,
+            execution_mode: "autonomous",
+            identity_managed: false,
+            jwt_auth_configured: false,
+          },
+        ],
+      });
     vi.mocked(networking.keyListCall).mockReset().mockResolvedValue({ keys: [] });
     vi.mocked(networking.modelAvailableCall)
       .mockReset()
@@ -223,7 +247,7 @@ describe("AddAgentForm submit payload", () => {
     });
     await user.click(screen.getByRole("combobox", { name: "Execution Mode" }));
     await user.click(await screen.findByRole("option", { name: "Both" }));
-    await user.click(screen.getByRole("combobox", { name: "Execution", exact: true }));
+    await user.click(screen.getByRole("combobox", { name: "Execution" }));
     await user.click(await screen.findByRole("option", { name: "Disabled" }));
     await user.click(screen.getByRole("button", { name: /^Next/ }));
     await user.click(screen.getByRole("button", { name: /^Next/ }));
@@ -671,5 +695,346 @@ describe("AddAgentForm submit payload", () => {
       }),
     );
     expect(networking.createAgentCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows an admin all five creation steps", () => {
+    renderForm();
+
+    const steps = within(screen.getByRole("list", { name: "Agent creation steps" })).getAllByRole("listitem");
+    expect(steps).toHaveLength(5);
+    expect(steps[1]).toHaveTextContent("Entitlements");
+    expect(steps[3]).toHaveTextContent("Agent Management");
+  });
+
+  it("offers an admin the kill switch panel", async () => {
+    renderForm();
+
+    await screen.findByLabelText("Agent Name");
+    expect(screen.getByText("Kill Switch")).toBeInTheDocument();
+  });
+
+  const fillAgent = async () => {
+    fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "team-agent" } });
+    fireEvent.change(screen.getByLabelText("Display Name"), { target: { value: "Team agent" } });
+    fireEvent.change(screen.getByPlaceholderText("Describe what this agent does..."), { target: { value: "d" } });
+  };
+
+  it.each(["Propose Agent", "Create Agent"])("stops %s if the dataplane changes during validation", async (action) => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const propose = action === "Propose Agent";
+    vi.mocked(networking.proposeAgentChangeCall).mockClear();
+    render(
+      <AddAgentForm
+        visible
+        onClose={vi.fn()}
+        accessToken="tok"
+        onSuccess={vi.fn()}
+        teams={[{ team_id: "team-1", team_alias: "Platform" } as Team]}
+        proposeMode={propose}
+      />,
+    );
+    await fillAgent();
+    for (let step = 0; step < (propose ? 1 : 3); step++) {
+      await user.click(await screen.findByRole("button", { name: /^Next/ }));
+    }
+    const error = vi.spyOn(toast, "error");
+    fireEvent.click(await screen.findByRole("button", { name: new RegExp(action) }));
+    const unregister = registerControlPlaneProxy({
+      prefix: "/proxy",
+      dataplane: "other",
+      token: "test-token",
+      canRead: true,
+      canWrite: true,
+      expire: vi.fn(),
+    });
+    try {
+      await waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining("The dataplane changed")));
+      expect(networking.proposeAgentChangeCall).not.toHaveBeenCalled();
+      expect(networking.createAgentCall).not.toHaveBeenCalled();
+      expect(networking.keyCreateForAgentCall).not.toHaveBeenCalled();
+      expect(networking.keyUpdateCall).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+      error.mockRestore();
+    }
+  });
+
+  describe("when the user may only propose", () => {
+    const platform = { team_id: "team-1", team_alias: "Platform" } as Team;
+    const support = { team_id: "team-2", team_alias: "Support" } as Team;
+    const setupProposal = (teams: Team[]) => {
+      vi.mocked(networking.proposeAgentChangeCall)
+        .mockReset()
+        .mockResolvedValue({} as never);
+      const onSuccess = vi.fn();
+      const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+      const proposalForm = (availableTeams: Team[]) => (
+        <AddAgentForm
+          visible={true}
+          onClose={vi.fn()}
+          accessToken="tok"
+          onSuccess={onSuccess}
+          teams={availableTeams}
+          proposeMode
+        />
+      );
+      const { rerender } = render(proposalForm(teams));
+      return { user, onSuccess, updateTeams: (next: Team[]) => rerender(proposalForm(next)) };
+    };
+
+    it("does not offer publishing to AI Hub in a proposal", async () => {
+      const { user } = setupProposal([platform]);
+      await user.click(screen.getByRole("button", { name: /LiteLLM Parameters/ }));
+      expect(await screen.findByLabelText("Model (Optional)")).toBeVisible();
+      expect(screen.queryByRole("switch", { name: "Make Public" })).not.toBeInTheDocument();
+    });
+
+    it("distinguishes equal team names in the choices, selection and confirmation", async () => {
+      const { user, updateTeams } = setupProposal([platform, { ...support, team_alias: "Platform" }]);
+      await fillAgent();
+      const team = screen.getByRole("combobox", { name: "Team" });
+      await user.click(team);
+      expect(await screen.findByRole("option", { name: "Platform (team-1)" })).toBeInTheDocument();
+      await user.click(screen.getByRole("option", { name: "Platform (team-2)" }));
+      expect(team).toHaveTextContent("Platform (team-2)");
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      expect(await screen.findByText("Platform (team-2)")).toBeInTheDocument();
+      await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
+      expect(await screen.findByText("Change Proposed")).toBeInTheDocument();
+      expect(vi.mocked(networking.proposeAgentChangeCall).mock.calls[0][1].teamId).toBe("team-2");
+      updateTeams([platform]);
+      expect(screen.getByText("Platform (team-2)")).toBeInTheDocument();
+    });
+
+    it("uses team IDs when a custom ID makes two formatted labels identical", async () => {
+      const { user } = setupProposal([
+        platform,
+        { ...support, team_id: "team-1) (team-3", team_alias: "Platform" },
+        { ...support, team_id: "team-3", team_alias: "Platform (team-1)" },
+      ]);
+      await fillAgent();
+      await user.click(screen.getByRole("combobox", { name: "Team" }));
+      expect(await screen.findByRole("option", { name: "team-1) (team-3" })).toBeVisible();
+      await user.click(screen.getByRole("option", { name: "team-3" }));
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      expect(await screen.findByText("team-3")).toBeVisible();
+    });
+
+    it("distinguishes a team named like another team's formatted label through confirmation", async () => {
+      const { user } = setupProposal([
+        platform,
+        { ...support, team_alias: "Platform" },
+        { ...support, team_id: "team-3", team_alias: "Platform (team-1)" },
+      ]);
+      await fillAgent();
+      await user.click(screen.getByRole("combobox", { name: "Team" }));
+      expect(await screen.findByRole("option", { name: "Platform (team-1)" })).toBeVisible();
+      const label = "Platform (team-1) (team-3)";
+      await user.click(screen.getByRole("option", { name: label }));
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      expect(await screen.findByText(label)).toBeVisible();
+      await user.click(screen.getByRole("button", { name: /Propose Agent/ }));
+      expect(await screen.findByText("Change Proposed")).toBeVisible();
+      expect(screen.getByText(label)).toBeVisible();
+      expect(vi.mocked(networking.proposeAgentChangeCall).mock.calls[0][1].teamId).toBe("team-3");
+    });
+
+    it.each([
+      ["Team unavailable", "Failed to propose agent: Team unavailable"],
+      ["", "Failed to propose agent"],
+    ])("reports a proposal failure and allows retry after '%s'", async (message, expected) => {
+      const { user, onSuccess } = setupProposal([platform]);
+      vi.mocked(networking.proposeAgentChangeCall).mockRejectedValueOnce(new Error(message));
+      await fillAgent();
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      const error = vi.spyOn(toast, "error");
+      try {
+        await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
+        await waitFor(() => expect(error).toHaveBeenCalledWith(expected));
+        expect(onSuccess).not.toHaveBeenCalled();
+        await user.click(screen.getByRole("button", { name: /Propose Agent/ }));
+        expect(await screen.findByText("Change Proposed")).toBeVisible();
+        expect(onSuccess).toHaveBeenCalledTimes(1);
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    it("does not submit when the second click on Next lands on Propose Agent", async () => {
+      const { user } = setupProposal([platform]);
+      await fillAgent();
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      const submit = await screen.findByRole("button", { name: /Propose Agent/ });
+      await act(async () => {
+        fireEvent.click(submit, { detail: 2 });
+      });
+      expect(networking.proposeAgentChangeCall).not.toHaveBeenCalled();
+      await user.click(submit);
+      expect(await screen.findByText("Change Proposed")).toBeVisible();
+      expect(networking.proposeAgentChangeCall).toHaveBeenCalledOnce();
+    });
+
+    it("keeps the member from changing the team while the proposal is pending", async () => {
+      const { user } = setupProposal([platform, support]);
+      const pending = Promise.withResolvers<networking.ChangeRequest>();
+      vi.mocked(networking.proposeAgentChangeCall).mockReturnValueOnce(pending.promise);
+      await fillAgent();
+      await chooseSelectOption(user, screen.getByRole("combobox", { name: "Team" }), "Support");
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      const back = screen.getByRole("button", { name: /Back/ });
+      expect(back).toBeDisabled();
+      pending.reject(new Error("Team unavailable"));
+      await waitFor(() => expect(back).toBeEnabled());
+      await user.click(back);
+      expect(await screen.findByRole("combobox", { name: "Team" })).toHaveTextContent("Support");
+    });
+
+    it("keeps the only team selected when switching agent types", async () => {
+      const { user } = setupProposal([platform]);
+      const team = await screen.findByRole("combobox", { name: "Team" });
+      expect(team).toHaveTextContent("Platform");
+      await selectAgentType(user, "Custom / Other");
+      expect(screen.getByRole("combobox", { name: "Team" })).toHaveTextContent("Platform");
+      fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "custom-agent" } });
+      fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Custom assistant" } });
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
+      expect(await screen.findByText("Change Proposed")).toBeInTheDocument();
+      expect(vi.mocked(networking.proposeAgentChangeCall).mock.calls[0][1].teamId).toBe("team-1");
+    });
+
+    it("clears a missing team error when a refresh leaves one team", async () => {
+      const { user, updateTeams } = setupProposal([platform, support]);
+      await fillAgent();
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      const team = screen.getByRole("combobox", { name: "Team" });
+      await waitFor(() => expect(team).toBeInvalid());
+      updateTeams([support]);
+      await waitFor(() => expect(team).toBeValid());
+      expect(team).toHaveTextContent("Support");
+    });
+
+    it("returns to Configure if the selected team disappears during Governance", async () => {
+      const { user, updateTeams } = setupProposal([platform]);
+      await fillAgent();
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      updateTeams([support]);
+      await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
+      expect(await screen.findByRole("combobox", { name: "Team" })).toHaveTextContent("Support");
+      expect(networking.proposeAgentChangeCall).not.toHaveBeenCalled();
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      expect(await screen.findByText("Support")).toBeInTheDocument();
+      await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(networking.proposeAgentChangeCall).mock.calls[0][1].teamId).toBe("team-2");
+      expect(screen.getByText("Support")).toBeInTheDocument();
+    });
+
+    it("numbers only the steps a member visits and tracks the current step in both directions", async () => {
+      const { user } = setupProposal([platform]);
+      await fillAgent();
+      const steps = screen.getByRole("list", { name: /Agent .* steps/ });
+      const getCurrentStep = () => within(steps).getByRole("listitem", { current: "step" });
+      expect(within(steps).getAllByRole("listitem")).toHaveLength(3);
+      expect(steps).toHaveAccessibleName("Agent proposal steps");
+      expect(getCurrentStep()).toHaveTextContent(/^1\s*Configure$/);
+
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      expect(getCurrentStep()).toHaveTextContent(/^2\s*Governance$/);
+      await user.click(screen.getByRole("button", { name: /Back/ }));
+      expect(getCurrentStep()).toHaveTextContent(/^1\s*Configure$/);
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      await user.click(screen.getByRole("button", { name: /Propose Agent/ }));
+      expect(getCurrentStep()).toHaveTextContent(/^3\s*Ready$/);
+    });
+
+    it("proposes the agent for the team they belong to, without the entitlement and key steps", async () => {
+      const { user, onSuccess } = setupProposal([platform]);
+
+      await fillAgent();
+      expect(screen.queryByText("Discover from agent URL")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("Identity Provider")).not.toBeInTheDocument();
+      await user.click(await panel(/Capabilities/));
+      expect(screen.getByRole("switch", { name: "Streaming" })).toBeInTheDocument();
+      expect(screen.queryByRole("switch", { name: "Push Notifications" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("switch", { name: "State Transition History" })).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
+
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      const [token, proposal] = vi.mocked(networking.proposeAgentChangeCall).mock.calls[0];
+      expect(token).toBe("tok");
+      expect(proposal.teamId).toBe("team-1");
+      expect(proposal.resourceId).toBeUndefined();
+      if (proposal.change === null) throw new Error("Expected a new agent proposal");
+      expect(proposal.change.agent_name).toBe("team-agent");
+      expect(Object.keys(proposal.change).filter((key) => !PROPOSABLE_FIELDS.some((field) => field === key))).toEqual(
+        [],
+      );
+      expect(networking.createAgentCall).not.toHaveBeenCalled();
+      expect(networking.keyCreateForAgentCall).not.toHaveBeenCalled();
+      expect(await screen.findByText("Change Proposed")).toBeInTheDocument();
+      expect(screen.getByText("Platform")).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "An admin will review it before it goes live. Your team or API key may still need an access grant.",
+        ),
+      ).toBeInTheDocument();
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+    });
+
+    it("makes a member of several teams choose the team before the proposal can go", async () => {
+      const { user } = setupProposal([platform, support]);
+
+      await fillAgent();
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      expect(await screen.findByText("Choose the team you are proposing for")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Propose Agent/ })).not.toBeInTheDocument();
+
+      const team = screen.getByRole("combobox", { name: "Team" });
+      expect(team).toBeInvalid();
+      await chooseSelectOption(user, team, "Support");
+      await waitFor(() => expect(team).toBeValid());
+      expect(screen.queryByText("Choose the team you are proposing for")).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
+
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(networking.proposeAgentChangeCall).mock.calls[0][1].teamId).toBe("team-2");
+      expect(await screen.findByText("Support")).toBeInTheDocument();
+    });
+
+    it("offers a team member only the agent types a team may propose", async () => {
+      const { user } = setupProposal([platform]);
+      await screen.findByLabelText("Agent Name");
+
+      await openAgentTypeMenu(user);
+
+      expect(await screen.findByRole("option", { name: /A2A Agent/ })).toBeInTheDocument();
+      expect(screen.getByRole("option", { name: /Custom \/ Other/ })).toBeInTheDocument();
+      expect(screen.queryByRole("option", { name: /LangGraph/ })).not.toBeInTheDocument();
+    });
+
+    it("shows a team member no rate limits on the governance step", async () => {
+      const { user } = setupProposal([platform]);
+
+      await fillAgent();
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+
+      expect(await screen.findByRole("button", { name: /Propose Agent/ })).toBeInTheDocument();
+      expect(screen.getByLabelText("Max Iterations")).toBeInTheDocument();
+      expect(screen.queryByText("Agent Rate Limits")).not.toBeInTheDocument();
+      expect(screen.queryByText("Per-Session Rate Limits")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("TPM Limit")).not.toBeInTheDocument();
+    });
+
+    it("hides the kill switch panel, which only an admin sets", async () => {
+      setupProposal([platform]);
+
+      await screen.findByLabelText("Agent Name");
+      expect(screen.queryByText("Kill Switch")).not.toBeInTheDocument();
+    });
   });
 });

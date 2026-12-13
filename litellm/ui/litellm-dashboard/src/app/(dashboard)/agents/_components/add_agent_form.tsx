@@ -30,7 +30,9 @@ import {
   keyListCall,
   keyUpdateCall,
   modelAvailableCall,
+  proposeAgentChangeCall,
   AgentCreateInfo,
+  type ChangeRequest,
 } from "@/components/networking";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { getModelDisplayName } from "@/components/key_team_helpers/fetch_available_models_team_key";
@@ -42,6 +44,9 @@ import { buildDiscoveryRequest } from "./agent_discovery_utils";
 import DynamicAgentFormFields from "./dynamic_agent_form_fields";
 import { PasswordInput } from "@/components/shared/PasswordInput";
 import { AGENT_FORM_CONFIG } from "./agent_config";
+import { KILL_SWITCH_PANEL_KEY } from "./kill_switch_config";
+import ProposalTeamField, { proposalTeamOptions } from "./ProposalTeamField";
+import { proposalChange, proposalDraft } from "./agent_change_requests";
 import { buildInitialValues, CUSTOM_AGENT_TYPE, mapAgentCreate } from "./mapper";
 import { useAgentFormSchema } from "./schema";
 import {
@@ -113,11 +118,15 @@ const AgentTypeLabel: React.FC<{ agentType: string; info: AgentCreateInfo | unde
   );
 };
 
-const StepProgress: React.FC<{ current: number }> = ({ current }) => (
-  <ol aria-label={i18n.t("agents.addForm.steps.ariaLabel")} className="mb-8 flex items-center">
-    {STEP_TITLES.map((title, index) => (
+const StepProgress: React.FC<{ steps: readonly number[]; current: number; label: string }> = ({
+  steps,
+  current,
+  label,
+}) => (
+  <ol aria-label={label} className="mb-8 flex items-center">
+    {steps.map((step, index) => (
       <li
-        key={title}
+        key={step}
         aria-current={index === current ? "step" : undefined}
         className="flex flex-1 items-center gap-2 last:flex-none"
       >
@@ -127,28 +136,77 @@ const StepProgress: React.FC<{ current: number }> = ({ current }) => (
         >
           {index < current ? <Check className="size-3.5" /> : index + 1}
         </span>
-        <span className={`text-xs whitespace-nowrap ${stepTitleClass(index, current)}`}>{i18n.t(title)}</span>
-        {index < STEP_TITLES.length - 1 && <span aria-hidden="true" className="mx-2 h-px flex-1 bg-border" />}
+        <span className={`text-xs whitespace-nowrap ${stepTitleClass(index, current)}`}>
+          {i18n.t(STEP_TITLES[step])}
+        </span>
+        {index < steps.length - 1 && <span aria-hidden="true" className="mx-2 h-px flex-1 bg-border" />}
       </li>
     ))}
   </ol>
 );
 
+const agentTypeLogo = (agentType: string, selected: AgentCreateInfo | undefined, all: AgentCreateInfo[]) =>
+  agentType === CUSTOM_AGENT_TYPE ? null : selected?.logo_url || all.find((a) => a.agent_type === "a2a")?.logo_url;
+
+type MappedAgent = Exclude<ReturnType<typeof mapAgentCreate>, string | null>;
+
+const CREATE_FLOW = {
+  steps: [0, 1, 2, 3, 4],
+  stepsLabel: "agents.addForm.steps.ariaLabel",
+  submitStep: 3,
+  hiddenPanels: [],
+  offers: (types: AgentCreateInfo[]) => types,
+  title: "agents.addForm.dialog.title",
+  submit: "agents.addForm.dialog.create",
+  submitting: "agents.addForm.dialog.creating",
+  failed: "agents.addForm.toasts.createFailed",
+  failedWithError: "agents.addForm.toasts.createFailedWithError",
+} as const;
+
+const PROPOSE_FLOW = {
+  steps: [0, 2, 4],
+  stepsLabel: "agents.addForm.steps.proposalAriaLabel",
+  submitStep: 2,
+  hiddenPanels: [KILL_SWITCH_PANEL_KEY],
+  offers: (types: AgentCreateInfo[]) => types.filter((info) => !info.litellm_params_template?.custom_llm_provider),
+  title: "agents.addForm.dialog.proposeTitle",
+  submit: "agents.addForm.dialog.propose",
+  submitting: "agents.addForm.dialog.proposing",
+  failed: "agents.addForm.toasts.proposeFailed",
+  failedWithError: "agents.addForm.toasts.proposeFailedWithError",
+} as const;
+
 interface AddAgentFormProps {
   visible: boolean;
   onClose: () => void;
   accessToken: string | null;
+  revision?: ChangeRequest;
   onSuccess: () => void;
   teams?: Team[] | null;
+  proposeMode?: boolean;
 }
 
-const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessToken, onSuccess, teams }) => {
+const initialDraft = (revision?: ChangeRequest): AgentFormValues => (revision ? proposalDraft(revision) : {});
+const numericLimit = (value: unknown) => (typeof value === "number" ? value : null);
+
+const AddAgentForm: React.FC<AddAgentFormProps> = ({
+  visible,
+  onClose,
+  accessToken,
+  revision,
+  onSuccess,
+  teams,
+  proposeMode,
+}) => {
+  const flow = proposeMode ? PROPOSE_FLOW : CREATE_FLOW;
   const { t } = useTranslation();
   const { userId, userRole } = useAuthorized();
   const { schema, registerRules } = useAgentFormSchema();
-  const form = useZodForm(schema, { defaultValues: buildInitialValues("a2a") });
-  const panels = useCollapsiblePanels([AGENT_FORM_CONFIG.basic.key]);
-  const [currentStep, setCurrentStep] = useState(0);
+  const draft = initialDraft(revision);
+  const form = useZodForm(schema, { defaultValues: { ...buildInitialValues("a2a"), ...draft } });
+  const panels = useCollapsiblePanels([AGENT_FORM_CONFIG.basic.key], flow.hiddenPanels);
+  const [stepIndex, setStepIndex] = useState(0);
+  const currentStep = flow.steps[stepIndex];
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [agentType, setAgentType] = useState<string>("a2a");
   const [agentTypeMetadata, setAgentTypeMetadata] = useState<AgentCreateInfo[]>([]);
@@ -167,14 +225,17 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
 
   // Step 4: results
   const [createdAgentName, setCreatedAgentName] = useState<string>("");
+  const [proposalTeamLabel, setProposalTeamLabel] = useState<string>();
   const [createdKeyValue, setCreatedKeyValue] = useState<string | null>(null);
   const [assignedKeyAlias, setAssignedKeyAlias] = useState<string | null>(null);
 
   // Tracing & guardrails state
-  const [requireTraceIdInbound, setRequireTraceIdInbound] = useState(false);
-  const [requireTraceIdOutbound, setRequireTraceIdOutbound] = useState(false);
-  const [maxIterations, setMaxIterations] = useState<number | null>(null);
-  const [maxBudgetPerSession, setMaxBudgetPerSession] = useState<number | null>(null);
+  const [requireTraceIdInbound, setRequireTraceIdInbound] = useState(draft.require_trace_id_on_calls_to_agent === true);
+  const [requireTraceIdOutbound, setRequireTraceIdOutbound] = useState(
+    draft.require_trace_id_on_calls_by_agent === true,
+  );
+  const [maxIterations, setMaxIterations] = useState(numericLimit(draft.max_iterations));
+  const [maxBudgetPerSession, setMaxBudgetPerSession] = useState(numericLimit(draft.max_budget_per_session));
 
   const [appliedDiscoveredSelection, setAppliedDiscoveredSelection] = useState<DiscoveredAgentCardSelection | null>(
     null,
@@ -262,6 +323,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
   }, [currentStep, accessToken]);
 
   const selectedAgentTypeInfo = agentTypeMetadata.find((info) => info.agent_type === agentType);
+  const offeredAgentTypes = flow.offers(agentTypeMetadata);
 
   // Watch every form field so we can recompute the discovery plan whenever
   // the user types into a relevant credential field below.
@@ -288,16 +350,32 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
     if (currentStep === 0) {
       const isValid = await form.trigger();
       if (!isValid) return;
+      if (proposeMode) {
+        const selected = form.getValues("team_id");
+        setProposalTeamLabel(proposalTeamOptions(teams ?? []).find((team) => team.value === selected)?.label);
+      }
       const agentName = form.getValues("agent_name");
       if (agentName && !newKeyName) {
         setNewKeyName(`${agentName}-key`);
       }
     }
-    setCurrentStep((s) => s + 1);
+    setStepIndex(stepIndex + 1);
   };
 
   const handleBack = () => {
-    setCurrentStep((s) => Math.max(0, s - 1));
+    setStepIndex((index) => Math.max(0, index - 1));
+  };
+
+  const submitProposal = async (token: string, { agentData, selectedTeamId }: MappedAgent, formName?: string) => {
+    if (!selectedTeamId || !teams?.some((team) => team.team_id === selectedTeamId)) {
+      setStepIndex(0);
+      toast.error(t("agents.addForm.configure.team.required"));
+      return;
+    }
+    await proposeAgentChangeCall(token, { change: proposalChange(agentData), teamId: selectedTeamId });
+    setCreatedAgentName(agentData.agent_name || formName || "");
+    setStepIndex(flow.steps.length - 1);
+    onSuccess();
   };
 
   const handleCreateAgent = async () => {
@@ -346,6 +424,11 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
       const { agentData, selectedTeamId } = mapped;
 
       requireSameSession();
+      if (proposeMode) {
+        await submitProposal(accessToken, mapped, values.agent_name);
+        return;
+      }
+
       const agentResponse = await createAgentCall(accessToken, agentData);
       const agentId: string = agentResponse.agent_id;
       const agentName: string = agentResponse.agent_name || values.agent_name || agentId;
@@ -372,16 +455,12 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
         setAssignedKeyAlias(keyInfo?.key_alias || selectedExistingKey.slice(0, 12) + "…");
       }
 
-      setCurrentStep(4);
+      setStepIndex(flow.steps.length - 1);
       onSuccess();
     } catch (error) {
-      console.error("Error creating agent:", error);
+      console.error("Error submitting agent form:", error);
       const errorMessage = error instanceof Error ? error.message : String(error);
-      toast.error(
-        errorMessage
-          ? t("agents.addForm.toasts.createFailedWithError", { error: errorMessage })
-          : t("agents.addForm.toasts.createFailed"),
-      );
+      toast.error(errorMessage ? t(flow.failedWithError, { error: errorMessage }) : t(flow.failed));
     } finally {
       setIsSubmitting(false);
     }
@@ -390,12 +469,13 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
   const handleClose = () => {
     form.reset(buildInitialValues(agentType));
     setAgentType("a2a");
-    setCurrentStep(0);
+    setStepIndex(0);
     setKeyAssignOption("create_new");
     setNewKeyName("");
     setNewKeyModels([]);
     setSelectedExistingKey(null);
     setCreatedAgentName("");
+    setProposalTeamLabel(undefined);
     setCreatedKeyValue(null);
     setAssignedKeyAlias(null);
     setRequireTraceIdInbound(false);
@@ -523,8 +603,16 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
     </AgentFormField>
   );
 
+  const proposalTeam = proposeMode && proposalTeamLabel && (
+    <dl className="flex flex-wrap items-baseline justify-center gap-2 text-sm">
+      <dt className="text-muted-foreground">{t("agents.addForm.configure.team.label")}</dt>
+      <dd className="break-all font-medium">{proposalTeamLabel}</dd>
+    </dl>
+  );
+
   const renderObservabilityStep = () => (
     <div className="space-y-6">
+      {proposalTeam}
       <div>
         <h4 className="mb-3 text-sm font-medium text-foreground">{t("agents.addForm.governance.tracing.title")}</h4>
         <div className="space-y-4">
@@ -622,43 +710,49 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
             </Field>
           </div>
 
-          <Separator className="my-2" />
+          {!proposeMode && (
+            <>
+              <Separator className="my-2" />
 
-          <div className="text-sm font-medium text-foreground">
-            {t("agents.addForm.governance.rateLimits.agent.title")}
-          </div>
-          <p className="text-xs text-muted-foreground">{t("agents.addForm.governance.rateLimits.agent.description")}</p>
-          <div className="grid grid-cols-2 gap-4">
-            {rateLimitField(
-              "tpm_limit",
-              t("agents.addForm.governance.rateLimits.agent.tpm.label"),
-              t("agents.addForm.governance.rateLimits.agent.tpm.placeholder"),
-            )}
-            {rateLimitField(
-              "rpm_limit",
-              t("agents.addForm.governance.rateLimits.agent.rpm.label"),
-              t("agents.addForm.governance.rateLimits.agent.rpm.placeholder"),
-            )}
-          </div>
+              <div className="text-sm font-medium text-foreground">
+                {t("agents.addForm.governance.rateLimits.agent.title")}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {t("agents.addForm.governance.rateLimits.agent.description")}
+              </p>
+              <div className="grid grid-cols-2 gap-4">
+                {rateLimitField(
+                  "tpm_limit",
+                  t("agents.addForm.governance.rateLimits.agent.tpm.label"),
+                  t("agents.addForm.governance.rateLimits.agent.tpm.placeholder"),
+                )}
+                {rateLimitField(
+                  "rpm_limit",
+                  t("agents.addForm.governance.rateLimits.agent.rpm.label"),
+                  t("agents.addForm.governance.rateLimits.agent.rpm.placeholder"),
+                )}
+              </div>
 
-          <div className="mt-4 text-sm font-medium text-foreground">
-            {t("agents.addForm.governance.rateLimits.session.title")}
-          </div>
-          <p className="text-xs text-muted-foreground">
-            {t("agents.addForm.governance.rateLimits.session.description", { header: "x-litellm-trace-id" })}
-          </p>
-          <div className="grid grid-cols-2 gap-4">
-            {rateLimitField(
-              "session_tpm_limit",
-              t("agents.addForm.governance.rateLimits.session.tpm.label"),
-              t("agents.addForm.governance.rateLimits.session.tpm.placeholder"),
-            )}
-            {rateLimitField(
-              "session_rpm_limit",
-              t("agents.addForm.governance.rateLimits.session.rpm.label"),
-              t("agents.addForm.governance.rateLimits.session.rpm.placeholder"),
-            )}
-          </div>
+              <div className="mt-4 text-sm font-medium text-foreground">
+                {t("agents.addForm.governance.rateLimits.session.title")}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {t("agents.addForm.governance.rateLimits.session.description", { header: "x-litellm-trace-id" })}
+              </p>
+              <div className="grid grid-cols-2 gap-4">
+                {rateLimitField(
+                  "session_tpm_limit",
+                  t("agents.addForm.governance.rateLimits.session.tpm.label"),
+                  t("agents.addForm.governance.rateLimits.session.tpm.placeholder"),
+                )}
+                {rateLimitField(
+                  "session_rpm_limit",
+                  t("agents.addForm.governance.rateLimits.session.rpm.label"),
+                  t("agents.addForm.governance.rateLimits.session.rpm.placeholder"),
+                )}
+              </div>
+            </>
+          )}
         </div>
       </div>
 
@@ -682,7 +776,9 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
 
   const handleAgentTypeChange = (value: string) => {
     setAgentType(value);
-    form.reset(buildInitialValues(agentType));
+    const initialValues = buildInitialValues(agentType);
+    if (proposeMode) initialValues.team_id = form.getValues("team_id");
+    form.reset(initialValues);
     // Discovery selections are tied to a specific agent type's URL shape;
     // switching types invalidates them.
     setAppliedDiscoveredSelection(null);
@@ -733,10 +829,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
     }
   };
 
-  const isCustomAgent = agentType === CUSTOM_AGENT_TYPE;
-  const selectedLogo = isCustomAgent
-    ? null
-    : selectedAgentTypeInfo?.logo_url || agentTypeMetadata.find((a) => a.agent_type === "a2a")?.logo_url;
+  const selectedLogo = agentTypeLogo(agentType, selectedAgentTypeInfo, agentTypeMetadata);
 
   const renderConfigureStep = () => (
     <>
@@ -749,7 +842,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
             <SelectValue>{() => <AgentTypeLabel agentType={agentType} info={selectedAgentTypeInfo} />}</SelectValue>
           </SelectTrigger>
           <SelectContent className="p-1">
-            {agentTypeMetadata.map((info) => (
+            {offeredAgentTypes.map((info) => (
               <SelectItem key={info.agent_type} value={info.agent_type}>
                 <span className="flex items-center gap-3 py-1">
                   <Logo src={info.logo_url} label={info.agent_type_display_name} className="h-5 w-5 object-contain" />
@@ -788,7 +881,10 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
         </Select>
       </Field>
 
-      <AgentIdentityFields accessToken={accessToken} />
+      {revision && <p className="text-sm text-muted-foreground">{t("agents.addForm.configure.revisionHint")}</p>}
+      {proposeMode && <ProposalTeamField teams={teams ?? []} />}
+
+      {!proposeMode && <AgentIdentityFields accessToken={accessToken} />}
 
       <div className="mt-4">
         {agentType === CUSTOM_AGENT_TYPE ? (
@@ -822,10 +918,10 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
             </AgentFormField>
           </FieldGroup>
         ) : agentType === "a2a" ? (
-          <AgentFormFields showAgentName={true} panels={panels} />
+          <AgentFormFields showAgentName={true} panels={panels} proposalMode={proposeMode ? "create" : undefined} />
         ) : selectedAgentTypeInfo?.use_a2a_form_fields ? (
           <>
-            <AgentFormFields showAgentName={true} panels={panels} />
+            <AgentFormFields showAgentName={true} panels={panels} proposalMode={proposeMode ? "create" : undefined} />
             {selectedAgentTypeInfo.credential_fields.length > 0 && (
               <div className="mt-4 rounded-lg border border-border p-4">
                 <h4 className="mb-3 text-sm font-medium text-foreground">
@@ -878,7 +974,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
             params) is computed from the agent type — LangGraph hits a
             different shape than pure A2A. Custom agents have no upstream to
             discover, so we skip them. */}
-        {agentType !== CUSTOM_AGENT_TYPE && (
+        {!proposeMode && agentType !== CUSTOM_AGENT_TYPE && (
           <div className="mt-4">
             <AgentCardDiscovery
               accessToken={accessToken}
@@ -1024,13 +1120,17 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
   const renderReadyStep = () => (
     <div className="py-6 text-center">
       <CircleCheck className="mb-4 size-12 text-success" />
-      <h3 className="mb-2 text-xl font-semibold text-foreground">{t("agents.addForm.ready.title")}</h3>
+      <h3 className="mb-2 text-xl font-semibold text-foreground">
+        {t(proposeMode ? "agents.addForm.ready.proposedTitle" : "agents.addForm.ready.title")}
+      </h3>
       <div className="mb-4 flex justify-center">
         <Badge className="h-auto gap-1.5 bg-purple-100 px-3 py-1 text-sm text-purple-700 dark:bg-purple-950 dark:text-purple-300">
           <Bot className="size-3.5" />
           {createdAgentName}
         </Badge>
       </div>
+      {proposalTeam}
+      {proposeMode && <p className="mt-2 text-sm text-muted-foreground">{t("agents.addForm.ready.proposedHint")}</p>}
       {createdKeyValue && (
         <div className="mx-auto mt-4 max-w-md text-left">
           <CreatedKeyDisplay apiKey={createdKeyValue} />
@@ -1062,14 +1162,12 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
                 className="h-6 w-6 object-contain"
               />
             )}
-            <DialogTitle className="text-xl font-semibold text-foreground">
-              {t("agents.addForm.dialog.title")}
-            </DialogTitle>
+            <DialogTitle className="text-xl font-semibold text-foreground">{t(flow.title)}</DialogTitle>
           </div>
         </DialogHeader>
         <TooltipProvider>
           <div className="mt-4">
-            <StepProgress current={currentStep} />
+            <StepProgress steps={flow.steps} current={stepIndex} label={t(flow.stepsLabel)} />
 
             <AgentFormProvider form={form} registerRules={registerRules}>
               <form onSubmit={(event) => event.preventDefault()} className="space-y-4">
@@ -1084,7 +1182,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
             <div className="mt-6 flex items-center justify-between border-t border-border pt-6">
               <div>
                 {currentStep > 0 && currentStep < 4 && (
-                  <Button type="button" variant="outline" onClick={handleBack}>
+                  <Button type="button" variant="outline" onClick={handleBack} disabled={proposeMode && isSubmitting}>
                     {t("agents.addForm.dialog.back")}
                   </Button>
                 )}
@@ -1095,11 +1193,19 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
                     {t("agents.addForm.dialog.cancel")}
                   </Button>
                 )}
-                {currentStep < 3 && <Button onClick={handleNext}>{t("agents.addForm.dialog.next")}</Button>}
-                {currentStep === 3 && (
-                  <Button disabled={isSubmitting} aria-busy={isSubmitting} onClick={handleCreateAgent}>
+                {currentStep < flow.submitStep && (
+                  <Button onClick={handleNext}>{t("agents.addForm.dialog.next")}</Button>
+                )}
+                {currentStep === flow.submitStep && (
+                  <Button
+                    disabled={isSubmitting}
+                    aria-busy={isSubmitting}
+                    onClick={(event) => {
+                      if (!proposeMode || event.detail <= 1) void handleCreateAgent();
+                    }}
+                  >
                     {isSubmitting && <UiLoadingSpinner className="size-4" />}
-                    {isSubmitting ? t("agents.addForm.dialog.creating") : t("agents.addForm.dialog.create")}
+                    {t(isSubmitting ? flow.submitting : flow.submit)}
                   </Button>
                 )}
                 {currentStep === 4 && <Button onClick={handleClose}>{t("agents.addForm.dialog.done")}</Button>}

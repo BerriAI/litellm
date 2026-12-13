@@ -291,9 +291,11 @@ export const buildAgentDataFromForm = (values: any, existingAgent?: any) => {
 
   if (values.model) params.model = values.model;
   if (values.make_public !== undefined) params.make_public = values.make_public;
-  if (values.cost_per_query) params.cost_per_query = parseFloat(values.cost_per_query);
-  if (values.input_cost_per_token) params.input_cost_per_token = parseFloat(values.input_cost_per_token);
-  if (values.output_cost_per_token) params.output_cost_per_token = parseFloat(values.output_cost_per_token);
+  for (const { name } of AGENT_FORM_CONFIG.cost.fields) {
+    const value = values[name];
+    if (typeof value === "number") params[name] = value;
+    else if (typeof value === "string" && value.trim()) params[name] = parseFloat(value);
+  }
 
   if (Object.keys(params).length > 0) {
     agentData.litellm_params = params;
