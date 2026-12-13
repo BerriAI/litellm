@@ -35,11 +35,12 @@ async def apply_deliveries(
     prisma_client: "PrismaClient",
     writer: "DBSpendUpdateWriter",
     proxy_logging_obj: "ProxyLogging",
+    lock_timeout_ms: int | None = None,
 ) -> AppliedDeliveries:
     from litellm.proxy.guardrails.usage_tracking import UsageUnitIncrement, UsageUnitKey, upsert_usage_unit_row
 
     contributions: Final = project_deliveries(deliveries)
-    await apply_rollup_lock_timeout(transaction)
+    await apply_rollup_lock_timeout(transaction, lock_timeout_ms)
     await writer.apply_accounting_entities(
         prisma_client, proxy_logging_obj, transaction, entity_transactions(contributions)
     )

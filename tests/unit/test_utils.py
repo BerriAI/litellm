@@ -1261,6 +1261,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "gemini_native_audio": {"type": "boolean"},
             "gemini_audio_only_live": {"type": "boolean"},
             "supports_embedding_image_input": {"type": "boolean"},
+            "supports_embedding_dimensions": {"type": "boolean"},
             "supports_forced_tool_use": {"type": "boolean"},
             "supports_function_calling": {"type": "boolean"},
             "supports_image_input": {"type": "boolean"},
@@ -1499,6 +1500,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                         "cache_read_input_token_cost": {"type": "number"},
                         "explicit_cache_read_input_token_cost": {"type": "number"},
                         "cache_creation_input_token_cost": {"type": "number"},
+                        "cache_creation_input_token_cost_above_12hr": {"type": "number"},
                         "output_cost_per_reasoning_token": {"type": "number"},
                         "max_results_range": {
                             "type": "array",

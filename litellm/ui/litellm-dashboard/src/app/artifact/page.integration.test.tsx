@@ -41,7 +41,8 @@ const ARTIFACT = {
   can_edit: false,
   allow_public_links: false,
   allow_sharing_with_everyone: false,
-  html: PAGE,
+  source: { format: "html", content: PAGE },
+  content_hash: "b".repeat(64),
 };
 
 let answers: Record<string, { status: number; body: unknown }> = {};
@@ -88,6 +89,89 @@ describe("Artifact viewer page", () => {
     expect(screen.queryByRole("button", { name: "Share" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Q4" })).not.toBeInTheDocument();
     expect(asked).toEqual(["/artifact/art-1"]);
+  });
+
+  it("opens a Markdown document with nested sections, distinct duplicate headings, and inert author content", async () => {
+    const user = userEvent.setup();
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        content_hash: "a".repeat(64),
+        source: {
+          format: "markdown",
+          content:
+            "# Review\n\n## Results\n\n### Timing\n\nFirst sample.\n\n## Results\n\n![Chart](https://example.org/chart.png) [Source](https://example.org) <b>literal</b>",
+        },
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    expect(await screen.findByRole("heading", { name: "Review" })).toBeVisible();
+    expect(screen.getByText(/<b>literal<\/b>/)).toBeVisible();
+    expect(screen.queryByRole("img", { name: "Chart" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Source" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Outline" }));
+    const results = await screen.findAllByRole("link", { name: "Results" });
+    expect(results.map((link) => link.getAttribute("href"))).toEqual(["#section-results", "#section-results-1"]);
+    expect(screen.getByRole("link", { name: "Timing" })).toHaveAttribute("href", "#section-timing");
+  });
+
+  it("resolves links to the document title and headings inside quotes and lists", async () => {
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        content_hash: "a".repeat(64),
+        source: {
+          format: "markdown",
+          content: [
+            "# Report",
+            "> ## Findings",
+            "- ### Findings",
+            "[Top](#report) [Quote](#findings) [List](#findings-1)",
+          ].join("\n\n"),
+        },
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    const title = await screen.findByRole("heading", { name: "Report" });
+    const [quote, list] = screen.getAllByRole("heading", { name: "Findings" });
+    for (const [label, target] of [
+      ["Top", title],
+      ["Quote", quote],
+      ["List", list],
+    ] as const) {
+      expect(target.id).not.toBe("");
+      expect(screen.getByRole("link", { name: label })).toHaveAttribute("href", `#${target.id}`);
+    }
+    expect(screen.queryByRole("button", { name: "Outline" })).not.toBeInTheDocument();
+  });
+
+  it("links a footnote to its definition and back to each reference", async () => {
+    answers["/artifact/art-1"] = {
+      status: 200,
+      body: {
+        ...ARTIFACT,
+        content_hash: "a".repeat(64),
+        source: {
+          format: "markdown",
+          content: "First[^note] then again[^note].\n\n[^note]: Supporting evidence.",
+        },
+      },
+    };
+    renderWithProviders(<ArtifactPage />);
+    const citations = await screen.findAllByRole("link", { name: "1" });
+    const definition = screen.getByRole("listitem");
+    const backLinks = screen.getAllByRole("link", { name: /back to reference/i });
+    expect(definition).toHaveTextContent("Supporting evidence.");
+    expect(backLinks).toHaveLength(2);
+    expect(citations).toHaveLength(2);
+    for (const [index, citation] of citations.entries()) {
+      expect(citation).toHaveAccessibleDescription("Footnotes");
+      expect(citation).toHaveAttribute("href", `#${definition.id}`);
+      expect(citation.id).not.toBe("");
+      expect(backLinks[index]).toHaveAttribute("href", `#${citation.id}`);
+    }
   });
 
   it("falls back to the owner's user id in the notice when the owner has no email", async () => {

@@ -114,7 +114,13 @@ from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.model_listing import ModelInfoResponse
-from litellm.types.utils import MCP_GUARDRAIL_CALL_TYPES, CallTypes, CallTypesLiteral, ModelInfo, Usage
+from litellm.types.utils import (
+    MCP_GUARDRAIL_CALL_TYPES,
+    CallTypes,
+    CallTypesLiteral,
+    ModelInfo,
+    Usage,
+)
 
 try:
     from litellm_enterprise.enterprise_callbacks.send_emails.base_email import (
@@ -157,7 +163,7 @@ from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.caching.caching import DualCache, RedisCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items, object_mapping
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.exceptions import (
     BlockedPiiEntityError,
     GuardrailRaisedException,
@@ -170,6 +176,7 @@ from litellm.integrations.custom_guardrail import (
     MCP_SERVER_GUARDRAILS_KEY,
     CustomGuardrail,
     ModifyResponseException,
+    is_guardrail_intervention,
     merged_guardrail_entries,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
@@ -414,6 +421,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
     from litellm.models.team import LiteLLM_TeamTableCachedObj
+    from litellm.models.verification_token import LiteLLM_VerificationToken
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction, UnwrittenTurns
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
@@ -454,6 +462,7 @@ _VIEW_SETUP_GATE_PROBE_ROWS: Final = TypeAdapter(tuple[Mapping[str, bool], ...])
 _DELEGATED_ATTRIBUTE: Final = TypeAdapter(object)
 _DECODED_JSON: Final = TypeAdapter(object)
 
+_KeyRow: TypeAlias = "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken"
 _ViewSetupOutcome: TypeAlias = Literal["ready", "timed_out"]
 _ViewSetupAttempt: TypeAlias = Literal["ready", "table_missing"] | Exception
 
@@ -715,7 +724,7 @@ class _StreamIteratorHook(Protocol[_T]):
     def __call__(self, *, response: AsyncIterator[_T]) -> AsyncIterator[_T]: ...
 
 
-class _BudgetAlertEmailer(Protocol):
+class BudgetAlertEmailer(Protocol):
     async def budget_alerts(
         self,
         type: Literal[
@@ -2789,7 +2798,7 @@ class ProxyLogging:
             alerting=self.alerting,
             internal_usage_cache=self.internal_usage_cache.dual_cache,
         )
-        self.email_logging_instance: _BudgetAlertEmailer | None = None
+        self.email_logging_instance: BudgetAlertEmailer | None = None
         if BaseEmailLogger is not None:
             email_logger_class: Final = _get_email_logger_class()
             if email_logger_class is not None:
@@ -3579,8 +3588,11 @@ class ProxyLogging:
         # Track timing and errors for prometheus metrics
         # Use time.perf_counter() for more accurate duration measurements
         guardrail_start_time: Final = time.perf_counter()
+        recorded_before: Final = len(recorded_guardrail_information(data))
         status = "success"
         error_type = None
+        caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally metrics
+        completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
 
         try:
             # Check if load balancing should be used
@@ -3607,13 +3619,16 @@ class ProxyLogging:
                 data = await self.process_pre_call_hook_response(response=response, data=data, call_type=call_type)
 
             callback.mark_pre_call_hook_ran(data)
+            completed = True  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
 
-        except SensitiveDataRouteException:
+        except SensitiveDataRouteException as e:
             status = "intervened"
+            caught_exc = e  # rebind-ok: captured across try/except for finally metrics
             raise
         except Exception as e:
             status = "error"
             error_type = type(e).__name__
+            caught_exc = e  # rebind-ok: captured across try/except for finally metrics
             enrich_http_exception_with_guardrail_context(e, callback)
             # Re-raise the exception to maintain existing behavior
             raise
@@ -3627,13 +3642,23 @@ class ProxyLogging:
                 guardrail_name or getattr(callback, "guardrail_name", callback.__class__.__name__) or "unknown"
             )
 
-            self._emit_guardrail_metrics(
+            self.emit_guardrail_metrics(
                 guardrail_name=metrics_guardrail_name,
                 latency_seconds=latency_seconds,
                 status=status,
                 error_type=error_type,
                 hook_type="pre_call",
             )
+            if completed or caught_exc is not None:
+                self.emit_guardrail_action_metrics(
+                    guardrail_name=metrics_guardrail_name,
+                    hook_type=event_type.value,
+                    request_data=data,  # pyright: ignore[reportUnknownArgumentType]  # legacy untyped data dict in _process_guardrail_callback
+                    recorded_before=recorded_before,
+                    status=status,
+                    exc=caught_exc,
+                    user_api_key_dict=user_api_key_dict,
+                )
 
         return data
 
@@ -4371,7 +4396,7 @@ class ProxyLogging:
         return data
 
     @staticmethod
-    def _emit_guardrail_metrics(
+    def emit_guardrail_metrics(
         guardrail_name: str,
         latency_seconds: float,
         status: str,
@@ -4390,11 +4415,251 @@ class ProxyLogging:
                 break
 
     @staticmethod
+    def _read_mapping_value(source: object, key: str) -> object:
+        return _as_str_mapping(source).get(key)
+
+    @staticmethod
+    def _read_mapping_str(source: object, key: str) -> str | None:
+        value: Final = ProxyLogging._read_mapping_value(source, key)
+        return value if isinstance(value, str) else None
+
+    @staticmethod
+    def _read_alias_from_auth(user_api_key_dict: object, key: str) -> str | None:
+        from_mapping: Final = ProxyLogging._read_mapping_str(user_api_key_dict, key)
+        if from_mapping is not None:
+            return from_mapping
+        if user_api_key_dict is None:
+            return None
+        value: Final = getattr(user_api_key_dict, key, None)
+        return value if isinstance(value, str) else None
+
+    @staticmethod
+    def _extract_guardrail_caller_aliases(
+        request_data: object,
+        user_api_key_dict: object = None,
+    ) -> tuple[str, str]:
+        litellm_params: Final = ProxyLogging._read_mapping_value(request_data, "litellm_params")
+        buckets: Final = (
+            ProxyLogging._read_mapping_value(request_data, "litellm_metadata"),
+            ProxyLogging._read_mapping_value(request_data, "metadata"),
+            ProxyLogging._read_mapping_value(litellm_params, "metadata"),
+        )
+        team_alias: Final = (
+            ProxyLogging._read_alias_from_auth(user_api_key_dict, "team_alias")
+            or next(
+                (
+                    team_v
+                    for bucket in buckets
+                    if (team_v := ProxyLogging._read_mapping_str(bucket, "user_api_key_team_alias"))
+                ),
+                None,
+            )
+            or ""
+        )
+        api_key_alias: Final = (
+            ProxyLogging._read_alias_from_auth(user_api_key_dict, "key_alias")
+            or next(
+                (
+                    key_v
+                    for bucket in buckets
+                    if (key_v := ProxyLogging._read_mapping_str(bucket, "user_api_key_alias"))
+                ),
+                None,
+            )
+            or ""
+        )
+        return (team_alias, api_key_alias)
+
+    @staticmethod
+    def _masked_entity_names(entry: Mapping[str, object]) -> Iterator[str]:
+        counts: Final = _as_str_mapping(entry.get("masked_entity_count"))
+        return (name for name, count in counts.items() if name and isinstance(count, (int, float)) and count > 0)
+
+    @staticmethod
+    def _recorded_guardrail_action(entry: Mapping[str, object]) -> str | None:
+        status: Final = entry.get("guardrail_status")
+        if status == "guardrail_flagged":
+            return "flagged"
+        if status in ("guardrail_failed_to_respond", "failure"):
+            return "error"
+
+        response: Final = entry.get("guardrail_response")
+        provider_action: Final = entry.get("guardrail_action")
+        match provider_action.lower() if isinstance(provider_action, str) else None:
+            case "mask" | "masked":
+                return "masked"
+            case "block" | "blocked":
+                return "blocked"
+            case "flagged" | "detect":
+                return "flagged"
+            case ("error" | "intervened") as recorded:
+                return recorded
+            case "allow" | "passed" | "none":
+                return "passed"
+            case _:
+                pass
+        if response == "allow":
+            return "passed"
+        if response == "mask" or any(ProxyLogging._masked_entity_names(entry)):
+            return "masked"
+        # Bedrock uses the same provider action for a streaming block and a successful mask.
+        if status == "guardrail_intervened":
+            return "blocked"
+        if (
+            provider_action == "GUARDRAIL_INTERVENED"
+            or _as_str_mapping(response).get("action") == "GUARDRAIL_INTERVENED"
+        ):
+            return "masked"
+        return None
+
+    @staticmethod
+    def _bedrock_pattern_names(response: Mapping[str, object], masked: bool) -> Iterator[str]:
+        if response.get("action") != "GUARDRAIL_INTERVENED":
+            return
+        sensitive_fields: Final = (
+            ("sensitiveInformationPolicy", "piiEntities", "type"),
+            ("sensitiveInformationPolicy", "regexes", "name"),
+        )
+        fields: Final = (
+            sensitive_fields
+            if masked
+            else (
+                ("topicPolicy", "topics", "name"),
+                ("contentPolicy", "filters", "type"),
+                ("wordPolicy", "managedWordLists", "type"),
+                *sensitive_fields,
+                ("contextualGroundingPolicy", "filters", "type"),
+            )
+        )
+        action: Final = "ANONYMIZED" if masked else "BLOCKED"
+        for assessment in map(_as_str_mapping, object_items(response.get("assessments"))):
+            for policy, items, label in fields:
+                for finding in map(_as_str_mapping, object_items(_as_str_mapping(assessment.get(policy)).get(items))):
+                    if finding.get("action") == action and isinstance(name := finding.get(label), str) and name:
+                        yield name
+
+    @staticmethod
+    def _recorded_pattern_names(entry: Mapping[str, object], action: str) -> Iterator[str]:
+        response: Final = entry.get("guardrail_response")
+        if action == "masked":
+            counts: Final = tuple(ProxyLogging._masked_entity_names(entry))
+            yield from counts or ProxyLogging._bedrock_pattern_names(_as_str_mapping(response), masked=True)
+            return
+        categories: Final = tuple(
+            name for name in object_items(entry.get("violation_categories")) if isinstance(name, str) and name
+        )
+        if categories:
+            yield from categories
+            return
+        for finding in map(_as_str_mapping, object_items(response)):
+            if (
+                isinstance(
+                    name := finding.get("pattern_name") or finding.get("entity_type") or finding.get("category"), str
+                )
+                and name
+            ):
+                yield name
+        yield from ProxyLogging._bedrock_pattern_names(_as_str_mapping(response), masked=False)
+
+    @staticmethod
+    def _guardrail_action(
+        entries: Sequence[Mapping[str, object]],
+        status: str,
+        exc: BaseException | None,
+        content_modified: Callable[[], bool] | bool,
+    ) -> str:
+        if isinstance(exc, SensitiveDataRouteException) or status == "intervened":
+            return "intervened"
+        if exc is not None:
+            if isinstance(exc, (ModifyResponseException, RejectedRequestError, BlockedPiiEntityError)):
+                return "blocked"
+            if isinstance(exc, Exception) and is_guardrail_intervention(exc):
+                return "blocked"
+            return (
+                "blocked"
+                if any(entry.get("guardrail_status") == "guardrail_intervened" for entry in entries)
+                else "error"
+            )
+
+        recorded: Final = {ProxyLogging._recorded_guardrail_action(entry) for entry in entries}
+        for action in ("blocked", "error", "masked", "flagged", "intervened", "passed"):
+            if action in recorded:
+                return action
+        changed: Final = content_modified() if callable(content_modified) else content_modified
+        return "masked" if changed else "passed"
+
+    @staticmethod
+    def _extract_guardrail_action_and_patterns(
+        guardrail_name: str,
+        new_entries: Sequence[object],
+        status: str,
+        exc: BaseException | None,
+        content_modified: Callable[[], bool] | bool = False,
+        include_patterns: bool = True,
+    ) -> tuple[str, tuple[str, ...]]:
+        entries: Final = tuple(map(_as_str_mapping, new_entries))
+        named: Final = tuple(entry for entry in entries if entry.get("guardrail_name") == guardrail_name)
+        matched: Final = named or tuple(entry for entry in entries if entry.get("guardrail_name") is None)
+        action: Final = ProxyLogging._guardrail_action(matched, status, exc, content_modified)
+        if not include_patterns or action in ("passed", "error"):
+            return action, ("",)
+        names: Final = chain.from_iterable(ProxyLogging._recorded_pattern_names(entry, action) for entry in matched)
+        exc_names: Final = (exc.entity_type,) if isinstance(exc, BlockedPiiEntityError) and exc.entity_type else ()
+        patterns: Final = tuple(dict.fromkeys(chain(names, exc_names)))
+        if not patterns and action in ("blocked", "intervened"):
+            fallback: Final = chain.from_iterable(
+                ProxyLogging._recorded_pattern_names(entry, "masked") for entry in matched
+            )
+            return action, tuple(dict.fromkeys(fallback)) or ("",)
+        return action, patterns or ("",)
+
+    @staticmethod
+    def emit_guardrail_action_metrics(
+        guardrail_name: str,
+        hook_type: str,
+        request_data: object,
+        recorded_before: int,
+        status: str,
+        exc: BaseException | None,
+        user_api_key_dict: object = None,
+        content_modified: Callable[[], bool] | bool = False,
+        extra_new_entries: Sequence[object] = (),
+    ) -> None:
+        prom_callback: Final = PrometheusLogger.get_instance()
+        if prom_callback is None or not prom_callback.guardrail_action_metrics_enabled:
+            return
+        request_mapping: Final = _as_str_mapping(request_data)
+        all_entries: Final = recorded_guardrail_information(request_mapping)
+        new_entries: Final = (*all_entries[recorded_before:], *extra_new_entries)
+        action, patterns = ProxyLogging._extract_guardrail_action_and_patterns(
+            guardrail_name=guardrail_name,
+            new_entries=new_entries,
+            status=status,
+            exc=exc,
+            content_modified=content_modified,
+            include_patterns=prom_callback.guardrail_action_pattern_enabled,
+        )
+        team_alias, api_key_alias = ProxyLogging._extract_guardrail_caller_aliases(
+            request_data=request_mapping,
+            user_api_key_dict=user_api_key_dict,
+        )
+        prom_callback.record_guardrail_action_metrics(
+            guardrail_name=guardrail_name,
+            action=action,
+            patterns=patterns,
+            team_alias=team_alias,
+            api_key_alias=api_key_alias,
+            hook_type=hook_type,
+        )
+
+    @staticmethod
     async def _run_guardrail_with_metrics(
         callback: object,
         coro: Awaitable[_T],
         hook_type: str,
         request_data: Mapping[str, object],
+        user_api_key_dict: object = None,
+        action_hook_type: str | None = None,
     ) -> _T:
         """
         Await `coro`, recording its latency and status to the
@@ -4404,27 +4669,45 @@ class ProxyLogging:
         """
         guardrail_name: Final = getattr(callback, "guardrail_name", None) or type(callback).__name__
         start_time: Final = time.perf_counter()
+        recorded_before: Final = len(recorded_guardrail_information(request_data))
         status = "success"
         error_type: str | None = None
+        caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally metrics
+        completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
         try:
-            return await coro
-        except SensitiveDataRouteException:
+            result: Final = await coro
+        except SensitiveDataRouteException as e:
             status = "intervened"
+            caught_exc = e  # rebind-ok: captured across try/except for finally metrics
             raise
         except Exception as e:
             status = "error"
             error_type = type(e).__name__
+            caught_exc = e  # rebind-ok: captured across try/except for finally metrics
             enrich_http_exception_with_guardrail_context(e, callback)
             _record_raising_guardrail(request_data, callback)
             raise
+        else:
+            completed = True  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
+            return result
         finally:
-            ProxyLogging._emit_guardrail_metrics(
+            ProxyLogging.emit_guardrail_metrics(
                 guardrail_name=guardrail_name,
                 latency_seconds=time.perf_counter() - start_time,
                 status=status,
                 error_type=error_type,
                 hook_type=hook_type,
             )
+            if completed or caught_exc is not None:
+                ProxyLogging.emit_guardrail_action_metrics(
+                    guardrail_name=guardrail_name,
+                    hook_type=action_hook_type or hook_type,
+                    request_data=request_data,
+                    recorded_before=recorded_before,
+                    status=status,
+                    exc=caught_exc,
+                    user_api_key_dict=user_api_key_dict,
+                )
 
     @staticmethod
     async def _wrap_streaming_iterator_with_enrichment(
@@ -4432,8 +4715,13 @@ class ProxyLogging:
         response: AsyncIterable[_T],
         hook: _StreamIteratorHook[_T],
         request_data: Mapping[str, object],
+        user_api_key_dict: object = None,
     ) -> AsyncGenerator[_T, None]:
         upstream: Final = _UpstreamStreamBoundary(response)
+        recorded_before: Final = len(recorded_guardrail_information(request_data))
+        guardrail_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally metrics
+        upstream_failed = False  # rebind-ok: tracks whether upstream raised vs guardrail
+        completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
         try:
             guarded: Final = hook(response=upstream)
             try:
@@ -4451,11 +4739,28 @@ class ProxyLogging:
                             getattr(callback, "guardrail_name", None) or type(callback).__name__,
                             type(e).__name__,
                         )
+            completed = True  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
         except Exception as e:
-            if e is not upstream.failure:
+            if e is upstream.failure:
+                upstream_failed = True  # rebind-ok: tracks whether upstream raised vs guardrail
+            else:
+                guardrail_exc = e  # rebind-ok: captured across try/except for finally metrics
                 enrich_http_exception_with_guardrail_context(e, callback)
                 _record_raising_guardrail(request_data, callback)
             raise
+        finally:
+            should_emit: Final = not upstream_failed and (completed or guardrail_exc is not None)
+            if should_emit and isinstance(callback, CustomGuardrail):
+                guardrail_name: Final = getattr(callback, "guardrail_name", None) or type(callback).__name__
+                ProxyLogging.emit_guardrail_action_metrics(
+                    guardrail_name=guardrail_name,
+                    hook_type="post_call",
+                    request_data=request_data,
+                    recorded_before=recorded_before,
+                    status="error" if guardrail_exc is not None else "success",
+                    exc=guardrail_exc,
+                    user_api_key_dict=user_api_key_dict,
+                )
 
     # Cache for callback-capability detection. Keyed on a signature of
     # litellm.callbacks (length + each item's id) so we recompute when the
@@ -4672,6 +4977,7 @@ class ProxyLogging:
         user_api_key_auth_dict: UserAPIKeyAuth | dict[str, object] | None,
         call_type: CallTypesLiteral,
     ) -> None:
+        action_hook_type: Final = "during_mcp_call" if call_type == CallTypes.call_mcp_tool.value else "during_call"
         if (
             routes_through_apply_guardrail(callback)
             and user_api_key_dict is not None
@@ -4687,6 +4993,8 @@ class ProxyLogging:
                 ),
                 "during_call",
                 request_data=data,
+                user_api_key_dict=user_api_key_dict,
+                action_hook_type=action_hook_type,
             )
             return
         await self._run_guardrail_with_metrics(
@@ -4698,6 +5006,8 @@ class ProxyLogging:
             ),
             "during_call",
             request_data=data,
+            user_api_key_dict=user_api_key_auth_dict,
+            action_hook_type=action_hook_type,
         )
 
     async def failed_tracking_alert(
@@ -5124,7 +5434,7 @@ class ProxyLogging:
         )
         if litellm_logging_obj is None:
             from litellm._uuid import uuid
-            from litellm.proxy.litellm_pre_call_utils import key_and_team_logging_fields
+            from litellm.proxy.litellm_pre_call_utils import refused_request_logging_fields
             from litellm.proxy.proxy_server import proxy_config
 
             request_data.setdefault("litellm_call_id", str(uuid.uuid4()))
@@ -5143,7 +5453,7 @@ class ProxyLogging:
                 **_proxy_only_error_log_fields(  # pyright: ignore[reportArgumentType]  # the allowlist never carries is_async_call
                     request_fields, logged_metadata_keys
                 ),
-                **key_and_team_logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config),
+                **refused_request_logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config),
             )
             request_data["litellm_logging_obj"] = litellm_logging_obj  # rebind-ok: lifted then popped by the caller
             request_data.update({REJECTED_BEFORE_REQUEST_SETUP_KEY: REJECTED_BEFORE_REQUEST_SETUP})
@@ -5476,6 +5786,7 @@ class ProxyLogging:
                 ),
                 "post_call",
                 request_data=data,
+                user_api_key_dict=guardrails.user_api_key_dict,
             )
         return await self._run_guardrail_with_metrics(
             callback,
@@ -5486,6 +5797,7 @@ class ProxyLogging:
             ),
             "post_call",
             request_data=data,
+            user_api_key_dict=guardrails.user_api_key_dict,
         )
 
     async def _post_call_logger(
@@ -5572,6 +5884,7 @@ class ProxyLogging:
                 ),
                 "post_mcp_call",
                 request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
             )
         )
 
@@ -5786,15 +6099,45 @@ class ProxyLogging:
                         _drop_token_ids_ahead_of_chunk_check(_callback, response, data)
                         if not response_str:
                             continue
-                        callback_response = await _callback.async_post_call_streaming_hook(
+                        callback_response = await self._invoke_streaming_chunk_callback(
+                            callback=_callback,
                             user_api_key_dict=user_api_key_dict,
-                            response=(str_so_far or "") + response_str,
+                            response_text=(str_so_far or "") + response_str,
+                            data=data,
                         )
                         if callback_response is not None:
                             response = callback_response
                 except Exception as e:
                     raise e
         return response
+
+    async def _invoke_streaming_chunk_callback(
+        self,
+        callback: CustomLogger,
+        user_api_key_dict: UserAPIKeyAuth,
+        response_text: str,
+        data: Mapping[str, object],
+    ) -> object:
+        recorded_before: Final = (
+            len(recorded_guardrail_information(data)) if isinstance(callback, CustomGuardrail) else 0
+        )
+        try:
+            return await callback.async_post_call_streaming_hook(
+                user_api_key_dict=user_api_key_dict,
+                response=response_text,
+            )
+        except Exception as hook_exc:
+            if isinstance(callback, CustomGuardrail):
+                self.emit_guardrail_action_metrics(
+                    guardrail_name=callback.guardrail_name or type(callback).__name__,
+                    hook_type="post_call",
+                    request_data=data,
+                    recorded_before=recorded_before,
+                    status="error",
+                    exc=hook_exc,
+                    user_api_key_dict=user_api_key_dict,
+                )
+            raise
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -5891,6 +6234,7 @@ class ProxyLogging:
                 current_response,
                 hook,
                 request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
             )
             guarded_layers.append(current_response)
 
@@ -5994,6 +6338,7 @@ class ProxyLogging:
                     buffer_until_moderated_default=holds_until_moderated,
                 ),
                 request_data=merged_request_data,
+                user_api_key_dict=user_api_key_dict,
             )
             guarded_layers.append(current_response)
         try:
@@ -7247,6 +7592,98 @@ class PrismaClient:
 
             raise e
 
+    @overload
+    async def get_data(
+        self,
+        *,
+        user_id: str | None,
+        table_name: Literal["user"] | None = None,
+        query_type: Literal["find_unique"] = "find_unique",
+    ) -> "prisma_models.LiteLLM_UserTable | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        token: str,
+        table_name: Literal["key"],
+        query_type: Literal["find_unique"] = "find_unique",
+    ) -> _KeyRow: ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["key"],
+        query_type: Literal["find_all"],
+        token: str | list[str] | None = None,
+        user_id: str | None = None,
+        team_id: str | None = None,
+        expires: datetime | None = None,
+        reset_at: datetime | None = None,
+        limit: int | None = None,
+    ) -> "Sequence[_KeyRow] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        key_val: Mapping[str, object],
+        table_name: Literal["user"],
+        query_type: Literal["find_all"],
+    ) -> "Sequence[prisma_models.LiteLLM_UserTable] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["user"],
+        query_type: Literal["find_all"],
+        reset_at: datetime,
+        limit: int | None = None,
+    ) -> "Sequence[prisma_models.LiteLLM_UserTable] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["user"],
+        query_type: Literal["find_all"],
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> Sequence[Mapping[str, object]] | None: ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        team_id: str | None,
+        table_name: Literal["team"],
+        query_type: Literal["find_unique"],
+    ) -> "prisma_models.LiteLLM_TeamTable | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["team"],
+        query_type: Literal["find_all"],
+        team_id_list: Sequence[str] | None = None,
+        user_id: str | None = None,
+        reset_at: datetime | None = None,
+        limit: int | None = None,
+    ) -> "Sequence[prisma_models.LiteLLM_TeamTable] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["budget"],
+        query_type: Literal["find_all"],
+        reset_at: datetime,
+        limit: int | None = None,
+    ) -> "Sequence[prisma_models.LiteLLM_BudgetTable] | None": ...
+
     @backoff.on_exception(
         backoff.expo,
         Exception,  # base exception to catch for the backoff
@@ -7272,13 +7709,13 @@ class PrismaClient:
         limit: int | None = None,  # pagination, number of rows to getch when find_all==True
         parent_otel_span: Span | None = None,
         proxy_logging_obj: ProxyLogging | None = None,
-        budget_id_list: list[str] | None = None,
+        budget_id_list: Sequence[str] | None = None,
     ):
         args_passed_in: Final = locals()
         start_time: Final = time.time()
         hashed_token: str | None = None
         try:
-            response: Any = None
+            response: object = None
             if (token is not None and table_name is None) or (table_name is not None and table_name == "key"):
                 # check if plain text or hash
                 if token is not None:

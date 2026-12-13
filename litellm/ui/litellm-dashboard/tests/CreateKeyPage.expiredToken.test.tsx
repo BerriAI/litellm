@@ -149,7 +149,8 @@ vi.mock("@/contexts/ThemeContext", () => {
     ThemeProvider: ({ children }: any) => React.createElement(React.Fragment, null, children),
   };
 });
-vi.mock("@/lib/cva.config", () => ({
+vi.mock("@/lib/cva.config", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/cva.config")>()),
   cx: (...args: string[]) => args.join(" "),
 }));
 
