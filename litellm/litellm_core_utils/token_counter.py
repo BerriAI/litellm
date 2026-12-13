@@ -623,12 +623,14 @@ def _anthropic_image_tokens(dimensions: tuple[int, int] | None, limits: tuple[in
     return tokens_at_edge(max(fitted_edge, 1))
 
 
-def _cohere_embed_family_name(name: str, provider: str) -> str:
+def _cohere_embed_family_name(name: str, provider: str) -> str | None:
     from litellm.llms.bedrock.common_utils import BedrockModelInfo
 
-    if provider == "bedrock":
-        return f"bedrock/{BedrockModelInfo.get_base_model(name)}"
-    return f"{provider}/{name}"
+    if provider != "bedrock":
+        return f"{provider}/{name}"
+    if "." not in name:
+        return None
+    return f"bedrock/{BedrockModelInfo.get_base_model(name)}"
 
 
 def _cohere_embed_image_family(model: str) -> str | None:

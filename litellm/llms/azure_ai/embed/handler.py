@@ -46,6 +46,7 @@ _LOWEST_HEADERS: Final = frozenset(
         "llm_provider-x-ratelimit-remaining-requests",
     }
 )
+_GRPC_UNIMPLEMENTED: Final = "12"
 
 
 def _foundry_models_route_base(api_base: str | None) -> str | None:
@@ -102,6 +103,16 @@ def _text_route_data(text_response: EmbeddingResponse | None) -> list[object] | 
     if text_response.data is None:
         raise Exception("/v1/embeddings route returned None Embeddings.")
     return text_response.data
+
+
+def _raise_if_image_route_unimplemented(response: httpx.Response, model: str) -> None:
+    if response.headers.get("grpc-status") != _GRPC_UNIMPLEMENTED:
+        return
+    raise litellm.BadRequestError(
+        message=f"Azure AI deployment {model!r} does not support image embeddings: {response.headers.get('grpc-message')}",
+        model=model,
+        llm_provider="azure_ai",
+    )
 
 
 def _usage_snapshot(response: EmbeddingResponse | None) -> Usage | None:
@@ -211,6 +222,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             headers={"Authorization": f"Bearer {api_key}"},
         )
 
+        _raise_if_image_route_unimplemented(response, model)
         embedding_response: Final = decoded_json(response)
         embedding_headers: Final = dict(response.headers)
         returned_response: Final[EmbeddingResponse] = convert_to_model_response_object(
@@ -254,6 +266,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             headers={"Authorization": f"Bearer {api_key}"},
         )
 
+        _raise_if_image_route_unimplemented(response, model)
         embedding_response: Final = decoded_json(response)
         embedding_headers: Final = dict(response.headers)
         returned_response: Final[EmbeddingResponse] = convert_to_model_response_object(

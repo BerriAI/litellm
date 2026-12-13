@@ -4167,6 +4167,9 @@ def test_image_estimate_reserves_the_unknown_size_ceiling_for_an_unreadable_jpeg
         (("cohere/embed-v4.0", "bedrock/cohere.embed-v4:0"), None, "bedrock/cohere.embed-v4:0"),
         (("unknown",), "cohere/embed-v5.0-fast", "cohere/embed-v5.0-fast"),
         (("other/embed-v4.0",), None, "unregistered-model"),
+        (("cohere/embed-v4.0",), "eu", "cohere/embed-v4.0"),
+        (("gpt-4o-mini",), "global", "gpt-4o-mini"),
+        (("unknown",), "us", "unregistered-model"),
     ],
 )
 def test_image_estimate_prefers_each_backend_policy_over_the_requested_model(

@@ -258,3 +258,35 @@ async def test_azure_ai_mixed_image_and_text_embeds_each_on_its_own_route(
     assert (response.usage.prompt_tokens, response.usage.total_tokens) == (60, 60)
     headers: Final = response._hidden_params["additional_headers"]
     assert (headers["llm_provider-num_tokens"], headers["x-ratelimit-remaining-tokens"]) == ("60", "900")
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+@respx.mock
+async def test_azure_ai_image_embedding_on_a_text_only_deployment_is_a_bad_request(
+    use_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx.post("https://my-foundry.services.ai.azure.com/models/images/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            headers={
+                "content-type": "application/grpc",
+                "grpc-status": "12",
+                "grpc-message": "Unrecognized endpoint (/v1/images/embeddings)",
+            },
+        )
+    )
+    request: Final = {
+        "model": "azure_ai/text-embedding-3-small",
+        "input": ["data:image/png;base64,aGVsbG8="],
+        "api_base": "https://my-foundry.services.ai.azure.com",
+        "api_key": "fake-key",
+    }
+
+    with pytest.raises(litellm.BadRequestError, match="does not support image embeddings") as error:
+        _ = await aembedding(**request) if use_async else embedding(**request)
+
+    assert error.value.status_code == 400
+    assert route.call_count == 1
