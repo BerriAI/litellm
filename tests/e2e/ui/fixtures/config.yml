@@ -14,6 +14,7 @@ litellm_settings:
   store_audit_logs: true
 
 general_settings:
+  enable_change_requests: true
   master_key: os.environ/LITELLM_MASTER_KEY
   database_url: os.environ/DATABASE_URL
   store_prompts_in_spend_logs: true

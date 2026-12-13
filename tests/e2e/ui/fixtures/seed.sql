@@ -20,7 +20,7 @@ DELETE FROM "LiteLLM_OrganizationTable" WHERE "organization_id" LIKE 'e2e-%';
 DELETE FROM "LiteLLM_UserTable" WHERE "user_id" LIKE 'e2e-%';
 DELETE FROM "LiteLLM_BudgetTable" WHERE "budget_id" LIKE 'e2e-%';
 DELETE FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id IN
-  ('e2e-app-forms-team-grant', 'e2e-app-forms-user-grant', 'e2e-app-forms-org-grant');
+  ('e2e-app-forms-team-grant', 'e2e-app-forms-user-grant', 'e2e-app-forms-org-grant', 'e2e-team-agent-grant');
 
 -- 2. Budget (created_by and updated_by are NOT NULL)
 INSERT INTO "LiteLLM_BudgetTable" ("budget_id", "max_budget", "created_by", "updated_by")
@@ -76,16 +76,19 @@ INSERT INTO "LiteLLM_TeamTable" (
    '[{"role":"user","user_id":"e2e-invitable-user"}]'::jsonb,
    '{}'::jsonb, '{"fake-openai-gpt-4"}', 0.0, '{}'::jsonb, '{}'::jsonb, false);
 
+INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agent_access_groups)
+VALUES ('e2e-team-agent-grant', ARRAY['e2e-agents']);
+
 INSERT INTO "LiteLLM_TeamTable" (
   "team_id", "team_alias", "organization_id", "admins", "members",
   "members_with_roles", "metadata", "models", "spend", "model_spend", "model_max_budget", "blocked",
-  "team_member_permissions"
+  "team_member_permissions", "object_permission_id"
 ) VALUES
   ('e2e-team-keygen', 'E2E Team Keygen', NULL,
    '{}', '{"e2e-internal-user"}',
    '[{"role":"user","user_id":"e2e-internal-user"}]'::jsonb,
    '{}'::jsonb, '{"fake-openai-gpt-4"}', 0.0, '{}'::jsonb, '{}'::jsonb, false,
-   '{"/key/generate"}');
+   '{"/key/generate"}', 'e2e-team-agent-grant');
 
 -- 6. Team Memberships (only user_id, team_id, spend — no created_at/updated_at)
 INSERT INTO "LiteLLM_TeamMembership" ("user_id", "team_id", "spend")
