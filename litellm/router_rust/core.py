@@ -802,21 +802,15 @@ class Resolved:
     @classmethod
     def of(cls, config: RouterConfig, dynamic: RouterDynamicConfig) -> "Resolved":
         get: Final = config.get
-        # The process list is the router's own, as in the Python router: default_fallbacks are
-        # appended to it in place.
-        configured: Final[list[object] | None] = (  # mutable-ok: the router's live list, as Python keeps it
-            list(_as_list(get("fallbacks"))) or (dynamic.fallbacks if dynamic.fallbacks else None)  # pyright: ignore[reportAssignmentType]  # the process list as given
-        )
+        configured: Final[Sequence[object] | None] = list(_as_list(get("fallbacks"))) or dynamic.fallbacks or None
         refuse_malformed_fallbacks(configured)
         default_fallbacks: Final = get("default_fallbacks") or dynamic.default_fallbacks
         if isinstance(default_fallbacks, str):
             raise TypeError(
                 f"default_fallbacks must be a list of model names, got '{default_fallbacks}'. Use ['{default_fallbacks}']"
             )
-        if default_fallbacks is not None and configured is not None:
-            configured.append({"*": default_fallbacks})
-        fallbacks: Final[list[object] | None] = (  # mutable-ok: see above
-            [{"*": default_fallbacks}] if default_fallbacks is not None and configured is None else configured
+        fallbacks: Final[list[object] | None] = (  # mutable-ok: the setting as Python spells it
+            configured if default_fallbacks is None else [*(configured or ()), {"*": default_fallbacks}]  # pyright: ignore[reportAssignmentType]  # the process list as given
         )
         content_policy: Final = list(_as_list(get("content_policy_fallbacks"))) or (
             list(dynamic.content_policy_fallbacks) if dynamic.content_policy_fallbacks else None
@@ -5879,20 +5873,20 @@ class _Driver:
         admission: Admission | None,
         owner: str,
         pod: PodAttemptLease | None,
-    ) -> AsyncGenerator[tuple[contextlib.ExitStack, PodAttemptLease | DeploymentLease | None]]:
+    ) -> AsyncGenerator[tuple[contextlib.ExitStack | None, PodAttemptLease | DeploymentLease | None]]:
         try:
             local: Final = enter_deployment_slot(port, self._plan, deployment, call.kwargs)
         except Exception:
             await self._give_turn_back(admission)
             raise
-        with local:
+        with local as slot:
             try:
                 shared: Final = await shared_slot(port, self._plan, deployment, owner, pod)
             except Exception:
                 await self._give_turn_back(admission)
                 raise
             try:
-                yield local, shared or pod
+                yield slot, shared or pod
             finally:
                 if shared is not None and not shared.transferred:
                     await shared.aclose()
@@ -5974,7 +5968,6 @@ class _Driver:
             except Exception as refused:  # noqa: BLE001  # raised before the provider call, so no cooldown reads it
                 return {**self._failed(step, deployment, call, refused), "recorded": True}
             admission = await self._admit(request, deployment, call)  # rebind-ok: see above
-            # The deployment's max_parallel_requests slot; an open chat or speech stream takes it along.
             port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
             async with self._slot_or_turn_back(port, deployment, call, admission, attempt.attempt_id, lease) as (
                 slot,
