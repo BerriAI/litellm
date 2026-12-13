@@ -121,6 +121,48 @@ def test_proxy_exception_str_returns_message():
     }
 
 
+_EMBEDDED_TRACEBACK = (
+    "\nTraceback (most recent call last):\n"
+    '  File "/srv/app/litellm/main.py", line 42, in completion\n'
+    "    deployment.get('api_base')\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("raised_message", "code", "client_message", "client_code"),
+    [
+        pytest.param(
+            "litellm.APIConnectionError: 'list' object has no attribute 'get'"
+            + _EMBEDDED_TRACEBACK
+            + "AttributeError: 'list' object has no attribute 'get'",
+            500,
+            "litellm.APIConnectionError: 'list' object has no attribute 'get'",
+            "500",
+            id="server-fault",
+        ),
+        pytest.param(
+            "litellm.APIConnectionError: router call failed"
+            + _EMBEDDED_TRACEBACK
+            + "litellm.RateLimitError: No healthy deployment available for model=gpt-4o",
+            500,
+            "litellm.APIConnectionError: router call failed",
+            "429",
+            id="status-read-from-the-whole-text",
+        ),
+    ],
+)
+def test_proxy_exception_never_carries_an_embedded_traceback_to_the_client(
+    raised_message: str, code: int, client_message: str, client_code: str
+) -> None:
+    from litellm.proxy._types import ProxyException
+
+    exc = ProxyException(message=raised_message, type="None", param=None, code=code)
+
+    assert exc.message == client_message
+    assert str(exc) == client_message
+    assert exc.to_dict() == {"message": client_message, "type": "None", "param": None, "code": client_code}
+
+
 def test_key_request_router_settings_keeps_enable_tag_filtering():
     """``router_settings`` on key requests validates through
     ``UpdateRouterConfig``; a field missing from that model is silently

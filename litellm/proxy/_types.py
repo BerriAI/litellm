@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_no_callback_env_reference,
 )
 from litellm.litellm_core_utils.routing_common_utils import carries_fallback_failure
+from litellm.litellm_core_utils.secret_redaction import strip_embedded_traceback
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_DISABLED_MESSAGE, is_mcp_stdio_enabled
@@ -4275,7 +4276,7 @@ class ProxyException(Exception):
         openai_code: str | None = None,  # maps to 'code'  in openai
         provider_specific_fields: dict[str, object] | None = None,
     ):
-        self.message = str(message)
+        self.message = strip_embedded_traceback(str(message))
         super().__init__(self.message)
         self.type = type
         self.param = param
@@ -4290,7 +4291,7 @@ class ProxyException(Exception):
                     headers[k] = str(v)
         self.headers = headers or {}
         self.provider_specific_fields = provider_specific_fields
-        self.code = proxy_exception_status_code(self.message, self.code)
+        self.code = proxy_exception_status_code(str(message), self.code)
 
     def to_dict(self) -> dict:
         """Converts the ProxyException instance to a dictionary."""

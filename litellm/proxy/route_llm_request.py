@@ -370,7 +370,18 @@ class BodyParamShape:
 _OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object")
 _STRING: Final = BodyParamShape(accepted=(str,), description="a string", null_allowed=False)
 _ITEM_OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object", null_allowed=False)
-_ARRAY_OF_OBJECTS: Final = BodyParamShape(accepted=(list,), description="an array", items=_ITEM_OBJECT)
+_CHAT_MESSAGES: Final = BodyParamShape(
+    accepted=(list,),
+    description="an array",
+    items=BodyParamShape(
+        accepted=(Mapping,),
+        description="an object",
+        null_allowed=False,
+        fields=MappingProxyType(
+            {"content": BodyParamShape(accepted=(object,), description="any value", items=_ITEM_OBJECT)}
+        ),
+    ),
+)
 _REQUIRED_ARRAY_OF_OBJECTS: Final = BodyParamShape(
     accepted=(list,), description="an array", null_allowed=False, items=_ITEM_OBJECT
 )
@@ -396,9 +407,11 @@ _FORM_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
     {"extra_body": BodyParamShape(accepted=(Mapping, str), description="an object")}
 )
 
+_BODY_PARAM_ERROR_ROUTES: Final = MappingProxyType({**ROUTE_ENDPOINT_MAPPING, "anthropic_messages": "/v1/messages"})
+
 BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
     {
-        "acompletion": MappingProxyType({"messages": _ARRAY_OF_OBJECTS, "tools": _TOOLS}),
+        "acompletion": MappingProxyType({"messages": _CHAT_MESSAGES, "tools": _TOOLS}),
         "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY_OF_OBJECTS, "tools": _TOOLS}),
         "aresponses": MappingProxyType({"input": _RESPONSES_INPUT, "tools": _TOOLS}),
     }
@@ -509,7 +522,7 @@ def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object], *,
     if mistyped is None:
         return
     raise ProxyMistypedBodyParamError(
-        route=ROUTE_ENDPOINT_MAPPING.get(route_type, route_type),
+        route=_BODY_PARAM_ERROR_ROUTES.get(route_type, route_type),
         param=mistyped.param,
         expected=mistyped.expected,
         received=mistyped.received,

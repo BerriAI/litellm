@@ -187,12 +187,15 @@ _INTERNAL_DETAIL_RE: Final = re.compile(
 _TRACEBACK_MARKER: Final = "Traceback (most recent call last):"
 
 
+def strip_embedded_traceback(value: str) -> str:
+    marker_index: Final = value.find(_TRACEBACK_MARKER)
+    return value[:marker_index].rstrip() if marker_index != -1 else value
+
+
 def _python_redact_internal_details(value: str) -> str:
     """Drop an embedded traceback and scrub filesystem paths and internal hostnames,
     on top of redact_string(). For client-facing messages only: server logs keep this detail."""
-    marker_index: Final = value.find(_TRACEBACK_MARKER)
-    without_traceback: Final = value[:marker_index].rstrip() if marker_index != -1 else value
-    return _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(without_traceback))
+    return _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(strip_embedded_traceback(value)))
 
 
 def redact_internal_details(value: str) -> str:

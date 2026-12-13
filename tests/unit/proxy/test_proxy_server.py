@@ -797,6 +797,53 @@ def test_server_side_attribute_error_is_a_500_without_the_traceback(
     assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
 
 
+def test_server_side_error_hides_the_traceback_when_secret_redaction_is_off(
+    operator_misconfigured_client: TestClient,
+) -> None:
+    with patch("litellm._logging._ENABLE_SECRET_REDACTION", False):
+        response: Final = operator_misconfigured_client.post(
+            "/v1/chat/completions", json={"model": "misconfigured-gemini", "messages": list(_USER_HI)}
+        )
+
+    assert response.status_code == 500, response.text
+    assert "object has no attribute" in response.json()["error"]["message"], response.text
+    assert "Traceback" not in response.text, response.text
+
+
+@pytest.fixture
+def bedrock_rerank_client(client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "bedrock-rerank",
+                "litellm_params": {
+                    "model": "bedrock/amazon.rerank-v1:0",
+                    "aws_region_name": "us-west-2",
+                    "aws_access_key_id": "fake-access-key",
+                    "aws_secret_access_key": "fake-secret-key",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    return client_no_auth
+
+
+def test_rerank_error_raised_inside_litellm_answers_without_the_traceback(
+    bedrock_rerank_client: TestClient,
+) -> None:
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.post(url__regex=r".*bedrock.*").mock(return_value=httpx.Response(200, json={}))
+        response: Final = bedrock_rerank_client.post(
+            "/v1/rerank", json={"model": "bedrock-rerank", "query": "x", "documents": [5]}
+        )
+
+    assert response.status_code >= 400, response.text
+    assert not [leaked for leaked in _LEAKED_INTERNALS if leaked in response.text], response.text
+    assert not upstream.called
+
+
 _OPENAI_CHAT_COMPLETION: Final = {
     "id": "chatcmpl-1",
     "object": "chat.completion",
@@ -837,6 +884,12 @@ def client_side_credentials_client(
     [
         pytest.param("/v1/chat/completions", {"messages": ["hi"]}, "messages[0]", id="chat-string-message"),
         pytest.param("/v1/chat/completions", {"messages": [None]}, "messages[0]", id="chat-null-message"),
+        pytest.param(
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": ["hi"]}]},
+            "messages[0].content[0]",
+            id="chat-string-content-part",
+        ),
         pytest.param(
             "/v1/messages", {"messages": ["hi"], "max_tokens": 16}, "messages[0]", id="anthropic-string-message"
         ),

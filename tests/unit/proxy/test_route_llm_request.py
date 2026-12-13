@@ -1610,17 +1610,17 @@ def test_create_interaction_accepts_input_or_a_continuation_token(data: dict[str
         (
             "anthropic_messages",
             {"messages": 123, "max_tokens": 16},
-            "anthropic_messages: Invalid type for 'messages': expected an array, but got an integer instead.",
+            "/v1/messages: Invalid type for 'messages': expected an array, but got an integer instead.",
         ),
         (
             "anthropic_messages",
             {"messages": "Hello", "max_tokens": 16},
-            "anthropic_messages: Invalid type for 'messages': expected an array, but got a string instead.",
+            "/v1/messages: Invalid type for 'messages': expected an array, but got a string instead.",
         ),
         (
             "anthropic_messages",
             {"messages": None, "max_tokens": 16},
-            "anthropic_messages: Invalid type for 'messages': expected an array, but got null instead.",
+            "/v1/messages: Invalid type for 'messages': expected an array, but got null instead.",
         ),
         (
             "aresponses",
@@ -1667,10 +1667,23 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
             "/chat/completions: Invalid type for 'messages[1]': expected an object, but got null instead.",
         ),
         (
+            "acompletion",
+            {"messages": [{"role": "system", "content": ["Be brief."]}, {"role": "user", "content": "Hello"}]},
+            "messages[0].content[0]",
+            "/chat/completions: Invalid type for 'messages[0].content[0]': expected an object, but got a string "
+            "instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}, None]}]},
+            "messages[0].content[1]",
+            "/chat/completions: Invalid type for 'messages[0].content[1]': expected an object, but got null instead.",
+        ),
+        (
             "anthropic_messages",
             {"messages": ["Hello"], "max_tokens": 16},
             "messages[0]",
-            "anthropic_messages: Invalid type for 'messages[0]': expected an object, but got a string instead.",
+            "/v1/messages: Invalid type for 'messages[0]': expected an object, but got a string instead.",
         ),
         (
             "aresponses",
@@ -1733,7 +1746,7 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
             "anthropic_messages",
             {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 16, "tools": [None]},
             "tools[0]",
-            "anthropic_messages: Invalid type for 'tools[0]': expected an object, but got null instead.",
+            "/v1/messages: Invalid type for 'tools[0]': expected an object, but got null instead.",
         ),
     ],
 )
@@ -1755,6 +1768,8 @@ def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
         ("acompletion", {"messages": [{"role": "user", "content": "Hello"}]}),
         ("acompletion", {"messages": []}),
         ("acompletion", {"messages": None}),
+        ("acompletion", {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]}),
+        ("acompletion", {"messages": [{"role": "assistant", "content": None, "tool_calls": []}]}),
         ("acompletion", {}),
         ("anthropic_messages", {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 16}),
         ("aresponses", {"input": "Hello"}),
