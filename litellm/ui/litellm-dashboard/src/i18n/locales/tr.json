@@ -2225,7 +2225,8 @@
       "empty": "Keşfet'te henüz bir şey yok",
       "emptyHint": "Bu gateway'deki herkesle paylaşılan artifact'ler burada görünür.",
       "noMatches": "Eşleşen artifact yok",
-      "previewUnavailable": "Önizleme kullanılamıyor"
+      "previewUnavailable": "Önizleme kullanılamıyor",
+      "shareFeedback": "Geri bildirim paylaş"
     },
     "view": {
       "title": "Artifact'ler",
@@ -2310,7 +2311,11 @@
       "missingTitle": "Bu artifact açılamıyor",
       "missingBody": "Mevcut değil veya sizinle paylaşılmamış.",
       "missingId": "Bu bağlantıda artifact yok.",
-      "back": "Artifact'lere Git"
+      "back": "Artifact'lere Git",
+      "blocked": "Bu bağlantı, izin verilen HTTPS hedefleri arasında değil.",
+      "confirmLink": "Harici bağlantı açılsın mı?",
+      "leaving": "Yeni sekmede açmadan önce hedefi kontrol edin.",
+      "openLink": "Bağlantıyı aç"
     },
     "shareDialog": {
       "title": "{{name}} öğesini paylaş",
@@ -2325,6 +2330,30 @@
       "inviteClear": "Tüm davetleri kaldır",
       "cancel": "İptal",
       "save": "Kaydet"
+    },
+    "settings": {
+      "title": "Çıktı ayarları",
+      "description": "Bu ayarlar, oturum açmış okuyucular bu ağ geçidinde bir çıktıyı açtığında uygulanır. Önizlemeler ve herkese açık çıktılar dış erişimi her zaman engeller.",
+      "data": "Harici veri",
+      "specificOrigins": "Belirli HTTPS kaynakları",
+      "dataOrigins": "Veri kaynakları",
+      "dataHint": "Her satıra bir HTTPS kaynağı girin (ör. https://data.example.org). Bu, o kaynaktaki tüm yollara izin verir.",
+      "dataInvalid": "Yol, joker karakter veya kimlik bilgisi içermeyen en fazla 100 HTTPS kaynağı girin.",
+      "dataHelp": "HTML betikleri verileri otomatik olarak gönderip alabilir. Yalnızca güvenilir API'lere izin verin. Yanıtları okuyabilmek için CORS gerekir. LiteLLM kimlik bilgisi sağlamaz.",
+      "off": "Kapalı",
+      "specific": "Belirli alan adları",
+      "any": "Herhangi bir HTTPS hedefi",
+      "managed": "Yapılandırma tarafından yönetiliyor",
+      "links": "Harici bağlantılar",
+      "images": "Harici görseller",
+      "linksDomains": "Bağlantı alan adları",
+      "imagesDomains": "Görsel alan adları",
+      "linksHelp": "Okuyucular, bağlantı yeni sekmede açılmadan önce hedefi onaylar.",
+      "imagesHelp": "Görseller otomatik yüklenir. Ziyaret ayrıntılarını ve çıktının verilerini alabilecekleri için yalnızca güvenilir sunuculara izin verin.",
+      "hint": "Her satıra bir alan adı girin. example.org ile ana alan adını, *.example.org ile yalnızca alt alan adlarını belirtin.",
+      "invalid": "Protokol, yol veya bağlantı noktası içermeyen en fazla 100 alan adı girin. Alt alan adları için *.example.org kullanın.",
+      "saved": "Çıktı ayarları kaydedildi",
+      "save": "Değişiklikleri kaydet"
     }
   },
   "memory": {
@@ -3902,7 +3931,8 @@
         }
       },
       "maxSpend": "Maksimum Bütçe",
-      "addWindow": "+ Bütçe Penceresi Ekle"
+      "addWindow": "+ Bütçe Penceresi Ekle",
+      "incompleteError": "Her bütçe dönemi için bir üst sınır girin veya tamamlanmamış satırları kaldırın."
     },
     "endUserBudgetSelect": {
       "hint": "Bu anahtarın `user` veya x-litellm-end-user-id aracılığıyla oluşturduğu her yeni müşteriye (son kullanıcı) uygulanan yeniden kullanılabilir bütçe. Proxy genelindeki max_end_user_budget_id değerini geçersiz kılar; zaten kendi bütçesi olan müşteriler onu korur.",
@@ -17603,7 +17633,7 @@
       "adminOnly": "Sağlayıcı maliyet mutabakatı yalnızca proxy yöneticilerine açıktır",
       "description": "Her sağlayıcının faturası ile LiteLLM'in izlediği tutarın UTC günü bazında karşılaştırması",
       "invalidFilters": "Bitiş gününe eşit veya ondan önce bir başlangıç günü, 0 ile 1 arasında bir alt sınır ve 1'in üzerinde bir üst sınır seçin",
-      "loading": "Sağlayıcı faturaları okunuyor...",
+      "loading": "Sağlayıcı faturaları okunuyor; {{providers}} bekleniyor.",
       "pendingNote_one": "Sağlayıcı faturalarının kesinleşmesi yaklaşık {{count}} gün sürer, bu nedenle kartlar, fark ve sağlayıcı toplamları {{day}} tarihine kadarki günleri kapsar",
       "pendingNote_other": "Sağlayıcı faturalarının kesinleşmesi yaklaşık {{count}} gün sürer, bu nedenle kartlar, fark ve sağlayıcı toplamları {{day}} tarihine kadarki günleri kapsar",
       "pendingTitle_one": "{{first}} henüz dahil değil.",
@@ -17624,7 +17654,8 @@
       "gapUnder": "LiteLLM'in izlediğinden fazlası faturalandı",
       "gapNone": "Faturalanan, LiteLLM'in izlediğiyle eşleşiyor",
       "notConnected": "bağlı değil",
-      "through": "{{day}} tarihine kadar"
+      "through": "{{day}} tarihine kadar",
+      "loading": "Yükleniyor"
     },
     "chart": {
       "title": "Faturalanan ve LiteLLM'in izlediği",
@@ -18195,7 +18226,11 @@
         "status": "Durum",
         "blocked": "Engellendi",
         "active": "Aktif",
-        "secretManagerSettings": "Gizli Anahtar Yöneticisi Ayarları"
+        "secretManagerSettings": "Gizli Anahtar Yöneticisi Ayarları",
+        "budgetWindow": {
+          "line": "Bütçe dönemi ({{duration}}): ${{limit}}",
+          "lineWithSpent": "Bütçe dönemi ({{duration}}): ${{limit}}, harcanan: ${{spent}}"
+        }
       },
       "backToTeams": "Ekiplere Dön",
       "editMember": {
@@ -22191,7 +22226,17 @@
         "metadata": "Meta Veri",
         "mcpPermissions": "MCP İzinleri",
         "notSet": "Ayarlanmadı",
-        "unknown": "Bilinmiyor"
+        "unknown": "Bilinmiyor",
+        "budgetWindows": "Bütçe dönemleri",
+        "budgetWindow": {
+          "line": "Her {{duration}} için ${{limit}}",
+          "lineWithSpent": "Her {{duration}} için ${{limit}}, harcanan: ${{spent}}"
+        },
+        "perModelBudgets": "Model başına bütçeler",
+        "perModelBudget": {
+          "line": "{{model}}: {{period}} başına ${{limit}}",
+          "lineWithSpent": "{{model}}: {{period}} başına ${{limit}}, harcanan: ${{spent}}"
+        }
       },
       "savings": {
         "scopeNote": "Bu kullanıcının API anahtarları ve JWT ile kimliği doğrulanmış istekler genelindeki tasarrufları.",
