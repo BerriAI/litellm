@@ -216,6 +216,9 @@ class AlertType(str, Enum):
     mcp_tool_description_blocked = "mcp_tool_description_blocked"
     mcp_pinned_tools_changed = "mcp_pinned_tools_changed"
 
+    change_request_proposed = "change_request_proposed"
+    change_request_decided = "change_request_decided"
+
 
 DEFAULT_ALERT_TYPES: Final[list[AlertType]] = [
     # LLM related alerts
