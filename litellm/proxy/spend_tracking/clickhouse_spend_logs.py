@@ -822,7 +822,8 @@ async def session_spend_logs(
     storage: SpendLogReader | None = None,
     now: datetime | None = None,
 ) -> Mapping[str, object]:
-    """Every request of one session at any time, newest first, in the shape the session drawer pages through."""
+    """Every request of one session at any time, newest first, in the shape the session drawer pages through.
+    ``total_is_capped`` says the session has more requests than ``total``, which stops at ``count_cap``."""
     request: Final = SpendLogListRequest(
         session_id=session_id, session_exact=True, page=page, page_size=page_size, count_cap=count_cap
     )
@@ -834,6 +835,7 @@ async def session_spend_logs(
         "page": page,
         "page_size": page_size,
         "total_pages": (total + page_size - 1) // page_size,
+        "total_is_capped": counted > count_cap,
     }
 
 

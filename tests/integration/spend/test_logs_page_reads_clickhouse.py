@@ -592,6 +592,7 @@ def test_session_drawer_lists_the_session_stored_only_in_clickhouse(rig: _Rig) -
         "page": 1,
         "page_size": 50,
         "total_pages": 1,
+        "total_is_capped": False,
     }, response.text
     _assert_read_only_with_bound_values(rig.clickhouse.reads(mark), "session", session_id)
 
