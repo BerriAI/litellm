@@ -594,26 +594,28 @@ async def test_get_available_models_for_user_resolves_key_access_group_models(
     ],
 )
 async def test_get_available_models_for_user_lists_the_models_of_a_tag_inside_an_access_group(
-    monkeypatch,
-    team_access_group_ids,
-    key_models,
-    key_access_group_ids,
-):
+    monkeypatch: pytest.MonkeyPatch,
+    team_access_group_ids: list[str],
+    key_models: list[str],
+    key_access_group_ids: list[str],
+) -> None:
     from litellm.models.access_group import LiteLLM_AccessGroupTable
     from litellm.models.team import LiteLLM_TeamTableCachedObj
 
-    async def _get_team_object(**_kwargs):
+    key_hash: Final = hash_token("test-key")
+
+    async def _get_team_object(**_kwargs: object) -> LiteLLM_TeamTableCachedObj:
         return LiteLLM_TeamTableCachedObj(
             team_id="team-1", models=["no-default-models"], access_group_ids=team_access_group_ids
         )
 
-    async def _get_access_object(**_kwargs):
+    async def _get_access_object(**_kwargs: object) -> LiteLLM_AccessGroupTable:
         return LiteLLM_AccessGroupTable(
             access_group_id="ag-1",
             access_group_name="tag-group",
             access_model_names=["my-tag"],
             assigned_team_ids=["team-1"] if team_access_group_ids else [],
-            assigned_key_ids=[hash_token("sk-test-key")] if key_access_group_ids else [],
+            assigned_key_ids=[key_hash] if key_access_group_ids else [],
         )
 
     monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", _get_team_object)
@@ -621,12 +623,12 @@ async def test_get_available_models_for_user_lists_the_models_of_a_tag_inside_an
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", MagicMock())
 
-    router = _router_with_models(["tagged-model", "other-model"])
+    router: Final = _router_with_models(["tagged-model", "other-model"])
     router.registry.return_value.access_groups.return_value = {"my-tag": ["tagged-model"]}
 
-    result = await get_available_models_for_user(
+    result: Final = await get_available_models_for_user(
         user_api_key_dict=UserAPIKeyAuth(
-            api_key="sk-test-key",
+            api_key=key_hash,
             user_id="user-1",
             team_id="team-1",
             models=key_models,
