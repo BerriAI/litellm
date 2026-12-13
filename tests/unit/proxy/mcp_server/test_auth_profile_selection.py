@@ -445,7 +445,9 @@ async def test_resolving_a_server_reports_why_the_granted_profile_is_unusable(
 
 
 @pytest.mark.asyncio
-async def test_unreadable_grants_cannot_prove_that_a_plain_server_uses_default(caplog: pytest.LogCaptureFixture) -> None:
+async def test_unreadable_grants_cannot_prove_that_a_plain_server_uses_default(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     source: Final = _Source(UnreadableGrants())
     plain: Final = _server("plain", profiles=())
     profiled: Final = _server("profiled")
@@ -466,10 +468,7 @@ async def test_every_left_out_server_is_named_in_one_warning_and_the_outcomes_ke
         resolutions: Final = await resolve_effective_servers(servers, None, _Source(UnreadableGrants()))
     assert [resolution.server for resolution in resolutions.outcomes] == list(servers)
     warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert (
-        len(warnings) == 1
-        and all(f"{name}:" in warnings[0] for name in ("a", "plain", "b", "c"))
-    )
+    assert len(warnings) == 1 and all(f"{name}:" in warnings[0] for name in ("a", "plain", "b", "c"))
 
 
 @pytest.mark.asyncio
@@ -837,10 +836,11 @@ def test_selecting_a_profile_clears_default_headers_including_cookies_and_custom
 async def test_first_grant_wins_even_when_its_profile_disappears(names: tuple[str, ...]) -> None:
     server: Final = _server(profiles=tuple(p for p in (_BUILD, _OPS) if p["id"] in names))
     before: Final = server.model_dump()
-    for grants in product((None, "default", "Build", "ops", "unknown"), repeat=3):
-        expected = next((g for g in grants if g is not None), "default")
-        source = _Source(tuple(_grants({"tickets": g}) if g else _grants() for g in grants))
-        result = await resolve_effective_server(server, None, source, preflight_token=False)
+
+    async def check(grants: tuple[str | None, ...]) -> None:
+        expected: Final = next((g for g in grants if g is not None), "default")
+        source: Final = _Source(tuple(_grants({"tickets": g}) if g else _grants() for g in grants))
+        result: Final = await resolve_effective_server(server, None, source, preflight_token=False)
         if expected == "default":
             assert result is server, grants
         elif expected in names:
@@ -849,22 +849,26 @@ async def test_first_grant_wins_even_when_its_profile_disappears(names: tuple[st
             assert result == MissingProfile("tickets", expected), grants
         assert server.model_dump() == before, grants
 
+    for grants in product((None, "default", "Build", "ops", "unknown"), repeat=3):
+        await check(grants)
+
 
 @pytest.mark.asyncio
 async def test_token_preflight_has_a_per_request_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    active = peak = 0
+    active: Final = asyncio.Queue[None](maxsize=16)
+    overlap: Final = asyncio.Event()
 
     async def preflight(server: MCPServer, caller: UserAPIKeyAuth | None) -> None:
-        nonlocal active, peak
-        active += 1
-        peak = max(peak, active)
+        active.put_nowait(None)
+        if active.qsize() > 1:
+            overlap.set()
         await asyncio.sleep(0)
-        active -= 1
+        active.get_nowait()
 
     monkeypatch.setattr(global_mcp_server_manager, "profile_token_failure", preflight)
     servers: Final = tuple(_server(str(i)) for i in range(129))
     source: Final = _Source((_grants({s.server_id: "ops" for s in servers}),))
     result: Final = await resolve_effective_servers(servers, None, source)
-    assert 1 < peak <= 16
+    assert overlap.is_set() and active.empty()
     assert len(source.calls) == 1
     assert [s.server_id for s in result.usable] == [s.server_id for s in servers]
