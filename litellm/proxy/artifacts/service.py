@@ -953,17 +953,35 @@ class PreparedPublish:
     save: Callable[[], Awaitable[Artifact | Refused]]
 
 
+async def upload_revision(
+    prisma_client: "PrismaClient", settings: ArtifactSettings, viewer: Viewer, artifact_id: str | None
+) -> datetime | Refused | None:
+    if artifact_id is None:
+        limit: Final = settings.max_artifacts_per_user
+        if await _table(prisma_client).count(where={"user_id": viewer.user_id}) >= limit:
+            return _at_limit(limit)
+        return None
+    existing: Final = await _found(prisma_client, artifact_id)
+    if existing is None or existing.user_id != viewer.user_id:
+        return NOT_FOUND
+    return existing.updated_at
+
+
 async def prepare_publish(
     prisma_client: "PrismaClient",
     settings: ArtifactSettings,
     viewer: Viewer,
     request: PublishRequest,
+    *,
+    expected_revision: datetime | None = None,
 ) -> PreparedPublish | Refused:
     if not viewer.has_user_row:
         return Refused(NO_USER)
     existing: Final = None if request.artifact_id is None else await _found(prisma_client, request.artifact_id)
     if request.artifact_id is not None and (existing is None or not can_edit(existing, viewer)):
         return NOT_FOUND
+    if expected_revision is not None and (existing is None or existing.updated_at != expected_revision):
+        return STALE_ARTIFACT
     change: Final = _visibility_change(request.visibility, existing)
     team_id: Final = existing.team_id if existing is not None else viewer.key_team_id
     owner_id: Final = existing.user_id if existing is not None else viewer.user_id
