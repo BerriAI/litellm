@@ -233,13 +233,14 @@ async def test_a_zoom_model_other_than_voice_agent_gets_an_invalid_request_error
 
 
 @pytest.mark.asyncio
-async def test_the_health_check_refuses_a_zoom_model_other_than_voice_agent_without_opening_zoom() -> None:
+@pytest.mark.parametrize("model", ["whisper", "voice-agent-v2"])
+async def test_the_health_check_refuses_a_zoom_model_other_than_voice_agent_without_opening_zoom(model: str) -> None:
     voice_agent: Final = _FakeVoiceAgent()
 
     async with voice_agent.serve() as server:
-        with pytest.raises(ValueError, match=r"zoom_ai/whisper does not support /v1/realtime"):
+        with pytest.raises(ValueError, match=rf"zoom_ai/{model} does not support /v1/realtime"):
             await realtime_health_check(
-                model="whisper", custom_llm_provider="zoom_ai", api_key="<ZOOM_KEY>", api_base=_voice_agent_url(server)
+                model=model, custom_llm_provider="zoom_ai", api_key="<ZOOM_KEY>", api_base=_voice_agent_url(server)
             )
 
     assert voice_agent.handshakes == []
