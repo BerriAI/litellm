@@ -190,15 +190,23 @@ def _sanitize_inbound_headers(
     return sanitized or None
 
 
+def _header_mapping(value: object) -> Mapping[object, object] | None:
+    headers: Final = as_str_mapping(value)
+    return None if headers is None else {**headers}
+
+
+def _headers_in(container: object) -> Mapping[object, object] | None:
+    fields: Final = as_str_mapping(container)
+    return _header_mapping(fields.get("headers")) if fields is not None else None
+
+
 def _logged_inbound_headers(details: Mapping[str, object]) -> Mapping[object, object] | None:
     litellm_params: Final = as_str_mapping(details.get("litellm_params", {}))
-    metadata: Final = as_str_mapping(litellm_params.get("metadata", {})) if litellm_params is not None else None
-    headers: Final = metadata.get("headers", None) if metadata is not None else None
-    return headers if isinstance(headers, dict) else None
+    return _headers_in(litellm_params.get("metadata", {})) if litellm_params is not None else None
 
 
 def _extract_inbound_headers(
-    request_data: dict,
+    request_data: Mapping[str, object],
     logging_obj: Optional["LiteLLMLoggingObj"],
     extra_allowlist: set[str] | None = None,
 ) -> dict[str, str] | None:
@@ -211,24 +219,14 @@ def _extract_inbound_headers(
     - metadata headers captured in litellm_pre_call_utils
     - response hooks: fallback to logging_obj.model_call_details
     """
-    # 1) Most common path (proxy): full request context in proxy_server_request
-    headers = request_data.get("proxy_server_request", {}).get("headers")
-    if headers:
-        return _sanitize_inbound_headers(headers, extra_allowlist=extra_allowlist)
-
-    # 2) Some guardrails pass proxy_server_request as request_data itself
-    headers = request_data.get("headers")
-    if headers:
-        return _sanitize_inbound_headers(headers, extra_allowlist=extra_allowlist)
-
-    # 3) Pre-call: headers stored in request metadata
-    metadata_headers: Final = (request_data.get("metadata") or {}).get("headers")
-    if metadata_headers:
-        return _sanitize_inbound_headers(metadata_headers, extra_allowlist=extra_allowlist)
-
-    litellm_metadata_headers: Final = (request_data.get("litellm_metadata") or {}).get("headers")
-    if litellm_metadata_headers:
-        return _sanitize_inbound_headers(litellm_metadata_headers, extra_allowlist=extra_allowlist)
+    for headers in (
+        _headers_in(request_data.get("proxy_server_request")),
+        _header_mapping(request_data.get("headers")),
+        _headers_in(request_data.get("metadata")),
+        _headers_in(request_data.get("litellm_metadata")),
+    ):
+        if headers:
+            return _sanitize_inbound_headers(headers, extra_allowlist=extra_allowlist)
 
     # 4) Post-call: headers not present on response; fallback to logging object
     if logging_obj and getattr(logging_obj, "model_call_details", None):

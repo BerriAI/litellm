@@ -1,7 +1,6 @@
 import os
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from typing import Final, Literal
@@ -252,13 +251,6 @@ REDACTED_BY_LITELLM: Final = "redacted-by-litellm"
 REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER: Final = "{}"
 GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER: Final = "[omitted]"
 
-
-@dataclass(frozen=True, slots=True)
-class GenericGuardrailUnappliableRewrite:
-    pass
-
-
-GENERIC_GUARDRAIL_UNAPPLIABLE_REWRITE: Final = GenericGuardrailUnappliableRewrite()
 
 MAX_STRING_LENGTH_STDOUT_LOG: Final = get_env_int("MAX_STRING_LENGTH_STDOUT_LOG", 4096)
 MAX_BASE64_LENGTH_STDOUT_LOG: Final = get_env_int("MAX_BASE64_LENGTH_STDOUT_LOG", 4096)

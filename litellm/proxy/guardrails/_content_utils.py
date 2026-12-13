@@ -400,14 +400,23 @@ def json_contained_in(part: JsonValue, whole: JsonValue) -> bool:
 
 
 def media_part_data(part: object) -> str | None:
-    """The image URL or file data a chat content part carries, the payload ``send_images`` withholds."""
+    """The image or video URL, or the file data, a chat content part carries: the payload ``send_images``
+    withholds."""
     match part:
-        case {"type": "image_url", "image_url": str() as url}:
-            return url
-        case {"type": "image_url", "image_url": {"url": str() as url}}:
-            return url
+        case {"type": "image_url" | "video_url" as kind, **fields}:
+            return _media_url(fields.get(kind))
         case {"type": "file", "file": {"file_data": str() as data}}:
             return data
+        case _:
+            return None
+
+
+def _media_url(value: object) -> str | None:
+    match value:
+        case str() as url:
+            return url
+        case {"url": str() as url}:
+            return url
         case _:
             return None
 
@@ -418,12 +427,20 @@ def map_content_media_data(content: JsonValue, transform: Callable[[str], str]) 
     return [_media_part_with_mapped_data(part, transform) for part in content]
 
 
+def _mapped_media_url(value: JsonValue, transform: Callable[[str], str]) -> JsonValue:
+    match value:
+        case str() as url:
+            return transform(url)
+        case {"url": str() as url}:
+            return {**value, "url": transform(url)}
+        case _:
+            return value
+
+
 def _media_part_with_mapped_data(part: JsonValue, transform: Callable[[str], str]) -> JsonValue:
     match part:
-        case {"type": "image_url", "image_url": str() as url}:
-            return {**part, "image_url": transform(url)}
-        case {"type": "image_url", "image_url": {"url": str() as url} as image_url}:
-            return {**part, "image_url": {**image_url, "url": transform(url)}}
+        case {"type": "image_url" | "video_url" as kind}:
+            return {**part, kind: _mapped_media_url(part.get(kind), transform)} if kind in part else part
         case {"type": "file", "file": {"file_data": str() as data} as file}:
             return {**part, "file": {**file, "file_data": transform(data)}}
         case _:

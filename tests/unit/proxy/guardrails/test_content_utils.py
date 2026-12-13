@@ -1259,6 +1259,8 @@ def test_map_messages_media_data_covers_every_media_part_shape():
                 {"type": "image_url", "image_url": "data:BBBB"},
                 {"type": "file", "file": {"file_data": "data:CCCCCC", "filename": "a.pdf"}},
                 {"type": "file", "file": {"file_id": "file-1"}},
+                {"type": "video_url", "video_url": {"url": "data:DDDDDDD"}},
+                {"type": "video_url", "video_url": "data:EEEEEEEE"},
             ],
         }
     ]
@@ -1272,6 +1274,8 @@ def test_map_messages_media_data_covers_every_media_part_shape():
                 {"type": "image_url", "image_url": "[omitted 9]"},
                 {"type": "file", "file": {"file_data": "[omitted 11]", "filename": "a.pdf"}},
                 {"type": "file", "file": {"file_id": "file-1"}},
+                {"type": "video_url", "video_url": {"url": "[omitted 12]"}},
+                {"type": "video_url", "video_url": "[omitted 13]"},
             ],
         }
     ]
@@ -1319,10 +1323,12 @@ def test_map_messages_media_data_passes_messages_without_list_content_through_by
         ({"type": "image_url", "image_url": "data:BBB"}, "data:BBB"),
         ({"type": "file", "file": {"file_data": "data:CCC", "filename": "a.pdf"}}, "data:CCC"),
         ({"type": "file", "file": {"file_id": "file-1"}}, None),
+        ({"type": "video_url", "video_url": {"url": "data:VVV"}}, "data:VVV"),
+        ({"type": "video_url", "video_url": "data:WWW"}, "data:WWW"),
         ({"type": "input_audio", "input_audio": {"data": "DDD", "format": "wav"}}, None),
         ({"type": "text", "text": "data:EEE"}, None),
     ],
-    ids=["image_object", "image_string", "file_data", "file_id", "audio", "text"],
+    ids=["image_object", "image_string", "file_data", "file_id", "video_object", "video_string", "audio", "text"],
 )
 def test_media_part_data_reads_the_payload_send_images_withholds(part: dict[str, object], data: str | None) -> None:
     assert media_part_data(part) == data

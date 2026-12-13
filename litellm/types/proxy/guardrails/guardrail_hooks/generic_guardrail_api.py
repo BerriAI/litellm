@@ -127,11 +127,12 @@ class GenericGuardrailAPIOptionalParams(LiteLLMBaseModel):
     send_images: bool | None = Field(
         default=None,
         description=(
-            "If False, the top-level images field is not sent. Every image_url part and every file part "
-            "with file_data in structured_messages, remote URLs included, keeps its place but has its URL "
-            "or data replaced by '[omitted]', which covers Anthropic images and documents (PDFs) on "
-            "/v1/messages too. Audio parts are still sent. The guardrail cannot replace the caller's "
-            "media. A rewritten message gets the caller's media back in each part still holding "
+            "If False, the top-level images field is not sent. Every image_url and video_url part and every "
+            "file part with file_data in structured_messages, remote URLs included, keeps its place but has "
+            "its URL or data replaced by '[omitted]', which covers Anthropic images and documents (PDFs) on "
+            "/v1/messages too. Audio parts and text documents are still sent, and so are texts, including "
+            "the media URLs that OCR and embeddings requests carry as texts. The guardrail cannot replace "
+            "the caller's media. A rewritten message gets the caller's media back in each part still holding "
             "'[omitted]', and a rewrite that changes or moves a media part is rejected. An invalid value "
             "is ignored with a warning. Defaults to True."
         ),

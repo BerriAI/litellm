@@ -12,11 +12,7 @@ from typing import Final, Literal
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import (
-    GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER,
-    GENERIC_GUARDRAIL_UNAPPLIABLE_REWRITE,
-    GenericGuardrailUnappliableRewrite,
-)
+from litellm.constants import GENERIC_GUARDRAIL_MEDIA_OMITTED_PLACEHOLDER
 from litellm.llms.base_llm.guardrail_translation.utils import unappliable_request_rewrite
 from litellm.proxy.guardrails._content_utils import json_contained_in, map_messages_media_data, media_part_data
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.config_parsing import config_strings
@@ -34,6 +30,14 @@ _BOOL: Final = TypeAdapter(bool)
 _ANY: Final = TypeAdapter(object)
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _PARTS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+
+
+@dataclass(frozen=True, slots=True)
+class GenericGuardrailUnappliableRewrite:
+    pass
+
+
+GENERIC_GUARDRAIL_UNAPPLIABLE_REWRITE: Final = GenericGuardrailUnappliableRewrite()
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,8 +226,20 @@ def accepted_rewrites(
 def _changes(accepted: object, posted: JsonValue) -> bool:
     if accepted is None:
         return False
-    returned: Final = _JSON.validate_json(_ANY.dump_json(accepted))
+    returned: Final = _as_json(accepted)
     return not (json_contained_in(returned, posted) and json_contained_in(posted, returned))
+
+
+def _as_json(value: object) -> JsonValue:
+    return _JSON.validate_json(_ANY.dump_json(value))
+
+
+def _adds_to(accepted: object, posted: JsonValue) -> bool:
+    return accepted is not None and posted is not None and not json_contained_in(_as_json(accepted), posted)
+
+
+def _only_drops_keys_of(returned: object, sent: object) -> bool:
+    return json_contained_in(_as_json(returned), _as_json(sent))
 
 
 def raise_if_intervention_was_refused(
@@ -246,7 +262,7 @@ def raise_if_intervention_was_refused(
     posted_tool_calls: Final = posted.get("tool_calls")
     applied: Final = (
         _changes(accepted.texts, posted.get("texts"))
-        or (rows_written_back and posted.get("structured_messages") is not None)
+        or (rows_written_back and _adds_to(accepted.rows, posted.get("structured_messages")))
         or (posted_tools is not None and _changes(accepted.tools, posted_tools))
         or (posted_tool_calls is not None and _changes(accepted.tool_calls, posted_tool_calls))
     )
@@ -260,7 +276,7 @@ def _omitted_image_count(content: object) -> int:
 
 
 def _restored_part(returned: object, caller: object, sent: object) -> object:
-    if returned == sent:
+    if _only_drops_keys_of(returned, sent):
         return caller
     return (
         GENERIC_GUARDRAIL_UNAPPLIABLE_REWRITE if _holds_placeholder(sent) or _holds_placeholder(returned) else returned

@@ -1100,3 +1100,58 @@ async def test_a_posted_tool_call_rewrite_applies_when_the_text_rewrite_was_not_
 
     assert result["tool_calls"] == [_run_call('{"cmd": "[SSN]"}')]
     assert result["texts"] == [SSN]
+
+
+@pytest.mark.asyncio
+async def test_rows_echoed_without_a_key_do_not_stand_in_for_a_refused_text_mask():
+    def respond(payload: dict) -> dict:
+        rows: Final = [
+            {**row, "content": [{k: v for k, v in part.items() if k != "cache_control"} for part in row["content"]]}
+            for row in payload["structured_messages"]
+        ]
+        return {"action": "GUARDRAIL_INTERVENED", "texts": ["my ssn is [SSN]"], "structured_messages": rows}
+
+    guardrail: Final = _guardrail(_GuardrailEndpoint(respond), exclude_payload_fields=["texts"])
+    data: Final = {
+        "model": "claude-x",
+        "max_tokens": 5,
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": f"my ssn is {SSN}", "cache_control": {"type": "ephemeral"}}],
+            }
+        ],
+    }
+
+    with pytest.raises(UnappliableRequestRewrite):
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forward_messages_as_sent", [False, True], ids=["validated_rows", "rows_as_sent"])
+async def test_a_masking_rewrite_that_drops_a_key_from_a_withheld_image_part_keeps_the_callers_part(
+    forward_messages_as_sent: bool,
+):
+    image_part: Final = {"type": "image_url", "image_url": {"url": IMAGE_URL}, "cache_control": {"type": "ephemeral"}}
+
+    def respond(payload: dict) -> dict:
+        rows: Final = [
+            {
+                **row,
+                "content": [
+                    _masked_part({k: v for k, v in part.items() if k != "cache_control"}) for part in row["content"]
+                ],
+            }
+            for row in payload["structured_messages"]
+        ]
+        return {"action": "GUARDRAIL_INTERVENED", "structured_messages": rows}
+
+    guardrail: Final = _guardrail(
+        _GuardrailEndpoint(respond), send_images=False, forward_messages_as_sent=forward_messages_as_sent
+    )
+
+    messages: Final = await _chat_messages_reaching_the_llm(
+        guardrail, [{"role": "user", "content": [{"type": "text", "text": f"my ssn is {SSN}"}, copy.deepcopy(image_part)]}]
+    )
+
+    assert messages == [{"role": "user", "content": [{"type": "text", "text": "my ssn is [SSN]"}, image_part]}]
