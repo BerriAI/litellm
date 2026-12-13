@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from typing import Final
@@ -125,13 +126,10 @@ class _Rig:
 
     def events(self, marker: str) -> tuple[dict[str, JsonValue], ...]:
         self.batches.extend(self.sink.drain())
-        return tuple(
-            event
-            for batch in self.batches
-            if marker.encode() in batch.body
-            for event in json.loads(batch.body)
-            if marker in json.dumps(event)
+        delivered: Final = chain.from_iterable(
+            json.loads(batch.body) for batch in self.batches if marker.encode() in batch.body
         )
+        return tuple(event for event in delivered if marker in json.dumps(event))
 
     def logged(self, marker: str, count: int = 1) -> tuple[dict[str, JsonValue], ...]:
         return eventually(lambda: self.events(marker), lambda found: len(found) == count, seconds=45)
