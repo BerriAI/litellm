@@ -92,7 +92,7 @@ async def _refresh_skill(name: str, store: PluginUploadStore, client: httpx.Asyn
     if not fetched.changed:
         return _Outcome.UNCHANGED
     if existing.manifest.get(RESTORED_OVER_DIGEST_KEY) == fetched.archive.digest:
-        return "an admin restored an earlier version and the source has not changed since, so refresh it by hand to follow the source again"
+        return "an admin restored or uploaded other content and the source has not changed since, so refresh it by hand to follow the source again"
     try:
         publication: Final = await prepare_source_refresh(archive_url, fetched, existing, None, AUTO_REFRESH_PUBLISHER)
     except HTTPException as e:

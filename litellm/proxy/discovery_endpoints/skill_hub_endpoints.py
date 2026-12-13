@@ -811,7 +811,22 @@ async def replace_skill_archive(
         raise HTTPException(404, "Skill not found")
     content: Final = await read_skill_zip(file)
     publication: Final = await prepare_skill_replacement(request, content, existing, version, caller.user_id)
-    return await _mutate(request, publication, existing, _require_store(uploads), submissions, caller)
+    replaced_digest: Final = published_skill_digest(existing.manifest)
+    diverges_from_source: Final = (
+        read_import_source(existing.manifest) is not None
+        and replaced_digest is not None
+        and replaced_digest != published_skill_digest(publication.manifest)
+    )
+    return await _mutate(
+        request,
+        replace(publication, manifest={RESTORED_OVER_DIGEST_KEY: replaced_digest, **publication.manifest})
+        if diverges_from_source
+        else publication,
+        existing,
+        _require_store(uploads),
+        submissions,
+        caller,
+    )
 
 
 async def _prepare_agent_skill_replacement(
@@ -1011,7 +1026,7 @@ def _version_response(request: Request, name: str, version: PluginVersion) -> Sk
         id=version.id,
         version=version.version,
         description=version.description,
-        manifest=version.manifest,
+        manifest={key: value for key, value in version.manifest.items() if key != RESTORED_OVER_DIGEST_KEY},
         published_at=version.published_at,
         published_by=version.published_by,
         content_kind="stored_archive" if version.archive_available else "source_reference",
