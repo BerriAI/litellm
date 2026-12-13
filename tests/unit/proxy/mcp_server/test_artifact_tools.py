@@ -1611,3 +1611,93 @@ async def test_guardrail_cannot_redirect_a_reserved_upload_or_change_its_audienc
     result: Final = await _call_gateway_tool("litellm_publish_files", {"upload_id": "1" * 32}, OWNER_KEY)
     assert result.is_error and "destination changed" in _text(result)
     assert stored_pages(prisma) == ["<p>v1</p>"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("root_path", "expected_prefix"),
+    [
+        ("", ""),
+        ("/", ""),
+        ("/litellm", "/litellm"),
+        ("/litellm/", "/litellm"),
+    ],
+)
+async def test_file_reservation_upload_path_includes_request_root_path(
+    prisma: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    root_path: str,
+    expected_prefix: str,
+) -> None:
+    from litellm.proxy.middleware.per_request_root_path_middleware import _request_root_path_var
+
+    async def reserve_ok(keys: Sequence[str], args: Sequence[str | int]) -> int:
+        return 1
+
+    async def increment_ok(key: str, value: int, ttl: int | None = None) -> int:
+        return 1
+
+    monkeypatch.setattr(
+        proxy_server,
+        "redis_usage_cache",
+        SimpleNamespace(async_increment=increment_ok, async_register_script=lambda script: reserve_ok),
+    )
+    token: Final = _request_root_path_var.set(root_path)
+    try:
+        result: Final = await _call_gateway_tool(
+            "litellm_publish_files",
+            {"files": [{"name": "report.html", "size": 12, "sha256": "0" * 64}]},
+            OWNER_KEY,
+        )
+    finally:
+        _request_root_path_var.reset(token)
+
+    assert not result.is_error, _text(result)
+    body: Final = json.loads(_text(result))
+    assert body["upload_path"] == f"{expected_prefix}/public/artifact/upload?upload_id={body['upload_id']}"
+    assert "gateway origin" in body["instructions"]
+
+
+@pytest.mark.asyncio
+async def test_file_publish_accepts_null_optional_fields_and_rejects_unknown_keys(
+    prisma: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def reserve_ok(keys: Sequence[str], args: Sequence[str | int]) -> int:
+        return 1
+
+    async def increment_ok(key: str, value: int, ttl: int | None = None) -> int:
+        return 1
+
+    monkeypatch.setattr(
+        proxy_server,
+        "redis_usage_cache",
+        SimpleNamespace(async_increment=increment_ok, async_register_script=lambda script: reserve_ok),
+    )
+    reserved: Final = await _call_gateway_tool(
+        "litellm_publish_files",
+        {
+            "files": [{"name": "report.html", "size": 12, "sha256": "0" * 64}],
+            "title": None,
+            "artifact_id": None,
+            "upload_id": None,
+        },
+        OWNER_KEY,
+    )
+    assert not reserved.is_error, _text(reserved)
+    assert "upload_id" in json.loads(_text(reserved))
+
+    _stage_report(monkeypatch, "<p>null optional fields</p>")
+    completed: Final = await _call_gateway_tool(
+        "litellm_publish_files",
+        {"upload_id": "1" * 32, "files": None, "title": None, "artifact_id": None},
+        OWNER_KEY,
+    )
+    assert not completed.is_error, _text(completed)
+    assert stored_pages(prisma) == ["<p>null optional fields</p>"]
+
+    unknown: Final = await _call_gateway_tool(
+        "litellm_publish_files",
+        {"upload_id": "1" * 32, "bogus": None},
+        OWNER_KEY,
+    )
+    assert unknown.is_error and "bogus" in _text(unknown)
