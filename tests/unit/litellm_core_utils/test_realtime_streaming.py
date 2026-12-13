@@ -8808,6 +8808,11 @@ class _ClientHangingUp:
         return None
 
 
+class _ClientHangingUpBeforeItsReadLoopNotices(_ClientHangingUp):
+    async def receive_text(self) -> str:
+        return await _wait_forever()
+
+
 class _BackendFailingOnClientMessages(_OpenAIRealtimeBackend):
     async def send(self, message: str) -> None:
         if json.loads(message)["type"] != "response.cancel":
@@ -8942,6 +8947,45 @@ async def test_a_client_hanging_up_mid_response_is_billed_for_the_cancelled_resp
     usage: Final = session.billed_usage()
     assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (133, 49, 182)
     assert [charge[1] for charge in session.limiter.charges] == [182]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frames, answers_to_cancel, hang_up_after, billed_tokens",
+    [
+        (
+            _STREAMING_RESPONSE,
+            {"resp_1": (_finished_response("resp_1", "cancelled", 133, 49),)},
+            "response.output_text.delta",
+            182,
+        ),
+        (
+            (
+                _response_created("resp_1"),
+                _finished_response("resp_1", "completed", 133, 583),
+                json.dumps({"type": "rate_limits.updated"}),
+            ),
+            {},
+            "response.done",
+            716,
+        ),
+    ],
+    ids=["mid_response", "between_responses"],
+)
+async def test_a_hang_up_only_a_failed_send_reveals_ends_the_session_cleanly(
+    frames: Sequence[str],
+    answers_to_cancel: Mapping[str, Sequence[str]],
+    hang_up_after: str,
+    billed_tokens: int,
+):
+    client: Final = _ClientHangingUpBeforeItsReadLoopNotices(hang_up_after, 1, relay_notices_first=True)
+    session: Final = _hung_up_session(_OpenAIRealtimeBackend(frames, answers_to_cancel), client)
+
+    await asyncio.wait_for(session.relay.run(), timeout=5)
+
+    assert session.billed_usage().total_tokens == billed_tokens
+    assert REALTIME_SESSION_ENDED_ABNORMALLY_KEY not in session.relay.logging.model_call_details
+    assert session.relay.logging.logged_failures == ()
 
 
 @pytest.mark.asyncio

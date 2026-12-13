@@ -138,6 +138,7 @@ UPSTREAM_RELAY_FAILED_CLOSE: Final = BackendClose(
 CLIENT_MESSAGE_RELAY_FAILED_CLOSE: Final = BackendClose(
     code=1011, reason="proxy failed while relaying a client message", upstream_closed=False
 )
+CLIENT_HUNG_UP_CLOSE: Final = BackendClose(code=1000, reason="client disconnected", upstream_closed=False)
 
 
 def backend_close_from(error: "ConnectionClosed") -> BackendClose:
@@ -2370,11 +2371,14 @@ class RealTimeStreaming:
                 else self._end_backend_session(self._refusal_before_relay_ended())
             )
             raise
+        except WebSocketDisconnect as e:
+            verbose_logger.debug("Client disconnected while the proxy relayed a provider event: %s", e)
+            await self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
+            return CLIENT_HUNG_UP_CLOSE
         except Exception as e:
             verbose_logger.exception("Error in backend to client send messages: %s", e)
-            if not isinstance(e, WebSocketDisconnect):
-                self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
-                await self._close_client(UPSTREAM_RELAY_FAILED_CLOSE)
+            self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
+            await self._close_client(UPSTREAM_RELAY_FAILED_CLOSE)
             await self._end_backend_session_after_open_responses(self._refusal_before_relay_ended())
             return UPSTREAM_RELAY_FAILED_CLOSE
 
