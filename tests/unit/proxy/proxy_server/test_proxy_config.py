@@ -4125,9 +4125,9 @@ async def test_ProxyConfig_load_config_reads_a_flag_string_or_null_litellm_setti
     ],
 )
 async def test_ProxyConfig_load_config_reads_a_response_header_keep_list(
-    tmp_path, monkeypatch, key, configured, expected
-):
-    f = tmp_path / "c.yaml"
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, configured: str, expected: tuple[str, ...] | bool
+) -> None:
+    f: Final = tmp_path / "c.yaml"
     f.write_text(f"model_list: []\nlitellm_settings:\n  {key}: {configured}\n")
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
@@ -4151,9 +4151,9 @@ async def test_ProxyConfig_load_config_reads_a_response_header_keep_list(
     ],
 )
 async def test_ProxyConfig_load_config_refuses_a_keep_list_entry_outside_its_prefix(
-    tmp_path, monkeypatch, key, configured
-):
-    f = tmp_path / "c.yaml"
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, configured: str
+) -> None:
+    f: Final = tmp_path / "c.yaml"
     f.write_text(f"model_list: []\nlitellm_settings:\n  {key}: {configured}\n")
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
@@ -4176,9 +4176,9 @@ async def test_ProxyConfig_load_config_refuses_a_keep_list_entry_outside_its_pre
     ],
 )
 async def test_ProxyConfig_load_config_warns_and_keeps_every_header_for_a_header_setting_that_is_no_flag_or_list(
-    tmp_path, monkeypatch, caplog, key, configured
-):
-    f = tmp_path / "c.yaml"
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, key: str, configured: str
+) -> None:
+    f: Final = tmp_path / "c.yaml"
     f.write_text(f"model_list: []\nlitellm_settings:\n  {key}: {configured}\n")
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)

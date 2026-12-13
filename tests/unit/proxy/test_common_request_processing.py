@@ -17296,9 +17296,7 @@ async def test_handle_llm_api_exception_sends_a_plain_retry_after_for_a_pass_thr
         content=b'{"message": "Too many requests, please wait before trying again."}',
         request=request,
     )
-    proxy_logging_obj: Final = MagicMock()
-    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
-    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+    proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
 
     with pytest.raises(HTTPException) as forwarded:
         await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
@@ -17467,9 +17465,7 @@ async def test_handle_llm_api_exception_sends_a_plain_retry_after_only_for_an_up
                 http_client=httpx.AsyncClient(transport=transport),
             ),
         )
-    proxy_logging_obj: Final = MagicMock()
-    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
-    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+    proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
 
     with pytest.raises(ProxyException) as forwarded:
         await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
