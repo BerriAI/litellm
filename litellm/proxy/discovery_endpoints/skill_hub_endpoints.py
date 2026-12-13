@@ -1128,7 +1128,8 @@ async def restore_skill_version(
         raise HTTPException(409, "This version has no verified retained archive to restore")
     digest: Final = hashlib.sha256(content).hexdigest()
     review: Final = read_plugin_review(version.manifest)
-    replaced_digest: Final = published_skill_digest(MANIFEST_FIELDS.validate_json(metadata.manifest_json or "{}"))
+    current_manifest: Final = MANIFEST_FIELDS.validate_json(metadata.manifest_json or "{}")
+    replaced_digest: Final = current_manifest.get(RESTORED_OVER_DIGEST_KEY) or published_skill_digest(current_manifest)
     publication: Final = PluginPublication(
         name=name,
         version=body.version,

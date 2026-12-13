@@ -2624,7 +2624,12 @@ async def test_scheduled_refresh_does_not_undo_a_restore_until_the_source_change
         f"{HUB}/{NAME}/versions/first/restore", headers=_headers(MASTER_KEY), json=_restore_body()
     )
     assert restored.status_code == 200, restored.text
-    assert _published_update(hub, datetime(2026, 1, 3)).description == "First description."
+    assert _published_update(hub, datetime(2026, 1, 2)).description == "First description."
+    restored_again: Final = await hub.client.post(
+        f"{HUB}/{NAME}/versions/first/restore", headers=_headers(MASTER_KEY), json=_restore_body()
+    )
+    assert restored_again.status_code == 200, restored_again.text
+    _published_update(hub, datetime(2026, 1, 3))
     edited: Final = await hub.client.put(
         f"{HUB}/{NAME}",
         headers=_headers(MASTER_KEY),
