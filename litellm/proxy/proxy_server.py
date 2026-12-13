@@ -11,7 +11,6 @@ import os
 import random
 import re
 import secrets
-import shutil
 import socket
 import subprocess
 import sys
@@ -613,11 +612,8 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_body_call_id, with_call_id
-from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_setting
-from litellm.proxy.common_utils.fips_sigv4 import (
-    compute_sigv4_hmac_in_fips_provider,
-    fips_mode_environment_variable_is_on,
-)
+from litellm.proxy.common_utils.fips import enforce_fips_mode
+from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider, fips_build
 from litellm.proxy.common_utils.healthy_model_filter import (
     get_hidden_unhealthy_model_names,
     is_healthy_only_listing_default,
@@ -704,6 +700,11 @@ from litellm.proxy.common_utils.token_count_log import (
     deployment_model_id,
     logged_token_count,
     rejected_token_count,
+)
+from litellm.proxy.common_utils.ui_theme_asset_store import (
+    ThemeAssetStore,
+    is_theme_asset_reference,
+    theme_asset_store,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
@@ -978,6 +979,7 @@ from litellm.proxy.plugin_routes import (
 )
 from litellm.proxy.realtime_endpoints.live_delegation import authorize_live_delegation, live_client_frame
 from litellm.proxy.realtime_endpoints.sideband import SESSION_NOT_ADMITTED_CODE
+from litellm.proxy.route_metadata import RouteCategory, include_router, route_category
 from litellm.proxy.spend_tracking.spend_event_producer import (
     CollectorSettings,
     SpendEventProducer,
@@ -1291,9 +1293,9 @@ from fastapi.responses import (
 from fastapi.routing import APIRouter
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.security.api_key import APIKeyHeader
-from fastapi.staticfiles import StaticFiles
 
 from litellm.proxy.scalar_reference import mount_api_references
+from litellm.proxy.ui_static import mount_admin_ui
 
 # import enterprise folder
 enterprise_router = APIRouter()
@@ -1908,7 +1910,9 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 llm_router,
                 llm_model_list,
                 general_settings,
-            ) = await proxy_config.load_config(router=llm_router, config_file_path=env_config_yaml)
+            ) = await proxy_config.load_config(
+                router=llm_router, config_file_path=env_config_yaml, attach_coordination_redis=False
+            )
     elif worker_config is not None:
         if (
             (
@@ -1923,14 +1927,16 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                 llm_router,
                 llm_model_list,
                 general_settings,
-            ) = await proxy_config.load_config(router=llm_router, config_file_path=worker_config)
+            ) = await proxy_config.load_config(
+                router=llm_router, config_file_path=worker_config, attach_coordination_redis=False
+            )
         elif isinstance(worker_config, dict):
-            await initialize_from_worker_config(worker_config)
+            await initialize_from_worker_config(worker_config, attach_coordination_redis=False)
         else:
             # if not, assume it's a json string
             decoded_worker_config: Final = as_str_mapping(_UNTYPED_VALUE.validate_python(json.loads(worker_config)))
             if decoded_worker_config is not None:
-                await initialize_from_worker_config(decoded_worker_config)
+                await initialize_from_worker_config(decoded_worker_config, attach_coordination_redis=False)
 
     if LensController.is_lens_setup():
         from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # MCP is loaded only when Lens is configured.
@@ -1940,7 +1946,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         resources.enter_context(global_mcp_server_manager.lens_server())
 
     settings: Final = general_settings_view()
-    enforce_fips_mode(settings)
+    enforce_fips_mode()
     if configure_pool_budget_from_settings.get() and prisma_client is None:
         from litellm.proxy.db.rust_spend_log_writer import spend_log_writer_runs_in_rust
 
@@ -2050,14 +2056,23 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         )
 
     ## A coordination_redis block saved from the admin UI lives in the database,
-    ## which is only reachable once the prisma client exists. Apply it here, before
-    ## the coordination Redis is published to its consumers below.
+    ## which is only reachable once the prisma client exists. Config load above
+    ## resolved the file, cache, or REDIS_* Redis without attaching it, since a
+    ## consumer keeps the first Redis it is given. Attach exactly one here: the
+    ## saved block when there is one, else what config load resolved.
+    coordination_settings: Final = as_str_mapping(proxy_config.get_config_state().get("litellm_settings")) or {}
     db_coordination_redis_cache: Final = await ProxyStartupEvent.init_coordination_redis_from_db(
-        litellm_settings=proxy_config.get_config_state().get("litellm_settings") or {},
+        litellm_settings=coordination_settings,
         llm_router=llm_router,
     )
     if db_coordination_redis_cache is not None:
         _set_redis_usage_cache(db_coordination_redis_cache)
+    elif redis_usage_cache is not None:
+        _attach_coordination_redis(
+            redis_usage_cache,
+            litellm_settings=coordination_settings,
+            llm_router=llm_router,
+        )
 
     ## use_redis_transaction_buffer: fall back to a standalone Redis (REDIS_* env)
     ## when the proxy cache backend is not Redis ##
@@ -2985,307 +3000,7 @@ def _get_cors_config(
 origins, allow_cors_credentials = _get_cors_config()
 
 
-def _restructure_ui_html_files(ui_root: str) -> None:
-    """Ensure each exported HTML route is available as <route>/index.html."""
-
-    for current_root, _, files in os.walk(ui_root):
-        rel_root = os.path.relpath(current_root, ui_root)
-        first_segment = "" if rel_root == "." else rel_root.split(os.sep)[0]
-
-        # Ignore Next.js asset directories
-        if first_segment in {"_next", "litellm-asset-prefix"}:
-            continue
-
-        for filename in files:
-            if not filename.endswith(".html") or filename == "index.html":
-                continue
-
-            file_path = os.path.join(current_root, filename)
-            target_dir = os.path.splitext(file_path)[0]
-            target_path = os.path.join(target_dir, "index.html")
-
-            os.makedirs(target_dir, exist_ok=True)
-            try:
-                os.replace(file_path, target_path)
-            except FileNotFoundError:
-                # Another process may have already moved this file.
-                continue
-
-
-# get current directory
-try:
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    packaged_ui_path: Final = os.path.join(current_dir, "_experimental", "out")
-    ui_path = packaged_ui_path
-    litellm_asset_prefix: Final = "/litellm-asset-prefix"
-
-    def _dir_has_content(path: str) -> bool:
-        try:
-            return os.path.isdir(path) and any(os.scandir(path))
-        except FileNotFoundError:
-            return False
-
-    def _validate_ui_directory(ui_path: str) -> bool:
-        """
-        Verify UI directory has minimum required structure.
-
-        Checks for:
-        - Directory exists
-        - Has index.html (main entry point)
-        - Has _next directory (Next.js assets)
-
-        Returns True if UI directory appears valid and servable.
-        """
-        if not os.path.isdir(ui_path):
-            return False
-
-        # Must have main index.html
-        if not os.path.exists(os.path.join(ui_path, "index.html")):
-            return False
-
-        # Must have _next directory with Next.js assets
-        next_dir: Final = os.path.join(ui_path, "_next")
-        if not os.path.isdir(next_dir):
-            return False
-
-        return True
-
-    def _is_ui_pre_restructured(ui_dir: str) -> bool:
-        """
-        Detect if UI directory is already pre-restructured and ready to serve.
-
-        Returns True if:
-        1. Marker file .litellm_ui_ready exists (created by Dockerfile), OR
-        2. Restructuring pattern detected (subdirectories with index.html inside)
-
-        This allows skipping copy/restructure operations on read-only filesystems.
-        """
-        if not os.path.isdir(ui_dir):
-            return False
-
-        # Primary signal: marker file created by Dockerfile
-        marker_file: Final = os.path.join(ui_dir, ".litellm_ui_ready")
-        if os.path.exists(marker_file):
-            verbose_proxy_logger.debug("Found UI ready marker: %s", marker_file)
-            return True
-
-        # Fallback signal: Detect restructuring pattern
-        # After restructuring, routes exist as directories with index.html inside
-        # (e.g., login/index.html instead of login.html)
-        # Check for main index.html first (basic UI structure requirement)
-        if not os.path.exists(os.path.join(ui_dir, "index.html")):
-            return False
-
-        # Look for ANY subdirectory with index.html (proves restructuring happened)
-        # Ignore directories starting with _ (Next.js internals like _next)
-        try:
-            for entry in os.scandir(ui_dir):
-                if entry.is_dir() and not entry.name.startswith("_"):
-                    index_path = os.path.join(entry.path, "index.html")
-                    if os.path.exists(index_path):
-                        # Found at least one restructured route - this proves the pattern
-                        verbose_proxy_logger.debug(
-                            "Detected restructured UI via pattern: found %s/index.html", entry.name
-                        )
-                        return True
-        except (PermissionError, OSError) as e:
-            verbose_proxy_logger.debug("Could not scan %s for restructuring detection: %s", ui_dir, e)
-            return False
-
-        # No restructured routes found
-        return False
-
-    def _try_populate_ui_directory(source_path: str, target_path: str) -> tuple[bool, str]:
-        """
-        Attempt to populate target UI directory from source.
-
-        Returns: (success: bool, error_message: str)
-        """
-        try:
-            os.makedirs(target_path, exist_ok=True)
-            if not _dir_has_content(target_path) and _dir_has_content(source_path):
-                shutil.copytree(
-                    source_path,
-                    target_path,
-                    dirs_exist_ok=True,
-                )
-                verbose_proxy_logger.info("Successfully populated UI at %s", target_path)
-                return True, ""
-            else:
-                return False, "Source or target directory state invalid"
-        except (PermissionError, OSError) as e:
-            return False, str(e)
-
-    # Use a writable runtime UI directory whenever possible.
-    # This prevents mutating the packaged UI directory (e.g. site-packages or the repo checkout)
-    # and ensures extensionless routes like /ui/login work via <route>/index.html.
-    is_non_root: Final = os.getenv("LITELLM_NON_ROOT", "").lower() == "true"
-
-    # Determine runtime UI path
-    # Priority: LITELLM_UI_PATH env var > default path based on is_non_root
-    if is_non_root:
-        default_runtime_ui_path = "/var/lib/litellm/ui"
-    else:
-        default_runtime_ui_path = packaged_ui_path
-
-    runtime_ui_path: Final = os.getenv("LITELLM_UI_PATH", default_runtime_ui_path)
-
-    # Validate packaged UI before proceeding
-    if not _validate_ui_directory(packaged_ui_path):
-        verbose_proxy_logger.error(
-            "Packaged UI at %s is invalid or incomplete. UI may not function correctly.", packaged_ui_path
-        )
-
-    # Decision tree for UI path selection:
-    # 1. If runtime path == packaged path: use packaged UI directly
-    # 2. If runtime UI exists and is pre-restructured: use it
-    # 3. If runtime UI exists but not restructured: use it (will restructure later)
-    # 4. If runtime UI missing: try to populate from packaged UI
-    #    4a. If population succeeds: use runtime UI
-    #    4b. If population fails: fall back to packaged UI
-
-    should_use_runtime_path: Final = runtime_ui_path != packaged_ui_path
-
-    if should_use_runtime_path:
-        is_pre_restructured = _is_ui_pre_restructured(runtime_ui_path)
-        has_content: Final = _dir_has_content(runtime_ui_path)
-
-        # Case 2: Runtime UI exists and is ready
-        if has_content and is_pre_restructured:
-            verbose_proxy_logger.info("Using pre-restructured UI at %s", runtime_ui_path)
-            ui_path = runtime_ui_path
-
-        # Case 3: Runtime UI exists but needs restructuring
-        elif has_content and not is_pre_restructured:
-            verbose_proxy_logger.warning(
-                "UI at %s has content but is not properly restructured. Will attempt to restructure in place.",
-                runtime_ui_path,
-            )
-            ui_path = runtime_ui_path
-
-        # Case 4: Runtime UI missing - try to populate
-        else:
-            verbose_proxy_logger.info("UI not found at %s. Attempting to populate from packaged UI.", runtime_ui_path)
-
-            success, error = _try_populate_ui_directory(packaged_ui_path, runtime_ui_path)
-
-            if success:
-                # Case 4a: Population succeeded
-                ui_path = runtime_ui_path
-            else:
-                # Case 4b: Population failed - fall back to packaged UI
-                verbose_proxy_logger.warning(
-                    "Failed to populate UI at %s: %s. Falling back to packaged UI at %s. For read-only deployments, pre-build UI in Dockerfile or set LITELLM_UI_PATH to a writable emptyDir volume.",
-                    runtime_ui_path,
-                    error,
-                    packaged_ui_path,
-                )
-                ui_path = packaged_ui_path
-    else:
-        # Case 1: Using packaged UI directly (local development)
-        verbose_proxy_logger.info("Using packaged UI directory: %s", packaged_ui_path)
-        ui_path = packaged_ui_path
-
-    # Validate final UI path
-    if not _validate_ui_directory(ui_path):
-        verbose_proxy_logger.error("Selected UI path %s is invalid or incomplete. UI may not work correctly.", ui_path)
-
-    # Only modify files if a custom server root path is set AND filesystem is writable
-    if server_root_path and server_root_path != "/":
-        # Check if UI path is writable
-        is_writable = os.access(ui_path, os.W_OK)
-
-        if not is_writable:
-            verbose_proxy_logger.warning(
-                "Cannot apply server_root_path replacements to UI at %s: path is not writable. Ensure server_root_path is '/' or pre-process UI files in Dockerfile with custom server_root_path.",
-                ui_path,
-            )
-        else:
-            # Iterate through files in the UI directory
-            for root, dirs, files in os.walk(ui_path):
-                for filename in files:
-                    file_path = os.path.join(root, filename)
-                    # Skip binary files and files that don't need path replacement
-                    if filename.endswith(
-                        (
-                            ".png",
-                            ".jpg",
-                            ".jpeg",
-                            ".gif",
-                            ".ico",
-                            ".woff",
-                            ".woff2",
-                            ".ttf",
-                            ".eot",
-                        )
-                    ):
-                        continue
-                    try:
-                        with open(file_path, "r", encoding="utf-8") as f:
-                            content = f.read()
-
-                        # Replace the asset prefix with the server root path
-                        modified_content = content.replace(
-                            f"{litellm_asset_prefix}",
-                            f"{server_root_path}",
-                        )
-
-                        # Replace the /.well-known/litellm-ui-config with the server root path
-                        modified_content = modified_content.replace(
-                            "/litellm/.well-known/litellm-ui-config",
-                            f"{server_root_path}/.well-known/litellm-ui-config",
-                        )
-
-                        with open(file_path, "w", encoding="utf-8") as f:
-                            f.write(modified_content)
-                    except (UnicodeDecodeError, PermissionError, OSError):
-                        # Skip binary files or files we can't write to
-                        continue
-
-    # # Mount the _next directory at the root level
-    app.mount(
-        "/_next",
-        StaticFiles(directory=os.path.join(ui_path, "_next")),
-        name="next_static",
-    )
-    app.mount(
-        f"{litellm_asset_prefix}/_next",
-        StaticFiles(directory=os.path.join(ui_path, "_next")),
-        name="next_static",
-    )
-    # print(f"mounted _next at {server_root_path}/ui/_next")
-
-    app.mount("/ui", StaticFiles(directory=ui_path, html=True), name="ui")
-
-    # Handle HTML file restructuring
-    # Only restructure if:
-    # 1. UI is not already pre-restructured
-    # 2. Filesystem is writable
-    try:
-        is_pre_restructured = _is_ui_pre_restructured(ui_path)
-        is_writable = os.access(ui_path, os.W_OK)
-
-        if is_pre_restructured:
-            verbose_proxy_logger.info("Skipping UI restructuring: %s is already pre-restructured", ui_path)
-        elif not is_writable:
-            verbose_proxy_logger.warning(
-                "Cannot restructure UI at %s: path is not writable. UI may not work correctly for extensionless routes. Pre-build and restructure UI in Dockerfile for read-only deployments.",
-                ui_path,
-            )
-        else:
-            _restructure_ui_html_files(ui_path)
-            verbose_proxy_logger.info("Restructured UI directory: %s", ui_path)
-    except PermissionError as e:
-        verbose_proxy_logger.exception("Permission error while restructuring UI directory %s: %s", ui_path, e)
-    except Exception as e:
-        verbose_proxy_logger.exception("Error while restructuring UI directory %s: %s", ui_path, e)
-
-except Exception:
-    pass
-current_dir = os.path.dirname(os.path.abspath(__file__))
-# ui_path = os.path.join(current_dir, "_experimental", "out")
-# # Mount this test directory instead
-# app.mount("/ui", StaticFiles(directory=ui_path, html=True), name="ui")
+ui_path: Final = mount_admin_ui(app)
 
 
 def configured_max_request_size_mb() -> int | float | None:
@@ -3375,7 +3090,7 @@ app.add_middleware(RelativeSlashRedirectMiddleware)
 root_redirect_url: Final[str | None] = os.getenv("ROOT_REDIRECT_URL")
 if docs_url != "/" and root_redirect_url is not None:
 
-    @app.get("/", include_in_schema=False)
+    @app.get("/", include_in_schema=False, openapi_extra=route_category(RouteCategory.PUBLIC))
     async def root_redirect():
         return RedirectResponse(url=root_redirect_url)
 
@@ -3551,18 +3266,18 @@ proxy_logging_obj: ProxyLogging = ProxyLogging(
 def _gateway_request_redis_buffer() -> GatewayRequestRedisBuffer | None:
     """Shares the spend writer's transaction-buffer Redis and pod lock when use_redis_transaction_buffer is on."""
     writer: Final = proxy_logging_obj.db_spend_update_writer
-    redis_cache: Final = writer.redis_update_buffer.redis_cache
-    if redis_cache is None or not writer.redis_update_buffer.should_commit_spend_updates_to_redis():
+    buffer: Final = writer.redis_update_buffer.buffer
+    if buffer is None or not writer.redis_update_buffer.should_commit_spend_updates_to_redis():
         return None
-    return GatewayRequestRedisBuffer(redis_cache=redis_cache, pod_lock_manager=writer.pod_lock_manager)
+    return GatewayRequestRedisBuffer(buffer=buffer, pod_lock_manager=writer.pod_lock_manager)
 
 
 def _request_error_redis_buffer() -> RequestErrorRedisBuffer | None:
     writer: Final = proxy_logging_obj.db_spend_update_writer
-    redis_cache: Final = writer.redis_update_buffer.redis_cache
-    if redis_cache is None or not writer.redis_update_buffer.should_commit_spend_updates_to_redis():
+    buffer: Final = writer.redis_update_buffer.buffer
+    if buffer is None or not writer.redis_update_buffer.should_commit_spend_updates_to_redis():
         return None
-    return RequestErrorRedisBuffer(redis_cache=redis_cache, pod_lock_manager=writer.pod_lock_manager)
+    return RequestErrorRedisBuffer(buffer=buffer, pod_lock_manager=writer.pod_lock_manager)
 
 
 ### REDIS QUEUE ###
@@ -5339,6 +5054,20 @@ def _build_redis_usage_cache_from_environment() -> RedisCache | None:
     return build_redis_usage_cache(litellm._redis._redis_kwargs_from_environment())
 
 
+def _attach_coordination_redis(
+    coordination_redis_cache: RedisCache,
+    litellm_settings: Mapping[str, object],
+    llm_router: Router | None,
+) -> None:
+    """Wires the coordination Redis into the proxy-level caches and into a router that names no Redis of its own."""
+    _attach_redis_usage_cache(
+        coordination_redis_cache,
+        enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
+    )
+    if llm_router is not None and llm_router.health().store.redis_cache is None:
+        llm_router.apply(ChangeSet(redis_cache=coordination_redis_cache))
+
+
 def _attach_redis_usage_cache(redis_cache: RedisCache, enable_redis_auth_cache: bool) -> None:
     """
     Wires an established coordination Redis into the proxy-level caches that
@@ -5818,7 +5547,11 @@ def _db_managed_general_settings_keys() -> frozenset[str]:
 
 def _reject_yaml_only_general_settings_update(fields: Iterable[str]) -> None:
     for name in fields:
-        if name in (REQUIRED_CUSTOMER_HEADERS_SETTING, "agentcore_caller_token_runtime_arns"):
+        if name in (
+            REQUIRED_CUSTOMER_HEADERS_SETTING,
+            "agentcore_caller_token_runtime_arns",
+            CLAUDE_CODE_GATEWAY_SETTING,
+        ):
             raise HTTPException(
                 status_code=400, detail={"error": f"general_settings.{name} can only be set in the YAML config file."}
             )
@@ -5996,6 +5729,7 @@ class ProxyConfig:
 
     def __init__(self) -> None:
         self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
+        self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
         self.config: Mapping[str, object] = MappingProxyType({})
         self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
         self.auto_router_db_catalog: tuple[AutoRouterCatalogEntry, ...] | None = None
@@ -6048,6 +5782,10 @@ class ProxyConfig:
         yaml_settings: Final = as_str_mapping(config.get("general_settings"))
         if yaml_settings is not None and REQUIRED_CUSTOMER_HEADERS_SETTING in yaml_settings:
             REQUIRED_CUSTOMER_HEADERS_ADAPTER.validate_python(yaml_settings[REQUIRED_CUSTOMER_HEADERS_SETTING])
+        claude_gateway: Final = (yaml_settings or {}).get(CLAUDE_CODE_GATEWAY_SETTING)
+        self.claude_code_gateway = ClaudeCodeGatewaySettings.model_validate(
+            {} if claude_gateway is None else claude_gateway
+        )
         from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
 
         self.agentcore_caller_token_runtime_arns = validate_runtime_arns(
@@ -6488,7 +6226,7 @@ class ProxyConfig:
         team_config: Final = self._get_team_config(team_id=team_id, all_teams_config=all_teams_config)
         return team_config
 
-    def _init_coordination_redis(self, config: dict) -> RedisCache | None:
+    def _init_coordination_redis(self, config: dict, *, attach: bool = True) -> RedisCache | None:
         """
         Builds the coordination Redis from `general_settings.coordination_redis`
         when present, attaching it to the proxy-level caches. Runs before cache
@@ -6514,10 +6252,11 @@ class ProxyConfig:
             )
 
         coordination_redis_cache: Final = build_redis_usage_cache(coordination_params.model_dump(exclude_none=True))
-        _attach_redis_usage_cache(
-            coordination_redis_cache,
-            enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
-        )
+        if attach:
+            _attach_redis_usage_cache(
+                coordination_redis_cache,
+                enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
+            )
         verbose_proxy_logger.info(
             "coordination_redis: using a standalone Redis from general_settings "
             "for usage tracking, rate limiting, and cross-pod coordination."
@@ -6525,7 +6264,9 @@ class ProxyConfig:
         return coordination_redis_cache
 
     @staticmethod
-    async def _init_coordination_redis_env_fallback(litellm_settings: Mapping[str, object]) -> RedisCache | None:
+    async def _init_coordination_redis_env_fallback(
+        litellm_settings: Mapping[str, object], *, attach: bool = True
+    ) -> RedisCache | None:
         """
         Last-resort coordination Redis, tried after an explicit
         `general_settings.coordination_redis` block and `litellm_settings.cache`
@@ -6570,10 +6311,11 @@ class ProxyConfig:
             return None
         if not reachable:
             return None
-        _attach_redis_usage_cache(
-            env_coordination_redis_cache,
-            enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
-        )
+        if attach:
+            _attach_redis_usage_cache(
+                env_coordination_redis_cache,
+                enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
+            )
         verbose_proxy_logger.info(
             "coordination_redis: using a standalone Redis built from REDIS_* "
             "environment variables for usage tracking, rate limiting, and "
@@ -6585,6 +6327,8 @@ class ProxyConfig:
         self,
         cache_params: Mapping[str, Any],
         enable_redis_auth_cache: bool = False,
+        *,
+        attach: bool = True,
     ) -> RedisCache | None:
         """
         Initializes the response cache and resolves the coordination Redis.
@@ -6625,11 +6369,11 @@ class ProxyConfig:
                         type(cache_backend).__name__,
                     )
 
-        if resolved_usage_cache is not None:
+        if resolved_usage_cache is not None and attach:
             # Note: PKCE verifier storage uses redis_usage_cache directly (not
             # user_api_key_cache) to avoid routing all API-key lookups through Redis.
             _attach_redis_usage_cache(resolved_usage_cache, enable_redis_auth_cache)
-        elif litellm_config_cache.redis_cache is None:
+        elif resolved_usage_cache is None and litellm_config_cache.redis_cache is None:
             verbose_proxy_logger.info("litellm_config_cache: no Redis configured; cluster-wide cache sharing disabled.")
         return resolved_usage_cache
 
@@ -6712,8 +6456,7 @@ class ProxyConfig:
         printed_yaml.pop("environment_variables", None)
 
         # Secret manager reads and the rest of config load make outbound TLS calls before enforce_fips_mode runs
-        raw_general_settings: Final = as_str_mapping(config.get("general_settings")) or {}
-        if fips_mode_environment_variable_is_on() or fips_mode_setting(raw_general_settings) is True:
+        if fips_build():
             exclude_rsa_key_exchange_and_chacha20(True)
             compute_sigv4_hmac_in_fips_provider(True)
 
@@ -6887,9 +6630,14 @@ class ProxyConfig:
         )
         return misplaced_jwt_keys
 
-    async def load_config(self, router: litellm.Router | None, config_file_path: str):
+    async def load_config(
+        self, router: litellm.Router | None, config_file_path: str, *, attach_coordination_redis: bool = True
+    ):
         """
         Load config values into proxy global state
+
+        `attach_coordination_redis=False` resolves the coordination Redis without wiring it into its
+        consumers, for startup, which attaches one only after reading the block saved in the database.
         """
         global \
             master_key, \
@@ -6934,7 +6682,7 @@ class ProxyConfig:
             _set_premium_user(_use_config_license(config_license, env_license_is_premium=premium_user))
 
         ## Coordination Redis (before cache init, so the explicit block wins)
-        coordination_redis_cache: Final = self._init_coordination_redis(config=config)
+        coordination_redis_cache: Final = self._init_coordination_redis(config=config, attach=attach_coordination_redis)
         if coordination_redis_cache is not None:
             _set_redis_usage_cache(coordination_redis_cache)
 
@@ -7034,6 +6782,7 @@ class ProxyConfig:
                         self.init_cache(
                             cache_params=cache_params,
                             enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
+                            attach=attach_coordination_redis,
                         )
                     )
                     if litellm.cache is not None:
@@ -7304,7 +7053,7 @@ class ProxyConfig:
 
         if redis_usage_cache is None:
             env_coordination_redis_cache: Final = await self._init_coordination_redis_env_fallback(
-                litellm_settings=litellm_settings
+                litellm_settings=litellm_settings, attach=attach_coordination_redis
             )
             if env_coordination_redis_cache is not None:
                 _set_redis_usage_cache(env_coordination_redis_cache)
@@ -7710,7 +7459,7 @@ class ProxyConfig:
             )
         )
 
-        if redis_usage_cache is not None and router.health().store.redis_cache is None:
+        if attach_coordination_redis and redis_usage_cache is not None and router.health().store.redis_cache is None:
             router.apply(ChangeSet(redis_cache=redis_usage_cache))
 
         from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
@@ -10082,9 +9831,11 @@ def save_worker_config(**data: object) -> None:
 LEGACY_WORKER_CONFIG_KEYS: Final = frozenset({"telemetry"})
 
 
-async def initialize_from_worker_config(worker_config: Mapping[str, object]) -> None:
+async def initialize_from_worker_config(
+    worker_config: Mapping[str, object], *, attach_coordination_redis: bool = True
+) -> None:
     supported: Final = MappingProxyType({k: v for k, v in worker_config.items() if k not in LEGACY_WORKER_CONFIG_KEYS})
-    await initialize(**supported)
+    await initialize(**supported, attach_coordination_redis=attach_coordination_redis)
 
 
 async def initialize(
@@ -10104,6 +9855,7 @@ async def initialize(
     save: object = False,
     use_queue: object = False,
     config=None,
+    attach_coordination_redis: bool = True,
 ):
     global \
         user_model, \
@@ -10189,7 +9941,9 @@ async def initialize(
             llm_router,
             llm_model_list,
             general_settings,
-        ) = await proxy_config.load_config(router=llm_router, config_file_path=config)
+        ) = await proxy_config.load_config(
+            router=llm_router, config_file_path=config, attach_coordination_redis=attach_coordination_redis
+        )
     if headers:  # model-specific param
         user_headers = headers
         dynamic_config[user_model]["headers"] = headers
@@ -11465,12 +11219,7 @@ class ProxyStartupEvent:
             return None
 
         coordination_redis_cache: Final = build_redis_usage_cache(coordination_params.model_dump(exclude_none=True))
-        _attach_redis_usage_cache(
-            coordination_redis_cache,
-            enable_redis_auth_cache=litellm_settings.get("enable_redis_auth_cache", False) is True,
-        )
-        if llm_router is not None and llm_router.health().store.redis_cache is None:
-            llm_router.apply(ChangeSet(redis_cache=coordination_redis_cache))
+        _attach_coordination_redis(coordination_redis_cache, litellm_settings=litellm_settings, llm_router=llm_router)
         verbose_proxy_logger.info(
             "coordination_redis: using the standalone Redis saved in the database "
             "for usage tracking, rate limiting, and cross-pod coordination."
@@ -12038,6 +11787,20 @@ class ProxyStartupEvent:
         )
 
         await cls._initialize_spend_tracking_background_jobs(scheduler=scheduler)
+
+        alerting: Final = as_object_list(general_settings.get("alerting")) or ()
+        if "email" in alerting and proxy_logging_obj.email_logging_instance is not None:
+            from litellm.proxy.spend_tracking.organization_budget_alerts import retry_organization_budget_alerts
+
+            scheduler.add_job(
+                traced_background_job("organization_budget_email_retry", retry_organization_budget_alerts),
+                "interval",
+                args=(prisma_client, proxy_logging_obj),
+                seconds=5,
+                id="organization_budget_email_retry",
+                replace_existing=True,
+                max_instances=1,
+            )
 
         from litellm.proxy.common_utils.ldap_sync import initialize_ldap_sync, ldap_sync_settings
 
@@ -16811,6 +16574,7 @@ def _without_caller_instructions_message(
 
 @router.post(
     "/utils/token_counter",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=TokenCountResponse,
@@ -17444,6 +17208,7 @@ async def _count_request_tokens(
 
 @router.get(
     "/utils/supported_openai_params",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -17488,6 +17253,7 @@ class _ModelInfoLookupResponse(TypedDict):
 
 @router.get(
     "/utils/model_info",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -17522,6 +17288,7 @@ async def model_info_lookup(model: str, custom_llm_provider: str | None = None):
 
 @router.post(
     "/utils/transform_request",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["llm utils"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=RawRequestTypedDict,
@@ -18853,6 +18620,7 @@ async def _models_with_stored_param_keys(
 
 @router.get(
     "/v2/model/info",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -19132,6 +18900,7 @@ async def model_info_v2(
 
 @router.get(
     "/model/streaming_metrics",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View time to first token for models in spend logs",
     tags=["model management"],
     include_in_schema=False,
@@ -19262,6 +19031,7 @@ async def model_streaming_metrics(
 
 @router.get(
     "/model/metrics",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View number of requests & avg latency per model on config.yaml",
     tags=["model management"],
     include_in_schema=False,
@@ -19377,6 +19147,7 @@ async def model_metrics(
 
 @router.get(
     "/model/metrics/slow_responses",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View number of hanging requests per model_group",
     tags=["model management"],
     include_in_schema=False,
@@ -19463,6 +19234,7 @@ ORDER BY
 
 @router.get(
     "/model/metrics/exceptions",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="View number of failed requests per model on config.yaml",
     tags=["model management"],
     include_in_schema=False,
@@ -19675,11 +19447,13 @@ def _model_info_json_response(data: Sequence[Mapping[str, object]] | Mapping[str
 
 @router.get(
     "/model/info",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
 @router.get(
     "/v1/model/info",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -19930,12 +19704,14 @@ async def model_info_v1(
 
 @router.get(
     "/model/deprecations",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=("model management",),
     dependencies=(Depends(user_api_key_auth),),
     response_model=ModelDeprecationResponse,
 )
 @router.get(
     "/v1/model/deprecations",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=("model management",),
     dependencies=(Depends(user_api_key_auth),),
     response_model=ModelDeprecationResponse,
@@ -20038,6 +19814,7 @@ _get_model_group_info: Final = get_model_group_info
 
 @router.get(
     "/model_group/info",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -20365,6 +20142,7 @@ def _model_group_row_listed_as(row: ModelGroupInfoProxy, listed_name: str, looku
 
 @router.get(
     "/model/settings",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="Returns provider name, description, and required parameters for each provider",
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
@@ -20414,6 +20192,7 @@ def _nested_setting_source(
 
 @router.get(
     "/alerting/settings",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     description="Return the configurable alerting param, description, and current value",
     tags=["alerting"],
     dependencies=[Depends(user_api_key_auth)],
@@ -20711,7 +20490,12 @@ def _queued_call_failure(e: Exception) -> ProxyException:
     return proxy_exception_for(e, default_status_code=status.HTTP_400_BAD_REQUEST)
 
 
-@app.get("/fallback/login", tags=["experimental"], include_in_schema=False)
+@app.get(
+    "/fallback/login",
+    openapi_extra=route_category(RouteCategory.AUTH),
+    tags=["experimental"],
+    include_in_schema=False,
+)
 async def fallback_login(request: Request):
     """
     Create Proxy API Keys using Google Workspace SSO. Requires setting PROXY_BASE_URL in .env
@@ -20735,7 +20519,9 @@ async def fallback_login(request: Request):
     return login_page
 
 
-@router.post("/login", include_in_schema=False)  # hidden since this is a helper for UI sso login
+@router.post(
+    "/login", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
+)  # hidden since this is a helper for UI sso login
 async def login(request: Request):
     global premium_user, general_settings, master_key
     from litellm.proxy.auth.login_utils import authenticate_user, create_ui_token_object, encode_ui_session_jwt
@@ -20829,7 +20615,7 @@ async def login(request: Request):
     return redirect_response
 
 
-@router.get("/login/resume", include_in_schema=False)
+@router.get("/login/resume", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def login_resume(request: Request) -> RedirectResponse:
     """Send a browser that is signed in to the dashboard back to the return_to it asked for before sign-in"""
     from litellm.proxy.management_endpoints.ui_sso import read_return_to_cookie, sso_return_to_redirect
@@ -20856,7 +20642,9 @@ async def login_resume(request: Request) -> RedirectResponse:
     return resumed or dashboard
 
 
-@router.post("/v2/login", include_in_schema=False)  # hidden helper for UI logins via API
+@router.post(
+    "/v2/login", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
+)  # hidden helper for UI logins via API
 async def login_v2(request: Request):
     global premium_user, general_settings, master_key
     from litellm.proxy.auth.login_utils import authenticate_user, create_ui_token_object, encode_ui_session_jwt
@@ -20922,7 +20710,7 @@ async def login_v2(request: Request):
 
 
 @router.post(
-    "/v3/login", include_in_schema=False
+    "/v3/login", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
 )  # control-plane login — always returns token in body for cross-origin use
 async def login_v3(request: Request):
     global premium_user, general_settings, master_key
@@ -20997,7 +20785,9 @@ async def login_v3(request: Request):
             )
 
 
-@router.post("/v3/login/exchange", include_in_schema=False)  # exchange single-use opaque code for JWT
+@router.post(
+    "/v3/login/exchange", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False
+)  # exchange single-use opaque code for JWT
 async def login_v3_exchange(request: Request):
     from litellm.proxy.management_endpoints.ui_sso import set_session_token_cookie
 
@@ -21067,7 +20857,7 @@ def _invitation_has_expired(expires_at: datetime) -> bool:
     return expires_at_utc < litellm.utils.get_utc_datetime()
 
 
-@app.get("/onboarding/get_token", include_in_schema=False)
+@app.get("/onboarding/get_token", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def onboarding(invite_link: str, request: Request):
     """
     - Get the invite link
@@ -21266,7 +21056,7 @@ async def _generate_onboarding_ui_session_token(user_obj: _UserTableRow) -> str:
     )
 
 
-@app.post("/onboarding/claim_token", include_in_schema=False)
+@app.post("/onboarding/claim_token", openapi_extra=route_category(RouteCategory.AUTH), include_in_schema=False)
 async def claim_onboarding_link(data: InvitationClaim, request: Request):
     """
     Special route. Allows UI link share user to update their password.
@@ -21408,7 +21198,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     }
 
 
-@app.get("/get_logo_url", include_in_schema=False)
+@app.get("/get_logo_url", openapi_extra=route_category(RouteCategory.PUBLIC), include_in_schema=False)
 def get_logo_url():
     """Get the current logo URL from environment.
 
@@ -21426,11 +21216,24 @@ def get_logo_url():
     return {"logo_url": ""}
 
 
-def _serve_custom_ui_logo(candidate: str) -> Response | None:
+async def _uploaded_theme_asset_response(reference: str, assets: ThemeAssetStore | None) -> Response | None:
+    asset: Final = await assets.load(reference) if assets is not None else None
+    if asset is None:
+        verbose_proxy_logger.warning(
+            "Uploaded UI theme image %r could not be read from the S3 logging bucket, falling back", reference
+        )
+        return None
+    return Response(content=asset.content, media_type=asset.media_type)
+
+
+async def _serve_custom_ui_logo(candidate: str, assets: ThemeAssetStore | None) -> Response | None:
     """Serve one admin-configured logo, or None when it is unusable so the caller falls back."""
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
     )
+
+    if is_theme_asset_reference(candidate):
+        return await _uploaded_theme_asset_response(candidate, assets)
 
     # Remote logo URLs are loaded by the browser. The proxy should not fetch
     # arbitrary admin-configured URLs server-side.
@@ -21449,10 +21252,11 @@ def _serve_custom_ui_logo(candidate: str) -> Response | None:
     return FileResponse(safe_logo_path, media_type=media_type)
 
 
-@app.get("/get_image", include_in_schema=False)
+@app.get("/get_image", openapi_extra=route_category(RouteCategory.PUBLIC), include_in_schema=False)
 async def get_image(
     theme: Literal["light", "dark"] | None = None,
     variant: Literal["full", "monogram"] = "full",
+    assets: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)] = None,
 ):
     """Get logo to show on admin UI"""
 
@@ -21501,16 +21305,9 @@ async def get_image(
     )
     verbose_proxy_logger.debug("Custom logo candidates, in fallback order: %s", custom_logo_candidates)
 
-    custom_logo_response: Final = next(
-        (
-            response
-            for response in (_serve_custom_ui_logo(candidate) for candidate in custom_logo_candidates)
-            if response is not None
-        ),
-        None,
-    )
-    if custom_logo_response is not None:
-        return custom_logo_response
+    for candidate in custom_logo_candidates:
+        if (custom_logo_response := await _serve_custom_ui_logo(candidate, assets)) is not None:
+            return custom_logo_response
 
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
@@ -21524,8 +21321,8 @@ async def get_image(
     return FileResponse(bundled_light_logo, media_type="image/png")
 
 
-@app.get("/get_favicon", include_in_schema=False)
-async def get_favicon():
+@app.get("/get_favicon", openapi_extra=route_category(RouteCategory.PUBLIC), include_in_schema=False)
+async def get_favicon(assets: Annotated[ThemeAssetStore | None, Depends(theme_asset_store)] = None):
     """Get custom favicon for the admin UI."""
     from litellm.proxy.common_utils.static_asset_utils import (
         resolve_validated_local_image_path,
@@ -21539,6 +21336,11 @@ async def get_favicon():
         if os.path.exists(default_favicon):
             return FileResponse(default_favicon, media_type="image/x-icon")
         raise HTTPException(status_code=404, detail="Default favicon not found")
+
+    if is_theme_asset_reference(favicon_url):
+        uploaded_favicon: Final = await _uploaded_theme_asset_response(favicon_url, assets)
+        if uploaded_favicon is not None:
+            return uploaded_favicon
 
     if favicon_url.startswith(("http://", "https://")):
         return RedirectResponse(url=favicon_url)
@@ -21561,6 +21363,7 @@ async def get_favicon():
 
 @router.post(
     "/invitation/new",
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -21635,6 +21438,7 @@ async def new_invitation(data: InvitationNew, user_api_key_dict: UserAPIKeyAuth 
 
 @router.get(
     "/invitation/info",
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -21680,6 +21484,7 @@ async def invitation_info(invitation_id: str, user_api_key_dict: UserAPIKeyAuth 
 
 @router.post(
     "/invitation/update",
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -21737,6 +21542,7 @@ async def invitation_update(
 
 @router.post(
     "/invitation/delete",
+    openapi_extra=route_category(RouteCategory.AUTH),
     tags=["Invite Links"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=InvitationModel,
@@ -21811,6 +21617,7 @@ async def invitation_delete(
 #### CONFIG MANAGEMENT ####
 @router.post(
     "/config/update",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22128,6 +21935,7 @@ def _requested_field_value(update: _FieldValueUpdate) -> object:
 
 @router.post(
     "/config/field/update",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22414,6 +22222,7 @@ async def _declared_general_setting(
 
 @router.get(
     "/config/field/info",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=ConfigFieldInfo,
@@ -22631,6 +22440,7 @@ def _model_annotations(model: type[BaseModel]) -> Mapping[str, object]:
 
 @router.get(
     "/config/list",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22807,6 +22617,7 @@ async def get_config_list(
 
 @router.post(
     "/config/field/delete",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -22918,6 +22729,7 @@ def _callback_lists_to_rewrite(
 
 @router.post(
     "/config/callback/delete",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23085,6 +22897,7 @@ def _hidden_runtime_callback_names(configured_callback_names: frozenset[str]) ->
 
 @router.get(
     "/get/config/callbacks",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["config.yaml"],
     include_in_schema=False,
     dependencies=[Depends(user_api_key_auth)],
@@ -23253,6 +23066,7 @@ async def get_config(
 
 @router.get(
     "/config/yaml",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["config.yaml"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23279,6 +23093,7 @@ async def config_yaml_endpoint(config_info: ConfigYAML):
 
 @router.post(
     "/reload/model_cost_map",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23365,6 +23180,7 @@ async def reload_model_cost_map(
 
 @router.post(
     "/schedule/model_cost_map_reload",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23412,6 +23228,7 @@ async def schedule_model_cost_map_reload(
 
 @router.delete(
     "/schedule/model_cost_map_reload",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23453,6 +23270,7 @@ async def cancel_model_cost_map_reload(
 
 @router.get(
     "/schedule/model_cost_map_reload/status",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23495,6 +23313,7 @@ async def get_model_cost_map_reload_status(
 
 @router.get(
     "/model/cost_map/source",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23549,6 +23368,7 @@ async def get_model_cost_map_source(
 
 @router.post(
     "/reload/anthropic_beta_headers",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23644,6 +23464,7 @@ async def reload_anthropic_beta_headers(
 
 @router.post(
     "/schedule/anthropic_beta_headers_reload",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23702,6 +23523,7 @@ async def schedule_anthropic_beta_headers_reload(
 
 @router.delete(
     "/schedule/anthropic_beta_headers_reload",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23745,6 +23567,7 @@ async def cancel_anthropic_beta_headers_reload(
 
 @router.get(
     "/schedule/anthropic_beta_headers_reload/status",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
@@ -23837,13 +23660,14 @@ async def get_anthropic_beta_headers_reload_status(
         )
 
 
-@router.get("/", dependencies=[Depends(user_api_key_auth)])
+@router.get("/", openapi_extra=route_category(RouteCategory.PUBLIC), dependencies=[Depends(user_api_key_auth)])
 async def home(request: Request):
     return "LiteLLM: RUNNING"
 
 
 @router.get(
     "/adaptive_router/state",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["adaptive_router"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -23877,7 +23701,11 @@ async def get_adaptive_router_state(
     return {"routers": snapshots}
 
 
-@router.get("/routes", dependencies=[Depends(user_api_key_auth)])
+@router.get(
+    "/routes",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
+    dependencies=[Depends(user_api_key_auth)],
+)
 async def get_routes():
     """
     Get a list of available routes in the FastAPI application.
@@ -23926,82 +23754,84 @@ async def get_routes():
 #     return {"token": token}
 
 
-app.include_router(router)
-app.include_router(chat_router, prefix=CHAT_PREFIX, dependencies=[Depends(require_new_chat_ui)])
-app.include_router(response_router)
-app.include_router(public_endpoints_router)
-app.include_router(public_v1_router)
-app.include_router(rerank_router)
-app.include_router(ocr_router)
-app.include_router(rag_router)
-app.include_router(video_router)
-app.include_router(container_router)
-app.include_router(search_router)
-app.include_router(tracing_endpoints.router)
-app.include_router(image_router)
-app.include_router(fine_tuning_router)
-app.include_router(credential_router)
-app.include_router(openai_passthrough_router)
-app.include_router(batches_router)
-app.include_router(openai_files_router)
+include_router(app, router, RouteCategory.INFERENCE)
+include_router(
+    app, chat_router, RouteCategory.INFERENCE, prefix=CHAT_PREFIX, dependencies=[Depends(require_new_chat_ui)]
+)
+include_router(app, response_router, RouteCategory.INFERENCE)
+include_router(app, public_endpoints_router, RouteCategory.PUBLIC)
+include_router(app, public_v1_router, RouteCategory.INFERENCE)
+include_router(app, rerank_router, RouteCategory.INFERENCE)
+include_router(app, ocr_router, RouteCategory.INFERENCE)
+include_router(app, rag_router, RouteCategory.INFERENCE)
+include_router(app, video_router, RouteCategory.INFERENCE)
+include_router(app, container_router, RouteCategory.INFERENCE)
+include_router(app, search_router, RouteCategory.INFERENCE)
+include_router(app, tracing_endpoints.router, RouteCategory.INFERENCE)
+include_router(app, image_router, RouteCategory.INFERENCE)
+include_router(app, fine_tuning_router, RouteCategory.INFERENCE)
+include_router(app, credential_router, RouteCategory.MANAGEMENT)
+include_router(app, openai_passthrough_router, RouteCategory.INFERENCE)
+include_router(app, batches_router, RouteCategory.INFERENCE)
+include_router(app, openai_files_router, RouteCategory.INFERENCE)
 reserve_lazy_slot(app, "llm_passthrough")
-app.include_router(pass_through_router)
-app.include_router(health_router)
-app.include_router(deployment_warning_router)
-app.include_router(key_management_router)
-app.include_router(internal_user_router)
-app.include_router(daily_activity_router)
-app.include_router(password_management_router)
-app.include_router(session_management_router)
-app.include_router(team_router)
-app.include_router(ui_sso_router)
-app.include_router(organization_router)
-app.include_router(customer_router)
-app.include_router(management_v1_router)
-app.include_router(spend_management_router)
-app.include_router(caching_router)
-app.include_router(analytics_router)
-app.include_router(callback_management_endpoints_router)
-app.include_router(debugging_endpoints_router)
-app.include_router(rust_control_plane_router)
-app.include_router(ui_crud_endpoints_router)
-app.include_router(moyai_router)
-app.include_router(user_banner_endpoints_router)
-app.include_router(latest_release_endpoints_router)
-app.include_router(wrapped_endpoints_router)
-app.include_router(reference_rates_endpoints_router)
-app.include_router(team_callback_router)
-app.include_router(budget_management_router)
-app.include_router(model_management_router)
-app.include_router(model_access_group_management_router)
-app.include_router(auto_router_management_router)
-app.include_router(tag_management_router)
-app.include_router(workflow_management_router)
-app.include_router(memory_router)
-app.include_router(artifacts_router)
-app.include_router(lens_collection_router)
-app.include_router(lens_privacy_router)
-app.include_router(lens_router)
-app.include_router(lens_pages_router)
-app.include_router(plugin_router)
-app.include_router(cost_tracking_settings_router)
-app.include_router(subscription_accounts_router)
-app.include_router(prompt_caching_requests_router)
-app.include_router(router_settings_router)
-app.include_router(fallback_management_router)
-app.include_router(cache_settings_router)
-app.include_router(model_deprecation_alerts_router)
-app.include_router(alerts_router)
-app.include_router(coordination_redis_settings_router)
-app.include_router(user_agent_analytics_router)
-app.include_router(gateway_request_router)
-app.include_router(request_error_router)
-app.include_router(telemetry_router)
-app.include_router(enterprise_router)
-app.include_router(ui_discovery_endpoints_router)
-app.include_router(agent_skills_discovery_router)
+include_router(app, pass_through_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, health_router, RouteCategory.HEALTH_PROBE)
+include_router(app, deployment_warning_router, RouteCategory.HEALTH_PROBE)
+include_router(app, key_management_router, RouteCategory.MANAGEMENT)
+include_router(app, internal_user_router, RouteCategory.MANAGEMENT)
+include_router(app, daily_activity_router, RouteCategory.MANAGEMENT)
+include_router(app, password_management_router, RouteCategory.MANAGEMENT)
+include_router(app, session_management_router, RouteCategory.AUTH)
+include_router(app, team_router, RouteCategory.MANAGEMENT)
+include_router(app, ui_sso_router, RouteCategory.AUTH)
+include_router(app, organization_router, RouteCategory.MANAGEMENT)
+include_router(app, customer_router, RouteCategory.MANAGEMENT)
+include_router(app, management_v1_router, RouteCategory.MANAGEMENT)
+include_router(app, spend_management_router, RouteCategory.MANAGEMENT)
+include_router(app, caching_router, RouteCategory.MANAGEMENT)
+include_router(app, analytics_router, RouteCategory.MANAGEMENT)
+include_router(app, callback_management_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, debugging_endpoints_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, rust_control_plane_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, ui_crud_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, moyai_router, RouteCategory.AUTH)
+include_router(app, user_banner_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, latest_release_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, wrapped_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, reference_rates_endpoints_router, RouteCategory.MANAGEMENT)
+include_router(app, team_callback_router, RouteCategory.MANAGEMENT)
+include_router(app, budget_management_router, RouteCategory.MANAGEMENT)
+include_router(app, model_management_router, RouteCategory.MANAGEMENT)
+include_router(app, model_access_group_management_router, RouteCategory.MANAGEMENT)
+include_router(app, auto_router_management_router, RouteCategory.MANAGEMENT)
+include_router(app, tag_management_router, RouteCategory.MANAGEMENT)
+include_router(app, workflow_management_router, RouteCategory.INFERENCE)
+include_router(app, memory_router, RouteCategory.INFERENCE)
+include_router(app, artifacts_router, RouteCategory.MANAGEMENT)
+include_router(app, lens_collection_router, RouteCategory.LENS)
+include_router(app, lens_privacy_router, RouteCategory.LENS)
+include_router(app, lens_router, RouteCategory.LENS)
+include_router(app, lens_pages_router, RouteCategory.LENS)
+include_router(app, plugin_router, RouteCategory.PUBLIC)
+include_router(app, cost_tracking_settings_router, RouteCategory.DATAPLANE_LOCAL)
+include_router(app, subscription_accounts_router, RouteCategory.MANAGEMENT)
+include_router(app, prompt_caching_requests_router, RouteCategory.MANAGEMENT)
+include_router(app, router_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, fallback_management_router, RouteCategory.MANAGEMENT)
+include_router(app, cache_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, model_deprecation_alerts_router, RouteCategory.MANAGEMENT)
+include_router(app, alerts_router, RouteCategory.MANAGEMENT)
+include_router(app, coordination_redis_settings_router, RouteCategory.MANAGEMENT)
+include_router(app, user_agent_analytics_router, RouteCategory.MANAGEMENT)
+include_router(app, gateway_request_router, RouteCategory.MANAGEMENT)
+include_router(app, request_error_router, RouteCategory.MANAGEMENT)
+include_router(app, telemetry_router, RouteCategory.MANAGEMENT)
+include_router(app, enterprise_router, RouteCategory.MANAGEMENT)
+include_router(app, ui_discovery_endpoints_router, RouteCategory.PUBLIC)
+include_router(app, agent_skills_discovery_router, RouteCategory.PUBLIC)
 # Eager: /models/{name}:method overlaps with the OpenAI /models endpoint.
-app.include_router(google_router)
+include_router(app, google_router, RouteCategory.INFERENCE)
 
 attach_lazy_features(app)
 app.router.routes = hot_routes_first(app.router.routes)
@@ -24118,6 +23948,7 @@ async def _stream_mcp_asgi_response(
 
 @app.api_route(
     "/mcp/proxy",
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 async def proxy_mcp_route(request: Request) -> Response:
@@ -24143,6 +23974,7 @@ async def proxy_mcp_route(request: Request) -> Response:
 
 @app.api_route(
     BASE_MCP_ROUTE,
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 async def aggregate_mcp_route(request: Request):
@@ -24168,6 +24000,7 @@ async def aggregate_mcp_route(request: Request):
 # Must be declared BEFORE /{mcp_server_name}/mcp to avoid being swallowed by the catchall.
 @app.api_route(
     "/toolset/{toolset_name}/mcp",
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 async def toolset_mcp_route(toolset_name: str, request: Request):
@@ -24302,6 +24135,7 @@ async def _is_mcp_access_group_cached(name: str) -> bool:
 # Dynamic MCP server routes - handle /{mcp_server_name}/mcp
 @app.api_route(
     "/{mcp_server_name}/mcp",
+    openapi_extra=route_category(RouteCategory.INFERENCE),
     methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"],
 )
 @public_catalog_operation

@@ -201,6 +201,14 @@ class HttpxBinaryResponseContent(_HttpxBinaryResponseContent, Generic[_ResponseT
     def unread_response(self) -> httpx.Response | None:
         return None if self.response.is_stream_consumed else self.response
 
+    def close(self) -> None:
+        if isinstance(self.response.stream, httpx.AsyncByteStream):
+            from litellm.llms.custom_httpx.stream_close import close_async_stream
+
+            close_async_stream(self.aclose)
+        else:
+            super().close()
+
     def set_response_cost(self, response_cost: float | None) -> None:
         if response_cost is None:
             self._hidden_params.pop("response_cost", None)
