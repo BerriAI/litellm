@@ -85,4 +85,35 @@ describe("artifactFrameDocument", () => {
     expect(frame?.getAttribute("sandbox")).toBe("allow-scripts");
     expect(frame?.srcdoc).toMatch(/^<!doctype html><script>/);
   });
+
+  it("lets hash and javascript links run normally while intercepting external links", () => {
+    const outer = new DOMParser().parseFromString(
+      artifactFrameDocument(
+        '<!doctype html><a id="hash" href="#top">Top</a>' +
+          '<a id="js" href="javascript:void(0)">Toggle</a>' +
+          '<a id="js-upper" href="  JAVASCRIPT:toggle()">Toggle</a>' +
+          '<a id="ext" href="https://tickets.example.org/1">Ticket</a>',
+        {
+          allowed_link_domains: ["tickets.example.org"],
+          allowed_image_domains: [],
+          allowed_data_origins: [],
+        },
+      ),
+      "text/html",
+    );
+    const inner = new DOMParser().parseFromString(outer.querySelector("iframe")?.getAttribute("srcdoc") ?? "", "text/html");
+    const script = inner.querySelector("script")?.textContent ?? "";
+    new Function("document", "parent", script)(inner, { parent: { postMessage: () => undefined } });
+
+    const click = (id: string) => {
+      const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+      inner.getElementById(id)?.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+
+    expect(click("hash")).toBe(false);
+    expect(click("js")).toBe(false);
+    expect(click("js-upper")).toBe(false);
+    expect(click("ext")).toBe(true);
+  });
 });

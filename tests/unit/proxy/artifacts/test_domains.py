@@ -55,9 +55,27 @@ def test_policy_applies_config_per_field_and_does_not_reveal_other_settings() ->
     assert settings.viewer_domains.with_saved_defaults(stored) == ArtifactDomains(
         allowed_image_domains=("*.images.example.org",)
     )
-    assert settings.viewer_domains.with_saved_defaults({"artifact_allowed_image_domains": ["*"]}) is None
+    assert settings.viewer_domains.with_saved_defaults({"artifact_allowed_image_domains": ["*"]}) == ArtifactDomains()
     assert ArtifactDomains().with_saved_defaults({}) == ArtifactDomains()
     assert load_artifact_settings({"artifacts_enabled": True, "artifact_settings": {"viewer_domains": {}}}) is None
+
+
+def test_invalid_stored_field_falls_back_to_empty_without_dropping_other_fields() -> None:
+    configured: Final = load_artifact_settings(
+        {"artifacts_enabled": True, "artifact_settings": {"allowed_link_domains": ["tickets.example.org"]}}
+    )
+    assert configured is not None
+    resolved: Final = configured.viewer_domains.with_saved_defaults(
+        {
+            "artifact_allowed_image_domains": ["*"],
+            "artifact_allowed_data_origins": ["https://data.example.org"],
+        }
+    )
+    assert resolved == ArtifactDomains(
+        allowed_link_domains=("tickets.example.org",),
+        allowed_image_domains=(),
+        allowed_data_origins=("https://data.example.org",),
+    )
 
 
 def test_data_permissions_are_exact_https_origins_and_explicit_empty_yaml_wins() -> None:
@@ -102,4 +120,4 @@ def test_data_permissions_reject_wildcards_and_non_origins(origin: str) -> None:
         load_artifact_settings({"artifacts_enabled": True, "artifact_settings": {"allowed_data_origins": [origin]}})
         is None
     )
-    assert ArtifactDomains().with_saved_defaults({"artifact_allowed_data_origins": [origin]}) is None
+    assert ArtifactDomains().with_saved_defaults({"artifact_allowed_data_origins": [origin]}) == ArtifactDomains()
