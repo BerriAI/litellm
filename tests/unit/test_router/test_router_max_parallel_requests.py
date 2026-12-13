@@ -427,10 +427,13 @@ async def test_aspeech_cools_a_deployment_down_for_a_clip_that_stalled_after_the
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("endpoint", ("responses", "completions"))
+@pytest.mark.parametrize(
+    ("endpoint", "deployment_stream"),
+    (("responses", False), ("responses", True), ("completions", False)),
+)
 @pytest.mark.parametrize("end", ("close-before-read", "close-after-read", "exhaust"))
 async def test_stream_holds_the_only_deployment_slot_until_closed_or_exhausted(
-    endpoint: str, end: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    endpoint: str, deployment_stream: bool, end: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     base: Final = "https://limited.test/v1"
@@ -443,6 +446,7 @@ async def test_stream_holds_the_only_deployment_slot_until_closed_or_exhausted(
                     "api_key": "<API_KEY>",
                     "api_base": base,
                     "max_parallel_requests": 1,
+                    **({"stream": True} if deployment_stream else {}),
                 },
             }
         ],
@@ -463,6 +467,8 @@ async def test_stream_holds_the_only_deployment_slot_until_closed_or_exhausted(
     )
 
     async def open_stream() -> object:
+        if deployment_stream:
+            return await router.aresponses(model="limited", input="hi")
         if endpoint == "responses":
             return await router.aresponses(model="limited", input="hi", stream=True)
         return await router.atext_completion(model="limited", prompt="hi", stream=True)
