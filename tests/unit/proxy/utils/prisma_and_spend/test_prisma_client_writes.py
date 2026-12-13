@@ -236,11 +236,14 @@ async def test_user_upsert_recovers_from_concurrent_creation(
 
 
 @pytest.mark.asyncio
-async def test_user_insert_still_retries_transient_connection_failure(
-    prisma_client: PrismaClient, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "failure", (httpx.ConnectError("connection unavailable"), HTTPException(408), HTTPException(429))
+)
+async def test_user_insert_still_retries_transient_failure(
+    prisma_client: PrismaClient, monkeypatch: pytest.MonkeyPatch, failure: Exception
 ) -> None:
     row: Final = LiteLLM_UserTable(user_id="requested-user")
-    create: Final = AsyncMock(side_effect=[httpx.ConnectError("connection unavailable"), row])
+    create: Final = AsyncMock(side_effect=[failure, row])
     prisma_client.db.litellm_usertable.create = create
     monkeypatch.setattr("asyncio.sleep", AsyncMock())
     result: Final = await prisma_client.insert_data(
