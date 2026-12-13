@@ -22380,6 +22380,47 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/change_requests/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rollback
+         * @description Write a stored version of an agent back as its next version, for a proxy admin.
+         */
+        post: operations["rollback_v1_change_requests_rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{proposal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Change Request
+         * @description Read a proposal as its author or a proxy admin. When change_request_approvers lists team_admin, team admins
+         *     can also read proposals to create agents for their team. Credentials are hidden.
+         */
+        get: operations["get_change_request_v1_change_requests__proposal_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/change_requests/{proposal_id}/decide": {
         parameters: {
             query?: never;
@@ -50922,6 +50963,21 @@ export interface components {
             roles?: {
                 [key: string]: string[];
             };
+        };
+        /**
+         * RollbackRequest
+         * @description A proxy admin's request to write a stored version of a resource back as its newest version.
+         */
+        RollbackRequest: {
+            /** Resource Id */
+            resource_id: string;
+            /**
+             * Resource Type
+             * @constant
+             */
+            resource_type: "agent";
+            /** Version */
+            version: number;
         };
         /** RouterFieldsResponse */
         RouterFieldsResponse: {
@@ -91620,6 +91676,70 @@ export interface operations {
                 "application/json": components["schemas"]["ProposeRequest"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rollback_v1_change_requests_rollback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RollbackRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Proposal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_change_request_v1_change_requests__proposal_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

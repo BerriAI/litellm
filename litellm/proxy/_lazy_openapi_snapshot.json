@@ -8168,6 +8168,32 @@
           "title": "ProposeRequest",
           "type": "object"
         },
+        "RollbackRequest": {
+          "additionalProperties": false,
+          "description": "A proxy admin's request to write a stored version of a resource back as its newest version.",
+          "properties": {
+            "resource_id": {
+              "title": "Resource Id",
+              "type": "string"
+            },
+            "resource_type": {
+              "const": "agent",
+              "title": "Resource Type",
+              "type": "string"
+            },
+            "version": {
+              "title": "Version",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "resource_type",
+            "resource_id",
+            "version"
+          ],
+          "title": "RollbackRequest",
+          "type": "object"
+        },
         "ValidationError": {
           "properties": {
             "ctx": {
@@ -8363,6 +8389,103 @@
           "tags": [
             "change_requests"
           ]
+        }
+      },
+      "/v1/change_requests/rollback": {
+        "post": {
+          "description": "Write a stored version of an agent back as its next version, for a proxy admin.",
+          "operationId": "rollback_v1_change_requests_rollback_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RollbackRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Proposal"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Rollback",
+          "tags": [
+            "change_requests"
+          ],
+          "x-litellm-route-category": "dataplane_local"
+        }
+      },
+      "/v1/change_requests/{proposal_id}": {
+        "get": {
+          "description": "Read a proposal as its author or a proxy admin. When change_request_approvers lists team_admin, team admins\ncan also read proposals to create agents for their team. Credentials are hidden.",
+          "operationId": "get_change_request_v1_change_requests__proposal_id__get",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "proposal_id",
+              "required": true,
+              "schema": {
+                "title": "Proposal Id",
+                "type": "string"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/Proposal"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Change Request",
+          "tags": [
+            "change_requests"
+          ],
+          "x-litellm-route-category": "dataplane_local"
         }
       },
       "/v1/change_requests/{proposal_id}/decide": {
