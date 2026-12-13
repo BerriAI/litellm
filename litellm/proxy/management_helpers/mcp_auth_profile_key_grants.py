@@ -99,13 +99,11 @@ def requested_key_update_grants(data: UpdateKeyRequest, caller: UserAPIKeyAuth) 
     return grants
 
 
-def _config_profiles() -> Mapping[str, Sequence[MCPAuthProfile]]:
+def _config_profiles(server_ids: Iterable[str]) -> Mapping[str, Sequence[MCPAuthProfile]]:
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
-    return {
-        server_id: server.additional_auth or ()
-        for server_id, server in global_mcp_server_manager.config_mcp_servers.items()
-    }
+    catalog: Final = global_mcp_server_manager.config_mcp_servers
+    return {sid: server.additional_auth or () for sid in server_ids if (server := catalog.get(sid)) is not None}
 
 
 async def granted_key_writer(
@@ -138,7 +136,7 @@ async def granted_key_writer(
         access_group_ids=access_group_ids,
     )
     intent: Final = PermissionGrantWrite(
-        permission=new_permission_row(fields), grants=grants, reachable=reach, config_profiles=_config_profiles()
+        permission=new_permission_row(fields), grants=grants, reachable=reach, config_profiles=_config_profiles(grants)
     )
     return GrantedKeyWriter(prisma_client, intent, NewOwner(object_permission_id), budget)
 
@@ -168,11 +166,16 @@ async def key_update_grant_write(
     sent_permission: Final = as_str_mapping(sent.get("object_permission")) or {}
     current: Final[Mapping[str, object]] = key.model_dump(include=set(_KEY_OWNER_FIELDS))
     moves: Final = _sends_change(current, sent, _KEY_OWNER_FIELDS)
+    selected: Mapping[str, str] = grants or {}
     if grants is None:
         if not moves and _MCP_REACH_FIELDS.isdisjoint(sent_permission):
             return KeyUpdateGuard(permission, check_settings=sends_owner)
-        if not await _read_key_grants(prisma_client.writer_db, (key.object_permission_id,)):
+        current_grants: Final = await _read_key_grants(prisma_client.writer_db, (key.object_permission_id,))
+        if not current_grants:
             return KeyUpdateGuard(permission)
+        retained: Final = current_grants.get(key.object_permission_id or "")
+        if isinstance(retained, Mapping):
+            selected = retained
     stored: Final = await _stored_permission(prisma_client, key.object_permission_id)
     if (
         grants is None
@@ -194,7 +197,7 @@ async def key_update_grant_write(
         permission={field: value for field, value in record.items() if field != "object_permission_id"},
         grants=grants or {},
         reachable=reach,
-        config_profiles=_config_profiles(),
+        config_profiles=_config_profiles(selected),
         keep_stored=grants is None,
     )
 
@@ -334,7 +337,8 @@ class GrantedKeyWriter:
                     data={**data, "object_permission_id": permission_id},
                     include={"litellm_budget_table": True},
                 )
-                await attach_new_key_to_groups(tx, key.token, key.access_group_ids or ())
+                if not await attach_new_key_to_groups(tx, key.token, key.access_group_ids or ()):
+                    raise _refused(status.HTTP_409_CONFLICT, "An access group was removed. Retry the request.")
                 return key
         except UniqueViolationError as error:
             raise _refused(status.HTTP_409_CONFLICT, DUPLICATE_KEY) from error
