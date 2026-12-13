@@ -9,7 +9,7 @@ mod support;
 use std::sync::Arc;
 
 use litellm_auth_store::{Error, SignedIn, UserDatabase};
-use litellm_db_testing::{MigratedPostgres, wait_until_blocking};
+use litellm_db_testing::{FirstWrite, MigratedPostgres, run_contended};
 use litellm_repositories::{Inserted, NewUserDefaults, Side, SignIn, SsoLink, UserRepository};
 use rstest::{fixture, rstest};
 use sqlx::PgPool;
@@ -675,14 +675,18 @@ async fn an_email_backfill_that_loses_to_a_concurrent_one_is_the_entry_for_the_r
     let losing = users
         .database
         .backfill_email("created", "loser@example.com", false);
-    let release = async {
-        wait_until_blocking(&mut winner).await.unwrap();
-        winner.commit().await.unwrap();
-    };
-    let (backfilled, ()) = tokio::join!(losing, release);
+    let backfilled = run_contended(winner, FirstWrite::Commit, losing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     assert_eq!(
-        backfilled.unwrap().and_then(|user| user.user_email),
-        Some("created@example.com".to_owned())
+        backfilled.user_email.as_deref(),
+        Some("created@example.com")
+    );
+    assert_eq!(
+        Some(dumped(backfilled)),
+        stored_entry(&users, "created").await
     );
 }

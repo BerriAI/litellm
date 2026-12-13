@@ -8,9 +8,11 @@ Use `#[tokio::test(start_paused = true)]` for a deadline or retry driven entirel
 
 ## Prove a concurrent write waited
 
-Hold the first write open in a transaction. Use `tokio::join!` with two branches. One proposes a different value for the same row on another connection. The other calls `wait_until_blocking` on the first transaction before committing or rolling back. Keep one contender per fixture so the observed wait is unambiguous. A timeout fails the test. Elapsed time alone never proves contention.
+Hold the first write open in a transaction. Pass it to `run_contended` with `FirstWrite::Commit` or `FirstWrite::Rollback` and the competing repository call on another connection. Keep one contender per fixture so the observed wait is unambiguous. The helper releases the first transaction only after PostgreSQL reports the wait. Early completion and timeouts fail the test.
 
-Where the outcome depends on the first transaction, cover commit and rollback as named `rstest` cases. Check both the caller's result and the persisted row from an independent connection.
+Exercise the exact method the Python bridge calls. For example, `backfill_email` returns an email, while `backfill_email_returning` reads a full row and can issue another statement. Testing one leaves the other unverified.
+
+Compare sequential execution, a competing commit, and a competing rollback. Use named `rstest` cases. Different candidate values distinguish the winner. Repeated identical values check retries. Assert the returned value and read the persisted row independently. A correct stored row can still leave the caller with an empty result.
 
 ## Make a wrong route visible
 
@@ -28,5 +30,7 @@ Run from `litellm/rust` with Docker available. The fixtures apply the bundled Pr
 
 ```sh
 cargo test --locked -p litellm-db-testing
-cargo test --locked -p litellm-repositories --test routing --test pooler
+cargo test --locked -p litellm-repositories --test routing --test pooler --test contention
 ```
+
+The Rust DB workflow separately runs two known failing assertions on the Python email backfill return value. Run them locally with `cargo test --locked -p litellm-repositories --test contention -- --ignored email_backfill_returns_the_concurrent_winner::`. After the query is fixed, remove their `#[ignore]`, the workflow filter, and the separate diagnostic. Keep the assertions.

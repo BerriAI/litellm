@@ -2,23 +2,15 @@
 
 mod support;
 
-use litellm_db_testing::{DatabasePair, MigratedPostgres, PoolMode, Pooler, wait_until_blocking};
-use litellm_repositories::{
-    Inserted, JwtKeyMappingRepository, NewKeyMapping, Side, SignIn, UserRepository,
-};
-use rstest::{fixture, rstest};
+use litellm_db_testing::{DatabasePair, MigratedPostgres, PoolMode, Pooler};
+use litellm_repositories::{Side, SignIn, UserRepository};
+use rstest::rstest;
 use sqlx::{Executor, Row};
-
-#[fixture]
-async fn pair() -> DatabasePair {
-    DatabasePair::start().await.unwrap()
-}
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pooled_writer_read_sees_the_new_role_while_the_reader_is_behind(
-    #[future(awt)] pair: DatabasePair,
-) {
+async fn a_pooled_writer_read_sees_the_new_role_while_the_reader_is_behind() {
+    let pair = DatabasePair::start().await.unwrap();
     let (writer, reader) = tokio::try_join!(
         Pooler::pgbouncer(PoolMode::Transaction, &pair.writer, 1),
         Pooler::pgbouncer(PoolMode::Transaction, &pair.reader, 1)
@@ -107,57 +99,4 @@ async fn a_role_change_only_updates_the_model_schema(
     assert_eq!(roles.get::<String, _>(0), "Other Schema");
     assert_eq!(roles.get::<String, _>(1), public_role);
     assert_eq!(roles.get::<String, _>(2), other_role);
-}
-
-#[rstest]
-#[case::committed(true, Inserted::Conflict(Some("first".to_owned())), "first")]
-#[case::rolled_back(false, Inserted::Created("second".to_owned()), "second")]
-#[tokio::test(flavor = "multi_thread")]
-async fn competing_registrations_return_the_mapping_that_commits(
-    #[future(awt)] pair: DatabasePair,
-    #[case] commit: bool,
-    #[case] expected: Inserted<String>,
-    #[case] stored: &str,
-) {
-    let database = support::database(pair.writer.url(), Some(pair.reader.url()), 2, None).await;
-    let mappings = JwtKeyMappingRepository::new(database);
-    let writer = pair.writer.pool();
-    writer
-        .execute(r#"INSERT INTO "LiteLLM_VerificationToken" (token) VALUES ('first'), ('second')"#)
-        .await
-        .unwrap();
-    let mut first = writer.begin().await.unwrap();
-    first
-        .execute(
-            r#"
-            INSERT INTO "LiteLLM_JWTKeyMapping" (id, jwt_issuer, jwt_claim_name, jwt_claim_value, token)
-            VALUES ('mapping', '', 'sub', 'alice', 'first')
-            "#,
-        )
-        .await
-        .unwrap();
-
-    let insert = mappings.insert(NewKeyMapping {
-        jwt_claim_name: "sub",
-        jwt_claim_value: "alice",
-        jwt_issuer: None,
-        token: "second",
-        written_by: "test",
-    });
-    let release = async {
-        wait_until_blocking(&mut first).await.unwrap();
-        if commit {
-            first.commit().await.unwrap();
-        } else {
-            first.rollback().await.unwrap();
-        }
-    };
-    let (outcome, ()) = tokio::join!(insert, release);
-
-    assert_eq!(outcome.unwrap(), expected);
-    let mapping = writer
-        .fetch_one(r#"SELECT token FROM "LiteLLM_JWTKeyMapping" WHERE jwt_claim_value = 'alice'"#)
-        .await
-        .unwrap();
-    assert_eq!(mapping.get::<String, _>(0), stored);
 }

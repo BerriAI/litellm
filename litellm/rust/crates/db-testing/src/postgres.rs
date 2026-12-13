@@ -1,8 +1,8 @@
 //! Isolated migrated databases for tests that need independent connections and real commits.
 
-use std::{fmt::Display, net::IpAddr, path::Path, time::Duration};
+use std::{fmt::Display, net::IpAddr, path::Path};
 
-use sqlx::{PgPool, Transaction, migrate::Migrator};
+use sqlx::{PgPool, migrate::Migrator};
 use testcontainers_modules::{
     postgres::Postgres,
     testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner},
@@ -102,34 +102,6 @@ impl MigratedPostgres {
     pub(crate) fn bridge_address(&self) -> IpAddr {
         self.bridge_address
     }
-}
-
-/// Wait for a second session to block on a lock held by this connection's open transaction.
-pub async fn wait_until_blocking(
-    blocker: &mut Transaction<'_, sqlx::Postgres>,
-) -> Result<(), Error> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "Postgres lock state is test instrumentation"
-            )]
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                    SELECT FROM pg_locks
-                    WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
-                )",
-            )
-            .fetch_one(&mut **blocker)
-            .await?;
-            if waiting {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(Error::LockWaitTimeout)?
 }
 
 pub(crate) fn connection_url(
