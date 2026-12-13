@@ -5081,3 +5081,14 @@ def test_a_failure_row_ends_when_the_call_failed_in_the_hour_the_local_clock_rep
     ended: Final = failure_spend_end_time({FAILURE_ROW_END_TIME_KEY: an_instant_the_local_clock_repeats}, completed_cost)
 
     assert ended.astimezone(timezone.utc) == an_instant_the_local_clock_repeats
+
+
+@pytest.mark.parametrize("completed_cost", [True, False])
+def test_a_failure_row_ends_now_when_the_request_carries_a_failure_time_the_proxy_did_not_set(
+    completed_cost: bool,
+) -> None:
+    before: Final = datetime.now(timezone.utc)
+    ended: Final = failure_spend_end_time({FAILURE_ROW_END_TIME_KEY: 1700000000}, completed_cost)
+    after: Final = datetime.now(timezone.utc)
+
+    assert before <= ended.astimezone(timezone.utc) <= after
