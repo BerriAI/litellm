@@ -3478,6 +3478,7 @@ class ProxyBaseLLMRequestProcessing:
         self.dashboard_fallback_model: str | None = None
         self._tags_before_guardrails: frozenset[str] | None = None
         self.route_type: str | None = None
+        self.route_type_sent_to_provider: str | None = None
 
     @property
     def litellm_call_id(self) -> str | None:
@@ -4636,6 +4637,7 @@ class ProxyBaseLLMRequestProcessing:
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
             stamp: Final = getattr(request.state, "litellm_messages_key_hash_stamp", None)
+            self.route_type_sent_to_provider = route_type
             with messages_key_hash_stamp(stamp if isinstance(stamp, MessagesKeyHashStamp) else None):
                 llm_call: Final = await route_request(
                     data=self.data,
@@ -6026,7 +6028,7 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         self._apply_router_cooldown_retry_after(safe_headers, failure)
-        created: Final = _create_that_may_already_exist(e, self.route_type)
+        created: Final = _create_that_may_already_exist(e, self.route_type_sent_to_provider)
         response_headers: Final = safe_headers if created is None else {**safe_headers, SHOULD_RETRY_HEADER: "false"}
 
         if isinstance(failure, ProxyException):

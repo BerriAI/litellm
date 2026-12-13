@@ -72,6 +72,7 @@ from litellm.proxy.common_request_processing import (
     FirstChunkSseFraming,
     ProxyBaseLLMRequestProcessing,
     ProxyConfig,
+    ProxyRouteType,
     _anthropic_messages_cache_key_header,
     _bill_partial_streamed_spend_on_disconnect,
     _buffer_first_chunk_honoring_disconnect,
@@ -6247,22 +6248,55 @@ class TestHandleLLMApiExceptionCreateMayExist:
         ) -> HTTPException:
             return HTTPException(status_code=503, detail="Video service is busy")
 
+    class _GuardrailThatTimesOut(CustomLogger):
+        async def async_pre_call_hook(
+            self,
+            user_api_key_dict: UserAPIKeyAuth,
+            cache: DualCache,
+            data: dict,
+            call_type: str,
+        ) -> None:
+            raise httpx.ReadTimeout("guardrail timed out", request=httpx.Request("POST", "https://guardrail.invalid/check"))
+
     async def _invoke(
         self,
         exc: Exception,
-        route_type: str,
+        route_type: ProxyRouteType,
         monkeypatch: pytest.MonkeyPatch,
         callbacks: tuple[CustomLogger, ...] = (),
     ) -> ProxyException:
-        processor: Final = ProxyBaseLLMRequestProcessing(data={})
-        processor.route_type = route_type
-        monkeypatch.setattr(litellm, "callbacks", list(callbacks))
+        import litellm.proxy.common_request_processing as cpr
+        from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
 
+        async def provider_call() -> object:
+            raise exc
+
+        async def fake_route_request(**_kwargs: object) -> Coroutine[object, object, object]:
+            return provider_call()
+
+        monkeypatch.setattr(cpr, "route_request", fake_route_request)
+        monkeypatch.setattr(litellm, "callbacks", list(callbacks))
+        processor: Final = ProxyBaseLLMRequestProcessing(data={"model": "sora-2", "prompt": "a red ball rolling"})
+        proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+        user_api_key_dict: Final = ProxyUserAPIKeyAuth(api_key="<API_KEY>")
+        request: Final = Request(
+            {"type": "http", "method": "POST", "path": "/v1/videos", "query_string": b"", "headers": []}
+        )
+
+        with pytest.raises((openai.APIError, httpx.TransportError)) as failed:
+            await processor.base_process_llm_request(
+                request=request,
+                fastapi_response=Response(),
+                user_api_key_dict=user_api_key_dict,
+                route_type=route_type,
+                proxy_logging_obj=proxy_logging_obj,
+                general_settings={},
+                proxy_config=RealProxyConfig(),
+                version=None,
+            )
         with pytest.raises(ProxyException) as raised:
             await processor.handle_llm_api_exception(
-                e=exc,
-                user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>"),
-                proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+                e=failed.value, user_api_key_dict=user_api_key_dict, proxy_logging_obj=proxy_logging_obj
             )
 
         return raised.value
@@ -6290,7 +6324,7 @@ class TestHandleLLMApiExceptionCreateMayExist:
         ),
     )
     async def test_a_create_that_timed_out_tells_the_caller_not_to_send_it_again(
-        self, route_type: str, created: str, monkeypatch: pytest.MonkeyPatch
+        self, route_type: ProxyRouteType, created: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         exc: Final = litellm.Timeout(message="Request timed out", model="sora-2", llm_provider="openai")
 
@@ -6315,9 +6349,20 @@ class TestHandleLLMApiExceptionCreateMayExist:
         ),
     )
     async def test_a_read_or_a_rejected_create_leaves_retries_to_the_caller(
-        self, route_type: str, exc: Exception, monkeypatch: pytest.MonkeyPatch
+        self, route_type: ProxyRouteType, exc: Exception, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         proxy_exc: Final = await self._invoke(exc, route_type, monkeypatch)
+
+        assert "x-should-retry" not in proxy_exc.headers
+        assert "may already have created" not in proxy_exc.message
+
+    @pytest.mark.parametrize("route_type", ("avideo_generation", "acreate_container"))
+    async def test_a_guardrail_that_times_out_before_the_provider_call_leaves_retries_to_the_caller(
+        self, route_type: ProxyRouteType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        exc: Final = litellm.Timeout(message="Request timed out", model="sora-2", llm_provider="openai")
+
+        proxy_exc: Final = await self._invoke(exc, route_type, monkeypatch, (self._GuardrailThatTimesOut(),))
 
         assert "x-should-retry" not in proxy_exc.headers
         assert "may already have created" not in proxy_exc.message
