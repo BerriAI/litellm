@@ -272,7 +272,11 @@ async def async_get_secret_from_manager(
     """
     manager_type: Final = resolve_secret_manager_type(client, key_manager)
     if manager_type == KeyManagementSystem.AWS_SECRET_MANAGER.value:
-        from litellm.secret_managers.aws_secret_manager_v2 import AWS_BOOTSTRAP_ENV_VARS, AWSSecretsManagerV2
+        from litellm.secret_managers.aws_secret_manager_v2 import (
+            AWS_BOOTSTRAP_ENV_VARS,
+            MICROSOFT_CLIENT_SECRET_NAME,
+            AWSSecretsManagerV2,
+        )
 
         if isinstance(client, AWSSecretsManagerV2):
             if secret_name in AWS_BOOTSTRAP_ENV_VARS:
@@ -280,6 +284,8 @@ async def async_get_secret_from_manager(
             primary_secret_name: Final = (
                 key_management_settings.primary_secret_name if key_management_settings is not None else None
             )
+            if secret_name == MICROSOFT_CLIENT_SECRET_NAME:
+                return await client.async_read_microsoft_client_secret(primary_secret_name)
             aws_secret: Final = await client.async_read_secret(
                 secret_name=secret_name,
                 primary_secret_name=primary_secret_name,

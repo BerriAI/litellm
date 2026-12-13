@@ -4,22 +4,115 @@ Unit tests for AWSSecretsManagerV2 - mocked, no real AWS credentials required.
 Tests the write/read/delete cycle for JSON and simple string secrets.
 """
 
-import asyncio, functools, importlib, json, os, sys
+import asyncio
+import functools
+import importlib
+import json
+import os
+import sys
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 import respx
 
 import litellm
+from litellm._uuid import uuid
+from litellm.secret_managers import aws_secret_manager_v2
 from litellm.secret_managers.aws_secret_manager_v2 import AWSSecretsManagerV2
+from litellm.secret_managers.main import async_get_secret_str_with_env_fallback
 from litellm.secret_managers.secret_manager_handler import async_get_secret_from_manager
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
-from litellm._uuid import uuid
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 _STATIC_CREDENTIALS = {"aws_access_key_id": "test-key", "aws_secret_access_key": "test-secret"}
 _CMK_ARN = "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555"
+
+
+@pytest.fixture
+def aws_microsoft_secret_manager(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", None)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", _STATIC_CREDENTIALS["aws_access_key_id"])
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", _STATIC_CREDENTIALS["aws_secret_access_key"])
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.AWS_SECRET_MANAGER)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings())
+    monkeypatch.setattr(litellm, "secret_manager_client", AWSSecretsManagerV2(aws_region_name="us-east-1"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("aws_microsoft_secret_manager")
+async def test_microsoft_sso_aws_secret_shares_a_read_and_refreshes_after_expiry(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    clock: Final = Mock(return_value=100.0)
+    monkeypatch.setattr(aws_secret_manager_v2, "monotonic", clock)
+    route: Final = respx_mock.post("https://secretsmanager.us-east-1.amazonaws.com/").respond(
+        json={"SecretString": "original"}
+    )
+    name: Final = "MICROSOFT_CLIENT_SECRET"
+
+    results: Final = await asyncio.gather(
+        async_get_secret_str_with_env_fallback(name),
+        async_get_secret_str_with_env_fallback(name),
+    )
+    assert results == ["original", "original"]
+    assert route.call_count == 1
+
+    route.respond(json={"SecretString": "rotated"})
+    clock.return_value = 106.0
+    assert await async_get_secret_str_with_env_fallback(name) == "rotated"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("aws_microsoft_secret_manager")
+async def test_microsoft_sso_aws_secret_miss_keeps_environment_fallback_per_lookup(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(aws_secret_manager_v2, "monotonic", lambda: 100.0)
+    route: Final = respx_mock.post("https://secretsmanager.us-east-1.amazonaws.com/").respond(status_code=404)
+    name: Final = "MICROSOFT_CLIENT_SECRET"
+
+    assert await async_get_secret_str_with_env_fallback(name, env={name: "first"}) == "first"
+    assert await async_get_secret_str_with_env_fallback(name, env={name: "second"}) == "second"
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("aws_microsoft_secret_manager")
+async def test_microsoft_sso_aws_timeout_keeps_environment_fallback(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(aws_secret_manager_v2, "monotonic", lambda: 100.0)
+    route: Final = respx_mock.post("https://secretsmanager.us-east-1.amazonaws.com/").mock(
+        side_effect=httpx.ReadTimeout("timed out")
+    )
+    name: Final = "MICROSOFT_CLIENT_SECRET"
+
+    assert await async_get_secret_str_with_env_fallback(name, env={name: "first"}) == "first"
+    assert await async_get_secret_str_with_env_fallback(name, env={name: "second"}) == "second"
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("aws_microsoft_secret_manager")
+async def test_microsoft_sso_aws_reads_the_configured_primary_secret(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(aws_secret_manager_v2, "monotonic", lambda: 100.0)
+    name: Final = "MICROSOFT_CLIENT_SECRET"
+    route: Final = respx_mock.post("https://secretsmanager.us-east-1.amazonaws.com/").respond(
+        json={"SecretString": "direct"}
+    )
+    assert await async_get_secret_str_with_env_fallback(name) == "direct"
+
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(primary_secret_name="primary"))
+    route.respond(json={"SecretString": json.dumps({name: "from-primary"})})
+    assert await async_get_secret_str_with_env_fallback(name) == "from-primary"
+    assert await async_get_secret_str_with_env_fallback(name) == "from-primary"
+    assert [json.loads(call.request.content)["SecretId"] for call in route.calls] == [name, "primary"]
 
 
 @pytest.mark.asyncio
