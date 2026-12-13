@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import functools
 import inspect
 import json
 import time
 import types
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
+from functools import cache
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 import httpx
@@ -529,8 +529,8 @@ def _request_without_sdk_transform(
     return body, options
 
 
-@functools.cache
-def _embeddings_create_params() -> frozenset[str]:
+@cache
+def _embeddings_create_keywords() -> frozenset[str]:
     from openai.resources.embeddings import Embeddings
 
     return frozenset(inspect.signature(Embeddings.create).parameters)
@@ -543,7 +543,7 @@ def _embedding_request_without_sdk_transform(
     `Embeddings.create` defaults a missing `encoding_format` to base64 and raises TypeError on a keyword it does not
     declare, such as Mistral's `output_dimension`, so both shapes are posted as they are.
     """
-    if "encoding_format" in data and _embeddings_create_params().issuperset(data):
+    if "encoding_format" in data and _embeddings_create_keywords().issuperset(data):
         return None
     return _request_without_sdk_transform(data, timeout)
 

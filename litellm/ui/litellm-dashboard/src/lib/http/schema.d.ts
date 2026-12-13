@@ -15399,6 +15399,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/public/artifact/upload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload Artifact Files
+         * @description Upload the exact files reserved by litellm_publish_files within five minutes.
+         *
+         *     Send one files field per file in the declared order. Do not send gateway credentials.
+         *     To publish, pass the returned upload_id back to the same MCP tool as the original caller.
+         */
+        post: operations["upload_artifact_files_public_artifact_upload_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/public/autorouter_presets": {
         parameters: {
             query?: never;
@@ -33831,6 +33854,11 @@ export interface components {
             value: string | number | boolean | (string | number)[];
         } & {
             [key: string]: unknown;
+        };
+        /** Completion */
+        Completion: {
+            /** Upload Id */
+            upload_id: string;
         };
         /**
          * ComplexityRouterConfigValidationRequest
@@ -81971,6 +81999,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OpenedArtifact"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_artifact_files_public_artifact_upload_post: {
+        parameters: {
+            query: {
+                upload_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /** Files */
+                    files: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Completion"];
                 };
             };
             /** @description Validation Error */
