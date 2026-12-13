@@ -14,6 +14,7 @@ from pydantic import BaseModel
 import litellm
 from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.redis.stores.router_pod_sessions import PodAttemptLease, PodReservation, RouterPodSessionStore
 from litellm.types.utils import ImageResponse
 
 MODEL: Final = "openai/gpt-image-1"
@@ -218,8 +219,9 @@ class _HeldEventStream(httpx.AsyncByteStream):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("previews_received", [0, 1])
 @pytest.mark.parametrize("kind", ["generation", "edit"])
+@pytest.mark.parametrize("end", ("unleased", "aclose", "abandon"))
 async def test_a_stream_whose_pending_read_is_cancelled_is_still_billed_for_the_image(
-    respx_mock: respx.MockRouter, outcomes: _Outcomes, kind: str, previews_received: int
+    respx_mock: respx.MockRouter, outcomes: _Outcomes, kind: str, previews_received: int, end: str
 ) -> None:
     path, prefix = ROUTES[kind]
     _provider(respx_mock, kind, None)
@@ -236,6 +238,19 @@ async def test_a_stream_whose_pending_read_is_cancelled_is_still_billed_for_the_
 
     stream: Final = await _settled(_call(kind, True, stream=True, partial_images=1))
     assert isinstance(stream, AsyncImageStream)
+    store: Final = RouterPodSessionStore()
+    pods: Final = ("first", "second")
+    reservation: Final = await store.async_reserve("images", "routed", pods, 0, "routed")
+    assert isinstance(reservation, PodReservation)
+    lease: Final = PodAttemptLease(store, reservation)
+    released: Final = asyncio.Event()
+
+    async def release() -> None:
+        await lease.aclose()
+        released.set()
+
+    if end != "unleased":
+        stream.async_stream_cleanup.set_async_stream_close_callback(release)
     received: Final = [await stream.__anext__() for _ in range(previews_received)]
     assert [event.model_dump()["type"] for event in received] == [f"{prefix}.partial_image"] * previews_received
     pending_read: Final = asyncio.ensure_future(stream.__anext__())
@@ -244,8 +259,18 @@ async def test_a_stream_whose_pending_read_is_cancelled_is_still_billed_for_the_
     pending_read.cancel()
     with pytest.raises(asyncio.CancelledError):
         await pending_read
+    if end != "unleased":
+        busy: Final = await store.async_reserve("images", "during-drain", pods, 0, "during-drain")
+        assert isinstance(busy, PodReservation)
+        assert busy.ip == "second"
     held.release.set()
-    await stream.aclose()
+    if end != "abandon":
+        await stream.aclose()
+    if end != "unleased":
+        await asyncio.wait_for(released.wait(), 5)
+        available: Final = await store.async_reserve("images", "after-drain", pods, 0, "after-drain")
+        assert isinstance(available, PodReservation)
+        assert available.ip == "first"
 
     assert await outcomes.next_outcome() == unstreamed_outcome
     assert await outcomes.has_no_more()

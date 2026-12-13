@@ -19,11 +19,8 @@ from pydantic import ConfigDict, Field
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
-from litellm.cost.shared.utils import (
-    calculate_prompt_caching_savings,
-    generic_cost_per_token,
-    get_cost_per_unit,
-)
+from litellm.cost.shared.rate_keys import get_cost_per_unit
+from litellm.cost.shared.token_cost import calculate_prompt_caching_savings, generic_cost_per_token
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.types.integrations.anthropic_cache_control_hook import (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,

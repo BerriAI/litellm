@@ -15,6 +15,12 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.llms.custom_httpx.stream_close import (
+    AsyncStreamCleanup,
+    AsyncStreamCloser,
+    SyncStreamCleanup,
+    close_async_stream,
+)
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_passthrough_logging_handler import (
     VertexPassthroughLoggingHandler,
 )
@@ -162,6 +168,7 @@ class GoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateContent
         self.model = model
         self.generate_content_provider_config = generate_content_provider_config
         self.litellm_metadata = litellm_metadata
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
         # Gemini streamGenerateContent uses SSE line framing; iter_sse_lines keeps
         # large inlineData payloads (e.g. image/jpeg) intact within one event.
         self.stream_iterator = iter_sse_lines(response.iter_text())
@@ -169,13 +176,20 @@ class GoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateContent
     def __iter__(self):
         return self
 
-    def __next__(self):
-        try:
+    def __next__(self) -> bytes:
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
             chunk: Final = _next_google_genai_sse_chunk(self.stream_iterator)
             self.collected_chunks.append(chunk)
             return chunk
-        except StopIteration:
-            raise StopIteration
+
+    def close(self) -> None:
+        try:
+            self.response.close()
+        finally:
+            self.sync_stream_cleanup.close()
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(self.close)
 
     def __aiter__(self):
         return self
@@ -213,6 +227,8 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         self.model = model
         self.generate_content_provider_config = generate_content_provider_config
         self.litellm_metadata = litellm_metadata
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
+        self._async_closer: Final = AsyncStreamCloser()
         # Gemini streamGenerateContent uses SSE line framing; aiter_sse_lines keeps
         # large inlineData payloads (e.g. image/jpeg) intact within one event.
         self.stream_iterator = aiter_sse_lines(response.aiter_text())
@@ -220,7 +236,11 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
     def __aiter__(self):
         return self
 
-    async def __anext__(self):
+    async def __anext__(self) -> bytes:
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            return await self._next_chunk()
+
+    async def _next_chunk(self) -> bytes:
         try:
             chunk: Final = await _anext_google_genai_sse_chunk(self.stream_iterator)
             if self.litellm_logging_obj.completion_start_time is None:
@@ -230,6 +250,18 @@ class AsyncGoogleGenAIGenerateContentStreamingIterator(BaseGoogleGenAIGenerateCo
         except StopAsyncIteration:
             await self._handle_async_streaming_logging()
             raise StopAsyncIteration
+
+    def close(self) -> None:
+        close_async_stream(self.aclose)
+
+    async def aclose(self) -> None:
+        await self._async_closer.aclose(self._close_stream)
+
+    async def _close_stream(self) -> None:
+        try:
+            await self.response.aclose()
+        finally:
+            await self.async_stream_cleanup.aclose()
 
 
 @runtime_checkable
