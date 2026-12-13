@@ -248,10 +248,12 @@ GEMINI_SERVICE_TIER_ALIASES: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
-def _response_service_tier(header_tier: str | None, traffic_type: object) -> str | None:
-    if header_tier:
-        lowered: Final = header_tier.lower()
+def _response_service_tier(header_tier: str | None, usage_metadata: Mapping[str, object]) -> str | None:
+    reported_tier: Final = header_tier or usage_metadata.get("serviceTier")
+    if isinstance(reported_tier, str) and reported_tier:
+        lowered: Final = reported_tier.lower()
         return "default" if lowered == "standard" else lowered
+    traffic_type: Final = usage_metadata.get("trafficType")
     if isinstance(traffic_type, str) and traffic_type:
         return GEMINI_TRAFFIC_TYPE_SERVICE_TIERS.get(traffic_type.upper(), "default")
     return None
@@ -4029,7 +4031,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             response_headers: Final = raw_response.headers if hasattr(raw_response, "headers") else None
             service_tier: Final = _response_service_tier(
                 _response_header(response_headers, "x-gemini-service-tier") if response_headers else None,
-                traffic_type,
+                completion_response.get("usageMetadata", {}),
             )
             if service_tier:
                 setattr(model_response, "service_tier", service_tier)
@@ -5241,7 +5243,9 @@ class ModelResponseIterator:
         if traffic_type:
             model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
 
-        service_tier: Final = _response_service_tier(self.response_headers.get("x-gemini-service-tier"), traffic_type)
+        service_tier: Final = _response_service_tier(
+            self.response_headers.get("x-gemini-service-tier"), processed_chunk.get("usageMetadata", {})
+        )
         if service_tier:
             setattr(model_response, "service_tier", service_tier)
 
