@@ -154,6 +154,7 @@ _TRUNCATE_LIST: Final = re.compile(
     r"(?:\s+(?:RESTART|CONTINUE)\s+IDENTITY)?(?:\s+(?:CASCADE|RESTRICT))?\s*;?\s*$",
     re.IGNORECASE | re.DOTALL,
 )
+_CASCADE: Final = re.compile(r"\bCASCADE\s*;?\s*$", re.IGNORECASE)
 _ONLY: Final = re.compile(r'(?<!")\bONLY\b(?!")', re.IGNORECASE)
 _SCHEMA_PREFIX: Final = re.compile(r'"?\w+"?\.')
 _DELETE: Final = re.compile(r'\bDELETE\s+FROM\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
@@ -887,7 +888,8 @@ def _rule_delete(site: _Site) -> Finding | None:
     truncated: Final = _TRUNCATE_LIST.search(site.statement)
     if truncated is not None:
         listed: Final = _ONLY.sub("", _SCHEMA_PREFIX.sub("", truncated.group("tables")))
-        targets: Final = frozenset(_identifiers(listed))
+        # CASCADE also empties every table that references a target, and those are not named here.
+        targets: Final = frozenset() if _CASCADE.search(site.statement) else frozenset(_identifiers(listed))
         if targets and targets <= site.context.fresh_tables:
             return site.rate(INFO, "Empties tables created by this same upgrade, so no old pod reads or writes them.")
         if targets and not any(site.context.knows_table(table) for table in targets):

@@ -1137,3 +1137,9 @@ def test_a_function_body_is_not_split_into_statements_but_a_do_block_is() -> Non
 def test_truncating_a_known_table_named_only_is_not_informational() -> None:
     schema = impact.parse_prisma_schema("model ONLY {\n    id String @id\n}\n")
     assert _classify('TRUNCATE "ONLY"', schema=schema).severity == impact.LOCK
+
+
+def test_truncate_cascade_on_a_fresh_table_is_not_informational() -> None:
+    fresh = frozenset({"Fresh"})
+    assert _classify('TRUNCATE "Fresh" CASCADE', fresh=fresh, schema=_base_schema()).severity == impact.LOCK
+    assert _classify('TRUNCATE "Fresh"', fresh=fresh, schema=_base_schema()).severity == impact.INFO
