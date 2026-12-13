@@ -439,7 +439,7 @@ impl SecretRedactor {
     pub fn new(minimum_custom_key_length: usize) -> Self {
         let patterns = Patterns::new(secret_patterns(minimum_custom_key_length));
         let internal_pattern = Regex::new(concat!(
-            r#"(?i)(?<![\w.-])/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+|"#,
+            r#"(?i)(?:(?<![\w.-])|(?<=\\[nrt]))/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+|"#,
             r#"[A-Za-z]:\\[^\s'"\)\]}>,]+|"#,
             r"\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|",
             r"192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b|",
@@ -571,6 +571,10 @@ mod tests {
     #[case::url_path_is_kept(
         "image https://example.com/home/cat.png returned 404",
         "image https://example.com/home/cat.png returned 404"
+    )]
+    #[case::server_path_after_escaped_tab(
+        r"engine crashed\n\t/usr/local/lib/python3.12/site-packages/vllm/engine/core.py:512 RuntimeError",
+        r"engine crashed\n\tREDACTED RuntimeError"
     )]
     fn redacts_server_paths_but_keeps_url_paths(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(

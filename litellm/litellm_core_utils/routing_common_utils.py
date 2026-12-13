@@ -320,7 +320,7 @@ def format_fallback_outcome_message(
         if rate_limited_targets
         else ()
     )
-    sentences: Final = attempted_failure + not_authorized_sentence + over_budget_sentence + rate_limited_sentence
+    sentences: Final = not_authorized_sentence + over_budget_sentence + rate_limited_sentence + attempted_failure
     if sentences:
         return f"{lead} {' '.join(sentences)}"
 

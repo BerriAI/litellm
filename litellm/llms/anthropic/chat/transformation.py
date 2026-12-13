@@ -74,6 +74,7 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_union_property_count,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
+    content_items_of,
     message_field,
     parts_of,
     place_mid_conversation_system,
@@ -276,15 +277,8 @@ def _is_non_object_value_behind(error: AttributeError, value: object) -> bool:
     return value is error.obj and not isinstance(value, (Mapping, BaseModel))
 
 
-def _content_items_of(index: int, message: object) -> Iterator[tuple[str, object]]:
-    return (
-        (f"messages[{index}].content[{position}]", item)
-        for position, item in enumerate(parts_of(message_field(message, "content")))
-    )
-
-
 def _content_items_failing(messages: Sequence[object], fails: Callable[[object], bool]) -> Iterator[tuple[str, object]]:
-    items: Final = chain.from_iterable(_content_items_of(index, message) for index, message in enumerate(messages))
+    items: Final = chain.from_iterable(content_items_of(index, message) for index, message in enumerate(messages))
     return ((path, item) for path, item in items if fails(item))
 
 

@@ -225,6 +225,16 @@ def test_diagnostic_redaction_policy_matches_across_backends(monkeypatch: pytest
             id="url_path_kept",
         ),
         pytest.param("failed at /home/app/keys.json", "failed at REDACTED", id="server_path_redacted"),
+        pytest.param(
+            r"engine crashed\n\t/usr/local/lib/python3.12/site-packages/vllm/engine/core.py:512 RuntimeError",
+            r"engine crashed\n\tREDACTED RuntimeError",
+            id="server_path_after_escaped_tab_redacted",
+        ),
+        pytest.param(
+            r'{"detail": "boom\n/srv/app/main.py"}',
+            r'{"detail": "boom\nREDACTED"}',
+            id="server_path_after_escaped_newline_redacted",
+        ),
     ],
 )
 def test_client_redaction_keeps_url_paths_and_scrubs_server_paths(

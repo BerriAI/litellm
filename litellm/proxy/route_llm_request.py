@@ -385,25 +385,30 @@ _ANTHROPIC_MESSAGES: Final = BodyParamShape(
 _RESPONSES_INPUT: Final = BodyParamShape(
     accepted=(str, list, Mapping), description="a string or an array", items=_MESSAGE, fields=_CONTENT_ITEMS
 )
-_TOOLS: Final = BodyParamShape(
-    accepted=(list,),
-    description="an array",
-    items=BodyParamShape(
-        accepted=(Mapping,),
-        description="an object",
-        null_allowed=False,
-        fields=MappingProxyType({"type": _STRING}),
-    ),
+_TOOL_SCHEMA: Final = BodyParamShape(
+    accepted=(Mapping,), description="an object", fields=MappingProxyType({"properties": _OBJECT})
 )
-_CHAT_TOOLS: Final = BodyParamShape(
-    accepted=(list,),
-    description="an array",
-    items=BodyParamShape(
-        accepted=(Mapping,),
-        description="an object",
-        null_allowed=False,
-        fields=MappingProxyType({"type": _STRING, "function": _OBJECT}),
-    ),
+
+
+def _tools_with(fields: Mapping[str, BodyParamShape]) -> BodyParamShape:
+    return BodyParamShape(
+        accepted=(list,),
+        description="an array",
+        items=BodyParamShape(
+            accepted=(Mapping,), description="an object", null_allowed=False, fields=MappingProxyType(fields)
+        ),
+    )
+
+
+_RESPONSES_TOOLS: Final = _tools_with({"type": _STRING, "parameters": _TOOL_SCHEMA})
+_ANTHROPIC_TOOLS: Final = _tools_with({"type": _STRING, "input_schema": _TOOL_SCHEMA})
+_CHAT_TOOLS: Final = _tools_with(
+    {
+        "type": _STRING,
+        "function": BodyParamShape(
+            accepted=(Mapping,), description="an object", fields=MappingProxyType({"parameters": _TOOL_SCHEMA})
+        ),
+    }
 )
 _CHAT_TOOL_CHOICE: Final = BodyParamShape(
     accepted=(str, Mapping), description="a string or an object", fields=MappingProxyType({"function": _OBJECT})
@@ -428,8 +433,8 @@ BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = 
                 "stream_options": _OBJECT,
             }
         ),
-        "anthropic_messages": MappingProxyType({"messages": _ANTHROPIC_MESSAGES, "tools": _TOOLS}),
-        "aresponses": MappingProxyType({"input": _RESPONSES_INPUT, "tools": _TOOLS}),
+        "anthropic_messages": MappingProxyType({"messages": _ANTHROPIC_MESSAGES, "tools": _ANTHROPIC_TOOLS}),
+        "aresponses": MappingProxyType({"input": _RESPONSES_INPUT, "tools": _RESPONSES_TOOLS}),
     }
 )
 

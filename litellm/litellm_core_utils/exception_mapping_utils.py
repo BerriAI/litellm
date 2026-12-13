@@ -4,11 +4,12 @@ import re
 import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, cast
 
 import httpx
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import (
@@ -34,6 +35,8 @@ from litellm.litellm_core_utils.core_helpers import (
     json_contains,
     subscript,
 )
+from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import content_items_of, parts_of
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.secret_redaction import redact_string as redact_secret_string
 from litellm.llms.base_llm.chat.transformation import RelayOnlyBodyLLMException
@@ -2941,6 +2944,28 @@ def provider_origin_status(error: BaseException) -> int | None:
     return status if isinstance(status, int) and not isinstance(status, bool) else None
 
 
+def _non_object_content_item_error(
+    error: AttributeError, completion_kwargs: object, model: str | None, custom_llm_provider: str | None
+) -> BadRequestError | None:
+    request: Final = as_str_mapping(completion_kwargs) or _NO_LITELLM_PARAMS
+    content_items: Final = chain.from_iterable(
+        content_items_of(index, message) for index, message in enumerate(parts_of(request.get("messages")))
+    )
+    culprit: Final = next(
+        (
+            (path, item)
+            for path, item in content_items
+            if item is error.obj and not isinstance(item, (Mapping, BaseModel))
+        ),
+        None,
+    )
+    if culprit is None:
+        return None
+    return BadRequestError(
+        message=invalid_type_message(*culprit, expected="an object"), model=model, llm_provider=custom_llm_provider
+    )
+
+
 def exception_type(
     model,
     original_exception,
@@ -2957,6 +2982,18 @@ def exception_type(
     if isinstance(original_exception, tuple(litellm.LITELLM_EXCEPTION_TYPES)):
         _attach_debug_info(original_exception, request_debug_info)
         return original_exception
+    content_item_error: Final = (
+        _non_object_content_item_error(
+            original_exception,
+            completion_kwargs,
+            model if isinstance(model, str) else None,
+            custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+        )
+        if isinstance(original_exception, AttributeError)
+        else None
+    )
+    if content_item_error is not None:
+        return content_item_error
     if _is_guardrail_block(original_exception):
         return original_exception
     if isinstance(original_exception, ImportError) and (

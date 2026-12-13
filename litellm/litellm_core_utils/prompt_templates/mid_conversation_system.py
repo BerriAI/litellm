@@ -91,6 +91,13 @@ def message_field(message: object, key: str) -> object:
     return mapping.get(key) if mapping is not None else getattr(message, key, None)
 
 
+def content_items_of(index: int, message: object) -> Iterator[tuple[str, object]]:
+    return (
+        (f"messages[{index}].content[{position}]", item)
+        for position, item in enumerate(parts_of(message_field(message, "content")))
+    )
+
+
 def string_field(message: object, key: str) -> str | None:
     value: Final = message_field(message, key)
     return value if isinstance(value, str) else None
