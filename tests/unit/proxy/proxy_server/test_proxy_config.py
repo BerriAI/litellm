@@ -6270,6 +6270,7 @@ def _agent_db_row(agent_id: str, agent_name: str):
         identity_managed=False,
         enabled=True,
         execution_mode="autonomous",
+        version=0,
         created_at=datetime.now(timezone.utc),
         updated_at=datetime.now(timezone.utc),
         created_by="admin",

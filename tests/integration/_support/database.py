@@ -21,7 +21,7 @@ def read_rows(
         return ROWS.validate_python(connection.execute(query, parameters).fetchall())
 
 
-def write_rows(query: LiteralString, parameters: tuple[str, ...], *, database_url: str | None = None) -> None:
+def write_rows(query: LiteralString, parameters: tuple[object, ...], *, database_url: str | None = None) -> None:
     with psycopg.connect(database_url or os.environ["DATABASE_URL"]) as connection:
         connection.execute(query, parameters)
 
@@ -34,4 +34,5 @@ def scratch_database(prefix: str = "integration") -> Generator[str]:
         try:
             yield urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{name}"))
         finally:
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+            drop: Final = sql.SQL("DROP DATABASE {}").format(sql.Identifier(name))
+            admin.execute(drop + sql.SQL(" WITH (FORCE)") if admin.info.server_version >= 130000 else drop)
