@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Literal, NamedTuple, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 SnapshotConfig: TypeAlias = Mapping[str, JsonValue]
 ProposalStatus: TypeAlias = Literal["proposed", "deployed", "rejected", "withdrawn"]
@@ -35,7 +35,8 @@ class ProposeRequest(BaseModel):
     resource_type: Literal["agent"]
     resource_id: str | None = None
     team_id: str | None = None
-    change: Mapping[str, JsonValue] | None = None
+    change: Mapping[str, JsonValue] | None
+    expected_version: int | None = Field(default=None, strict=True, ge=0, lt=2**31)
 
 
 # interface-ok: the OpenAPI description of the POST /v1/change_requests/rollback body
