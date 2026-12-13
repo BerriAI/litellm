@@ -41,7 +41,7 @@ ERROR_500 = (
 
 
 @pytest.mark.asyncio
-async def test_a_two_hop_chain_reports_one_attempted_fallback(make_core: MakeCore, host: ScriptedHost) -> None:
+async def test_a_two_hop_chain_reports_both_attempted_fallbacks(make_core: MakeCore, host: ScriptedHost) -> None:
     core = build(make_core, fallbacks=[{"a": ["b"]}, {"b": ["c"]}])
     host.answer("openai/a", rate_limit())
     host.answer("openai/b", rate_limit())
@@ -49,7 +49,7 @@ async def test_a_two_hop_chain_reports_one_attempted_fallback(make_core: MakeCor
     response = await complete(core)
 
     assert host.deployments_called("acompletion") == ["a", "b", "c"]
-    assert headers(response)["x-litellm-attempted-fallbacks"] == 1
+    assert headers(response)["x-litellm-attempted-fallbacks"] == 2
     assert headers(response)["x-litellm-model-group"] == "c"
 
 
