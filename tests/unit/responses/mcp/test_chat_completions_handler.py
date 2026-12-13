@@ -3259,3 +3259,65 @@ async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
 
     call_tool.assert_awaited_once()
     assert len(respx_mock.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body_value", "tool_value", "expected_auto_execute"),
+    (
+        ("never", None, True),
+        ("always", None, False),
+        ("never", "always", False),
+        ("always", "never", True),
+    ),
+)
+async def test_body_level_require_approval_defaults_mcp_tools(
+    monkeypatch, body_value, tool_value, expected_auto_execute
+):
+    captured = {}
+    real_should_auto_execute = LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools
+
+    def capture_should_auto_execute(*, mcp_tools_with_litellm_proxy):
+        captured["tools"] = mcp_tools_with_litellm_proxy
+        return real_should_auto_execute(mcp_tools_with_litellm_proxy=mcp_tools_with_litellm_proxy)
+
+    async def mock_process(**_):
+        return ([], {})
+
+    monkeypatch.setattr(LiteLLM_Proxy_MCP_Handler, "process_mcp_tools_without_openai_transform", mock_process)
+    monkeypatch.setattr(
+        LiteLLM_Proxy_MCP_Handler,
+        "transform_mcp_tools_to_openai",
+        staticmethod(lambda *_, **__: []),
+    )
+    monkeypatch.setattr(
+        LiteLLM_Proxy_MCP_Handler,
+        "should_auto_execute_tools",
+        staticmethod(capture_should_auto_execute),
+    )
+    tool = {"type": "mcp", "server_label": "demo", "server_url": "litellm_proxy/demo"}
+    if tool_value is not None:
+        tool["require_approval"] = tool_value
+    mock_acompletion = AsyncMock(return_value=ModelResponse(choices=[Choices(message=Message(content="ok"))]))
+
+    with patch("litellm.acompletion", mock_acompletion):
+        await acompletion_with_mcp(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[tool],
+            require_approval=body_value,
+        )
+
+    assert real_should_auto_execute(mcp_tools_with_litellm_proxy=captured["tools"]) is expected_auto_execute
+    assert "require_approval" not in mock_acompletion.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_body_level_require_approval_rejects_unknown_value():
+    with pytest.raises(ValueError, match="require_approval"):
+        await acompletion_with_mcp(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[{"type": "mcp", "server_label": "demo", "server_url": "litellm_proxy/demo"}],
+            require_approval="sometimes",
+        )
