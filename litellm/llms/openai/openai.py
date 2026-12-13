@@ -5,6 +5,7 @@ import json
 import time
 import types
 from collections.abc import AsyncIterator, Callable, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
+from functools import cache
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 import httpx
@@ -34,7 +35,6 @@ from openai._legacy_response import LegacyAPIResponse
 from openai._models import construct_type
 from openai._types import RequestOptions
 from openai.pagination import SyncCursorPage
-from openai.resources.embeddings import Embeddings
 from openai.types import CreateEmbeddingResponse
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.file_deleted import FileDeleted
@@ -463,7 +463,6 @@ _EXTRA_HEADERS_ADAPTER: Final = TypeAdapter[dict[str, str | InstanceOf[Omit]] | 
     dict[str, str | InstanceOf[Omit]] | None
 )
 _EXTRA_QUERY_ADAPTER: Final = TypeAdapter[dict[str, object] | None](dict[str, object] | None)
-_EMBEDDINGS_CREATE_PARAMS: Final = frozenset(inspect.signature(Embeddings.create).parameters)
 _NO_EXTRA_HEADERS: Final[Mapping[str, str | Omit]] = types.MappingProxyType({})
 _SDK_OPTION_KEYS: Final = frozenset(("extra_headers", "extra_query", "extra_body"))
 _CLIENT_API_KEY_ONLY_AUTH: Final[Mapping[str, Mapping[str, bool]]] = (
@@ -530,6 +529,13 @@ def _request_without_sdk_transform(
     return body, options
 
 
+@cache
+def _embeddings_create_keywords() -> frozenset[str]:
+    from openai.resources.embeddings import Embeddings
+
+    return frozenset(inspect.signature(Embeddings.create).parameters)
+
+
 def _embedding_request_without_sdk_transform(
     data: Mapping[str, object], timeout: float | httpx.Timeout
 ) -> tuple[Mapping[str, object], RequestOptions] | None:
@@ -537,7 +543,7 @@ def _embedding_request_without_sdk_transform(
     `Embeddings.create` defaults a missing `encoding_format` to base64 and raises TypeError on a keyword it does not
     declare, such as Mistral's `output_dimension`, so both shapes are posted as they are.
     """
-    if "encoding_format" in data and _EMBEDDINGS_CREATE_PARAMS.issuperset(data):
+    if "encoding_format" in data and _embeddings_create_keywords().issuperset(data):
         return None
     return _request_without_sdk_transform(data, timeout)
 
