@@ -674,10 +674,17 @@ class TestCheckResponsesCost:
         assert table.updates == ()
 
     @pytest.mark.asyncio
-    async def test_check_responses_cost_404_not_naming_the_response_keeps_row_for_retry(
-        self, check_responses_cost_instance, mock_prisma_client, mock_llm_router
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Resource not found",
+            "Invalid URL (GET /v1/responses/resp_upstream_still_there)",
+            "Cannot GET /v1/responses/resp_upstream_still_there",
+        ],
+    )
+    async def test_check_responses_cost_404_for_a_missing_route_keeps_row_for_retry(
+        self, check_responses_cost_instance, mock_prisma_client, mock_llm_router, message
     ):
-        """A 404 that does not name the response (a gateway or a reconfigured deployment) is retried, not expired."""
         import litellm
         from litellm.responses.utils import ResponsesAPIRequestUtils
 
@@ -696,9 +703,7 @@ class TestCheckResponsesCost:
         mock_llm_router.registry.return_value.deployment.side_effect = None
         mock_llm_router.registry.return_value.deployment.return_value = _deployment("deployment-renamed")
         mock_llm_router.aget_responses = AsyncMock(
-            side_effect=litellm.NotFoundError(
-                message="Resource not found", model="gpt-5", llm_provider="azure"
-            )
+            side_effect=litellm.NotFoundError(message=message, model="gpt-5", llm_provider="azure")
         )
 
         table = _RecordingManagedObjectTable(rows=(mock_job,))
