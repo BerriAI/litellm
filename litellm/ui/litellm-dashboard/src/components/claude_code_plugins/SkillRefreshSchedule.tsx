@@ -12,6 +12,7 @@ type RefreshSchedule = components["schemas"]["SkillHubRefreshSchedule"];
 
 const SCHEDULE_PATH = "/skill-hub/refresh-schedule";
 const MAX_HOURS = 168;
+const DEFAULT_HOURS = 6;
 
 export const parseRefreshHours = (value: string): number | null => {
   const hours = Number(value);
@@ -22,11 +23,12 @@ export function SkillRefreshSchedule({ accessToken }: { accessToken: string }) {
   const { t, i18n } = useTranslation();
   const queryClient = useQueryClient();
   const queryKey = ["skill-hub", "refresh-schedule", accessToken];
-  const [hours, setHours] = useState("6");
+  const [typedHours, setHours] = useState<string | null>(null);
   const schedule = useQuery({
     queryKey,
     queryFn: () => apiClient.get<RefreshSchedule>(SCHEDULE_PATH, { accessToken }),
   });
+  const hours = typedHours ?? String(schedule.data?.interval_hours ?? DEFAULT_HOURS);
   const parsedHours = parseRefreshHours(hours);
   const save = useMutation({
     mutationFn: (interval: number | null) =>

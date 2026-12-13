@@ -49,6 +49,21 @@ describe("SkillRefreshSchedule", () => {
     expect(await screen.findByText("Automatic refresh is off")).toBeInTheDocument();
   });
 
+  it("shows the saved interval in the field so Schedule does not replace it with the default", async () => {
+    vi.mocked(apiClient.get).mockResolvedValue(scheduled);
+    vi.mocked(apiClient.post).mockResolvedValue(scheduled);
+    renderSchedule();
+    await screen.findByText(/Refreshing every 12h/);
+
+    expect(screen.getByLabelText("Refresh every (hours)")).toHaveValue("12");
+    await userEvent.click(screen.getByRole("button", { name: "Schedule" }));
+
+    expect(apiClient.post).toHaveBeenCalledWith("/skill-hub/refresh-schedule", {
+      accessToken: "token",
+      body: { interval_hours: 12 },
+    });
+  });
+
   it("does not send an interval the proxy would reject", async () => {
     vi.mocked(apiClient.get).mockResolvedValue(unscheduled);
     renderSchedule();

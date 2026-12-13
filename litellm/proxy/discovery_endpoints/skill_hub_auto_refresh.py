@@ -97,11 +97,18 @@ async def _refresh_skill(name: str, store: PluginUploadStore, client: httpx.Asyn
     return published.message if isinstance(published, PluginPublicationError) else _Outcome.REFRESHED
 
 
+async def _refresh_skill_or_reason(name: str, store: PluginUploadStore, client: httpx.AsyncClient) -> _Outcome | str:
+    try:
+        return await _refresh_skill(name, store, client)
+    except Exception as e:  # noqa: BLE001  # one skill that cannot be read or stored must not stop the rest of the run
+        return f"{type(e).__name__}: {e}"
+
+
 async def refresh_cached_skills(store: PluginUploadStore, client: httpx.AsyncClient) -> SkillRefreshSummary:
     """Re-fetch every public or private skill that was imported from a remote Git source, without credentials,
     and publish a new version of each one whose source changed"""
     names: Final = [metadata.name async for metadata in store.all_metadata() if metadata.has_agent_skill_metadata]
-    outcomes: Final = [(name, await _refresh_skill(name, store, client)) for name in names]
+    outcomes: Final = [(name, await _refresh_skill_or_reason(name, store, client)) for name in names]
     for name, outcome in outcomes:
         if isinstance(outcome, str):
             verbose_proxy_logger.warning("Skills Hub auto refresh skipped %s: %s", name, outcome)

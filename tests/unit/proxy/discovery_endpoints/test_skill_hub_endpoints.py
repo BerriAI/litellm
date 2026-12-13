@@ -2558,6 +2558,33 @@ async def test_scheduled_refresh_does_not_publish_changes_to_a_skill_approved_fr
 
 
 @pytest.mark.asyncio
+async def test_scheduled_refresh_continues_after_one_skill_cannot_be_read(scheduled_hub: HubClient) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
+        SkillRefreshSummary,
+        run_scheduled_skill_refresh,
+    )
+
+    hub: Final = scheduled_hub
+    readable: Final = hub.plugins.find_unique.return_value
+    unreadable: Final = readable.model_copy(update={"name": "unreadable-skill"})
+
+    async def find_plugin(*, where: dict[str, str], **_: object) -> object:
+        if where["name"] == unreadable.name:
+            raise RuntimeError("database unavailable")
+        return readable
+
+    hub.plugins.find_many.return_value = [unreadable, readable]
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    hub.plugins.find_unique.side_effect = find_plugin
+
+    assert await run_scheduled_skill_refresh(proxy_server.prisma_client) == SkillRefreshSummary(
+        refreshed=(NAME,), failed=(unreadable.name,)
+    )
+    assert hub.plugins.update.await_args.kwargs["data"]["version"] == "1.0.1"
+
+
+@pytest.mark.asyncio
 async def test_scheduled_refresh_updates_a_private_skill_and_keeps_it_private(scheduled_hub: HubClient) -> None:
     from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
         SkillRefreshSummary,
