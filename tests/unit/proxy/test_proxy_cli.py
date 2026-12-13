@@ -4984,14 +4984,16 @@ def test_granian_flag_notices_are_json_records_in_json_mode(
     assert [record["level"] for record in records] == ["INFO", "WARNING", "WARNING"]
 
 
-def test_migration_data_check_exits_zero_when_there_is_nothing_to_dry_run(monkeypatch, capfd):
-    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@db.example/litellm")
+def test_migration_data_check_exits_two_when_push_cannot_verify_storage(monkeypatch, capfd):
+    import psycopg
 
-    assert ProxyInitializationHelpers.run_migration_data_check(use_migrate=False) == 0
+    monkeypatch.setenv("DATABASE_URL", "postgresql://db.example/litellm")
+    with patch("psycopg.connect", side_effect=psycopg.OperationalError("test database unavailable")):
+        assert ProxyInitializationHelpers.run_migration_data_check(use_migrate=False) == 2
 
     out, err = capfd.readouterr()
-    assert out == "LiteLLM Proxy: The schema is pushed rather than migrated, there is nothing to dry-run.\n"
-    assert err == ""
+    assert out == ""
+    assert "Could not reach the database: test database unavailable" in err
 
 
 def test_migration_data_check_requires_database_url(monkeypatch):

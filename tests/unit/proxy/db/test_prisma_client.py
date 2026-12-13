@@ -208,18 +208,17 @@ async def test_recreate_prisma_client_recovers_from_disconnected_client(
 
 
 DB_PUSH_ARGV = ["db", "push", "--accept-data-loss", "--skip-generate"]
-ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV = [
-    "db",
-    "execute",
-    "--schema",
-    "schema.prisma",
-    "--file",
-    str(
-        importlib.resources.files("litellm_proxy_extras")
-        / "migrations"
-        / "20261015120000_add_environment_variables_revision_trigger"
-        / "migration.sql"
-    ),
+
+
+def _execute_migration_argv(name: str) -> tuple[str, ...]:
+    migration: Final = importlib.resources.files("litellm_proxy_extras") / "migrations" / name / "migration.sql"
+    return ("db", "execute", "--schema", "schema.prisma", "--file", str(migration))
+
+
+DB_PUSH_CALLS: Final = [
+    DB_PUSH_ARGV,
+    [*_execute_migration_argv("20261211000000_add_resource_versions")],
+    [*_execute_migration_argv("20261015120000_add_environment_variables_revision_trigger")],
 ]
 
 
@@ -240,7 +239,7 @@ def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_
 
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == DB_PUSH_CALLS
     assert applied == [True]
 
 
@@ -273,7 +272,7 @@ def test_db_push_proceeds_when_spend_logs_is_not_partitioned(monkeypatch, fake_p
     )
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == DB_PUSH_CALLS
 
 
 def _entra_jwt(expires_in_seconds: int) -> str:
@@ -763,7 +762,7 @@ def test_db_push_timeout_takes_its_process_tree_with_it(fake_prisma_cli, unset_d
     monkeypatch.setenv("FAKE_PRISMA_HANG_FIRST", "1")
 
     assert PrismaManager.setup_database(use_migrate=False) is True
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, DB_PUSH_ARGV, ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV]
+    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, *DB_PUSH_CALLS]
     assert fake_prisma_cli.grandchild_is_gone(within_seconds=5)
 
 

@@ -1529,6 +1529,9 @@ def test_an_index_with_another_definition_is_not_taken_for_the_managed_one(scrat
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         conn.execute(sql.SQL("DROP INDEX {}").format(sql.Identifier(API_KEY_INDEX)))
     others: Final = {
+        "key_includes_time": _create_index(
+            scratch_database, "key_includes_time", "LiteLLM_SpendLogs", '("api_key") INCLUDE ("startTime")'
+        ),
         "time_then_key": _create_index(
             scratch_database, "time_then_key", "LiteLLM_SpendLogs", '("startTime", "api_key")'
         ),
