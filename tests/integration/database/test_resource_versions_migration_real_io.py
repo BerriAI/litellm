@@ -457,12 +457,12 @@ def test_schema_owner_needs_ledger_access_before_upgrading(monkeypatch: pytest.M
         with psycopg.connect(database_url) as checker:
             checker.execute('CREATE TABLE "LiteLLM_AgentsTable" (agent_id text PRIMARY KEY)')
         env: Final = {"DATABASE_URL": database_url}
-        with pytest.raises(RuntimeError, match="SELECT on .*_prisma_migrations"):
+        with pytest.raises(RuntimeError, match=r"SELECT on .*_prisma_migrations"):
             utils.ProxyExtrasDBManager.check_resource_version_storage(env, use_migrate=False)
         owner.execute("GRANT SELECT ON _prisma_migrations TO pg_monitor")
         utils.ProxyExtrasDBManager.check_resource_version_storage(env, use_migrate=False)
         owner.execute("INSERT INTO _prisma_migrations VALUES (%s, now(), NULL)", (MIGRATION,))
-        with pytest.raises(RuntimeError, match="LiteLLM_AgentsTable.version"):
+        with pytest.raises(RuntimeError, match=r"LiteLLM_AgentsTable\.version"):
             utils.ProxyExtrasDBManager.check_resource_version_storage(env, use_migrate=False)
 
 
