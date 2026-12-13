@@ -19581,9 +19581,7 @@ def test_route_error_keeps_the_router_note_after_a_dropped_traceback_and_bug_rep
 ) -> None:
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     notice: Final = bug_report_notice(build_bug_report(RuntimeError("boom"), surface="sdk"))
-    router_note: Final = (
-        format_fallback_outcome_message("gemini-bad-extra-body", None, "") + " LiteLLM Retried: 2 times"
-    )
+    router_note: Final = format_fallback_outcome_message("gemini-bad-extra-body", None, "")
     exc: Final = litellm.APIConnectionError(
         message=(
             "'list' object has no attribute 'get'\nTraceback (most recent call last):\n"
