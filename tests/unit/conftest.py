@@ -147,6 +147,7 @@ run_in_utc()
 
 
 import litellm  # noqa: E402  # litellm reads LITELLM_LOCAL_MODEL_COST_MAP at import
+import litellm._redis  # noqa: E402  # same import-time dependency; _flush_client_caches clears its state
 from litellm._logging import ALL_LOGGERS  # noqa: E402  # same import-time dependency
 from litellm.anthropic_beta_headers_manager import (
     reload_beta_headers_config,  # noqa: E402  # same import-time dependency
