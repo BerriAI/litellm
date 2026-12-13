@@ -886,14 +886,36 @@ def client_side_credentials_client(
         pytest.param("/v1/chat/completions", {"messages": [None]}, "messages[0]", id="chat-null-message"),
         pytest.param(
             "/v1/chat/completions",
-            {"messages": [{"role": "user", "content": ["hi"]}]},
+            {"messages": [{"role": "user", "content": [None]}]},
             "messages[0].content[0]",
-            id="chat-string-content-part",
+            id="chat-null-content-part",
         ),
         pytest.param(
             "/v1/messages", {"messages": ["hi"], "max_tokens": 16}, "messages[0]", id="anthropic-string-message"
         ),
         pytest.param("/v1/responses", {"input": ["hi"]}, "input[0]", id="responses-string-item"),
+        pytest.param(
+            "/v1/responses",
+            {"input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}, 42]}]},
+            "input[0].content[1]",
+            id="responses-number-content-part",
+        ),
+        pytest.param(
+            "/v1/messages",
+            {"messages": [{"role": "user", "content": [["hi"]]}], "max_tokens": 16},
+            "messages[0].content[0]",
+            id="anthropic-array-content-part",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {
+                "messages": list(_USER_HI),
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+                "tool_choice": {"type": "function", "function": "f"},
+            },
+            "tool_choice.function",
+            id="chat-tool-choice-function",
+        ),
         pytest.param(
             "/v1/chat/completions", {"messages": list(_USER_HI), "user_config": ""}, "user_config", id="user-config"
         ),
@@ -942,6 +964,12 @@ def test_mistyped_caller_input_is_a_400_naming_the_field_before_any_provider_cal
         ),
         pytest.param("/v1/responses", {"input": "hi"}, _OPENAI_RESPONSE, id="responses-string-input"),
         pytest.param("/v1/responses", {"input": _USER_HI[0]}, _OPENAI_RESPONSE, id="responses-single-input-object"),
+        pytest.param(
+            "/v1/responses",
+            {"input": [{"role": "user", "content": ["hi"]}]},
+            _OPENAI_RESPONSE,
+            id="responses-string-content-part",
+        ),
     ],
 )
 def test_well_shaped_caller_input_reaches_the_provider(

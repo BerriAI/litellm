@@ -321,16 +321,6 @@ def _responses_image(uri: str) -> dict[str, object]:
     return {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": uri}]}]}
 
 
-def _responses_image_after_numbers(uri: str) -> dict[str, object]:
-    image_part: Final = {"type": "input_image", "image_url": uri}
-    return {"input": [{"role": "user", "content": [1, 2.5, True, None, image_part]}]}
-
-
-def _anthropic_image_after_numbers(uri: str) -> dict[str, object]:
-    image_part: Final = {"type": "image", "source": {"type": "url", "url": uri}}
-    return {"max_tokens": 16, "messages": [{"role": "user", "content": [1, 2.5, True, None, image_part]}]}
-
-
 def _anthropic_image(uri: str) -> dict[str, object]:
     return {
         "max_tokens": 16,
@@ -346,16 +336,22 @@ def _gemini_camel_case_image(uri: str) -> dict[str, object]:
     return {"contents": [{"role": "user", "parts": [{"fileData": {"mimeType": "image/png", "fileUri": uri}}]}]}
 
 
+def _gemini_image_after_numbers(uri: str) -> dict[str, object]:
+    image_part: Final = {"file_data": {"mime_type": "image/png", "file_uri": uri}}
+    return {"contents": [{"role": "user", "parts": [1, 2.5, True, None, image_part]}]}
+
+
 _S3MediaRoute: TypeAlias = Literal["acompletion", "aresponses", "anthropic_messages", "agenerate_content"]
 _GEMINI_GENERATE_CONTENT_PATH: Final = "/v1beta/models/nova:generateContent"
 _S3_MEDIA_SURFACES: Final = (
     pytest.param("acompletion", "/v1/chat/completions", _chat_image, id="chat-completions"),
     pytest.param("aresponses", "/v1/responses", _responses_image, id="responses"),
-    pytest.param("aresponses", "/v1/responses", _responses_image_after_numbers, id="responses-numbers-first"),
-    pytest.param("anthropic_messages", "/v1/messages", _anthropic_image_after_numbers, id="anthropic-numbers-first"),
     pytest.param("anthropic_messages", "/v1/messages", _anthropic_image, id="anthropic-messages"),
     pytest.param("agenerate_content", _GEMINI_GENERATE_CONTENT_PATH, _gemini_snake_case_image, id="gemini-snake-case"),
     pytest.param("agenerate_content", _GEMINI_GENERATE_CONTENT_PATH, _gemini_camel_case_image, id="gemini-camel-case"),
+    pytest.param(
+        "agenerate_content", _GEMINI_GENERATE_CONTENT_PATH, _gemini_image_after_numbers, id="gemini-numbers-first"
+    ),
 )
 
 

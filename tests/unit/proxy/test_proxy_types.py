@@ -13,6 +13,8 @@ import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from litellm.litellm_core_utils.routing_common_utils import format_fallback_outcome_message
+
 
 
 def test_audit_log_masking():
@@ -126,6 +128,14 @@ _EMBEDDED_TRACEBACK = (
     '  File "/srv/app/litellm/main.py", line 42, in completion\n'
     "    deployment.get('api_base')\n"
 )
+_NO_FALLBACK_NOTE = format_fallback_outcome_message("gemini-bad-extra-body", None, "")
+_FALLBACK_TRACEBACK_NOTE = format_fallback_outcome_message(
+    "gemini-bad-extra-body",
+    ["gpt-mini"],
+    "litellm.APIConnectionError: fallback failed"
+    + _EMBEDDED_TRACEBACK
+    + "AttributeError: 'str' object has no attribute 'get'",
+)
 
 
 @pytest.mark.parametrize(
@@ -148,6 +158,29 @@ _EMBEDDED_TRACEBACK = (
             "litellm.APIConnectionError: router call failed",
             "429",
             id="status-read-from-the-whole-text",
+        ),
+        pytest.param(
+            "litellm.APIConnectionError: 'list' object has no attribute 'get'"
+            + _EMBEDDED_TRACEBACK
+            + "AttributeError: 'list' object has no attribute 'get'"
+            + _NO_FALLBACK_NOTE,
+            500,
+            "litellm.APIConnectionError: 'list' object has no attribute 'get'" + _NO_FALLBACK_NOTE,
+            "500",
+            id="router-outcome-note-kept",
+        ),
+        pytest.param(
+            "litellm.APIConnectionError: 'list' object has no attribute 'get'"
+            + _EMBEDDED_TRACEBACK
+            + "AttributeError: 'list' object has no attribute 'get'"
+            + _FALLBACK_TRACEBACK_NOTE,
+            500,
+            "litellm.APIConnectionError: 'list' object has no attribute 'get'"
+            + format_fallback_outcome_message(
+                "gemini-bad-extra-body", ["gpt-mini"], "litellm.APIConnectionError: fallback failed"
+            ),
+            "500",
+            id="fallback-failure-traceback-dropped-too",
         ),
     ],
 )

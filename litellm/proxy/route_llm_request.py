@@ -18,6 +18,7 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError
 import litellm
 from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     callable_of,
@@ -369,25 +370,20 @@ class BodyParamShape:
 
 _OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object")
 _STRING: Final = BodyParamShape(accepted=(str,), description="a string", null_allowed=False)
-_ITEM_OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object", null_allowed=False)
-_CHAT_MESSAGES: Final = BodyParamShape(
-    accepted=(list,),
-    description="an array",
-    items=BodyParamShape(
-        accepted=(Mapping,),
-        description="an object",
-        null_allowed=False,
-        fields=MappingProxyType(
-            {"content": BodyParamShape(accepted=(object,), description="any value", items=_ITEM_OBJECT)}
-        ),
-    ),
+_CONTENT_ITEM: Final = BodyParamShape(accepted=(Mapping, str), description="an object or a string", null_allowed=False)
+_CONTENT_ITEMS: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
+    {"content": BodyParamShape(accepted=(object,), description="any value", items=_CONTENT_ITEM)}
 )
-_REQUIRED_ARRAY_OF_OBJECTS: Final = BodyParamShape(
-    accepted=(list,), description="an array", null_allowed=False, items=_ITEM_OBJECT
+_MESSAGE: Final = BodyParamShape(
+    accepted=(Mapping,), description="an object", null_allowed=False, fields=_CONTENT_ITEMS
+)
+_CHAT_MESSAGES: Final = BodyParamShape(accepted=(list,), description="an array", items=_MESSAGE)
+_ANTHROPIC_MESSAGES: Final = BodyParamShape(
+    accepted=(list,), description="an array", null_allowed=False, items=_MESSAGE
 )
 # A single input item object is still accepted because the bridged providers wrap it into a one-item list.
 _RESPONSES_INPUT: Final = BodyParamShape(
-    accepted=(str, list, Mapping), description="a string or an array", items=_ITEM_OBJECT
+    accepted=(str, list, Mapping), description="a string or an array", items=_MESSAGE, fields=_CONTENT_ITEMS
 )
 _TOOLS: Final = BodyParamShape(
     accepted=(list,),
@@ -398,6 +394,19 @@ _TOOLS: Final = BodyParamShape(
         null_allowed=False,
         fields=MappingProxyType({"type": _STRING}),
     ),
+)
+_CHAT_TOOLS: Final = BodyParamShape(
+    accepted=(list,),
+    description="an array",
+    items=BodyParamShape(
+        accepted=(Mapping,),
+        description="an object",
+        null_allowed=False,
+        fields=MappingProxyType({"type": _STRING, "function": _OBJECT}),
+    ),
+)
+_CHAT_TOOL_CHOICE: Final = BodyParamShape(
+    accepted=(str, Mapping), description="a string or an object", fields=MappingProxyType({"function": _OBJECT})
 )
 
 _EVERY_ROUTE_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
@@ -411,8 +420,10 @@ _BODY_PARAM_ERROR_ROUTES: Final = MappingProxyType({**ROUTE_ENDPOINT_MAPPING, "a
 
 BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
     {
-        "acompletion": MappingProxyType({"messages": _CHAT_MESSAGES, "tools": _TOOLS}),
-        "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY_OF_OBJECTS, "tools": _TOOLS}),
+        "acompletion": MappingProxyType(
+            {"messages": _CHAT_MESSAGES, "tools": _CHAT_TOOLS, "tool_choice": _CHAT_TOOL_CHOICE}
+        ),
+        "anthropic_messages": MappingProxyType({"messages": _ANTHROPIC_MESSAGES, "tools": _TOOLS}),
         "aresponses": MappingProxyType({"input": _RESPONSES_INPUT, "tools": _TOOLS}),
     }
 )
@@ -457,52 +468,52 @@ def _fits(value: object, shape: BodyParamShape) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class _MistypedBodyParam:
-    param: str
+    path: tuple[str | int, ...]
     expected: str
     received: object
 
+    def under(self, step: str | int) -> "_MistypedBodyParam":
+        return _MistypedBodyParam(path=(step, *self.path), expected=self.expected, received=self.received)
 
-_BODY_ITEMS: Final = TypeAdapter(list[object])
+
+def _param_path(path: tuple[str | int, ...]) -> str:
+    return "".join(f"[{step}]" if isinstance(step, int) else f".{step}" for step in path).removeprefix(".")
 
 
-def _first_mistyped_item(param: str, value: object, item_shape: BodyParamShape | None) -> _MistypedBodyParam | None:
-    if item_shape is None or not isinstance(value, list):
+def _first_mistyped_item(value: object, item_shape: BodyParamShape | None) -> _MistypedBodyParam | None:
+    items: Final = as_object_list(value)
+    if item_shape is None or items is None:
         return None
     return next(
-        filter(
-            None,
-            (
-                _mistyped_body_param(f"{param}[{index}]", item, item_shape)
-                for index, item in enumerate(_BODY_ITEMS.validate_python(value))
-            ),
+        (
+            mistyped.under(index)
+            for index, item in enumerate(items)
+            if (mistyped := _mistyped_value(item, item_shape)) is not None
         ),
         None,
     )
 
 
-def _first_mistyped_field(
-    param: str, value: object, field_shapes: Mapping[str, BodyParamShape]
-) -> _MistypedBodyParam | None:
-    if not isinstance(value, Mapping):
+def _first_mistyped_field(value: object, field_shapes: Mapping[str, BodyParamShape]) -> _MistypedBodyParam | None:
+    fields: Final = as_str_mapping(value)
+    if fields is None:
         return None
-    fields: Final = JSON_OBJECT_ADAPTER.validate_python(value)
     return next(
-        filter(
-            None,
-            (
-                _mistyped_body_param(f"{param}.{field}", fields[field], shape)
-                for field, shape in field_shapes.items()
-                if field in fields
-            ),
+        (
+            mistyped.under(field)
+            for field, shape in field_shapes.items()
+            if field in fields and (mistyped := _mistyped_value(fields[field], shape)) is not None
         ),
         None,
     )
 
 
-def _mistyped_body_param(param: str, value: object, shape: BodyParamShape) -> _MistypedBodyParam | None:
+def _mistyped_value(value: object, shape: BodyParamShape) -> _MistypedBodyParam | None:
     if not _fits(value, shape):
-        return _MistypedBodyParam(param=param, expected=shape.description, received=value)
-    return _first_mistyped_item(param, value, shape.items) or _first_mistyped_field(param, value, shape.fields)
+        return _MistypedBodyParam(path=(), expected=shape.description, received=value)
+    if shape.items is None and not shape.fields:
+        return None
+    return _first_mistyped_item(value, shape.items) or _first_mistyped_field(value, shape.fields)
 
 
 def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object], *, form_body: bool = False) -> None:
@@ -513,17 +524,12 @@ def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object], *,
             **(_FORM_BODY_PARAM_SHAPES if form_body else MappingProxyType({})),
         }
     )
-    mistyped: Final = next(
-        filter(
-            None, (_mistyped_body_param(param, data[param], shape) for param, shape in shapes.items() if param in data)
-        ),
-        None,
-    )
+    mistyped: Final = _first_mistyped_field(data, shapes)
     if mistyped is None:
         return
     raise ProxyMistypedBodyParamError(
         route=_BODY_PARAM_ERROR_ROUTES.get(route_type, route_type),
-        param=mistyped.param,
+        param=_param_path(mistyped.path),
         expected=mistyped.expected,
         received=mistyped.received,
     )

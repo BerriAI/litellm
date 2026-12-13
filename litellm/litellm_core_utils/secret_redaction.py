@@ -11,7 +11,7 @@ import sys
 from functools import lru_cache
 from typing import Final
 
-from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH
+from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH, ROUTER_OUTCOME_LEAD
 from litellm.rust_bridge import _rust, diagnostics
 
 REDACTED: Final = "REDACTED"
@@ -187,9 +187,13 @@ _INTERNAL_DETAIL_RE: Final = re.compile(
 _TRACEBACK_MARKER: Final = "Traceback (most recent call last):"
 
 
+def _without_traceback(segment: str) -> str:
+    marker_index: Final = segment.find(_TRACEBACK_MARKER)
+    return segment[:marker_index].rstrip() if marker_index != -1 else segment
+
+
 def strip_embedded_traceback(value: str) -> str:
-    marker_index: Final = value.find(_TRACEBACK_MARKER)
-    return value[:marker_index].rstrip() if marker_index != -1 else value
+    return ROUTER_OUTCOME_LEAD.join(map(_without_traceback, value.split(ROUTER_OUTCOME_LEAD)))
 
 
 def _python_redact_internal_details(value: str) -> str:
