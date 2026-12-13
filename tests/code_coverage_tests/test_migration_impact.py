@@ -1321,7 +1321,7 @@ def test_a_quoted_index_name_keeps_its_case_in_the_history() -> None:
 )
 def test_an_unnamed_constraint_added_to_a_known_table_is_not_informational(constraint: str) -> None:
     rated = _classify(f'ALTER TABLE "LiteLLM_VerificationToken" ADD {constraint}', schema=_base_schema())
-    assert rated.severity != impact.INFO, rated
+    assert rated.severity == impact.WRITE_REJECT, rated
 
 
 def test_a_bare_index_name_is_folded_the_same_way_when_created_and_dropped() -> None:

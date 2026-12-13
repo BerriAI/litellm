@@ -185,7 +185,10 @@ _SET_NOT_NULL: Final = re.compile(r"\bSET\s+NOT\s+NULL\b", re.IGNORECASE)
 _NOT_NULL: Final = re.compile(r"(?<!DROP )(?<!IS )\bNOT\s+NULL\b", re.IGNORECASE)
 _DEFAULT: Final = re.compile(r"\bDEFAULT\b", re.IGNORECASE)
 _CONCURRENTLY: Final = re.compile(r"\bCONCURRENTLY\b", re.IGNORECASE)
-_ADD_CONSTRAINT: Final = re.compile(r"\bADD\s+CONSTRAINT\b", re.IGNORECASE)
+# A constraint can be added without a name: `ADD UNIQUE (...)`, `ADD CHECK (...)`.
+_ADD_CONSTRAINT: Final = re.compile(
+    r"\bADD\s+(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|FOREIGN\s+KEY|CHECK|EXCLUDE)\b", re.IGNORECASE
+)
 _NOT_VALID: Final = re.compile(r"\bNOT\s+VALID\b", re.IGNORECASE)
 _UNIQUE_INDEX: Final = re.compile(r"\bCREATE\s+UNIQUE\s+INDEX\b", re.IGNORECASE)
 
@@ -991,7 +994,7 @@ _ALTER_TABLE_HEAD: Final = re.compile(
 _INNER_PARENS: Final = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
 # The ALTER TABLE clauses the rules above rate; any other clause is one nobody has looked at.
 _RATED_CLAUSE: Final = re.compile(
-    r"""\s*(?:ADD\s+(?!(?:GENERATED|PRIMARY|UNIQUE|FOREIGN|CHECK|EXCLUDE)\b)
+    r"""\s*(?:ADD\b(?!\s+GENERATED\b)
     |DROP\s+(?!CONSTRAINT\b|EXPRESSION\b|IDENTITY\b)
     |RENAME\b
     |ALTER\s+(?:COLUMN\s+)?\S+\s+(?:SET\s+DEFAULT|DROP\s+DEFAULT|SET\s+NOT\s+NULL|DROP\s+NOT\s+NULL|TYPE|SET\s+DATA\s+TYPE)\b)""",
