@@ -6,7 +6,7 @@ Helper util for handling databricks-specific cost calculation
 from types import MappingProxyType
 from typing import Final
 
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.types.utils import Usage
 
 _LEGACY_ENDPOINT_NAMES: Final = MappingProxyType(
