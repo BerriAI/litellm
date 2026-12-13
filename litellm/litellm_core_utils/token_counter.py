@@ -443,11 +443,11 @@ _PATCH_IMAGE_MULTIPLIERS: Final = MappingProxyType(
         "gpt-4.1-mini": 1.62,
     }
 )
-_GRID_IMAGE_TOKEN_COSTS: Final = MappingProxyType(
+_GRID_IMAGE_TOKEN_COSTS: Final = MappingProxyType({"jina-clip-v2": (512, 4000)})
+_BOUNDED_PATCH_IMAGE_TOKENS: Final = MappingProxyType(
     {
-        "jina-clip-v2": (512, 4000),
-        "jina-embeddings-v5-omni-small": (32, 1),
-        "jina-embeddings-v5-omni-nano": (32, 1),
+        "jina-embeddings-v5-omni-small": (256, 1280),
+        "jina-embeddings-v5-omni-nano": (256, 1280),
     }
 )
 
@@ -576,7 +576,12 @@ def _image_model_family(model: str) -> str | None:
         return _anthropic_image_family(model)
     family: Final = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", provider_model)
     canonical: Final = litellm.azure_llms.get(f"azure/{family}", family) if model.startswith("azure/") else family
-    known_families: Final = (_TILE_IMAGE_TOKEN_COSTS, _PATCH_IMAGE_MULTIPLIERS, _GRID_IMAGE_TOKEN_COSTS)
+    known_families: Final = (
+        _TILE_IMAGE_TOKEN_COSTS,
+        _PATCH_IMAGE_MULTIPLIERS,
+        _GRID_IMAGE_TOKEN_COSTS,
+        _BOUNDED_PATCH_IMAGE_TOKENS,
+    )
     return canonical if any(canonical in families for families in known_families) else _anthropic_image_family(model)
 
 
@@ -588,12 +593,28 @@ def _grid_image_tokens(grid: tuple[int, int], dimensions: tuple[int, int] | None
     return math.ceil(width / cell_edge) * math.ceil(height / cell_edge) * cell_tokens
 
 
+def _bounded_patch_image_tokens(bounds: tuple[int, int], dimensions: tuple[int, int] | None) -> int:
+    min_patches, max_patches = bounds
+    if dimensions is None:
+        return max_patches
+    width, height = dimensions
+    patches: Final = max(1, round(width / 32)) * max(1, round(height / 32))
+    if min_patches <= patches <= max_patches:
+        return patches
+    target_patches, align = (max_patches, math.floor) if patches > max_patches else (min_patches, math.ceil)
+    scale: Final = math.sqrt(target_patches * 32**2 / (width * height))
+    return max(1, align(width * scale / 32)) * max(1, align(height * scale / 32))
+
+
 def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str, data: str) -> int:
     if family is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
     grid: Final = _GRID_IMAGE_TOKEN_COSTS.get(family)
     if grid is not None:
         return _grid_image_tokens(grid, dimensions, data)
+    patch_bounds: Final = _BOUNDED_PATCH_IMAGE_TOKENS.get(family)
+    if patch_bounds is not None:
+        return _bounded_patch_image_tokens(patch_bounds, dimensions)
     anthropic_limits: Final = _ANTHROPIC_IMAGE_LIMITS.get(family)
     if anthropic_limits is not None:
         return _anthropic_image_tokens(dimensions, anthropic_limits)

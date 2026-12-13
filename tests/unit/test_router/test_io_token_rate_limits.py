@@ -2043,6 +2043,12 @@ async def test_an_embedding_of_token_ids_counts_each_id_toward_itpm(token_ids: l
     assert refusal.endswith("ITPM limit=350, current usage=400")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["input", "prompt"])
+async def test_each_text_in_a_batch_counts_toward_itpm_as_the_provider_receives_it_alone(field: str) -> None:
+    await _itpm_350_refusal(_memory_usage(), {field: ["a"] * 400}, opens_responses_socket=False)
+
+
 def _media_embedding_model(provider: str, name_part: str = "") -> str:
     return next(
         model if model.startswith(f"{provider}/") else f"{provider}/{model}"
@@ -2133,6 +2139,42 @@ async def test_an_image_a_jina_model_bills_by_its_pixels_is_refused_past_itpm_ho
         await async_io_token_pre_call_check(_memory_usage(), deployment)
 
 
+def _jina_omni_deployment(itpm: int) -> dict[str, object]:
+    return {
+        "litellm_params": {"model": _media_embedding_model("jina_ai", "omni"), "itpm": itpm},
+        "model_info": {"id": f"jina-omni-itpm-{uuid4().hex}"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image",
+    [_png_data_uri(4000, 3000), "data:image/bmp;base64," + base64.b64encode(random.Random(0).randbytes(60_000)).decode()],
+    ids=["huge_png", "bmp_of_unknown_size"],
+)
+async def test_a_jina_omni_image_of_any_size_is_admitted_under_the_most_image_tokens_jina_bills(image: str) -> None:
+    metadata: Final[dict[str, object]] = {}
+    set_io_token_rate_limit_request_kwargs(
+        {"input": [image], "metadata": metadata}, opens_responses_socket=False, metadata_channel="metadata"
+    )
+
+    await async_io_token_pre_call_check(_memory_usage(), _jina_omni_deployment(2_000))
+
+    # Jina billed v5-omni-nano 1,230 image tokens for 2048x1536 and 4000x3000 alike (live API, 2026-12-12)
+    assert metadata[ITPM_RESERVED_KEY] in range(1_000, 2_000)
+
+
+@pytest.mark.asyncio
+async def test_a_tiny_jina_omni_image_counts_the_fewest_image_tokens_jina_bills_toward_itpm() -> None:
+    set_io_token_rate_limit_request_kwargs(
+        {"input": [_png_data_uri(100, 100)], "metadata": {}}, opens_responses_socket=False, metadata_channel="metadata"
+    )
+
+    # Jina billed v5-omni-nano 256 image tokens for a 100x100 image (live API, 2026-12-12)
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=200"):
+        await async_io_token_pre_call_check(_memory_usage(), _jina_omni_deployment(200))
+
+
 @pytest.mark.asyncio
 async def test_a_jina_image_whose_size_its_header_does_not_give_counts_as_its_text_toward_itpm() -> None:
     bmp: Final = "data:image/bmp;base64," + base64.b64encode(random.Random(0).randbytes(60_000)).decode()
@@ -2153,7 +2195,7 @@ def _router_with_itpm_100() -> Router:
         model_list=[
             {
                 "model_name": "limited",
-                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "sk-test", "itpm": 100},
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": 100},
                 "model_info": {"id": f"itpm-100-{uuid4().hex}"},
             }
         ],

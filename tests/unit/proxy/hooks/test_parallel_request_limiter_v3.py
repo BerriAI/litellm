@@ -1622,7 +1622,7 @@ async def test_an_image_a_jina_model_bills_by_its_pixels_is_refused_past_the_key
 
     with pytest.raises(HTTPException) as exc_info:
         await handler.async_pre_call_hook(
-            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-jina-image"), tpm_limit=1_000),
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("jina-image-key"), tpm_limit=1_000),
             cache=cache,
             data={"model": "jina-image", "input": [_png_data_uri(2048, 1536)]},
             call_type="aembedding",

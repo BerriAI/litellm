@@ -34,7 +34,7 @@ from litellm._logging import verbose_router_logger
 from litellm._uuid import uuid
 from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
 from litellm.litellm_core_utils.attempt_settlement import current_attempt_id, release_in_background, released
-from litellm.litellm_core_utils.core_helpers import coerce_token_limit
+from litellm.litellm_core_utils.core_helpers import as_object_list, coerce_token_limit
 from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_ATTEMPT_KEY,
@@ -221,9 +221,13 @@ def _estimate_input_tokens(
             partial(deployment_backend_models, (deployment,)),
             input_type=embedding_input_type(request_kwargs),
         )
-        return max(
-            0, int(token_counter(model=model, messages=request_kwargs.get("messages"), text=text)) + media_tokens
+        texts: Final = as_object_list(text)
+        text_tokens: Final = (
+            int(token_counter(model=model, messages=request_kwargs.get("messages"), text=text))
+            if texts is None
+            else sum(int(token_counter(model=model, text=item)) for item in texts if isinstance(item, str))
         )
+        return max(0, text_tokens + media_tokens)
     return 0
 
 
