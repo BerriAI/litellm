@@ -503,7 +503,7 @@ async def test_scan_lets_other_tasks_run_between_batches_and_sees_their_completi
 
 
 @pytest.mark.asyncio
-async def test_a_failed_request_registered_without_a_call_id_never_alerts_as_hanging(alerting_proxy):
+async def test_a_failed_request_registered_without_a_call_id_never_alerts_as_hanging(alerting_proxy: AlertingProxy):
     registered_at: Final = datetime.now().timestamp()
     alerting_proxy.clock.now = registered_at
     request_data: Final[dict[str, object]] = {"model": "realtime-badkey"}
@@ -523,7 +523,10 @@ async def test_a_failed_request_registered_without_a_call_id_never_alerts_as_han
 
 
 @pytest.mark.asyncio
-async def test_a_pass_through_call_refused_for_an_unknown_guardrail_never_alerts_as_hanging(alerting_proxy):
+@pytest.mark.parametrize("body_call_id", [{}, {"litellm_call_id": "caller-chosen-id"}], ids=["no_body_id", "body_id"])
+async def test_a_pass_through_call_refused_for_an_unknown_guardrail_never_alerts_as_hanging(
+    alerting_proxy: AlertingProxy, body_call_id: dict[str, str]
+):
     registered_at: Final = datetime.now().timestamp()
     alerting_proxy.clock.now = registered_at
     request: Final = MagicMock(spec=Request)
@@ -540,7 +543,7 @@ async def test_a_pass_through_call_refused_for_an_unknown_guardrail_never_alerts
             target="http://test.com",
             custom_headers={},
             user_api_key_dict=UserAPIKeyAuth(),
-            custom_body={"model": "pass-through-refused", "guardrails": ["not-registered"]},
+            custom_body={"model": "pass-through-refused", "guardrails": ["not-registered"], **body_call_id},
         )
     for elapsed in (300, 450):
         alerting_proxy.clock.now = registered_at + elapsed

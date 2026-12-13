@@ -669,8 +669,6 @@ def failed_spend_row(
 
 @pytest.fixture
 def failure_spend_rows(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[], tuple[tuple[str, str], ...]]]:
-    """Log failures through the real failure hook and spend logger, stubbing only the database write,
-    and return a reader for the (request_id, call_type) of every spend row written."""
     import litellm
     from litellm.proxy import proxy_server
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache

@@ -531,6 +531,7 @@ async def test_pass_through_request_preserves_proxy_exception_status():
 
     with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.update_request_status = AsyncMock()
         mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=original)
 
         mock_request = MagicMock(spec=Request)
@@ -2057,6 +2058,7 @@ async def test_pass_through_request_strips_client_guardrail_information(allow_cl
     with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
         mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=RuntimeError("stop before upstream"))
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.update_request_status = AsyncMock()
         with pytest.raises(ProxyException):
             await pass_through_request(
                 request=mock_request,
@@ -2096,13 +2098,14 @@ async def test_pass_through_request_refused_before_its_upstream_logs_under_the_c
     with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
         mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=RuntimeError("refused by a pre-call hook"))
         mock_proxy_logging.post_call_failure_hook = AsyncMock(wraps=failure_hook)
+        mock_proxy_logging.update_request_status = AsyncMock()
         with pytest.raises(ProxyException) as refused:
             await pass_through_request(
                 request=mock_request,
                 target=target,
                 custom_headers={},
                 user_api_key_dict=UserAPIKeyAuth(),
-                custom_body={"model": "gpt-5.4-mini"},
+                custom_body={"model": "gpt-5.4-mini", "litellm_call_id": "caller-chosen-id"},
             )
 
     logged: Final = mock_proxy_logging.post_call_failure_hook.await_args.kwargs["request_data"]
@@ -2147,6 +2150,7 @@ async def test_pass_through_request_keeps_usd_prices_without_an_explicit_pricing
     with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
         mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=RuntimeError("stop before upstream"))
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.update_request_status = AsyncMock()
         with pytest.raises(ProxyException):
             await pass_through_request(
                 request=mock_request,
@@ -5157,6 +5161,7 @@ async def _drive_pass_through_block(raised_exception):
     proxy_logging = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=raised_exception)
     proxy_logging.post_call_failure_hook = AsyncMock()
+    proxy_logging.update_request_status = AsyncMock()
     proxy_logging.get_proxy_hook = MagicMock(return_value=None)
 
     logger = MagicMock()
@@ -6481,6 +6486,7 @@ async def test_pass_through_request_internal_failure_still_raises_proxy_exceptio
     with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
         mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=RuntimeError("auth backend unavailable"))
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.update_request_status = AsyncMock()
 
         mock_request = MagicMock(spec=Request)
         mock_request.method = "GET"
@@ -12833,6 +12839,7 @@ async def test_pass_through_request_keeps_a_guardrails_retry_after_under_the_pro
     with patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging:
         mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_BUSY_GUARDRAIL)
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
+        mock_proxy_logging.update_request_status = AsyncMock()
         with pytest.raises(ProxyException) as raised:
             await pass_through_request(
                 request=mock_request,

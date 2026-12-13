@@ -77,6 +77,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
+from litellm.integrations.SlackAlerting.hanging_request_check import MISSING_CALL_ID
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -242,6 +243,7 @@ from .upstream_usage_headers import (
 
 if TYPE_CHECKING:
     from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import ProxyLogging
 
 router: Final = APIRouter()
 
@@ -1092,6 +1094,19 @@ def _passthrough_google_model(url_route: str, google_provider: str | None) -> st
             return _without_operation_poll_suffix(VertexPassthroughLoggingHandler.model_from_url_route(url_route))
         case _:
             return None
+
+
+async def _mark_refused_registration_failed(
+    proxy_logging: "ProxyLogging",
+    parsed_body: Mapping[str, object] | None,
+    upstream_kwargs_built: bool,
+    logging_obj: LiteLLMLoggingObj | None,
+) -> None:
+    if upstream_kwargs_built or logging_obj is None:
+        return
+    await proxy_logging.update_request_status(
+        litellm_call_id=(parsed_body or {}).get("litellm_call_id", MISSING_CALL_ID), status="fail"
+    )
 
 
 def _build_passthrough_failure_request_payload(
@@ -2647,9 +2662,12 @@ async def pass_through_request(
         # Monitoring: Trigger post_call_failure_hook
         # for pass through endpoint failure
         #########################################################
+        await _mark_refused_registration_failed(
+            proxy_logging_obj, _RELAY_METADATA.validate_python(_parsed_body), kwargs is not None, logging_obj
+        )
         request_payload: Final = _build_passthrough_failure_request_payload(
             parsed_body=_parsed_body,
-            kwargs=kwargs or (None if logging_obj is not None else {"litellm_call_id": litellm_call_id}),
+            kwargs=kwargs or {"litellm_call_id": litellm_call_id},
             logging_obj=logging_obj,
             custom_llm_provider=custom_llm_provider,
             url=url,
