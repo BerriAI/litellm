@@ -82,7 +82,7 @@ from litellm.litellm_core_utils.socket_logging import (
     track_socket_logging,
 )
 from litellm.litellm_core_utils.thread_pool_executor import executor
-from litellm.litellm_core_utils.token_counter import offload_token_count
+from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
@@ -113,7 +113,11 @@ from litellm.types.responses.streaming_websocket import (
     ResponsesWsTurnTokenReserver,
 )
 from litellm.types.utils import CallTypes, ModelResponse
-from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
+from litellm.utils import (
+    async_post_call_success_deployment_hook,
+    get_base_model_from_metadata,
+    responses_input_without_foreign_thought_signatures,
+)
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler
@@ -1205,7 +1209,7 @@ class BaseResponsesAPIStreamingIterator:
         ):
             return
         estimate: Final = _estimate_usage_safely(
-            self.model or "",
+            usage_tokenizer_model(self.model or "", get_base_model_from_metadata(self.logging_obj.model_call_details)),
             self.request_data.get("input"),
             self.request_data,
             self._generated_content + self._generated_tool_arguments,

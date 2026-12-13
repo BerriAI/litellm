@@ -17059,7 +17059,6 @@ async def test_a_redacted_video_poll_still_tells_the_spend_callbacks_the_video_f
     await logging_obj.async_success_handler(result=VideoObject(id="video_abc", object="video", status="completed"))
 
     ((kwargs, response_obj),) = recorder.events
-    assert not isinstance(response_obj, VideoObject)
     assert job_to_charge_once(kwargs, response_obj, 0.42) == ChargeOnceJob(kind="video", job_id="video_abc")
 
 
@@ -17224,7 +17223,6 @@ async def test_a_redacted_batch_retrieve_still_tells_the_spend_callbacks_whether
     )
 
     ((kwargs, response_obj),) = recorder.events
-    assert not isinstance(response_obj, LiteLLMBatch)
     assert defers_batch_cost(kwargs, response_obj) is deferred
     assert (
         job_to_charge_once(kwargs, response_obj, 0.42) == ChargeOnceJob(kind="batch", job_id="batch_abc")

@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, Optional, Union
+from typing import Final, Optional, Protocol, Union, runtime_checkable
 from unittest.mock import patch
 
 import httpx
@@ -45,10 +45,13 @@ from litellm.litellm_core_utils.redact_messages import (
     redacted_standard_logging_payload,
     should_redact_message_logging,
 )
+from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRPageDimensions, OCRResponse, OCRUsageInfo
+from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.proxy.spend_tracking.compression_savings import extract_compression_saved_tokens
 from litellm.responses.main import mock_responses_api_response
+from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.decisions import (
     ChoiceAnswer,
     DecisionsResponse,
@@ -58,6 +61,7 @@ from litellm.types.decisions import (
     OpenAIDecisionUsage,
 )
 from litellm.types.extraction import ExtractionAnswer, ExtractionResponse, ExtractionUsage
+from litellm.types.interactions.generated import InteractionsAPIResponse
 from litellm.types.llms.openai import HttpxBinaryResponseContent, OpenAIFileObject, OutputTextDeltaEvent
 from litellm.types.rerank import RerankResponse
 from litellm.types.responses.main import build_web_search_call
@@ -66,13 +70,16 @@ from litellm.types.utils import (
     ChatCompletionAudioResponse,
     ImageResponse,
     LiteLLMBatch,
+    LiteLLMRealtimeStreamLoggingObject,
     ModelResponse,
     ModelResponseStream,
     ResponsesAPIResponse,
     StandardLoggingPayload,
     TextCompletionResponse,
     TranscriptionResponse,
+    Usage,
 )
+from litellm.types.videos.main import VideoObject
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 SECRET: Final = "private-redaction-canary"
@@ -2329,19 +2336,6 @@ _LOGGED_AT: Final = datetime(2026, 1, 1)
             "call_mcp_tool", CallToolResult(content=[TextContent(type="text", text=SECRET)]), False, id="mcp_tool"
         ),
         pytest.param(
-            "aimage_generation", ImageResponse(data=[{"url": SECRET, "revised_prompt": SECRET}]), False, id="image"
-        ),
-        pytest.param("atranscription", TranscriptionResponse(text=SECRET), False, id="transcription"),
-        pytest.param(
-            "aspeech", HttpxBinaryResponseContent(httpx.Response(200, content=SECRET.encode())), False, id="speech"
-        ),
-        pytest.param(
-            "arerank",
-            RerankResponse(id="rerank", results=[{"index": 0, "relevance_score": 0.9, "document": {"text": SECRET}}]),
-            False,
-            id="rerank",
-        ),
-        pytest.param(
             "pass_through_endpoint", {"content": [{"type": "text", "text": SECRET}]}, False, id="passthrough_body"
         ),
         pytest.param(
@@ -2352,20 +2346,6 @@ _LOGGED_AT: Final = datetime(2026, 1, 1)
             {"type": "message", "role": "assistant", "content": [{"type": "text", "text": SECRET}]},
             False,
             id="anthropic_messages",
-        ),
-        pytest.param(
-            "acreate_batch",
-            LiteLLMBatch(
-                id="batch",
-                completion_window="24h",
-                created_at=1,
-                endpoint="/v1/chat/completions",
-                input_file_id=SECRET,
-                object="batch",
-                status="completed",
-            ),
-            False,
-            id="batch",
         ),
         pytest.param(
             "acreate_file",
@@ -2392,7 +2372,7 @@ _LOGGED_AT: Final = datetime(2026, 1, 1)
         pytest.param("acompletion", {"delta": SECRET}, True, id="stream_chunk_dict"),
     ],
 )
-async def test_an_opted_out_callback_gets_any_result_type_redacted_and_the_next_callback_gets_it_as_served(
+async def test_an_opted_out_callback_gets_a_result_without_usage_fully_redacted_and_the_next_gets_it_as_served(
     call_type: str, served: object, stream: bool
 ) -> None:
     opted_out: Final = _HookAndSuccessRecorder(message_logging=False)
@@ -2419,6 +2399,317 @@ async def test_an_opted_out_callback_gets_any_result_type_redacted_and_the_next_
 
     assert opted_out.results == (("hook", {"text": REDACTED_BY_LITELLM}), ("delivered", {"text": REDACTED_BY_LITELLM}))
     assert next_logger.results == (("hook", served), ("delivered", served))
+
+
+@runtime_checkable
+class _HasHiddenParams(Protocol):
+    hidden_params: dict[str, object]
+
+
+class _SuccessRecorder(CustomLogger):
+    def __init__(self, **kwargs: bool) -> None:
+        super().__init__(**kwargs)
+        self.delivered: tuple[object, ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.delivered = (*self.delivered, response_obj)
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.delivered = (*self.delivered, response_obj)
+
+
+async def _deliver_success(call_type: str, served: object, loggers: list[CustomLogger], *, sync: bool) -> None:
+    logging_obj: Final = Logging(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": SECRET}],
+        stream=False,
+        call_type=call_type,
+        start_time=_LOGGED_AT,
+        litellm_call_id=call_type,
+        function_id=call_type,
+        dynamic_success_callbacks=loggers if sync else None,
+        dynamic_async_success_callbacks=None if sync else loggers,
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        user=None,
+        optional_params={},
+        litellm_params={"litellm_call_id": call_type, "metadata": {}},
+        custom_llm_provider="openai",
+    )
+    if sync:
+        logging_obj.success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+        return
+    await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
+
+
+def _rendered(result: object) -> str:
+    if isinstance(result, HttpxBinaryResponseContent):
+        return result.response.content.decode()
+    return repr(result)
+
+
+def _image_result() -> ImageResponse:
+    return ImageResponse(
+        created=1,
+        data=[{"b64_json": SECRET, "revised_prompt": SECRET}, {"url": f"https://images.example/{SECRET}"}],
+        usage={
+            "input_tokens": 14,
+            "output_tokens": 824,
+            "total_tokens": 838,
+            "input_tokens_details": {"text_tokens": 14, "image_tokens": 0},
+        },
+        hidden_params={"response_cost": 0.02479},
+        size="1024x1024",
+        quality="low",
+    )
+
+
+def _image_metadata(result: object) -> object:
+    assert isinstance(result, ImageResponse)
+    return (result.created, result.usage, len(result.data or ()), result.size, result.quality, result.hidden_params)
+
+
+def _transcription_result() -> TranscriptionResponse:
+    served: Final = TranscriptionResponse(
+        text=SECRET,
+        task="transcribe",
+        language="english",
+        duration=3.2,
+        segments=[{"id": 0, "text": SECRET}],
+        words=[{"word": SECRET}],
+        usage={
+            "type": "tokens",
+            "input_tokens": 50,
+            "output_tokens": 9,
+            "total_tokens": 59,
+            "input_token_details": {"text_tokens": 0, "audio_tokens": 50},
+        },
+    )
+    served.hidden_params = {"response_cost": 0.0012}
+    return served
+
+
+def _transcription_metadata(result: object) -> object:
+    assert isinstance(result, TranscriptionResponse)
+    return (result.model_dump(include={"usage", "task", "language", "duration"}), result.hidden_params)
+
+
+def _rerank_result() -> RerankResponse:
+    served: Final = RerankResponse(
+        id="rerank",
+        results=[
+            {"index": 1, "relevance_score": 0.9, "document": {"text": SECRET}},
+            {"index": 0, "relevance_score": 0.1},
+        ],
+        meta={"billed_units": {"search_units": 1}},
+        usage={"search_units": 1},
+    )
+    served.hidden_params = {"response_cost": 0.002}
+    return served
+
+
+def _rerank_metadata(result: object) -> object:
+    assert isinstance(result, RerankResponse)
+    scores: Final = tuple(
+        (item["index"], item["relevance_score"], "document" in item) for item in result.results or ()
+    )
+    return (result.id, result.meta, result.provider_usage, scores, result.hidden_params)
+
+
+def _speech_result() -> HttpxBinaryResponseContent[httpx.Response]:
+    served: Final = HttpxBinaryResponseContent(
+        httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=SECRET.encode()),
+        usage=Usage(prompt_tokens=12, completion_tokens=0, total_tokens=12),
+    )
+    served.hidden_params = {"response_cost": 0.0003}
+    return served
+
+
+def _speech_metadata(result: object) -> object:
+    assert isinstance(result, HttpxBinaryResponseContent)
+    return (result.usage, result.content_type, result.hidden_params)
+
+
+def _ocr_result() -> OCRResponse:
+    served: Final = OCRResponse(
+        pages=[OCRPage(index=0, markdown=SECRET, dimensions=OCRPageDimensions(dpi=72, height=10, width=10))],
+        model="mistral-ocr-latest",
+        usage_info=OCRUsageInfo(pages_processed=1, doc_size_bytes=10),
+        document_annotation=SECRET,
+    )
+    served.hidden_params = {"response_cost": 0.001}
+    return served
+
+
+def _ocr_metadata(result: object) -> object:
+    assert isinstance(result, OCRResponse)
+    pages: Final = tuple((page.index, page.dimensions) for page in result.pages)
+    return (result.model, result.usage_info, pages, result.hidden_params)
+
+
+def _search_result() -> SearchResponse:
+    served: Final = SearchResponse(
+        results=[SearchResult(title=SECRET, url=f"https://search.example/{SECRET}", snippet=SECRET)]
+    )
+    served.hidden_params = {"response_cost": 0.005}
+    return served
+
+
+def _search_metadata(result: object) -> object:
+    assert isinstance(result, SearchResponse)
+    return (len(result.results), result.object, result.hidden_params)
+
+
+def _realtime_result() -> LiteLLMRealtimeStreamLoggingObject:
+    served: Final = LiteLLMRealtimeStreamLoggingObject(
+        results=[{"type": "response.done", "response": {"output": [{"text": SECRET}]}}],
+        usage=Usage(prompt_tokens=3, completion_tokens=4, total_tokens=7),
+        id="realtime-session",
+    )
+    served.hidden_params = {"response_cost": 0.004}
+    return served
+
+
+def _realtime_metadata(result: object) -> object:
+    assert isinstance(result, LiteLLMRealtimeStreamLoggingObject)
+    return (result.usage, result.id, result.service_tier, result.hidden_params)
+
+
+def _interaction_result() -> InteractionsAPIResponse:
+    served: Final = InteractionsAPIResponse.model_validate(
+        {
+            "id": "interaction",
+            "model": "gemini-3.5-flash",
+            "status": "completed",
+            "outputs": [{"type": "text", "text": SECRET}],
+            "usage": {"total_input_tokens": 3, "total_output_tokens": 4},
+        }
+    )
+    served.hidden_params = {"response_cost": 0.006}
+    return served
+
+
+def _interaction_metadata(result: object) -> object:
+    assert isinstance(result, InteractionsAPIResponse)
+    return (result.model_dump(include={"id", "model", "status", "usage"}), result.hidden_params)
+
+
+def _agent_message_result() -> LiteLLMSendMessageResponse:
+    served: Final = LiteLLMSendMessageResponse(
+        id="agent-message", result={"parts": [{"kind": "text", "text": SECRET}]}, usage={"total_tokens": 7}
+    )
+    served.hidden_params = {"response_cost": 0.007}
+    return served
+
+
+def _agent_message_metadata(result: object) -> object:
+    assert isinstance(result, LiteLLMSendMessageResponse)
+    return (result.id, result.usage, result.hidden_params)
+
+
+def _batch_result() -> LiteLLMBatch:
+    served: Final = LiteLLMBatch(
+        id="batch",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-input",
+        object="batch",
+        status="completed",
+        metadata={"note": SECRET},
+        usage={"input_tokens": 5, "output_tokens": 6, "total_tokens": 11},
+    )
+    served.hidden_params = {"response_cost": 0.01}
+    return served
+
+
+def _batch_metadata(result: object) -> object:
+    assert isinstance(result, LiteLLMBatch)
+    return (result.model_dump(exclude={"metadata", "errors"}), result.hidden_params)
+
+
+_TYPED_RESULTS: Final = (
+    pytest.param("image_generation", _image_result, _image_metadata, id="image"),
+    pytest.param("transcription", _transcription_result, _transcription_metadata, id="transcription"),
+    pytest.param("rerank", _rerank_result, _rerank_metadata, id="rerank"),
+    pytest.param("speech", _speech_result, _speech_metadata, id="speech"),
+    pytest.param("ocr", _ocr_result, _ocr_metadata, id="ocr"),
+    pytest.param("search", _search_result, _search_metadata, id="search"),
+    pytest.param("_arealtime", _realtime_result, _realtime_metadata, id="realtime"),
+    pytest.param("create_interaction", _interaction_result, _interaction_metadata, id="interaction"),
+    pytest.param("send_message", _agent_message_result, _agent_message_metadata, id="agent_message"),
+    pytest.param("create_batch", _batch_result, _batch_metadata, id="batch"),
+)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served", "metadata"), _TYPED_RESULTS)
+async def test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_kept_and_the_next_gets_it_as_served(
+    call_type: str, build_served: Callable[[], object], metadata: Callable[[object], object], sync: bool
+) -> None:
+    opted_out: Final = _SuccessRecorder(message_logging=False)
+    next_logger: Final = _SuccessRecorder()
+
+    await _deliver_success(call_type, build_served(), [opted_out, next_logger], sync=sync)
+
+    (redacted,) = opted_out.delivered
+    (as_served,) = next_logger.delivered
+    assert type(redacted) is type(as_served)
+    assert metadata(redacted) == metadata(as_served)
+    assert SECRET in _rendered(as_served)
+    assert SECRET not in _rendered(redacted)
+    assert isinstance(redacted, _HasHiddenParams)
+    assert isinstance(as_served, _HasHiddenParams)
+    redacted.hidden_params["set_by_the_opted_out_logger"] = True
+    assert "set_by_the_opted_out_logger" not in as_served.hidden_params
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served", "metadata"), _TYPED_RESULTS)
+async def test_turning_off_message_logging_keeps_the_result_type_usage_and_cost_and_removes_its_content(
+    call_type: str,
+    build_served: Callable[[], object],
+    metadata: Callable[[object], object],
+    sync: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged_in_full: Final = _SuccessRecorder()
+    await _deliver_success(call_type, build_served(), [logged_in_full], sync=sync)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logged_redacted: Final = _SuccessRecorder()
+
+    await _deliver_success(call_type, build_served(), [logged_redacted], sync=sync)
+
+    (as_served,) = logged_in_full.delivered
+    (redacted,) = logged_redacted.delivered
+    assert type(redacted) is type(as_served)
+    assert metadata(redacted) == metadata(as_served)
+    assert SECRET not in _rendered(redacted)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+async def test_an_opted_out_callback_gets_its_own_copy_of_a_video_job_with_its_usage(sync: bool) -> None:
+    opted_out: Final = _SuccessRecorder(message_logging=False)
+    next_logger: Final = _SuccessRecorder()
+    served: Final = VideoObject(id="video", object="video", status="completed", seconds="4", usage={"seconds": 4})
+
+    await _deliver_success("video_generation", served, [opted_out, next_logger], sync=sync)
+
+    (redacted,) = opted_out.delivered
+    assert redacted == served
+    assert redacted is not served
+    assert next_logger.delivered == (served,)
 
 
 class _OptedOutShadowEvalRecorder(ShadowEvalLogger):

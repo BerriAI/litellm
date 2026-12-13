@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.core_helpers import (
     has_attributes,
 )
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
+from litellm.litellm_core_utils.typed_result_redaction import redacted_typed_result
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.llms.vertex_ai.common_utils import redact_vertex_ai_metadata_from_logged_object
 from litellm.responses.utils import responses_api_response_typed_where_valid
@@ -1180,7 +1181,7 @@ def perform_redaction(
             return {"text": REDACTED_BY_LITELLM}
 
         if not _is_redactable_response(result):
-            return {"text": REDACTED_BY_LITELLM}
+            return redacted_typed_result(result)
 
         _result: Final = copy.deepcopy(result)
         if isinstance(_result, (litellm.ModelResponse, litellm.TextCompletionResponse)):
