@@ -1643,13 +1643,16 @@ class ProxyExtrasDBManager:
             """SELECT FROM {} WHERE migration_name = %s AND finished_at IS NOT NULL
                AND rolled_back_at IS NULL LIMIT 1"""
         ).format(sql.Identifier(schema, "_prisma_migrations"))
-        try:
-            recorded = connection.execute(applied, (migration,)).fetchone() is not None
-        except psycopg.errors.UndefinedTable:
-            recorded = False
-        except psycopg.errors.InsufficientPrivilege:
-            recorded = True
-        rows: Final = connection.execute(catalog, (*tables, recorded, schema, schema)).fetchall()
+
+        def migration_recorded() -> bool:
+            try:
+                return connection.execute(applied, (migration,)).fetchone() is not None
+            except psycopg.errors.UndefinedTable:
+                return False
+            except psycopg.errors.InsufficientPrivilege:
+                return True
+
+        rows: Final = connection.execute(catalog, (*tables, migration_recorded(), schema, schema)).fetchall()
         if not rows:
             return None
         missing: Final = ", ".join(str(name) for (name,) in rows)
