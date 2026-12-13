@@ -55,12 +55,11 @@ class _PROXY_CacheControlCheck(CustomLogger):
             else:  # invalid cache
                 return
 
-        except HTTPException as e:
-            raise e
+        except HTTPException:
+            raise
         except Exception as e:
-            verbose_logger.exception(
-                "litellm.proxy.hooks.cache_control_check.py::async_pre_call_hook(): Exception occured - %s", e
-            )
+            verbose_logger.exception("Cache control permission check failed")
+            raise HTTPException(status_code=500, detail="Unable to validate cache control permissions.") from e
 
 
 PROXY_CacheControlCheck: Final = _PROXY_CacheControlCheck

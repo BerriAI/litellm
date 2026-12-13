@@ -19,7 +19,7 @@ import jwt
 import pytest
 import respx
 from botocore.credentials import Credentials
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 from openai import AsyncOpenAI
 from opentelemetry.trace import INVALID_SPAN, NonRecordingSpan, SpanContext
@@ -28,7 +28,7 @@ from pydantic import ValidationError as PydanticValidationError
 from starlette.datastructures import Headers
 
 import litellm
-from litellm.caching.caching import Cache, CacheMode
+from litellm.caching.caching import Cache, CacheMode, DualCache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
@@ -10005,7 +10005,6 @@ async def test_exact_cache_resolves_authenticated_policy(
     scope: str | None,
     uses_cache: bool,
 ) -> None:
-    from litellm.caching.caching import DualCache
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
     from litellm.proxy.hooks.cache_control_check import PROXY_CacheControlCheck
     from litellm.types.semantic_cache import SemanticCacheParams
@@ -10034,6 +10033,32 @@ async def test_exact_cache_resolves_authenticated_policy(
     headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(user_api_key_dict=key, request_data=updated)
     assert headers.get("x-litellm-cache-scope") == scope
     assert cache.should_use_cache(**updated) is uses_cache
+
+
+@pytest.mark.asyncio
+async def test_cache_control_check_rejects_request_when_validation_fails() -> None:
+    from litellm.proxy.hooks.cache_control_check import PROXY_CacheControlCheck
+
+    request_data: Final = MagicMock(spec=Mapping)
+    request_data.get.side_effect = RuntimeError("internal request lookup failed")
+    key: Final = UserAPIKeyAuth(allowed_cache_controls=["no-store"])
+
+    with pytest.raises(HTTPException) as error:
+        await PROXY_CacheControlCheck().async_pre_call_hook(key, DualCache(), request_data, "completion")
+
+    assert (error.value.status_code, error.value.detail) == (500, "Unable to validate cache control permissions.")
+
+
+@pytest.mark.asyncio
+async def test_cache_control_check_keeps_forbidden_status_for_disallowed_controls() -> None:
+    from litellm.proxy.hooks.cache_control_check import PROXY_CacheControlCheck
+
+    key: Final = UserAPIKeyAuth(allowed_cache_controls=["no-store"])
+
+    with pytest.raises(HTTPException) as error:
+        await PROXY_CacheControlCheck().async_pre_call_hook(key, DualCache(), {"cache": {"ttl": 60}}, "completion")
+
+    assert error.value.status_code == 403
 
 
 @pytest.mark.asyncio
