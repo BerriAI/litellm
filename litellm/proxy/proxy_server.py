@@ -778,6 +778,7 @@ from litellm.proxy.discovery_endpoints import (
     agent_skills_discovery_router,
     ui_discovery_endpoints_router,
 )
+from litellm.proxy.factory_endpoints import router as factory_router
 from litellm.proxy.fine_tuning_endpoints.endpoints import router as fine_tuning_router
 from litellm.proxy.fine_tuning_endpoints.endpoints import set_fine_tuning_config
 from litellm.proxy.google_endpoints.endpoints import google_token_count_request
@@ -1165,7 +1166,6 @@ from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     update_spend,
 )
 from litellm.proxy.video_endpoints.endpoints import router as video_router
-from litellm.proxy.factory_endpoints import router as factory_router
 from litellm.repositories.base_repository import SupportsModelDump
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.prisma_protocols import TableActions

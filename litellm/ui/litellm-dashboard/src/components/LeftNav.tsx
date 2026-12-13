@@ -569,6 +569,12 @@ const HOME_ROUTE = "home";
 const LENS_ROUTE = "lens";
 const FACTORY_ROUTE = "factory";
 
+// Views that replace the gateway's menu with their own navigation.
+const WORKSPACE_NAVIGATION: Record<string, React.ComponentType<{ collapsed: boolean }>> = {
+  [LENS_ROUTE]: GatewayLensNavigation,
+  [FACTORY_ROUTE]: FactorySidebar,
+};
+
 export const routeOf = (item: MenuItem): string => item.route ?? item.page;
 
 const CUSTOMER_SUBPAGES = ["customers/settings", "customers/access"] as const;
@@ -652,8 +658,7 @@ const Sidebar_: React.FC<SidebarProps> = ({
           [...menuGroups, ...customerPortalGroups, controlPlaneMenuGroup],
           controlPlane ? [] : [HOME_ROUTE],
         );
-  const inLensWorkspace = currentRoute === LENS_ROUTE;
-  const inFactory = currentRoute === FACTORY_ROUTE;
+  const WorkspaceNavigation = WORKSPACE_NAVIGATION[currentRoute];
 
   const [openGroups, setOpenGroups] = useState<Set<string>>(() => groupsOpenFor(currentRoute));
 
@@ -795,13 +800,13 @@ const Sidebar_: React.FC<SidebarProps> = ({
               className="h-9 w-full max-w-none justify-start shadow-none group-data-[collapsible=icon]:size-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0 [&_[data-slot=workspace-label]]:flex-1 [&_[data-slot=workspace-label]]:text-left group-data-[collapsible=icon]:[&_[data-slot=workspace-label]]:hidden"
             />
           )}
-          {!controlPlane && !inLensWorkspace && !inFactory && <AriaSidebarLink active={currentRoute === "aria"} />}
+          {!controlPlane && !WorkspaceNavigation && <AriaSidebarLink active={currentRoute === "aria"} />}
         </SidebarGroup>
         <SidebarContent>
           <ScrollArea className="min-h-0 flex-1">
-            {inLensWorkspace && <GatewayLensNavigation collapsed={collapsed} />}
-            {!inLensWorkspace && inFactory && <FactorySidebar collapsed={collapsed} />}
-            {!inLensWorkspace && !inFactory && (
+            {WorkspaceNavigation ? (
+              <WorkspaceNavigation collapsed={collapsed} />
+            ) : (
               <nav className="flex flex-col gap-0.5 px-3 pb-3">
                 {visibleGroups.map((group, gi) => (
                   <SidebarGroup key={group.groupLabel} className="gap-0.5 px-0 py-1">

@@ -52,6 +52,33 @@ interface ViewSwitcherItem {
   onClick?: () => void;
 }
 
+function factoryItems(
+  settings: { enable_factory_ui?: boolean } | undefined,
+  active: boolean,
+  onClick: () => void,
+): ViewSwitcherItem[] {
+  if (!settings?.enable_factory_ui) return [];
+  return [
+    {
+      key: FACTORY,
+      label: (
+        <div className="flex w-full items-center justify-between gap-6 py-0.5">
+          <span className="flex flex-col">
+            <span className="font-medium">
+              {productNames.factory} <BetaBadge />
+            </span>{" "}
+            <span className="text-xs leading-snug text-muted-foreground">
+              {i18n.t("shell.viewSwitcher.factoryDescription")}
+            </span>
+          </span>
+          {active && <Check className="size-4 text-info" />}
+        </div>
+      ),
+      onClick,
+    },
+  ];
+}
+
 interface ViewSwitcherProps {
   className?: string;
   contentClassName?: string;
@@ -120,7 +147,6 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
 
   const chatEnabled = Boolean(uiSettings?.values?.enable_chat_ui);
   const chatHref = uiHref(uiSettings?.values?.enable_new_chat_ui ? CHAT_PAGE : CHAT);
-  const factoryEnabled = Boolean(uiSettings?.values?.enable_factory_ui);
   const { isProxyAdmin, opensCustomerManagement } = useGrantedApps();
 
   const normalizedPathname = (pathname ?? "").replace(/\/+$/, "");
@@ -129,7 +155,8 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
   const isLensRoute = isWorkspaceRoute(normalizedPathname, LENS);
   const isFactoryRoute = isWorkspaceRoute(normalizedPathname, FACTORY);
   const isStandaloneRoute = isChatRoute || isMoyaiRoute;
-  const isGatewayModeActive = !isStandaloneRoute && !isLensRoute && !isFactoryRoute;
+  const isSideWorkspace = [LENS, FACTORY].includes(routeSegmentForPathname(normalizedPathname));
+  const isGatewayModeActive = !isStandaloneRoute && !isSideWorkspace;
 
   const gatewayLabel = term(t("shell.viewSwitcher.aiGateway"));
   const activeLabel =
@@ -156,7 +183,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
       window.location.assign(uiHref(""));
       return;
     }
-    if (isLensRoute || isFactoryRoute) router.push(uiHref(""));
+    if (isSideWorkspace) router.push(uiHref(""));
   };
 
   const openLens = () => {
@@ -210,23 +237,6 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
     ),
     onClick: () => selectMode(CUSTOMER_PORTAL),
   };
-  const factoryItem: ViewSwitcherItem = {
-    key: FACTORY,
-    label: (
-      <div className="flex w-full items-center justify-between gap-6 py-0.5">
-        <span className="flex flex-col">
-          <span className="font-medium">
-            {productNames.factory} <BetaBadge />
-          </span>{" "}
-          <span className="text-xs leading-snug text-muted-foreground">
-            {t("shell.viewSwitcher.factoryDescription")}
-          </span>
-        </span>
-        {isFactoryRoute && <Check className="size-4 text-info" />}
-      </div>
-    ),
-    onClick: openFactory,
-  };
   const items: ViewSwitcherItem[] = [
     ...modeEntries.map((e) => ({
       key: e.key,
@@ -257,7 +267,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
       ),
       onClick: openLens,
     },
-    ...[factoryItem].filter(() => factoryEnabled),
+    ...factoryItems(uiSettings?.values, isFactoryRoute, openFactory),
   ];
 
   return (
