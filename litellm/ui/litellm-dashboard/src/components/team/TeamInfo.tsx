@@ -208,9 +208,9 @@ export type TeamAccessGroupGrants = {
   readonly serverIds: readonly string[];
 };
 
-const sameIdSelection = (a: readonly string[], b: readonly string[]): boolean => {
+const sameIdSelection = (a: readonly string[], b: readonly (string | undefined)[]): boolean => {
   const aSet = new Set(a);
-  const bSet = new Set(b);
+  const bSet = new Set(b.filter((id) => id !== undefined));
   return aSet.size === bSet.size && [...aSet].every((id) => bSet.has(id));
 };
 
@@ -1355,13 +1355,15 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       delete values.mcp_servers_and_groups;
       delete values.mcp_tool_permissions;
 
-      // Handle agent permissions
-      const { agents, accessGroups: agentAccessGroups } = values.agents_and_groups || {
-        agents: [],
-        accessGroups: [],
-      };
-      updateData.object_permission.agents = agents;
-      updateData.object_permission.agent_access_groups = agentAccessGroups;
+      // Each list replaces its grants. Compare with the form snapshot even if team data refreshed mid-edit.
+      const original = form.formState.defaultValues?.agents_and_groups;
+      const selection: TeamUpdateFormValues["agents_and_groups"] = values.agents_and_groups;
+      if (selection && !sameIdSelection(selection.agents, original?.agents ?? [])) {
+        updateData.object_permission.agents = selection.agents;
+      }
+      if (selection && !sameIdSelection(selection.accessGroups, original?.accessGroups ?? [])) {
+        updateData.object_permission.agent_access_groups = selection.accessGroups;
+      }
       delete values.agents_and_groups;
 
       // Handle vector stores permissions

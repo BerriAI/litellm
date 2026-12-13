@@ -42,10 +42,15 @@ class World:
         self.cleanup.callback(write_rows, 'DELETE FROM "LiteLLM_AgentsTable" WHERE agent_id = %s', (agent_id,))
 
     async def team(
-        self, *, agents: Sequence[str] | None = None, access_group: str | None = None, admin: str | None = None
+        self,
+        *,
+        agents: Sequence[str] | None = None,
+        access_group: str | None = None,
+        admin: str | None = None,
+        members: Sequence[Mapping[str, str]] = MEMBERS,
     ) -> str:
         team_id: Final = f"cr-deploy-{uuid.uuid4().hex}"
-        roster: Final = (*MEMBERS, *(({"user_id": admin, "role": "admin"},) if admin is not None else ()))
+        roster: Final = (*members, *(({"user_id": admin, "role": "admin"},) if admin is not None else ()))
         await TeamRepository(self.client, use_writer=True).table.create(
             data={
                 "team_id": team_id,
