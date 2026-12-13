@@ -33,6 +33,7 @@ from litellm.llms.base_llm.files.s3_storage_backend import S3_STORAGE_URL_PREFIX
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import limits
+from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.limits import UNLIMITED, Audience, Limit, Scope
 from litellm.proxy.list_api.common import escape_like
 from litellm.repositories.prisma_protocols import TableActions
@@ -89,9 +90,7 @@ class ArtifactVisibility(str, Enum):
     PUBLIC = "public"
 
 
-class ArtifactSettings(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
+class ArtifactSettings(ArtifactDomains):
     storage_backend: Literal["litellm_db", "s3", "azure_storage"] = LITELLM_DB_STORAGE_BACKEND_NAME
     s3_bucket_name: str | None = None
     s3_region_name: str | None = None
@@ -99,6 +98,16 @@ class ArtifactSettings(BaseModel):
     s3_path: str = "artifacts"
     allow_public_links: bool = False
     max_artifacts_per_user: int = Field(default=200, ge=1)
+
+    def viewer_policy(self, stored: Mapping[str, object]) -> ArtifactDomains | None:
+        """Explicit config wins per field, including an empty list that disables a saved setting."""
+        configured: Final = self.model_dump(include=set(ArtifactDomains.model_fields), exclude_unset=True)
+        try:
+            return ArtifactDomains.model_validate(
+                {key: configured.get(key, stored.get(f"artifact_{key}", ())) for key in ArtifactDomains.model_fields}
+            )
+        except ValidationError:
+            return None
 
     @model_validator(mode="after")
     def _s3_needs_bucket_and_region(self) -> "ArtifactSettings":
@@ -196,6 +205,7 @@ class Artifact(BaseModel):
 class OpenedArtifact(Artifact):
     source: ArtifactSource
     content_hash: str
+    viewer_policy: ArtifactDomains | None = None
     allow_public_links: bool = False
     allow_sharing_with_everyone: bool = False
 
@@ -232,6 +242,7 @@ class Sharing:
     everyone: bool
     limit: Limit = UNLIMITED
     organization_id: str | None = None
+    viewer_policy: ArtifactDomains | None = None
 
     @property
     def opens_public_links(self) -> bool:
@@ -316,10 +327,14 @@ async def viewer_for(prisma_client: "PrismaClient", key: UserAPIKeyAuth) -> View
 async def sharing_for(prisma_client: "PrismaClient", settings: ArtifactSettings) -> Sharing:
     """``scope_user_search_to_org`` is how an admin says the gateway's organizations are kept apart. It decides
     who can open a page, so it is read from the primary and not from the ten-minute settings cache."""
-    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_setting_from_primary
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_settings_from_primary
 
-    kept_apart: Final = await ui_setting_from_primary(prisma_client, "scope_user_search_to_org") is True
-    return Sharing(public_links=settings.allow_public_links, everyone=not kept_apart)
+    stored: Final = await ui_settings_from_primary(prisma_client)
+    return Sharing(
+        public_links=settings.allow_public_links,
+        everyone=stored.get("scope_user_search_to_org") is not True,
+        viewer_policy=settings.viewer_policy(stored),
+    )
 
 
 async def _within_limits(
@@ -1172,6 +1187,9 @@ async def _open_revision(
         {
             **artifact.model_dump(),
             "source": source,
+            "viewer_policy": sharing.viewer_policy
+            if viewer and artifact.visibility != ArtifactVisibility.PUBLIC
+            else None,
             "content_hash": sha256(source.content.encode()).hexdigest(),
             "allow_public_links": sharing.opens_public_links if artifact.can_edit else False,
             "allow_sharing_with_everyone": sharing.opens_to_everyone if artifact.can_edit else False,

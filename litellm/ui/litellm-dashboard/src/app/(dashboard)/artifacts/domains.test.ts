@@ -1,0 +1,46 @@
+import { describe, expect, it } from "vitest";
+
+import { allowedDestination, isDomain } from "./domains";
+
+describe("artifact destinations", () => {
+  it("distinguishes an exact host, its subdomains, and unrelated hosts", () => {
+    const exact = ["example.org"];
+    const children = ["*.example.org"];
+    expect(allowedDestination("https://EXAMPLE.org:443/path", exact)?.href).toBe("https://example.org/path");
+    expect(allowedDestination("https://example.org", children)).toBeUndefined();
+    expect(allowedDestination("https://a.example.org", exact)).toBeUndefined();
+    expect(allowedDestination("https://a.b.example.org", children)?.hostname).toBe("a.b.example.org");
+    expect(allowedDestination("https://otherimages.example.org", ["*.images.example.org"])).toBeUndefined();
+    for (const url of ["https://a.example.org.example.net", "https://a.example.org:8080"]) {
+      expect(allowedDestination(url, children)).toBeUndefined();
+    }
+    expect(allowedDestination("https://example.org", [])).toBeUndefined();
+    expect(allowedDestination("https://example.org", ["*"])?.hostname).toBe("example.org");
+  });
+
+  it.each([
+    "//example.org",
+    "http://example.org",
+    "https://",
+    "https://user@example.org",
+    "data:,hello",
+    "#section",
+    "javascript:void(0)",
+  ])("rejects %s even with unrestricted links", (url) => {
+    expect(allowedDestination(url, ["*"])).toBeUndefined();
+  });
+
+  it.each([
+    "*",
+    "example.org\n",
+    "example.org; connect-src *",
+    "https://example.org",
+    "*.org",
+    "example.*",
+    "-example.org",
+    "example.123",
+    "example.org:443",
+  ])("rejects %s in the specific domains input and image policy", (pattern) => {
+    expect(isDomain(pattern)).toBe(false);
+  });
+});

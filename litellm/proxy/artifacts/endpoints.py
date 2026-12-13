@@ -11,6 +11,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.artifacts import limits, service
+from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.limits import Audience, StoredLimit
 from litellm.proxy.artifacts.service import (
     ARTIFACT_NOT_FOUND,
@@ -40,6 +41,8 @@ class ArtifactListResponse(BaseModel):
     allow_public_links: bool
     allow_sharing_with_everyone: bool
     recommend_object_storage: bool = False
+    viewer_policy: ArtifactDomains | None = None
+    managed_viewer_fields: tuple[str, ...] = ()
 
 
 async def _enabled(*, library: bool = False) -> "tuple[PrismaClient, ArtifactSettings]":
@@ -113,7 +116,12 @@ async def list_artifacts(
     page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search, scope=scope)
     if isinstance(page, Refused):
         _raise_public(page)
+    can_configure: Final = viewer.is_admin and offset == 0 and scope in ("library", "shared")
     return ArtifactListResponse(
+        viewer_policy=sharing.viewer_policy if can_configure else None,
+        managed_viewer_fields=tuple(sorted(settings.model_fields_set.intersection(ArtifactDomains.model_fields)))
+        if can_configure
+        else (),
         artifacts=page.artifacts,
         has_more=page.has_more,
         next_offset=page.next_offset,

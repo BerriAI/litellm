@@ -38,4 +38,21 @@ describe("artifactFrameDocument", () => {
     expect(document.querySelector("iframe")?.getAttribute("sandbox")).toBe("allow-scripts");
     expect(document.querySelectorAll("script")).toHaveLength(0);
   });
+
+  it("allows only validated image sources and leaves both navigation and popups sandboxed", () => {
+    const document = new DOMParser().parseFromString(
+      artifactFrameDocument("<!doctype html><h1>Report</h1>", {
+        allowed_link_domains: ["*"],
+        allowed_image_domains: ["example.org", "*.images.example.org", "*", "evil.example.org; connect-src *"],
+      }),
+      "text/html",
+    );
+    const policy = document.querySelector("meta[http-equiv]")?.getAttribute("content");
+    expect(policy).toContain("img-src data: blob: https://example.org https://*.images.example.org;");
+    expect(policy).not.toContain("connect-src");
+    expect(policy).toContain("frame-src 'none'");
+    const frame = document.querySelector("iframe");
+    expect(frame?.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(frame?.srcdoc).toMatch(/^<!doctype html><script>/);
+  });
 });

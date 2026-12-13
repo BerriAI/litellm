@@ -30103,6 +30103,19 @@ export interface components {
             updated_at: string | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
+        /** ArtifactDomains */
+        ArtifactDomains: {
+            /**
+             * Allowed Image Domains
+             * @default []
+             */
+            allowed_image_domains: string[];
+            /**
+             * Allowed Link Domains
+             * @default []
+             */
+            allowed_link_domains: string[];
+        };
         /** ArtifactListResponse */
         ArtifactListResponse: {
             /** Allow Public Links */
@@ -30113,6 +30126,11 @@ export interface components {
             artifacts: components["schemas"]["Artifact"][];
             /** Has More */
             has_more: boolean;
+            /**
+             * Managed Viewer Fields
+             * @default []
+             */
+            managed_viewer_fields: string[];
             /** Next Offset */
             next_offset?: number | null;
             /**
@@ -30120,6 +30138,7 @@ export interface components {
              * @default false
              */
             recommend_object_storage: boolean;
+            viewer_policy?: components["schemas"]["ArtifactDomains"] | null;
         };
         /** ArtifactRecipient */
         ArtifactRecipient: {
@@ -45670,6 +45689,7 @@ export interface components {
             title: string;
             /** Updated At */
             updated_at: string | null;
+            viewer_policy?: components["schemas"]["ArtifactDomains"] | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
         /**

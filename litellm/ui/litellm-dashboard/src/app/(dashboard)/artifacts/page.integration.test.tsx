@@ -125,6 +125,48 @@ describe("Artifacts page", () => {
     );
   });
 
+  it("only lets admins edit the fields not managed by config and saves just the changed list", async () => {
+    const user = userEvent.setup();
+    const listing = {
+      artifacts: [],
+      has_more: false,
+      managed_viewer_fields: ["allowed_link_domains"],
+      viewer_policy: { allowed_link_domains: ["*"], allowed_image_domains: [] },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+    );
+    const reader = renderPage();
+    await screen.findByText("No artifacts yet");
+    expect(screen.queryByRole("button", { name: "Artifact settings" })).not.toBeInTheDocument();
+    reader.unmount();
+    useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText("Managed by config")).toBeVisible();
+    expect(dialog.getByRole("combobox", { name: "External links" })).toBeDisabled();
+    await user.click(dialog.getByRole("combobox", { name: "External images" }));
+    expect(screen.queryByRole("option", { name: "Any HTTPS destination" })).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("option", { name: "Specific domains" }));
+    const images = dialog.getByRole("textbox", { name: "Image domains" });
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    await user.type(images, "*");
+    expect(save).toBeDisabled();
+    await user.type(images, ".Images.Example.org");
+    await user.click(save);
+    await waitFor(() =>
+      expect(requests("PATCH")).toEqual([
+        {
+          method: "PATCH",
+          path: "/update/ui_settings",
+          body: { artifact_allowed_image_domains: ["*.images.example.org"] },
+        },
+      ]),
+    );
+  });
+
   it.each([
     ["Admin", true, true],
     ["Admin", false, false],
