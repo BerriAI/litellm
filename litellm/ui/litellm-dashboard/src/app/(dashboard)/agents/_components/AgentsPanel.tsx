@@ -118,7 +118,7 @@ const canProposeForTeam = (proposals: ChangeRequest[] | null, teams?: Team[] | n
   proposals !== null && (teams?.length ?? 0) > 0;
 
 const filterHealthyAgents = (rows: Agent[], healthy: Agent[] | null) => {
-  if (!healthy) return null;
+  if (!healthy) return [];
   const healthyIds = new Set(healthy.map((agent) => agent.agent_id));
   return rows.filter((agent) => healthyIds.has(agent.agent_id));
 };
@@ -287,7 +287,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
 
   const handleHealthCheckToggle = async (checked: boolean) => {
     setHealthCheckEnabled(checked);
-    if (!checked) setHealthyAgents(null);
+    if (!checked && agentsList !== null) setHealthyAgents(null);
     setIsHealthCheckLoading(true);
     try {
       await refetchAgents(checked);

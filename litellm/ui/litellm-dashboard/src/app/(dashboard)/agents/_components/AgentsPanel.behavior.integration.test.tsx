@@ -202,11 +202,76 @@ describe("AgentsPanel", () => {
 
     await user.click(screen.getByRole("switch"));
     await waitFor(() =>
-      expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, healthy]) => healthy)).toEqual([false, false, true]),
+      expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, healthy]) => healthy)).toEqual([
+        false,
+        false,
+        true,
+      ]),
     );
     await act(async () => initial.resolve({ agents: [refundBot, other] }));
     expect(await screen.findByText("refund-bot")).toBeInTheDocument();
     expect(screen.queryByText("other-bot")).not.toBeInTheDocument();
+  });
+
+  it("keeps agents hidden until the first health result arrives", async () => {
+    const initial = Promise.withResolvers<{ agents: Agent[] }>();
+    const health = Promise.withResolvers<{ agents: Agent[] }>();
+    const other = { ...refundBot, agent_id: "agent-2", agent_name: "other-bot" };
+    vi.mocked(networking.getAgentsList)
+      .mockReturnValueOnce(initial.promise)
+      .mockResolvedValueOnce({ agents: [refundBot, other] })
+      .mockReturnValueOnce(health.promise);
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+
+    await user.click(screen.getByRole("switch"));
+    await waitFor(() =>
+      expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, healthy]) => healthy)).toEqual([
+        false,
+        false,
+        true,
+      ]),
+    );
+    await act(async () => initial.resolve({ agents: [refundBot, other] }));
+    expect(screen.queryByText("refund-bot")).not.toBeInTheDocument();
+    expect(screen.queryByText("other-bot")).not.toBeInTheDocument();
+
+    await act(async () => health.resolve({ agents: [refundBot] }));
+    expect(await screen.findByText("refund-bot")).toBeInTheDocument();
+    expect(screen.queryByText("other-bot")).not.toBeInTheDocument();
+  });
+
+  it("keeps health fallback rows visible while the full list is unavailable", async () => {
+    const initial = Promise.withResolvers<{ agents: Agent[] }>();
+    vi.mocked(networking.getAgentsList)
+      .mockReturnValueOnce(initial.promise)
+      .mockRejectedValueOnce(new Error("Unavailable"))
+      .mockResolvedValueOnce({ agents: [refundBot] })
+      .mockRejectedValueOnce(new Error("Unavailable"));
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+
+    const healthCheck = screen.getByRole("switch");
+    await user.click(healthCheck);
+    await waitFor(() =>
+      expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, healthy]) => healthy)).toEqual([
+        false,
+        false,
+        true,
+      ]),
+    );
+    await act(async () => initial.reject(new Error("Unavailable")));
+    expect(await screen.findByText("refund-bot")).toBeInTheDocument();
+    await user.click(healthCheck);
+    await waitFor(() =>
+      expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, healthy]) => healthy)).toEqual([
+        false,
+        false,
+        true,
+        false,
+      ]),
+    );
+    expect(screen.getByText("refund-bot")).toBeInTheDocument();
   });
 
   it("should delete an agent through the ⋯ menu and confirm modal, then refetch", async () => {
@@ -1137,15 +1202,21 @@ describe("AgentsPanel", () => {
     it("keeps revision actions when health filtering starts before the first list arrives", async () => {
       const request = Promise.withResolvers<{ agents: Agent[] }>();
       vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([rejected]);
-      vi.mocked(networking.getAgentsList).mockReturnValueOnce(request.promise).mockImplementation(async (_, healthy) => ({
-        agents: healthy ? [] : [refundBot],
-      }));
+      vi.mocked(networking.getAgentsList)
+        .mockReturnValueOnce(request.promise)
+        .mockImplementation(async (_, healthy) => ({
+          agents: healthy ? [] : [refundBot],
+        }));
       render(<AgentsPanel accessToken="test-token" userRole="Internal User" userId="alice" teams={[team]} />);
 
       await userEvent.click(await screen.findByRole("switch"));
       await act(async () => request.resolve({ agents: [refundBot] }));
       expect(await screen.findByRole("button", { name: "Propose the change to refund-bot-v2 again" })).toBeVisible();
-      expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, healthy]) => healthy)).toEqual([false, false, true]);
+      expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, healthy]) => healthy)).toEqual([
+        false,
+        false,
+        true,
+      ]);
     });
 
     it("offers no propose again to a team member on no team", async () => {
