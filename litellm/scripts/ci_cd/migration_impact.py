@@ -497,7 +497,8 @@ def unique_indexes_at(repo: Path, ref: str) -> Mapping[str, tuple[str, tuple[str
         {
             name: (statement_table(statement), _index_columns(statement))
             for name, statement in definitions.items()
-            if name.lower() not in ambiguous and not any("(" in element for element in _index_elements(statement))
+            if name.lower() not in ambiguous
+            and not any(_is_expression(element) for element in _index_elements(statement))
         }
     )
 
@@ -526,9 +527,16 @@ def _index_elements(statement: str) -> tuple[str, ...]:
     return tuple(tail[start + 1 : stop].strip() for start, stop in pairwise(cuts))
 
 
+def _is_expression(element: str) -> bool:
+    """Whether a key element computes a value. A parenthesis inside a quoted name or a string is text."""
+    return "(" in _QUOTED_TEXT.sub("", element)
+
+
 def _index_columns(statement: str) -> tuple[str, ...]:
     """The column each plain index element names. Sort order, NULLS placement, and operator classes follow it."""
-    leading: Final = (_LEADING_NAME.match(element) for element in _index_elements(statement) if "(" not in element)
+    leading: Final = (
+        _LEADING_NAME.match(element) for element in _index_elements(statement) if not _is_expression(element)
+    )
     return tuple(dict.fromkeys(name.group("name") for name in leading if name is not None))
 
 
@@ -748,7 +756,7 @@ def _rule_constraint(site: _Site) -> Finding | None:
         return site.rate(LOCK, "Validates the constraint against every existing row while holding the table lock.")
     if _UNIQUE_INDEX.search(site.statement) is None:
         return None
-    has_expression: Final = any("(" in element for element in _index_elements(site.statement))
+    has_expression: Final = any(_is_expression(element) for element in _index_elements(site.statement))
     covered: Final = _index_columns(site.statement)
     nulls_not_distinct: Final = _NULLS_NOT_DISTINCT.search(site.statement) is not None
     if not covered and not has_expression:

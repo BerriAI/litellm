@@ -1021,3 +1021,8 @@ def test_unique_expression_index_beside_a_column_the_old_client_leaves_null_is_n
 def test_unique_index_key_list_ignores_parentheses_and_commas_inside_quotes() -> None:
     statement = """CREATE UNIQUE INDEX "k" ON "T"(coalesce("a", '),('), "b(,)", c) WHERE (c > 0)"""
     assert impact._index_elements(statement) == ("""coalesce("a", '),(')""", '"b(,)"', "c")
+
+
+def test_unique_index_on_a_quoted_column_name_with_a_parenthesis_is_not_an_expression() -> None:
+    finding = _classify('CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"("fresh(v2)")', schema=_base_schema())
+    assert finding.severity != impact.WRITE_REJECT
