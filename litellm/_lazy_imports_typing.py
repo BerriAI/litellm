@@ -25,6 +25,9 @@ from litellm._logging import (
     print_verbose,
     redact_string,
 )
+from litellm._uuid import (
+    uuid,
+)
 from litellm.assistants.main import (
     BATCH_GUARDRAIL_RESPONSE_FIELD,
     CREATE_FILE_REQUESTS_PURPOSE,
@@ -2234,6 +2237,7 @@ __all__ = [
     "update_messages_with_model_file_ids",
     "upload_container_file",
     "uses_azure_entra_id_auth",
+    "uuid",
     "valid_control_options",
     "validate_and_fix_openai_messages",
     "validate_and_fix_openai_tools",
