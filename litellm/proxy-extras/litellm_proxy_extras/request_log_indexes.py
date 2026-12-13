@@ -76,6 +76,11 @@ REQUEST_LOG_INDEXES: Final = (
         "LiteLLM_EndUserTable_restricted_idx",
         '("user_id") WHERE ' + END_USER_RESTRICTED_PREDICATE,
     ),
+    RequestLogIndex(
+        "LiteLLM_VerificationToken",
+        "LiteLLM_VerificationToken_agent_id_idx",
+        '("agent_id") WHERE (agent_id IS NOT NULL)',
+    ),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_session_id_idx", '("session_id")'),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_startTime_request_id_idx", '("startTime", "request_id")'),
     RequestLogIndex(
@@ -89,9 +94,7 @@ REQUEST_LOG_INDEXES: Final = (
         "LiteLLM_SpendLogDelivery_retry_due_idx",
         '("next_attempt_at", "delivery_id") WHERE ((state = \'pending\'::"AccountingDeliveryState") AND (attempts > 0))',
     ),
-    RequestLogIndex(
-        "LiteLLM_SpendLogDelivery", "LiteLLM_SpendLogDelivery_batch_idx", '("delivery_id") WHERE is_batch'
-    ),
+    RequestLogIndex("LiteLLM_SpendLogDelivery", "LiteLLM_SpendLogDelivery_batch_idx", '("delivery_id") WHERE is_batch'),
     RequestLogIndex(
         "LiteLLM_SpendLogDelivery",
         "LiteLLM_SpendLogDelivery_fresh_due_idx",
