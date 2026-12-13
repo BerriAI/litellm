@@ -175,6 +175,21 @@ def _get_models_from_access_groups(
     return kept_models + member_models
 
 
+def expand_model_access_group_names(
+    names: Sequence[str],
+    model_access_groups: dict[str, list[str]],
+    include_model_access_groups: bool | None = False,
+    proxy_model_list: Sequence[str] | None = None,
+) -> list[str]:
+    """Expand model access group tags in a grant list to their member models."""
+    return _get_models_from_access_groups(
+        model_access_groups=model_access_groups,
+        all_models=list(names),
+        include_model_access_groups=include_model_access_groups,
+        proxy_model_list=proxy_model_list,
+    )
+
+
 async def get_mcp_server_ids(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> list[str]:
