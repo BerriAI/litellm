@@ -30,10 +30,11 @@ if TYPE_CHECKING:
     from aiohttp import ClientSession
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.exceptions import error_response_without_credentials
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, iter_items
-from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning_params
+from litellm.litellm_core_utils.reasoning_effort_utils import REASONING_PARAMS, warn_dropped_reasoning_params
 from litellm.litellm_core_utils.token_counter import token_counter, usage_tokenizer_model
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
 from litellm.llms.custom_httpx.accept_encoding import ACCEPT_ENCODING_HEADER
@@ -411,7 +412,7 @@ def drop_params_from_unprocessable_entity_error(
     drop_params_gated: bool,
 ) -> dict[str, object]:
     """Return a copy of ``data`` without the params a 422 response names as invalid."""
-    invalid_params: Final[list[str]] = []
+    invalid_params: Final[list[object]] = []  # mutable-ok: collected from error response details
     if isinstance(e, httpx.HTTPStatusError):
         error_json: Final = decoded_json_object(_DECODED_JSON.validate_python(e.response.json()))
         error_message: Final = error_json.get("error", {})
@@ -437,14 +438,23 @@ def drop_params_from_unprocessable_entity_error(
                 ):
                     invalid_params.append(error_dict["loc"][1])
 
+    dropped_params: Final = [param for param in invalid_params if isinstance(param, str) and param in data]
     new_data: Final = {k: v for k, v in data.items() if k not in invalid_params}
     warn_dropped_reasoning_params(
-        invalid_params,
+        dropped_params,
         data,
         model,
         "the provider answered 422 naming it an invalid param.",
         drop_params_gated=drop_params_gated,
     )
+    dropped_non_reasoning: Final = [param for param in dropped_params if param not in REASONING_PARAMS]
+    if dropped_non_reasoning:
+        verbose_logger.warning(
+            "Dropping %s for model=%r%s because the provider answered 422 naming them invalid params.",
+            ", ".join(dropped_non_reasoning),
+            model,
+            " (drop_params=True)" if drop_params_gated else "",
+        )
 
     return new_data
 

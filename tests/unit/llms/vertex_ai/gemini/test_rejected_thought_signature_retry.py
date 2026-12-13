@@ -1,7 +1,12 @@
+import asyncio
 import base64
 import json
+import logging
+import threading
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from itertools import chain
+from types import SimpleNamespace
 from typing import Final
 
 import httpx
@@ -9,9 +14,14 @@ import pytest
 
 import litellm
 from litellm.google_genai import agenerate_content, agenerate_content_stream, generate_content, generate_content_stream
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.prompt_templates.factory import get_dummy_thought_signature
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.gemini.rejected_thought_signature_retry import with_placeholder_thought_signatures
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.types.llms.vertex_ai import RequestBody
 from litellm.types.utils import Choices, ModelResponse, ModelResponseStream
 from litellm.utils import CustomStreamWrapper
@@ -494,3 +504,282 @@ async def test_signature_after_the_cached_prefix_is_resent_with_the_cache_kept(i
     assert generated[1]["cachedContent"] == generated[0]["cachedContent"] == "cachedContents/prefix"
     assert set(_signatures_of(generated[0])) == {VERTEX_MINTED, VERTEX_MINTED_TEXT}
     assert _signatures_of(generated[1]) == [get_dummy_thought_signature()] * 2
+
+
+class _RecoveredErrorCallback(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[dict[str, object]] = []
+        self._received = threading.Event()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.events.append(dict(kwargs))
+        self._received.set()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.events.append(dict(kwargs))
+        self._received.set()
+
+    async def wait_for_event(self) -> dict[str, object]:
+        await asyncio.sleep(0)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+        assert self._received.wait(timeout=5.0), "timed out waiting for success callback"
+        assert len(self.events) == 1
+        return self.events[0]
+
+
+def _logged_request_dict(event: Mapping[str, object]) -> dict[str, object]:
+    additional_args: Final = event["additional_args"]
+    assert isinstance(additional_args, Mapping)
+    complete_input: Final = additional_args["complete_input_dict"]
+    if isinstance(complete_input, str):
+        parsed: Final = json.loads(complete_input)
+        assert isinstance(parsed, dict)
+        return parsed
+    assert isinstance(complete_input, dict)
+    return complete_input
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.asyncio
+async def test_thought_signature_retry_reports_recovered_error_preserves_pre_call_and_logs_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    is_async: bool,
+    stream: bool,
+) -> None:
+    recorder: Final = _RecoveredErrorCallback()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    sent: Final[list[dict[str, object]]] = []
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        answer: Final = await _complete(
+            HISTORY_WITH_FOREIGN_SIGNATURES,
+            _replay((_rejected(AI_STUDIO_REJECTION), _answer(stream)), sent),
+            is_async,
+            stream,
+        )
+
+    assert answer == "Berlin is 12C."
+    event: Final = await recorder.wait_for_event()
+    standard_logging_object: Final = event["standard_logging_object"]
+    assert isinstance(standard_logging_object, Mapping)
+    recovered: Final = standard_logging_object["recovered_provider_errors"]
+    assert isinstance(recovered, list) and len(recovered) == 1
+    assert recovered[0]["attempt"] == 1
+    assert recovered[0]["status_code"] == 400
+    assert recovered[0]["trigger"] == "thought_signature_placeholder"
+    assert AI_STUDIO_REJECTION in recovered[0]["error_message"]
+
+    retried_body: Final = event["retried_request_body"]
+    assert isinstance(retried_body, Mapping)
+    assert _signatures_of(retried_body) == [get_dummy_thought_signature()] * 2
+
+    original_logged: Final = _logged_request_dict(event)
+    assert set(_signatures_of(original_logged)) == {VERTEX_MINTED, VERTEX_MINTED_TEXT}
+
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "status=400" in msg
+        and "trigger=thought_signature_placeholder" in msg
+        and "model=gemini-3.8-flash" in msg
+        and "attempt=2" in msg
+        for msg in warnings
+    ), warnings
+
+    headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_id="call-1",
+        model_id=None,
+        cache_key=None,
+        api_base=None,
+        version=None,
+        response_cost=None,
+        hidden_params={},
+        litellm_logging_obj=SimpleNamespace(model_call_details=event),
+    )
+    assert headers.get("x-litellm-recovered-provider-errors") == "1"
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.asyncio
+async def test_thought_signature_two_step_retry_records_both_recovered_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    is_async: bool,
+    stream: bool,
+) -> None:
+    recorder: Final = _RecoveredErrorCallback()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    generated: Final[list[dict[str, object]]] = []
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        answer: Final = await _complete(
+            _cached_history(f"two-step-{is_async}-{stream}", later_signatures=(VERTEX_MINTED_TEXT,)),
+            _google_ai_studio(stream, generated),
+            is_async,
+            stream,
+        )
+
+    assert answer == "Berlin is 12C."
+    event: Final = await recorder.wait_for_event()
+    standard_logging_object: Final = event["standard_logging_object"]
+    assert isinstance(standard_logging_object, Mapping)
+    recovered: Final = standard_logging_object["recovered_provider_errors"]
+    assert isinstance(recovered, list) and len(recovered) == 2
+    assert [(entry["attempt"], entry["status_code"], entry["trigger"]) for entry in recovered] == [
+        (1, 400, "thought_signature_placeholder"),
+        (2, 400, "thought_signature_inline_fallback"),
+    ]
+    retried_body: Final = event["retried_request_body"]
+    assert isinstance(retried_body, Mapping)
+    assert "cachedContent" not in retried_body
+    assert _signatures_of(retried_body) == [get_dummy_thought_signature()] * 2
+
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("trigger=thought_signature_placeholder" in msg and "attempt=2" in msg for msg in warnings), warnings
+    assert any("trigger=thought_signature_inline_fallback" in msg and "attempt=3" in msg for msg in warnings), warnings
+
+    headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_id="call-2",
+        model_id=None,
+        cache_key=None,
+        api_base=None,
+        version=None,
+        response_cost=None,
+        hidden_params={},
+        litellm_logging_obj=SimpleNamespace(model_call_details=event),
+    )
+    assert headers.get("x-litellm-recovered-provider-errors") == "2"
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.asyncio
+async def test_native_generate_content_retry_reports_recovered_error_and_preserves_original_request(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    is_async: bool,
+    stream: bool,
+) -> None:
+    recorder: Final = _RecoveredErrorCallback()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    sent: Final[list[dict[str, object]]] = []
+    logging_obj: Final = LiteLLMLoggingObj(
+        model=MODEL,
+        messages=[],
+        stream=stream,
+        call_type="agenerate_content" if is_async else "generate_content",
+        start_time=datetime.now(),
+        litellm_call_id="call-native-retry",
+        function_id="fn-native-retry",
+    )
+    kwargs: dict[str, object] = {
+        "model": MODEL,
+        "contents": _native_contents("thoughtSignature"),
+        "api_key": "unit-test-key",
+    }
+    if stream:
+        kwargs["litellm_logging_obj"] = logging_obj
+    backend: Final = _replay((_rejected(AI_STUDIO_REJECTION), _answer(stream)), sent)
+    sync_client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(backend)))
+    async_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(backend))
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        match is_async, stream:
+            case True, True:
+                chunks = await agenerate_content_stream(**kwargs, client=async_client)
+                output = b"".join([chunk async for chunk in chunks]).decode()
+            case True, False:
+                output = json.dumps((await agenerate_content(**kwargs, client=async_client)).model_dump(mode="json"))
+            case False, True:
+                output = b"".join(generate_content_stream(**kwargs, client=sync_client)).decode()
+            case False, False:
+                output = json.dumps(generate_content(**kwargs, client=sync_client).model_dump(mode="json"))
+
+    assert "Berlin is 12C." in output
+    if stream:
+        details: Mapping[str, object] = logging_obj.model_call_details
+        recovered = logging_obj.recovered_provider_errors
+        header_logging_obj: object = logging_obj
+    else:
+        event: Final = await recorder.wait_for_event()
+        details = event
+        standard_logging_object: Final = event["standard_logging_object"]
+        assert isinstance(standard_logging_object, Mapping)
+        recovered = standard_logging_object["recovered_provider_errors"]
+        header_logging_obj = SimpleNamespace(model_call_details=event)
+
+    assert isinstance(recovered, list) and len(recovered) == 1
+    assert recovered[0]["attempt"] == 1
+    assert recovered[0]["status_code"] == 400
+    assert recovered[0]["trigger"] == "thought_signature_placeholder"
+
+    retried_body: Final = details["retried_request_body"]
+    assert isinstance(retried_body, Mapping)
+    assert _signatures_of(retried_body, "thoughtSignature") == [get_dummy_thought_signature()]
+
+    original_logged: Final = _logged_request_dict(details)
+    assert _signatures_of(original_logged, "thoughtSignature") == [VERTEX_MINTED]
+
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "status=400" in msg and "trigger=thought_signature_placeholder" in msg and "attempt=2" in msg
+        for msg in warnings
+    ), warnings
+
+    headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_id="call-3",
+        model_id=None,
+        cache_key=None,
+        api_base=None,
+        version=None,
+        response_cost=None,
+        hidden_params={},
+        litellm_logging_obj=header_logging_obj,
+    )
+    assert headers.get("x-litellm-recovered-provider-errors") == "1"
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.asyncio
+async def test_cache_creation_thought_signature_fallback_preserves_original_pre_call(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    stream: bool,
+) -> None:
+    recorder: Final = _RecoveredErrorCallback()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    created: Final[list[dict[str, object]]] = []
+    generated: Final[list[dict[str, object]]] = []
+
+    answer: Final = await _complete(
+        _cached_history(f"cache creation pre_call async={is_async} stream={stream}"),
+        _backend_validating_cached_signatures(stream, created, generated),
+        is_async,
+        stream,
+    )
+    assert answer == "Berlin is 12C."
+
+    event: Final = await recorder.wait_for_event()
+    standard_logging_object: Final = event["standard_logging_object"]
+    assert isinstance(standard_logging_object, Mapping)
+    recovered: Final = standard_logging_object["recovered_provider_errors"]
+    assert isinstance(recovered, list) and len(recovered) == 1
+    assert recovered[0]["attempt"] == 1
+    assert recovered[0]["status_code"] == 400
+    assert recovered[0]["trigger"] == "thought_signature_inline_fallback"
+
+    retried_body: Final = event["retried_request_body"]
+    assert isinstance(retried_body, Mapping)
+    assert _signatures_of(retried_body) == [get_dummy_thought_signature()]
+
+    additional_args: Final = event["additional_args"]
+    assert isinstance(additional_args, Mapping)
+    complete_input: Final = additional_args["complete_input_dict"]
+    original_logged: Final = json.loads(complete_input) if isinstance(complete_input, str) else complete_input
+    assert isinstance(original_logged, Mapping)
+    assert _signatures_of(original_logged) == [VERTEX_MINTED]
+

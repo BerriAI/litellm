@@ -22,6 +22,7 @@ from litellm_enterprise.types.enterprise_callbacks.send_emails import (
     SendKeyRotatedEmailEvent,
 )
 
+from litellm.integrations.email_templates import templates
 from litellm.integrations.email_templates.email_footer import EMAIL_FOOTER
 from litellm.proxy._types import (
     CallInfo,
@@ -653,6 +654,46 @@ async def test_get_email_params_default_templates(monkeypatch):
 
         assert key_params.subject == "LiteLLM: API Key Created"
         assert key_params.signature == EMAIL_FOOTER
+
+
+def test_published_sender_can_render_key_alerts_without_identity() -> None:
+    common: Final = dict(
+        email_logo_url="logo",
+        recipient_email="owner@example.com",
+        spend="$90",
+        base_url="dashboard",
+        email_support_contact="support@example.com",
+        email_footer="footer",
+    )
+    soft: Final = templates.SOFT_BUDGET_ALERT_EMAIL_TEMPLATE.format(
+        **common, soft_budget="$50", max_budget_info=""
+    )
+    maximum: Final = templates.MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
+        **common, percentage=90, max_budget="$100", alert_threshold="$90"
+    )
+    assert "soft budget limit of $50" in soft
+    assert "90% of its maximum budget" in maximum
+    for body in (soft, maximum):
+        assert "Hi owner@example.com," in body
+        assert "<b>Current Spend:</b> $90" in body
+        assert "{key_identity}" not in body
+
+
+def test_published_sender_can_render_team_threshold_alerts() -> None:
+    body: Final = templates.TEAM_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.format(
+        email_logo_url="logo",
+        team_alias="operations",
+        percentage=90,
+        spend="$90",
+        max_budget="$100",
+        alert_threshold="$90",
+        base_url="dashboard",
+        email_support_contact="support@example.com",
+        email_footer="footer",
+    )
+    assert "Team <b>operations</b> has reached <b>90% of its team budget</b>." in body
+    assert "<b>Current Spend:</b> $90" in body
+    assert "<b>Team Budget:</b> $100" in body
 
 
 @pytest.mark.asyncio
