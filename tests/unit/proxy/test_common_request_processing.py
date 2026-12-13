@@ -54,6 +54,7 @@ from litellm.litellm_core_utils.core_helpers import FinishEvidence, get_litellm_
 from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.routing_common_utils import format_fallback_outcome_message
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.total_deadline import current_total_deadline
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
@@ -89,6 +90,7 @@ from litellm.proxy.common_request_processing import (
     include_guardrail_response_requested,
     is_azure_model_router_request,
     open_sse_before_first_byte,
+    proxy_exception_from_route_error,
     resolve_litellm_call_id,
     resolve_per_request_model_group_alias,
     should_return_raw_model_name,
@@ -19571,3 +19573,28 @@ async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked
     )
 
     assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_route_error_keeps_the_router_note_after_a_dropped_traceback_and_bug_report_notice(
+    monkeypatch: pytest.MonkeyPatch, native: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    notice: Final = bug_report_notice(build_bug_report(RuntimeError("boom"), surface="sdk"))
+    router_note: Final = (
+        format_fallback_outcome_message("gemini-bad-extra-body", None, "") + " LiteLLM Retried: 2 times"
+    )
+    exc: Final = litellm.APIConnectionError(
+        message=(
+            "'list' object has no attribute 'get'\nTraceback (most recent call last):\n"
+            '  File "/srv/app/litellm/main.py", line 42, in completion\n'
+            "AttributeError: 'list' object has no attribute 'get'\n\n"
+            f"{notice}{router_note}"
+        ),
+        model="gemini-3.8-flash",
+        llm_provider="gemini",
+    )
+
+    mapped: Final = proxy_exception_from_route_error(exc)
+
+    assert mapped.message == f"litellm.APIConnectionError: 'list' object has no attribute 'get'{router_note}"

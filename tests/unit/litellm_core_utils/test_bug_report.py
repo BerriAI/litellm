@@ -11,6 +11,7 @@ import yaml
 
 import litellm
 from litellm._version import version
+from litellm.constants import ROUTER_OUTCOME_LEAD
 from litellm.exceptions import APIConnectionError, BadRequestError, InternalServerError
 from litellm.litellm_core_utils.bug_report import (
     DISABLE_ENV_VAR,
@@ -188,6 +189,9 @@ def test_strip_bug_report_notice():
     notice = bug_report_notice(report)
 
     assert strip_bug_report_notice(f"boom\n\n{notice}") == "boom\n"
+    assert strip_bug_report_notice(f"boom\n\n{notice}{ROUTER_OUTCOME_LEAD}gpt' failed.") == (
+        f"boom\n{ROUTER_OUTCOME_LEAD}gpt' failed."
+    )
     assert strip_bug_report_notice("boom") == "boom"
 
 

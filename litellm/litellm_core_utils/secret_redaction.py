@@ -202,10 +202,14 @@ def _python_redact_internal_details(value: str) -> str:
     return _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(strip_embedded_traceback(value)))
 
 
-def redact_internal_details(value: str) -> str:
+def _redact_internal_segment(segment: str) -> str:
     return diagnostics.run(
-        lambda native: native.redact_client_message(value), lambda: _python_redact_internal_details(value)
+        lambda native: native.redact_client_message(segment), lambda: _python_redact_internal_details(segment)
     )
+
+
+def redact_internal_details(value: str) -> str:
+    return ROUTER_OUTCOME_LEAD.join(map(_redact_internal_segment, value.split(ROUTER_OUTCOME_LEAD)))
 
 
 def python_redact_structured_value(key: str | None, value: str) -> str:
