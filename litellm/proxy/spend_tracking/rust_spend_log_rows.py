@@ -370,6 +370,7 @@ def spend_log_row_input(
             metadata,
         ),
         "call_type": _bounded(call_type),
+        "logging_id": payload.get("id") if payload is not None else None,
         "cache_hit": _bounded(kwargs.get("cache_hit", False)),
         "served_from_cache": served_from_cache(response_obj),
         "stores_prompts": stores_prompts,

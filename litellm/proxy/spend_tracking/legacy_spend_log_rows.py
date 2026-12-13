@@ -282,7 +282,15 @@ def _get_messages_for_spend_logs_payload(
     return "{}"
 
 
-_CACHE_HIT_SUFFIX: Final = re.compile(r"_cache_hit[0-9.]+$")
+_CACHE_HIT_SUFFIX: Final = re.compile(r"_cache_hit[0-9.]+\Z")
+
+
+def _is_suffixed_logging_id(spend_log_id: object, logging_id: object) -> bool:
+    return (
+        isinstance(logging_id, str) and spend_log_id == logging_id and _CACHE_HIT_SUFFIX.search(logging_id) is not None
+    )
+
+
 _STATEFUL_REQUEST_KEYS: Final = frozenset({"previous_response_id", "conversation"})
 
 
@@ -1071,7 +1079,8 @@ def logging_payload(
         cache_key = litellm_params["preset_cache_key"]
     else:
         cache_key = litellm.cache.get_cache_key(**kwargs)
-    if (cache_hit is True or response_served_from_cache) and not _CACHE_HIT_SUFFIX.search(str(id)):
+    logging_id: Final = standard_logging_payload.get("id") if standard_logging_payload is not None else None
+    if (cache_hit is True or response_served_from_cache) and not _is_suffixed_logging_id(id, logging_id):
         import time
 
         id = f"{id}_cache_hit{time.time()}"  # SpendLogs does not allow duplicate request_id

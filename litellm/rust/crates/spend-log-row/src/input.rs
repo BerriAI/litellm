@@ -333,6 +333,8 @@ pub struct RowInput {
     /// The row's base request id: `get_spend_logs_id(...)` in the glue, or the contract's
     /// `SpendLogId.id` in the spend log callback. The cache-hit suffix is added by the builder.
     pub(crate) request_id: Option<String>,
+    /// The standard logging object's id, which litellm already suffixed when it logged a cache hit.
+    pub(crate) logging_id: Option<String>,
     pub(crate) call_type: Option<String>,
     /// The `cache_hit` kwarg, `None` when it is not a bool.
     pub(crate) cache_hit: Option<bool>,
@@ -391,6 +393,10 @@ impl RowInput {
         let metadata = dict_or_empty("metadata");
         Ok(Self {
             request_id: match get_or_none(value, "request_id") {
+                Value::Str(id) => Some(id.clone()),
+                _ => None,
+            },
+            logging_id: match get_or_none(value, "logging_id") {
                 Value::Str(id) => Some(id.clone()),
                 _ => None,
             },

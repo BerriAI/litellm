@@ -699,7 +699,9 @@ pub(crate) fn build(
     );
 
     let request_id = match input.request_id.as_deref() {
-        Some(id) if carries_cache_hit_suffix(id) => input.request_id.clone(),
+        Some(id) if input.logging_id.as_deref() == Some(id) && carries_cache_hit_suffix(id) => {
+            input.request_id.clone()
+        }
         base if input.cache_hit == Some(true) || input.served_from_cache => Some(format!(
             "{}_cache_hit{}",
             base.unwrap_or("None"),
