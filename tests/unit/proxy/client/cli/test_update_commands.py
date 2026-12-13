@@ -44,6 +44,11 @@ UV: Final = "/opt/uv/bin/uv"
 UPGRADE: Final = (UV, "tool", "upgrade", "litellm")
 
 
+def _receipt_linking_lite_into(executable_dir: Path) -> str:
+    lite: Final = executable_dir / "lite"
+    return f'{UNPINNED}entrypoints = [{{ name = "lite", install-path = "{lite}", from = "litellm" }}]\n'
+
+
 def _which_uv(name: str) -> str | None:
     return UV if name == "uv" else None
 
@@ -490,35 +495,43 @@ def test_auto_update_config_defaults_on_and_can_be_turned_off():
     assert auto_update_enabled() is False
 
 
-def test_background_update_upgrades_the_tool_directory_lite_runs_from_without_the_proxy_credentials(tmp_path: Path):
+def test_background_update_upgrades_the_install_lite_runs_from_without_the_proxy_credentials(tmp_path: Path):
     tool_dir: Final = tmp_path / "tools"
     (tool_dir / "litellm").mkdir(parents=True)
     envs: Final[list[Mapping[str, str]]] = []
     background_update(
         state_path=tmp_path / "state" / "update_check.json",
-        prefix=_tool_env(tool_dir / "litellm", UNPINNED),
+        prefix=_tool_env(tool_dir / "litellm", _receipt_linking_lite_into(tmp_path / "bin")),
         auto_update=True,
-        environ={"PATH": "/usr/bin", "UV_TOOL_DIR": str(tmp_path / "other-tools"), "LITELLM_PROXY_API_KEY": "key"},
+        environ={
+            "PATH": "/usr/bin",
+            "UV_TOOL_DIR": str(tmp_path / "other-tools"),
+            "UV_TOOL_BIN_DIR": str(tmp_path / "other-bin"),
+            "LITELLM_PROXY_API_KEY": "key",
+        },
         installed="1.110.0",
         fetch_latest=lambda: "1.111.0",
         run=lambda command, env: envs.append(env),
         which=_which_uv,
     )
-    assert envs == [{"PATH": "/usr/bin", "UV_TOOL_DIR": str(tool_dir)}]
+    assert envs == [{"PATH": "/usr/bin", "UV_TOOL_DIR": str(tool_dir), "UV_TOOL_BIN_DIR": str(tmp_path / "bin")}]
 
 
-def test_lite_update_upgrades_the_tool_directory_lite_runs_from(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_lite_update_upgrades_the_install_lite_runs_from(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     tool_dir: Final = tmp_path / "tools"
     (tool_dir / "litellm").mkdir(parents=True)
     bin_dir: Final = tmp_path / "bin"
     bin_dir.mkdir()
     uv_call: Final = tmp_path / "uv_call"
     fake_uv: Final = bin_dir / "uv"
-    fake_uv.write_text(f'#!/bin/sh\nprintf "%s %s" "$UV_TOOL_DIR" "$*" > "{uv_call}"\n', encoding="utf-8")
+    fake_uv.write_text(
+        f'#!/bin/sh\nprintf "%s %s %s" "$UV_TOOL_DIR" "$UV_TOOL_BIN_DIR" "$*" > "{uv_call}"\n', encoding="utf-8"
+    )
     fake_uv.chmod(0o755)
-    monkeypatch.setattr("sys.prefix", str(_tool_env(tool_dir / "litellm", UNPINNED)))
+    monkeypatch.setattr("sys.prefix", str(_tool_env(tool_dir / "litellm", _receipt_linking_lite_into(bin_dir))))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("UV_TOOL_DIR", str(tmp_path / "other-tools"))
+    monkeypatch.setenv("UV_TOOL_BIN_DIR", str(tmp_path / "other-bin"))
     assert CliRunner().invoke(cli, ["update"]).exit_code == 0
-    assert uv_call.read_text(encoding="utf-8") == f"{tool_dir} tool upgrade litellm"
+    assert uv_call.read_text(encoding="utf-8") == f"{tool_dir} {bin_dir} tool upgrade litellm"

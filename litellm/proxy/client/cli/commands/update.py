@@ -52,6 +52,7 @@ class _ToolReceipt(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     requirements: tuple[Mapping[str, object], ...] = ()
+    entrypoints: tuple[Mapping[str, object], ...] = ()
 
 
 class _Receipt(BaseModel):
@@ -108,12 +109,30 @@ def uv_receipt(prefix: Path) -> str:
         return ""
 
 
-def _litellm_requirements(receipt: str) -> tuple[Mapping[str, object], ...]:
+def _parse_receipt(receipt: str) -> _ToolReceipt:
     try:
-        parsed: Final = _Receipt.model_validate(_OBJECT.validate_python(tomlkit.parse(receipt).unwrap()))
+        return _Receipt.model_validate(_OBJECT.validate_python(tomlkit.parse(receipt).unwrap())).tool
     except (TOMLKitError, ValidationError):
-        return ()
-    return tuple(requirement for requirement in parsed.tool.requirements if requirement.get("name") == "litellm")
+        return _ToolReceipt()
+
+
+def _litellm_requirements(receipt: str) -> tuple[Mapping[str, object], ...]:
+    return tuple(
+        requirement for requirement in _parse_receipt(receipt).requirements if requirement.get("name") == "litellm"
+    )
+
+
+def _lite_executable_dir(receipt: str) -> str | None:
+    install_paths: Final = tuple(
+        entrypoint.get("install-path")
+        for entrypoint in _parse_receipt(receipt).entrypoints
+        if entrypoint.get("name") == "lite"
+    )
+    match install_paths:
+        case (str() as install_path, *_):
+            return str(Path(install_path).parent)
+        case _:
+            return None
 
 
 def is_unpinned_uv_tool(receipt: str) -> bool:
@@ -161,9 +180,14 @@ def _without_proxy_credentials(environ: Mapping[str, str]) -> Mapping[str, str]:
 
 
 def package_manager_env(environ: Mapping[str, str], prefix: Path) -> Mapping[str, str]:
-    """The environment for uv, pointed at the tool directory this install lives in, since uv only reads it from
-    `UV_TOOL_DIR`, and without the proxy credentials `lite` reads from it"""
-    return {**_without_proxy_credentials(environ), "UV_TOOL_DIR": str(prefix.parent)}
+    """The environment for uv, pointed at the directories this install and its `lite` executable live in, since uv
+    only reads them from `UV_TOOL_DIR` and `UV_TOOL_BIN_DIR`, and without the proxy credentials `lite` reads from it"""
+    executable_dir: Final = _lite_executable_dir(uv_receipt(prefix))
+    return {
+        **_without_proxy_credentials(environ),
+        "UV_TOOL_DIR": str(prefix.parent),
+        **({} if executable_dir is None else {"UV_TOOL_BIN_DIR": executable_dir}),
+    }
 
 
 def spawn_background_update(working_dir: Path) -> "subprocess.Popen[bytes]":
