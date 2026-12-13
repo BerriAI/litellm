@@ -5112,6 +5112,56 @@ async def test_a_v2_spend_row_hook_deferred_behind_a_streams_success_log_sees_it
 
 
 @pytest.mark.asyncio
+async def test_a_v2_failure_hook_sees_when_the_call_ended_whatever_the_client_body_carries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Hook, on
+    from litellm.integrations.custom_logger_v2.host import reset_host_for_tests
+    from litellm.proxy.utils import FAILURE_ROW_END_TIME_KEY, ProxyLogging
+
+    class V2FailureHook(CustomLoggerV2):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ends: tuple[float | None, ...] = ()
+
+        @on(Hook.post_call_failure)
+        async def post_call_failure(self, view: object, ctx: CallContext[object]) -> None:
+            assert ctx.call is not None
+            self.ends = (*self.ends, ctx.call.timing.end)
+
+    call_ended: Final = datetime(2026, 1, 1, 0, 0, 5, tzinfo=timezone.utc)
+    logging_obj: Final = Logging(
+        model="gpt-5-mini",
+        messages=[{"role": "user", "content": "Reply with ok"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="failed-call",
+        function_id="failed-call",
+    )
+    logging_obj.model_call_details["end_time"] = call_ended
+    v2_failure_hook: Final = V2FailureHook()
+    monkeypatch.setattr(litellm, "callbacks", [v2_failure_hook])
+    reset_host_for_tests()
+    try:
+        await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
+            request_data={
+                FAILURE_ROW_END_TIME_KEY: 1700000000,
+                "model": "gpt-5-mini",
+                "litellm_logging_obj": logging_obj,
+            },
+            original_exception=ValueError("no deployment for gpt-5-mini"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/chat/completions"),
+        )
+        await _eventually(lambda: bool(v2_failure_hook.ends))
+    finally:
+        reset_host_for_tests()
+
+    assert v2_failure_hook.ends == (call_ended.timestamp(),)
+
+
+@pytest.mark.asyncio
 async def test_a_failure_hook_deferred_behind_a_streams_success_log_sees_the_clients_own_end_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

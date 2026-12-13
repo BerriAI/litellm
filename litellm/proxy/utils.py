@@ -2200,6 +2200,12 @@ FAILURE_ROW_ALREADY_WRITTEN: Final = object()
 
 FAILURE_ROW_END_TIME_KEY: Final = "litellm_failure_row_end_time"
 
+
+def failure_row_end_time(request: Mapping[str, object]) -> datetime | None:
+    failed_at: Final = request.get(FAILURE_ROW_END_TIME_KEY)
+    return failed_at if isinstance(failed_at, datetime) else None
+
+
 GUARDRAIL_ENDPOINT_FAILURE_KEY: Final = "litellm_guardrail_endpoint_failure"
 GUARDRAIL_ENDPOINT_FAILURE: Final = object()
 """Stored under ``GUARDRAIL_ENDPOINT_FAILURE_KEY`` by ``/apply_guardrail`` when a request it had set up fails, so the
@@ -5541,7 +5547,7 @@ class ProxyLogging:
                 failure_request,
                 user_api_key_dict,
                 logging_obj,
-                failure_request.get(FAILURE_ROW_END_TIME_KEY),
+                failure_row_end_time(failure_request),
             ),
         )
         return run.transformed

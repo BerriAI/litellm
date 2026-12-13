@@ -1,6 +1,7 @@
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from datetime import datetime
 from types import MappingProxyType
 from typing import Final, Protocol
 
@@ -172,7 +173,10 @@ def proxy_call_facts(
 
 
 def post_call_facts(
-    data: Mapping[str, object] | None, auth: object = None, logging_obj: object = None, end_time: object = None
+    data: Mapping[str, object] | None,
+    auth: object = None,
+    logging_obj: object = None,
+    end_time: datetime | None = None,
 ) -> CallFacts:
     request: Final = data or {}
     facts_of: Final = getattr(logging_obj or request.get("litellm_logging_obj"), "v2_call_facts", None)
