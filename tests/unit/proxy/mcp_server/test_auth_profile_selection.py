@@ -855,10 +855,12 @@ async def test_first_grant_wins_even_when_its_profile_disappears(names: tuple[st
 
 @pytest.mark.asyncio
 async def test_token_preflight_has_a_per_request_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    workers: Final = set[int]()
     active: Final = asyncio.Queue[None](maxsize=16)
     overlap: Final = asyncio.Event()
 
     async def preflight(server: MCPServer, caller: UserAPIKeyAuth | None) -> None:
+        workers.add(id(asyncio.current_task()))
         active.put_nowait(None)
         if active.qsize() > 1:
             overlap.set()
@@ -870,5 +872,18 @@ async def test_token_preflight_has_a_per_request_limit(monkeypatch: pytest.Monke
     source: Final = _Source((_grants({s.server_id: "ops" for s in servers}),))
     result: Final = await resolve_effective_servers(servers, None, source)
     assert overlap.is_set() and active.empty()
+    assert len(workers) <= 16
     assert len(source.calls) == 1
     assert [s.server_id for s in result.usable] == [s.server_id for s in servers]
+
+
+@pytest.mark.asyncio
+async def test_a_batch_preserves_resolved_entries_when_another_server_loses_its_profile() -> None:
+    selected: Final = await resolve_usable_server(_server("a"), None, _Source((_grants({"a": "Build"}),)))
+    plain: Final = _server("b", profiles=())
+    source: Final = _Source((_grants({"a": "gone", "b": "gone"}),))
+    result: Final = await resolve_effective_servers((selected, plain, selected), None, source)
+    assert result.usable == (selected, selected)
+    assert result.left_out == ((plain, MissingProfile("b", "gone")),)
+    assert len(source.calls) == 1
+    assert (await resolve_effective_servers(result.usable, None, _ForbiddenSource())).usable == result.usable

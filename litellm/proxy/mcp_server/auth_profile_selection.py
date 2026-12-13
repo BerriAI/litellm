@@ -346,6 +346,12 @@ async def resolve_effective_server(
     if server.uses_auth_profile:
         return server
     carriers: Final = await _read_grants(caller, source)
+    return await _resolve_with_grants(server, caller, carriers, preflight_token=preflight_token)
+
+
+async def _resolve_with_grants(
+    server: MCPServer, caller: UserAPIKeyAuth | None, carriers: GrantOutcome, *, preflight_token: bool
+) -> MCPServer | UnusableProfile:
     if isinstance(carriers, UnreadableGrants):
         return carriers
     selection: Final = select_auth_profile(server, carriers)
@@ -391,17 +397,26 @@ async def resolve_effective_servers(
     *,
     preflight_token: bool = True,
 ) -> ServerResolutions:
-    slots: Final = asyncio.Semaphore(_MAX_CONCURRENT_PREFLIGHTS)
+    pending: Final = tuple(i for i, server in enumerate(servers) if not server.uses_auth_profile)
+    carriers: Final = await _read_grants(caller, source) if pending else ()
+    if not isinstance(carriers, UnreadableGrants) and not any(carriers):
+        return ServerResolutions(tuple(Resolution(server, server) for server in servers))
 
-    async def resolve(server: MCPServer) -> MCPServer | UnusableProfile:
-        async with slots:
-            return await resolve_effective_server(server, caller, source, preflight_token=preflight_token)
+    outcomes: Final = [Resolution(server, server) for server in servers]
+    indices: Final = iter(pending)
 
-    with shared_grant_memo():
-        outcomes: Final = await asyncio.gather(*(resolve(server) for server in servers))
-    resolutions: Final = ServerResolutions(
-        tuple(Resolution(server, outcome) for server, outcome in zip(servers, outcomes, strict=True))
-    )
+    async def resolve_pending() -> None:
+        for index in indices:
+            outcomes[index] = Resolution(
+                servers[index],
+                await _resolve_with_grants(servers[index], caller, carriers, preflight_token=preflight_token),
+            )
+
+    if len(pending) == 1 or not preflight_token or isinstance(carriers, UnreadableGrants):
+        await resolve_pending()
+    else:
+        await asyncio.gather(*(resolve_pending() for _ in range(min(len(pending), _MAX_CONCURRENT_PREFLIGHTS))))
+    resolutions: Final = ServerResolutions(tuple(outcomes))
     left_out: Final = resolutions.left_out
     if left_out:
         verbose_proxy_logger.warning(
