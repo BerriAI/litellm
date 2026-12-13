@@ -12123,6 +12123,16 @@ def test_chat_transform_request_answers_400_naming_a_bare_string_content_part(
     )
 
 
+class _ConfigWithABrokenBillingSetting(AnthropicConfig):
+    def should_strip_billing_metadata(self) -> bool:
+        raise AttributeError("'Settings' object has no attribute 'strip_billing'", name="strip_billing", obj=object())
+
+
+def test_a_server_side_attribute_error_while_reading_the_system_prompt_stays_a_server_error(local_model_cost_map):
+    with pytest.raises(AttributeError, match="strip_billing"):
+        _chat_request(_ConfigWithABrokenBillingSetting(), UNFLAGGED_CLAUDE, [{"role": "system", "content": "Hi"}, _ASK])
+
+
 @pytest.mark.parametrize(("role", "type_name"), [(["user"], "list"), ({"name": "user"}, "dict"), ([], "list")])
 def test_chat_transform_request_names_a_non_string_role_on_a_cache_marked_message_under_drop_params(
     local_model_cost_map, role: object, type_name: str

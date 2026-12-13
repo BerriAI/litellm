@@ -378,8 +378,21 @@ _MESSAGE: Final = BodyParamShape(
     accepted=(Mapping,), description="an object", null_allowed=False, fields=_CONTENT_ITEMS
 )
 _CHAT_MESSAGES: Final = BodyParamShape(accepted=(list,), description="an array", items=_MESSAGE)
+_ANTHROPIC_CONTENT: Final = BodyParamShape(
+    accepted=(object,),
+    description="any value",
+    items=BodyParamShape(accepted=(Mapping,), description="an object", null_allowed=False),
+)
 _ANTHROPIC_MESSAGES: Final = BodyParamShape(
-    accepted=(list,), description="an array", null_allowed=False, items=_MESSAGE
+    accepted=(list,),
+    description="an array",
+    null_allowed=False,
+    items=BodyParamShape(
+        accepted=(Mapping,),
+        description="an object",
+        null_allowed=False,
+        fields=MappingProxyType({"content": _ANTHROPIC_CONTENT}),
+    ),
 )
 # A single input item object is still accepted because the bridged providers wrap it into a one-item list.
 _RESPONSES_INPUT: Final = BodyParamShape(
@@ -433,7 +446,9 @@ BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = 
                 "stream_options": _OBJECT,
             }
         ),
-        "anthropic_messages": MappingProxyType({"messages": _ANTHROPIC_MESSAGES, "tools": _ANTHROPIC_TOOLS}),
+        "anthropic_messages": MappingProxyType(
+            {"messages": _ANTHROPIC_MESSAGES, "system": _ANTHROPIC_CONTENT, "tools": _ANTHROPIC_TOOLS}
+        ),
         "aresponses": MappingProxyType({"input": _RESPONSES_INPUT, "tools": _RESPONSES_TOOLS}),
     }
 )

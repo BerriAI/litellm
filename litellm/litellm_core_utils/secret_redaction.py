@@ -196,6 +196,11 @@ def _traceback_reason(traceback_text: str) -> str | None:
     return next((line.strip() for line in frames.split("\n") if line.strip() and not line[0].isspace()), None)
 
 
+def embedded_traceback_reason(value: str) -> str | None:
+    _, marker, traceback_text = value.partition(_TRACEBACK_MARKER)
+    return _traceback_reason(traceback_text) if marker else None
+
+
 def _without_traceback(segment: str) -> str:
     head, marker, traceback_text = segment.partition(_TRACEBACK_MARKER)
     if not marker:

@@ -1753,8 +1753,19 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
             "anthropic_messages",
             {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}, True]}], "max_tokens": 16},
             "messages[0].content[1]",
-            "/v1/messages: Invalid type for 'messages[0].content[1]': expected an object or a string, but got a "
-            "boolean instead.",
+            "/v1/messages: Invalid type for 'messages[0].content[1]': expected an object, but got a boolean instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": [{"role": "user", "content": ["Say hi"]}], "max_tokens": 16},
+            "messages[0].content[0]",
+            "/v1/messages: Invalid type for 'messages[0].content[0]': expected an object, but got a string instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 16, "system": ["Be brief."]},
+            "system[0]",
+            "/v1/messages: Invalid type for 'system[0]': expected an object, but got a string instead.",
         ),
         (
             "aresponses",
@@ -1892,7 +1903,8 @@ def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
         ("aresponses", {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Hello"}]}]}),
         ("aresponses", {"input": [{"type": "function_call_output", "call_id": "c1", "output": "42"}]}),
         ("aresponses", {"input": [{"role": "user", "content": ["Say hi"]}]}),
-        ("anthropic_messages", {"messages": [{"role": "user", "content": ["Hello"]}], "max_tokens": 16}),
+        ("anthropic_messages", {"messages": [], "max_tokens": 16, "system": "Be brief."}),
+        ("anthropic_messages", {"messages": [], "max_tokens": 16, "system": [{"type": "text", "text": "Be brief."}]}),
         ("acompletion", {"tool_choice": "auto"}),
         ("acompletion", {"tool_choice": None}),
         ("acompletion", {"tool_choice": {"type": "function", "function": {"name": "f"}}}),
