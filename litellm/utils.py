@@ -23,6 +23,7 @@ import random
 import re
 import struct
 import subprocess
+import sys
 
 # What is this?
 ## Generic utils.py file. Problem-specific utils (e.g. 'cost calculation), should all be in `litellm_core_utils/`.
@@ -41,6 +42,7 @@ from io import StringIO
 from os.path import abspath, dirname, join
 from pathlib import PurePath
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 import dotenv
 import httpx
@@ -128,6 +130,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     fetch_registration_document,
     model_cost_inputs,
 )
+from litellm.litellm_core_utils.loaded_types import is_custom_guardrail
 from litellm.litellm_core_utils.model_cost_table import (
     AliasedCostEntry,
     FailedLookup,
@@ -159,9 +162,19 @@ from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
 from litellm.rust_bridge.configuration import Decision
 
+if TYPE_CHECKING:
+    import litellm.utils as _lazy
+    from litellm.integrations.custom_guardrail import CustomGuardrail as CustomGuardrail
+    from litellm.litellm_core_utils.tokenizers.anthropic_tokenizer_json import claude_json_str as claude_json_str
+    from litellm.llms.base_llm.evals.transformation import BaseEvalsAPIConfig as BaseEvalsAPIConfig
+    from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig as BaseResponsesAPIConfig
+    from litellm.llms.base_llm.skills.transformation import BaseSkillsAPIConfig as BaseSkillsAPIConfig
+    from litellm.types.llm_response_types import LLMResponseTypes as LLMResponseTypes
+else:
+    _lazy = sys.modules[__name__]  # rebind-ok: type checkers read the import above instead
+
 _CachingHandlerResponse = None
 _LLMCachingHandler = None
-_CustomGuardrail = None
 
 
 @lru_cache(maxsize=None)
@@ -199,20 +212,6 @@ def _snapshot_exception_for_hook(exception: Exception) -> Exception:
         return snapshot
     except Exception:  # noqa: BLE001  # any snapshot failure must fall back to the live object, not break the failure path
         return exception
-
-
-def _get_cached_custom_guardrail():
-    """
-    Get cached CustomGuardrail class.
-    Lazy imports on first call to avoid loading custom_guardrail at import time.
-    Subsequent calls use cached class for better performance.
-    """
-    global _CustomGuardrail
-    if _CustomGuardrail is None:
-        from litellm.integrations.custom_guardrail import CustomGuardrail
-
-        _CustomGuardrail = CustomGuardrail
-    return _CustomGuardrail
 
 
 def _get_cached_caching_handler_response():
@@ -294,7 +293,6 @@ from litellm.types.utils import (
     ImageResponse,
     LlmProviders,
     LlmProvidersSet,
-    LLMResponseTypes,
     Message,
     ModelInfo,
     ModelInfoBase,
@@ -335,20 +333,6 @@ _BACKFILL_MODES: Final[frozenset[str]] = frozenset({"chat", "responses"})
 #  Thank you users! We ❤️ you! - Krrish & Ishaan
 
 
-try:
-    # Python 3.9+
-    with (
-        resources.files("litellm.litellm_core_utils.tokenizers")
-        .joinpath("anthropic_tokenizer.json")
-        .open("r", encoding="utf-8") as f
-    ):
-        json_data = TypeAdapter(object).validate_python(json.load(f))
-except (ImportError, AttributeError, TypeError):
-    with resources.open_text("litellm.litellm_core_utils.tokenizers", "anthropic_tokenizer.json") as f:
-        json_data = TypeAdapter(object).validate_python(json.load(f))
-
-# Convert to str (if necessary)
-claude_json_str = json.dumps(json_data)
 import importlib.metadata
 from collections.abc import (
     AsyncIterator,
@@ -363,7 +347,7 @@ from collections.abc import (
     Sized,
 )
 from collections.abc import Set as AbstractSet
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from typing import Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 from typing_extensions import assert_never
 
@@ -532,9 +516,6 @@ if TYPE_CHECKING:
 
 from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.base_llm.completion.transformation import BaseTextCompletionConfig
-from litellm.llms.base_llm.evals.transformation import BaseEvalsAPIConfig
-from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
-from litellm.llms.base_llm.skills.transformation import BaseSkillsAPIConfig
 from litellm.secret_managers.main import (
     API_KEY_OIDC_SECRET_PREFIXES,
     GOOGLE_OIDC_SECRET_PREFIX,
@@ -547,14 +528,7 @@ from litellm.secret_managers.main import (
 )
 
 from ._logging import WarningLogger, is_debugging_on, verbose_logger
-from .caching.caching import (
-    AzureBlobCache,
-    Cache,
-    QdrantSemanticCache,
-    RedisCache,
-    RedisSemanticCache,
-    S3Cache,
-)
+from .caching.caching import Cache, RedisCache
 from .exceptions import (
     APIConnectionError,
     APIError,
@@ -580,7 +554,6 @@ if TYPE_CHECKING:
     from litellm import MockException
     from litellm.litellm_core_utils.reasoning_effort_strength import ReasoningEffortRounding
 
-from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.hook_point_fields import ResultFields
 from litellm.integrations.custom_logger_v2.legacy import (
@@ -845,9 +818,8 @@ def get_applied_guardrails(kwargs: dict[str, object]) -> list[str]:
 
     request_guardrails: Final = get_request_guardrails(kwargs)
     applied_guardrails: Final[list[str]] = []
-    CustomGuardrail: Final = _get_cached_custom_guardrail()
     for callback in litellm.callbacks:
-        if callback is not None and isinstance(callback, CustomGuardrail):
+        if is_custom_guardrail(callback):
             if callback.guardrail_name is not None:
                 if callback.default_on is True or json_contains(request_guardrails, callback.guardrail_name):
                     applied_guardrails.append(callback.guardrail_name)
@@ -2226,9 +2198,8 @@ def _unstreamed_when_post_call_guardrails_apply(
     ):
         return kwargs
     streamed_request: Final = _guardrail_view_of_requested_stream(kwargs)
-    custom_guardrail_class: Final = _get_cached_custom_guardrail()
     if not any(
-        isinstance(callback, custom_guardrail_class) and callback.runs_post_call_deployment_hook(streamed_request)
+        is_custom_guardrail(callback) and callback.runs_post_call_deployment_hook(streamed_request)
         for callback in litellm.callbacks
     ):
         return kwargs
@@ -2317,12 +2288,12 @@ async def _post_deployment_success(
             response,
             callback.async_post_call_success_deployment_hook(
                 request_data,  # pyright: ignore[reportArgumentType]  # the attempt's request dict
-                cast(LLMResponseTypes, response),
+                cast("LLMResponseTypes", response),
                 call_type,
             ),
         )
     except Exception:  # noqa: BLE001  # a broken callback must not fail a completed request
-        if isinstance(callback, CustomGuardrail):
+        if is_custom_guardrail(callback):
             raise
         verbose_logger.exception(
             "async_post_call_success_deployment_hook error in %s for call_type=%s",
@@ -2643,9 +2614,10 @@ def client(original_function):
 
             ## LOAD CREDENTIALS
             load_credentials_from_list(kwargs, call_type)
-            from litellm.llms.github_copilot.per_user_auth import attach_github_copilot_user_session
+            if "litellm_credential_name" in kwargs or any(str(key).startswith("github_copilot_") for key in kwargs):
+                from litellm.llms.github_copilot.per_user_auth import attach_github_copilot_user_session
 
-            attach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
+                attach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             kwargs["litellm_logging_obj"] = logging_obj
             LLMCachingHandler: Final = _get_cached_llm_caching_handler()
             _llm_caching_handler: Final[LLMCachingHandler] = LLMCachingHandler(
@@ -6657,7 +6629,9 @@ def get_optional_params(
             drop_params=bool(drop_params),
             allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
-    elif litellm.VertexAIAnthropicConfig.is_supported_model(model=model, custom_llm_provider=custom_llm_provider):
+    elif custom_llm_provider in ("vertex_ai", "vertex_ai_beta") and litellm.VertexAIAnthropicConfig.is_supported_model(
+        model=model, custom_llm_provider=custom_llm_provider
+    ):
         optional_params = litellm.VertexAIAnthropicConfig().map_openai_params(
             model=model,
             non_default_params=non_default_params,
@@ -9347,7 +9321,7 @@ def validate_environment(
 
 
 def acreate(*args: object, **kwargs: object):  ## Thin client to handle the acreate langchain call
-    return litellm.acompletion(*args, **kwargs)
+    return litellm.acompletion(*args, **kwargs)  # pyright: ignore[reportArgumentType]  # forwards the caller's keyword arguments unchanged
 
 
 def valid_model(model: str):
@@ -10861,8 +10835,8 @@ class ProviderConfigManager:
                 lambda: litellm.VercelAIGatewayConfig(),
                 False,
             ),
-            LlmProviders.EDENAI: (litellm.EdenAIChatConfig, False),
-            LlmProviders.FAL_AI: (litellm.FalAIChatConfig, False),
+            LlmProviders.EDENAI: (lambda: litellm.EdenAIChatConfig(), False),
+            LlmProviders.FAL_AI: (lambda: litellm.FalAIChatConfig(), False),
             LlmProviders.COMETAPI: (lambda: litellm.CometAPIConfig(), False),
             LlmProviders.DATAROBOT: (lambda: litellm.DataRobotConfig(), False),
             LlmProviders.GEMINI: (lambda: litellm.GoogleAIStudioGeminiConfig(), False),
@@ -11720,7 +11694,7 @@ class ProviderConfigManager:
     @staticmethod
     def get_provider_skills_api_config(
         provider: LlmProviders,
-    ) -> BaseSkillsAPIConfig | None:
+    ) -> _lazy.BaseSkillsAPIConfig | None:
         """
         Get provider-specific Skills API configuration
 
@@ -11737,7 +11711,7 @@ class ProviderConfigManager:
     @staticmethod
     def get_provider_evals_api_config(
         provider: LlmProviders,
-    ) -> BaseEvalsAPIConfig | None:
+    ) -> _lazy.BaseEvalsAPIConfig | None:
         """
         Get provider-specific Evals API configuration
 

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TypeVar
 
 from typing_extensions import TypeIs  # noqa: TID251  # narrows a duck-typed value to the Protocol its caller reads
@@ -19,3 +20,7 @@ def require_attributes(value: object, shape: type[_Shape], *names: str) -> _Shap
     for name in names:
         getattr(value, name)
     raise AttributeError(f"{type(value).__name__!r} object lacks {names!r}")
+
+
+def as_object_list(value: object) -> Sequence[object] | None:
+    return value if isinstance(value, list) else None

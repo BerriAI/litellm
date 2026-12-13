@@ -1,3 +1,5 @@
+from litellm._lazy_imports import resolve_lazy_attribute
+
 """
 litellm.Router Types - includes RouterConfig, UpdateRouterConfig, ModelInfo etc
 """
@@ -39,66 +41,10 @@ from litellm.types.router_weights import RouterWeights
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.router_api import RoutingContext as RouterContext
+    from litellm.types.utils import (
+        CustomPricingLiteLLMParams as CustomPricingLiteLLMParams,  # noqa: PLC0414  # public re-export
+    )
 
-
-import datetime  # noqa: F401  # kept importable from this module
-import re  # noqa: F401  # kept importable from this module
-from collections.abc import (
-    Container as Container,
-)
-from typing import (
-    ClassVar as ClassVar,
-)
-from zoneinfo import (
-    ZoneInfo as ZoneInfo,
-)
-from zoneinfo import (
-    ZoneInfoNotFoundError as ZoneInfoNotFoundError,
-)
-
-from pydantic import (
-    BeforeValidator as BeforeValidator,
-)
-from pydantic import (
-    StrictInt as StrictInt,
-)
-from pydantic import (
-    TypeAdapter as TypeAdapter,
-)
-from pydantic import (
-    ValidationError as ValidationError,
-)
-from pydantic import (
-    ValidationInfo as ValidationInfo,
-)
-from pydantic import (
-    ValidatorFunctionWrapHandler as ValidatorFunctionWrapHandler,
-)
-from pydantic import (
-    WrapValidator as WrapValidator,
-)
-
-from litellm._logging import (
-    verbose_logger as verbose_logger,
-)
-from litellm._uuid import (
-    uuid as uuid,
-)
-from litellm.litellm_core_utils.completion_timeout import (
-    CompletionTimeout as CompletionTimeout,
-)
-from litellm.litellm_core_utils.core_helpers import (
-    normalize_drop_params as normalize_drop_params,
-)
-from litellm.litellm_core_utils.provider_affinity import (
-    validate_provider_affinity_header_name as validate_provider_affinity_header_name,
-)
-from litellm.types.llms.bedrock import (
-    AwsSessionTag as AwsSessionTag,
-)
-from litellm.types.utils import (
-    CooldownDeploymentInfo as CooldownDeploymentInfo,
-)
 
 from .completion import CompletionRequest
 from .embedding import EmbeddingRequest
@@ -109,9 +55,6 @@ from .search import SearchProvider
 from .utils import (
     # private alias: `from .types.router import *` would rebind a public Final in litellm/__init__.py
     API_KEY_SECRET_REFERENCE_REJECTION as _API_KEY_SECRET_REFERENCE_REJECTION,
-)
-from .utils import (
-    CustomPricingLiteLLMParams as CustomPricingLiteLLMParams,
 )
 from .utils import (
     MirroredPricingParams,
@@ -1040,3 +983,7 @@ class ForwardedClientHeaders(BaseModel):
         """Whether ``name`` still holds the value the proxy forwarded, rather than one a later hook set."""
         stamped: Final = self.digests.get(name.lower())
         return stamped is not None and hmac.compare_digest(stamped, _forwarded_header_digest(value))
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

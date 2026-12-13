@@ -79,9 +79,7 @@ class LiteLLMResponsesInteractionsHandler:
         # Call litellm.responses()
         # Note: litellm.responses() returns Union[ResponsesAPIResponse, BaseResponsesAPIStreamingIterator]
         # but the type checker may see it as a coroutine in some contexts
-        responses_fn: Final[Callable[..., ResponsesAPIResponse | BaseResponsesAPIStreamingIterator]] = vars(litellm)[
-            "responses"
-        ]
+        responses_fn: Final[Callable[..., ResponsesAPIResponse | BaseResponsesAPIStreamingIterator]] = litellm.responses  # pyright: ignore[reportAssignmentType]  # a synchronous call never returns the coroutine
         responses_response: Final = responses_fn(
             **responses_request,
         )

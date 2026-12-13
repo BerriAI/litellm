@@ -1,10 +1,19 @@
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 import litellm
+from litellm._providers import BoundProviders
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
-from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
+from litellm.litellm_core_utils.loaded_types import is_azure_ai_studio_config
 from litellm.types.utils import LlmProviders, LlmProvidersSet
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 
 def get_supported_openai_params(
@@ -59,9 +68,7 @@ def get_supported_openai_params(
 
     if provider_config and request_type == "chat_completion":
         azure_ai_gpt_5_base_model: Final = (
-            provider_config.gpt_5_base_model(model, base_model)
-            if isinstance(provider_config, litellm.AzureAIStudioConfig)
-            else None
+            provider_config.gpt_5_base_model(model, base_model) if is_azure_ai_studio_config(provider_config) else None
         )
         supported_params = provider_config.get_supported_openai_params(model=azure_ai_gpt_5_base_model or model)
         if azure_ai_gpt_5_base_model is None and base_model and base_model != model:
@@ -112,7 +119,7 @@ def get_supported_openai_params(
     elif custom_llm_provider == "groq":
         return litellm.GroqChatConfig().get_supported_openai_params(model=model)
     elif custom_llm_provider == "bedrock_mantle":
-        return bedrock_mantle_chat_config(model).get_supported_openai_params(model=model)
+        return _providers.bedrock_mantle_chat_config(model).get_supported_openai_params(model=model)
     elif custom_llm_provider == "hosted_vllm":
         return litellm.HostedVLLMChatConfig().get_supported_openai_params(model=model)
     elif custom_llm_provider == "vllm":

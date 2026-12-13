@@ -3,6 +3,7 @@ Utility functions for cleaning up async HTTP clients to prevent resource leaks.
 """
 
 import asyncio
+import sys
 from collections.abc import Iterable
 from typing import Final, Protocol
 
@@ -77,14 +78,14 @@ async def close_litellm_async_clients():
 
     # Close the global base_llm_aiohttp_handler instance (issue #12443)
     # This is used by Gemini and other providers that use aiohttp
-    if hasattr(litellm, "base_llm_aiohttp_handler"):
-        base_handler: Final = getattr(litellm, "base_llm_aiohttp_handler", None)
-        if isinstance(base_handler, BaseLLMAIOHTTPHandler) and hasattr(base_handler, "close"):
-            try:
-                await base_handler.close()
-            except Exception:
-                # Silently ignore errors during cleanup
-                pass
+    main_module: Final = sys.modules.get("litellm.main")
+    base_handler: Final[object] = None if main_module is None else vars(main_module).get("base_llm_aiohttp_handler")
+    if isinstance(base_handler, BaseLLMAIOHTTPHandler) and hasattr(base_handler, "close"):
+        try:
+            await base_handler.close()
+        except Exception:
+            # Silently ignore errors during cleanup
+            pass
 
 
 def register_async_client_cleanup():
