@@ -10,6 +10,8 @@ from typing import Final
 
 from pydantic import BaseModel
 
+from litellm.proxy._types import UserAPIKeyAuth
+
 GOLDEN_PATH: Final = (
     Path(__file__).resolve().parents[1] / "unit" / "proxy" / "hooks" / "parallel_request_limiter_v3_golden.json"
 )
@@ -68,7 +70,8 @@ def plain(value: object, origin: float) -> object:
         case BaseException():
             return {"__error__": type(value).__name__, "text": _text(str(value), origin)}
         case BaseModel():
-            return {"__model__": type(value).__name__, **_mapping(value.model_dump(mode="json"), origin)}
+            exclude: Final = {"allowed_ips"} if isinstance(value, UserAPIKeyAuth) and value.allowed_ips is None else None
+            return {"__model__": type(value).__name__, **_mapping(value.model_dump(mode="json", exclude=exclude), origin)}
         case SimpleNamespace():
             return {"__namespace__": _mapping(vars(value), origin)}
         case Mapping():
@@ -123,12 +126,16 @@ class Golden:
     def anchor(self, start: datetime) -> None:
         self.origin = start.timestamp()
 
-    def agree(self, native: object, context: object = None) -> None:
+    def upcoming(self, context: object = None) -> object:
         expected: Final = self.expected.get(self.case)
         assert expected is not None, f"{self.case} has no recorded golden values"
         assert self.position < len(expected), (self.case, self.position, context)
+        return expected[self.position]
+
+    def agree(self, native: object, context: object = None) -> None:
+        expected: Final = self.upcoming(context)
         actual: Final = plain(native, self.origin)
-        assert matches(expected[self.position], actual), (self.case, self.position, context, expected[self.position])
+        assert matches(expected, actual), (self.case, self.position, context, expected, actual)
         self.position += 1
 
     def finish_case(self) -> None:

@@ -4,18 +4,25 @@ import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, runtime_checkable
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
+from litellm.proxy.agent_endpoints.identity_store import evict_cached_bindings
 from litellm.proxy.agent_endpoints.kill_switch import restore_kill_switch
-from litellm.proxy.agent_endpoints.managed_identity import managed_write_fields, raise_identity_failure
+from litellm.proxy.agent_endpoints.managed_identity import (
+    IdentityHistoryEntry,
+    managed_write_fields,
+    raise_identity_failure,
+)
+from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
@@ -28,7 +35,7 @@ from litellm.repositories.table_repositories import (
     RetiredAgentIdentityRepository,
 )
 from litellm.types.agents import AgentConfig, AgentKillSwitchConfig, AgentResponse, PatchAgentRequest
-from litellm.types.proxy.agent_identity import AgentIdentityFailure
+from litellm.types.proxy.agent_identity import AgentIdentityFailure, OktaIdentityConfig, identity_config_model
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -172,13 +179,38 @@ async def _managed_fields(
     updated_by: str,
     client: PrismaClient,
 ) -> Mapping[str, object]:
-    result: Final = managed_write_fields(incoming, existing, updated_by)
+    from litellm.proxy.proxy_server import litellm_jwtauth
+
+    okta_orgs: Final = MappingProxyType({issuer: okta.org for issuer, okta in okta_issuers(litellm_jwtauth).items()})
+    result: Final = managed_write_fields(incoming, existing, updated_by, okta_orgs)
     if isinstance(result, AgentIdentityFailure):
         raise_identity_failure(result, 400)
     history: Final = result.get("retired_identities")
     if history is None:
         return result
-    entry: Final = history["create"]
+    history_results: Final = tuple(
+        await asyncio.gather(*(_new_identity_history(entry, existing, client) for entry in history["create"]))
+    )
+    history_failure: Final = next(
+        (history_result for history_result in history_results if isinstance(history_result, AgentIdentityFailure)), None
+    )
+    if history_failure is not None:
+        raise_identity_failure(history_failure, 409)
+    additions: Final = tuple(
+        history_result
+        for history_result in history_results
+        if history_result is not None and not isinstance(history_result, AgentIdentityFailure)
+    )
+    return (
+        {**result, "retired_identities": {"create": additions}}
+        if additions
+        else MappingProxyType({key: value for key, value in result.items() if key != "retired_identities"})
+    )
+
+
+async def _new_identity_history(
+    entry: IdentityHistoryEntry, existing: AgentResponse | None, client: PrismaClient
+) -> IdentityHistoryEntry | AgentIdentityFailure | None:
     where: Final[LiteLLM_RetiredAgentIdentityWhereUniqueInput] = {
         "provider_tenant_id_client_id": {
             "provider": entry["provider"],
@@ -188,10 +220,52 @@ async def _managed_fields(
     }
     prior: Final = await RetiredAgentIdentityRepository(client, use_writer=True).table.find_unique(where=where)
     if prior is None:
-        return result
+        return entry
     if existing is None or prior.agent_id != existing.agent_id:
-        raise HTTPException(409, "Entra application was already registered to another agent")
-    return MappingProxyType({key: value for key, value in result.items() if key != "retired_identities"})
+        provider: Final = "Okta" if entry["provider"] == "okta" else "Entra"
+        return AgentIdentityFailure(message=f"{provider} application was already registered to another agent")
+    return None
+
+
+class _BoundIdentity(Protocol):
+    @property
+    def provider(self) -> str: ...
+    @property
+    def tenant_id(self) -> str: ...
+    @property
+    def client_id(self) -> str: ...
+
+
+@runtime_checkable
+class _HasWorkloadPrincipal(Protocol):
+    @property
+    def workload_principal_id(self) -> str | None: ...
+
+
+def _binding_cache_keys(identity: _BoundIdentity) -> tuple[tuple[str, str, str], ...]:
+    primary: Final = (identity.provider, identity.tenant_id, identity.client_id)
+    if isinstance(identity, _HasWorkloadPrincipal) and identity.workload_principal_id:
+        return (primary, (identity.provider, identity.tenant_id, identity.workload_principal_id))
+    return (primary,)
+
+
+async def _evict_cached_bindings(*identities: _BoundIdentity | None) -> None:
+    from itertools import chain
+
+    from litellm.proxy.proxy_server import user_api_key_cache
+
+    keys: Final = tuple(
+        chain.from_iterable(_binding_cache_keys(identity) for identity in identities if identity is not None)
+    )
+    await evict_cached_bindings(user_api_key_cache, keys)
+
+
+def _registration_conflict(agent: Mapping[str, object], existing_identity: object = None) -> HTTPException:
+    identity: Final = agent.get("identity") if agent.get("identity") is not None else existing_identity
+    provider_name: Final[object] = getattr(identity, "provider", None)
+    is_okta: Final = identity_config_model(identity) is OktaIdentityConfig or provider_name == "okta"
+    provider: Final = "Okta" if is_okta else "Entra"
+    return HTTPException(409, f"Agent name or {provider} application is already registered")
 
 
 def _dump_agent_params(raw: Mapping[str, object]) -> dict[str, object]:
@@ -421,20 +495,42 @@ class GrantMigrationResult(NamedTuple):
     missed: int
 
 
+def _readable_agent(db_agent: Mapping[str, object]) -> AgentResponse | None:
+    try:
+        return AgentResponse.model_validate(db_agent)
+    except ValidationError:
+        verbose_proxy_logger.warning("Skipping agent %s that this version cannot read", db_agent.get("agent_id"))
+        return None
+
+
 class AgentRegistry:
     def __init__(self):
         self.agent_list: list[AgentResponse] = []
         self.config_agents: tuple[AgentConfig, ...] = ()
         self.config_agent_legacy_ids: Mapping[str, str] = MappingProxyType({})
+        self.db_agent_names: frozenset[str] = frozenset()
 
     def reset_agent_list(self):
         self.agent_list = []
+        self.db_agent_names = frozenset()
 
     def register_agent(self, agent_config: AgentResponse):
         self.agent_list.append(agent_config)
 
     def deregister_agent(self, agent_name: str):
         self.agent_list = [agent for agent in self.agent_list if agent.agent_name != agent_name]
+        self.db_agent_names = self.db_agent_names.difference((agent_name,))
+
+    def register_agent_from_db(self, db_agent: Mapping[str, object]) -> bool:
+        name: Final = db_agent.get("agent_name")
+        if isinstance(name, str):
+            self.deregister_agent(agent_name=name)
+            self.db_agent_names = self.db_agent_names.union((name,))
+        readable: Final = _readable_agent(db_agent)
+        if readable is None:
+            return False
+        self.register_agent(agent_config=readable)
+        return True
 
     def get_agent_list(self, agent_names: Sequence[str] | None = None) -> tuple[AgentResponse, ...]:
         if agent_names is not None:
@@ -467,12 +563,12 @@ class AgentRegistry:
         """
         Register the agents declared in config.yaml and remember them for later rebuilds.
 
-        A config entry is skipped when its ``agent_name`` is already registered, so a
-        database record always wins over a config entry that reuses its name and the
-        registry never holds two agents under one name. Enforcing that here rather than
-        in the caller keeps the guarantee independent of the order the two sources load
-        in. Passing ``None`` leaves the remembered agents untouched; passing an empty
-        sequence clears them.
+        A config entry is skipped when its ``agent_name`` is already registered or reserved
+        by a database row, so a database record always wins over a config entry that reuses
+        its name and the registry never holds two agents under one name. Enforcing that here
+        rather than in the caller keeps the guarantee independent of the order the two
+        sources load in. Passing ``None`` leaves the remembered agents untouched; passing an
+        empty sequence clears them.
         """
         if agent_config is None:
             return
@@ -496,7 +592,7 @@ class AgentRegistry:
             if not all([agent_name, agent_card_params]):
                 continue
 
-            if any(agent.agent_name == agent_name for agent in self.agent_list):
+            if agent_name in self.db_agent_names or any(agent.agent_name == agent_name for agent in self.agent_list):
                 continue
 
             # create a stable hash id for config item
@@ -524,13 +620,15 @@ class AgentRegistry:
         """
         self.reset_agent_list()
 
-        if db_agents:
-            for db_agent in db_agents:
-                if not isinstance(db_agent, dict):
-                    raise ValueError("db_agents must be a list of dictionaries")
+        for db_agent in db_agents or ():
+            if not isinstance(db_agent, dict):
+                raise ValueError("db_agents must be a list of dictionaries")
+            if (readable := _readable_agent(db_agent)) is not None:
+                self.register_agent(agent_config=readable)
 
-                self.register_agent(agent_config=AgentResponse.model_validate(db_agent))
-
+        self.db_agent_names = frozenset(
+            db_name for db_agent in db_agents or () if isinstance((db_name := db_agent.get("agent_name")), str)
+        )
         self.load_agents_from_config(agent_config if agent_config is not None else self.config_agents)
         return self.agent_list
 
@@ -657,13 +755,16 @@ class AgentRegistry:
                 include={"object_permission": True, "identity": True},
             )
 
-            return AgentResponse.model_validate(created_agent.model_dump())
         except HTTPException:
             raise
         except Exception as e:
             if is_unique_violation(e):
-                raise HTTPException(409, "Agent name or Entra application is already registered") from e
+                raise _registration_conflict(agent) from e
             raise
+        else:
+            written: Final = AgentResponse.model_validate(created_agent.model_dump())
+            await _evict_cached_bindings(written.identity)
+            return written
 
     async def delete_agent_from_db(self, agent_id: str, prisma_client: PrismaClient) -> Mapping[str, object]:
         """
@@ -679,7 +780,7 @@ class AgentRegistry:
 
         where: Final[LiteLLM_AgentsTableWhereUniqueInput] = {"agent_id": agent_id}
         async with prisma_client.tx() as tx:
-            existing: Final = await tx.litellm_agentstable.find_unique(where=where)
+            existing: Final = await tx.litellm_agentstable.find_unique(where=where, include={"identity": True})
             if existing is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
             if existing.identity_managed:
@@ -692,7 +793,8 @@ class AgentRegistry:
             deleted_agent: Final = await tx.litellm_agentstable.delete(where=where)
             if deleted_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
-            return deleted_agent.model_dump()
+        await _evict_cached_bindings(existing.identity)
+        return deleted_agent.model_dump()
 
     async def patch_agent_in_db(
         self,
@@ -715,12 +817,12 @@ class AgentRegistry:
         Returns:
             The patched agent
         """
+        existing_record: Final = await agents_table(prisma_client).find_unique(
+            where={"agent_id": agent_id}, include={"identity": True}
+        )
+        if existing_record is None:
+            raise Exception(f"Agent with ID {agent_id} not found")
         try:
-            existing_record: Final = await agents_table(prisma_client).find_unique(
-                where={"agent_id": agent_id}, include={"identity": True}
-            )
-            if existing_record is None:
-                raise Exception(f"Agent with ID {agent_id} not found")
             existing_agent: Final[Mapping[str, object]] = dict(existing_record)
 
             augment_agent: Final = {**existing_agent, **agent}
@@ -761,13 +863,12 @@ class AgentRegistry:
             if permission_write is not None:
                 update_data["object_permission"] = permission_write
             # Patch agent in DB
+            previous: Final = AgentResponse.model_validate(existing_record.model_dump())
             patched_agent: Final = await agents_table(prisma_client).update(
                 where={"agent_id": agent_id},
                 data={
                     **update_data,
-                    **await _managed_fields(
-                        agent, AgentResponse.model_validate(existing_record.model_dump()), updated_by, prisma_client
-                    ),
+                    **await _managed_fields(agent, previous, updated_by, prisma_client),
                     "updated_by": updated_by,
                     "updated_at": datetime.now(timezone.utc),
                 },
@@ -775,13 +876,16 @@ class AgentRegistry:
             )
             if patched_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
-            return AgentResponse.model_validate(patched_agent.model_dump())
         except HTTPException:
             raise
         except Exception as e:
             if is_unique_violation(e):
-                raise HTTPException(409, "Agent name or Entra application is already registered") from e
+                raise _registration_conflict(agent, getattr(existing_record, "identity", None)) from e
             raise
+        else:
+            written: Final = AgentResponse.model_validate(patched_agent.model_dump())
+            await _evict_cached_bindings(previous.identity, written.identity)
+            return written
 
     async def update_agent_in_db(
         self,
@@ -800,16 +904,15 @@ class AgentRegistry:
                 prisma_client=prisma_client,
                 updated_by=updated_by,
             )
+        # A PUT fully replaces litellm_params from the request body, so the
+        # existing row is read up front to restore any sensitive key the
+        # caller echoed back redacted (or omitted) rather than persisting
+        # the marker -- or nothing -- over the real stored credential.
+        existing_row: Final = await agents_table(prisma_client).find_unique(
+            where={"agent_id": agent_id}, include={"identity": True}
+        )
         try:
             agent_name: Final = agent.get("agent_name")
-
-            # A PUT fully replaces litellm_params from the request body, so the
-            # existing row is read up front to restore any sensitive key the
-            # caller echoed back redacted (or omitted) rather than persisting
-            # the marker -- or nothing -- over the real stored credential.
-            existing_row: Final = await agents_table(prisma_client).find_unique(
-                where={"agent_id": agent_id}, include={"identity": True}
-            )
             existing_litellm_params: Final = parse_agent_litellm_params(
                 existing_row.litellm_params if existing_row is not None else None
             )
@@ -865,6 +968,7 @@ class AgentRegistry:
             if permission_write is not None:
                 update_data["object_permission"] = permission_write
 
+            previous: Final = AgentResponse.model_validate(existing_row.model_dump()) if existing_row else None
             # Update agent in DB
             updated_agent: Final = await agents_table(prisma_client).update(
                 where={"agent_id": agent_id},
@@ -872,7 +976,7 @@ class AgentRegistry:
                     **update_data,
                     **await _managed_fields(
                         agent,
-                        AgentResponse.model_validate(existing_row.model_dump()) if existing_row else None,
+                        previous,
                         updated_by,
                         prisma_client,
                     ),
@@ -882,13 +986,16 @@ class AgentRegistry:
 
             if updated_agent is None:
                 raise ValueError(f"Agent not found, passed agent_id={agent_id}")
-            return AgentResponse.model_validate(updated_agent.model_dump())
         except HTTPException:
             raise
         except Exception as e:
             if is_unique_violation(e):
-                raise HTTPException(409, "Agent name or Entra application is already registered") from e
+                raise _registration_conflict(agent, getattr(existing_row, "identity", None)) from e
             raise
+        else:
+            written: Final = AgentResponse.model_validate(updated_agent.model_dump())
+            await _evict_cached_bindings(previous.identity if previous else None, written.identity)
+            return written
 
     @staticmethod
     async def get_all_agents_from_db(

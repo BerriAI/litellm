@@ -6,8 +6,11 @@ config and records how it is called.
 """
 
 import asyncio
+import json
+import math
 import time
-from collections.abc import Mapping
+from datetime import datetime, timezone
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -28,8 +31,13 @@ from litellm.integrations.code_interpreter_interception.handler import (
     LITELLM_CODE_EXECUTION_TOOL_NAME,
     CodeInterpreterInterceptionLogger,
 )
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.allowed_tools_tool_choice import tool_calls_the_choice_excludes
+from litellm.litellm_core_utils.chat_completion_agentic_loop import replay_billed_for_every_round
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.sandbox.transformation import CodeExecutionResult
+from litellm.responses.streaming_iterator import MockResponsesAPIStreamingIterator, drain_logging_tasks
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
     CODE_INTERPRETER_STREAM_OPTIONS_KEY,
@@ -37,7 +45,8 @@ from litellm.types.integrations.custom_logger import (
     NON_CODE_INTERPRETER_INTERCEPTION_INTERNAL_PREFIXES,
     is_interception_internal_key,
 )
-from litellm.types.utils import CallTypes
+from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.utils import CallTypes, StandardLoggingPayload
 
 
 class FakeHandle:
@@ -1736,3 +1745,310 @@ async def test_a_responses_request_bridged_to_claude_runs_the_code_and_ends_with
     assert provider.call_count == 2
     assert [run["code"] for run in sandbox.run_calls] == ["print(40 + 2)"]
     assert not [item for item in response.output if getattr(item, "type", None) == "function_call"]
+
+
+_VLLM_API_BASE: Final = "https://fake-vllm.test/v1"
+_INPUT_COST_PER_TOKEN: Final = 0.001
+_OUTPUT_COST_PER_TOKEN: Final = 0.002
+_ROUND_USAGES: Final = ((111, 75), (254, 60), (300, 40))
+_CODE_INTERPRETER_TOOLS: Final = ({"type": "code_interpreter", "container": {"type": "auto"}},)
+
+
+def _usage_of_every_round(rounds: Sequence[tuple[int, int]]) -> tuple[int, int]:
+    return sum(served_input for served_input, _ in rounds), sum(served_output for _, served_output in rounds)
+
+
+def _price_of_every_round(rounds: Sequence[tuple[int, int]]) -> float:
+    return sum(
+        served_input * _INPUT_COST_PER_TOKEN + served_output * _OUTPUT_COST_PER_TOKEN
+        for served_input, served_output in rounds
+    )
+
+
+def _code_arguments(round_number: int) -> str:
+    return json.dumps({"code": f"print({round_number})"})
+
+
+def _chat_round(round_number: int, is_last: bool, usage: tuple[int, int]) -> httpx.Response:
+    tool_call: Final = {
+        "id": f"call_{round_number}",
+        "type": "function",
+        "function": {"name": LITELLM_CODE_EXECUTION_TOOL_NAME, "arguments": _code_arguments(round_number)},
+    }
+    message: Final = (
+        {"role": "assistant", "content": "done"}
+        if is_last
+        else {"role": "assistant", "content": None, "tool_calls": [tool_call]}
+    )
+    return httpx.Response(
+        200,
+        json={
+            "id": f"chatcmpl-{round_number}",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "served-model",
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop" if is_last else "tool_calls"}],
+            "usage": {"prompt_tokens": usage[0], "completion_tokens": usage[1], "total_tokens": sum(usage)},
+        },
+    )
+
+
+def _responses_round(round_number: int, is_last: bool, usage: tuple[int, int]) -> httpx.Response:
+    answer: Final = {
+        "type": "message",
+        "id": f"msg_{round_number}",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "done", "annotations": []}],
+    }
+    code_call: Final = {
+        "type": "function_call",
+        "id": f"fc_{round_number}",
+        "call_id": f"call_{round_number}",
+        "name": LITELLM_CODE_EXECUTION_TOOL_NAME,
+        "arguments": _code_arguments(round_number),
+        "status": "completed",
+    }
+    return httpx.Response(
+        200,
+        json={
+            "id": f"resp_{round_number}",
+            "object": "response",
+            "created_at": 1,
+            "model": "served-model",
+            "status": "completed",
+            "output": [answer if is_last else code_call],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+            "usage": {"input_tokens": usage[0], "output_tokens": usage[1], "total_tokens": sum(usage)},
+        },
+    )
+
+
+def _provider_replies(
+    reply: Callable[[int, bool, tuple[int, int]], httpx.Response], rounds: Sequence[tuple[int, int]]
+) -> list[httpx.Response]:
+    return [reply(number, number == len(rounds) - 1, usage) for number, usage in enumerate(rounds)]
+
+
+def _output_item_type(item: object) -> object:
+    return item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+
+
+class _SuccessLogRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[tuple[object, StandardLoggingPayload], ...] = ()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.logged = (*self.logged, (kwargs.get("litellm_call_id"), kwargs["standard_logging_object"]))
+
+    async def success_logs_of(self, litellm_call_id: str) -> tuple[StandardLoggingPayload, ...]:
+        await drain_logging_tasks(timeout=math.inf)
+        await GLOBAL_LOGGING_WORKER.flush()
+        return tuple(payload for logged_call_id, payload in self.logged if logged_call_id == litellm_call_id)
+
+
+def _intercepting_with_recorder(monkeypatch: pytest.MonkeyPatch) -> _SuccessLogRecorder:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SuccessLogRecorder()
+    monkeypatch.setattr(
+        litellm, "callbacks", [CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox()), recorder]
+    )
+    return recorder
+
+
+_ROUNDS_SERVED: Final = pytest.mark.parametrize(
+    "rounds", [_ROUND_USAGES[:2], _ROUND_USAGES], ids=["one_follow_up", "nested_follow_ups"]
+)
+
+
+@pytest.mark.asyncio
+@_ROUNDS_SERVED
+@pytest.mark.parametrize("metadata", [{"k": "v"}, None], ids=["with_metadata", "without_metadata"])
+async def test_a_chat_completion_logs_every_model_call_of_the_code_interpreter_loop_once(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    rounds: Sequence[tuple[int, int]],
+    metadata: Mapping[str, str] | None,
+):
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    provider: Final = respx_mock.post(f"{_VLLM_API_BASE}/chat/completions").mock(
+        side_effect=_provider_replies(_chat_round, rounds)
+    )
+    litellm_call_id: Final = f"ci-chat-{len(rounds)}-{metadata is not None}"
+
+    response: Final = await litellm.acompletion(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        messages=[{"role": "user", "content": "compute"}],
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        litellm_call_id=litellm_call_id,
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+        num_retries=0,
+        max_retries=0,
+        **({} if metadata is None else {"metadata": dict(metadata)}),
+    )
+
+    assert provider.call_count == len(rounds)
+    assert response.choices[0].message.content == "done"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == _usage_of_every_round(rounds)
+    (logged,) = await recorder.success_logs_of(litellm_call_id)
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+    assert response._hidden_params["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_chat_completion_reports_and_logs_every_model_call_of_the_code_interpreter_loop_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    rounds: Final = _ROUND_USAGES[:2]
+    respx_mock.post(f"{_VLLM_API_BASE}/chat/completions").mock(side_effect=_provider_replies(_chat_round, rounds))
+
+    stream: Final = await litellm.acompletion(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        messages=[{"role": "user", "content": "compute"}],
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        stream=True,
+        stream_options={"include_usage": True},
+        litellm_call_id="ci-chat-stream",
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+        num_retries=0,
+        max_retries=0,
+    )
+    chunks: Final = [chunk async for chunk in stream]
+
+    usage: Final = next(chunk.usage for chunk in reversed(chunks) if getattr(chunk, "usage", None))
+    assert (usage.prompt_tokens, usage.completion_tokens) == _usage_of_every_round(rounds)
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "done"
+    (logged,) = await recorder.success_logs_of("ci-chat-stream")
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+@_ROUNDS_SERVED
+async def test_a_native_responses_request_logs_every_model_call_of_the_code_interpreter_loop_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rounds: Sequence[tuple[int, int]]
+):
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    provider: Final = respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(
+        side_effect=_provider_replies(_responses_round, rounds)
+    )
+    litellm_call_id: Final = f"ci-responses-{len(rounds)}"
+
+    response: Final = await litellm.aresponses(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        input="compute",
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        litellm_call_id=litellm_call_id,
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+    )
+
+    assert provider.call_count == len(rounds)
+    output_types: Final = [_output_item_type(item) for item in response.output]
+    assert output_types.count("code_interpreter_call") == len(rounds) - 1
+    assert output_types[-1] == "message"
+    assert (response.usage.input_tokens, response.usage.output_tokens) == _usage_of_every_round(rounds)
+    assert response.usage.cost == pytest.approx(_price_of_every_round(rounds))
+    (logged,) = await recorder.success_logs_of(litellm_call_id)
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rounds",
+    [((150_000, 10),), ((150_000, 10), (150_000, 10))],
+    ids=["no_code_run", "rounds_under_the_long_context_tier"],
+)
+async def test_a_streamed_native_responses_request_prices_each_model_call_of_the_code_interpreter_loop_at_its_own_tier(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rounds: Sequence[tuple[int, int]]
+):
+    litellm.register_model(
+        {
+            "hosted_vllm/tiered-model": {
+                "litellm_provider": "hosted_vllm",
+                "mode": "chat",
+                "input_cost_per_token": _INPUT_COST_PER_TOKEN,
+                "input_cost_per_token_above_200k_tokens": _INPUT_COST_PER_TOKEN * 10,
+                "output_cost_per_token": _OUTPUT_COST_PER_TOKEN,
+            }
+        }
+    )
+    recorder: Final = _intercepting_with_recorder(monkeypatch)
+    respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(side_effect=_provider_replies(_responses_round, rounds))
+    litellm_call_id: Final = f"ci-responses-stream-{len(rounds)}"
+
+    stream: Final = await litellm.aresponses(
+        model="hosted_vllm/tiered-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        input="compute",
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        stream=True,
+        litellm_call_id=litellm_call_id,
+    )
+    events: Final = [event async for event in stream]
+
+    completed: Final = next(event for event in events if getattr(event, "type", None) == "response.completed")
+    usage: Final = completed.response.usage
+    assert (usage.input_tokens, usage.output_tokens) == _usage_of_every_round(rounds)
+    assert usage.cost == pytest.approx(_price_of_every_round(rounds))
+    (logged,) = await recorder.success_logs_of(litellm_call_id)
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+@pytest.mark.asyncio
+async def test_a_replay_of_every_round_whose_terminal_response_has_no_usage_is_handed_back_unbilled(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    _intercepting_with_recorder(monkeypatch)
+    respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(
+        side_effect=_provider_replies(_responses_round, _ROUND_USAGES[:2])
+    )
+    billed: Final = await litellm.aresponses(
+        model="hosted_vllm/served-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        input="compute",
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        input_cost_per_token=_INPUT_COST_PER_TOKEN,
+        output_cost_per_token=_OUTPUT_COST_PER_TOKEN,
+    )
+    logging_obj: Final = Logging(
+        model="served-model",
+        messages=[{"role": "user", "content": "compute"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="ci-replay",
+        function_id="ci-replay",
+    )
+    reply: Final = _responses_round(1, True, (0, 0)).json()
+    reply_without_usage: Final = {key: value for key, value in reply.items() if key != "usage"}
+    replay: Final = MockResponsesAPIStreamingIterator(
+        response=httpx.Response(200, json=reply_without_usage),
+        model="served-model",
+        responses_api_provider_config=litellm.HostedVLLMResponsesAPIConfig(),
+        logging_obj=logging_obj,
+        custom_llm_provider="hosted_vllm",
+    )
+
+    assert replay_billed_for_every_round(replay, billed, logging_obj) is replay
+    terminal: Final = replay.completed_response.response
+    assert terminal.usage is None
+    assert "response_cost" not in terminal.hidden_params
+    assert logging_obj.cost_breakdown is None

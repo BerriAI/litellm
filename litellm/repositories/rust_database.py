@@ -1,6 +1,6 @@
 """The worker's Rust database and the Rust repositories built over it, used only by the Python repositories.
 
-``Database.open`` installs the ``NativeDatabase`` it opened and ``Database.aclose`` clears it. A Python repository
+``Database.open`` installs the ``RustDatabase`` it opened and ``Database.aclose`` clears it. A Python repository
 asks ``required_repository`` (or ``repository``) for its Rust repository and turns the answer into a domain model
 with ``decode``; nothing outside ``litellm/repositories/`` touches a Rust repository. Each one is built once per
 installed database, so its own memory tier lives as long as the pool does.
@@ -11,7 +11,7 @@ from typing import Final, NoReturn, TypeVar
 
 from pydantic import BaseModel
 
-from litellm.rust_bridge._native import NativeDatabase
+from litellm.rust_bridge._rust import RustDatabase
 
 RepositoryT = TypeVar("RepositoryT")
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -21,30 +21,30 @@ class _Installed:
     __slots__ = ("database", "repositories")
 
     def __init__(self) -> None:
-        self.database: NativeDatabase | None = None
-        self.repositories: Final[dict[Callable[[NativeDatabase], object], object]] = {}  # mutable-ok: one per kind
+        self.database: RustDatabase | None = None
+        self.repositories: Final[dict[Callable[[RustDatabase], object], object]] = {}  # mutable-ok: one per kind
 
 
 _installed: Final = _Installed()
 
 
-def install(database: NativeDatabase) -> None:
+def install(database: RustDatabase) -> None:
     _installed.repositories.clear()
     _installed.database = database
 
 
-def clear(database: NativeDatabase) -> None:
+def clear(database: RustDatabase) -> None:
     """Forgets ``database`` and its repositories, unless another database was installed since."""
     if _installed.database is database:
         _installed.repositories.clear()
         _installed.database = None
 
 
-def current() -> NativeDatabase | None:
+def current() -> RustDatabase | None:
     return _installed.database
 
 
-def repository(kind: Callable[[NativeDatabase], RepositoryT]) -> RepositoryT | None:
+def repository(kind: Callable[[RustDatabase], RepositoryT]) -> RepositoryT | None:
     """The ``kind`` Rust repository over the installed database, or None when no Rust database is open."""
     database: Final = _installed.database
     if database is None:
@@ -68,7 +68,7 @@ def _raise_no_db_connected() -> NoReturn:
     raise NoDatabaseConnected()
 
 
-def required_repository(kind: Callable[[NativeDatabase], RepositoryT]) -> RepositoryT:
+def required_repository(kind: Callable[[RustDatabase], RepositoryT]) -> RepositoryT:
     """The ``kind`` Rust repository, raising the proxy's "No db connected" error when no Rust database is open."""
     found: Final = repository(kind)
     if found is None:
