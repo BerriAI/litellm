@@ -183,6 +183,7 @@ _DROP_INDEX_NAME: Final = re.compile(
     r'\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?"?(?P<index>\w+)"?', re.IGNORECASE
 )
 _QUOTED_IDENTIFIER: Final = re.compile(r'"(?P<name>\w+)"')
+_QUOTED_TEXT: Final = re.compile(r"""'[^']*'|"[^"]*\"""")
 _LEADING_NAME: Final = re.compile(r'\s*"?(?P<name>\w+)"?')
 _BARE_WORD: Final = re.compile(r"\b(?P<name>[A-Za-z_]\w*)\b")
 _ADDED_COLUMN_NAME: Final = re.compile(r'\bADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?"?(?P<column>\w+)"?', re.IGNORECASE)
@@ -496,7 +497,7 @@ def unique_indexes_at(repo: Path, ref: str) -> Mapping[str, tuple[str, tuple[str
         {
             name: (statement_table(statement), _index_columns(statement))
             for name, statement in definitions.items()
-            if name.lower() not in ambiguous and not _index_expression_names(statement)
+            if name.lower() not in ambiguous and not any("(" in element for element in _index_elements(statement))
         }
     )
 
@@ -517,9 +518,11 @@ def _index_elements(statement: str) -> tuple[str, ...]:
     if opened is None:
         return ()
     tail: Final = statement[opened.end() :]
-    depths: Final = tuple(accumulate((1 if char == "(" else -1 if char == ")" else 0 for char in tail), initial=1))
+    # Parentheses and commas inside a string or a quoted name are text, so blank them before counting.
+    bare: Final = _QUOTED_TEXT.sub(lambda quoted: "_" * len(quoted.group()), tail)
+    depths: Final = tuple(accumulate((1 if char == "(" else -1 if char == ")" else 0 for char in bare), initial=1))
     end: Final = next((position for position, depth in enumerate(depths[1:]) if depth == 0), len(tail))
-    cuts: Final = (-1, *(position for position in range(end) if tail[position] == "," and depths[position] == 1), end)
+    cuts: Final = (-1, *(position for position in range(end) if bare[position] == "," and depths[position] == 1), end)
     return tuple(tail[start + 1 : stop].strip() for start, stop in pairwise(cuts))
 
 
@@ -527,14 +530,6 @@ def _index_columns(statement: str) -> tuple[str, ...]:
     """The column each plain index element names. Sort order, NULLS placement, and operator classes follow it."""
     leading: Final = (_LEADING_NAME.match(element) for element in _index_elements(statement) if "(" not in element)
     return tuple(dict.fromkeys(name.group("name") for name in leading if name is not None))
-
-
-def _index_expression_names(statement: str) -> tuple[str, ...]:
-    """Every name inside the elements that are expressions, such as `lower("email")`."""
-    names: Final = chain.from_iterable(
-        _identifiers(element) for element in _index_elements(statement) if "(" in element
-    )
-    return tuple(dict.fromkeys(names))
 
 
 def _alias_map(body: str) -> tuple[Mapping[str, str], tuple[str, ...]]:
@@ -753,34 +748,23 @@ def _rule_constraint(site: _Site) -> Finding | None:
         return site.rate(LOCK, "Validates the constraint against every existing row while holding the table lock.")
     if _UNIQUE_INDEX.search(site.statement) is None:
         return None
-    inside_expressions: Final = _index_expression_names(site.statement)
+    has_expression: Final = any("(" in element for element in _index_elements(site.statement))
     covered: Final = _index_columns(site.statement)
     nulls_not_distinct: Final = _NULLS_NOT_DISTINCT.search(site.statement) is not None
-    replaces_key: Final = not nulls_not_distinct and site.context.replaced_key(site.table, covered)
-    if inside_expressions:
-        if replaces_key:
-            return None  # the key it replaces already rejected everything this one does
-        if site.context.schema is None:
-            return site.rate(
-                WRITE_REJECT,
-                "Makes an expression unique, which the previous version never enforced. Duplicate rows it writes are "
-                "now rejected; whether any are depends on the data.",
-            )
-        named: Final = dict.fromkeys(covered + inside_expressions)
-        written: Final = [name for name in named if site.context.writes(site.table, name)]
-        if not written:
-            return None
+    if not covered and not has_expression:
+        return None
+    # Under the default NULLS DISTINCT, a plain column the old pods leave NULL keeps their rows from colliding.
+    if not nulls_not_distinct and not all(site.context.writes(site.table, column) for column in covered):
+        return None
+    if not nulls_not_distinct and site.context.replaced_key(site.table, covered):
+        return None  # the key it replaces already rejected everything this one does
+    if has_expression:
         return site.rate(
             WRITE_REJECT,
-            f"Makes an expression over {', '.join(_inline_code(column) for column in written)} unique, which the previous version never "
-            "enforced. Duplicate rows it writes are now rejected; whether any are depends on the data.",
+            "Makes a key that includes an expression unique, which the previous version never enforced. An expression "
+            "can turn a value the old pods leave NULL into one that collides, so duplicate rows they write may be "
+            "rejected; whether any are depends on the data.",
         )
-    if not covered or (
-        not nulls_not_distinct and not all(site.context.writes(site.table, column) for column in covered)
-    ):
-        return None
-    if replaces_key:
-        return None  # the key it replaces already rejected everything this one does
     return site.rate(
         WRITE_REJECT,
         f"Makes {', '.join(_inline_code(column) for column in covered)} unique, which the previous version never enforced. Duplicate rows it "

@@ -966,13 +966,18 @@ def test_unique_index_reads_the_column_before_a_quoted_collation() -> None:
 
 @pytest.mark.parametrize(
     "key",
-    ('lower("key_name")', '(lower("key_name"))', "coalesce(\"team_id\", ''), lower(key_name)", '"key_name", (abs(1))'),
+    (
+        'lower("key_name")',
+        '(lower("key_name"))',
+        "coalesce(\"team_id\", ''), lower(key_name)",
+        '"key_name", (abs(1))',
+        'coalesce("fresh", 0)',
+    ),
 )
 def test_unique_expression_index_on_a_column_the_old_client_writes_can_reject_duplicates(key: str) -> None:
     finding = _classify(f'CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"({key})', schema=_base_schema())
     assert finding.severity == impact.WRITE_REJECT
-    assert "`key_name`" in finding.effect
-    assert "lower" not in finding.effect
+    assert "expression" in finding.effect
 
 
 def test_report_does_not_treat_a_dropped_expression_index_as_a_replaced_key(tmp_path: Path) -> None:
@@ -1004,3 +1009,15 @@ def test_unique_expression_index_that_widens_a_dropped_key_is_not_a_write_reject
     kept = _classify(statement, schema=_base_schema(), base_unique=base_unique)
     assert replaced.severity != impact.WRITE_REJECT
     assert kept.severity == impact.WRITE_REJECT
+
+
+def test_unique_expression_index_beside_a_column_the_old_client_leaves_null_is_not_a_write_rejection() -> None:
+    statement = 'CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"("fresh", lower("key_name"))'
+    assert _classify(statement, schema=_base_schema()).severity != impact.WRITE_REJECT
+    not_distinct = _classify(f"{statement} NULLS NOT DISTINCT", schema=_base_schema())
+    assert not_distinct.severity == impact.WRITE_REJECT
+
+
+def test_unique_index_key_list_ignores_parentheses_and_commas_inside_quotes() -> None:
+    statement = """CREATE UNIQUE INDEX "k" ON "T"(coalesce("a", '),('), "b(,)", c) WHERE (c > 0)"""
+    assert impact._index_elements(statement) == ("""coalesce("a", '),(')""", '"b(,)"', "c")
