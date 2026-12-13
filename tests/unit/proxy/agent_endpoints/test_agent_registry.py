@@ -1586,31 +1586,37 @@ async def test_agent_listing_preserves_stored_identity_bindings(bound: bool) -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["create", "patch", "put"])
-async def test_agent_permissions_are_written_atomically_with_the_registration(operation: str) -> None:
+@pytest.mark.parametrize("lagging", [False, True])
+async def test_agent_permissions_are_written_atomically_with_the_registration(operation: str, lagging: bool) -> None:
     from litellm.proxy._types import LiteLLM_ObjectPermissionTable
 
     registry: Final = AgentRegistry()
-    client: Final = _prisma_client()
+    writer: Final = _Database()
+    client: Final = writer.client()
     existing: Final = _stored_agent_row({"agent_id": "agent-123", "object_permission_id": "permissions"})
-    client.db.litellm_agentstable.find_unique = AsyncMock(return_value=existing)
-    client.db.litellm_agentstable.create = AsyncMock(return_value=existing.model_copy(update={"version": 1}))
-    client.db.litellm_agentstable.update = AsyncMock(return_value=existing.model_copy(update={"version": 1}))
-    client.db.litellm_objectpermissiontable.find_unique = AsyncMock(
+    writer.litellm_agentstable.find_unique = AsyncMock(return_value=existing)
+    writer.litellm_agentstable.create = AsyncMock(return_value=existing.model_copy(update={"version": 1}))
+    writer.litellm_agentstable.update = AsyncMock(return_value=existing.model_copy(update={"version": 1}))
+    writer.litellm_objectpermissiontable.find_unique = AsyncMock(
         return_value=(
             LiteLLM_ObjectPermissionTable(object_permission_id="permissions", models=["prior"], mcp_servers=["slack"])
             if operation != "create"
             else None
         )
     )
+    if lagging:
+        replica: Final = _Database()
+        replica.litellm_objectpermissiontable.find_unique = AsyncMock(
+            return_value=LiteLLM_ObjectPermissionTable(object_permission_id="permissions", mcp_servers=["older"])
+        )
+        client.db = replica
     incoming: Final = {"agent_name": "Agent", "agent_card_params": {}, "object_permission": {"models": ["new"]}}
     if operation == "create":
         await registry.add_agent_to_db(incoming, client, created_by="admin")
     else:
         update: Final = registry.patch_agent_in_db if operation == "patch" else registry.update_agent_in_db
         await update("agent-123", incoming, client, updated_by="admin")
-    write: Final = (
-        client.db.litellm_agentstable.create if operation == "create" else client.db.litellm_agentstable.update
-    )
+    write: Final = writer.litellm_agentstable.create if operation == "create" else writer.litellm_agentstable.update
     permission: Final = write.call_args.kwargs["data"]["object_permission"][
         "create" if operation == "create" else "update"
     ]
@@ -1618,8 +1624,8 @@ async def test_agent_permissions_are_written_atomically_with_the_registration(op
     if operation != "create":
         assert permission["mcp_servers"] == ["slack"]
         assert permission["object_permission_id"] == "permissions"
-    client.db.litellm_objectpermissiontable.update.assert_not_called()
-    client.db.litellm_objectpermissiontable.create.assert_not_called()
+    writer.litellm_objectpermissiontable.update.assert_not_called()
+    writer.litellm_objectpermissiontable.create.assert_not_called()
 
 
 @pytest.mark.asyncio

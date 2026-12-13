@@ -9447,6 +9447,8 @@ def _mock_mcp_resolution_cache() -> MagicMock:
     cache: Final = MagicMock()
     cache.async_get_cache = AsyncMock(return_value=None)
     cache.async_set_cache = AsyncMock()
+    cache.lease = AsyncMock()
+    cache.async_set_leased = AsyncMock(return_value=True)
     return cache
 
 

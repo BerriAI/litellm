@@ -141,6 +141,7 @@ async def test_get_team_object_loads_object_permission():
     mock_prisma_client = MagicMock()
     mock_cache = MagicMock()
     mock_cache.async_get_cache = AsyncMock(return_value=None)  # Not in cache
+    mock_cache.lease = AsyncMock()
 
     # Mock team data with object_permission_id
     mock_team = LiteLLM_TeamTableCachedObj(

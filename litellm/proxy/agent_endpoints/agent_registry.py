@@ -43,6 +43,7 @@ from litellm.proxy.change_requests.versions import (
     version_transaction,
 )
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
@@ -429,7 +430,9 @@ async def _permission_write(
     if raw is None:
         return None
     permission: Final = _AGENT_PARAMS_ADAPTER.validate_python(raw)
-    prepared: Final = await prepare_object_permission_upsert(permission, existing_id, client)
+    prepared: Final = await prepare_object_permission_upsert(
+        permission, existing_id, WriterPinnedClient(client.writer_db)
+    )
     if existing_id is None:
         created: Final[AgentPermissionWrite] = {"create": prepared.record}
         return created

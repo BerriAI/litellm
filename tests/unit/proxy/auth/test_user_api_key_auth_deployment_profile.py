@@ -24,6 +24,7 @@ from litellm.proxy._types import (
     LiteLLM_EndUserTable,
     LiteLLM_JWTAuth,
     LiteLLM_TeamTable,
+    LiteLLMRoutes,
     ProxyException,
     UserAPIKeyAuth,
 )
@@ -261,6 +262,7 @@ def _deploy(monkeypatch: pytest.MonkeyPatch, call: Call, users: UserTable) -> tu
 async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
     users: Final = UserTable() if call.database_up else _UnreachableUsers()
     stores, failure_hook = _deploy(monkeypatch, call, users)
+    original_routes: Final = LiteLLMRoutes.openai_routes.value.copy()
     await pass_through.initialize_pass_through_endpoints(
         [{"path": SOLVER, "target": "https://host-005.invalid/solver/solution", "auth": True, "include_subpath": True}]
     )
@@ -268,6 +270,7 @@ async def _outcome(monkeypatch: pytest.MonkeyPatch, call: Call) -> Outcome:
         reply: Final = await _reply(call, failure_hook)
     finally:
         await pass_through.initialize_pass_through_endpoints([])
+        LiteLLMRoutes.openai_routes.value[:] = original_routes
     added: Final = tuple((team_id, user_id) for user_id, team_id, _ in stores.team_membership.adds)
     return Outcome(reply, created=tuple(row.user_id for row in users.rows), added=added)
 
