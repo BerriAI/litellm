@@ -1655,6 +1655,7 @@ async def test_file_reservation_upload_path_includes_request_root_path(
     assert not result.is_error, _text(result)
     body: Final = json.loads(_text(result))
     assert body["upload_path"] == f"{expected_prefix}/public/artifact/upload?upload_id={body['upload_id']}"
+    assert "gateway origin" in body["instructions"]
 
 
 @pytest.mark.asyncio
