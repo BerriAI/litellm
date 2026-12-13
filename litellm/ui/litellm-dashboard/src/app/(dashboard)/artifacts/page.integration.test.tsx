@@ -152,9 +152,9 @@ describe("Artifacts page", () => {
     await user.click(await screen.findByRole("option", { name: "Specific domains" }));
     const images = dialog.getByRole("textbox", { name: "Image domains" });
     const save = dialog.getByRole("button", { name: "Save changes" });
-    await user.type(images, "*");
+    fireEvent.change(images, { target: { value: "*" } });
     expect(save).toBeDisabled();
-    await user.type(images, ".Images.Example.org");
+    fireEvent.change(images, { target: { value: "*.Images.Example.org" } });
     await user.click(save);
     await waitFor(() =>
       expect(requests("PATCH")).toEqual([

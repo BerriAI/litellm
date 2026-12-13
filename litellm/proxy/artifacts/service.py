@@ -90,7 +90,10 @@ class ArtifactVisibility(str, Enum):
     PUBLIC = "public"
 
 
-class ArtifactSettings(ArtifactDomains):
+class ArtifactSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    viewer_domains: ArtifactDomains = ArtifactDomains()
     storage_backend: Literal["litellm_db", "s3", "azure_storage"] = LITELLM_DB_STORAGE_BACKEND_NAME
     s3_bucket_name: str | None = None
     s3_region_name: str | None = None
@@ -98,16 +101,6 @@ class ArtifactSettings(ArtifactDomains):
     s3_path: str = "artifacts"
     allow_public_links: bool = False
     max_artifacts_per_user: int = Field(default=200, ge=1)
-
-    def viewer_policy(self, stored: Mapping[str, object]) -> ArtifactDomains | None:
-        """Explicit config wins per field, including an empty list that disables a saved setting."""
-        configured: Final = self.model_dump(include=set(ArtifactDomains.model_fields), exclude_unset=True)
-        try:
-            return ArtifactDomains.model_validate(
-                {key: configured.get(key, stored.get(f"artifact_{key}", ())) for key in ArtifactDomains.model_fields}
-            )
-        except ValidationError:
-            return None
 
     @model_validator(mode="after")
     def _s3_needs_bucket_and_region(self) -> "ArtifactSettings":
@@ -253,6 +246,9 @@ class Sharing:
         return self.everyone and self.limit.allows("everyone")
 
 
+_SETTINGS_MAPPING: Final = TypeAdapter(dict[str, object])
+
+
 def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSettings | None:
     """None when artifacts are off. Settings that do not validate also leave artifacts off, never half-configured."""
     if general_settings.get("artifacts_enabled") is not True:
@@ -260,7 +256,14 @@ def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSe
     if ARTIFACT_SETTINGS_KEY not in general_settings:
         return ArtifactSettings()
     try:
-        return ArtifactSettings.model_validate(general_settings[ARTIFACT_SETTINGS_KEY])
+        # Keep the two YAML lists flat alongside the other artifact settings.
+        raw: Final = _SETTINGS_MAPPING.validate_python(general_settings[ARTIFACT_SETTINGS_KEY])
+        if "viewer_domains" in raw:
+            verbose_proxy_logger.error("Use allowed_link_domains and allowed_image_domains under artifact_settings")
+            return None
+        domains: Final = {key: value for key, value in raw.items() if key in ArtifactDomains.model_fields}
+        settings: Final = {key: value for key, value in raw.items() if key not in domains}
+        return ArtifactSettings.model_validate({**settings, "viewer_domains": domains})
     except ValidationError as error:
         # Without the rejected values: a credential pasted into the wrong setting must not reach the log.
         problems: Final = error.errors(include_input=False, include_context=False, include_url=False)
@@ -333,7 +336,7 @@ async def sharing_for(prisma_client: "PrismaClient", settings: ArtifactSettings)
     return Sharing(
         public_links=settings.allow_public_links,
         everyone=stored.get("scope_user_search_to_org") is not True,
-        viewer_policy=settings.viewer_policy(stored),
+        viewer_policy=settings.viewer_domains.with_saved_defaults(stored),
     )
 
 

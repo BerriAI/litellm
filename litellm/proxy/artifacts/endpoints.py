@@ -119,9 +119,7 @@ async def list_artifacts(
     can_configure: Final = viewer.is_admin and offset == 0 and scope in ("library", "shared")
     return ArtifactListResponse(
         viewer_policy=sharing.viewer_policy if can_configure else None,
-        managed_viewer_fields=tuple(sorted(settings.model_fields_set.intersection(ArtifactDomains.model_fields)))
-        if can_configure
-        else (),
+        managed_viewer_fields=tuple(sorted(settings.viewer_domains.model_fields_set)) if can_configure else (),
         artifacts=page.artifacts,
         has_more=page.has_more,
         next_offset=page.next_offset,

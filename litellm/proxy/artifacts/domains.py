@@ -4,7 +4,16 @@ import re
 from collections.abc import Mapping
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+)
 
 _LABEL: Final = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -25,6 +34,18 @@ class ArtifactDomains(BaseModel):
 
     allowed_link_domains: tuple[str, ...] = Field(default=(), max_length=100)
     allowed_image_domains: tuple[str, ...] = Field(default=(), max_length=100)
+
+    def with_saved_defaults(self, stored: Mapping[str, object]) -> "ArtifactDomains | None":
+        """An explicit YAML list, including an empty one, takes precedence over the saved field."""
+        try:
+            return ArtifactDomains.model_validate(
+                {
+                    **{key: stored.get(f"artifact_{key}", ()) for key in ArtifactDomains.model_fields},
+                    **self.model_dump(exclude_unset=True),
+                }
+            )
+        except ValidationError:
+            return None
 
     @field_validator("allowed_link_domains", "allowed_image_domains")
     @classmethod

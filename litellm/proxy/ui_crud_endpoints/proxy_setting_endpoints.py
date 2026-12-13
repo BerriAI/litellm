@@ -2324,7 +2324,7 @@ async def update_ui_settings(
         configured: Final = load_artifact_settings({**general_settings_view(), "artifacts_enabled": True})
         if configured is None:
             raise HTTPException(status_code=400, detail="Correct artifact_settings before enabling Artifacts.")
-        if any(f"artifact_{field}" in domains for field in configured.model_fields_set):
+        if any(f"artifact_{field}" in domains for field in configured.viewer_domains.model_fields_set):
             raise HTTPException(status_code=409, detail="This artifact setting is managed by config.")
 
     async with prisma_client.tx() as transaction:
