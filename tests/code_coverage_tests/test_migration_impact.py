@@ -1294,3 +1294,17 @@ def test_report_row_shows_a_guarded_trigger_from_its_start(tmp_path: Path) -> No
     _git(repo, "commit", "-q", "-m", "trigger")
     rendered = impact.render_markdown(impact.build_report(repo, "v1.1.0", "HEAD"))
     assert '| `CREATE TRIGGER "audit" AFTER INSERT OR UPDATE' in rendered
+
+
+def test_a_quoted_index_name_keeps_its_case_in_the_history() -> None:
+    history = (
+        'CREATE UNIQUE INDEX "Key" ON "LiteLLM_VerificationToken"("key_name")',
+        'DROP INDEX IF EXISTS "KEY"',
+        "DROP INDEX IF EXISTS Key",
+    )
+    assert dict(impact.unique_index_tables(history)) == {"Key": "LiteLLM_VerificationToken"}
+    context = dataclasses.replace(
+        _context(schema=_base_schema()), base_unique_tables=impact.unique_index_tables(history)
+    )
+    assert impact.classify("m", 'DROP INDEX "Key"', context).severity == impact.WRITE_REJECT
+    assert impact.classify("m", "DROP INDEX Key", context).severity == impact.INFO

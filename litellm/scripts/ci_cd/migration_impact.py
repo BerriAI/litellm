@@ -506,13 +506,19 @@ def load_base_schema(repo: Path, ref: str) -> Schema | None:
     return next((parsed for text in texts if text is not None and (parsed := parse_prisma_schema(text))), None)
 
 
+def _folded(match: re.Match[str], group: str) -> str:
+    """The name as Postgres stores it: a quoted name keeps its case and a bare one is lowercased."""
+    name: Final = match.group(group)
+    return name if match.string[match.start(group) - 1 : match.start(group)] == '"' else name.lower()
+
+
 def dropped_index_names(statement: str) -> tuple[str, ...]:
     """Every index a `DROP INDEX` names: it can list several, each with a schema in front."""
     listed: Final = _DROP_INDEX_LIST.search(statement)
     if listed is None:
         return ()
     references: Final = (_INDEX_REFERENCE.match(entry.strip()) for entry in listed.group("indexes").split(","))
-    return tuple(reference.group("index") for reference in references if reference is not None)
+    return tuple(_folded(reference, "index") for reference in references if reference is not None)
 
 
 def _identifiers(fragment: str) -> tuple[str, ...]:
@@ -560,18 +566,18 @@ def unique_index_tables(statements: Sequence[str]) -> Mapping[str, str]:
 
 
 def _after_index_statement(live: Mapping[str, str], statement: str) -> Mapping[str, str]:
-    """The live unique indexes once `statement` has run. Names are lowercased, as Postgres folds a bare name."""
+    """The live unique indexes once `statement` has run, by the name Postgres stores."""
     created: Final = _INDEX_NAME.search(statement)
     renamed: Final = _RENAME_INDEX.search(statement)
     if created is not None:
-        name: Final = created.group("index").lower()
+        name: Final = _folded(created, "index")
         rest: Final = {index: table for index, table in live.items() if index != name}
         return {**rest, name: statement_table(statement)} if _UNIQUE_INDEX.search(statement) else rest
     if renamed is not None:
-        old: Final = renamed.group("old").lower()
+        old: Final = _folded(renamed, "old")
         kept: Final = {index: table for index, table in live.items() if index != old}
-        return {**kept, renamed.group("new").lower(): live[old]} if old in live else kept
-    gone: Final = frozenset(index.lower() for index in dropped_index_names(statement))
+        return {**kept, _folded(renamed, "new"): live[old]} if old in live else kept
+    gone: Final = frozenset(dropped_index_names(statement))
     return {index: table for index, table in live.items() if index not in gone} if gone else live
 
 
@@ -1013,7 +1019,7 @@ def _rule_unrated_clause(site: _Site) -> Finding | None:
 
 
 def _rule_unique_key_drop(site: _Site) -> Finding | None:
-    tables: Final = (site.context.base_unique_tables.get(name.lower()) for name in dropped_index_names(site.statement))
+    tables: Final = (site.context.base_unique_tables.get(name) for name in dropped_index_names(site.statement))
     table: Final = next((table for table in tables if table is not None and site.context.knows_table(table)), None)
     if table is None:
         return None
