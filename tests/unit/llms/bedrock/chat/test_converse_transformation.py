@@ -1238,6 +1238,36 @@ def test_bedrock_converse_like_proxy_uses_bearer_api_key(respx_mock: respx.Route
     assert response.choices[0].message.content == "ok"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.respx(assert_all_called=True)
+def test_bedrock_converse_like_request_body_has_no_stream_field(respx_mock: respx.Router, stream: bool) -> None:
+    route: Final = respx_mock.post("https://some-api-url/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+    litellm.completion(
+        model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "Tell me a joke"}],
+        api_key="Token",
+        api_base="https://some-api-url/models",
+        stream=stream,
+        top_k=5,
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "messages": [{"role": "user", "content": [{"text": "Tell me a joke"}]}],
+        "inferenceConfig": {},
+        "additionalModelRequestFields": {"inferenceConfig": {"topK": 5}},
+    }, f"stream={stream} must not reach the Converse body"
+
+
 def test_transform_thinking_blocks_unwraps_redacted_content_to_claude_native_data():
     """Converse returns Claude's redacted data base64-wrapped. Handing it out as is made the Anthropic API and
     Bedrock Invoke 400 with "Invalid `data` in `redacted_thinking` block" when the history was replayed there."""

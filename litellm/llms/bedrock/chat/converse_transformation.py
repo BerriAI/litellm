@@ -599,6 +599,10 @@ class AmazonConverseConfig(BaseConfig):
     def custom_llm_provider(self) -> str | None:
         return "bedrock_converse"
 
+    @property
+    def supports_stream_param_in_request_body(self) -> bool:
+        return False
+
     @classmethod
     def get_config_blocks(
         cls,
@@ -2522,7 +2526,9 @@ class AmazonConverseConfig(BaseConfig):
             )
 
         # keep supported params in 'inference_params', and set all model-specific params in 'additional_request_params'
-        additional_request_params = {k: v for k, v in inference_params.items() if k not in total_supported_params}
+        additional_request_params = {
+            k: v for k, v in inference_params.items() if k not in total_supported_params and k != "stream"
+        }
         inference_params = {k: v for k, v in inference_params.items() if k in total_supported_params}
 
         # Handle parallel_tool_calls configuration
