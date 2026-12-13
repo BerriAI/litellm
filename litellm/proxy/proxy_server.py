@@ -579,6 +579,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     saved_router_weights,
     should_return_raw_model_name,
     sse_error_payload,
+    stop_reading_on_at_sigterm,
     ttft_keepalive_interval,
     withheld_provider_output,
 )
@@ -1804,7 +1805,7 @@ def _forget_prisma_client() -> None:
 
 @asynccontextmanager
 async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState, None]:
-    with GracefulShutdownManager.capture_sigterm():
+    with GracefulShutdownManager.capture_sigterm(on_sigterm=stop_reading_on_at_sigterm(asyncio.get_running_loop())):
         async with AsyncExitStack() as resources, _proxy_lifespan(app, resources) as state:
             yield state
 

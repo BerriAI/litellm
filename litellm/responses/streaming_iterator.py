@@ -8,7 +8,7 @@ import json
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
@@ -287,6 +287,28 @@ def _spawn_rooted(coroutine: Coroutine[object, object, None]) -> asyncio.Task[No
     _UNCLAIMED_STREAM_CLOSES.add(task)
     task.add_done_callback(_UNCLAIMED_STREAM_CLOSES.discard)
     return task
+
+
+_READS_ON: Final[set[tuple[asyncio.AbstractEventLoop, anyio.CancelScope]]] = set()  # mutable-ok: shutdown cuts these
+
+
+def stop_reading_on_after_consumer_left() -> int:
+    """Cut every read-on still running so it closes its stream and its caller bills what arrived; returns how many."""
+    running_loop: Final = asyncio.get_running_loop()
+    deadlines: Final = tuple(deadline for loop, deadline in _READS_ON if loop is running_loop)
+    for deadline in deadlines:
+        deadline.cancel()
+    return len(deadlines)
+
+
+@contextlib.contextmanager
+def _cut_short_at_shutdown(deadline: anyio.CancelScope) -> Generator[None, None, None]:
+    read_on: Final = (asyncio.get_running_loop(), deadline)
+    _READS_ON.add(read_on)
+    try:
+        yield
+    finally:
+        _READS_ON.discard(read_on)
 
 
 async def drain_logging_tasks(timeout: float = 5.0) -> None:
@@ -1435,7 +1457,7 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         """
         self._outlives_its_consumer = True
 
-    async def settle_after_consumer_left(self, *, drain: bool) -> bool:
+    async def settle_after_consumer_left(self, *, drain: bool, drain_timeout_seconds: float | None = None) -> bool:
         """
         With drain, keep reading the provider's stream so its terminal event bills the usage the provider
         reports (reasoning tokens and the cached split included) instead of a local count; True when that
@@ -1450,7 +1472,10 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             await self._close_upstream()
             return drain and self._success_handed_to_logging
         self._reading_on_after_consumer_left = True
-        with anyio.move_on_after(RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS):
+        time_limit: Final = (
+            RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS if drain_timeout_seconds is None else drain_timeout_seconds
+        )
+        with anyio.move_on_after(time_limit) as deadline, _cut_short_at_shutdown(deadline):
             try:
                 while self.completed_response is None:
                     await self.__anext__()
@@ -2001,7 +2026,9 @@ def partial_responses_incomplete_event_on_disconnect(stream: object) -> Response
 class OutlivesItsConsumer(Protocol):
     def outlive_consumer_until_settled(self) -> None: ...
 
-    def settle_after_consumer_left(self, *, drain: bool) -> Awaitable[bool]: ...
+    def settle_after_consumer_left(
+        self, *, drain: bool, drain_timeout_seconds: float | None = None
+    ) -> Awaitable[bool]: ...
 
 
 def keep_responses_stream_open_for_disconnect_drain(stream: object) -> None:
@@ -2010,11 +2037,13 @@ def keep_responses_stream_open_for_disconnect_drain(stream: object) -> None:
         stream.outlive_consumer_until_settled()
 
 
-async def settle_responses_stream_after_consumer_left(stream: object, *, drain: bool) -> bool:
+async def settle_responses_stream_after_consumer_left(
+    stream: object, *, drain: bool, drain_timeout_seconds: float | None = None
+) -> bool:
     """Read the stream kept open above on to the provider's terminal usage (drain), or close it. True when drained."""
     if not isinstance(stream, OutlivesItsConsumer):
         return False
-    return await stream.settle_after_consumer_left(drain=drain)
+    return await stream.settle_after_consumer_left(drain=drain, drain_timeout_seconds=drain_timeout_seconds)
 
 
 def _partial_output_items(generated_text: str) -> Sequence[GenericResponseOutputItem]:

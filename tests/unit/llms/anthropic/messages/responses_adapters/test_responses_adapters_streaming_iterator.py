@@ -2040,3 +2040,23 @@ async def test_a_superseded_bridged_messages_attempt_closes_its_provider_respons
     await aclose_superseded_attempt(sse)
 
     assert provider_stream.closed is True
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_messages_read_on_stops_at_the_messages_drain_time_limit(monkeypatch: pytest.MonkeyPatch):
+    from litellm.llms.anthropic.messages.responses_adapters import streaming_iterator as adapter_streaming_iterator
+    from litellm.responses.streaming_iterator import keep_responses_stream_open_for_disconnect_drain
+
+    monkeypatch.setattr(adapter_streaming_iterator, "ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS", 0.05)
+    provider_stream: Final = _ProviderStreamThatHoldsItsUsageUntilReleased()
+    success_recorder: Final = _SuccessRecorder()
+    sse: Final = _bridged_anthropic_sse(provider_stream, success_recorder)
+    keep_responses_stream_open_for_disconnect_drain(sse)
+
+    await _cut_the_client_after_the_first_text_delta(sse, provider_stream)
+    drained: Final = await asyncio.wait_for(_settle_and_await_the_logging_it_spawned(sse, drain=True), timeout=5)
+
+    assert drained is False
+    assert provider_stream.closed is True
+    assert provider_stream.read_after_the_cut is False
+    assert success_recorder.billed_tokens == ()

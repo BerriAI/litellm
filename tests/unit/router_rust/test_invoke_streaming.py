@@ -411,13 +411,13 @@ async def test_a_cut_responses_stream_builds_its_partial_only_when_a_fallback_ca
 class _StreamThatOutlivesItsConsumer:
     def __init__(self) -> None:
         self.kept_open = False
-        self.settled_with_drain: tuple[bool, ...] = ()
+        self.settled_with: tuple[tuple[bool, float | None], ...] = ()
 
     def outlive_consumer_until_settled(self) -> None:
         self.kept_open = True
 
-    async def settle_after_consumer_left(self, *, drain: bool) -> bool:
-        self.settled_with_drain = (*self.settled_with_drain, drain)
+    async def settle_after_consumer_left(self, *, drain: bool, drain_timeout_seconds: float | None = None) -> bool:
+        self.settled_with = (*self.settled_with, (drain, drain_timeout_seconds))
         return drain
 
 
@@ -427,10 +427,10 @@ async def test_a_cut_stream_served_by_its_primary_deployment_is_drained_to_the_p
     wrapper: Final = FallbackResponsesStreamWrapper(async_generator=Mock(), attempt=Mock(), source_iterator=source)
 
     wrapper.outlive_consumer_until_settled()
-    drained: Final = await wrapper.settle_after_consumer_left(drain=True)
+    drained: Final = await wrapper.settle_after_consumer_left(drain=True, drain_timeout_seconds=2.5)
 
     assert source.kept_open is True
-    assert (drained, source.settled_with_drain) == (True, (True,))
+    assert (drained, source.settled_with) == (True, ((True, 2.5),))
 
 
 @pytest.mark.asyncio
@@ -441,7 +441,7 @@ async def test_a_cut_stream_that_fell_back_is_closed_so_both_deployments_keep_th
 
     drained: Final = await wrapper.settle_after_consumer_left(drain=True)
 
-    assert (drained, source.settled_with_drain) == (False, (False,))
+    assert (drained, source.settled_with) == (False, ((False, None),))
 
 
 @pytest.mark.asyncio
@@ -452,10 +452,10 @@ async def test_a_cut_messages_stream_served_by_its_primary_deployment_is_drained
     )
 
     keep_responses_stream_open_for_disconnect_drain(wrapper)
-    drained: Final = await settle_responses_stream_after_consumer_left(wrapper, drain=True)
+    drained: Final = await settle_responses_stream_after_consumer_left(wrapper, drain=True, drain_timeout_seconds=2.5)
 
     assert source.kept_open is True
-    assert (drained, source.settled_with_drain) == (True, (True,))
+    assert (drained, source.settled_with) == (True, ((True, 2.5),))
 
 
 @pytest.mark.asyncio
@@ -468,4 +468,4 @@ async def test_a_cut_messages_stream_that_fell_back_is_closed_so_both_deployment
 
     drained: Final = await settle_responses_stream_after_consumer_left(wrapper, drain=True)
 
-    assert (drained, fallback.settled_with_drain) == (False, (False,))
+    assert (drained, fallback.settled_with) == (False, ((False, None),))

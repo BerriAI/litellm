@@ -14206,6 +14206,117 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert provider.closed is True
 
 
+    async def _cut_a_messages_stream_bridged_to_the_responses_api(
+        self,
+    ) -> tuple[object, dict[str, object], "_ProviderStreamThatPausesAfterItsFirstWord", _RecordingSuccessLogger]:
+        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+        from litellm.responses.streaming_iterator import (
+            ResponsesAPIStreamingIterator,
+            keep_responses_stream_open_for_disconnect_drain,
+        )
+
+        provider: Final = _openai_responses_stream_with_late_usage()
+        recorder: Final = _RecordingSuccessLogger()
+        logging_obj: Final = LiteLLMLoggingObj(
+            model="gpt-5.4-nano",
+            messages=[{"role": "user", "content": "tell me a long story"}],
+            stream=True,
+            call_type="anthropic_messages",
+            start_time=datetime.datetime.now(datetime.timezone.utc),
+            litellm_call_id="bridged-messages-cut",
+            function_id="bridged-messages-cut",
+            dynamic_async_success_callbacks=[recorder],
+        )
+        logging_obj.update_environment_variables(
+            model="gpt-5.4-nano", optional_params={"stream": True}, litellm_params={"custom_llm_provider": "openai"}
+        )
+        sse: Final = AnthropicResponsesStreamWrapper(
+            responses_stream=ResponsesAPIStreamingIterator(
+                response=httpx.Response(200, stream=provider),
+                model="gpt-5.4-nano",
+                responses_api_provider_config=OpenAIResponsesAPIConfig(),
+                logging_obj=logging_obj,
+                request_data={"model": "gpt-5.4-nano", "input": "tell me a long story"},
+                custom_llm_provider="openai",
+            ),
+            model="gpt-5.4-nano",
+        ).async_anthropic_sse_wrapper()
+        keep_responses_stream_open_for_disconnect_drain(sse)
+        while b'"text_delta"' not in await sse.__anext__():
+            pass
+        waiting_on_the_provider: Final = asyncio.ensure_future(sse.__anext__())
+        await asyncio.wait_for(provider.paused.wait(), timeout=5)
+        _ = waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await sse.aclose()
+        return sse, {"litellm_logging_obj": logging_obj}, provider, recorder
+
+    @pytest.mark.asyncio
+    async def test_a_bridged_messages_read_on_running_when_sigterm_arrives_bills_what_was_sent_right_away(self) -> None:
+        import signal
+
+        from litellm.proxy.common_request_processing import stop_reading_on_at_sigterm
+        from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+        sse, request_data, provider, recorder = await self._cut_a_messages_stream_bridged_to_the_responses_api()
+        finalizing: Final = asyncio.ensure_future(
+            ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+                request=None,
+                request_data=request_data,
+                response=sse,
+                stream_completed=False,
+                client_disconnected=True,
+            )
+        )
+        await asyncio.sleep(0.2)
+        reading_on_before_sigterm: Final = not finalizing.done()
+
+        server_handler: Final = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+        try:
+            with GracefulShutdownManager.capture_sigterm(
+                on_sigterm=stop_reading_on_at_sigterm(asyncio.get_running_loop())
+            ):
+                signal.raise_signal(signal.SIGTERM)
+            await asyncio.wait_for(finalizing, timeout=5)
+        finally:
+            _ = signal.signal(signal.SIGTERM, server_handler)
+            GracefulShutdownManager.reset()
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+        assert reading_on_before_sigterm is True
+        assert len(recorder.success_events) == 1, recorder.success_events
+        assert 0 < recorder.success_events[0]["kwargs"]["standard_logging_object"]["completion_tokens"] < 900
+        assert provider.read_after_the_cut is False
+        assert provider.closed is True
+
+    @pytest.mark.asyncio
+    async def test_a_bridged_messages_stream_cut_during_shutdown_bills_what_was_sent_without_reading_on(self) -> None:
+        from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+        GracefulShutdownManager.start_shutdown()
+        try:
+            sse, request_data, provider, recorder = await self._cut_a_messages_stream_bridged_to_the_responses_api()
+            provider.released.set()
+            await asyncio.wait_for(
+                ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+                    request=None,
+                    request_data=request_data,
+                    response=sse,
+                    stream_completed=False,
+                    client_disconnected=True,
+                ),
+                timeout=10,
+            )
+            await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+        finally:
+            GracefulShutdownManager.reset()
+
+        assert len(recorder.success_events) == 1, recorder.success_events
+        assert 0 < recorder.success_events[0]["kwargs"]["standard_logging_object"]["completion_tokens"] < 900
+        assert provider.read_after_the_cut is False
+        assert provider.closed is True
+
 @dataclass(frozen=True, slots=True)
 class _SentAroundThePause:
     before: tuple[Mapping[str, object], ...]

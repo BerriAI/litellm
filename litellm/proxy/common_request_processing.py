@@ -237,6 +237,7 @@ from litellm.proxy.route_llm_request import (
     raise_if_body_param_mistyped,
     route_request,
 )
+from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
 from litellm.proxy.spend_tracking.cost_finalization import finalize_proxy_response_cost, prepare_response_cost
 from litellm.proxy.telemetry.request_context import bind_call_id as bind_telemetry_call_id
@@ -255,6 +256,7 @@ from litellm.responses.streaming_iterator import (
     partial_responses_incomplete_event_on_disconnect,
     settle_responses_stream_after_consumer_left,
     spawn_logging_task,
+    stop_reading_on_after_consumer_left,
 )
 from litellm.router import Router
 from litellm.router_api import RoutingContext, fallback_target_name
@@ -876,6 +878,11 @@ async def _bill_drained_stream_after_disconnect(stream: CustomStreamWrapper, dis
         raise
     with anyio.CancelScope(shield=True):
         await _settle_detached_stream(disconnected, drained=drained)
+
+
+def stop_reading_on_at_sigterm(loop: asyncio.AbstractEventLoop) -> Callable[[], object]:
+    """A SIGTERM hook that cuts the read-ons on the event loop, since a signal handler may only schedule loop work."""
+    return partial(loop.call_soon_threadsafe, stop_reading_on_after_consumer_left)
 
 
 async def bill_detached_stream_drains_on_shutdown(timeout: float) -> None:
@@ -6123,7 +6130,7 @@ class ProxyBaseLLMRequestProcessing:
             request_logging_obj: Final = request_data.get("litellm_logging_obj")
             logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
             drained_to_provider_usage: Final = await settle_responses_stream_after_consumer_left(
-                response, drain=recorded_client_disconnect
+                response, drain=recorded_client_disconnect and not GracefulShutdownManager.is_shutting_down()
             )
             if recorded_client_disconnect:
                 await _bill_in_flight_round_on_disconnect(_REQUEST_FIELDS.validate_python(request_data))

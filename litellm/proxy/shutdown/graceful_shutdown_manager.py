@@ -99,7 +99,9 @@ class GracefulShutdownManager:
 
     @classmethod
     @contextmanager
-    def capture_sigterm(cls, clock: Callable[[], float] = time.monotonic) -> Generator[None, None, None]:
+    def capture_sigterm(
+        cls, clock: Callable[[], float] = time.monotonic, on_sigterm: Callable[[], object] = lambda: None
+    ) -> Generator[None, None, None]:
         if threading.current_thread() is not threading.main_thread():
             yield
             return
@@ -110,6 +112,7 @@ class GracefulShutdownManager:
 
         def handle_sigterm(signum: int, frame: FrameType | None) -> None:
             cls.start_shutdown(clock)
+            _ = on_sigterm()
             previous(signum, frame)
 
         cls._sigterm_handler = handle_sigterm

@@ -14,6 +14,7 @@ from pydantic import ConfigDict, field_validator
 from litellm import verbose_logger
 from litellm._logging import redact_internal_details_from_client_message
 from litellm._uuid import uuid
+from litellm.constants import ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS
 from litellm.exceptions import APIError, MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, iter_items
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
@@ -843,11 +844,17 @@ class AnthropicResponsesSSEByteStream:
     def outlive_consumer_until_settled(self) -> None:
         keep_responses_stream_open_for_disconnect_drain(self._wrapper.responses_stream)
 
-    async def settle_after_consumer_left(self, *, drain: bool) -> bool:
+    async def settle_after_consumer_left(self, *, drain: bool, drain_timeout_seconds: float | None = None) -> bool:
         from litellm.llms.anthropic.messages.native.streaming_iterator import try_claim_detached_drain_slot
 
         return await settle_responses_stream_after_consumer_left(
-            self._wrapper.responses_stream, drain=drain and try_claim_detached_drain_slot()
+            self._wrapper.responses_stream,
+            drain=drain and try_claim_detached_drain_slot(),
+            drain_timeout_seconds=(
+                ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS
+                if drain_timeout_seconds is None
+                else drain_timeout_seconds
+            ),
         )
 
     @property

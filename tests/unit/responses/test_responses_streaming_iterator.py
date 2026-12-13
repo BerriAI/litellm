@@ -1018,6 +1018,33 @@ async def test_a_stream_cut_before_any_output_bills_the_usage_the_provider_repor
     assert iterator.partial_response_on_disconnect() is None, "a drained stream must not be billed a second time"
 
 
+
+@pytest.mark.asyncio
+async def test_a_stream_still_draining_when_shutdown_cuts_it_closes_the_provider_connection_unbilled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = _UpstreamThatReasonsUntilReleased()
+    iterator, recorder = _recorded_stream(monkeypatch, upstream)
+    iterator.outlive_consumer_until_settled()
+
+    await _cancel_the_consumer_while_the_provider_is_reasoning(iterator)
+    draining: Final = asyncio.ensure_future(iterator.settle_after_consumer_left(drain=True))
+
+    async def cut_at_shutdown() -> int:
+        while not (cut := responses_streaming_iterator_module.stop_reading_on_after_consumer_left()):
+            await asyncio.sleep(0)
+        return cut
+
+    cut: Final = await asyncio.wait_for(cut_at_shutdown(), timeout=5)
+    drained: Final = await asyncio.wait_for(draining, timeout=5)
+
+    assert cut == 1
+    assert drained is False
+    assert upstream.closed is True
+    assert recorder.success_payloads == ()
+    assert responses_streaming_iterator_module.stop_reading_on_after_consumer_left() == 0
+
+
 @pytest.mark.asyncio
 async def test_a_drained_response_whose_success_logging_raises_stays_billable_with_the_usage_the_provider_reported(
     monkeypatch: pytest.MonkeyPatch,
