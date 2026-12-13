@@ -6,6 +6,7 @@ failures this report exists to announce: the `key_type` column added to
 inside a `DO $$` block.
 """
 
+import dataclasses
 import importlib.util
 import json
 import subprocess
@@ -739,7 +740,7 @@ def test_set_not_null_is_breaking_only_where_the_old_client_may_write_null() -> 
         'ALTER TABLE "LiteLLM_VerificationToken" ALTER COLUMN "spend" SET NOT NULL', schema=schema
     )
     assert optional_at_base.severity == impact.BREAKING
-    assert required_at_base.severity == impact.INFO
+    assert required_at_base.severity == impact.LOCK
 
 
 def test_dropping_a_table_the_old_client_does_not_know_is_informational() -> None:
@@ -906,11 +907,11 @@ def test_drop_table_checks_every_table_it_lists(statement: str) -> None:
     )
 
 
-def test_set_not_null_on_a_column_added_with_a_default_is_informational() -> None:
+def test_set_not_null_on_a_column_added_with_a_default_only_locks() -> None:
     statement = 'ALTER TABLE "LiteLLM_VerificationToken" ALTER COLUMN "fresh" SET NOT NULL'
     schema = _base_schema()
     defaulted = _classify(statement, schema=schema, defaulted=frozenset({("LiteLLM_VerificationToken", "fresh")}))
-    assert defaulted.severity == impact.INFO
+    assert defaulted.severity == impact.LOCK
     assert _classify(statement, schema=schema).severity == impact.BREAKING
 
 
@@ -1029,3 +1030,78 @@ def test_unique_index_on_a_quoted_column_name_with_a_parenthesis_is_not_an_expre
     truncated_to_a_known_name = 'CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"("key_name(v2)" DESC)'
     assert impact._index_columns(truncated_to_a_known_name) == ("key_name(v2)",)
     assert _classify(truncated_to_a_known_name, schema=_base_schema()).severity != impact.WRITE_REJECT
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'ALTER TABLE "LiteLLM_VerificationToken" DROP "spend"',
+        'ALTER TABLE "public"."LiteLLM_VerificationToken" DROP COLUMN "spend"',
+        'ALTER TABLE public."LiteLLM_VerificationToken" DROP IF EXISTS spend',
+        'ALTER TABLE "LiteLLM_VerificationToken" ADD "tenant" TEXT NOT NULL',
+        'ALTER TABLE "public"."LiteLLM_VerificationToken" RENAME COLUMN "spend" TO "cost"',
+        'DROP VIEW "MonthlyGlobalSpend"',
+    ],
+)
+def test_column_changes_spelled_without_column_or_with_a_schema_are_breaking(statement: str) -> None:
+    rated = impact.classify("m", impact.normalize(statement), _context(schema=_base_schema()))
+    assert rated.severity == impact.BREAKING, rated
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'ALTER TABLE "LiteLLM_VerificationToken" ALTER COLUMN "spend" DROP NOT NULL',
+        'ALTER TABLE "LiteLLM_VerificationToken" ALTER COLUMN "spend" DROP DEFAULT',
+        """ALTER TABLE "LiteLLM_VerificationToken" ALTER COLUMN "key_name" SET DEFAULT 'DROP spend'""",
+    ],
+)
+def test_spelling_out_column_leaves_other_drop_clauses_alone(statement: str) -> None:
+    assert impact.normalize(statement) == statement
+
+
+@pytest.mark.parametrize(
+    "statement", ['TRUNCATE TABLE "LiteLLM_VerificationToken"', 'DELETE FROM "public"."LiteLLM_VerificationToken"']
+)
+def test_removing_rows_is_a_lock_finding(statement: str) -> None:
+    rated = _classify(statement, schema=_base_schema())
+    assert (rated.severity, rated.table) == (impact.LOCK, "LiteLLM_VerificationToken")
+
+
+def test_dropping_a_type_is_breaking_only_when_the_old_schema_declares_it() -> None:
+    context = dataclasses.replace(_context(schema=_base_schema()), base_enums=frozenset({"JobStatus"}))
+    assert impact.classify("m", 'DROP TYPE IF EXISTS "JobStatus"', context).severity == impact.BREAKING
+    assert impact.classify("m", 'ALTER TYPE "JobStatus" RENAME TO "Status"', context).severity == impact.BREAKING
+    assert impact.classify("m", 'DROP TYPE IF EXISTS "Unknown"', context).severity == impact.INFO
+
+
+def test_whole_row_read_is_found_when_the_table_is_on_the_line_after_from() -> None:
+    source = 'query = """\nSELECT\n  u.*,\n  json_agg(v.key_alias) AS key_aliases\nFROM\n  "LiteLLM_UserTable" u\n'
+    source += 'LEFT JOIN "LiteLLM_VerificationToken" v ON u.user_id = v.user_id\nGROUP BY u.user_id\n"""\n'
+    reads = impact.star_reads_in_source(source, "litellm/proxy/utils.py")
+    assert [(read.table, read.alias) for read in reads] == [("LiteLLM_UserTable", "u")]
+
+
+def test_base_older_than_the_migrations_directory_still_owns_its_schema_tables(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "test")
+    (repo / "schema.prisma").write_text(BASE_SCHEMA, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "tag", "v1.0.0")
+    _write_migration(
+        repo,
+        "20250101000000_baseline",
+        'CREATE TABLE "LiteLLM_VerificationToken" ("token" TEXT PRIMARY KEY);\n'
+        'ALTER TABLE "LiteLLM_VerificationToken" DROP COLUMN "key_name";\n',
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "head")
+
+    report = impact.build_report(repo, "v1.0.0", "HEAD")
+
+    by_statement = {finding.statement: finding.severity for finding in report.findings}
+    assert by_statement['ALTER TABLE "LiteLLM_VerificationToken" DROP COLUMN "key_name"'] == impact.BREAKING

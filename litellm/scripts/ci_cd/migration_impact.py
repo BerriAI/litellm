@@ -51,7 +51,7 @@ MIGRATIONS_DIR: Final = "litellm-proxy-extras/litellm_proxy_extras/migrations"
 MIGRATIONS_DIRS: Final = ("litellm/proxy-extras/litellm_proxy_extras/migrations", MIGRATIONS_DIR)
 # git pathspec wildcards cross directory boundaries, so these reach every file under each tree.
 SOURCE_GLOBS: Final = ("litellm/*.py", "enterprise/*.py")
-TABLE_MARKER: Final = 'FROM "'
+TABLE_MARKER: Final = re.compile(r'\bFROM\s+"', re.IGNORECASE)
 # `*` inside a view is expanded when the view is created, so it holds no per-connection plan.
 VIEW_MARKER: Final = re.compile(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?VIEW\b", re.IGNORECASE)
 
@@ -133,17 +133,32 @@ _UNIQUE_IF_NOT_EXISTS: Final = re.compile(
 _NULLS_NOT_DISTINCT: Final = re.compile(r"\bNULLS\s+NOT\s+DISTINCT\b", re.IGNORECASE)
 _INDEX_CHANGE: Final = re.compile(r"\b(?:DROP|ALTER)\s+INDEX\b(?P<body>.*)", re.IGNORECASE | re.DOTALL)
 
-_CREATE_TABLE: Final = re.compile(r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?(?P<table>\w+)"?', re.IGNORECASE)
-_ALTER_TABLE: Final = re.compile(r'\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?"?(?P<table>\w+)"?', re.IGNORECASE)
-_DROP_TABLE: Final = re.compile(r'\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?"?(?P<table>\w+)"?', re.IGNORECASE)
+_CREATE_TABLE: Final = re.compile(
+    r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE
+)
+_ALTER_TABLE: Final = re.compile(
+    r'\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE
+)
+_DROP_TABLE: Final = re.compile(r'\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
 _CREATE_INDEX: Final = re.compile(
-    r'\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?\w+"?\s+ON\s+(?:ONLY\s+)?"?(?P<table>\w+)"?',
+    r'\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"?\w+"?\s+ON\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?',
     re.IGNORECASE,
 )
 # The `SET` is what separates a backfill from the `ON UPDATE CASCADE` of a foreign key.
-_UPDATE: Final = re.compile(r'\bUPDATE\s+(?:ONLY\s+)?"?(?P<table>\w+)"?\s+SET\b', re.IGNORECASE)
-_INSERT: Final = re.compile(r'\bINSERT\s+INTO\s+"?(?P<table>\w+)"?', re.IGNORECASE)
+_UPDATE: Final = re.compile(r'\bUPDATE\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?\s+SET\b', re.IGNORECASE)
+_INSERT: Final = re.compile(r'\bINSERT\s+INTO\s+(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
 
+_TRUNCATE: Final = re.compile(r'\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
+_DELETE: Final = re.compile(r'\bDELETE\s+FROM\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
+_DROP_VIEW: Final = re.compile(r"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\b", re.IGNORECASE)
+_DROP_TYPE: Final = re.compile(r"\bDROP\s+TYPE\s+(?:IF\s+EXISTS\s+)?(?P<types>.*)", re.IGNORECASE)
+_RENAME_TYPE: Final = re.compile(r'\bALTER\s+TYPE\s+(?:"?\w+"?\.)?"?(?P<type>\w+)"?\s+RENAME\b', re.IGNORECASE)
+# `ADD "c" TEXT` and `DROP "c"` are the same clauses as `ADD COLUMN` and `DROP COLUMN`; the keyword is optional.
+_BARE_ADD: Final = re.compile(
+    r"\bADD\s+(?!(?:COLUMN|CONSTRAINT|PRIMARY|UNIQUE|FOREIGN|CHECK|EXCLUDE|GENERATED|VALUE)\b)", re.IGNORECASE
+)
+_BARE_DROP: Final = re.compile(r"\bDROP\s+(?!(?:COLUMN|CONSTRAINT|NOT|DEFAULT|IDENTITY|EXPRESSION)\b)", re.IGNORECASE)
+_QUOTED_SPLIT: Final = re.compile(r"""('(?:''|[^'])*'|"(?:""|[^"])*")""")
 _DROP_COLUMN: Final = re.compile(r"\bDROP\s+COLUMN\b", re.IGNORECASE)
 _ADD_COLUMN: Final = re.compile(r"\bADD\s+COLUMN\b", re.IGNORECASE)
 # One ALTER TABLE carries many comma-separated clauses; split only at a clause keyword so the commas
@@ -174,7 +189,7 @@ _CONSTRAINT_COLUMNS: Final = re.compile(
     r"\b(?:FOREIGN\s+KEY|UNIQUE|PRIMARY\s+KEY)\s*\((?P<columns>[^)]*)\)", re.IGNORECASE
 )
 _CHECK_BODY: Final = re.compile(r"\bCHECK\s*\((?P<body>.*)\)", re.IGNORECASE | re.DOTALL)
-_INDEX_OPEN: Final = re.compile(r'\bON\s+(?:ONLY\s+)?"?\w+"?\s*(?:USING\s+\w+\s*)?\(', re.IGNORECASE)
+_INDEX_OPEN: Final = re.compile(r'\bON\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?\w+"?\s*(?:USING\s+\w+\s*)?\(', re.IGNORECASE)
 _DROP_TABLE_LIST: Final = re.compile(
     r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<tables>.*?)(?:\s+(?:CASCADE|RESTRICT))?\s*;?\s*$",
     re.IGNORECASE | re.DOTALL,
@@ -243,6 +258,9 @@ class UpgradeContext:
     defaulted_columns: frozenset[tuple[str, str]] = frozenset()
     # Unique indexes that exist at the base, by name: what a dropped-and-recreated key used to cover.
     base_unique_indexes: Mapping[str, tuple[str, tuple[str, ...]]] = field(default_factory=lambda: MappingProxyType({}))
+
+    # Enum types the old client's schema declares; None when that schema could not be read.
+    base_enums: frozenset[str] | None = None
 
     def column(self, table: str, column: str) -> Column | None:
         return None if self.schema is None else self.schema.get(table, {}).get(column)
@@ -321,8 +339,18 @@ def _git_or_none(repo: Path, *args: str) -> str | None:
         return None
 
 
+def _spell_out_column(statement: str) -> str:
+    """Write the optional COLUMN keyword into an ALTER TABLE, so every rule reads one spelling."""
+    if _ALTER_TABLE.match(statement) is None:
+        return statement
+    return "".join(
+        part if index % 2 else _BARE_DROP.sub("DROP COLUMN ", _BARE_ADD.sub("ADD COLUMN ", part))
+        for index, part in enumerate(_QUOTED_SPLIT.split(statement))
+    )
+
+
 def normalize(statement: str) -> str:
-    return " ".join(statement.split()).strip()
+    return _spell_out_column(" ".join(statement.split()).strip())
 
 
 def _end_block_comment(sql: str, start: int) -> int:
@@ -366,7 +394,7 @@ def split_statements(sql: str) -> tuple[str, ...]:
 
 
 def statement_table(statement: str) -> str:
-    for pattern in (_CREATE_TABLE, _ALTER_TABLE, _DROP_TABLE, _CREATE_INDEX, _UPDATE, _INSERT):
+    for pattern in (_CREATE_TABLE, _ALTER_TABLE, _DROP_TABLE, _CREATE_INDEX, _UPDATE, _INSERT, _TRUNCATE, _DELETE):
         match: Final = pattern.search(statement)
         if match is not None:
             return match.group("table")
@@ -434,6 +462,11 @@ def parse_prisma_schema(text: str) -> Schema:
             for block in _MODEL_BLOCK.finditer(text)
         }
     )
+
+
+def load_base_enums(repo: Path, ref: str) -> frozenset[str] | None:
+    texts: Final = (_git_or_none(repo, "show", f"{ref}:{path}") for path in SCHEMA_PATHS)
+    return next((frozenset(_ENUM_NAME.findall(text)) for text in texts if text is not None), None)
 
 
 def load_base_schema(repo: Path, ref: str) -> Schema | None:
@@ -573,7 +606,7 @@ def star_reads_in_source(text: str, path: str) -> tuple[StarRead, ...]:
     literals: Final = (
         literal
         for literal in _SQL_LITERAL.finditer(text)
-        if TABLE_MARKER in literal.group("body")
+        if TABLE_MARKER.search(literal.group("body")) is not None
         and "SELECT" in literal.group("body").upper()
         and VIEW_MARKER.search(literal.group("body")) is None
     )
@@ -589,7 +622,7 @@ def star_reads_in_source(text: str, path: str) -> tuple[StarRead, ...]:
 
 
 def discover_star_reads(repo: Path, ref: str) -> tuple[StarRead, ...]:
-    listing: Final = _git_or_none(repo, "grep", "-l", "--fixed-strings", TABLE_MARKER, ref, "--", *SOURCE_GLOBS)
+    listing: Final = _git_or_none(repo, "grep", "-l", "-i", "--fixed-strings", "SELECT", ref, "--", *SOURCE_GLOBS)
     paths: Final = tuple(line.split(":", 1)[1] if ":" in line else line for line in (listing or "").splitlines())
     sources: Final = (
         (path, text) for path in paths if (text := _git_or_none(repo, "show", f"{ref}:{path}")) is not None
@@ -701,7 +734,10 @@ def _rule_not_null(site: _Site) -> Finding | None:
                 "Those writes are now rejected.",
             )
         return site.rate(
-            INFO, "Rows the previous version writes already carry a value here, its own or the column's new default."
+            LOCK,
+            "Rows the previous version writes already carry a value here, its own or the column's new default. "
+            "The table is scanned under an exclusive lock to check existing rows, and the migration fails if one "
+            "holds a NULL.",
         )
     return None
 
@@ -809,6 +845,38 @@ def _rule_lock(site: _Site) -> Finding | None:
     return None
 
 
+def _rule_other_objects(site: _Site) -> Finding | None:
+    if _DROP_VIEW.search(site.statement) is not None:
+        return site.rate(
+            BREAKING,
+            "Drops a view. This report does not track which views the previous version queries, so treat it as "
+            "still in use.",
+        )
+    dropped: Final = _DROP_TYPE.search(site.statement)
+    renamed: Final = _RENAME_TYPE.search(site.statement)
+    types: Final = (
+        _identifiers(dropped.group("types")) if dropped is not None else (renamed.group("type"),) if renamed else ()
+    )
+    if not types:
+        return None
+    enums: Final = site.context.base_enums
+    if enums is None or any(name in enums for name in types):
+        return site.rate(BREAKING, "Drops or renames a type the previous version's schema still declares.")
+    return site.rate(INFO, "Drops or renames a type the previous version does not know.")
+
+
+def _rule_delete(site: _Site) -> Finding | None:
+    if _TRUNCATE.search(site.statement) is not None:
+        return site.rate(
+            LOCK,
+            "Empties the table under an exclusive lock, so reads and writes wait, and rows the previous version "
+            "wrote are gone.",
+        )
+    if _DELETE.search(site.statement) is not None:
+        return site.rate(LOCK, "Deletes existing rows, so it holds row locks for as long as the delete runs.")
+    return None
+
+
 def _rule_rest(site: _Site) -> Finding:
     if _ADD_COLUMN.search(site.statement) is not None:
         return site.rate(INFO, "Adds a nullable column to a table the previous version does not read whole-row.")
@@ -825,6 +893,8 @@ RULES: Final = (
     _rule_constraint,
     _rule_whole_row_read,
     _rule_lock,
+    _rule_other_objects,
+    _rule_delete,
 )
 
 
@@ -855,11 +925,12 @@ def _context_for(
     schema: Schema | None,
     defaulted: frozenset[tuple[str, str]],
     base_unique: Mapping[str, tuple[str, tuple[str, ...]]],
+    base_enums: frozenset[str] | None = None,
 ) -> UpgradeContext:
     dropped: Final = frozenset(
         match.group("index") for statement in statements if (match := _DROP_INDEX_NAME.search(statement))
     )
-    return UpgradeContext(fresh_tables, star_reads, schema, dropped, defaulted, base_unique)
+    return UpgradeContext(fresh_tables, star_reads, schema, dropped, defaulted, base_unique, base_enums)
 
 
 def build_report(repo: Path, base: str, head: str) -> Report:
@@ -876,13 +947,16 @@ def build_report(repo: Path, base: str, head: str) -> Report:
         match.group("table") for statement in all_statements if (match := _CREATE_TABLE.search(statement)) is not None
     )
     # A re-declared `CREATE TABLE IF NOT EXISTS` of a table the old pods already use is not a new table.
-    fresh_tables: Final = created_here - tables_created_before(repo, base)
     schema: Final = load_base_schema(repo, base)
+    # A base older than the migrations directory still has every table its schema declares.
+    fresh_tables: Final = created_here - tables_created_before(repo, base) - frozenset(schema or ())
     defaulted: Final = _defaulted_columns(all_statements)
     base_unique: Final = unique_indexes_at(repo, base)
 
     # Every new migration is applied in one deploy, so an index dropped in one file is gone for all of them.
-    context: Final = _context_for(all_statements, fresh_tables, star_reads, schema, defaulted, base_unique)
+    context: Final = _context_for(
+        all_statements, fresh_tables, star_reads, schema, defaulted, base_unique, load_base_enums(repo, base)
+    )
     findings: Final = tuple(
         chain.from_iterable(
             (classify(name, statement, context) for statement in statements)

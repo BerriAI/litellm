@@ -164,6 +164,11 @@ which columns the old Prisma client selects and writes, so dropping a column tha
 declared is `info`, and dropping one it does declare is `breaking`. The source tree at `--base`
 holds the raw `SELECT <alias>.*` queries whose plans go stale. The report's footnote names both.
 
+The report reads SQL written as string literals in Python under `litellm/` and `enterprise/`. It
+does not see a query assembled from variables or one in Rust code, so a whole-row read written
+that way is not rated. It rates table, column, index, constraint, type, and view statements, plus
+`TRUNCATE` and `DELETE`; trigger and function changes are listed as `info` and need a manual read.
+
 Manually dispatch `migration-impact.yml` to add the report to the workflow summary. Reports are
 not added to release bodies automatically. To see it for
 any pair of versions yourself:
