@@ -1299,7 +1299,10 @@ def _converse_event_stream_response() -> httpx.Response:
                 _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": " there"}}),
                 _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
                 _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
-                _converse_event_frame("metadata", {"usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}}),
+                _converse_event_frame(
+                    "metadata",
+                    {"usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}, "metrics": {"latencyMs": 10}},
+                ),
             )
         ),
     )
@@ -1308,10 +1311,15 @@ def _converse_event_stream_response() -> httpx.Response:
 _CONVERSE_LIKE_STREAM_URL: Final = "https://some-api-url/model/nova/converse-stream"
 
 
-def _streamed_text_and_finish_reasons(chunks: Sequence[ModelResponse]) -> tuple[str, list[str]]:
+def _streamed_text_finish_reasons_and_token_counts(
+    chunks: Sequence[ModelResponse],
+) -> tuple[str, list[str], list[tuple[int, int, int]]]:
+    choices: Final = [chunk.choices[0] for chunk in chunks if chunk.choices]
+    usages: Final = [usage for chunk in chunks if (usage := getattr(chunk, "usage", None)) is not None]
     return (
-        "".join(chunk.choices[0].delta.content or "" for chunk in chunks),
-        [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices[0].finish_reason],
+        "".join(choice.delta.content or "" for choice in choices),
+        [choice.finish_reason for choice in choices if choice.finish_reason],
+        [(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) for usage in usages],
     )
 
 
@@ -1326,11 +1334,12 @@ def test_bedrock_converse_like_stream_decodes_the_aws_event_stream(respx_mock: r
             api_key="Token",
             api_base=_CONVERSE_LIKE_STREAM_URL,
             stream=True,
+            stream_options={"include_usage": True},
             client=HTTPHandler(),
         )
     )
 
-    assert _streamed_text_and_finish_reasons(chunks) == ("Hello there", ["stop"])
+    assert _streamed_text_finish_reasons_and_token_counts(chunks) == ("Hello there", ["stop"], [(3, 2, 5)])
 
 
 @pytest.mark.asyncio
@@ -1341,11 +1350,12 @@ async def test_bedrock_converse_like_async_stream_decodes_the_aws_event_stream()
         api_key="Token",
         api_base=_CONVERSE_LIKE_STREAM_URL,
         stream=True,
+        stream_options={"include_usage": True},
         client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: _converse_event_stream_response())),
     )
     chunks: Final = [chunk async for chunk in stream]
 
-    assert _streamed_text_and_finish_reasons(chunks) == ("Hello there", ["stop"])
+    assert _streamed_text_finish_reasons_and_token_counts(chunks) == ("Hello there", ["stop"], [(3, 2, 5)])
 
 
 def test_transform_thinking_blocks_unwraps_redacted_content_to_claude_native_data():
