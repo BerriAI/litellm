@@ -7363,3 +7363,10 @@ def test_unmask_pii_text_restores_bare_and_markdown_tokens() -> None:
     result = OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, pii_tokens)
     assert result == "Contract between Ion Popescu, **RO49AAAA**, Maria Ionescu, and MY_PERSON_10."
 
+
+def test_unmask_pii_text_restores_truncated_second_mention() -> None:
+    pii_tokens = {"<PERSON_1>": "Ion Popescu"}
+    text = "<PERSON_1> then cut <PERSON"
+    result = OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, pii_tokens)
+    assert result == "Ion Popescu then cut Ion Popescu"
+
