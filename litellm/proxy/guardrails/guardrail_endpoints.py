@@ -536,10 +536,13 @@ async def create_guardrail(
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
-    _reject_encrypted_litellm_params(request.guardrail.get("litellm_params"))
+    guardrail: Final = cast(  # cast-ok: request.guardrail minus team_id keeps the Guardrail shape
+        Guardrail, {key: value for key, value in request.guardrail.items() if key != "team_id"}
+    )
+    _reject_encrypted_litellm_params(guardrail.get("litellm_params"))
 
     try:
-        result = await GUARDRAIL_REGISTRY.add_guardrail_to_db(guardrail=request.guardrail, prisma_client=prisma_client)
+        result: Final = await GUARDRAIL_REGISTRY.add_guardrail_to_db(guardrail=guardrail, prisma_client=prisma_client)
 
         guardrail_name: Final = result.get("guardrail_name", "Unknown")
         guardrail_id: Final = result.get("guardrail_id", "Unknown")
@@ -1472,6 +1475,7 @@ async def patch_guardrail(
             guardrail_name=guardrail_name or "",
             litellm_params=litellm_params,
             guardrail_info=guardrail_info,
+            team_id=existing_guardrail.get("team_id"),
         )
         result: Final = _as_str_object_mapping(
             await GUARDRAIL_REGISTRY.update_guardrail_in_db(

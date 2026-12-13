@@ -243,8 +243,15 @@ def guardrail_from_db_row(row: Iterable[tuple[str, object]]) -> Guardrail:
     fields: Final = dict(row)
     stored_params: Final = _as_json_object(fields.get("litellm_params"))
     if stored_params is None:
-        return Guardrail(**fields)
-    return Guardrail(**{**fields, "litellm_params": decrypt_guardrail_litellm_params(stored_params)})
+        return Guardrail(**fields)  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
+    decrypted: Final = {**fields, "litellm_params": decrypt_guardrail_litellm_params(stored_params)}
+    return Guardrail(**decrypted)  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
+
+
+def _team_guardrails_resolve_env_references() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("team_guardrails_resolve_os_environ") is True
 
 
 async def _rotate_guardrail_row(
@@ -911,8 +918,9 @@ class InMemoryGuardrailHandler:
             )
             litellm_params.category_thresholds = lakera_category_thresholds
 
-        litellm_params.api_key = resolve_secret_reference(litellm_params.api_key)
-        litellm_params.api_base = resolve_secret_reference(litellm_params.api_base)
+        team_id: Final = guardrail.get("team_id") if source == "db" else None
+
+
 
         guardrail_type: Final = litellm_params.guardrail
 
@@ -944,6 +952,7 @@ class InMemoryGuardrailHandler:
             guardrail_name=guardrail["guardrail_name"],
             litellm_params=litellm_params,
             guardrail_info=guardrail.get("guardrail_info"),
+            team_id=team_id,
         )
 
         # store references to the guardrail in memory
@@ -1324,7 +1333,7 @@ class InMemoryGuardrailHandler:
         ):
             return existing
         return Guardrail(
-            **{
+            **{  # pyright: ignore[reportArgumentType]  # row values arrive untyped from the database
                 **guardrail,
                 "litellm_params": {
                     key: loaded_params.get(key) if contains_encrypted_marker(value) else value
