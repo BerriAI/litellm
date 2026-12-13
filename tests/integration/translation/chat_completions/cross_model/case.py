@@ -118,6 +118,11 @@ MID: Final[tuple[AgentCases, ...]] = (
         azure.GPT_5_6_TERRA_AGENT_STREAMING_TEST_CASE,
     ),
     (
+        azure.GPT_6_1_TERRA_AGENT_TEST_CASE,
+        azure.GPT_6_1_TERRA_AGENT_FOLLOWUP_TEST_CASE,
+        azure.GPT_6_1_TERRA_AGENT_STREAMING_TEST_CASE,
+    ),
+    (
         azure.GPT_6_1_SOL_AGENT_TEST_CASE,
         azure.GPT_6_1_SOL_AGENT_FOLLOWUP_TEST_CASE,
         azure.GPT_6_1_SOL_AGENT_STREAMING_TEST_CASE,

@@ -835,3 +835,214 @@ GPT_5_6_TERRA_TEST_CASE: Final = TranslationTestCase(
         ],
     },
 )
+
+
+GPT_6_1_TERRA_CONTENT_FILTERS: Final[JsonValue] = [
+    {
+        "blocked": False,
+        "source_type": "prompt",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "sexual": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "violence": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "self_harm": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "jailbreak": {
+                "detected": False,
+                "filtered": False,
+            },
+        },
+        "content_filter_offsets": {
+            "start_offset": 0,
+            "end_offset": 575,
+            "check_offset": 0,
+        },
+    },
+    {
+        "blocked": False,
+        "source_type": "completion",
+        "content_filter_raw": [],
+        "content_filter_results": {
+            "protected_material_code": {
+                "detected": False,
+                "filtered": False,
+            },
+            "protected_material_text": {
+                "detected": False,
+                "filtered": False,
+            },
+            "defender_for_ai": {
+                "detected": False,
+                "filtered": False,
+                "details": {
+                    "evaluation": "unavailable",
+                    "evaluationReason": "missing_or_unknown_provider_evaluation_status",
+                },
+            },
+            "hate": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "sexual": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "violence": {
+                "filtered": False,
+                "severity": "safe",
+            },
+            "self_harm": {
+                "filtered": False,
+                "severity": "safe",
+            },
+        },
+        "content_filter_offsets": {
+            "start_offset": 0,
+            "end_offset": 269,
+            "check_offset": 0,
+        },
+    },
+]
+
+GPT_6_1_TERRA_ENCRYPTED_CONTENT: Final = (
+    "gAAAAABrHrNmcFrqj5gUx-WVBjuXpw91BG3pNTD3dlcdFWKvnYT-X3zSqnxwjnrOu9OKymiJZ0jNPQsSceLt8LiCoS"
+    "7J05YUts4LsNEKc4WHcPHmf0fMhtnArRovDL1xCD1CI_giCVy1LcWen0Sz5_rrsod2yyirjqru5sJ2A_OFB-3sAqId"
+    "-RxqHLPbL0lcTfrDFVFydplyAhnzubymxomjDJuomDrRMUKnWnbp76BtED3Vyn2ZTdMusuv9y42izkKitny7jmKY9m"
+    "YPRCdWaDArb3lF_G6qqxGcNnCkzLO__8Hx5woK6TXn4kSkjpHsa1Tf4J7wtIfZ-CTeqj7d-USfVFYGaJHvptoVhPmh"
+    "y6wCFGov-by0gqxrzaGtOGhT8zqhdza7hnSOPGJnjVXRGJUz_wfVgOshisuxQli4NAnimVC_SorR7_HYsmQbNXG0hK"
+    "j0utW7zz69K-dl2llvgoK3qJY0XaR0PQFTb-WRWrV0alChH0mdCWVDemKWOuh3da-StnWCJ0RaraPrHWsbiiHhyXkO"
+    "ZuhnGvu0ZqBReKUGx0AiT7_ZJNmHRnUxIL6mfzRB7IsPo1Ub3YBH-E7rcTYxvu_0tryo609DYGGuL4rJWBubCUJmP1"
+    "QIQy0SuekNEoHVg92gKrpdXTy5vMcSaNFJtelPrku-DTF0a8c7isSvBH1wlMfKMQUXKfAdzVL_QDw2NDqNlOW1IOMy"
+    "QQ90tC_cjdtV344OGDDv6tNUHlXzj6SqxCW_qcTkbc69aPaC84FSUJFjOoRhC5Ygn25HkvZQV8AudOQVwVXF9X5PIO"
+    "Nt3KlThWwtaI-krge6tyQ6aekeWsKgSmNlNLohZp6lXZ-ZmIfmrMDu48cejoyHosVPDsbSyjaADCbjX2H2FopOc-np"
+    "4eETQFllpeJQuRToCL8nMq9j7-efnYm9-nGYfAl33wMivOE-s7xmRzvyoPO1bqC2r8vbUWVGn-kQqTX27NJiZmL5_n"
+    "6e7li9oXiMpUi5eXkCPLS9rBB3ztzPLS-Y1PlHmVpEybNGNEMUrf7DpV6k-nB4VFhItWNKl9Ud5nSfYRwEVoHlAcfh"
+    "rZ_sIxUYhgYMrEWaPcRS1Clk-6qUG6TNORirJElsFV0B__jxtRGmbLbdoQo-wtvXHeMKJOVvjubbPjAt_N9Psh3uoO"
+    "JaZwHAXmKJp9qsRkrFHdwOOuhLDOUvB8LX4k5BH-My2OM4v8qdMi8XJYgxHf_XKSrO-a0wecOTSQK43PP-UIFvwwt0"
+    "BtrkR4OSIyw-U3gapVHmhGkZnx4YI3v4vmcUUKaS_Di4cHaiqXgwTuMKZ3OteB3zqBa50O9E17jhIEsmu_OJCkDxcb"
+    "spSk0Ni4NZChYaAU7z9BrCJG_iuqCQ-qH-Mnlmr_seIEBYWCcUKWx7_iO9AEHg6uP6-NGsuN2KTBywPnsRyKh-Z9gs"
+    "0SQrc8nZgMDfqvVdILIj0f5sFkj7aQqDu90oQkNq3nvNkoBOKcVhDXQLbw1Kts3Rgb6e-0_PI7gWf-dXfkcuR4BoL_"
+    "wrzKYaV61zpJFmI6jndarFgIKkfD_SmWxiPxsTOp4bUnHHWQc8AOB9U_QzjXdqxrnlqM3xnRNhNhStOQh7l9t9T09w"
+    "sT-A1W7AU6Rkj7tgGuhYENjXukPaeE6Pbm9_bsczSZqa_CMx-NwPpnfhfNKMbCebChhPL4XJQNca2MdJxLxQT61C3J"
+    "HDITg8D9k="
+)
+
+GPT_6_1_TERRA_TEST_CASE: Final = TranslationTestCase(
+    scenario="basic",
+    litellm_endpoint="/v1/messages",
+    litellm_request={**MESSAGES_REQUEST, "model": "azure/gpt-6.1-terra"},
+    expected_provider_endpoint="/openai/responses?api-version=2025-04-01-preview",
+    expected_provider_headers={"content-type": "application/json", "api-key": "synthetic-azure-key"},
+    expected_provider_request=with_leading_system_message(
+        {
+            **AZURE_RESPONSES_BRIDGE_REQUEST_CAPTURED,
+            "model": "gpt-6.1-terra",
+            "instructions": MESSAGES_REQUEST["system"],
+        }
+    ),
+    mock_provider_response={
+        **AZURE_RESPONSES_RESPONSE,
+        "id": "resp_08ab1f5a51d61cd0006b1eb36459d087d1b6ba7ca6ceae79ae",
+        "created_at": 1797174116,
+        "access_programs": {
+            "cyber": "standard",
+        },
+        "completed_at": 1797174118,
+        "content_filters": GPT_6_1_TERRA_CONTENT_FILTERS,
+        "instructions": None,
+        "model": "gpt-6.1-terra",
+        "output": [
+            {
+                "id": "rs_08ab1f5a51d61cd0006b1eb365073487d18807b9616aec7328",
+                "type": "reasoning",
+                "content": [],
+                "encrypted_content": GPT_6_1_TERRA_ENCRYPTED_CONTENT,
+                "summary": [],
+            },
+            {
+                "id": "msg_08ab1f5a51d61cd0006b1eb3657b3887d1806f29ac3f73e092",
+                "type": "message",
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "annotations": [],
+                        "logprobs": [],
+                        "text": "I’ll read `shop/validation.py` first to check how it handles zero, negative, and non-integer quantities.",
+                    },
+                ],
+                "phase": "commentary",
+                "role": "assistant",
+            },
+            {
+                "id": "fc_08ab1f5a51d61cd0006b1eb365da9487d1bab0c034a9fbb01e",
+                "type": "function_call",
+                "status": "completed",
+                "arguments": '{"path":"shop/validation.py","start_line":1,"end_line":200}',
+                "call_id": "call_mLiMIJLDb9DZHmCZ6kk3b2XG",
+                "name": "read_file",
+            },
+        ],
+        "usage": {
+            "input_tokens": 309,
+            "input_tokens_details": {
+                "cache_write_tokens": 0,
+                "cached_tokens": 0,
+            },
+            "output_tokens": 90,
+            "output_tokens_details": {
+                "reasoning_tokens": 25,
+            },
+            "total_tokens": 399,
+        },
+    },
+    expected_litellm_response={
+        **MESSAGES_BRIDGE_RESPONSE,
+        "id": "resp_08ab1f5a51d61cd0006b1eb36459d087d1b6ba7ca6ceae79ae",
+        "model": "azure/gpt-6.1-terra",
+        "usage": {
+            "input_tokens": 309,
+            "output_tokens": 90,
+        },
+        "content": [
+            {
+                "type": "redacted_thinking",
+                "data": "litellm_encrypted_reasoning:" + GPT_6_1_TERRA_ENCRYPTED_CONTENT,
+            },
+            {
+                "type": "text",
+                "text": "I’ll read `shop/validation.py` first to check how it handles zero, negative, and non-integer quantities.",
+            },
+            {
+                "type": "tool_use",
+                "id": "call_mLiMIJLDb9DZHmCZ6kk3b2XG",
+                "name": "read_file",
+                "input": {
+                    "path": "shop/validation.py",
+                    "start_line": 1,
+                    "end_line": 200,
+                },
+            },
+        ],
+    },
+)
