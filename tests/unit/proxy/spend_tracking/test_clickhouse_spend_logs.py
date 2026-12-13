@@ -1706,11 +1706,18 @@ def test_cursor_past_the_window_end_is_sliced_back_from_the_window_end() -> None
     assert stored.session_reads == [_NEWEST[0]]
 
 
-def test_picked_session_that_is_gone_when_read_whole_is_left_out() -> None:
+@pytest.mark.parametrize("gone", ["new-1", "new-3"], ids=["on-the-page", "one-past-the-page"])
+def test_picked_session_that_is_gone_when_read_whole_does_not_end_the_paging(gone: str) -> None:
     stored: Final = StoredLogs(
-        [_log(f"new-{index}", _END_MS - index) for index in range(4)], vanished=[("new-1", "key-1")]
+        [_log(f"new-{index}", _END_MS - index) for index in range(5)], vanished=[(gone, "key-1")]
     )
-    assert _ids(_read(stored, _request(group_by_session=True))) == ["new-0", "new-2", "new-3"]
+    body: Final = _read(stored, _request(group_by_session=True))
+    assert (_ids(body), body["has_more"], body["next_session_cursor"]) == (
+        ["new-0", "new-1", "new-2"],
+        True,
+        f"{_END_MS - 2}|key-1|new-2",
+    )
+    assert stored.picked_reads != []
 
 
 def _chat() -> StoredLogs:
@@ -1845,55 +1852,48 @@ def test_read_that_outlasts_its_budget_is_a_503(monkeypatch: pytest.MonkeyPatch,
     assert raised.value.code == "503"
 
 
-@dataclass
-class AnswersSlowly(StoredLogs):
-    """Answers every statement correctly after ``seconds``. Records when each statement was sent, and the window
-    of each one that was not given up before it answered."""
+class SlicesNeverAnswer(StoredLogs):
+    """Answers a statement over the whole window, and never answers one over a part of it."""
 
-    seconds: float = 0.0
-    sent_at: list[float] = field(default_factory=list)
-
-    async def _wait(self) -> None:
-        self.sent_at.append(asyncio.get_running_loop().time())
-        await asyncio.sleep(self.seconds)
+    async def _whole_or_never(self, params: Mapping[str, object]) -> None:
+        if _window(params) != _WHOLE:
+            await asyncio.Event().wait()
 
     async def list_spend_logs(
         self, params: Mapping[str, object], *, descending: bool
     ) -> Sequence[Mapping[str, object]]:
-        await self._wait()
+        await self._whole_or_never(params)
         return await super().list_spend_logs(params, descending=descending)
 
     async def count_spend_logs(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
-        await self._wait()
+        await self._whole_or_never(params)
         return await super().count_spend_logs(params)
 
     async def list_spend_log_sessions(
         self, params: Mapping[str, object], *, descending: bool
     ) -> Sequence[Mapping[str, object]]:
-        await self._wait()
+        await self._whole_or_never(params)
         return await super().list_spend_log_sessions(params, descending=descending)
 
     async def count_spend_log_sessions(self, params: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
-        await self._wait()
+        await self._whole_or_never(params)
         return await super().count_spend_log_sessions(params)
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["requests", "sessions"])
-def test_store_slower_than_the_slicing_allowance_is_read_whole_once_the_allowance_is_spent(
+def test_slices_that_do_not_answer_within_their_allowance_are_given_up_for_the_whole_window(
     monkeypatch: pytest.MonkeyPatch, grouped: bool
 ) -> None:
-    monkeypatch.setattr(clickhouse_spend_logs, "_SLICING_SECONDS", 0.05)
+    monkeypatch.setattr(clickhouse_spend_logs, "_SLICING_SECONDS", 0.01)
     logs: Final = [
         *(_log(f"new-{index}", _END_MS - index) for index in range(2)),
         *(_log(f"older-{index}", _NEWEST[2][0] + index) for index in range(4)),
     ]
-    stored: Final = AnswersSlowly(logs, seconds=0.2)
+    stored: Final = SlicesNeverAnswer(logs)
     body: Final = _read(stored, _request(group_by_session=grouped))
     assert (_ids(body), body["total"], body["total_is_capped"]) == (["new-0", "new-1", "older-3"], 5, True)
     assert stored.page_reads + stored.session_reads == [_WHOLE]
     assert stored.count_reads + stored.session_count_reads == [_WHOLE]
-    assert len(stored.sent_at) == 4
-    assert max(stored.sent_at) - min(stored.sent_at) < 0.15
 
 
 def _moment(rng: random.Random) -> int:

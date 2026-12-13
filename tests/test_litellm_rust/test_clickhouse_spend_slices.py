@@ -43,7 +43,8 @@ def _statement(sql: str) -> None:
 
 @dataclass
 class Recorded:
-    """The real storage, recording the window of every page read."""
+    """The real storage, recording the window of every page read. The windows are appended as the reads happen,
+    because the order of the reads is what the tests check."""
 
     storage: ClickHouseSpendStorage
     page_reads: list[_Window] = field(default_factory=list)

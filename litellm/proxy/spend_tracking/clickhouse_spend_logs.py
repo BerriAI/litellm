@@ -636,7 +636,9 @@ def _session_pair(row: Mapping[str, object]) -> tuple[str, str]:
 async def _whole_sessions(
     reader: SpendLogReader, sessions: SessionFilter, picked: Sequence[Mapping[str, object]]
 ) -> Sequence[Mapping[str, object]]:
-    """The sessions ``picked`` from part of the window, each totalled over the whole window, in the same order."""
+    """The sessions ``picked`` from part of the window, each totalled over the whole window, in the same order.
+    A session gone by the second read keeps the totals of the part it was picked from, so the page still ends
+    on the session the cursor and ``has_more`` are worked out from."""
     pairs: Final = tuple(_session_pair(row) for row in picked)
     whole: Final = await reader.list_picked_spend_log_sessions(
         SpendLogPickedSessions(
@@ -646,7 +648,7 @@ async def _whole_sessions(
         )
     )
     by_pair: Final = {_session_pair(row): row for row in whole}
-    return tuple(by_pair[pair] for pair in pairs if pair in by_pair)
+    return tuple(by_pair.get(pair, row) for pair, row in zip(pairs, picked, strict=True))
 
 
 def _window_alone(request: SpendLogListRequest) -> SpendLogListRequest:
