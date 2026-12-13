@@ -388,7 +388,7 @@ enable_key_alias_format_validation: bool = (
     False  # opt-in validation of key_alias format on /key/generate and /key/update
 )
 key_alias_pattern: str | None = None
-key_alias_generation: dict[str, object] = {}  # opt-in automatic owner suffix for generated key aliases
+key_alias_generation: dict[str, object] = {}
 enable_gemini_default_thinking_level_low: bool = (
     False  # opt-in: force thinkingLevel low/minimal for Gemini 3 thinking param mapping
 )
