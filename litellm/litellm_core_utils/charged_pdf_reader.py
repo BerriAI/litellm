@@ -1,3 +1,4 @@
+import inspect
 import sys
 from collections.abc import Callable, Iterable, Mapping
 from io import BytesIO
@@ -19,6 +20,8 @@ _PDF_WHITESPACE: Final = b"\x00\t\n\x0c\r "
 _PDF_SPACES: Final = bytes.maketrans(_PDF_WHITESPACE, b" " * len(_PDF_WHITESPACE))
 _NO_ENTRIES: Final[Mapping[str, object]] = MappingProxyType({})
 _XREF_STREAM_BYTES_PER_WORK: Final = 64
+_XREF_LIMITS: Final = ("xref_stream_maximum_entries", "xref_rebuild_maximum_entries")
+_CAPS_XREF_ENTRIES: Final = all(map(inspect.signature(PdfReader.__init__).parameters.__contains__, _XREF_LIMITS))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # pypdf is an optional extra the type-check env lacks
 
 
 class _Reference(Protocol):
@@ -72,19 +75,22 @@ def _object_stream_overruns(stream: object, data: bytes) -> bool:
 
 
 class ChargedPdfReader(PdfReader):  # pyright: ignore[reportUntypedBaseClass]  # pypdf is an optional extra the type-check env lacks
-    """A PdfReader that hands `charge` each object stream's decoded length before every read from it pypdf has not
-    cached, since pypdf re-reads the stream's whole index for each such read, objects the stream does not hold
-    included, and that refuses a stream whose objects run into each other. It decodes every cross-reference stream
-    through `decode` before pypdf does and charges a unit per 64 bytes, as zlib decodes it and `xref_entries`, where
-    given, caps the entries pypdf parses from it. Past that cap a rebuild charges past any work limit, and each object
-    stream a rebuild finds is decoded and charged first."""
+    """A PdfReader that reads the file `open_file` opens, handing it the count of cross-reference entries pypdf holds,
+    and hands `charge` each object stream's decoded length before every read from it pypdf has not cached, since pypdf
+    re-reads the stream's whole index for each such read, objects the stream does not hold included, and that refuses a
+    stream whose objects run into each other. Where `xref_entries` is given, it caps the entries pypdf parses, every
+    cross-reference stream is decoded through `decode` before pypdf does and charged a unit per 64 bytes, as zlib
+    decodes it, a rebuild past the cap charges past any work limit, as does one still going once the work is spent,
+    and each object stream a rebuild finds is decoded and charged first, as is the copy pypdf decodes. A pypdf too old
+    to take the cap charges past any work limit."""
 
+    xref: Mapping[int, Mapping[int, int]]
     xref_objStm: Mapping[int, tuple[int, int]]
     resolved_objects: Mapping[tuple[int, int], object]
 
     def __init__(
         self,
-        stream: IO[bytes],
+        open_file: Callable[[Callable[[], int]], IO[bytes]],
         decode: Callable[[object], bytes],
         charge: Callable[[Iterable[int]], None],
         xref_entries: int | None = None,
@@ -92,17 +98,16 @@ class ChargedPdfReader(PdfReader):  # pyright: ignore[reportUntypedBaseClass]  #
         self._decode: Final = decode
         self._charge: Final = charge
         self._sound_streams: frozenset[int] = frozenset()
-        self._checks_rebuilds: Final = xref_entries is not None
+        self._charges: Final = xref_entries is not None
         self._rebuilding: bool = False
         self._read_object: Final[Callable[[int | _Reference], object]] = super().get_object  # pyright: ignore[reportUnknownMemberType]  # pypdf is an optional extra the type-check env lacks
         self._read_header: Final[Callable[[IO[bytes]], tuple[int, int]]] = super().read_object_header  # pyright: ignore[reportUnknownMemberType]  # pypdf is an optional extra the type-check env lacks
         self._read_found: Final[Callable[[IO[bytes], object], object]] = read_object
-        limits: Final = MappingProxyType(
-            {}
-            if xref_entries is None
-            else {"xref_stream_maximum_entries": xref_entries, "xref_rebuild_maximum_entries": xref_entries}
-        )
-        super().__init__(stream, **limits)  # pyright: ignore[reportUnknownMemberType]  # pypdf is an optional extra the type-check env lacks
+        if self._charges and not _CAPS_XREF_ENTRIES:
+            charge((sys.maxsize,))
+            raise PdfReadError("This pypdf cannot cap the cross-reference entries it reads")
+        limits: Final = MappingProxyType(dict.fromkeys(_XREF_LIMITS if self._charges else (), xref_entries))
+        super().__init__(open_file(self._xref_entry_count), **limits)  # pyright: ignore[reportUnknownMemberType]  # pypdf is an optional extra the type-check env lacks
 
     def get_object(self, indirect_reference: int | _Reference) -> object:
         idnum, generation = (
@@ -125,19 +130,30 @@ class ChargedPdfReader(PdfReader):  # pyright: ignore[reportUntypedBaseClass]  #
             raise PdfReadError(f"An object in object stream {number} runs past the start of the next one")
         self._sound_streams = self._sound_streams | {number}
 
+    def _xref_entry_count(self) -> int:
+        return sum(map(len, self.xref.values()))
+
     def cache_indirect_object(self, generation: int, idnum: int, obj: object) -> object:
-        if _dictionary(obj).get("/Type") == "/XRef":
+        if self._charges and _dictionary(obj).get("/Type") == "/XRef":
             self._charge((len(self._decode(obj)) // _XREF_STREAM_BYTES_PER_WORK + 1,))
         return super().cache_indirect_object(generation, idnum, obj)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # pypdf is an optional extra the type-check env lacks
 
     def read_object_header(self, stream: IO[bytes]) -> tuple[int, int]:
+        if self._rebuilding:
+            self._stop_once_spent()
         header: Final = self._read_header(stream)
         if self._rebuilding:
             self._check_found_object(stream)
         return header
 
+    def _stop_once_spent(self) -> None:
+        try:
+            self._charge((0,))
+        except Exception as e:
+            raise LimitReachedError("The work limit is spent, so the rebuild stops") from e
+
     def _rebuild_xref_table(self, stream: IO[bytes]) -> None:
-        self._rebuilding = self._checks_rebuilds
+        self._rebuilding = self._charges
         try:
             super()._rebuild_xref_table(stream)  # pyright: ignore[reportUnknownMemberType]  # pypdf is an optional extra the type-check env lacks
         except LimitReachedError:
@@ -147,11 +163,14 @@ class ChargedPdfReader(PdfReader):  # pyright: ignore[reportUntypedBaseClass]  #
             self._rebuilding = False
 
     def _check_found_object(self, stream: IO[bytes]) -> None:
-        """Decodes and charges an object stream the rebuild is about to read, twice, since pypdf decodes its own copy."""
+        """Decodes and charges an object stream the rebuild is about to read and a copy of it, as pypdf decodes its own."""
+        found: Final = self._found_at(stream)
+        if _dictionary(found).get("/Type") == "/ObjStm":
+            self._charge((len(self._decode(found)) + len(self._decode(self._found_at(stream))),))
+
+    def _found_at(self, stream: IO[bytes]) -> object:
         start: Final = stream.tell()
         try:
-            found: Final = self._read_found(stream, self)
+            return self._read_found(stream, self)
         finally:
             _ = stream.seek(start)
-        if _dictionary(found).get("/Type") == "/ObjStm":
-            self._charge((2 * len(self._decode(found)),))

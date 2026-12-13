@@ -829,6 +829,11 @@ class _PdfReference(Protocol):
     def get_object(self) -> object: ...
 
 
+class _PdfEncodedStream(Protocol):
+    @property
+    def decoded_self(self) -> object: ...
+
+
 class _PdfInheriting(Protocol):
     def get_inherited(self, key: str, default: object) -> object: ...
 
@@ -1975,6 +1980,14 @@ _PDF_UNJOINED_CONTENT_WORK: Final = 128
 _PDF_SCAN_BYTES_PER_WORK: Final = 64
 _PDF_READS_PER_CHARGE: Final = 256
 _PDF_XREF_ENTRY_WORK: Final = 16
+_PDF_XREF_ENTRIES_PER_WORK: Final = 4
+_PDF_FILTER_INPUT_BYTES_PER_WORK: Final[Mapping[str, int]] = MappingProxyType(
+    {"/LZWDecode": 1, "/LZW": 1, "/RunLengthDecode": 2, "/RL": 2, "/ASCII85Decode": 4, "/A85": 4}
+)
+_PDF_FILTER_GROWTH: Final[Mapping[str, int]] = MappingProxyType(
+    {"/ASCIIHexDecode": 1, "/AHx": 1, "/ASCII85Decode": 4, "/A85": 4, "/RunLengthDecode": 64, "/RL": 64}
+)
+_PDF_CAPPED_FILTERS: Final = frozenset(("/FlateDecode", "/Fl", "/LZWDecode", "/LZW", "/BrotliDecode"))
 _PDF_TOKEN_WORK: Final = 2
 _PDF_TOKEN_CLASSES: Final = bytes(
     ord(" ") if byte in b"\t\n\x0c\r " else ord("(") if byte in b"()<>[]{}/%" else ord("a") for byte in range(256)
@@ -2082,10 +2095,51 @@ def _pdf_predicted_row_bytes(parameters: Mapping[str, object] | None) -> int:
 def _pdf_stream_bytes(node: object, bytes_per_work: int = 1, paid_bytes: int = 0) -> bytes:
     if not has_attributes(node, _PdfContent, "get_data"):
         return b""
-    predictors: Final = _pdf_predictors(node) if _pdf_reading.get() is not None else ()
+    reading: Final = _pdf_reading.get()
+    if reading is not None:
+        _charge_pdf_work((_pdf_filter_work(node, _pdf_decode_limit(reading, bytes_per_work, paid_bytes)),))
+    predictors: Final = _pdf_predictors(node) if reading is not None else ()
     if all(predictor is None for predictor in predictors):
         return _pdf_decoded(node.get_data, bytes_per_work, paid_bytes)
     return _pdf_predicted_bytes(node, predictors)
+
+
+def _pdf_filter_work(node: object, most: int) -> int:
+    """The work pypdf's filters written in Python take to decode `node`, a unit per byte LZW reads and per two and four
+    bytes the run-length and ASCII85 filters read, each filter reading at most what the ones before it can write, the
+    capped ones `most` bytes, and none once pypdf has kept the stream decoded."""
+    if has_attributes(node, _PdfEncodedStream, "decoded_self") and node.decoded_self is not None:
+        return 0
+    stream: Final = _pdf_dictionary(node)
+    if stream is None:
+        return 0
+    names: Final = tuple(
+        name if isinstance(name, str) else "" for name in _pdf_entries(_pdf_object(stream.get("/Filter")))
+    )
+    reads: Final = accumulate(names, partial(_pdf_filter_output_bound, most=most), initial=_pdf_raw_length(node))
+    return sum(
+        -(-read // _PDF_FILTER_INPUT_BYTES_PER_WORK[name])
+        for name, read in zip(names, reads)
+        if name in _PDF_FILTER_INPUT_BYTES_PER_WORK
+    )
+
+
+def _pdf_filter_output_bound(read: int, name: str, most: int) -> int:
+    if name in _PDF_CAPPED_FILTERS:
+        return most
+    return read * _PDF_FILTER_GROWTH[name] if name in _PDF_FILTER_GROWTH else sys.maxsize
+
+
+def _pdf_raw_length(node: object) -> int:
+    from pypdf.generic import (
+        StreamObject,  # pyright: ignore[reportUnknownVariableType]  # pypdf is an optional extra the type-check env lacks
+    )
+
+    return len(StreamObject.get_data(node)) if isinstance(node, StreamObject) else 0  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # pypdf is an optional extra the type-check env lacks
+
+
+def _pdf_decode_limit(reading: _PdfReading, bytes_per_work: int, paid_bytes: int) -> int:
+    return max(1, paid_bytes + max(reading.work_left, 0) * bytes_per_work)
 
 
 def _pdf_predicted_bytes(stream: _PdfContent, predictors: tuple[Mapping[str, object] | None, ...]) -> bytes:
@@ -2119,7 +2173,7 @@ def _pdf_decoded(decode: Callable[[], bytes], bytes_per_work: int = 1, paid_byte
         LimitReachedError,  # pyright: ignore[reportUnknownVariableType]  # pypdf is an optional extra the type-check env lacks
     )
 
-    most: Final = max(1, paid_bytes + max(reading.work_left, 0) * bytes_per_work)
+    most: Final = _pdf_decode_limit(reading, bytes_per_work, paid_bytes)
     try:
         with apply_configuration(
             zlib_maximum_output_length=most,
@@ -2494,31 +2548,45 @@ def _pdf_content_bytes(contents: _PdfContent | None) -> bytes:
 
 
 def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
-    """`operation`'s result, or None when pypdf or the page pricing fails, which prices the document like one image."""
+    """`operation`'s result, or None when pypdf or the page pricing fails, which prices the document like one image, and
+    past the work limit whenever the work it took ran past it, even where pypdf carried on past that."""
     try:
-        return operation()
+        result: Final = operation()
     except PdfCountBudgetExceeded:
         raise
     except Exception as e:
+        if _pdf_work_left() < 0:
+            raise PdfCountBudgetExceeded from e
         verbose_logger.debug("Could not read the PDF document's pages (%s), so it is priced like one image", e)
         return None
+    if _pdf_work_left() < 0:
+        raise PdfCountBudgetExceeded
+    return result
 
 
 class _PdfFileBytes(io.BytesIO):
     """An inline PDF's bytes, charging a whole-file scan each time pypdf takes a view of all of them, as it does to
-    measure the file and to look for every object its cross-reference table does not place, and a unit per read past
-    one for each byte of the file, a share ordinary files stay well within although pypdf reads their objects a few
-    bytes at a time."""
+    measure the file and to look for every object its cross-reference table does not place, a unit per four of the
+    `xref_entries` pypdf holds each time it seeks to the end, as it does before it looks through all of them for where
+    a stream with an unusable length ends, and a unit per read past one for each byte of the file, a share ordinary
+    files stay well within although pypdf reads their objects a few bytes at a time."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, xref_entries: Callable[[], int]) -> None:
         super().__init__(data)
         self._scan_work: Final = len(data) // _PDF_SCAN_BYTES_PER_WORK + 1
+        self._xref_entries: Final = xref_entries
         self._unpaid_reads = -len(data)
 
     @override
     def getbuffer(self) -> memoryview:
         _charge_pdf_work((self._scan_work,))
         return super().getbuffer()
+
+    @override
+    def seek(self, offset: int, whence: int = io.SEEK_SET, /) -> int:
+        if whence == io.SEEK_END:
+            _charge_pdf_work((self._xref_entries() // _PDF_XREF_ENTRIES_PER_WORK + 1,))
+        return super().seek(offset, whence)
 
     @override
     def read(self, size: int | None = -1, /) -> bytes:
@@ -2529,8 +2597,8 @@ class _PdfFileBytes(io.BytesIO):
         return super().read(size)
 
 
-def _pdf_file(data: bytes) -> io.BytesIO:
-    return io.BytesIO(data) if _pdf_reading.get() is None else _PdfFileBytes(data)
+def _pdf_file(data: bytes, xref_entries: Callable[[], int]) -> io.BytesIO:
+    return io.BytesIO(data) if _pdf_reading.get() is None else _PdfFileBytes(data, xref_entries)
 
 
 def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
@@ -2549,7 +2617,7 @@ def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
             _charged_pdf_reader(
                 partial(
                     ChargedPdfReader,
-                    _pdf_file(base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])),
+                    partial(_pdf_file, base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])),
                     _pdf_stream_bytes,
                     _charge_pdf_work,
                 )

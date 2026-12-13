@@ -14,6 +14,7 @@ import zlib
 from bisect import bisect_left
 from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import suppress
 from functools import partial
 from itertools import accumulate, chain
 from queue import SimpleQueue
@@ -42,10 +43,12 @@ from litellm.litellm_core_utils.token_counter import (
     PdfDocumentPricing,
     TokenCountMemo,
     UnsupportedContentTypeError,
+    _charge_pdf_work,
     _count_content_list,
     _encoding_count,
     _get_extrapolating_count_function,
     _get_tiktoken_count_function,
+    _pdf_or_none,
     _resolve_exact_count,
     calculate_img_tokens,
     estimate_image_tokens,
@@ -3796,6 +3799,19 @@ def _least_pdf_work_that_counts(pdf_base64: str) -> int:
     return bisect_left(range(10**6), True, key=partial(_counts_within_pdf_work, pdf_base64))
 
 
+@pytest.mark.parametrize("finish", [partial(int, "1"), partial(int, "one")], ids=["returns", "raises"])
+def test_a_pdf_read_that_runs_past_the_pdf_work_limit_has_no_count_even_where_pypdf_carries_on(
+    finish: Callable[[], int],
+):
+    def read_carrying_on() -> int:
+        with suppress(PdfCountBudgetExceeded):
+            _charge_pdf_work((2,))
+        return finish()
+
+    with pdf_count_budget(1), pytest.raises(PdfCountBudgetExceeded):
+        _ = _pdf_or_none(read_carrying_on)
+
+
 def test_each_token_in_a_page_content_stream_adds_to_the_pdf_work_it_needs():
     one_long_string: Final = _pdf_base64((_REVENUE_LINE,), drawing=b" (" + b"a" * 9_997 + b")")
     many_short_tokens: Final = _pdf_base64((_REVENUE_LINE,), drawing=b" n" * 5_000)
@@ -3969,7 +3985,26 @@ def test_an_object_stream_an_object_scan_finds_needs_pdf_work_for_its_whole_stre
 
     assert _least_pdf_work_that_counts(
         _without_a_usable_startxref(_pdf_reading_an_object_stream(8, 0, padding))
-    ) >= _least_pdf_work_that_counts(_without_a_usable_startxref(_pdf_reading_an_object_stream(8, 0, 0))) + padding
+    ) >= _least_pdf_work_that_counts(_without_a_usable_startxref(_pdf_reading_an_object_stream(8, 0, 0))) + 2 * padding
+
+
+def _pdf_placing(objects: int, wrong_length: bool) -> str:
+    placed: Final = base64.b64decode(_pdf_base64((_REVENUE_LINE,), xobjects=(b"null",) * objects))
+    if not wrong_length:
+        return base64.b64encode(placed).decode()
+    before, marker, rest = placed.partition(b"<< /Length ")
+    digits: Final = rest[: rest.index(b" ")]
+    return base64.b64encode(before + marker + b"1".rjust(len(digits), b"0") + rest[len(digits) :]).decode()
+
+
+def test_the_pdf_work_a_stream_with_a_wrong_length_needs_grows_with_the_objects_the_file_places():
+    def extra_work(objects: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_placing(objects, True)) - _least_pdf_work_that_counts(
+            _pdf_placing(objects, False)
+        )
+
+    assert extra_work(2_000) >= extra_work(0) + 2_000 // 8
+    assert _pdf_cost("", _pdf_placing(2_000, True)) == _pdf_cost("", _pdf_placing(2_000, False))
 
 
 _REVENUE_CONTENT: Final = f"BT /F1 12 Tf 72 720 Td ({_REVENUE_LINE}) Tj ET".encode() + b" " * 4_000
@@ -4015,6 +4050,13 @@ def test_a_pdf_stream_with_decode_parameters_on_an_earlier_filter_has_no_count_a
 
     assert not _counts_within_pdf_work(earlier, 10**12)
     assert _counts_within_pdf_work(last, 10**6)
+
+
+def test_a_page_content_stream_whose_stored_bytes_cannot_bound_its_decoding_has_no_count_at_any_pdf_work_limit():
+    stored: Final = base64.a85encode(_REVENUE_CONTENT, adobe=True)
+
+    assert not _counts_within_pdf_work(_pdf_drawing_stream(stored, "/Filter [/DCTDecode /ASCII85Decode]"), 10**12)
+    assert _counts_within_pdf_work(_pdf_drawing_stream(stored, "/Filter /ASCII85Decode"), 10**6)
 
 
 _THREE_PAGE_PDF: Final = _pdf_base64((_REVENUE_LINE,) * 3)
