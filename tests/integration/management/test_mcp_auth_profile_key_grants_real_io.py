@@ -572,6 +572,26 @@ async def test_a_locked_group_rolls_back_the_whole_create_and_allows_retry(proxy
     assert _written(proxy) == (1, 1, 1)
 
 
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("tickets_group_and_project")
+@pytest.mark.parametrize("keep_other", [False, True])
+async def test_a_group_deleted_during_creation_rolls_back_every_write(proxy: str, keep_other: bool) -> None:
+    with psycopg.connect(proxy) as db:
+        db.execute(
+            'INSERT INTO "LiteLLM_AccessGroupTable" (access_group_id, access_group_name) VALUES (%s, %s)',
+            ("retiring", "retiring"),
+        )
+    groups: Final = ["reader-group", "retiring"] if keep_other else ["retiring"]
+    request: Final = _request(_GRANT, {**_TICKETS_FIELDS, "access_group_ids": groups})
+    with psycopg.connect(proxy) as holder:
+        holder.execute('DELETE FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = %s', ("retiring",))
+        pending: Final = asyncio.create_task(generate_key_fn(request, _ADMIN, None))
+        await asyncio.to_thread(eventually, lambda: _lock_waiters(proxy), lambda waiting: waiting > 0)
+    with pytest.raises((HTTPException, ProxyException)) as refused:
+        await pending
+    assert (_refusal(refused.value)[0], _assigned_keys(proxy), _written(proxy)) == (409, ([],), (0, 0, 0))
+
+
 async def _key(grants: Mapping[str, str] | None = None, fields: Mapping[str, object] | None = None) -> str:
     permission: Final = {"mcp_servers": ["tickets"], **({} if grants is None else {"mcp_auth_profiles": grants})}
     created: Final = await generate_key_fn(_request(permission, fields), _ADMIN, None)
