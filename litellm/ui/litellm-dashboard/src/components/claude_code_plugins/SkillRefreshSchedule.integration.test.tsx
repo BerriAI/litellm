@@ -42,7 +42,7 @@ describe("SkillRefreshSchedule", () => {
       accessToken: "token",
       query: { hours: 12 },
     });
-    expect(await screen.findByText(/Refreshing every 12 hours/)).toBeInTheDocument();
+    expect(await screen.findByText(/Refreshing every 12h/)).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Turn off" }));
     expect(apiClient.delete).toHaveBeenCalledWith("/skill-hub/refresh-schedule", { accessToken: "token" });

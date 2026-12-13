@@ -2500,12 +2500,12 @@
       "schedule": "Schedule",
       "cancel": "Turn off",
       "notScheduled": "Automatic refresh is off",
-      "scheduledEvery": "Refreshing every {{hours}} hours. Last run: {{lastRun}}. Next run: {{nextRun}}",
+      "scheduledEvery": "Refreshing every {{hours}}h. Last run: {{lastRun}}. Next run: {{nextRun}}",
       "never": "Never",
       "soon": "Within the next few minutes",
       "loadFailed": "Could not load the automatic refresh schedule",
       "toasts": {
-        "scheduled": "Skills will refresh from their sources every {{hours}} hours",
+        "scheduled": "Skills will refresh from their sources every {{hours}}h",
         "cancelled": "Automatic refresh turned off",
         "failed": "Could not update the automatic refresh schedule"
       }
