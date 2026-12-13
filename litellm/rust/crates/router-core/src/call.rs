@@ -808,7 +808,7 @@ impl<H: RouterHost> Call<'_, H> {
                 });
                 match result {
                     Ok(mut response) => {
-                        response.attempted_fallbacks = hop;
+                        response.attempted_fallbacks = response.attempted_fallbacks.max(hop);
                         return Ok(response);
                     }
                     Err(raised) if ends_call(&raised) || may_have_created(&raised) => {
