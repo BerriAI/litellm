@@ -17075,9 +17075,9 @@ async def test_update_team_syncs_access_group_assigned_team_ids_in_both_directio
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_team_sync.invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_team_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
-        ) as invalidate_cache,
+        ) as invalidate_caches,
     ):
         prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing_team)
         prisma.db.litellm_teamtable.update = AsyncMock(return_value=updated_team)
@@ -17095,7 +17095,7 @@ async def test_update_team_syncs_access_group_assigned_team_ids_in_both_directio
     assert access_groups["ag-keep"]["assigned_team_ids"] == ["team-a"]
     assert access_groups["ag-other-team"]["assigned_team_ids"] == ["team-b"]
 
-    assert {call.args[0] for call in invalidate_cache.call_args_list} == {"ag-drop", "ag-keep", "ag-add"}
+    assert sorted(invalidate_caches.await_args.args[0]) == ["ag-add", "ag-drop", "ag-keep"]
 
     async def _get_access_object(*, access_group_id, **_kwargs):
         stored = access_groups[access_group_id]
@@ -17155,26 +17155,23 @@ async def test_sync_reads_the_committed_team_row_rather_than_the_callers_snapsho
     prisma_client = SimpleNamespace(db=SimpleNamespace(tx=fake_db.tx))
 
     with patch(
-        "litellm.proxy.management_helpers.access_group_team_sync.invalidate_access_group_cache",
+        "litellm.proxy.management_helpers.access_group_team_sync.invalidate_access_group_caches",
         new_callable=AsyncMock,
         side_effect=[ConnectionError("redis unreachable"), None, None],
-    ) as invalidate_cache:
+    ) as invalidate_caches:
         with pytest.raises(ConnectionError):
             await sync_team_access_group_membership(prisma_client=prisma_client, team_id="team-a")
         assert access_groups == {"ag-1": ["team-b"], "ag-2": ["team-a"], "ag-3": ["team-a"]}
-        assert {call.args[0] for call in invalidate_cache.call_args_list} == {"ag-1", "ag-2", "ag-3"}
+        assert sorted(invalidate_caches.await_args.args[0]) == ["ag-1", "ag-2", "ag-3"]
 
-        invalidate_cache.reset_mock()
-        invalidate_cache.side_effect = None
         await sync_team_access_group_membership(prisma_client=prisma_client, team_id="team-a")
         assert access_groups == {"ag-1": ["team-b"], "ag-2": ["team-a"], "ag-3": ["team-a"]}
-        assert {call.args[0] for call in invalidate_cache.call_args_list} == {"ag-2", "ag-3"}
+        assert sorted(invalidate_caches.await_args.args[0]) == ["ag-2", "ag-3"]
 
-        invalidate_cache.reset_mock()
         del teams["team-a"]
         await sync_team_access_group_membership(prisma_client=prisma_client, team_id="team-a")
         assert access_groups == {"ag-1": ["team-b"], "ag-2": [], "ag-3": []}
-        assert {call.args[0] for call in invalidate_cache.call_args_list} == {"ag-2", "ag-3"}
+        assert sorted(invalidate_caches.await_args.args[0]) == ["ag-2", "ag-3"]
 
 
 
@@ -17205,9 +17202,9 @@ async def test_new_team_and_delete_team_both_drive_the_mirror(
         patch("litellm.proxy.proxy_server.proxy_logging_obj"),
         patch("litellm.proxy.management_endpoints.team_endpoints._add_team_members_to_team", new_callable=AsyncMock),
         patch(
-            "litellm.proxy.management_helpers.access_group_team_sync.invalidate_access_group_cache",
+            "litellm.proxy.management_endpoints.team_endpoints.invalidate_access_group_caches",
             new_callable=AsyncMock,
-        ) as invalidate_cache,
+        ) as invalidate_caches,
     ):
         prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
         prisma.db.litellm_teamtable.count = AsyncMock(return_value=0)
@@ -17222,7 +17219,7 @@ async def test_new_team_and_delete_team_both_drive_the_mirror(
         )
 
     assert access_groups == {"ag-1": ["team-new"], "ag-2": []}
-    assert {call.args[0] for call in invalidate_cache.call_args_list} == {"ag-1"}
+    assert list(invalidate_caches.await_args.args[0]) == ["ag-1"]
 
     team_row = LiteLLM_TeamTable(team_id="team-gone", models=[], access_group_ids=["ag-1"])
 
