@@ -90,6 +90,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (  # noqa: F401  #
 from litellm.proxy.utils import (
     FAILURE_ROW_ALREADY_WRITTEN,
     FAILURE_ROW_ALREADY_WRITTEN_KEY,
+    FAILURE_ROW_END_TIME_KEY,
     GUARDRAIL_ENDPOINT_FAILURE,
     GUARDRAIL_ENDPOINT_FAILURE_KEY,
     REJECTED_BEFORE_REQUEST_SETUP,
@@ -642,9 +643,11 @@ def failure_spend_start_time(request_data: Mapping[str, object]) -> datetime:
 
 
 def failure_spend_end_time(request_data: Mapping[str, object], completed_cost: bool) -> datetime:
-    failed_at: Final = request_data.get("end_time")
+    failed_at: Final = request_data.get(FAILURE_ROW_END_TIME_KEY)
     ended: Final = failed_at if isinstance(failed_at, datetime) else datetime.now(timezone.utc)
-    return ended.astimezone(timezone.utc) if completed_cost else ended.astimezone().replace(tzinfo=None)
+    if completed_cost:
+        return ended.astimezone(timezone.utc)
+    return datetime.fromtimestamp(ended.timestamp())  # noqa: DTZ006  # legacy rows take naive local times, fold kept
 
 
 def failure_spend_rows(

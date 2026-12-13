@@ -37,6 +37,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import (
     _IncrementSpendCounters,
     _should_track_cost_callback,
     _update_database_and_spend_counters,
+    failure_spend_end_time,
     is_pre_routing_rejection,
     run_spend_event,
 )
@@ -48,6 +49,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payloa
 from litellm.proxy.utils import (
     FAILURE_ROW_ALREADY_WRITTEN,
     FAILURE_ROW_ALREADY_WRITTEN_KEY,
+    FAILURE_ROW_END_TIME_KEY,
     GUARDRAIL_ENDPOINT_FAILURE,
     GUARDRAIL_ENDPOINT_FAILURE_KEY,
     REJECTED_BEFORE_REQUEST_SETUP,
@@ -5070,3 +5072,12 @@ def test_a_billed_failure_on_a_customer_bound_key_is_surcharged_from_either_meta
     assert cost == pytest.approx(1.02)
     recorded: Final = cast("Mapping[str, Mapping[str, object]]", kwargs["standard_logging_object"])
     assert recorded["cost_breakdown"]["customer_margin_amount"] == pytest.approx(0.02)
+
+
+@pytest.mark.parametrize("completed_cost", [True, False])
+def test_a_failure_row_ends_when_the_call_failed_in_the_hour_the_local_clock_repeats(
+    an_instant_the_local_clock_repeats: datetime, completed_cost: bool
+) -> None:
+    ended: Final = failure_spend_end_time({FAILURE_ROW_END_TIME_KEY: an_instant_the_local_clock_repeats}, completed_cost)
+
+    assert ended.astimezone(timezone.utc) == an_instant_the_local_clock_repeats

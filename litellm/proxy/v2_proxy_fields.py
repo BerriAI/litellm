@@ -171,10 +171,12 @@ def proxy_call_facts(
     )
 
 
-def post_call_facts(data: Mapping[str, object] | None, auth: object = None, logging_obj: object = None) -> CallFacts:
+def post_call_facts(
+    data: Mapping[str, object] | None, auth: object = None, logging_obj: object = None, end_time: object = None
+) -> CallFacts:
     request: Final = data or {}
     facts_of: Final = getattr(logging_obj or request.get("litellm_logging_obj"), "v2_call_facts", None)
-    logged: Final = facts_of() if callable(facts_of) else None
+    logged: Final = facts_of(end_time) if callable(facts_of) else None
     if not isinstance(logged, CallFacts):
         call_type: Final = request.get("call_type")
         return proxy_call_facts(request, call_type if isinstance(call_type, str) else None, auth)

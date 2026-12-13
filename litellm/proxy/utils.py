@@ -2198,6 +2198,8 @@ FAILURE_ROW_ALREADY_WRITTEN_KEY: Final = "litellm_failure_row_already_written"
 FAILURE_ROW_ALREADY_WRITTEN: Final = object()
 """An object, like ``REJECTED_BEFORE_REQUEST_SETUP``, so the client body cannot forge it."""
 
+FAILURE_ROW_END_TIME_KEY: Final = "litellm_failure_row_end_time"
+
 GUARDRAIL_ENDPOINT_FAILURE_KEY: Final = "litellm_guardrail_endpoint_failure"
 GUARDRAIL_ENDPOINT_FAILURE: Final = object()
 """Stored under ``GUARDRAIL_ENDPOINT_FAILURE_KEY`` by ``/apply_guardrail`` when a request it had set up fails, so the
@@ -2462,7 +2464,7 @@ def _logged_success_row(success_payload: object) -> SuccessLogRow | None:
         return None
     logged_id: Final = success.get("id")
     return SuccessLogRow(
-        start_time=datetime.fromtimestamp(logged_start, tz=timezone.utc).astimezone().replace(tzinfo=None),
+        start_time=datetime.fromtimestamp(logged_start),  # noqa: DTZ006  # spend rows take naive local times, fold kept
         request_id=logged_id if isinstance(logged_id, str) else None,
     )
 
@@ -5534,7 +5536,13 @@ class ProxyLogging:
             ),
             partial(self._post_call_failure_one, run, failure_request, user_api_key_dict, redacted_traceback_str),
             on_abort=partial(_keep_v2_abort, run),
-            call=partial(post_call_facts, failure_request, user_api_key_dict, logging_obj),
+            call=partial(
+                post_call_facts,
+                failure_request,
+                user_api_key_dict,
+                logging_obj,
+                failure_request.get(FAILURE_ROW_END_TIME_KEY),
+            ),
         )
         return run.transformed
 
@@ -7101,7 +7109,7 @@ class ProxyLogging:
                 shared=in_flight_logging_obj.span_dedupe_state(),
             ),
             "litellm_logging_obj": in_flight_logging_obj.isolated_copy(),
-            "end_time": datetime.now(timezone.utc),
+            FAILURE_ROW_END_TIME_KEY: datetime.now(timezone.utc),
         }
 
     def _defer_until_stream_success_logged(

@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import json
+import time
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
@@ -5003,7 +5004,10 @@ class _SpendRowBilledRecorder(_SpendRowFailureHook):
 
 
 async def _fail_while_a_success_log_is_held(
-    monkeypatch: pytest.MonkeyPatch, failure_hooks: list[object], success_logged: Mapping[str, object]
+    monkeypatch: pytest.MonkeyPatch,
+    failure_hooks: list[object],
+    success_logged: Mapping[str, object],
+    client_body: Mapping[str, object] = MappingProxyType({}),
 ) -> _SpendRowBilledRecorder:
     from litellm.caching.caching import DualCache
     from litellm.proxy.utils import ProxyLogging
@@ -5014,7 +5018,7 @@ async def _fail_while_a_success_log_is_held(
     logging_obj: Final = _logging_obj_with_a_success_log_held_until(success_log_done)
     try:
         await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
-            request_data={"model": "claude-sonnet-4-5", "litellm_logging_obj": logging_obj},
+            request_data={**client_body, "model": "claude-sonnet-4-5", "litellm_logging_obj": logging_obj},
             original_exception=ValueError("callback crashed after the last event"),
             user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", request_route="/v1/messages"),
         )
@@ -5070,7 +5074,7 @@ async def test_a_spend_row_hook_deferred_behind_a_streams_success_log_bills_noth
 
 
 @pytest.mark.asyncio
-async def test_a_v2_spend_row_hook_deferred_behind_a_streams_success_log_sees_the_deployment_the_success_logged(
+async def test_a_v2_spend_row_hook_deferred_behind_a_streams_success_log_sees_its_deployment_and_when_it_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Hook, on
@@ -5081,25 +5085,64 @@ async def test_a_v2_spend_row_hook_deferred_behind_a_streams_success_log_sees_th
 
         def __init__(self) -> None:
             super().__init__()
-            self.deployment_ids: tuple[str | None, ...] = ()
+            self.calls: tuple[tuple[str | None, float | None], ...] = ()
 
         @on(Hook.post_call_failure)
         async def post_call_failure(self, view: object, ctx: CallContext[object]) -> None:
-            self.deployment_ids = (*self.deployment_ids, None if ctx.call is None else ctx.call.target.deployment_id)
+            assert ctx.call is not None
+            self.calls = (*self.calls, (ctx.call.target.deployment_id, ctx.call.timing.end))
 
     reset_host_for_tests()
     v2_spend_row: Final = V2SpendRow()
+    failing_from: Final = time.time()
     try:
         _ = await _fail_while_a_success_log_is_held(
             monkeypatch,
             [v2_spend_row],
             {"standard_logging_object": {"id": "msg_success", "status": "success", "model_id": "claude-deployment"}},
         )
-        await _eventually(lambda: bool(v2_spend_row.deployment_ids))
+        await _eventually(lambda: bool(v2_spend_row.calls))
     finally:
         reset_host_for_tests()
+    failed_by: Final = time.time()
 
-    assert v2_spend_row.deployment_ids == ("claude-deployment",)
+    [(deployment_id, ended)] = v2_spend_row.calls
+    assert deployment_id == "claude-deployment"
+    assert ended is not None and failing_from <= ended <= failed_by
+
+
+@pytest.mark.asyncio
+async def test_a_failure_hook_deferred_behind_a_streams_success_log_sees_the_clients_own_end_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client_times: Final = MappingProxyType({"end_time": "2020-01-01T00:00:01+00:00"})
+
+    class BodyReadingFailureHook(CustomLogger):
+        failure_hook_waits_for_stream_success_log: ClassVar[bool] = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen: tuple[Mapping[str, object], ...] = ()
+
+        async def async_post_call_failure_hook(
+            self,
+            request_data: dict[str, object],
+            original_exception: Exception,
+            user_api_key_dict: UserAPIKeyAuth,
+            traceback_str: str | None = None,
+        ) -> None:
+            self.seen = (*self.seen, {key: request_data.get(key) for key in client_times})
+
+    body_reader: Final = BodyReadingFailureHook()
+    _ = await _fail_while_a_success_log_is_held(
+        monkeypatch,
+        [body_reader],
+        {"standard_logging_object": {"id": "msg_success", "status": "success", "startTime": 1767225600.0}},
+        client_body=client_times,
+    )
+    await _eventually(lambda: bool(body_reader.seen))
+
+    assert body_reader.seen == (client_times,)
 
 
 @pytest.mark.asyncio
@@ -6767,6 +6810,7 @@ async def test_a_stream_a_callback_fails_after_keeps_its_failure_row_beside_its_
     held: _SuccessLogHold,
     success_logged_first: bool,
     failure: Callable[[], Exception],
+    an_instant_the_local_clock_repeats: datetime,
 ) -> None:
     rows: Final = _SpendRowIds()
     _ = await _payloads_of_a_stream_a_callback_crashed_after(
@@ -6781,7 +6825,7 @@ async def test_a_stream_a_callback_fails_after_keeps_its_failure_row_beside_its_
         hooks=(ProxyDBLogger(spend_writer=lambda: rows), rows),
         loggers=(rows,),
         failure=failure,
-        success_start=datetime(2026, 1, 1, 0, 0, 0, 15000),
+        success_start=datetime.fromtimestamp(an_instant_the_local_clock_repeats.timestamp() + 0.015),
     )
     await _eventually(lambda: len(rows.python_writer) == 2 and len(rows.rust_writer) == 2)
 

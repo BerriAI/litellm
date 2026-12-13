@@ -8,9 +8,10 @@ import logging
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from types import ModuleType
 from typing import Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -56,6 +57,15 @@ class DisconnectedPrisma:
 @pytest.fixture
 def disconnected_prisma() -> DisconnectedPrisma:
     return DisconnectedPrisma()
+
+
+@pytest.fixture
+def an_instant_the_local_clock_repeats() -> Iterator[datetime]:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TZ", "PST8PDT,M3.2.0,M11.1.0")
+        time.tzset()
+        yield datetime(2026, 11, 1, 9, 30, tzinfo=timezone.utc)
+    time.tzset()
 
 
 _LITELLM_STATE: Final = snapshot_mutable_state(litellm)
