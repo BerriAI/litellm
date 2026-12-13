@@ -118,6 +118,10 @@ class OutboundDNSResolutionError(SSRFError):
     """Raised when a DNS lookup fails to produce a usable address."""
 
 
+class BlockedAddressError(SSRFError):
+    """Raised when a URL resolves to an address outbound requests may not reach."""
+
+
 def encode_url_path_segment(value: object, *, field_name: str = "path parameter") -> str:
     """Percent-encode one user-controlled URL path segment.
 
@@ -338,10 +342,10 @@ def _resolve_host(hostname: str, port: int) -> Sequence[tuple[int, int, int, str
     return addrinfo
 
 
-def _checked_ip(sockaddr: _SockAddr, *, invalid_host: type[SSRFError]) -> str:
+def _checked_ip(sockaddr: _SockAddr, *, invalid_host: type[SSRFError], blocked_ip: type[SSRFError] = SSRFError) -> str:
     ip: Final = _sockaddr_host(sockaddr, invalid_host=invalid_host)
     if _is_blocked_ip(ip):
-        raise SSRFError(
+        raise blocked_ip(
             f"URL targets a blocked address ({ip}). "
             "If this is a legitimate internal service, add the host "
             "to `user_url_allowed_hosts` in litellm_settings."
@@ -385,13 +389,17 @@ def validate_url(url: str) -> tuple[str, str]:
     port: Final = parsed.port
     default_port: Final = _default_port_for_scheme(parsed.scheme)
     effective_port: Final = port if port is not None else default_port
-    host_header: Final = _format_host_header(hostname, effective_port, default_port)
+    try:
+        ascii_hostname = hostname.encode("idna").decode("ascii")  # rebind-ok: an internationalized name as punycode
+    except UnicodeError:
+        ascii_hostname = hostname  # rebind-ok: getaddrinfo reports a name idna cannot encode
+    host_header: Final = _format_host_header(ascii_hostname, effective_port, default_port)
 
     is_allowlisted: Final = _is_host_allowlisted(hostname, effective_port)
     addrinfo: Final = _resolve_host(hostname, effective_port)
     if not is_allowlisted:
         for entry in addrinfo:
-            _checked_ip(entry[4], invalid_host=OutboundDNSResolutionError)
+            _checked_ip(entry[4], invalid_host=OutboundDNSResolutionError, blocked_ip=BlockedAddressError)
 
     # For HTTPS with SSL verification enabled, TLS certificate validation
     # binds the connection to the hostname — DNS rebinding can't redirect
@@ -404,8 +412,14 @@ def validate_url(url: str) -> tuple[str, str]:
 
     # For HTTP, rewrite URL to connect to the validated IP directly
     # to prevent DNS rebinding (no TLS to bind the connection).
-    validated_ip: Final = _sockaddr_host(addrinfo[0][4])
-    is_ipv6: Final = addrinfo[0][0] == socket.AF_INET6
+    # With force_ipv4 the proxy connects over IPv4 only, so pin an IPv4 address when the name has one
+    pinned: Final = (
+        next((entry for entry in addrinfo if entry[0] != socket.AF_INET6), addrinfo[0])
+        if getattr(litellm, "force_ipv4", False)
+        else addrinfo[0]
+    )
+    validated_ip: Final = _sockaddr_host(pinned[4])
+    is_ipv6: Final = pinned[0] == socket.AF_INET6
     ip_host: Final = f"[{validated_ip}]" if is_ipv6 else validated_ip
 
     if port is not None:
@@ -546,6 +560,52 @@ async def async_safe_get(client: _AsyncUrlFetcher, url: str, **kwargs: Unpack[_A
 _DEFAULT_PORTS: Final = MappingProxyType({"http": 80, "https": 443})
 
 
+def validate_outbound_url(url: str) -> tuple[str, ...]:
+    """Validate an outbound URL (such as a discovered OAuth endpoint) against SSRF.
+
+    Enforces ``http``/``https`` scheme, non-empty hostname, no embedded userinfo,
+    and rejects DNS results targeting non-global, multicast, reserved, cloud
+    metadata, IPv4-mapped IPv6, or NAT64 addresses. Respects
+    ``litellm.user_url_validation`` and ``litellm.user_url_allowed_hosts``.
+
+    Returns the deduplicated tuple of validated resolved IP addresses in
+    ``getaddrinfo`` order, or ``()`` when validation is skipped via
+    ``user_url_validation=False`` or ``user_url_allowed_hosts``.
+    """
+    if not getattr(litellm, "user_url_validation", True):
+        return ()
+
+    try:
+        parsed: Final = urlparse(url)
+        port: Final = parsed.port
+    except ValueError as exc:
+        raise SSRFError(f"Invalid URL: {exc}") from exc
+
+    if parsed.scheme not in _ALLOWED_SCHEMES:
+        raise SSRFError(f"URL scheme '{parsed.scheme}' is not allowed")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise SSRFError("URL must not contain embedded credentials")
+
+    hostname: Final = parsed.hostname
+    if not hostname:
+        raise SSRFError("URL has no hostname")
+
+    effective_port: Final = port if port is not None else _default_port_for_scheme(parsed.scheme)
+    if _is_host_allowlisted(hostname, effective_port):
+        return ()
+
+    addresses: Final = _resolve_host(hostname, effective_port)
+    return tuple(dict.fromkeys(_checked_ip(entry[4], invalid_host=SSRFError) for entry in addresses))
+
+
+async def async_validate_outbound_url(url: str) -> tuple[str, ...]:
+    """Async wrapper around ``validate_outbound_url``."""
+    if not getattr(litellm, "user_url_validation", True):
+        return ()
+    return await asyncio.to_thread(validate_outbound_url, url)
+
+
 def _origin_of(url: str, *, allow_userinfo: bool = False) -> tuple[str, str, int] | None:
     try:
         parsed: Final = httpx.URL(url)
@@ -584,6 +644,16 @@ _CROSS_HOST_HEADERS: Final = frozenset(
         "user-agent",
     }
 )
+
+
+def _hop_headers(base_headers: Mapping[str, str], original_host: str, *, close_connection: bool) -> Mapping[str, str]:
+    headers: Final = dict(base_headers)
+    # A Host the caller configured wins, so the request never carries two Host lines
+    if not any(k.lower() == "host" for k in headers):
+        headers["Host"] = original_host
+    if close_connection and not any(k.lower() == "connection" for k in headers):
+        headers["Connection"] = "close"
+    return headers
 
 
 async def _checked_next_hop(

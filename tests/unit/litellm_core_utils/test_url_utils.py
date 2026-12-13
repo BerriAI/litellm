@@ -951,3 +951,22 @@ async def test_async_safe_send_keeps_caller_headers_only_on_the_same_host(
     assert ("x-tenant" in hop.headers) is caller_headers_kept
     assert ("proxy-authorization" in hop.headers) is caller_headers_kept
     assert ("authorization" in hop.headers) is caller_headers_kept
+
+
+@pytest.mark.parametrize(("force_ipv4", "pinned"), [(True, "http://93.184.216.34/x"), (False, "http://[2606:2800::1]/x")])
+def test_validate_url_pins_an_ipv4_address_under_force_ipv4(
+    monkeypatch: pytest.MonkeyPatch, force_ipv4: bool, pinned: str
+) -> None:
+    monkeypatch.setattr(litellm, "force_ipv4", force_ipv4)
+    monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800::1", port, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+        ],
+    )
+
+    assert url_utils.validate_url("http://dual.example/x") == (pinned, "dual.example")
+
