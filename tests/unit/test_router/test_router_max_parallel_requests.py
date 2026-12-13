@@ -479,8 +479,19 @@ async def test_stream_holds_the_only_deployment_slot_until_closed_or_exhausted(
             '"choices":[{"index":0,"text":"hi","finish_reason":null}]}',
         ),
     }[endpoint]
-    respx_mock.post(f"{base}/{path}").respond(
-        200, headers={"content-type": "text/event-stream"}, text=f"{events}\n\ndata: [DONE]\n\n"
+    upstream_closed: Final[list[bool]] = []
+
+    class UpstreamStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield f"{events}\n\ndata: [DONE]\n\n".encode()
+
+        async def aclose(self) -> None:
+            upstream_closed.append(True)
+
+    respx_mock.post(f"{base}/{path}").mock(
+        side_effect=lambda _: httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=UpstreamStream()
+        )
     )
 
     async def open_stream() -> object:
@@ -506,6 +517,8 @@ async def test_stream_holds_the_only_deployment_slot_until_closed_or_exhausted(
         await asyncio.sleep(0.01)
     else:
         await first.aclose()
+    if endpoint != "completions":
+        assert upstream_closed, "the provider stream outlived the slot it held"
     second: Final = await open_stream()
     assert isinstance(second, AsyncIterator) and isinstance(second, SupportsAclose)
     assert await anext(aiter(second)) is not None

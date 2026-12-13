@@ -295,11 +295,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
 
     def close(self) -> None:
-        try:
+        if self.async_stream_cleanup.has_callback:
+            close_async_stream(self.aclose)
+        else:
             self.litellm_custom_stream_wrapper.close()
-        finally:
-            if self.async_stream_cleanup.has_callback:
-                close_async_stream(self.async_stream_cleanup.aclose)
 
     async def aclose(self) -> None:
         try:
