@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import wave
+import zlib
 from bisect import bisect_left
 from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -3844,10 +3845,18 @@ def test_the_pdf_work_an_entry_pypdf_looks_up_across_the_file_needs_grows_with_t
 
 
 def _pdf_with_object_stream(
-    index: bytes, body: bytes, looked_up: int = 8, reads: int = 1, page_keys: bytes = b"", size: int = 10
+    index: bytes,
+    body: bytes,
+    looked_up: int = 8,
+    reads: int = 1,
+    page_keys: bytes = b"",
+    size: int = 10,
+    xref_padding: int = 0,
+    compress_xref: bool = False,
 ) -> str:
     """A page whose /Contents reads object `looked_up` `reads` times, where the cross-reference stream (object 7)
-    declares `size` entries and places objects 8 and 9 in object stream 6, which lists `index` before `body`."""
+    declares `size` entries, followed by `xref_padding` zero bytes, and places objects 8 and 9 in object stream 6, which
+    lists `index` before `body`."""
     text: Final = f"BT /F1 12 Tf 72 720 Td ({_REVENUE_LINE}) Tj ET".encode()
     held: Final = index + body
     bodies: Final = (
@@ -3878,10 +3887,13 @@ def _pdf_with_object_stream(
     )
     xref: Final = b"".join(
         bytes((kind,)) + first.to_bytes(4, "big") + second.to_bytes(2, "big") for kind, first, second in entries
-    ) + bytes(7 * (size - len(entries)))
+    ) + bytes(7 * (size - len(entries)) + xref_padding)
+    data: Final = zlib.compress(xref) if compress_xref else xref
+    xref_filter: Final = " /Filter /FlateDecode" if compress_xref else ""
     xref_stream: Final = (
-        f"7 0 obj\n<< /Type /XRef /Size {size} /W [1 4 2] /Root 1 0 R /Length {len(xref)} >>\nstream\n".encode()
-        + xref
+        f"7 0 obj\n<< /Type /XRef /Size {size} /W [1 4 2] /Root 1 0 R /Length {len(data)}{xref_filter} >>\n".encode()
+        + b"stream\n"
+        + data
         + b"\nendstream\nendobj\n"
     )
     return base64.b64encode(
@@ -3912,13 +3924,13 @@ def test_a_pdf_whose_object_stream_entries_run_into_the_next_entry_has_no_count_
     assert _counts_within_pdf_work(_pdf_with_object_stream(b"9 0 8 4 ", b"(x) (y)"), 10**6)
 
 
-def _without_a_usable_startxref(pdf_base64: str) -> str:
+def _without_a_usable_startxref(pdf_base64: str, trailing: bytes = b"") -> str:
     before, _, _ = base64.b64decode(pdf_base64).rpartition(b"startxref\n")
-    return base64.b64encode(before + b"startxref\n1\n%%EOF\n").decode()
+    return base64.b64encode(before + trailing + b"startxref\n1\n%%EOF\n").decode()
 
 
 @pytest.mark.parametrize(
-    "place, page_reads", [(str, 1), (_without_a_usable_startxref, 2)], ids=["placed", "found_by_a_scan"]
+    "place, page_reads", [(str, 1), (_without_a_usable_startxref, 3)], ids=["placed", "found_by_a_scan"]
 )
 def test_reads_of_the_pdf_file_past_one_for_each_of_its_bytes_add_to_the_pdf_work_it_needs(
     place: Callable[[str], str], page_reads: int
@@ -3935,6 +3947,74 @@ def test_the_pdf_work_a_cross_reference_stream_needs_grows_with_the_entries_it_d
     assert _least_pdf_work_that_counts(
         _pdf_with_object_stream(b"9 0 ", b"null", 9, size=50_000)
     ) > _least_pdf_work_that_counts(_pdf_with_object_stream(b"9 0 ", b"null", 9)) + 50_000
+
+
+def test_the_pdf_work_a_cross_reference_stream_needs_grows_with_the_bytes_it_decodes_to():
+    padding: Final = 640_000
+
+    assert _least_pdf_work_that_counts(
+        _pdf_with_object_stream(b"9 0 ", b"null", 9, xref_padding=padding, compress_xref=True)
+    ) > _least_pdf_work_that_counts(_pdf_with_object_stream(b"9 0 ", b"null", 9, compress_xref=True)) + padding // 128
+
+
+def test_a_pdf_whose_object_scan_finds_more_objects_than_the_pdf_work_pays_for_has_no_count_at_that_limit():
+    found: Final = _pdf_with_object_stream(b"9 0 ", b"null", 9)
+
+    assert not _counts_within_pdf_work(_without_a_usable_startxref(found, b"999 0 obj\n" * 1_000), 10_000)
+    assert _counts_within_pdf_work(_without_a_usable_startxref(found, b"999 0 xyz\n" * 1_000), 10_000)
+
+
+def test_an_object_stream_an_object_scan_finds_needs_pdf_work_for_its_whole_stream_when_no_page_reads_it():
+    padding: Final = 50_000
+
+    assert _least_pdf_work_that_counts(
+        _without_a_usable_startxref(_pdf_reading_an_object_stream(8, 0, padding))
+    ) >= _least_pdf_work_that_counts(_without_a_usable_startxref(_pdf_reading_an_object_stream(8, 0, 0))) + padding
+
+
+_REVENUE_CONTENT: Final = f"BT /F1 12 Tf 72 720 Td ({_REVENUE_LINE}) Tj ET".encode() + b" " * 4_000
+
+
+def _pdf_drawing_stream(data: bytes, dictionary: str) -> str:
+    stream: Final = f"<< /Length {len(data)} {dictionary} >>\nstream\n".encode() + data + b"\nendstream"
+    return _pdf_base64(("",), xobjects=(stream,), page_resources="<< /Font << /F1 3 0 R >> >>", contents="6 0 R")
+
+
+def _in_rows(data: bytes, width: int) -> bytes:
+    return b"".join(b"\x00" + data[start : start + width] for start in range(0, len(data), width))
+
+
+def _pdf_drawing_rows(width: int) -> str:
+    return _pdf_drawing_stream(
+        zlib.compress(_in_rows(_REVENUE_CONTENT, width)),
+        f"/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns {width} >>",
+    )
+
+
+def test_each_row_of_a_page_content_stream_with_decode_parameters_adds_to_the_pdf_work_it_needs():
+    plain: Final = _pdf_drawing_stream(zlib.compress(_REVENUE_CONTENT), "/Filter /FlateDecode")
+
+    def extra_work(width: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_drawing_rows(width)) - _least_pdf_work_that_counts(plain)
+
+    assert extra_work(1) >= len(_REVENUE_CONTENT)
+    assert len(_REVENUE_CONTENT) // 4 <= extra_work(len(_REVENUE_CONTENT)) < len(_REVENUE_CONTENT)
+    assert _pdf_cost("", _pdf_drawing_rows(1)) == _pdf_cost("", plain) == _pdf_cost("", _pdf_base64((_REVENUE_LINE,)))
+
+
+def test_a_pdf_stream_with_decode_parameters_on_an_earlier_filter_has_no_count_at_any_pdf_work_limit():
+    rows: Final = "<< /Predictor 12 /Columns 1 >>"
+    earlier: Final = _pdf_drawing_stream(
+        zlib.compress(zlib.compress(_in_rows(zlib.compress(_REVENUE_CONTENT), 1))),
+        f"/Filter [/FlateDecode /FlateDecode] /DecodeParms [{rows} null]",
+    )
+    last: Final = _pdf_drawing_stream(
+        zlib.compress(zlib.compress(_in_rows(_REVENUE_CONTENT, 1))),
+        f"/Filter [/FlateDecode /FlateDecode] /DecodeParms [null {rows}]",
+    )
+
+    assert not _counts_within_pdf_work(earlier, 10**12)
+    assert _counts_within_pdf_work(last, 10**6)
 
 
 _THREE_PAGE_PDF: Final = _pdf_base64((_REVENUE_LINE,) * 3)

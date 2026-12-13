@@ -5,6 +5,7 @@ import io
 import math
 import re
 import struct
+import sys
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
@@ -1963,6 +1964,8 @@ _NO_PDF_RESOURCES: Final[Mapping[str, object]] = MappingProxyType({})
 _PDF_FONT_PROGRAMS: Final = ("/FontFile", "/FontFile3")
 _PDF_FONT_PROGRAM_LENGTHS: Final = ("/Length1", "/Length2", "/Length3")
 _PDF_FONT_PROGRAM_BYTES_PER_WORK: Final = 12
+_PDF_FLATE_FILTERS: Final = ("/FlateDecode", "/Fl")
+_PDF_PREDICTED_BYTES_PER_WORK: Final = 2
 _PDF_NAME_WORK: Final = 5
 _PDF_FONT_WORK: Final = 256
 _PDF_FORM_DRAW_WORK: Final = 128
@@ -2039,15 +2042,73 @@ def _pdf_resources(node: object) -> Mapping[str, object]:
     return _pdf_dictionary(_pdf_object(node.get_inherited("/Resources", None))) or _NO_PDF_RESOURCES
 
 
+def _pdf_entries(node: object) -> Sequence[object]:
+    entries: Final = as_object_list(node)
+    return (node,) if entries is None else entries
+
+
+def _pdf_predictor(filter_name: object, parameters: object) -> Mapping[str, object] | None:
+    found: Final = _pdf_dictionary(_pdf_object(parameters))
+    if filter_name not in _PDF_FLATE_FILTERS or found is None or _pdf_value(found, "/Predictor") in (None, 1):
+        return None
+    return found
+
+
+def _pdf_predictors(node: object) -> tuple[Mapping[str, object] | None, ...]:
+    """The parameters of each of the stream's filters pypdf runs a predictor after, pairing filters with their
+    parameters as it does."""
+    stream: Final = _pdf_dictionary(node)
+    if stream is None:
+        return ()
+    filters: Final = _pdf_entries(_pdf_object(stream.get("/Filter")))
+    return tuple(map(_pdf_predictor, filters, _pdf_entries(stream.get("/DecodeParms"))))
+
+
+def _pdf_predictor_size(parameters: Mapping[str, object], key: str, default: int) -> int:
+    found: Final = _pdf_value(parameters, key)
+    return found if isinstance(found, int) and found > 0 else default
+
+
+def _pdf_predicted_row_bytes(parameters: Mapping[str, object] | None) -> int:
+    found: Final = parameters or _NO_PDF_RESOURCES
+    bits: Final = (
+        _pdf_predictor_size(found, "/Columns", 1)
+        * _pdf_predictor_size(found, "/Colors", 1)
+        * _pdf_predictor_size(found, "/BitsPerComponent", 8)
+    )
+    return math.ceil(bits / 8)
+
+
 def _pdf_stream_bytes(node: object, bytes_per_work: int = 1, paid_bytes: int = 0) -> bytes:
     if not has_attributes(node, _PdfContent, "get_data"):
         return b""
-    return _pdf_decoded(node.get_data, bytes_per_work, paid_bytes)
+    predictors: Final = _pdf_predictors(node) if _pdf_reading.get() is not None else ()
+    if all(predictor is None for predictor in predictors):
+        return _pdf_decoded(node.get_data, bytes_per_work, paid_bytes)
+    return _pdf_predicted_bytes(node, predictors)
+
+
+def _pdf_predicted_bytes(stream: _PdfContent, predictors: tuple[Mapping[str, object] | None, ...]) -> bytes:
+    """`stream` decoded and charged a unit per predictor row and per two bytes, about what pypdf's predictor costs, when
+    only its last filter runs one, and holding the PDF past the work limit when pypdf fails to decode it."""
+    if any(predictor is not None for predictor in predictors[:-1]):
+        _charge_pdf_work((sys.maxsize,))
+    try:
+        data: Final = _pdf_decoded(stream.get_data)
+    except PdfCountBudgetExceeded:
+        raise
+    except Exception:
+        _charge_pdf_work((sys.maxsize,))
+        raise
+    rows: Final = -(-len(data) // _pdf_predicted_row_bytes(predictors[-1]))
+    _charge_pdf_work((rows + len(data) // _PDF_PREDICTED_BYTES_PER_WORK,))
+    return data
 
 
 def _pdf_decoded(decode: Callable[[], bytes], bytes_per_work: int = 1, paid_bytes: int = 0) -> bytes:
     """`decode`'s streams, each stopped once it decodes to more bytes than `paid_bytes` and the work left pay for at
-    `bytes_per_work` bytes a unit, so a stream past the work limit costs no more than the limit to find."""
+    `bytes_per_work` bytes a unit, so a stream past the work limit costs no more than the limit to find, and holding
+    the PDF past the limit from then on."""
     reading: Final = _pdf_reading.get()
     if reading is None:
         return decode()
@@ -2069,7 +2130,8 @@ def _pdf_decoded(decode: Callable[[], bytes], bytes_per_work: int = 1, paid_byte
         ):
             return decode()
     except LimitReachedError:
-        raise PdfCountBudgetExceeded
+        _charge_pdf_work((sys.maxsize,))
+        raise
 
 
 def _pdf_cmap_lines(data: bytes) -> tuple[bytes, ...]:
@@ -2418,7 +2480,13 @@ def _page_text(page: _PdfPage) -> str:
 
 
 def _pdf_page_content(page: _PdfPage) -> bytes:
+    _ = tuple(map(_pdf_stream_bytes, map(_pdf_object, _pdf_page_streams(page))))
     return _pdf_decoded(lambda: _pdf_content_bytes(page.get_contents()))
+
+
+def _pdf_page_streams(page: _PdfPage) -> Sequence[object]:
+    page_dictionary: Final = _pdf_dictionary(page)
+    return _pdf_entries(_pdf_value(page_dictionary, "/Contents") if page_dictionary is not None else None)
 
 
 def _pdf_content_bytes(contents: _PdfContent | None) -> bytes:
@@ -2499,11 +2567,14 @@ def _charged_pdf_reader(open_reader: Callable[[int | None], T_Retval]) -> T_Retv
     )
 
     try:
-        return open_reader(max(_pdf_work_left(), 0) // _PDF_XREF_ENTRY_WORK)
+        reader: Final = open_reader(max(_pdf_work_left(), 0) // _PDF_XREF_ENTRY_WORK)
     except Exception as e:
-        if isinstance(e, LimitReachedError) or isinstance(e.__cause__, LimitReachedError):
+        if _pdf_work_left() < 0 or isinstance(e, LimitReachedError) or isinstance(e.__cause__, LimitReachedError):
             raise PdfCountBudgetExceeded from e
         raise
+    if _pdf_work_left() < 0:
+        raise PdfCountBudgetExceeded
+    return reader
 
 
 def _pdf_page_text(page: _PdfPage, keeps_text: bool) -> _PdfPageText:
