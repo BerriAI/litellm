@@ -427,6 +427,7 @@ async fn admit_answers_each_request_as_its_scenario_says(#[case] name: &str) {
     litellm_gateway::install_crypto_provider();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/admit/{name}.yaml"));
     let text = std::fs::read_to_string(&path).unwrap();
+    let text = text.replace("<generated-master-key>", &uuid::Uuid::new_v4().to_string());
     let scenario: Scenario =
         serde_yaml_ng::from_value(litellm_yaml::from_str(&text).unwrap()).unwrap();
     let nothing_held = scenario.keys.is_empty()

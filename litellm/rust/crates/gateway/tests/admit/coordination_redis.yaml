@@ -5,15 +5,15 @@ config:
     - model_name: claude
       litellm_params:
         model: anthropic/claude-haiku-5-5
-        api_key: provider-key
+        api_key: <API_KEY>
   general_settings:
-    master_key: gateway-key
+    master_key: <generated-master-key>
     coordination_redis:
       host: 127.0.0.1
       port: 6399
 
 requests:
   - name: plain
-    headers: {authorization: Bearer gateway-key}
+    headers: {x-api-key: <generated-master-key>}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: rust
