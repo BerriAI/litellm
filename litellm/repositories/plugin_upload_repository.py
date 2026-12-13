@@ -2,6 +2,7 @@ import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -123,7 +124,7 @@ class PluginUploadRepository:
             where={"id": snapshot.id, "updated_at": snapshot.updated_at},
             data={
                 "manifest_json": json.dumps({name: value for name, value in snapshot.manifest.items() if name != key}),
-                "updated_at": snapshot.updated_at,
+                "updated_at": datetime.now(timezone.utc),
             },
         )
         return updated == 1

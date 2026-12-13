@@ -2727,6 +2727,7 @@ async def test_scheduled_refresh_follows_the_source_again_once_it_matched_an_upl
     assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
     released: Final = hub.plugins.update_many.await_args.kwargs
     assert released["where"] == {"id": held.id, "updated_at": held.updated_at}
+    assert released["data"]["updated_at"] != held.updated_at
     hub.plugins.find_unique.return_value = held.model_copy(update=released["data"])
     hub.plugins.find_many.return_value = [hub.plugins.find_unique.return_value]
 
