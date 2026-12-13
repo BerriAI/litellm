@@ -608,7 +608,8 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_body_call_id, with_call_id
-from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_setting
+from litellm.proxy.common_utils.fips import enforce_fips_mode
+from litellm.proxy.common_utils.fips_sigv4 import compute_sigv4_hmac_in_fips_provider, fips_build
 from litellm.proxy.common_utils.healthy_model_filter import (
     get_hidden_unhealthy_model_names,
     is_healthy_only_listing_default,
@@ -1903,7 +1904,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         resources.enter_context(global_mcp_server_manager.lens_server())
 
     settings: Final = general_settings_view()
-    enforce_fips_mode(settings)
+    enforce_fips_mode()
     if configure_pool_budget_from_settings.get() and prisma_client is None:
         from litellm.proxy.db.rust_spend_log_writer import spend_log_writer_runs_in_rust
 
@@ -6659,9 +6660,9 @@ class ProxyConfig:
         printed_yaml.pop("environment_variables", None)
 
         # Secret manager reads and the rest of config load make outbound TLS calls before enforce_fips_mode runs
-        raw_general_settings: Final = as_str_mapping(config.get("general_settings"))
-        if raw_general_settings is not None and fips_mode_setting(raw_general_settings) is True:
+        if fips_build():
             exclude_rsa_key_exchange_and_chacha20(True)
+            compute_sigv4_hmac_in_fips_provider(True)
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
 
