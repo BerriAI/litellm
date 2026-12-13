@@ -5871,7 +5871,7 @@ class _Driver:
 
     async def _slot_or_turn_back(
         self, port: "_EndpointPort", deployment: Mapping[str, object], call: "AttemptCall", admission: Admission | None
-    ) -> "contextlib.ExitStack":
+    ) -> contextlib.AbstractContextManager[contextlib.ExitStack | None]:
         """A full ``max_parallel_requests`` slot never reached the provider: its queue turn goes back uncounted."""
         try:
             return enter_deployment_slot(port, self._plan, deployment, call.kwargs)
@@ -5956,7 +5956,6 @@ class _Driver:
             except Exception as refused:  # noqa: BLE001  # raised before the provider call, so no cooldown reads it
                 return {**self._failed(step, deployment, call, refused), "recorded": True}
             admission = await self._admit(request, deployment, call)  # rebind-ok: see above
-            # The deployment's max_parallel_requests slot; an open chat or speech stream takes it along.
             port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
             with await self._slot_or_turn_back(port, deployment, call, admission) as slot:
                 refused_pick: Final = await self._routing_refusal(step)
