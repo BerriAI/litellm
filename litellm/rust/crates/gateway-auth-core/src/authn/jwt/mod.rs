@@ -18,8 +18,8 @@ pub(crate) use operator::custom_validate;
 pub(crate) use userinfo::decode;
 pub use userinfo::oidc_userinfo;
 pub use verify::{
-    Claims, Expected, ID_JAG_TYP, is_jwt, managed_issuer_is_trusted, presents_claims,
-    unverified_claims, verify, verify_assertion,
+    Claims, Expected, ID_JAG_TYP, install_crypto_provider, is_jwt, managed_issuer_is_trusted,
+    presents_claims, unverified_claims, verify, verify_assertion,
 };
 
 use crate::{

@@ -29,7 +29,8 @@ pub use caller::{Caller, Credential, JwtActor, JwtStamp, NotACaller, StoredKey, 
 pub use error::{
     AddressNotAllowed, AgentIdentityFailure, AssertionRejection, AuthzDenial, BudgetExceeded,
     ClaimDenial, DeniedList, Error, JwtDenial, KeyDenial, KeyError, KeyFailure, ModelAccessDenied,
-    PremiumRequired, RbacDenial, RequestDenial, Searched, TeamDenial, TokenError, VerifyDenial,
+    OtherJwtCryptoProvider, PremiumRequired, RbacDenial, RequestDenial, Searched, TeamDenial,
+    TokenError, VerifyDenial,
 };
 pub use host::{
     AffiliationRead, AgentRow, AuthHost, EndUserRow, KeyRow, MembershipRow, ObjectPermissionRow,

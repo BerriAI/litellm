@@ -8,6 +8,13 @@ pub(crate) fn gil_stats(py: Python<'_>) -> PyResult<Py<PyAny>> {
     Ok(stats.into_any().unbind())
 }
 
+/// True when this build carries the AWS-LC FIPS module, as the FIPS image builds it. That build
+/// runs in fips_mode.
+#[pyfunction]
+pub(crate) fn fips_build() -> bool {
+    cfg!(feature = "fips")
+}
+
 /// True once this process has started the native runtime, which does not survive `fork()`.
 #[pyfunction]
 pub(crate) fn process_state_started() -> bool {
