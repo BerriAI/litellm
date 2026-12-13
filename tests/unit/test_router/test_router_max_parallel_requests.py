@@ -438,7 +438,7 @@ async def test_aspeech_cools_a_deployment_down_for_a_clip_that_stalled_after_the
         ("completions", False),
     ),
 )
-@pytest.mark.parametrize("end", ("close-before-read", "close-after-read", "exhaust"))
+@pytest.mark.parametrize("end", ("close-before-read", "close-after-read", "sync-close", "exhaust"))
 async def test_stream_holds_the_only_deployment_slot_until_closed_or_exhausted(
     endpoint: str, deployment_stream: bool, end: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
@@ -501,6 +501,9 @@ async def test_stream_holds_the_only_deployment_slot_until_closed_or_exhausted(
     if end == "exhaust":
         async for _ in first:
             pass
+    elif end == "sync-close":
+        getattr(first, "inner", first).close()
+        await asyncio.sleep(0.01)
     else:
         await first.aclose()
     second: Final = await open_stream()

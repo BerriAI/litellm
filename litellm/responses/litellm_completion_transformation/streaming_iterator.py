@@ -25,7 +25,7 @@ from litellm.llms.anthropic.common_utils import (
     is_signed_or_visible_thinking_block,
 )
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
-from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, first_output_arrived
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, close_async_stream, first_output_arrived
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
@@ -295,7 +295,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
 
     def close(self) -> None:
-        self.litellm_custom_stream_wrapper.close()
+        try:
+            self.litellm_custom_stream_wrapper.close()
+        finally:
+            if self.async_stream_cleanup.has_callback:
+                close_async_stream(self.async_stream_cleanup.aclose)
 
     async def aclose(self) -> None:
         try:
