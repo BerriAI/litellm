@@ -52,12 +52,8 @@ interface ViewSwitcherItem {
   onClick?: () => void;
 }
 
-function factoryItems(
-  settings: { enable_factory_ui?: unknown } | undefined,
-  active: boolean,
-  onClick: () => void,
-): ViewSwitcherItem[] {
-  if (!settings?.enable_factory_ui) return [];
+function factoryItems(enabled: unknown, active: boolean, onClick: () => void): ViewSwitcherItem[] {
+  if (!enabled) return [];
   return [
     {
       key: FACTORY,
@@ -267,7 +263,7 @@ export default function ViewSwitcher({ className, contentClassName, collapsed = 
       ),
       onClick: openLens,
     },
-    ...factoryItems(uiSettings?.values, isFactoryRoute, openFactory),
+    ...factoryItems(uiSettings?.values?.enable_factory_ui, isFactoryRoute, openFactory),
   ];
 
   return (
