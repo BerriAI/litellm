@@ -12,7 +12,8 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     get_dynamic_litellm_params,
 )
 from litellm.llms.anthropic_google_cloud.chat.transformation import AnthropicGoogleCloudConfig
-from litellm.llms.anthropic_google_cloud.common_utils import GoogleAccessTokenSource
+from litellm.llms.anthropic_google_cloud.common_utils import AnthropicGoogleCloudAuth, GoogleAccessTokenSource
+from litellm.llms.anthropic_google_cloud.count_tokens import AnthropicGoogleCloudCountUpstream
 from litellm.llms.anthropic_google_cloud.messages.transformation import AnthropicGoogleCloudMessagesConfig
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from tests.unit.llms.anthropic_google_cloud.gateway import (
@@ -285,6 +286,14 @@ async def test_a_custom_sdk_endpoint_can_use_an_explicit_google_token(
 async def test_google_token_minting_is_bound_to_the_https_google_endpoint(surface: Surface, api_base: str) -> None:
     with pytest.raises(litellm.AuthenticationError, match="mints tokens only for the Google Cloud Claude endpoint"):
         await _authorization(surface, NoGoogleTokens(), {}, None, api_base)
+
+
+@pytest.mark.asyncio
+async def test_count_tokens_binds_google_token_minting_to_the_google_endpoint() -> None:
+    upstream: Final = AnthropicGoogleCloudCountUpstream(AnthropicGoogleCloudAuth(NoGoogleTokens()))
+
+    with pytest.raises(litellm.AuthenticationError, match="mints tokens only for the Google Cloud Claude endpoint"):
+        await upstream.auth_header_and_api_base({"api_base": CLIENT_API_BASE}, "claude-opus-5-5", None)
 
 
 @pytest.mark.asyncio
