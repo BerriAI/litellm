@@ -9,7 +9,7 @@ mod support;
 use std::sync::Arc;
 
 use litellm_auth_store::{Error, SignedIn, UserDatabase};
-use litellm_db_testing::MigratedPostgres;
+use litellm_db_testing::{MigratedPostgres, wait_until_blocking};
 use litellm_repositories::{Inserted, NewUserDefaults, Side, SignIn, SsoLink, UserRepository};
 use rstest::{fixture, rstest};
 use sqlx::PgPool;
@@ -672,22 +672,17 @@ async fn an_email_backfill_that_loses_to_a_concurrent_one_is_the_entry_for_the_r
         r#"UPDATE "LiteLLM_UserTable" SET user_email = 'created@example.com' WHERE user_id = 'created'"#,
     );
     fill.execute(&mut *winner).await.unwrap();
-    let database = Arc::new(users.database);
-    let losing = tokio::spawn({
-        let database = database.clone();
-        async move {
-            database
-                .backfill_email("created", "created@example.com", false)
-                .await
-        }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    winner.commit().await.unwrap();
-
-    let backfilled = losing.await.unwrap().unwrap();
+    let losing = users
+        .database
+        .backfill_email("created", "loser@example.com", false);
+    let release = async {
+        wait_until_blocking(&mut winner).await.unwrap();
+        winner.commit().await.unwrap();
+    };
+    let (backfilled, ()) = tokio::join!(losing, release);
 
     assert_eq!(
-        backfilled.and_then(|user| user.user_email),
+        backfilled.unwrap().and_then(|user| user.user_email),
         Some("created@example.com".to_owned())
     );
 }

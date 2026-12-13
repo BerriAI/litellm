@@ -1,6 +1,8 @@
-use std::{fmt::Display, net::IpAddr, path::Path};
+//! Isolated migrated databases for tests that need independent connections and real commits.
 
-use sqlx::{PgPool, migrate::Migrator};
+use std::{fmt::Display, net::IpAddr, path::Path, time::Duration};
+
+use sqlx::{PgPool, Transaction, migrate::Migrator};
 use testcontainers_modules::{
     postgres::Postgres,
     testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner},
@@ -14,6 +16,20 @@ const POSTGRES_TAG: &str =
 pub(crate) const USER: &str = "postgres";
 pub(crate) const DATABASE: &str = "postgres";
 pub(crate) const PORT: u16 = 5432;
+
+/// Independent databases so a test can keep the reader behind the writer for as long as it needs.
+pub struct DatabasePair {
+    pub writer: MigratedPostgres,
+    pub reader: MigratedPostgres,
+}
+
+impl DatabasePair {
+    pub async fn start() -> Result<Self, Error> {
+        let (writer, reader) =
+            tokio::try_join!(MigratedPostgres::start(), MigratedPostgres::start())?;
+        Ok(Self { writer, reader })
+    }
+}
 
 pub struct MigratedPostgres {
     _container: ContainerAsync<Postgres>,
@@ -52,6 +68,24 @@ impl MigratedPostgres {
         })
     }
 
+    /// New sessions prefer `"Other Schema"`. Tests choose which public tables to mirror there.
+    pub async fn start_with_shadow_schema() -> Result<Self, Error> {
+        let postgres = Self::start().await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "DDL for a disposable test database"
+        )]
+        sqlx::raw_sql(
+            r#"CREATE SCHEMA "Other Schema";
+               ALTER ROLE postgres IN DATABASE postgres SET search_path = 'Other Schema', public"#,
+        )
+        .execute(postgres.pool())
+        .await?;
+        postgres.pool.close().await;
+        let pool = PgPool::connect(postgres.url()).await?;
+        Ok(Self { pool, ..postgres })
+    }
+
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -68,6 +102,34 @@ impl MigratedPostgres {
     pub(crate) fn bridge_address(&self) -> IpAddr {
         self.bridge_address
     }
+}
+
+/// Wait for a second session to block on a lock held by this connection's open transaction.
+pub async fn wait_until_blocking(
+    blocker: &mut Transaction<'_, sqlx::Postgres>,
+) -> Result<(), Error> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Postgres lock state is test instrumentation"
+            )]
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT FROM pg_locks
+                    WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                )",
+            )
+            .fetch_one(&mut **blocker)
+            .await?;
+            if waiting {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .map_err(Error::LockWaitTimeout)?
 }
 
 pub(crate) fn connection_url(

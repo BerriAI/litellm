@@ -59,7 +59,11 @@ crates/repositories/
 
 ## Tests
 
-- Database tests sit inline in `queries.rs` (or in `repository.rs` for policy that spans several queries, such as a transaction), use the `database_pool` fixture from `test_support`, are `#[ignore]`d with the reason `requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database`, and run inside a transaction they never commit, so their fixture rows roll back
+- Single-connection database tests sit inline in `queries.rs` (or in `repository.rs` for policy that spans several queries, such as a transaction), use the `database_pool` fixture from `test_support`, are `#[ignore]`d with the reason `requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database`, and run inside a transaction they never commit, so their fixture rows roll back
+- For routing and concurrent writes, run `cargo test -p litellm-repositories --locked --test routing` with Docker. These tests use the Python host's URL parser and disposable PostgreSQL databases
+- To simulate replica lag, seed the reader and writer in `DatabasePair` independently. Each can run behind its own `Pooler`. The pooled role test uses one PgBouncer backend per database
+- To check schema selection, use `MigratedPostgres::start_with_shadow_schema`. It puts `"Other Schema"` before `public` on the search path. Seed the same ID in both schemas and check both after a write
+- For a race, hold the first transaction open until `wait_until_blocking` observes a second session waiting on it. Keep one contender per fixture. Check the returned value and the committed row after releasing the lock
 - Policy that needs no database (memory tiers, row shaping) is tested inline in the file that holds it, without the database
 - Run the database tests against a database Prisma has migrated:
 

@@ -2,13 +2,12 @@
 //! operator points at that pooler. A pooler refuses a connection over rules a direct Postgres does not have,
 //! so only the pooler itself shows whether the pool's startup packet gets through.
 
+mod support;
+
 use std::{sync::Arc, time::Duration};
 
 use litellm_core_utils::billable_route::Category;
-use litellm_db::{Observer, Pools, QueryEvent};
-use litellm_db_resolve::{
-    Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL, interpret,
-};
+use litellm_db_resolve::{WRITER_URL, interpret};
 use litellm_db_testing::{MigratedPostgres, PoolMode, Pooler, PoolerImage};
 use litellm_repositories::TeamRepository;
 use litellm_repositories::{
@@ -16,29 +15,8 @@ use litellm_repositories::{
 };
 use rstest::rstest;
 use sqlx::PgConnection;
+use support::{configure_schema, host_overlay};
 use tokio::task::JoinSet;
-
-struct NoEvents;
-
-impl Observer for NoEvents {
-    fn record(&self, _: QueryEvent) {}
-}
-
-/// What the Python host lays over its `DATABASE_URL`.
-fn host_overlay(max_connections: u32) -> Overlay {
-    Overlay {
-        limits: Limits {
-            max_connections: Rule::OverUrl(max_connections),
-            acquire_timeout: Rule::UnderUrl(Some(10.0)),
-            connect_timeout: Rule::UnderUrl(Some(PRISMA_CONNECT_TIMEOUT_SECONDS)),
-            idle_timeout: Rule::UnderUrl(None),
-            socket_timeout: Rule::UnderUrl(None),
-        },
-        unnamed_statements: false,
-        session_timeouts: Vec::new(),
-        client_identity: None,
-    }
-}
 
 async fn postgres_with_key() -> (MigratedPostgres, String) {
     let postgres = MigratedPostgres::start().await.unwrap();
@@ -68,15 +46,7 @@ async fn repositories_with_deadline(
     max_connections: u32,
     socket_timeout: Option<Duration>,
 ) -> Database {
-    let (endpoint, _) = interpret(WRITER_URL, url, &host_overlay(max_connections))
-        .await
-        .unwrap();
-    Database::new(
-        Pools::new(&endpoint, None).unwrap(),
-        Arc::new(NoEvents),
-        socket_timeout,
-        endpoint.names_statements(),
-    )
+    support::database(url, None, max_connections, socket_timeout).await
 }
 
 async fn key_read_through(url: &str, token: &str) -> Option<String> {
@@ -210,14 +180,6 @@ async fn operations_cut_off_while_pgbouncer_is_saturated_leave_its_server_connec
         matches!(next, Ok(Ok(()))),
         "the pooler's only server connection should be free once the cut-off operations are gone"
     );
-}
-
-async fn configure_schema(postgres: &MigratedPostgres, ddl: &'static str) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "schema DDL configures the test database"
-    )]
-    sqlx::raw_sql(ddl).execute(postgres.pool()).await.unwrap();
 }
 
 async fn tenant_postgres() -> (MigratedPostgres, String) {

@@ -5,7 +5,10 @@ on:
     branches:
       - main
     paths:
+      - "litellm/rust/crates/auth-store/**"
       - "litellm/rust/crates/db/**"
+      - "litellm/rust/crates/db-resolve/**"
+      - "litellm/rust/crates/db-testing/**"
       - "litellm/rust/crates/repositories/**"
       - "litellm/rust/Cargo.toml"
       - "litellm/rust/Cargo.lock"
@@ -26,7 +29,10 @@ on:
       - "stable/**"
       - "lts/**"
     paths:
+      - "litellm/rust/crates/auth-store/**"
       - "litellm/rust/crates/db/**"
+      - "litellm/rust/crates/db-resolve/**"
+      - "litellm/rust/crates/db-testing/**"
       - "litellm/rust/crates/repositories/**"
       - "litellm/rust/Cargo.toml"
       - "litellm/rust/Cargo.lock"
@@ -114,4 +120,8 @@ jobs:
         run: cargo sqlx prepare --check
 
       - name: Test database queries
-        run: cargo test -p litellm-db -p litellm-repositories --locked -- --include-ignored
+        run: >
+          cargo test --locked
+          -p litellm-db -p litellm-db-resolve -p litellm-db-testing
+          -p litellm-repositories -p litellm-auth-store
+          -- --include-ignored
