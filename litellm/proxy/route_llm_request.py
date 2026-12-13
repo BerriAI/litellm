@@ -5,6 +5,7 @@ import math
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol
@@ -363,7 +364,7 @@ class BodyParamShape:
     description: str
     null_allowed: bool = True
     items: "BodyParamShape | None" = None
-    fields: "Mapping[str, BodyParamShape]" = MappingProxyType({})
+    fields: "Mapping[str, BodyParamShape]" = dataclass_field(default_factory=lambda: MappingProxyType({}))
 
 
 _OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object")
