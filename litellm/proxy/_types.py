@@ -2666,6 +2666,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         False,
         description="Do not persist request details for failed requests. Spend accounting remains enabled.",
     )
+    read_spend_logs_from_clickhouse: bool | None = Field(
+        None,
+        description="If True, the Logs page and /spend/logs/v2 read requests from the ClickHouse spend_logs table (written by the clickhouse callback, CLICKHOUSE_URL) for proxy admins instead of Postgres LiteLLM_SpendLogs. In this mode the detail view returns the prompt and response the clickhouse callback stored, regardless of store_prompts_in_spend_logs.",
+    )
 
     meter_webrtc_calls: bool = Field(
         True,

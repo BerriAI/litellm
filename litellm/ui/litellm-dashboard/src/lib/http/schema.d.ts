@@ -33577,6 +33577,11 @@ export interface components {
              */
             proxy_config_reload_interval_seconds: number;
             /**
+             * Read Spend Logs From Clickhouse
+             * @description If True, the Logs page and /spend/logs/v2 read requests from the ClickHouse spend_logs table (written by the clickhouse callback, CLICKHOUSE_URL) for proxy admins instead of Postgres LiteLLM_SpendLogs. In this mode the detail view returns the prompt and response the clickhouse callback stored, regardless of store_prompts_in_spend_logs.
+             */
+            read_spend_logs_from_clickhouse?: boolean | null;
+            /**
              * Redact Tokens In Spend Logs
              * @description Set True to mask token-shaped secrets in stored spend log request and response content. Default is False.
              * @default false
