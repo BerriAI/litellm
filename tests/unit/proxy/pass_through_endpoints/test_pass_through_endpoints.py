@@ -7423,8 +7423,21 @@ class _TaggingPreCallHook(CustomLogger):
 
 
 @pytest.mark.asyncio
-async def test_opted_out_pass_through_keeps_header_tags_out_when_a_hook_edits_the_tags() -> None:
-    client_body: Final = MappingProxyType({k: v for k, v in _SERVICE_BODY.items() if k != "litellm_metadata"})
+@pytest.mark.parametrize(
+    ("client_metadata", "forwarded_metadata"),
+    [
+        ({"source": "checkout", "tags": ["svc"]}, {"source": "checkout", "tags": ["svc", "hook-tag"]}),
+        ({"source": "checkout", "tags": "svc"}, {"source": "checkout", "tags": "svc"}),
+        (None, None),
+    ],
+    ids=["tags-list", "tags-string", "metadata-null"],
+)
+async def test_opted_out_pass_through_keeps_header_tags_out_when_a_hook_edits_the_tags(
+    client_metadata: object, forwarded_metadata: object
+) -> None:
+    client_body: Final = MappingProxyType(
+        {**{k: v for k, v in _SERVICE_BODY.items() if k != "litellm_metadata"}, "metadata": client_metadata}
+    )
 
     with patch.object(litellm, "callbacks", [_TaggingPreCallHook()]):
         relayed: Final = await _relay_through_pass_through(
@@ -7436,7 +7449,7 @@ async def test_opted_out_pass_through_keeps_header_tags_out_when_a_hook_edits_th
             before_route=_merge_header_tags_as_auth_does,
         )
 
-    assert relayed == {**client_body, "metadata": {"source": "checkout", "tags": ["svc", "hook-tag"]}}
+    assert relayed == {**client_body, "metadata": forwarded_metadata}
 
 
 class _CleaningPreCallHook(CustomLogger):
@@ -7509,23 +7522,24 @@ async def test_config_strip_litellm_params_parses_yaml_style_booleans(configured
 
 
 @pytest.mark.asyncio
-async def test_config_strip_litellm_params_typo_names_the_setting() -> None:
-    from pydantic import ValidationError
-
-    endpoint: Final = {
-        "id": "orders-route",
-        "path": "/orders",
-        "target": "http://orders.test",
-        "strip_litellm_params": "flase",
-    }
+async def test_config_strip_litellm_params_typo_keeps_the_default_and_the_other_routes() -> None:
+    endpoints: Final = (
+        {"id": "typo-route", "path": "/typo", "target": "http://typo.test", "strip_litellm_params": "flase"},
+        {"id": "orders-route", "path": "/orders", "target": "http://orders.test", "strip_litellm_params": False},
+    )
     with (
         patch.dict(_registered_pass_through_routes, clear=True),
         patch("litellm.proxy.proxy_server.app", FastAPI()),
         patch("litellm.proxy.proxy_server.premium_user", True),
         patch("litellm.proxy.proxy_server.config_passthrough_endpoints", None),
-        pytest.raises(ValidationError, match="strip_litellm_params"),
     ):
-        await initialize_pass_through_endpoints([endpoint])
+        await initialize_pass_through_endpoints([dict(endpoint) for endpoint in endpoints])
+        strips_by_path: Final = {
+            route["path"]: route["passthrough_params"]["strip_litellm_params"]
+            for route in _registered_pass_through_routes.values()
+        }
+
+    assert strips_by_path == {"/typo": True, "/orders": False}
 
 
 _MISTRAL_CHAT_BODY: Final = MappingProxyType(

@@ -43,7 +43,7 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.routing import BaseRoute, Match, Route
 from starlette.types import Scope
@@ -1573,11 +1573,21 @@ def _with_client_metadata(
 
 
 _LITELLM_PARAM_NAMES: Final = frozenset(types_utils.all_litellm_params) | {PRICING_CURRENCY_FIELD}
-_BOOL_SETTING: Final = TypeAdapter(bool, config=ConfigDict(title="strip_litellm_params"))
+_BOOL_SETTING: Final = TypeAdapter(bool)
 
 
-def _strip_litellm_params_setting(value: object) -> bool:
-    return True if value is None else _BOOL_SETTING.validate_python(value)
+def _strip_litellm_params_setting(path: str, value: object) -> bool:
+    if value is None:
+        return True
+    try:
+        return _BOOL_SETTING.validate_python(value)
+    except ValidationError:
+        verbose_proxy_logger.error(
+            "Pass-through endpoint %s has strip_litellm_params=%r, which is not true or false, so it keeps the default",
+            path,
+            value,
+        )
+        return True
 
 
 def _litellm_params_to_forward(body: Mapping[str, object], strip_litellm_params: bool) -> Mapping[str, object]:
@@ -1617,12 +1627,12 @@ def _with_hook_edit(client: object, before: object, after: object) -> object:
     if after == before:
         return client
     client_list, before_list, after_list = map(_json_list_or_none, (client, before, after))
-    if client_list is not None and before_list is not None and after_list is not None:
-        return _without_items_litellm_added(client_list, before_list, after_list)
+    if client_list is not None and before_list is not None:
+        return after if after_list is None else _without_items_litellm_added(client_list, before_list, after_list)
     client_object, before_object, after_object = map(_json_object_or_none, (client, before, after))
-    if client_object is None or before_object is None or after_object is None:
-        return after
-    return _with_hook_edits(client_object, before_object, after_object)
+    if client_object is not None and before_object is not None:
+        return after if after_object is None else _with_hook_edits(client_object, before_object, after_object)
+    return after if before == client else client
 
 
 def _with_hook_edits(
@@ -5033,7 +5043,7 @@ async def _register_pass_through_endpoint(
     custom_headers: Final = await set_env_variables_in_header(custom_headers=endpoint_data.get("headers"))
     forward_headers: Final = endpoint_data.get("forward_headers")
     preserve_trace_context: Final = endpoint_data.get("preserve_trace_context") is True
-    strip_litellm_params: Final = _strip_litellm_params_setting(endpoint_data.get("strip_litellm_params"))
+    strip_litellm_params: Final = _strip_litellm_params_setting(path, endpoint_data.get("strip_litellm_params"))
     merge_query_params: Final = endpoint_data.get("merge_query_params")
     default_query_params: Final = endpoint_data.get("default_query_params")
     auth: Final[bool | str | None] = endpoint_data.get("auth")
