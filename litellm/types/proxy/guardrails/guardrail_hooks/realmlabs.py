@@ -14,14 +14,18 @@ class RealmLabsGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
     streaming_transform_mode: Literal["block_only", "incremental_diff"] | None = Field(
         default=None,
         description=(
-            "How Realm Labs redactions reach a streamed reply. block_only (default when unset) streams the model's "
-            "chunks and only a block ends the stream, so redactions are dropped. incremental_diff withholds the raw "
-            "chunks and streams the redacted text instead, on /v1/chat/completions only."
+            "How Realm Labs redactions reach a streamed reply. incremental_diff (default when unset) withholds the raw "
+            "chunks and streams the redacted text instead, on /v1/chat/completions only. A streamed reply Realm Labs "
+            "redacts on any other route, or under block_only, is blocked, since that stream cannot carry the "
+            "redacted text."
         ),
     )
     streaming_buffer_until_moderated: bool | None = Field(
         default=None,
-        description="When True, withhold streamed chunks until the Realm Labs check passes.",
+        description=(
+            "When True (default when unset), withhold streamed chunks until the Realm Labs check passes on routes "
+            "that cannot carry redacted text, so a reply that gets blocked shows the client nothing."
+        ),
     )
     streaming_end_of_stream_only: bool | None = Field(
         default=None,
@@ -41,6 +45,8 @@ class RealmLabsGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
 
 class RealmLabsGuardrailConfigModel(GuardrailConfigModel[RealmLabsGuardrailConfigModelOptionalParams]):
     """Configuration parameters for the Realm Labs guardrail."""
+
+    model_config = ConfigDict(frozen=True)
 
     api_base: str = Field(
         description=(

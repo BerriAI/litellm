@@ -2,23 +2,31 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.custom_guardrail import (
+    log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # the decorator is untyped upstream
+)
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guardrail_api import (
     HEADER_PRESENT_PLACEHOLDER,
     GenericGuardrailAPI,
 )
+from litellm.proxy.guardrails.stream_rewrites import stream_drops_rewrites
 from litellm.types.guardrails import Mode
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPIRequest
 from litellm.types.proxy.guardrails.guardrail_hooks.realmlabs import (
     RealmLabsGuardrailConfigModel,
 )
+from litellm.types.utils import GenericGuardrailAPIInputs
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 APP_ID_PARAM: Final = "realm_app_id"
 APP_ID_HEADER: Final = "x-realm-appid"
@@ -87,10 +95,41 @@ class RealmLabsGuardrail(GenericGuardrailAPI):
             event_hook=event_hook,
             default_on=default_on,
             timeout=timeout,
-            streaming_transform_mode=streaming_transform_mode,
-            streaming_buffer_until_moderated=streaming_buffer_until_moderated,
+            streaming_transform_mode=(
+                "incremental_diff" if streaming_transform_mode is None else streaming_transform_mode
+            ),
+            streaming_buffer_until_moderated=(
+                True if streaming_buffer_until_moderated is None else streaming_buffer_until_moderated
+            ),
             streaming_end_of_stream_only=streaming_end_of_stream_only,
             streaming_sampling_rate=streaming_sampling_rate,
+        )
+
+    @log_guardrail_information
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],  # mutable-ok: the parent's parameter type
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        checked: Final = await super().apply_guardrail(
+            inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
+        )
+        if (
+            input_type == "request"
+            or checked.get("texts") == inputs.get("texts")
+            or not stream_drops_rewrites(request_data, self.streaming_transform_mode)
+        ):
+            return checked
+        raise GuardrailRaisedException(
+            guardrail_name=self.guardrail_name,
+            message=(
+                f"Guardrail '{self.guardrail_name}' blocked this streamed reply because RealmGuard redacted it and "
+                "this stream cannot carry the redacted text"
+            ),
+            should_wrap_with_default_message=False,
+            blocked_content=True,
         )
 
     def get_guardrail_dynamic_request_body_params(

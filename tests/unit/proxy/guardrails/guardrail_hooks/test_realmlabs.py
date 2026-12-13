@@ -471,6 +471,14 @@ async def test_reply_reaches_the_client_with_the_text_the_service_answered() -> 
     assert choice.message.content == "The receipt was sent to [email]."
 
 
+async def test_streamed_request_reaches_the_model_with_the_prompt_the_service_redacted() -> None:
+    _customer_guardrail(_RealmLabsService().respond, CUSTOMER_CONFIG + "  streaming_transform_mode: block_only\n")
+
+    sent: Final = await CHAT.pre_call({**CHAT.request("Send the receipt to alex@example.com."), "stream": True})
+
+    assert sent["messages"] == _chat_prompt("Send the receipt to [email].")
+
+
 @pytest.mark.usefixtures("service")
 async def test_prompt_the_service_blocks_never_reaches_the_model() -> None:
     with pytest.raises(GuardrailRaisedException, match=r"^Blocked by policy: forbidden number$"):
@@ -490,11 +498,12 @@ async def _streamed_reply(*texts: str) -> AsyncIterator[ModelResponseStream]:
 @pytest.mark.parametrize(
     "streaming_setting",
     [
+        pytest.param("", id="by_default"),
         pytest.param("  streaming_transform_mode: incremental_diff\n", id="in_litellm_params"),
         pytest.param("  optional_params:\n    streaming_transform_mode: incremental_diff\n", id="in_optional_params"),
     ],
 )
-async def test_streamed_reply_reaches_the_client_redacted_when_the_config_asks_for_it(streaming_setting: str) -> None:
+async def test_streamed_reply_reaches_the_client_redacted(streaming_setting: str) -> None:
     _customer_guardrail(_RealmLabsService().respond, CUSTOMER_CONFIG + streaming_setting)
 
     streamed: Final = [
@@ -520,3 +529,88 @@ async def test_streamed_reply_the_service_blocks_shows_the_client_nothing_when_t
 
     with pytest.raises(Exception, match="Blocked by policy: forbidden number"):
         await anext(stream)
+
+
+def _anthropic_event(event_type: str, data: Mapping[str, object]) -> bytes:
+    return f"event: {event_type}\ndata: {json.dumps({'type': event_type, **data})}\n\n".encode()
+
+
+async def _streamed_anthropic_reply(*texts: str) -> AsyncIterator[bytes]:
+    yield _anthropic_event(
+        "message_start",
+        {
+            "message": {
+                "id": "msg_01XFDUDYJgAACzvnptvVoYEL",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 12, "output_tokens": 0},
+            }
+        },
+    )
+    yield _anthropic_event("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}})
+    for text in texts:
+        yield _anthropic_event("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": text}})
+    yield _anthropic_event("content_block_stop", {"index": 0})
+    yield _anthropic_event(
+        "message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 9}}
+    )
+    yield _anthropic_event("message_stop", {})
+
+
+async def _released_before_refusal(stream: AsyncIterator[object], released: list[str]) -> None:
+    async for chunk in stream:
+        released.append(chunk.decode() if isinstance(chunk, bytes) else str(chunk))  # noqa: PERF401  # the partial list is the point when the stream is refused
+
+
+@pytest.mark.parametrize(
+    ("config", "route", "reply"),
+    [
+        pytest.param(
+            CUSTOMER_CONFIG,
+            "/v1/messages",
+            _streamed_anthropic_reply("The receipt was sent to ", "alex@example.com."),
+            id="route_without_stream_rewrites",
+        ),
+        pytest.param(
+            CUSTOMER_CONFIG + "  streaming_transform_mode: block_only\n",
+            "/v1/chat/completions",
+            _streamed_reply("The receipt was sent to ", "alex@example.com."),
+            id="block_only",
+        ),
+    ],
+)
+async def test_streamed_reply_the_service_redacts_is_blocked_before_the_client_sees_any_of_it_when_the_stream_cannot_carry_the_redaction(
+    config: str, route: str, reply: AsyncIterator[object]
+) -> None:
+    _customer_guardrail(_RealmLabsService().respond, config)
+    released: Final[list[str]] = []  # mutable-ok: what the client received before the stream was refused
+
+    with pytest.raises(GuardrailRaisedException, match="cannot carry the redacted text"):
+        await _released_before_refusal(
+            ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+                response=reply,
+                user_api_key_dict=UserAPIKeyAuth(request_route=route),
+                request_data={**CHAT.request("Where did the receipt go?"), "stream": True},
+            ),
+            released,
+        )
+
+    assert "The receipt was sent to" not in "".join(released)
+
+
+@pytest.mark.usefixtures("service")
+async def test_streamed_reply_the_service_leaves_alone_reaches_the_client_on_a_route_without_stream_rewrites() -> None:
+    streamed: Final = [
+        chunk.decode() if isinstance(chunk, bytes) else str(chunk)
+        async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=_streamed_anthropic_reply("The receipt is ", "in your inbox."),
+            user_api_key_dict=UserAPIKeyAuth(request_route="/v1/messages"),
+            request_data={**CHAT.request("Where did the receipt go?"), "stream": True},
+        )
+    ]
+
+    assert '"text": "The receipt is "' in "".join(streamed)
+    assert '"text": "in your inbox."' in "".join(streamed)
