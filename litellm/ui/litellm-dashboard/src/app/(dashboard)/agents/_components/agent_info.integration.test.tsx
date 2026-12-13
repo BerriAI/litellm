@@ -1,17 +1,23 @@
 import React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { renderWithProviders as render } from "../../../../../tests/test-utils";
+import { chooseSelectOption, jsonResponse, renderWithProviders as render } from "../../../../../tests/test-utils";
+import { ApiError } from "@/lib/http/client";
+import { toast } from "@/lib/toast";
+import type { Team } from "@/components/key_team_helpers/key_list";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import AgentInfoView from "./agent_info";
 import * as networking from "@/components/networking";
 import type { AgentCreateInfo } from "@/components/networking";
 
 vi.mock("@/components/networking", () => ({
   apiClient: { get: vi.fn() },
+  getGlobalLitellmHeaderName: () => "Authorization",
+  getGuardrailsList: vi.fn(async () => ({ guardrails: [] })),
   getAgentInfo: vi.fn(),
   patchAgentCall: vi.fn(),
+  proposeAgentChangeCall: vi.fn(),
   getAgentCreateMetadata: vi.fn(),
   getProxyBaseUrl: vi.fn(() => ""),
   getUiConfig: vi.fn(async () => ({})),
@@ -19,16 +25,6 @@ vi.mock("@/components/networking", () => ({
   fetchMCPAccessGroups: vi.fn(async () => []),
   fetchMCPToolsets: vi.fn(async () => []),
   listMCPTools: vi.fn(async () => ({ tools: [] })),
-}));
-
-vi.mock("@/app/(dashboard)/hooks/keys/useKeys", () => ({
-  useKeys: () => ({ data: { keys: [] }, isLoading: false, refetch: vi.fn() }),
-}));
-
-vi.mock("./agent_card_discovery", () => ({ default: () => <div data-testid="agent-card-discovery" /> }));
-
-vi.mock("@/app/(dashboard)/hooks/accessGroups/useAccessGroups", () => ({
-  useAccessGroups: () => ({ data: [], isLoading: false, isError: false }),
 }));
 
 const A2A_AGENT = {
@@ -147,7 +143,15 @@ const save = async (user: ReturnType<typeof setup>) => {
 };
 
 describe("AgentInfoView update payload", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   beforeEach(() => {
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString(), window.location.origin);
+      if (url.pathname.endsWith("/v2/team/list")) return jsonResponse({ teams: [], total_pages: 1 });
+      if (url.pathname.endsWith("/key/list")) return jsonResponse({ keys: [], total_pages: 1 });
+      return jsonResponse([]);
+    });
     vi.mocked(networking.getAgentCreateMetadata).mockReset().mockResolvedValue([langgraphInfo]);
     vi.mocked(networking.getAgentInfo)
       .mockReset()
@@ -328,6 +332,8 @@ describe("AgentInfoView update payload", () => {
 
     await user.click(screen.getByRole("button", { name: /Skills/ }));
     await user.click(screen.getByRole("button", { name: /Capabilities/ }));
+    expect(screen.getByRole("switch", { name: "Push Notifications" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "State Transition History" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Optional Settings/ }));
     await user.click(screen.getByRole("button", { name: /Cost Configuration/ }));
     await user.click(screen.getByRole("button", { name: /LiteLLM Parameters/ }));
@@ -536,5 +542,335 @@ describe("AgentInfoView update payload", () => {
     expect(await screen.findByRole("button", { name: "Edit Settings" })).toBeInTheDocument();
     expect(networking.getAgentInfo).toHaveBeenCalledTimes(2);
     expect(networking.patchAgentCall).not.toHaveBeenCalled();
+  });
+
+  describe("when the team member may only propose", () => {
+    const platform = { team_id: "team-1", team_alias: "Platform" } as Team;
+    const renderProposer = (teams: Team[] = [platform], onProposed = vi.fn(), revision?: networking.ChangeRequest) => {
+      vi.mocked(networking.proposeAgentChangeCall)
+        .mockReset()
+        .mockResolvedValue({} as never);
+      const user = setup();
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const view = (available: Team[]) => (
+        <QueryClientProvider client={client}>
+          <AgentInfoView
+            agentId="agent-1"
+            onClose={vi.fn()}
+            accessToken="tok"
+            isAdmin={false}
+            canPropose={available.length > 0}
+            teams={available}
+            onProposed={onProposed}
+            revision={revision}
+          />
+        </QueryClientProvider>
+      );
+      const { rerender } = render(view(teams));
+      return { user, onProposed, setTeams: (next: Team[]) => rerender(view(next)) };
+    };
+    const proposedChange = () => vi.mocked(networking.proposeAgentChangeCall).mock.calls[0][1];
+
+    const rejected: networking.ChangeRequest = {
+      id: "rejected",
+      resource_type: "agent",
+      resource_id: "agent-1",
+      made_from: 1,
+      is_create: false,
+      out_of_date: false,
+      status: "rejected",
+      version: null,
+      team_id: "team-1",
+      created_by: "member",
+      decided_by: "admin",
+      note: null,
+      created_at: "2026-12-01T10:00:00Z",
+      decided_at: "2026-12-01T10:02:00Z",
+      config: {
+        agent_name: "my-agent",
+        agent_card_params: { description: "my saved text" },
+        litellm_params: A2A_AGENT.litellm_params,
+      },
+      live_config: { agent_name: "my-agent" },
+    };
+
+    it("keeps the new live name if an admin renamed the agent after the rejected proposal was listed", async () => {
+      vi.mocked(networking.getAgentInfo).mockResolvedValue({
+        ...A2A_AGENT,
+        agent_name: "newer-name",
+        updated_at: "2026-12-01T11:00:00Z",
+      } as never);
+      const { user } = renderProposer([platform], vi.fn(), rejected);
+      await openEditor(user);
+      fireEvent.change(screen.getByLabelText("Description"), { target: { value: "my revised text" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      expect(proposedChange().change).toEqual({ agent_card_patch: { description: "my revised text" } });
+      expect(proposedChange().expectedVersion).toBeUndefined();
+    });
+
+    it("offers a rename without invalid card fields when the agent has no card", async () => {
+      vi.mocked(networking.getAgentInfo).mockResolvedValue({ ...A2A_AGENT, agent_card_params: {} } as never);
+      const { user } = renderProposer();
+      await openEditor(user);
+      expect(screen.queryByLabelText("Description")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Skills/ })).not.toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "new-name" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledOnce());
+      expect(proposedChange().change).toStrictEqual({ agent_name: "new-name" });
+    });
+
+    it("explains how to restore a proposed destination without submitting the proxy URL", async () => {
+      const revision = {
+        ...rejected,
+        config: { ...rejected.config, agent_card_params: { url: "https://proxy.example/a2a/agent-1" } },
+      };
+      const { user } = renderProposer([platform], vi.fn(), revision);
+      await openEditor(user);
+      expect(screen.getByText(/Re-enter the upstream URL/)).toBeVisible();
+      fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "new-name" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledOnce());
+      expect(proposedChange().change).toStrictEqual({ agent_name: "new-name" });
+    });
+
+    it("recovers a requested cost removal from an unchanged rejected edit", async () => {
+      const revision = {
+        ...rejected,
+        config: { ...rejected.config, litellm_params: { model: A2A_AGENT.litellm_params.model } },
+      };
+      const { user } = renderProposer([platform], vi.fn(), revision);
+      await openEditor(user);
+      fireEvent.change(screen.getByLabelText("Description"), { target: { value: "my revised text" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      expect(proposedChange().expectedVersion).toBe(revision.made_from);
+      expect(proposedChange().change).toEqual({
+        agent_card_patch: { description: "my revised text" },
+        litellm_params_patch: { cost_per_query: null },
+      });
+    });
+
+    it("sends just the edited fields and keeps sparse skills when teams load after the agent", async () => {
+      const skill = {
+        id: "chat",
+        name: "Chat",
+        description: "Support chat",
+        tags: ["chat"],
+        inputModes: ["text"],
+        security: [{ demo: ["read"] }],
+      };
+      const card = {
+        name: "Support",
+        url: "https://example.org/agent",
+        capabilities: { extensions: [{ uri: "https://example.org/skill" }] },
+        skills: [skill],
+        provider: { organization: "Example", url: "https://example.org" },
+      };
+      vi.mocked(networking.getAgentInfo).mockResolvedValue({ ...A2A_AGENT, agent_card_params: card } as never);
+      const { user, setTeams } = renderProposer([]);
+      await screen.findByRole("tab", { name: "Overview" });
+      setTeams([platform]);
+      await openEditor(user);
+      fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "renamed-agent" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      expect(proposedChange().change).toEqual({ agent_name: "renamed-agent" });
+
+      await openEditor(user);
+      vi.mocked(networking.getAgentInfo).mockClear();
+      fireEvent.change(screen.getByLabelText("Description"), { target: { value: "New description" } });
+      await user.click(screen.getByRole("button", { name: /Skills/ }));
+      fireEvent.change(screen.getByLabelText("Skill Name"), { target: { value: "Help" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(2));
+      const change = vi.mocked(networking.proposeAgentChangeCall).mock.calls[1][1].change;
+      expect(networking.getAgentInfo).not.toHaveBeenCalled();
+      expect(JSON.parse(JSON.stringify(change))).toStrictEqual({
+        agent_card_patch: { description: "New description", skills: [{ ...skill, name: "Help" }] },
+      });
+    });
+
+    it("proposes only what the team member changed, for their team, without the admin-only settings", async () => {
+      const { user, onProposed } = renderProposer();
+      await openEditor(user);
+      expect(screen.queryByRole("button", { name: /Authentication Headers/ })).not.toBeInTheDocument();
+      expect(screen.queryByText("Discover from agent URL")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("TPM Limit")).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: /Capabilities/ }));
+      expect(screen.getByRole("switch", { name: "Streaming" })).toBeInTheDocument();
+      expect(screen.queryByRole("switch", { name: "Push Notifications" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("switch", { name: "State Transition History" })).not.toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "renamed-agent" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      const [token, proposal] = vi.mocked(networking.proposeAgentChangeCall).mock.calls[0];
+      expect(token).toBe("tok");
+      expect(proposal.resourceId).toBe("agent-1");
+      expect(proposal.teamId).toBe("team-1");
+      expect(proposal.change).toStrictEqual({ agent_name: "renamed-agent" });
+      expect(networking.patchAgentCall).not.toHaveBeenCalled();
+      expect(onProposed).toHaveBeenCalledTimes(1);
+
+      await openEditor(user);
+      expect(screen.getByLabelText("Agent Name")).toHaveValue(A2A_AGENT.agent_name);
+    });
+
+    it("proposes only the edited model without echoing list flags, costs or guardrails", async () => {
+      const { agent_card_params: card, ...rest } = A2A_AGENT;
+      const { capabilities, skills, ...bareCard } = card;
+      expect([capabilities, skills]).toHaveLength(2);
+      vi.mocked(networking.getAgentInfo).mockResolvedValue({
+        ...rest,
+        agent_card_params: bareCard,
+        litellm_params: { ...A2A_AGENT.litellm_params, guardrails: ["pii"], is_public: false },
+      } as never);
+      const { user } = renderProposer();
+      await openEditor(user);
+
+      await user.click(screen.getByRole("button", { name: /LiteLLM Parameters/ }));
+      expect(screen.queryByRole("switch", { name: "Make Public" })).not.toBeInTheDocument();
+      fireEvent.change(await screen.findByLabelText("Model (Optional)"), { target: { value: "gpt-4.1" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      expect(proposedChange().change).toEqual({ litellm_params_patch: { model: "gpt-4.1" } });
+    });
+
+    it("proposes clearing the model and cost alongside a rename", async () => {
+      const { user } = renderProposer();
+      await openEditor(user);
+      fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "renamed-agent" } });
+      await user.click(screen.getByRole("button", { name: /LiteLLM Parameters/ }));
+      fireEvent.change(await screen.findByLabelText("Model (Optional)"), { target: { value: "" } });
+      await user.click(screen.getByRole("button", { name: /Cost Configuration/ }));
+      fireEvent.change(await screen.findByLabelText(/Cost Per Query/), { target: { value: "" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      expect(proposedChange().change).toEqual({
+        agent_name: "renamed-agent",
+        litellm_params_patch: { model: null, cost_per_query: null },
+      });
+    });
+
+    it("shows the proxy's reason when the proposal is refused", async () => {
+      const { user, onProposed } = renderProposer();
+      vi.mocked(networking.proposeAgentChangeCall).mockRejectedValue(
+        new ApiError("litellm_params: api_base must be a public URL", 400, {}),
+      );
+      await openEditor(user);
+
+      fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "renamed-agent" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("Failed to propose the change", {
+          description: "litellm_params: api_base must be a public URL",
+        }),
+      );
+      expect(onProposed).not.toHaveBeenCalled();
+    });
+
+    it("hides the kill switch panel and says an admin sets it", async () => {
+      const { user } = renderProposer();
+      await openEditor(user);
+
+      expect(screen.queryByRole("button", { name: /Kill Switch/ })).not.toBeInTheDocument();
+      expect(screen.getByText(/and the kill switch are changed by an admin/)).toBeInTheDocument();
+    });
+
+    describe("on a provider-backed agent", () => {
+      const renderProviderProposer = () => {
+        vi.mocked(networking.getAgentInfo).mockResolvedValue(LANGGRAPH_AGENT as never);
+        const region = { key: "region", label: "Region", field_type: "text" as const, default_value: "us" };
+        vi.mocked(networking.getAgentCreateMetadata).mockResolvedValue([
+          { ...langgraphInfo, credential_fields: [...langgraphInfo.credential_fields, region] },
+        ]);
+        return renderProposer();
+      };
+
+      it("keeps provider settings closed when the field metadata is missing", async () => {
+        vi.mocked(networking.getAgentInfo).mockResolvedValue(LANGGRAPH_AGENT as never);
+        vi.mocked(networking.getAgentCreateMetadata).mockResolvedValue([]);
+        renderProposer();
+
+        expect(await screen.findByRole("heading", { name: "lg-agent" })).toBeVisible();
+        expect(screen.queryByRole("tab", { name: "Settings" })).not.toBeInTheDocument();
+      });
+
+      it("hides the connection and cost settings, which only an admin changes", async () => {
+        const { user } = renderProviderProposer();
+        await openEditor(user);
+
+        expect(screen.queryByLabelText("API Base")).not.toBeInTheDocument();
+        expect(screen.queryByText("Discover from agent URL")).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /Cost Configuration/ })).not.toBeInTheDocument();
+        expect(screen.getByText(/the connection and cost settings of a LangGraph agent/)).toBeInTheDocument();
+      });
+
+      it("proposes a rename without rewriting the provider's card or connection", async () => {
+        const { user } = renderProviderProposer();
+        await openEditor(user);
+
+        fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "lg-agent-v2" } });
+        await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+
+        await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+        expect(proposedChange().change).toEqual({ agent_name: "lg-agent-v2" });
+      });
+
+      it("only offers a rename when the provider has no card", async () => {
+        vi.mocked(networking.getAgentInfo).mockResolvedValue({ ...LANGGRAPH_AGENT, agent_card_params: {} } as never);
+        vi.mocked(networking.getAgentCreateMetadata).mockResolvedValue([langgraphInfo]);
+        const { user } = renderProposer();
+        await openEditor(user);
+        expect(screen.getByLabelText("Agent Name")).toBeEnabled();
+        expect(screen.queryByLabelText("Description")).not.toBeInTheDocument();
+      });
+
+      it("changes only the provider card description when the member edits it", async () => {
+        const { user } = renderProviderProposer();
+        await openEditor(user);
+        vi.mocked(networking.getAgentInfo).mockClear();
+
+        fireEvent.change(screen.getByLabelText("Description"), { target: { value: "New description" } });
+        await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+
+        await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+        expect(networking.getAgentInfo).not.toHaveBeenCalled();
+        expect(proposedChange().change).toEqual({ agent_card_patch: { description: "New description" } });
+      });
+    });
+
+    it("asks a member of several teams which one the proposal is for", async () => {
+      const { user } = renderProposer([platform, { team_id: "team-2", team_alias: "Support" } as Team]);
+      await openEditor(user);
+
+      fireEvent.change(screen.getByLabelText("Agent Name"), { target: { value: "renamed-agent" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+      expect(await screen.findByText("Choose the team you are proposing for")).toBeInTheDocument();
+      expect(networking.proposeAgentChangeCall).not.toHaveBeenCalled();
+
+      await chooseSelectOption(user, screen.getByRole("combobox", { name: "Team" }), "Support");
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      expect(proposedChange().teamId).toBe("team-2");
+
+      await openEditor(user);
+      expect(screen.getByRole("combobox", { name: "Team" })).toHaveTextContent("Select a team");
+    });
+  });
+
+  it("shows an admin the kill switch panel", async () => {
+    const user = setup();
+    renderView();
+    await openEditor(user);
+
+    expect(screen.getByRole("button", { name: /Kill Switch/ })).toBeInTheDocument();
   });
 });

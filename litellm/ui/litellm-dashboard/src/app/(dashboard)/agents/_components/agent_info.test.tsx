@@ -120,7 +120,7 @@ describe("AgentInfoView settings", () => {
       .mockImplementation(() => <div data-testid="agent-form-fields" />);
     vi.mocked(networking.getAgentInfo).mockReset().mockResolvedValue(agent);
     vi.mocked(networking.getAgentCreateMetadata).mockReset().mockResolvedValue([]);
-    vi.mocked(networking.patchAgentCall).mockReset().mockResolvedValue({});
+    vi.mocked(networking.patchAgentCall).mockReset().mockResolvedValue(agent);
     vi.mocked(networking.triggerAgentKillSwitchCall).mockReset();
   });
 

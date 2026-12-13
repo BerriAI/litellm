@@ -13,12 +13,20 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { extractProxyErrorMessage } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { getAgentInfo, patchAgentCall, getAgentCreateMetadata, AgentCreateInfo } from "@/components/networking";
+import {
+  getAgentInfo,
+  patchAgentCall,
+  getAgentCreateMetadata,
+  proposeAgentChangeCall,
+  AgentCreateInfo,
+  type ChangeRequest,
+} from "@/components/networking";
 import { Agent } from "@/components/agents/types";
-import { KeyResponse } from "@/components/key_team_helpers/key_list";
+import { KeyResponse, Team } from "@/components/key_team_helpers/key_list";
 import { useKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { useAccessGroups } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroups";
@@ -29,6 +37,8 @@ import MCPToolPermissions from "@/components/mcp_server_management/MCPToolPermis
 import AgentVirtualKeys from "./agent_virtual_keys";
 import AgentKillSwitchDangerZone from "./AgentKillSwitchDangerZone";
 import AgentFormFields from "./agent_form_fields";
+import { KILL_SWITCH_PANEL_KEY } from "./kill_switch_config";
+import ProposalTeamField from "./ProposalTeamField";
 import DynamicAgentFormFields from "./dynamic_agent_form_fields";
 import {
   AGENT_FORM_CONFIG,
@@ -49,15 +59,22 @@ import AgentCostView from "./agent_cost_view";
 import { detectAgentType, parseDynamicAgentForForm } from "./agent_type_utils";
 import AgentCardDiscovery, { DiscoveredAgentCardSelection } from "./agent_card_discovery";
 import { buildDiscoveryRequest } from "./agent_discovery_utils";
-import { mapAgentEdit } from "./mapper";
+import { proposalChange, proposalDraft } from "./agent_change_requests";
+import { mapAgentEdit, proposedCardEdits, proposedParamEdits } from "./mapper";
 import { useAgentFormSchema } from "./schema";
 import { useResetDetailState } from "@/hooks/useUrlTab";
 
 interface AgentInfoViewProps {
   agentId: string;
   onClose: () => void;
+  lastSaved?: Agent | null;
+  onUpdated?: (saved: Agent) => void;
   accessToken: string | null;
+  revision?: ChangeRequest;
   isAdmin: boolean;
+  canPropose?: boolean;
+  teams?: Team[];
+  onProposed?: () => void;
 }
 
 const DetailList: React.FC<{ children: React.ReactNode; className?: string }> = ({ children, className }) => (
@@ -80,7 +97,19 @@ const DetailItem: React.FC<{ label: React.ReactNode; children: React.ReactNode }
   </>
 );
 
-const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessToken, isAdmin }) => {
+const AgentInfoView: React.FC<AgentInfoViewProps> = ({
+  agentId,
+  onClose,
+  lastSaved,
+  onUpdated,
+  accessToken,
+  revision,
+  isAdmin,
+  canPropose = false,
+  teams = [],
+  onProposed,
+}) => {
+  const proposing = canPropose && !isAdmin;
   const { t, i18n: locale } = useTranslation();
   const resetDetailState = useResetDetailState();
   const [agent, setAgent] = useState<Agent | null>(null);
@@ -93,11 +122,12 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
   const agentKeys = keysData?.keys ?? [];
   const [isLoading, setIsLoading] = useState(true);
   const [isEditing, setIsEditing] = useState(false);
+  const [expectedVersion, setExpectedVersion] = useState<number>();
   const [activeTab, setActiveTab] = useState("overview");
   const [isSaving, setIsSaving] = useState(false);
   const { schema, registerRules } = useAgentFormSchema();
   const form = useZodForm(schema, { defaultValues: {} });
-  const panels = useCollapsiblePanels([AGENT_FORM_CONFIG.basic.key]);
+  const panels = useCollapsiblePanels([AGENT_FORM_CONFIG.basic.key], proposing ? [KILL_SWITCH_PANEL_KEY] : []);
   const [agentTypeMetadata, setAgentTypeMetadata] = useState<AgentCreateInfo[]>([]);
   const [detectedAgentType, setDetectedAgentType] = useState<string>("a2a");
   const [appliedDiscoveredSelection, setAppliedDiscoveredSelection] = useState<DiscoveredAgentCardSelection | null>(
@@ -120,12 +150,16 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
     fetchAgentInfo();
   }, [agentId, accessToken]);
 
-  const fetchAgentInfo = async () => {
+  const fetchAgentInfo = async (saved?: Agent) => {
     if (!accessToken) return;
 
     setIsLoading(true);
     try {
-      const data = await getAgentInfo(accessToken, agentId);
+      const fetched = saved ?? (await getAgentInfo(accessToken, agentId));
+      const local = lastSaved?.agent_id === fetched.agent_id ? lastSaved : null;
+      const newer =
+        local?.updated_at && fetched.updated_at && Date.parse(local.updated_at) > Date.parse(fetched.updated_at);
+      const data = newer && local && !saved ? local : fetched;
       setAgent(data);
 
       // Detect agent type
@@ -134,7 +168,8 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
 
       // Parse form values based on agent type
       if (agentType === "a2a") {
-        form.reset(parseAgentForForm(data));
+        const values = parseAgentForForm(data);
+        form.reset(isAdmin ? values : { ...values, skills: data.agent_card_params?.skills ?? [] });
       } else {
         const typeInfo = agentTypeMetadata.find((info) => info.agent_type === agentType);
         if (typeInfo) {
@@ -227,6 +262,8 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
   };
 
   const usesDynamicFields = detectedAgentType !== "a2a" && selectedAgentTypeInfo !== undefined;
+  const settingsFieldsReady = detectedAgentType === "a2a" || usesDynamicFields;
+  const canEditSettings = isAdmin || (proposing && settingsFieldsReady);
 
   const handleUpdate = async (submitted: AgentFormValues) => {
     if (!accessToken || !agent) return;
@@ -239,18 +276,52 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
         appliedDiscoveredSelection,
         isDirty: (name: string) => form.getFieldState(name).isDirty,
       };
+      if (proposing) {
+        const cardEdits = proposedCardEdits(
+          submitted,
+          (name) => hasCard && (!usesDynamicFields || name === "description") && editOptions.isDirty(name),
+        );
+        const change = proposalChange(
+          {
+            agent_name: submitted.agent_name,
+            agent_card_params: cardEdits,
+            ...(!usesDynamicFields && { litellm_params: proposedParamEdits(submitted, editOptions.isDirty) }),
+          },
+          agent,
+        );
+        if (Object.keys(change).length === 0) {
+          toast.info(t("agents.info.toasts.noProposalChanges"));
+          return;
+        }
+        await proposeAgentChangeCall(accessToken, {
+          resourceId: agentId,
+          change,
+          teamId: submitted.team_id,
+          expectedVersion,
+        });
+        toast.success(t("agents.info.toasts.proposed"));
+        form.reset();
+        setIsEditing(false);
+        onProposed?.();
+        return;
+      }
       const payload = mapAgentEdit(submitted, agent, editOptions);
       if (typeof payload === "string") {
         toast.error(t(payload));
         return;
       }
-      await patchAgentCall(accessToken, agentId, payload);
+      const saved = await patchAgentCall(accessToken, agentId, payload);
+      onUpdated?.(saved);
       toast.success(t("agents.info.toasts.updated"));
       setIsEditing(false);
-      fetchAgentInfo();
+      await fetchAgentInfo(saved);
     } catch (error) {
       console.error("Error updating agent:", error);
-      toast.error(t("agents.info.toasts.updateFailed"));
+      if (proposing) {
+        toast.error(t("agents.info.toasts.proposeFailed"), { description: extractProxyErrorMessage(error) });
+      } else {
+        toast.error(t("agents.info.toasts.updateFailed"));
+      }
     } finally {
       setIsSaving(false);
     }
@@ -299,6 +370,33 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
     </AgentFormField>
   );
 
+  const previousName = revision?.live_config?.agent_name;
+  const renamed = previousName != null && previousName !== agent.agent_name;
+  const changedSinceReview =
+    revision && agent.updated_at && Date.parse(agent.updated_at) > Date.parse(revision.created_at);
+  const revisionChanged = revision?.out_of_date || renamed || changedSinceReview;
+
+  const startEditing = () => {
+    setAppliedDiscoveredSelection(null);
+    setExpectedVersion(revisionChanged ? undefined : revision?.made_from);
+    if (proposing && revision) {
+      const draft = revisionChanged
+        ? proposalDraft({ ...revision, out_of_date: true })
+        : proposalDraft(revision, agent);
+      form.reset({ ...form.getValues(), ...draft }, { keepDefaultValues: true });
+    }
+    setIsEditing(true);
+  };
+
+  const cancelEditing = () => {
+    setAppliedDiscoveredSelection(null);
+    setIsEditing(false);
+    fetchAgentInfo();
+  };
+
+  const hasCard = Object.keys(agent.agent_card_params ?? {}).length > 0;
+  const cardFields = hasCard ? "nameAndDescription" : "name";
+
   if (selectedKey) {
     return (
       <KeyInfoView
@@ -331,7 +429,7 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
           <TabsTrigger value="overview" className="flex-none rounded-none px-4 py-2">
             {t("agents.info.tabs.overview")}
           </TabsTrigger>
-          {isAdmin && (
+          {canEditSettings && (
             <TabsTrigger value="settings" className="flex-none rounded-none px-4 py-2">
               {t("agents.info.tabs.settings")}
             </TabsTrigger>
@@ -517,28 +615,40 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
             />
           </TabsContent>
 
-          {/* Settings Panel (only for admins) */}
-          {isAdmin && (
+          {canEditSettings && (
             <TabsContent value="settings" keepMounted>
               <Card className="block p-6">
                 <div className="flex justify-between items-center mb-4">
                   <h3 className="text-lg font-medium">{t("agents.info.settings.title")}</h3>
-                  {!isEditing && (
-                    <Button
-                      onClick={() => {
-                        setAppliedDiscoveredSelection(null);
-                        setIsEditing(true);
-                      }}
-                    >
-                      {t("agents.info.settings.edit")}
-                    </Button>
-                  )}
+                  {!isEditing && <Button onClick={startEditing}>{t("agents.info.settings.edit")}</Button>}
                 </div>
 
                 {isEditing ? (
                   <TooltipProvider>
                     <AgentFormProvider form={form} registerRules={registerRules}>
                       <form onSubmit={form.handleSubmit(handleUpdate)}>
+                        {proposing && (
+                          <>
+                            <p className="mb-4 text-sm text-muted-foreground">
+                              {usesDynamicFields
+                                ? t("agents.info.settings.proposeHintProvider", {
+                                    type: selectedAgentTypeInfo?.agent_type_display_name,
+                                  })
+                                : t("agents.info.settings.proposeHint")}
+                            </p>
+                            {revision && hasCard && !usesDynamicFields && (
+                              <p className="mb-4 text-sm text-muted-foreground">
+                                {t("agents.info.settings.revisionUrlHint")}
+                              </p>
+                            )}
+                            {revisionChanged && (
+                              <p className="mb-4 text-sm text-warning">{t("agents.info.settings.staleRevision")}</p>
+                            )}
+                            <FieldGroup className="mb-4">
+                              <ProposalTeamField teams={teams} />
+                            </FieldGroup>
+                          </>
+                        )}
                         <FieldGroup className="mb-4">
                           <Field>
                             <FieldLabel htmlFor="agent-id">{t("agents.info.settings.agentId")}</FieldLabel>
@@ -547,14 +657,27 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
                         </FieldGroup>
 
                         {usesDynamicFields && selectedAgentTypeInfo ? (
-                          <DynamicAgentFormFields agentTypeInfo={selectedAgentTypeInfo} panels={panels} />
+                          <DynamicAgentFormFields
+                            agentTypeInfo={selectedAgentTypeInfo}
+                            panels={panels}
+                            proposalFields={proposing ? cardFields : undefined}
+                          />
                         ) : (
-                          <AgentFormFields showAgentName={true} panels={panels} />
+                          <AgentFormFields
+                            showAgentName={true}
+                            panels={panels}
+                            proposalMode={proposing ? "edit" : undefined}
+                            visiblePanels={
+                              proposing && !hasCard
+                                ? [AGENT_FORM_CONFIG.cost.key, AGENT_FORM_CONFIG.litellm.key]
+                                : undefined
+                            }
+                          />
                         )}
 
-                        <AgentIdentityFields accessToken={accessToken} />
+                        {!proposing && <AgentIdentityFields accessToken={accessToken} />}
 
-                        {discoveryRequest && (
+                        {discoveryRequest && !proposing && (
                           <div className="mt-4">
                             <AgentCardDiscovery
                               accessToken={accessToken}
@@ -565,87 +688,83 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
                           </div>
                         )}
 
-                        <Separator className="my-6" />
-                        <h3 className="text-lg font-medium mb-4">{t("agents.info.settings.rateLimits")}</h3>
-                        <div className="grid grid-cols-2 gap-4">
-                          {rateLimitField("tpm_limit", t("agents.info.settings.tpmLimit"))}
-                          {rateLimitField("rpm_limit", t("agents.info.settings.rpmLimit"))}
-                        </div>
-                        <div className="mt-4 grid grid-cols-2 gap-4">
-                          {rateLimitField("session_tpm_limit", t("agents.info.settings.sessionTpmLimit"))}
-                          {rateLimitField("session_rpm_limit", t("agents.info.settings.sessionRpmLimit"))}
-                        </div>
+                        {!proposing && (
+                          <>
+                            <Separator className="my-6" />
+                            <h3 className="text-lg font-medium mb-4">{t("agents.info.settings.rateLimits")}</h3>
+                            <div className="grid grid-cols-2 gap-4">
+                              {rateLimitField("tpm_limit", t("agents.info.settings.tpmLimit"))}
+                              {rateLimitField("rpm_limit", t("agents.info.settings.rpmLimit"))}
+                            </div>
+                            <div className="mt-4 grid grid-cols-2 gap-4">
+                              {rateLimitField("session_tpm_limit", t("agents.info.settings.sessionTpmLimit"))}
+                              {rateLimitField("session_rpm_limit", t("agents.info.settings.sessionRpmLimit"))}
+                            </div>
 
-                        <Separator className="my-6" />
-                        <h3 className="text-lg font-medium mb-4">{t("agents.info.settings.accessGroups.title")}</h3>
-                        <FieldGroup>
-                          <AgentFormField
-                            name="access_group_ids"
-                            label={labelWithHint(
-                              t("agents.info.settings.accessGroups.label"),
-                              t("agents.info.settings.accessGroups.hint"),
-                            )}
-                          >
-                            {({ value, onChange }) => (
-                              <AccessGroupSelector
-                                value={Array.isArray(value) ? (value as string[]) : []}
-                                onChange={onChange}
-                                placeholder={t("agents.info.settings.accessGroups.placeholder")}
-                              />
-                            )}
-                          </AgentFormField>
-                        </FieldGroup>
+                            <Separator className="my-6" />
+                            <h3 className="text-lg font-medium mb-4">{t("agents.info.settings.accessGroups.title")}</h3>
+                            <FieldGroup>
+                              <AgentFormField
+                                name="access_group_ids"
+                                label={labelWithHint(
+                                  t("agents.info.settings.accessGroups.label"),
+                                  t("agents.info.settings.accessGroups.hint"),
+                                )}
+                              >
+                                {({ value, onChange }) => (
+                                  <AccessGroupSelector
+                                    value={Array.isArray(value) ? (value as string[]) : []}
+                                    onChange={onChange}
+                                    placeholder={t("agents.info.settings.accessGroups.placeholder")}
+                                  />
+                                )}
+                              </AgentFormField>
+                            </FieldGroup>
 
-                        <Separator className="my-6" />
-                        <h3 className="text-lg font-medium mb-4">{t("agents.info.settings.mcpServers.title")}</h3>
-                        <FieldGroup>
-                          <AgentFormField
-                            name="allowed_mcp_servers_and_groups"
-                            label={labelWithHint(
-                              t("agents.info.settings.mcpServers.label"),
-                              t("agents.info.settings.mcpServers.hint"),
-                            )}
-                          >
-                            {({ value, onChange }) => (
-                              <MCPServerSelector
-                                onChange={onChange}
-                                value={{
-                                  servers: (value as McpServerSelection | undefined)?.servers ?? [],
-                                  accessGroups: (value as McpServerSelection | undefined)?.accessGroups ?? [],
-                                  toolsets: (value as McpServerSelection | undefined)?.toolsets ?? [],
-                                }}
+                            <Separator className="my-6" />
+                            <h3 className="text-lg font-medium mb-4">{t("agents.info.settings.mcpServers.title")}</h3>
+                            <FieldGroup>
+                              <AgentFormField
+                                name="allowed_mcp_servers_and_groups"
+                                label={labelWithHint(
+                                  t("agents.info.settings.mcpServers.label"),
+                                  t("agents.info.settings.mcpServers.hint"),
+                                )}
+                              >
+                                {({ value, onChange }) => (
+                                  <MCPServerSelector
+                                    onChange={onChange}
+                                    value={{
+                                      servers: (value as McpServerSelection | undefined)?.servers ?? [],
+                                      accessGroups: (value as McpServerSelection | undefined)?.accessGroups ?? [],
+                                      toolsets: (value as McpServerSelection | undefined)?.toolsets ?? [],
+                                    }}
+                                    accessToken={accessToken ?? ""}
+                                    placeholder={t("agents.info.settings.mcpServers.placeholder")}
+                                  />
+                                )}
+                              </AgentFormField>
+                            </FieldGroup>
+                            <div className="mt-4">
+                              <MCPToolPermissions
                                 accessToken={accessToken ?? ""}
-                                placeholder={t("agents.info.settings.mcpServers.placeholder")}
+                                selectedServers={mcpSelection?.servers ?? []}
+                                toolPermissions={mcpToolPermissions ?? {}}
+                                onChange={(toolPerms: Record<string, string[]>) =>
+                                  form.setValue("mcp_tool_permissions", toolPerms)
+                                }
                               />
-                            )}
-                          </AgentFormField>
-                        </FieldGroup>
-                        <div className="mt-4">
-                          <MCPToolPermissions
-                            accessToken={accessToken ?? ""}
-                            selectedServers={mcpSelection?.servers ?? []}
-                            toolPermissions={mcpToolPermissions ?? {}}
-                            onChange={(toolPerms: Record<string, string[]>) =>
-                              form.setValue("mcp_tool_permissions", toolPerms)
-                            }
-                          />
-                        </div>
+                            </div>
+                          </>
+                        )}
 
                         <div className="mt-6 flex justify-end gap-2">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            onClick={() => {
-                              setAppliedDiscoveredSelection(null);
-                              setIsEditing(false);
-                              fetchAgentInfo();
-                            }}
-                          >
+                          <Button type="button" variant="outline" onClick={cancelEditing}>
                             {t("agents.info.settings.cancel")}
                           </Button>
                           <Button type="submit" disabled={isSaving} aria-busy={isSaving}>
                             {isSaving && <UiLoadingSpinner className="size-4" />}
-                            {t("agents.info.settings.save")}
+                            {t(proposing ? "agents.info.settings.propose" : "agents.info.settings.save")}
                           </Button>
                         </div>
                       </form>

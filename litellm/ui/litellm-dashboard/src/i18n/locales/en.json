@@ -1178,6 +1178,7 @@
         "save": "Save Changes",
         "propose": "Propose Changes",
         "proposeHint": "Changes you save here go to an admin for review. Identity, headers, rate limits, access groups, MCP permissions, and the kill switch are changed by an admin. Ask an admin to change the model or costs if the agent has saved credentials.",
+        "revisionUrlHint": "Re-enter the upstream URL if you want to change it. Otherwise the current destination stays in place.",
         "staleRevision": "This agent has changed since your proposal. Reapply your edits to the current settings.",
         "proposeHintProvider": "Changes you save here go to an admin for review. Identity, rate limits, access groups, MCP permissions, the kill switch, and the connection and cost settings of a {{type}} agent are changed by an admin.",
         "editHint": "Click \"Edit Settings\" to modify agent configuration."
