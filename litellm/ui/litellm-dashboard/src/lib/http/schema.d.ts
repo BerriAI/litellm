@@ -28038,7 +28038,7 @@ export interface components {
              * In
              * @enum {string}
              */
-            in_: "query" | "header" | "cookie";
+            in: "query" | "header" | "cookie";
             /** Name */
             name: string;
             /**

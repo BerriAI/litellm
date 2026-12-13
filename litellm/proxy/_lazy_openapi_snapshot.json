@@ -2480,7 +2480,7 @@
               ],
               "title": "Description"
             },
-            "in_": {
+            "in": {
               "enum": [
                 "query",
                 "header",
@@ -2501,7 +2501,7 @@
           },
           "required": [
             "type",
-            "in_",
+            "in",
             "name"
           ],
           "title": "APIKeySecurityScheme",
