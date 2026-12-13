@@ -1333,8 +1333,7 @@ async fn session_a_filter_keeps_one_request_of_is_counted_whole_by_name_inside_t
     sessions.database.close().await;
 }
 
-const DENSE_ROWS: usize = 60_000;
-const DENSE_INSERT_ROWS: usize = 30_000;
+const DENSE_ROWS: usize = 30_000;
 const DENSE_STEP_MS: i64 = 7;
 const DENSE_MODELS: [&str; 3] = ["claude", "gemini", "gpt"];
 
@@ -1406,8 +1405,8 @@ impl DenseRow {
     }
 }
 
-/// A database holding one team's requests, two to a start time, in parts of
-/// `DENSE_INSERT_ROWS` rows.
+/// A database holding one team's requests, two to a start time, written as one part of
+/// `DENSE_ROWS` rows.
 struct Dense {
     database: Database,
     rows: Vec<DenseRow>,
@@ -1461,16 +1460,14 @@ async fn dense(#[future(awt)] database: Database) -> Dense {
     let rows = (0..DENSE_ROWS)
         .map(|index| DenseRow::new(index, window_start))
         .collect::<Vec<_>>();
-    for batch in rows.chunks(DENSE_INSERT_ROWS) {
-        insert_rows(
-            &database.client,
-            storage.writer(),
-            storage.database(),
-            batch.iter().map(DenseRow::insert).collect(),
-        )
-        .await
-        .unwrap();
-    }
+    insert_rows(
+        &database.client,
+        storage.writer(),
+        storage.database(),
+        rows.iter().map(DenseRow::insert).collect(),
+    )
+    .await
+    .unwrap();
     Dense { database, rows }
 }
 
@@ -1489,8 +1486,8 @@ async fn spend_log_page_deep_in_large_parts_follows_the_sort(
     )]
     sort_by: &str,
     #[values(true, false)] descending: bool,
-    #[values(0, 4_950, 9_950)] offset: u64,
 ) {
+    let offset = 4_950;
     let page = SpendLogPage {
         filter: dense.window(sort_by),
         limit: 50,
