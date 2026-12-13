@@ -17,16 +17,18 @@ vi.unmock("@/app/(dashboard)/hooks/useAuthorized");
 vi.unmock("@/lib/toast");
 let deploymentWarnings: { warnings: { id: string; severity: string; ignore: null }[]; ignore_available: boolean };
 let pathname: string;
+let searchParams: URLSearchParams;
 let plugins: { name: string; display_name: string; url: string }[];
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => searchParams,
   usePathname: () => pathname,
 }));
 
 beforeEach(() => {
   pathname = "/ui/guardrails";
+  searchParams = new URLSearchParams();
   vi.stubGlobal("innerWidth", 390);
   testQueryClient.clear();
   localStorage.clear();
@@ -217,7 +219,25 @@ it("opens a My Connections bookmark in the gateway when the previous workspace w
   );
 
   expect(await screen.findByRole("heading", { name: "My Connections" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Toggle Sidebar" })).toBeVisible();
   expect(screen.getByText("Connected servers")).toBeVisible();
+});
+
+it("hides the dashboard sidebar on /ui/connect/ during an OAuth connect_flow", async () => {
+  pathname = "/ui/connect/";
+  searchParams = new URLSearchParams("connect_flow=flow-123");
+
+  renderWithProviders(
+    <AuthProvider>
+      <Layout>
+        <p>Consent flow surface</p>
+      </Layout>
+    </AuthProvider>,
+  );
+
+  expect(await screen.findByText("Consent flow surface")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Toggle Sidebar" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("heading", { name: "My Connections" })).not.toBeInTheDocument();
 });
 
 describe("deployment health in the dashboard shells", () => {

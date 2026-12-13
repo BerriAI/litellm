@@ -265,6 +265,18 @@ function DashboardShell({ children }: { children: React.ReactNode }) {
   const setSidebarOpen = (open: boolean) => setSidebarOverride({ segment: routeSegment, collapsed: !open });
 
   const isGateway = Boolean(controlPlane) || mode === "ai-gateway" || mode === "customer-portal";
+  const isConnectConsentFlow = routeSegment === "connect" && searchParams.get("connect_flow") !== null;
+
+  if (isConnectConsentFlow) {
+    return (
+      <div className="flex h-screen flex-col overflow-hidden bg-background">
+        <Navbar accessToken={accessToken} isPublicPage={false} />
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto w-full max-w-5xl px-8 py-8">{visibleContent}</div>
+        </div>
+      </div>
+    );
+  }
 
   // Non-gateway (agent control plane) mode keeps the original full-width Navbar,
   // which carries the account menu; the redesigned sidebar + header shell is
