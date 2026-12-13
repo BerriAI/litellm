@@ -139,6 +139,8 @@ from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy modul
     user_api_key_auth_websocket_for_model,
 )
 from litellm.proxy.common_request_processing import (
+    GOOGLE_LATE_SSE_FRAMING,
+    OPENAI_LATE_SSE_FRAMING,
     ProxyBaseLLMRequestProcessing,
     model_deployments_support_stream_options,
     open_sse_before_first_byte,
@@ -784,6 +786,9 @@ async def gemini_proxy_route(
         custom_llm_provider="gemini",
         is_streaming_request=is_streaming_request,
         query_params=merged_params,
+        late_sse_framing=(
+            GOOGLE_LATE_SSE_FRAMING if request.query_params.get("alt") == "sse" else OPENAI_LATE_SSE_FRAMING
+        ),
     )  # dynamically construct pass-through endpoint based on incoming path
     received_value: Final = await endpoint_func(
         request,
@@ -3964,6 +3969,7 @@ async def _relay_vertex_call(
         upstream_request_filter=partial(
             _with_vertex_request_labels, _vertex_label_placement(request.method, updated_url.path)
         ),
+        late_sse_framing=(GOOGLE_LATE_SSE_FRAMING if "streamGenerateContent" in endpoint else OPENAI_LATE_SSE_FRAMING),
     )  # dynamically construct pass-through endpoint based on incoming path
 
     try:

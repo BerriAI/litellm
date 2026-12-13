@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Generic, Literal, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Final, Generic, Literal, ParamSpec, TypeAlias, TypeVar
 
 import jwt
 from fastapi import HTTPException
@@ -715,19 +715,27 @@ class CatalogEntitlements:
             self.user_permission_ids.cancel_pending()
             _catalog_entitlements.reset(token)
 
-    @staticmethod
-    @contextmanager
-    def without_snapshot() -> Generator[None]:
-        token: Final = _catalog_entitlements.set(None)
-        try:
-            yield
-        finally:
-            _catalog_entitlements.reset(token)
-
 
 _catalog_entitlements: Final[ContextVar[CatalogEntitlements | None]] = ContextVar(
     "mcp_catalog_entitlements", default=None
 )
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+# interface-ok: listing-only snapshot, shared by the MCP listing and /mcp/proxy lookup entry points
+def shares_entitlement_reads(function: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+    """Read each entitlement row once for the whole call and share it, so a grant changed mid-call is not
+    seen. Wrap only listings and lookups whose results tools/call authorizes again, never a call path.
+    A failed read is not shared, and reads still pending are cancelled on exit."""
+
+    @functools.wraps(function)
+    async def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:  # kwargs-ok: preserves ParamSpec
+        with CatalogEntitlements().bind():
+            return await function(*args, **kwargs)
+
+    return wrapped
 
 
 class MCPRequestHandler:
@@ -4134,13 +4142,12 @@ class MCPRequestHandler:
 
         # The org NAMES a permission; failing to read it is a KNOWN ceiling with unknown contents and
         # must not collapse into the None that means "no ceiling". Raising denies at every caller shape.
-        with CatalogEntitlements.without_snapshot() if user_api_key_auth.requires_fresh_policy else nullcontext():
-            return await MCPRequestHandler._load_named_object_permission(
-                principal=f"org {user_api_key_auth.org_id!r}",
-                object_permission_id=org_obj.object_permission_id,
-                prisma_client=prisma_client,
-                user_api_key_auth=user_api_key_auth,
-            )
+        return await MCPRequestHandler._load_named_object_permission(
+            principal=f"org {user_api_key_auth.org_id!r}",
+            object_permission_id=org_obj.object_permission_id,
+            prisma_client=prisma_client,
+            user_api_key_auth=user_api_key_auth,
+        )
 
     @staticmethod
     async def _get_allowed_mcp_servers_for_org(
