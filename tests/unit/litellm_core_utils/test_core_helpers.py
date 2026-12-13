@@ -13,6 +13,7 @@ import httpx
 import pytest
 from openai.types.chat import ChatCompletionChunk
 
+from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS
 from litellm.litellm_core_utils.core_helpers import (
     _FINISH_REASON_MAP,
     RESPONSE_COST_HEADER,
@@ -25,6 +26,7 @@ from litellm.litellm_core_utils.core_helpers import (
     dict_from_pairs,
     drop_params_env_flag,
     env_flag,
+    filter_exceptions_from_params,
     filter_internal_params,
     float_of,
     get_litellm_metadata_from_kwargs,
@@ -54,6 +56,7 @@ from litellm.litellm_core_utils.core_helpers import (
     set_item,
     set_provider_response_headers_in_hidden_params,
     spread,
+    str_param,
     subscript,
     sum_of,
     unbind_budget_reservation_from_callbacks,
@@ -91,10 +94,7 @@ def test_claude_subscription_usage_reads_oauth_billing_signals(
         {
             "custom_llm_provider": "anthropic",
             "litellm_params": {"litellm_metadata": {"used_client_oauth_token": True}},
-            "response_headers": {
-                f"{prefix}anthropic-ratelimit-unified-{key}": value
-                for key, value in signals.items()
-            },
+            "response_headers": {f"{prefix}anthropic-ratelimit-unified-{key}": value for key, value in signals.items()},
         }
     )
     assert usage == {
@@ -297,6 +297,28 @@ def test_filter_internal_params_drops_only_the_mcp_handler_keys() -> None:
     )
 
     assert filtered == rest_of_the_call
+
+
+def test_filter_exceptions_from_params_keeps_none_only_when_asked() -> None:
+    tool: Final = {"function": {"name": "file_ticket", "description": None, "parameters": {"enum": ["open", None]}}}
+    params: Final = {
+        "tools": [tool],
+        "metadata": None,
+        "leaked_error": ValueError("must not survive"),
+        "leaked_callback": print,
+        "nested": {"leaked_error": ValueError("must not survive"), "errors": [ValueError("must not survive"), None]},
+    }
+
+    kept: Final = filter_exceptions_from_params(params, keep_none=True)
+    dropped: Final = filter_exceptions_from_params(params)
+
+    assert kept == {"tools": [tool], "metadata": None, "nested": {"errors": [None]}}, (
+        f"keep_none must keep every null while still removing exceptions and callables, got {kept!r}"
+    )
+    assert dropped == {
+        "tools": [{"function": {"name": "file_ticket", "parameters": {"enum": ["open"]}}}],
+        "nested": {"errors": []},
+    }, f"callers that do not ask must keep dropping every null, got {dropped!r}"
 
 
 def test_reconstruct_model_name_prefers_deployment_value():
@@ -1215,3 +1237,108 @@ def test_only_keeps_the_named_keys_in_order_and_leaves_the_source_unchanged() ->
     assert list(result.items()) == [("b", 2), ("d", 4), ("e", 5)]
     assert only(source) == {}
     assert source == {"a": 1, "b": 2, "c": 3, "d": 4}
+
+
+def test_str_param_returns_a_declared_string_field_of_the_params_model() -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    assert str_param(GenericLiteLLMParams(api_base="https://example.test"), "api_base") == "https://example.test"
+
+
+def test_str_param_returns_the_same_admin_secret_reference_object() -> None:
+    from litellm.types.router import GenericLiteLLMParams
+    from litellm.types.utils import AdminApiKeySecretReference
+
+    reference: Final = AdminApiKeySecretReference("oidc/google/aud", frozenset({"https://example.test"}))
+
+    assert str_param(GenericLiteLLMParams(api_key=reference), "api_key") is reference
+
+
+def test_str_param_is_none_for_an_absent_undeclared_key_and_an_unset_field() -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    params: Final = GenericLiteLLMParams()
+
+    assert str_param(params, "not_a_field") is None
+    assert str_param(params, "api_key") is None
+    assert str_param({}, "api_key") is None
+
+
+def test_str_param_reads_an_undeclared_extra_key() -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    params: Final = GenericLiteLLMParams(**{"not_a_declared_field": "extra-value"})
+
+    assert "not_a_declared_field" not in GenericLiteLLMParams.model_fields
+    assert str_param(params, "not_a_declared_field") == "extra-value"
+
+
+@pytest.mark.parametrize("wrong", [123, True, b"sk-bytes", ["sk-list"], {"key": "sk"}])
+def test_str_param_is_none_for_a_value_that_is_not_a_string(wrong: object) -> None:
+    assert str_param({"api_key": wrong}, "api_key") is None
+
+
+def test_str_param_reads_a_plain_dict_receiver() -> None:
+    assert str_param({"api_key": "sk-dict"}, "api_key") == "sk-dict"
+    assert str_param({"api_key": ""}, "api_key") == ""
+
+
+class TestAgentAttributionSurvivesASecondMetadataBucket:
+    _STAMPED: Final = MappingProxyType(
+        {
+            "user_api_key_auth": "auth",
+            "agent_id": "invoice-bot",
+            "actor_agent_id": "invoice-bot",
+            "target_agent_id": None,
+            "billing_agent_id": "invoice-bot",
+            "agent_execution_mode": "delegated",
+            "verified_human_user_id": "maria",
+            "agent_actor_chain": "wlp1agent,0oa1service",
+        }
+    )
+
+    def _resolve(self, metadata: Mapping[str, object], litellm_metadata: Mapping[str, object]) -> Mapping[str, object]:
+        return get_litellm_metadata_from_kwargs(
+            {"litellm_params": {"metadata": dict(metadata), "litellm_metadata": dict(litellm_metadata)}}
+        )
+
+    def test_hook_bucket_gets_every_agent_field_the_proxy_stamped(self) -> None:
+        resolved: Final = self._resolve(self._STAMPED, {"_panw_pre_call_scanned_c1": True})
+
+        assert {key: resolved[key] for key in AGENT_ATTRIBUTION_METADATA_KEYS} == {
+            "agent_id": "invoice-bot",
+            "actor_agent_id": "invoice-bot",
+            "target_agent_id": None,
+            "billing_agent_id": "invoice-bot",
+            "agent_execution_mode": "delegated",
+            "verified_human_user_id": "maria",
+            "agent_actor_chain": "wlp1agent,0oa1service",
+        }
+
+    def test_agent_field_already_in_litellm_metadata_is_kept(self) -> None:
+        resolved: Final = self._resolve(self._STAMPED, {"billing_agent_id": "router-bot", "agent_id": None})
+
+        assert resolved["billing_agent_id"] == "router-bot"
+        assert resolved["agent_id"] is None
+
+    def test_caller_metadata_without_the_proxy_stamp_fills_nothing(self) -> None:
+        caller: Final = {"billing_agent_id": "other-bot", "agent_id": "other-bot", "agent_execution_mode": "x"}
+
+        resolved: Final = self._resolve(caller, {"user_api_key_auth": "auth", "model_group": "gpt"})
+
+        assert resolved == {"user_api_key_auth": "auth", "model_group": "gpt"}
+
+    def test_caller_agent_label_is_not_carried_when_no_agent_was_authenticated(self) -> None:
+        stamped: Final = {**self._STAMPED, "agent_id": "other-bot", "billing_agent_id": None, "actor_agent_id": None}
+
+        resolved: Final = self._resolve(stamped, {"_panw_pre_call_scanned_c6": True})
+
+        assert "agent_id" not in resolved
+        assert resolved.get("billing_agent_id") is None
+
+    def test_absent_actor_chain_stays_absent(self) -> None:
+        stamped: Final = {key: value for key, value in self._STAMPED.items() if key != "agent_actor_chain"}
+
+        resolved: Final = self._resolve(stamped, {"_panw_pre_call_scanned_c2": True})
+
+        assert "agent_actor_chain" not in resolved

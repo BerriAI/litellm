@@ -6,6 +6,7 @@ import { Copy } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { DataTableSortHeader } from "@/components/shared/DataTable";
+import { useRequestLogTimeZone } from "./RequestLogTimeZone";
 import { CellTooltip, DateCell, IdCell, MoneyCell, StatusBadge } from "@/components/shared/table_cells";
 import { Badge } from "@/components/ui/badge";
 import i18n from "@/i18n/i18n";
@@ -18,6 +19,11 @@ import { customerLogIdentity } from "../customerIdentity";
 import { AGENT_CALL_TYPES, MCP_CALL_TYPES } from "../constants";
 import { readMetaString } from "../detail/utils";
 import { AgentBadge, AgentIcon, BatchBadge, LlmBadge, McpBadge, SparkleIcon, WrenchIcon } from "./TypeBadges";
+
+function RequestTimeCell({ value }: { value: string }) {
+  const timeZone = useRequestLogTimeZone();
+  return <DateCell value={value} timeZone={timeZone} />;
+}
 
 export interface RequestLogsTableColumnsDeps {
   onKeyHashClick: (keyHash: string) => void;
@@ -85,7 +91,7 @@ export const getRequestLogsTableColumns = (
     ),
     size: 200,
     enableSorting: true,
-    cell: ({ row }) => <DateCell value={row.original.startTime} />,
+    cell: ({ row }) => <RequestTimeCell value={row.original.startTime} />,
   },
   {
     id: "type",

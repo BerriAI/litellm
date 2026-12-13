@@ -74,7 +74,7 @@ impl HttpClientPool {
     }
 
     /// A client nobody else holds, for a caller that drives it on a runtime of its own and drops both together
-    pub fn unpooled(
+    pub fn build_unpooled(
         &self,
         config: &HttpClientConfig,
         variant: ClientVariant,

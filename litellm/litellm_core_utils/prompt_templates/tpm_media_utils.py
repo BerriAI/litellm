@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from itertools import chain
 from typing import Final, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +214,20 @@ def is_plain_embedding_text(value: object) -> bool:
     return isinstance(value, str) and not value.startswith("data:")
 
 
+_EMBEDDING_MEDIA_KINDS: Final = frozenset(("image", "video", "audio"))
+
+
+def _is_media_instance(value: object) -> bool:
+    part: Final = as_str_mapping(value)
+    return part is not None and "type" not in part and not _EMBEDDING_MEDIA_KINDS.isdisjoint(part)
+
+
+def embedding_input_holds_media_read_as_text(value: object, input_type: str | None) -> bool:
+    items: Final = cast(Sequence[object], value) if _is_json_array(value) else (value,)  # cast-ok: JSON arrays
+    reads_strings_as_media: Final = input_type in _EMBEDDING_MEDIA_KINDS
+    return any(_is_media_instance(item) or (reads_strings_as_media and is_plain_embedding_text(item)) for item in items)
+
+
 def _is_json_array(value: object) -> bool:
     return isinstance(value, (list, tuple))
 
@@ -261,3 +275,10 @@ def image_part_url(part: Mapping[str, object]) -> str | None:
         source: Final = as_str_mapping(part.get("source"))
         return anthropic_image_source_to_openai_url(source) if source is not None else None
     return None
+
+
+def instruction_text(instructions: object) -> str:
+    if isinstance(instructions, str):
+        return instructions
+    texts: Final = (as_str_mapping(block) for block in as_object_list(instructions) or ())
+    return "".join(text for block in texts if block is not None and isinstance(text := block.get("text"), str))

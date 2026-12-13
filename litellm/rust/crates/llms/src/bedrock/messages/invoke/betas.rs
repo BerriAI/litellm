@@ -536,6 +536,42 @@ mod tests {
     }
 
     #[rstest]
+    #[case::with_tool_changes_beta(
+        "mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15"
+    )]
+    #[case::inline_tools_beta_alone("inline-tools-2026-09-15")]
+    fn inline_tool_definitions_reach_bedrock_with_the_inline_tools_beta(#[case] header: &str) {
+        let tool_definition = json!({
+            "type": "tool_addition",
+            "tool": {
+                "type": "tool_definition",
+                "definition": {"name": "lookup", "input_schema": {"type": "object"}}
+            }
+        });
+        let (body, _) = sent(
+            json!({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]},
+                {"role": "system", "content": [tool_definition.clone()]},
+                {"role": "user", "content": [{"type": "text", "text": "Use lookup"}]},
+            ]}),
+            MessagesModelCapabilities {
+                supports_mid_conversation_system: true,
+                ..MessagesModelCapabilities::default()
+            },
+            Some(header),
+            true,
+        );
+        assert!(
+            body["anthropic_beta"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("inline-tools-2026-09-15"))
+        );
+        assert_eq!(body["messages"][2]["content"][0], tool_definition);
+    }
+
+    #[rstest]
     #[case::client_sends_beta("dangerous-tool-use-2026-09-03,interleaved-thinking-2025-05-14")]
     #[case::client_omits_beta("interleaved-thinking-2025-05-14")]
     fn safeguards_carry_the_dangerous_tool_use_beta(#[case] header: &str) {
@@ -686,8 +722,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mid_conversation_output_config_keeps_its_auto_added_beta() {
+    #[rstest]
+    #[case::model_with_per_turn_effort(true, json!({"effort": "high"}))]
+    #[case::model_without_per_turn_effort(false, Value::Null)]
+    fn mid_conversation_output_config_is_sent_only_to_a_model_with_per_turn_effort(
+        #[case] supports_per_turn_effort: bool,
+        #[case] sent_output_config: Value,
+    ) {
         let (body, _) = sent(
             json!({"messages": [
                 {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
@@ -697,6 +738,10 @@ mod tests {
             ]}),
             MessagesModelCapabilities {
                 supports_mid_conversation_system: true,
+                bedrock: BedrockCapabilities {
+                    supports_per_turn_effort,
+                    ..BedrockCapabilities::default()
+                },
                 ..MessagesModelCapabilities::default()
             },
             None,
@@ -707,8 +752,11 @@ mod tests {
             json!(["mid-conversation-output-config-2026-07-01"])
         );
         assert_eq!(
-            body["messages"][2]["output_config"],
-            json!({"effort": "high"})
+            (
+                &body["messages"][2]["output_config"],
+                &body["messages"][2]["content"]
+            ),
+            (&sent_output_config, &json!("Answer briefly"))
         );
     }
 

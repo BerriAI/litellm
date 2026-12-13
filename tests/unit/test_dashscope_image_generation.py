@@ -14,7 +14,8 @@ import respx
 from pydantic import ValidationError
 
 import litellm
-from litellm.cost_calculator import default_image_cost_calculator
+from litellm.cost.shared.image_pricing import default_image_cost_calculator
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.dashscope.common_utils import (
     DASHSCOPE_DEFAULT_ORIGIN,
@@ -24,7 +25,6 @@ from litellm.llms.dashscope.image_generation.transformation import (
     DEFAULT_API_BASE,
     DashScopeImageGenerationConfig,
 )
-from litellm.litellm_core_utils.llm_cost_calc.utils import CostCalculatorUtils
 from litellm.types.utils import ImageResponse, ModelInfo
 from litellm.utils import get_llm_provider
 

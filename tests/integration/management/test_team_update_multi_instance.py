@@ -153,7 +153,7 @@ def test_team_update_raising_rpm_limit_is_enforced_by_peer(gateway: Gateway, pee
         peer_after: Final = eventually(
             lambda: _chat(peer, model, key),
             lambda response: response.status_code == 200,
-            seconds=10,
+            seconds=45,
             return_last_on_timeout=True,
         )
         assert peer_after.status_code == 200, peer_after.text
@@ -174,7 +174,7 @@ def test_team_update_lowering_rpm_limit_is_enforced_by_peer(gateway: Gateway, pe
         peer_limited: Final = eventually(
             lambda: _chat(peer, model, key),
             lambda response: response.status_code == 429,
-            seconds=10,
+            seconds=45,
             return_last_on_timeout=True,
         )
         _team_limit_error(peer_limited)

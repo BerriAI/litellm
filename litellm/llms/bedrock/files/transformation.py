@@ -60,6 +60,7 @@ from litellm.llms.base_llm.files.transformation import (
     BaseFilesConfig,
     LiteLLMLoggingObj,
 )
+from litellm.llms.bedrock.common_utils import bedrock_service_tier_name
 from litellm.llms.bedrock.web_identity_session_policy import BEDROCK_FILES_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -439,8 +440,6 @@ def _check_batch_record_service_tier(
 
 
 def _openai_format_batch_record_service_tier(value: object, model: str, drop_params: bool) -> Mapping[str, str]:
-    from litellm.llms.bedrock.chat.converse_transformation import bedrock_service_tier_name
-
     tier: Final = bedrock_service_tier_name(value) if isinstance(value, str) else None
     if tier in _OPENAI_FORMAT_INVOKE_SERVICE_TIERS:
         return MappingProxyType({"service_tier": tier})
@@ -1386,7 +1385,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         create_file_data: CreateFileRequest,
         optional_params: dict[str, object],
         litellm_params: dict[str, object],
-    ) -> bytes | str | dict:
+    ) -> bytes | str | dict[str, object]:
         """
         Transform file request and return a pre-signed request for S3.
         This keeps the HTTP handler clean by doing all the signing here.
@@ -1473,7 +1472,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         api_base: str,
         optional_params: dict[str, object],
         s3_encryption_key_id: str | None = None,
-    ) -> tuple[dict, str]:
+    ) -> tuple[dict[str, object], str]:
         """
         Sign S3 PUT request using the same proven logic as S3Logger.
         Reuses the exact pattern from litellm/integrations/s3_v2.py

@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 else:
     LiteLLMLoggingObj = Any
 
+_SD3_ENDPOINT: Final = "/v2beta/stable-image/generate/sd3"
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -120,7 +121,7 @@ class StabilityImageGenerationConfig(BaseImageGenerationConfig):
                 return endpoint
 
         # Default to SD3 endpoint
-        return "/v2beta/stable-image/generate/sd3"
+        return _SD3_ENDPOINT
 
     def get_complete_url(
         self,
@@ -148,7 +149,7 @@ class StabilityImageGenerationConfig(BaseImageGenerationConfig):
         litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Validate environment and set up headers for Stability AI.
         """
@@ -167,7 +168,7 @@ class StabilityImageGenerationConfig(BaseImageGenerationConfig):
         self,
         model: str,
         prompt: str,
-        optional_params: dict,
+        optional_params: dict[str, object],
         litellm_params: Mapping[str, object],
         headers: Mapping[str, object],
     ) -> dict[str, object]:
@@ -178,10 +179,12 @@ class StabilityImageGenerationConfig(BaseImageGenerationConfig):
         will handle the conversion from dict to form data.
         """
         # Build Stability request
-        stability_request: Final[StabilityImageGenerationRequest] = {
-            "prompt": prompt,
-            "output_format": "png",  # Default to PNG
-        }
+        model_name: Final = model.lower().removeprefix("stability/")
+        stability_request: Final[StabilityImageGenerationRequest] = (
+            {"prompt": prompt, "output_format": "png", "model": model_name}
+            if model_name != "sd3" and STABILITY_GENERATION_MODELS.get(model_name) == _SD3_ENDPOINT
+            else {"prompt": prompt, "output_format": "png"}
+        )
 
         # Add optional params (already mapped in map_openai_params)
         for key, value in optional_params.items():

@@ -28,6 +28,20 @@ def get_mistral_api_base(api_base: str | None) -> str:
     return resolved.removesuffix("/v1")
 
 
+def mistral_upstream_accepts_metadata(url: str) -> bool:
+    """Whether ``url`` is Mistral's chat completions API, which takes a client ``metadata`` object."""
+    upstream: Final = httpx.URL(url)
+    if not upstream.path.removesuffix("/").endswith("/v1/chat/completions"):
+        return False
+    if upstream.host == "api.mistral.ai":
+        return True
+    try:
+        configured: Final = httpx.URL(get_mistral_api_base(None))
+    except httpx.InvalidURL:
+        return False
+    return (upstream.host, upstream.port) == (configured.host, configured.port)
+
+
 def get_mistral_chat_credentials(api_base: str | None, api_key: str | None) -> tuple[str, str | None]:
     resolved_base: Final = api_base or get_secret_str("MISTRAL_AZURE_API_BASE") or f"{MISTRAL_API_BASE}/v1"
     resolved_key: Final = api_key or get_secret_str("MISTRAL_AZURE_API_KEY") or get_secret_str(MISTRAL_API_KEY_ENV_VAR)

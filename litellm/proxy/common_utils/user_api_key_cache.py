@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Final, TypeAlias, TypeVar, overload
 from weakref import WeakValueDictionary
 
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import Protocol
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import DEFAULT_MAX_SIZE_IN_MEMORY
@@ -16,13 +18,30 @@ from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec, CacheVal
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject
 from litellm.redis.stores.auth_cache.handle import TeamRoster
 from litellm.redis.stores.connection import connect
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 T = TypeVar("T", bound=BaseModel)
 
 from litellm.constants import AUTH_OBJECTS_TARGET as AUTH_OBJECTS_TARGET  # noqa: E402, PLC0414  # public re-export
 
 _CACHED_VALUE: Final = TypeAdapter(object)
+
+
+# interface-ok: in a request's context, sees what set_cache and async_set_cache/leased wrote, vets get_cache reads
+class CacheAudit(Protocol):
+    def wrote(self, wire_key: str, payload: object) -> None: ...
+
+    def serves(self, wire_key: str, payload: object) -> bool: ...
+
+
+cache_audit: Final[ContextVar[CacheAudit | None]] = ContextVar("auth_cache_audit", default=None)
+
+
+def _observe_write(wire_key: str, payload: object) -> None:
+    audit: Final = cache_audit.get()
+    if audit is not None:
+        audit.wrote(wire_key, payload)
+
 
 AuthCacheFactory: TypeAlias = Callable[[AuthCacheSettings], AuthCacheStore]
 
@@ -115,7 +134,7 @@ class UserApiKeyCache:
     ) -> object:
         try:
             return await self._store.team_fields(key, fields, user_id)
-        except NativeRedisStoreError as e:
+        except RedisStoreError as e:
             verbose_proxy_logger.error("UserApiKeyCache.get_team_fields failed for key=%r: %s", key.key, e)
             return None
 
@@ -129,7 +148,7 @@ class UserApiKeyCache:
     async def get_team_snapshot(self, key: AuthObject) -> tuple[LiteLLM_TeamTableCachedObj, TeamRoster | None] | None:
         try:
             snapshot: Final = await self._store.team_snapshot(key)
-        except NativeRedisStoreError as e:
+        except RedisStoreError as e:
             verbose_proxy_logger.error("UserApiKeyCache.get_team_snapshot failed for key=%r: %s", key.key, e)
             return None
         if snapshot is None:
@@ -138,8 +157,8 @@ class UserApiKeyCache:
         decoded: Final = _validated(cached, key, LiteLLM_TeamTableCachedObj, "get_team_snapshot")
         return (decoded, roster) if isinstance(decoded, LiteLLM_TeamTableCachedObj) else None
 
-    def add_local_team_spend(self, key: AuthObject, delta: float) -> None:
-        _ = self._store.add_local_team_spend(key, delta)
+    def add_local_spend(self, key: AuthObject, delta: float) -> None:
+        _ = self._store.add_local_spend(key, delta)
 
     def get_local_by_key(self, key: str) -> object:
         """This worker's memory copy under a wire key, for a hook that names no object."""
@@ -173,13 +192,17 @@ class UserApiKeyCache:
             self._void_leases((wire_key,))
             return False
         self._store.set_local(lease.key, payload, ttl)
+        _observe_write(wire_key, payload)
         return True
 
     def _decoded(self, cached: object, key: AuthObject, model_type: type[BaseModel] | None, method: str) -> object:
         """Without Redis, a read of a payload equal to the one a previous read validated returns a shallow copy of
         that model instead of validating again, so a caller that sets a field cannot change what the next reader
         gets. With Redis every read validates, since another worker may have written the entry."""
-        if model_type is None or cached is None:
+        audit: Final = cache_audit.get()
+        if cached is None or (audit is not None and not audit.serves(key.key, cached)):
+            return None
+        if model_type is None:
             return cached
         if self._store.has_redis:
             return _validated(cached, key, model_type, method)
@@ -213,14 +236,14 @@ class UserApiKeyCache:
     def get_cache(self, key: AuthObject, *, local_only: bool = False, model_type: type[T]) -> T | None: ...
 
     @overload
-    def get_cache(self, key: AuthObject, *, local_only: bool = False, model_type: None = None) -> Any: ...
+    def get_cache(self, key: AuthObject, *, local_only: bool = False, model_type: None = None) -> object: ...
 
     def get_cache(
         self, key: AuthObject, *, local_only: bool = False, model_type: type[BaseModel] | None = None
     ) -> object:
         try:
             cached: Final = self._store.get_local(key) if local_only else self._store.get_sync(key)
-        except NativeRedisStoreError as e:
+        except RedisStoreError as e:
             verbose_proxy_logger.error("UserApiKeyCache.get_cache failed for key=%r: %s", key.key, e)
             return None
         return self._decoded(_CACHED_VALUE.validate_python(cached), key, model_type, "get_cache")
@@ -237,7 +260,7 @@ class UserApiKeyCache:
         store: Final = self._store
         try:
             cached: Final = store.get_local(key) if local_only or not store.has_redis else await store.get(key)
-        except NativeRedisStoreError as e:
+        except RedisStoreError as e:
             verbose_proxy_logger.error("UserApiKeyCache.async_get_cache failed for key=%r: %s", key.key, e)
             return None
         return self._decoded(_CACHED_VALUE.validate_python(cached), key, model_type, "async_get_cache")
@@ -259,6 +282,8 @@ class UserApiKeyCache:
                 self._store.set_sync(key, payload, ttl)
         except Exception as e:  # noqa: BLE001  # DualCache.set_cache swallows a failed write
             verbose_proxy_logger.error("UserApiKeyCache.set_cache failed for key=%r: %s", key.key, e)
+        else:
+            _observe_write(key.key, payload)
 
     async def async_set_cache(
         self,
@@ -279,6 +304,8 @@ class UserApiKeyCache:
                 await self._store.set(key, payload, ttl)
         except Exception as e:  # noqa: BLE001  # DualCache.async_set_cache swallows a failed write
             verbose_proxy_logger.error("UserApiKeyCache.async_set_cache failed for key=%r: %s", key.key, e)
+        else:
+            _observe_write(key.key, payload)
 
     async def async_set_cache_pipeline(
         self, cache_list: Sequence[tuple[AuthObject, CacheValue]], *, ttl: float | None = None

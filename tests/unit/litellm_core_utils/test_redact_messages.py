@@ -11,8 +11,9 @@ import importlib
 import json
 import os
 import threading
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from datetime import datetime
+from itertools import chain
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Optional, Union
 from unittest.mock import patch
@@ -21,7 +22,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
-from pydantic import JsonValue, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter
 
 import litellm
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
@@ -41,6 +42,15 @@ from litellm.litellm_core_utils.redact_messages import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy.spend_tracking.compression_savings import extract_compression_saved_tokens
 from litellm.responses.main import mock_responses_api_response
+from litellm.types.decisions import (
+    ChoiceAnswer,
+    DecisionsResponse,
+    DecisionsUsage,
+    OpenAIChoiceAnswer,
+    OpenAIDecisionResponse,
+    OpenAIDecisionUsage,
+)
+from litellm.types.extraction import ExtractionAnswer, ExtractionResponse, ExtractionUsage
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.router import BaselineRouteStamp
 from litellm.types.utils import (
@@ -62,6 +72,7 @@ def _provider_fields() -> dict[str, object]:
         "reasoning_content": SECRET,
         "reasoning": SECRET,
         "reasoning_text": SECRET,
+        "json_mode_preamble_text": SECRET,
         "reasoning_details": [{"type": "reasoning.text", "text": SECRET, "index": 0, "format": "unknown"}],
         "thinking_blocks": [{"type": "thinking", "thinking": SECRET}],
         "reasoningContentBlocks": [{"reasoningText": {"text": SECRET}}],
@@ -140,7 +151,9 @@ def _reasoning_items() -> list[dict[str, object]]:
 
 def _message_response() -> ModelResponse:
     return ModelResponse(
-        choices=[{"index": 0, "message": {"role": "assistant", "content": "answer", "reasoning_items": _reasoning_items()}}]
+        choices=[
+            {"index": 0, "message": {"role": "assistant", "content": "answer", "reasoning_items": _reasoning_items()}}
+        ]
     )
 
 
@@ -172,7 +185,12 @@ def test_redaction_hides_reasoning_item_summaries(details: dict[str, object], re
 
 
 def test_an_opted_out_callback_gets_a_text_completion_with_its_answer_redacted() -> None:
-    logprobs: Final = {"tokens": [SECRET], "token_logprobs": [-0.1], "text_offset": [0], "top_logprobs": [{SECRET: -0.1}]}
+    logprobs: Final = {
+        "tokens": [SECRET],
+        "token_logprobs": [-0.1],
+        "text_offset": [0],
+        "top_logprobs": [{SECRET: -0.1}],
+    }
     response: Final = TextCompletionResponse(
         choices=[{"index": 0, "text": SECRET, "logprobs": logprobs, "finish_reason": "stop"}]
     )
@@ -183,6 +201,104 @@ def test_an_opted_out_callback_gets_a_text_completion_with_its_answer_redacted()
     assert redacted.choices[0].text == "redacted-by-litellm"
     assert SECRET not in redacted.model_dump_json()
     assert response.choices[0].text == SECRET, "the caller's own response is not redacted"
+
+
+def _as_plain_data(value: object) -> object:
+    if isinstance(value, BaseModel):
+        return value.model_dump()
+    if isinstance(value, dict):
+        return {key: _as_plain_data(item) for key, item in value.items()}
+    return [_as_plain_data(item) for item in value] if isinstance(value, list) else value
+
+
+def _nested_values(value: object) -> list[object]:
+    children: Final = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return [value, *chain.from_iterable(map(_nested_values, children))]
+
+
+def _logprob_tokens() -> list[dict[str, object]]:
+    token: Final[dict[str, object]] = {"token": SECRET, "bytes": list(SECRET.encode()), "logprob": -0.1}
+    return [{**token, "top_logprobs": [token]}]
+
+
+def _chat_choice_with_logprobs(body: str) -> dict[str, object]:
+    return {
+        "index": 0,
+        body: {"role": "assistant", "content": SECRET},
+        "logprobs": {"content": _logprob_tokens(), "refusal": None},
+    }
+
+
+@pytest.mark.parametrize("shape", ["object", "dict", "standard", "stream_chunk", "opted_out_callback"])
+def test_redaction_drops_the_answer_tokens_in_chat_logprobs_from_the_logged_response_only(shape: str) -> None:
+    response: Final = ModelResponse(choices=[_chat_choice_with_logprobs("message")])
+    chunk: Final = ModelResponseStream(choices=[_chat_choice_with_logprobs("delta")])
+    details: Final[dict[str, object]] = (
+        {"stream": True, "complete_streaming_response": chunk}
+        if shape == "stream_chunk"
+        else {"standard_logging_object": {"response": response.model_dump()}}
+        if shape == "standard"
+        else {}
+    )
+
+    redacted: Final = (
+        redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+        if shape == "opted_out_callback"
+        else perform_redaction(details, response.model_dump() if shape == "dict" else response)
+    )
+
+    logged: Final = _as_plain_data([redacted, details])
+    assert SECRET not in json.dumps(logged), logged
+    assert list(SECRET.encode()) not in _nested_values(logged), logged
+    assert response.choices[0].logprobs.content[0].token == SECRET, "the caller's own response keeps its logprobs"
+
+
+@pytest.mark.parametrize("shape", ["object", "dict", "standard", "stream"])
+def test_redaction_drops_the_answer_tokens_in_responses_api_logprobs_from_the_logged_response_only(shape: str) -> None:
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="gpt-5.6",
+        object="response",
+        status="completed",
+        output=[
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": SECRET, "annotations": [], "logprobs": _logprob_tokens()}],
+            }
+        ],
+    )
+    details: Final[dict[str, object]] = (
+        {"stream": True, "complete_streaming_response": copy.deepcopy(response)} if shape == "stream" else {}
+    )
+
+    redacted: Final = (
+        redacted_standard_logging_payload({"response": response.model_dump()})
+        if shape == "standard"
+        else perform_redaction(details, response.model_dump() if shape == "dict" else response)
+    )
+
+    logged: Final = _as_plain_data([redacted, details])
+    assert SECRET not in json.dumps(logged), logged
+    assert list(SECRET.encode()) not in _nested_values(logged), logged
+    assert REDACTED_BY_LITELLM in json.dumps(logged), logged
+    assert response.output[0].content[0].logprobs[0].token == SECRET, "the caller's own response keeps its logprobs"
+
+
+def test_an_opted_out_callback_gets_neither_the_prompt_nor_the_answer_of_a_stream_chunk() -> None:
+    prompt_fields: Final = {"prompt_token_ids": [151644, 872], "prompt_text": f"<|im_start|>user\n{SECRET}"}
+    chunk: Final = ModelResponseStream(
+        choices=[litellm.utils.StreamingChoices(delta=litellm.utils.Delta(content=SECRET))], **prompt_fields
+    )
+
+    redacted: Final = redacted_response_obj_for_custom_logger(chunk, CustomLogger(message_logging=False))
+
+    assert SECRET not in str(redacted)
+    assert "151644" not in str(redacted)
+    assert chunk.model_dump(include=set(prompt_fields)) == prompt_fields, "the caller's own chunk is not redacted"
 
 
 @pytest.mark.parametrize("shape", ["object", "dict_message", "dict_delta"])
@@ -907,6 +1023,59 @@ class TestPerformRedaction:
         assert [choice["token_ids"] for choice in logged_choices] == [None, None]
         assert logged_choices[0]["message"]["provider_specific_fields"]["token_ids"] is None
         assert details["complete_streaming_response"].choices[0].get("token_ids") is None
+
+    def test_drops_the_vllm_prompt_fields_that_carry_the_prompt(self):
+        prompt_fields = {
+            "prompt_token_ids": [151644, 872],
+            "prompt_text": "<|im_start|>user\nsecret",
+            "prompt_logprobs": [None, {"872": {"logprob": -1.5, "rank": 1, "decoded_token": "secret"}}],
+        }
+
+        def response():
+            return litellm.ModelResponse(
+                choices=[litellm.Choices(message=litellm.Message(content="ok", role="assistant"))], **prompt_fields
+            )
+
+        details = {
+            "stream": True,
+            "complete_streaming_response": response(),
+            "standard_logging_object": {"response": {"choices": [{"message": {"content": "ok"}}], **prompt_fields}},
+        }
+
+        redacted = perform_redaction(details, response())
+
+        assert details["complete_streaming_response"].model_dump(include=set(prompt_fields)) == dict.fromkeys(
+            prompt_fields
+        )
+        assert redacted.model_dump(include=set(prompt_fields)) == dict.fromkeys(prompt_fields)
+        assert prompt_fields.keys().isdisjoint(details["standard_logging_object"]["response"])
+
+    def test_drops_the_vllm_prompt_fields_a_text_completion_carries_on_each_choice(self):
+        prompt_fields = {
+            "prompt_token_ids": [45764, 59249],
+            "prompt_logprobs": [None, {"59249": {"logprob": -1.5, "rank": 1, "decoded_token": SECRET}}],
+        }
+
+        def response():
+            return litellm.TextCompletionResponse(
+                choices=[litellm.utils.TextChoices(index=0, text="ok", finish_reason="stop", **prompt_fields)]
+            )
+
+        details = {
+            "stream": True,
+            "complete_streaming_response": response(),
+            "standard_logging_object": {"response": {"choices": [{"index": 0, "text": "ok", **prompt_fields}]}},
+        }
+        client_response = response()
+
+        redacted = perform_redaction(details, client_response)
+
+        assert redacted.choices[0].model_dump(include=set(prompt_fields)) == dict.fromkeys(prompt_fields)
+        assert details["complete_streaming_response"].choices[0].model_dump(
+            include=set(prompt_fields)
+        ) == dict.fromkeys(prompt_fields)
+        assert prompt_fields.keys().isdisjoint(details["standard_logging_object"]["response"]["choices"][0])
+        assert client_response.choices[0].model_dump(include=set(prompt_fields)) == prompt_fields
 
     def test_redacts_text_completion_stream_text_and_the_token_ids_that_decode_to_it(self):
         details = {
@@ -2624,7 +2793,9 @@ def _token_ids_answer(content: str) -> dict[str, object]:
 def test_token_data_checked_fields_checks_each_patch_on_a_plain_mapping(
     patched_answer: str, served_token_ids: object
 ) -> None:
-    fields = TokenDataCheckedFields(MappingProxyType({Field.response: _token_ids_answer("The capital of France is Paris.")}))
+    fields = TokenDataCheckedFields(
+        MappingProxyType({Field.response: _token_ids_answer("The capital of France is Paris.")})
+    )
 
     patched = fields.apply(Patch().set(Field.response, _token_ids_answer(patched_answer)))
 
@@ -2633,3 +2804,125 @@ def test_token_data_checked_fields_checks_each_patch_on_a_plain_mapping(
     assert choice["token_ids"] == served_token_ids
     assert dict(patched) == {Field.response: patched[Field.response]}
     assert len(patched) == 1
+
+
+def _decisions_response() -> DecisionsResponse:
+    return DecisionsResponse(
+        model="decision-model",
+        answers={"intent": ChoiceAnswer(type="choice", choice=SECRET, probabilities={SECRET: 1.0})},
+        usage=DecisionsUsage(input_tokens=11, output_tokens=2),
+        citations=[{"excerpt": SECRET}],
+    )
+
+
+def _openai_decision_response() -> OpenAIDecisionResponse:
+    return OpenAIDecisionResponse(
+        model="decision-model",
+        answers=(OpenAIChoiceAnswer(name="intent", choice=SECRET, probabilities=()),),
+        usage=OpenAIDecisionUsage(input_tokens=11, output_tokens=2, total_tokens=13),
+        citations=[{"excerpt": SECRET}],
+    )
+
+
+def _extraction_response() -> ExtractionResponse:
+    return ExtractionResponse(
+        model="extraction-model",
+        answers={"customer": ExtractionAnswer(type="text", value=SECRET, span=(0, len(SECRET)))},
+        truncated=False,
+        state_text=SECRET,
+        usage=ExtractionUsage(input_tokens=11, output_tokens=2),
+        citations=[{"excerpt": SECRET}],
+    )
+
+
+ANSWER_RESPONSES: Final = MappingProxyType(
+    {
+        "decisions": _decisions_response,
+        "openai_decision": _openai_decision_response,
+        "extraction": _extraction_response,
+    }
+)
+
+
+@pytest.mark.parametrize("make_response", ANSWER_RESPONSES.values(), ids=tuple(ANSWER_RESPONSES))
+@pytest.mark.parametrize("via_custom_logger", [False, True], ids=["perform_redaction", "custom_logger"])
+def test_answer_responses_keep_their_type_and_usage_but_drop_answer_content(
+    make_response: Callable[[], DecisionsResponse | OpenAIDecisionResponse | ExtractionResponse],
+    via_custom_logger: bool,
+) -> None:
+    response: Final = make_response()
+    response.set_hidden_params({"response_cost": 0.25})
+    redacted: Final = (
+        redacted_response_obj_for_custom_logger(response, CustomLogger(message_logging=False))
+        if via_custom_logger
+        else perform_redaction({}, response)
+    )
+
+    assert type(redacted) is type(response)
+    assert SECRET not in redacted.model_dump_json()
+    assert redacted.usage == response.usage
+    assert redacted.model == response.model
+    assert redacted.hidden_params["response_cost"] == 0.25
+    assert SECRET in response.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["perform_redaction", "perform_redaction_opted_out_hook", "custom_logger"],
+)
+def test_retried_request_body_is_redacted_when_message_logging_is_off(mode: str) -> None:
+    recovered: Final[list[dict[str, object]]] = [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": f"provider echoed {SECRET}",
+        }
+    ]
+    details: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": SECRET}],
+        "retried_request_body": {
+            "model": "claude-sonnet-5-5",
+            "messages": [{"role": "user", "content": SECRET}],
+        },
+        "recovered_provider_errors": recovered,
+        "standard_logging_object": {
+            "messages": [{"role": "user", "content": SECRET}],
+            "recovered_provider_errors": recovered,
+        },
+    }
+    expected_recovered: Final[list[dict[str, object]]] = [
+        {
+            "attempt": 1,
+            "status_code": 400,
+            "trigger": "thinking_strip",
+            "error_type": "invalid_request_error",
+            "error_message": REDACTED_BY_LITELLM,
+        }
+    ]
+    if mode == "custom_logger":
+        redacted: Final = redacted_model_call_details_for_custom_logger(details, CustomLogger(message_logging=False))
+        assert redacted["retried_request_body"] == REDACTED_BY_LITELLM
+        assert SECRET not in str(redacted["retried_request_body"])
+        assert SECRET in str(details["retried_request_body"])
+        assert redacted["recovered_provider_errors"] == expected_recovered
+        slo: Final = redacted["standard_logging_object"]
+        assert isinstance(slo, Mapping)
+        assert slo["recovered_provider_errors"] == expected_recovered
+        assert SECRET in str(details["recovered_provider_errors"])
+    elif mode == "perform_redaction_opted_out_hook":
+        perform_redaction(details, None, redact_streaming_responses=False)
+        assert SECRET in str(details["retried_request_body"])
+        assert details["recovered_provider_errors"] == recovered
+        slo_shared: Final = details["standard_logging_object"]
+        assert isinstance(slo_shared, Mapping)
+        assert slo_shared["recovered_provider_errors"] == recovered
+    else:
+        perform_redaction(details, None, redact_streaming_responses=True)
+        assert details["retried_request_body"] == REDACTED_BY_LITELLM
+        assert SECRET not in str(details["retried_request_body"])
+        assert details["recovered_provider_errors"] == expected_recovered
+        slo_in_place: Final = details["standard_logging_object"]
+        assert isinstance(slo_in_place, Mapping)
+        assert slo_in_place["recovered_provider_errors"] == expected_recovered

@@ -82,17 +82,20 @@ describe("usage view and tab", () => {
     expect(usageViewFromParams(load(query))).toBe("user-agent-activity");
   });
 
-  it.each(["users", "errors"] as const)("round-trips the %s tab", (tab) => {
+  it.each(["users", "errors", "reconciliation"] as const)("round-trips the %s tab", (tab) => {
     const query = applyPatch("", usageTabPatch(tab));
 
     expect(query).toBe(`?tab=${tab}`);
     expect(usageTabFromParams(load(query))).toBe(tab);
   });
 
-  it("falls back from the admin-only Errors tab for an internal user", () => {
-    expect(usageTabFromParams(load("?tab=errors"), false)).toBe("cost");
-    expect(clean("?tab=errors", internalUserAccess)).toEqual({ query: "", deniedAccess: false });
-  });
+  it.each(["errors", "reconciliation"] as const)(
+    "falls back from the admin-only %s tab for an internal user",
+    (tab) => {
+      expect(usageTabFromParams(load(`?tab=${tab}`), false)).toBe("cost");
+      expect(clean(`?tab=${tab}`, internalUserAccess)).toEqual({ query: "", deniedAccess: false });
+    },
+  );
 
   it("keeps the default tab out of the URL", () => {
     expect(applyPatch("?tab=models", usageTabPatch("cost"))).toBe("");

@@ -2,13 +2,14 @@ import glob
 import os
 import random
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol
@@ -938,12 +939,19 @@ class ProxyExtrasDBManager:
         schema: Final = ProxyExtrasDBManager._prisma_schema_param(prisma_url) or "public"
         cleaned_url: Final = ProxyExtrasDBManager._strip_prisma_query_params(os.getenv("DIRECT_URL") or prisma_url)
         try:
-            with psycopg.connect(cleaned_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as conn:
-                conn.execute("SET statement_timeout = 0")
-                conn.execute(sql.SQL("SET lock_timeout = {}").format(sql.Literal(lock_timeout)))
-                found: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
+            with (
+                psycopg.connect(cleaned_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as conn,
+                ExitStack() as stack,
+            ):
+                with conn.transaction():
+                    conn.execute("SET LOCAL statement_timeout = 0")
+                    conn.execute(sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(lock_timeout)))
+                    found: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
                 if not found:
                     return True
+                stack.callback(ProxyExtrasDBManager._reset_session_timeouts, conn)
+                conn.execute("SET statement_timeout = 0")
+                conn.execute(sql.SQL("SET lock_timeout = {}").format(sql.Literal(lock_timeout)))
                 logger.warning(
                     "Found %d invalid index(es) left by an interrupted CREATE INDEX CONCURRENTLY, rebuilding: %s",
                     len(found),
@@ -955,6 +963,7 @@ class ProxyExtrasDBManager:
                 if lock_row is None or not lock_row[0]:
                     logger.info("Another replica is already rebuilding the invalid indexes, skipping")
                     return False
+                stack.callback(ProxyExtrasDBManager._release_index_repair_lock, conn)
                 repair_one: Final = repair or ProxyExtrasDBManager._repair_index
                 repaired: Final = all(
                     ProxyExtrasDBManager._repair_under_migration_lock(conn, schema, index, repair_one)
@@ -969,6 +978,33 @@ class ProxyExtrasDBManager:
             )
             return False
         return not remaining
+
+    @staticmethod
+    def _reset_session_timeouts(conn: "psycopg.Connection[tuple[str, str, str]]") -> None:
+        import psycopg
+
+        try:
+            conn.execute("RESET statement_timeout; RESET lock_timeout")
+        except psycopg.Error as e:
+            logger.warning(
+                "Could not reset the session timeouts the invalid index repair set. Behind a transaction "
+                "pooler they stay on the pooled server connection until it is recycled. Error: %s",
+                e,
+            )
+
+    @staticmethod
+    def _release_index_repair_lock(conn: "psycopg.Connection[tuple[str, str, str]]") -> None:
+        import psycopg
+
+        try:
+            conn.execute("SELECT pg_advisory_unlock(%s)", (INDEX_REPAIR_ADVISORY_LOCK_KEY,))
+        except psycopg.Error as e:
+            logger.warning(
+                "Could not release the invalid index repair lock. Behind a transaction pooler it stays on "
+                "the pooled server connection until it is recycled, and the repair is skipped while another "
+                "client uses that connection. Error: %s",
+                e,
+            )
 
     @staticmethod
     def _repair_under_migration_lock(
@@ -1004,6 +1040,7 @@ class ProxyExtrasDBManager:
         from litellm_proxy_extras.migration_recovery import (
             baseline_current_schema,
             recover_completed_migration,
+            roll_back_killed_migration,
             roll_back_replayable_failed_migration,
         )
 
@@ -1034,8 +1071,11 @@ class ProxyExtrasDBManager:
                     migration_environment(_get_prisma_env()),
                 )
 
+        def roll_back_killed(session_name: str, attempt_started: float) -> None:
+            roll_back_killed_migration(lock_url, schema, session_name, attempt_started)
+
         while not ProxyExtrasDBManager._run_database_v2(
-            True, recover_completed, baseline_existing, lambda: prisma_migration_lock(lock_url)
+            True, recover_completed, baseline_existing, lambda: prisma_migration_lock(lock_url), roll_back_killed
         ):
             continue
         return True
@@ -1046,6 +1086,7 @@ class ProxyExtrasDBManager:
         recover_completed: Callable[[str], bool] = lambda name: False,
         baseline_existing: "Callable[[str], None] | None" = None,
         deploy_lock: Callable[[], AbstractContextManager[None]] = nullcontext,
+        roll_back_killed: Callable[[str, float], None] = lambda session_name, attempt_started: None,
     ) -> bool:
         """
         v2 migration resolver (opt-in via --use_v2_migration_resolver).
@@ -1109,12 +1150,9 @@ class ProxyExtrasDBManager:
             while not budget.exhausted:
                 attempt_started = time.monotonic()
                 try:
-                    with deploy_lock():
-                        result = prisma_toolchain.run_prisma(
-                            [_get_prisma_command(), "migrate", "deploy"],
-                            timeout=deploy_timeout,
-                            env=migration_env,
-                        )
+                    result = ProxyExtrasDBManager._migrate_deploy_under_lock(
+                        migration_env, deploy_timeout, deploy_lock, roll_back_killed
+                    )
                     logger.info(f"prisma migrate deploy stdout: {result.stdout}")
                     return True
 
@@ -1155,6 +1193,28 @@ class ProxyExtrasDBManager:
             )
         finally:
             os.chdir(original_dir)
+
+    @staticmethod
+    def _migrate_deploy_under_lock(
+        migration_env: Mapping[str, str],
+        deploy_timeout: float,
+        deploy_lock: Callable[[], AbstractContextManager[None]],
+        roll_back_killed: Callable[[str, float], None],
+    ) -> "subprocess.CompletedProcess[str]":
+        from litellm_proxy_extras.migration_lock import tagged_environment
+
+        session_name: Final = f"litellm-migrate-{secrets.token_hex(8)}"
+        started: Final = time.monotonic()
+        with deploy_lock():
+            try:
+                return prisma_toolchain.run_prisma(
+                    [_get_prisma_command(), "migrate", "deploy"],
+                    timeout=deploy_timeout,
+                    env=tagged_environment(migration_env, session_name),
+                )
+            except subprocess.TimeoutExpired:
+                roll_back_killed(session_name, started)
+                raise
 
     @staticmethod
     def _v2_failed_migration_name(stderr: str) -> "str | None":

@@ -1,6 +1,7 @@
 from collections.abc import Mapping
 from typing import Final
 
+from litellm.constants import DROP_UNSUPPORTED_PARAMS_HINT
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.llms.anthropic.messages.api_versions import requested_api_version
@@ -26,8 +27,7 @@ def _vertex_version(headers: Mapping[str, object], model: str, drop_params: bool
         return _VERTEX_DEFAULT_VERSION
     return UnsupportedParamsError(
         message=(
-            f"{model} does not support {_VERSION_HEADER_VERTEX_READS_FROM_BODY}={requested}. "
-            "To drop unsupported params, set `litellm.drop_params = True`."
+            f"{model} does not support {_VERSION_HEADER_VERTEX_READS_FROM_BODY}={requested}. {DROP_UNSUPPORTED_PARAMS_HINT}"
         ),
         llm_provider="vertex_ai",
         model=model,
@@ -78,4 +78,8 @@ class VertexAIPartnerModelsAnthropicMessagesConfig(AnthropicMessagesConfig, Vert
 
         sanitize_vertex_anthropic_output_params(anthropic_messages_request, model)
 
-        return anthropic_messages_request
+        # Vertex misses its prompt cache when the growing `messages` precede the stable `system` and `tools`
+        return {
+            **{key: value for key, value in anthropic_messages_request.items() if key != "messages"},
+            **{key: value for key, value in anthropic_messages_request.items() if key == "messages"},
+        }
