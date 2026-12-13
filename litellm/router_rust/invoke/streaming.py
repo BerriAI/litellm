@@ -2518,6 +2518,26 @@ def _responses_stream_fallback_error(
     )
 
 
+def _open_responses_stream(
+    attempt: StreamAttempt,
+    source: BaseResponsesAPIStreamingIterator,
+    deadline: float | None,
+    expired: Callable[[], MidStreamFallbackError],
+) -> BaseResponsesAPIStreamingIterator:
+    requested: Final = bool(attempt.request.get("stream"))
+    hold_slot: Final = attempt.slot is not None and not is_cached_stream_response(source)
+    if not requested and not (hold_slot and isinstance(source, _OwnsAsyncStreamCleanup)):
+        return source
+    opened: Final = wrap_responses_stream(attempt, source, deadline, expired) if requested else source
+    if hold_slot:
+        attempt.hold_stream_slot(source)
+    if isinstance(source, _OwnsAsyncStreamCleanup):
+        _transfer_async_pod_lease(attempt, source.async_stream_cleanup)
+    else:
+        attempt.hold_pod_lease()
+    return opened
+
+
 def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it ports
     attempt: StreamAttempt,
     response: BaseResponsesAPIStreamingIterator,
@@ -2605,12 +2625,6 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
             await _close_responses_source(attempt, source_iterator)
 
     wrapper: Final = FallbackResponsesStreamWrapper(stream_with_fallbacks(), attempt, source_iterator)
-    if not is_cached_stream_response(source_iterator):
-        attempt.hold_stream_slot(source_iterator)
-    if isinstance(source_iterator, _OwnsAsyncStreamCleanup):
-        _transfer_async_pod_lease(attempt, source_iterator.async_stream_cleanup)
-    else:
-        attempt.hold_pod_lease()
     wrapper_ref: Final[_ResponsesWrapperRef] = weakref.ref(wrapper)
     return wrapper
 
@@ -3106,11 +3120,7 @@ async def _open_attempt_stream(
     if attempt.op == "atext_completion":
         return _reported_text_completion_stream(attempt, response)
     if attempt.op == "aresponses" and isinstance(response, BaseResponsesAPIStreamingIterator):
-        # `_aresponses_streaming_iterator` wraps a call that asked for a stream, not one the
-        # deployment's own `stream` setting forced.
-        if not attempt.request.get("stream"):
-            return response
-        return wrap_responses_stream(attempt, response, deadline, expired)
+        return _open_responses_stream(attempt, response, deadline, expired)
     if attempt.op in ("aanthropic_messages", "anthropic_messages") and hasattr(response, "__aiter__"):
         return wrap_anthropic_stream(
             attempt,
