@@ -9750,6 +9750,32 @@ def test_converse_sampling_params_raise_without_drop_params(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("row_key", ["converse_like/sampling-free-test-model", "bedrock/converse_like/sampling-free-test-model"])
+def test_converse_like_honors_a_sampling_row_registered_under_the_prefixed_name(
+    monkeypatch: pytest.MonkeyPatch, row_key: str
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        row_key,
+        {
+            "litellm_provider": "bedrock_converse",
+            "mode": "chat",
+            "supports_sampling_params": False,
+        },
+    )
+
+    dropped: Final = litellm.utils.get_optional_params(
+        model="converse_like/sampling-free-test-model",
+        custom_llm_provider="bedrock",
+        temperature=0.2,
+        top_p=0.9,
+        max_tokens=50,
+        drop_params=True,
+    )
+
+    assert dropped == {"maxTokens": 50, "stream": False}
+
+
 @pytest.mark.parametrize("route_prefix", ["", "converse/", "converse_like/"])
 def test_every_converse_route_drops_sampling_params_the_cost_map_row_rejects(
     monkeypatch: pytest.MonkeyPatch, route_prefix: str

@@ -1182,7 +1182,7 @@ class AmazonConverseConfig(BaseConfig):
         base_model: Final = BedrockModelInfo.get_base_model(routed_model)
         if base_model.startswith("anthropic"):
             return True
-        candidates: Final = (routed_model, *(f"{prefix}{base_model}" for prefix in ("global.", "us.", "eu.")))
+        candidates: Final = (model, routed_model, *(f"{prefix}{base_model}" for prefix in ("global.", "us.", "eu.")))
         for candidate in candidates:
             if (
                 flag := AnthropicModelInfo._get_model_capability(  # pyright: ignore[reportPrivateUsage]  # Shared API
