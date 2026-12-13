@@ -17,6 +17,10 @@ from litellm_proxy_extras.migration_lock import MigrationCoordinator
 if TYPE_CHECKING:
     import psycopg
 
+RESOURCE_VERSION_MIGRATION: Final = (
+    Path(__file__).parent / "migrations" / "20261211000000_add_resource_versions" / "migration.sql"
+)
+
 
 # SHA-256 of earlier shipped files whose successful run applied everything the current file does,
 # and whose failed run the current file can replay.
