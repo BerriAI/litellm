@@ -4117,8 +4117,9 @@ def _jpeg_640(exif: bytes = b"", icc_profile: bytes = b"") -> bytes:
         _jpeg_640(exif=b"Exif\x00\x00" + bytes(60_000)),
         _jpeg_640(icc_profile=bytes(200_000)),
         _jpeg_640().replace(b"\xff\xc0", b"\xff\xff\xff\xc0", 1),
+        b"\xff\xd8" + b"\xff\xfe\x00\x02" * 5_000 + _jpeg_640()[2:],
     ],
-    ids=["large-exif", "large-icc-profile", "fill-bytes-before-frame"],
+    ids=["large-exif", "large-icc-profile", "fill-bytes-before-frame", "many-segments-before-frame"],
 )
 def test_image_estimate_reads_the_jpeg_size_past_its_metadata(model: str, jpeg: bytes) -> None:
     data_url: Final = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
@@ -4129,10 +4130,11 @@ def test_image_estimate_reads_the_jpeg_size_past_its_metadata(model: str, jpeg: 
     "jpeg",
     [
         b"\xff\xd8\xff\xe0\x00\x10" + bytes(14) + b"\x00\xc0\x00\x11\x08\x02\x80\x02\x80" + bytes(32),
-        b"\xff\xd8" + b"\xff\xfe\x00\x02" * 65 + _jpeg_640()[2:],
+        b"\xff\xd8" + b"\xff" * 52_000 + _jpeg_640()[2:],
+        b"\xff\xd8\xff\xe1\xff\xff" + bytes(65_533) + b"\xff\xfe\x00\x02" * 1_100 + _jpeg_640()[2:],
         b"\xff\xd8\xff\xe0\x00\x10" + bytes(16),
     ],
-    ids=["broken-marker-chain", "too-many-markers-before-frame", "truncated"],
+    ids=["broken-marker-chain", "fill-bytes-past-the-header", "too-many-markers-past-the-header", "truncated"],
 )
 def test_image_estimate_reserves_the_unknown_size_ceiling_for_an_unreadable_jpeg(jpeg: bytes) -> None:
     data_url: Final = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()

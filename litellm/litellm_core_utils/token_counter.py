@@ -413,7 +413,7 @@ def calculate_img_tokens(
 
 
 _IMAGE_HEADER_BASE64_CHARS: Final = 65_536
-_JPEG_MAX_MARKERS_BEFORE_FRAME: Final = 64
+_JPEG_MAX_MARKERS_PAST_HEADER: Final = 1024
 _MAX_IMAGE_PATCHES: Final = 30_000
 _ANTHROPIC_IMAGE_LIMITS: Final = MappingProxyType(
     {"claude-standard": (ANTHROPIC_IMAGE_MAX_LONG_EDGE_PX, 1568), "claude-high": (2576, 4784)}
@@ -475,20 +475,28 @@ def _base64_bytes(data: str, payload_start: int, offset: int, length: int) -> by
     return decoded[offset - first_group * 3 : offset - first_group * 3 + length]
 
 
-def _jpeg_frame_dimensions(
-    data: str, payload_start: int, offset: int = 2, markers_left: int = _JPEG_MAX_MARKERS_BEFORE_FRAME
-) -> tuple[int, int] | None:
-    if markers_left == 0:
-        return None
-    marker, marker_type, segment_length = _unpack_ints(">BBH", _base64_bytes(data, payload_start, offset, 4))
-    if marker != 0xFF:
-        return None
-    if marker_type == 0xFF:
-        return _jpeg_frame_dimensions(data, payload_start, offset + 1, markers_left - 1)
-    if 0xC0 <= marker_type <= 0xCF and marker_type not in (0xC4, 0xC8, 0xCC):
-        height, width = _unpack_ints(">HH", _base64_bytes(data, payload_start, offset + 5, 4))
-        return width, height
-    return _jpeg_frame_dimensions(data, payload_start, offset + 2 + segment_length, markers_left - 1)
+def _jpeg_bytes(data: str, payload_start: int, header: bytes, offset: int, length: int) -> bytes:
+    if offset + length <= len(header):
+        return header[offset : offset + length]
+    return _base64_bytes(data, payload_start, offset, length)
+
+
+def _jpeg_frame_dimensions(data: str, payload_start: int, header: bytes) -> tuple[int, int] | None:
+    offset: int = 2  # rebind-ok: each segment's length says where the next marker starts, recursion is banned
+    markers_past_header: int = 0  # rebind-ok: each marker past the header costs its own base64 decode
+    for _ in range(len(header) + _JPEG_MAX_MARKERS_PAST_HEADER):
+        if offset + 4 > len(header):
+            markers_past_header = markers_past_header + 1
+        if markers_past_header > _JPEG_MAX_MARKERS_PAST_HEADER:
+            return None
+        marker, marker_type, segment_length = _unpack_ints(">BBH", _jpeg_bytes(data, payload_start, header, offset, 4))
+        if marker != 0xFF:
+            return None
+        if 0xC0 <= marker_type <= 0xCF and marker_type not in (0xC4, 0xC8, 0xCC):
+            height, width = _unpack_ints(">HH", _jpeg_bytes(data, payload_start, header, offset + 5, 4))
+            return width, height
+        offset = offset + 1 if marker_type == 0xFF else offset + 2 + segment_length
+    return None
 
 
 def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
@@ -504,7 +512,7 @@ def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
         if image_type == "webp" and header[12:16] not in (b"VP8X", b"VP8 ", b"VP8L"):
             return None
         dimensions: Final = (
-            _jpeg_frame_dimensions(data, separator + 1)
+            _jpeg_frame_dimensions(data, separator + 1, header)
             if image_type == "jpeg"
             else _image_dimensions_from_bytes(header)
         )
