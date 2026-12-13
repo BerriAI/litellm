@@ -581,6 +581,17 @@ pub struct StreamingHead {
     drain: Option<DetachedDrain>,
 }
 
+pub fn streaming_head(drain: bool) -> StreamingHead {
+    StreamingHead {
+        headers: Vec::new(),
+        tail: None,
+        drain: drain.then_some(DetachedDrain {
+            timeout: std::time::Duration::from_secs(5),
+            limit: 4,
+        }),
+    }
+}
+
 pub struct StreamingBinding;
 
 impl PythonBinding for StreamingBinding {
@@ -633,7 +644,14 @@ impl PythonHostCalls<Streaming> for StreamingBinding {
     }
 }
 
-/// Like [`StreamingBinding`], but exposes `chunk_bytes` so unix async calls use the socket pipe.
+impl PythonOwned for StreamingBinding {
+    fn close(&mut self, _: Python<'_>) {}
+
+    fn traverse(&self, _: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        Ok(())
+    }
+}
+
 pub struct PipedStreamingBinding;
 
 impl PythonBinding for PipedStreamingBinding {
@@ -643,10 +661,10 @@ impl PythonBinding for PipedStreamingBinding {
 
     fn decode_request(
         &mut self,
-        _: Python<'_>,
-        _: &Bound<'_, PyDict>,
+        py: Python<'_>,
+        arguments: &Bound<'_, PyDict>,
     ) -> Result<(), InvokeError<Error>> {
-        Ok(())
+        StreamingBinding.decode_request(py, arguments)
     }
 
     fn encode_stream_head(&mut self, py: Python<'_>, head: StreamingHead) -> PyResult<Py<PyAny>> {
@@ -661,8 +679,8 @@ impl PythonBinding for PipedStreamingBinding {
         Some(|chunk| bytes::Bytes::from_static(chunk.as_bytes()))
     }
 
-    fn encode_response(&mut self, py: Python<'_>, (): ()) -> PyResult<Py<PyAny>> {
-        StreamingBinding.encode_response(py, ())
+    fn encode_response(&mut self, py: Python<'_>, response: ()) -> PyResult<Py<PyAny>> {
+        StreamingBinding.encode_response(py, response)
     }
 
     fn map_error(&self, py: Python<'_>, error: Error) -> PyResult<Classified> {
@@ -681,14 +699,6 @@ impl PythonHostCalls<Streaming> for PipedStreamingBinding {
         op: std::convert::Infallible,
     ) -> Result<(), InvokeError<Error>> {
         match op {}
-    }
-}
-
-impl PythonOwned for StreamingBinding {
-    fn close(&mut self, _: Python<'_>) {}
-
-    fn traverse(&self, _: &PyVisit<'_>) -> Result<(), PyTraverseError> {
-        Ok(())
     }
 }
 

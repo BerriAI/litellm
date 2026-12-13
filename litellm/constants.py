@@ -32,6 +32,7 @@ RESPONSE_CACHE_EXCLUDED_PROVIDERS: Final = frozenset({"microsoft_365_copilot", "
 GATEWAY_CLIENT_HEADER: Final = "x-gateway-client"
 CONTROL_PLANE_FLEET_RECONCILE_SECONDS: Final = 5
 CONTROL_PLANE_FLEET_CONCURRENCY: Final = 4
+FLEET_MODEL_OWNERSHIP_FIELD: Final = "fleet_ownership_marker"
 CLAUDE_CODE_CLIENT: Final = "claude-code"
 MICROSOFT_365_COPILOT_DEFAULT_TIME_ZONE: Final = "UTC"
 GITHUB_COPILOT_PER_USER_AUTH_TYPE: Final = "per_user_oauth"
@@ -805,6 +806,8 @@ VLLM_STREAM_PROMPT_FIELDS: Final = ("prompt_token_ids", "prompt_text")
 STREAM_USAGE_METRICS_FIELD: Final = "metrics"
 VLLM_PROMPT_DERIVED_FIELDS: Final = (*VLLM_STREAM_PROMPT_FIELDS, "prompt_logprobs")
 VLLM_PROMPT_FIELD_REQUEST_PARAMS: Final = ("prompt_logprobs", "return_prompt_text", "return_token_ids")
+CACHE_HIT_MAY_KEEP_PROMPT_FIELDS: Final = "cache_hit_may_keep_prompt_fields"
+CACHE_ENTRY_PROMPT_FOLLOWS_KEY: Final = "litellm_prompt_follows_cache_key"
 ### SPEND TRACKING ###
 DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND: Final = get_env_float(
     "DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND", 0.001400
@@ -2610,6 +2613,12 @@ AWS_COST_EXPLORER_SIGNING_REGION: Final[str] = "us-east-1"
 BEDROCK_COST_EXPLORER_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Amazon Bedrock",)
 # Buckets per page the OpenAI costs endpoint allows (1 to 180, default 7), 2026-09-24
 OPENAI_ORGANIZATION_COSTS_PAGE_LIMIT: Final[int] = 180
+ANTHROPIC_ADMIN_API_DEFAULT_BASE: Final[str] = "https://api.anthropic.com/v1"
+ANTHROPIC_ADMIN_API_VERSION: Final[str] = "2023-06-01"
+ANTHROPIC_ANALYTICS_COST_BETA_HEADER: Final[str] = "analytics-usage-cost-2026-08-24"
+# The cost endpoint allows a 31 day span and 1 to 1,000 rows per page (default 20), 2026-12-12
+ANTHROPIC_ANALYTICS_COST_MAX_QUERY_DAYS: Final[int] = 31
+ANTHROPIC_ANALYTICS_COST_PAGE_LIMIT: Final[int] = 1000
 PROVIDER_BILLING_TIMEOUT_SECONDS: Final[float] = 30.0
 # Slack allowed when deciding a sentinel row is stale. The row's updated_at and the
 # run's cutoff are stamped by different hosts, so clock skew between them must not let

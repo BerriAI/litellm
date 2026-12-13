@@ -119,13 +119,9 @@
   overflow: hidden;
   border-radius: 0.7rem;
 }
-.exploreEntry,
 .lead {
   background: #243bd0;
   color: white;
-}
-.exploreEntry:hover {
-  background: #1e32b3;
 }
 .lead .cover {
   border-radius: 0;
