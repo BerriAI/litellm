@@ -601,6 +601,8 @@ class _SpendLedgerDatabase:
     async def query_raw(self, query: str, *args: object) -> list[Mapping[str, object]]:
         if "pg_try_advisory_xact_lock" in query:
             return [{"acquired": 1}]
+        if query.startswith('INSERT INTO "LiteLLM_CronJob"'):
+            return [{"taken_at": "2026-01-01 00:00:00"}]
         if query.startswith('INSERT INTO "LiteLLM_SpendLogDelivery"'):
             deliveries: Final = _DELIVERIES.validate_json(str(args[0]))
             self.pending = {
