@@ -186,7 +186,7 @@ def entra_idp(sm_secret_value: str) -> Iterator[EntraIdp]:
         return _entra_reply(idp_box[0], request)
 
     with wire_server(handler) as wire:
-        idp = EntraIdp(wire=wire, expected_secret=sm_secret_value)
+        idp: Final = EntraIdp(wire=wire, expected_secret=sm_secret_value)
         idp_box.append(idp)
         yield idp
 
@@ -247,7 +247,7 @@ def fallback_entra_idp(env_fallback_secret_value: str) -> Iterator[EntraIdp]:
         return _entra_reply(idp_box[0], request)
 
     with wire_server(handler) as wire:
-        idp = EntraIdp(wire=wire, expected_secret=env_fallback_secret_value)
+        idp: Final = EntraIdp(wire=wire, expected_secret=env_fallback_secret_value)
         idp_box.append(idp)
         yield idp
 

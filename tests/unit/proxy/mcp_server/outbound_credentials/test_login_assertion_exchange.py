@@ -3,13 +3,17 @@
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Final
 
 import pytest
+import respx
 from pydantic import SecretStr
 
+import litellm
 from litellm.proxy._types import LiteLLM_MCPServerTable
 from litellm.proxy.mcp_server.outbound_credentials.login_assertion_exchange import (
     exchange_login_assertion_for_refresh_token,
+    exchange_login_assertion_if_configured,
     login_exchange_servers,
     refresh_token_exchange_targets,
 )
@@ -33,8 +37,10 @@ from litellm.proxy.mcp_server.outbound_credentials.types import (
     NoneConfig,
     ServerSpec,
 )
+from litellm.secret_managers.aws_secret_manager_v2 import AWSSecretsManagerV2
 from litellm.types.mcp import MCPAuth, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 _NOW = datetime(2026, 10, 16, 12, 0, tzinfo=timezone.utc)
 
@@ -85,6 +91,35 @@ def test_targets_keep_only_refresh_token_sourced_id_jag_servers_one_per_idp_clie
     )
 
     assert targets == (first, other)
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_login_without_refresh_token_targets_skips_the_microsoft_secret_read(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", None)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.setenv("MICROSOFT_CLIENT_ID", "test-client")
+    monkeypatch.setenv("MICROSOFT_TENANT", "test-tenant")
+    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.AWS_SECRET_MANAGER)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings())
+    monkeypatch.setattr(litellm, "secret_manager_client", AWSSecretsManagerV2(aws_region_name="us-east-1"))
+    secret_read: Final = respx_mock.post("https://secretsmanager.us-east-1.amazonaws.com/").respond(
+        json={"SecretString": "test-sso-secret"}
+    )
+    assertion: Final = SSOIdentityAssertion(id_token=SecretStr("id-token"), refresh_token=SecretStr("sso-rt"))
+
+    assert await exchange_login_assertion_if_configured(assertion) is assertion
+    assert secret_read.call_count == 0
 
 
 @pytest.mark.asyncio

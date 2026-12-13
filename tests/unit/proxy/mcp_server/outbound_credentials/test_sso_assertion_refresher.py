@@ -14,6 +14,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
+from typing import Final
 
 import httpx
 import jwt as pyjwt
@@ -810,7 +811,7 @@ def test_microsoft_sso_client_config_reads_secret_from_secret_manager_and_falls_
             self,
             secret_name: str,
             optional_params: dict[str, object] | None = None,
-            timeout: float | int | None = None,
+            timeout: float | None = None,
         ) -> str | None:
             return self._values.get(secret_name)
 
@@ -818,11 +819,11 @@ def test_microsoft_sso_client_config_reads_secret_from_secret_manager_and_falls_
             self,
             secret_name: str,
             optional_params: dict[str, object] | None = None,
-            timeout: float | int | None = None,
+            timeout: float | None = None,
         ) -> str | None:
             return self._values.get(secret_name)
 
-    store: dict[str, str] = {"MICROSOFT_CLIENT_SECRET": "sm-ms-secret"}
+    store: Final[dict[str, str]] = {"MICROSOFT_CLIENT_SECRET": "sm-ms-secret"}
     monkeypatch.setattr(litellm, "secret_manager_client", _MapSecretManager(store))
     monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
     monkeypatch.setattr(

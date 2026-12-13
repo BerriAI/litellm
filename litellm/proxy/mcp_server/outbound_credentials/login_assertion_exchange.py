@@ -252,12 +252,14 @@ async def exchange_login_assertion_if_configured(
         db_rows: Final = () if prisma_client is None else await get_all_mcp_servers(prisma_client)
         servers: Final = await login_exchange_servers(global_mcp_server_manager, db_rows)
         targets: Final = refresh_token_exchange_targets(to_server_spec(server) for server in servers)
+        if not targets or assertion.exchanged_refresh_token is not None:
+            return assertion
         return await exchange_login_assertion_for_refresh_token(
             assertion,
             targets,
             TokenEndpointClient(),
             datetime.now(timezone.utc),
-            sso_client=await async_sso_client_config(os.environ),
+            sso_client=await async_sso_client_config(os.environ) if assertion.refresh_token is not None else None,
         )
     except Exception as exc:  # noqa: BLE001  # the login itself must not fail on an egress-side exchange
         verbose_proxy_logger.warning("ID-JAG: the login-time refresh token exchange failed unexpectedly: %s", exc)

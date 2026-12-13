@@ -649,7 +649,7 @@ async def test_async_get_secret_str_with_env_fallback_uses_async_read_secret(
             self,
             secret_name: str,
             optional_params: dict[str, object] | None = None,
-            timeout: float | int | None = None,
+            timeout: float | None = None,
         ) -> str | None:
             sync_calls.append(secret_name)
             return self._values.get(secret_name)
@@ -658,12 +658,12 @@ async def test_async_get_secret_str_with_env_fallback_uses_async_read_secret(
             self,
             secret_name: str,
             optional_params: dict[str, object] | None = None,
-            timeout: float | int | None = None,
+            timeout: float | None = None,
         ) -> str | None:
             async_calls.append(secret_name)
             return self._values.get(secret_name)
 
-    store: dict[str, str] = {"MICROSOFT_CLIENT_SECRET": "sm-async-ms-value"}
+    store: Final[dict[str, str]] = {"MICROSOFT_CLIENT_SECRET": "sm-async-ms-value"}
     monkeypatch.setattr(litellm, "secret_manager_client", _AsyncRecordingSecretManager(store))
     monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
     monkeypatch.setattr(
