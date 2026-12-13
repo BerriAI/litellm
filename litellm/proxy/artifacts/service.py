@@ -256,10 +256,12 @@ def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSe
     if ARTIFACT_SETTINGS_KEY not in general_settings:
         return ArtifactSettings()
     try:
-        # Keep the two YAML lists flat alongside the other artifact settings.
+        # Keep the viewer lists flat alongside the other artifact settings.
         raw: Final = _SETTINGS_MAPPING.validate_python(general_settings[ARTIFACT_SETTINGS_KEY])
         if "viewer_domains" in raw:
-            verbose_proxy_logger.error("Use allowed_link_domains and allowed_image_domains under artifact_settings")
+            verbose_proxy_logger.error(
+                "Set allowed_link_domains, allowed_image_domains, and allowed_data_origins directly under artifact_settings"
+            )
             return None
         domains: Final = {key: value for key, value in raw.items() if key in ArtifactDomains.model_fields}
         settings: Final = {key: value for key, value in raw.items() if key not in domains}

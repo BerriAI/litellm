@@ -208,7 +208,10 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
     private = await _publish(gateway.prisma)
     public = await _publish(gateway.prisma)
     gateway.patch(f"/artifact/{public.artifact_id}", json={"visibility": "public"}).raise_for_status()
-    gateway.prisma.db.litellm_uisettings.ui_settings = {"artifact_allowed_link_domains": ["*"]}
+    gateway.prisma.db.litellm_uisettings.ui_settings = {
+        "artifact_allowed_link_domains": ["*"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
     assert gateway.get(f"/artifact/{public.artifact_id}").json()["viewer_policy"] is None
     gateway.sign_in("no user")
 
@@ -544,8 +547,16 @@ async def test_only_admins_see_settings_in_library_and_readers_get_current_polic
     saved: Final = await _publish(gateway.prisma, visibility="team")
     path: Final = f"/artifact/{saved.artifact_id}"
     table: Final = gateway.prisma.db.litellm_uisettings
-    table.ui_settings = {"artifact_allowed_link_domains": ["*"], "artifact_allowed_image_domains": ["*.example.org"]}
-    expected: Final = {"allowed_link_domains": [], "allowed_image_domains": ["*.example.org"]}
+    table.ui_settings = {
+        "artifact_allowed_link_domains": ["*"],
+        "artifact_allowed_image_domains": ["*.example.org"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
+    expected: Final = {
+        "allowed_link_domains": [],
+        "allowed_image_domains": ["*.example.org"],
+        "allowed_data_origins": ["https://data.example.org"],
+    }
     gateway.sign_in("mate")
     assert gateway.get("/artifact/list?scope=library").json()["viewer_policy"] is None
     assert gateway.get(path).json()["viewer_policy"] == expected
@@ -556,4 +567,8 @@ async def test_only_admins_see_settings_in_library_and_readers_get_current_polic
     assert gateway.get("/artifact/list?scope=explore").json()["viewer_policy"] is None
     table.ui_settings = {}
     gateway.sign_in("mate")
-    assert gateway.get(path).json()["viewer_policy"] == {"allowed_link_domains": [], "allowed_image_domains": []}
+    assert gateway.get(path).json()["viewer_policy"] == {
+        "allowed_link_domains": [],
+        "allowed_image_domains": [],
+        "allowed_data_origins": [],
+    }

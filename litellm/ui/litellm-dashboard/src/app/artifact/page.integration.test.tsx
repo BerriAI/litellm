@@ -128,7 +128,11 @@ describe("Artifact viewer page", () => {
       body: {
         ...ARTIFACT,
         visibility: "public",
-        viewer_policy: { allowed_link_domains: ["*"], allowed_image_domains: ["example.org"] },
+        viewer_policy: {
+          allowed_link_domains: ["*"],
+          allowed_image_domains: ["example.org"],
+          allowed_data_origins: ["https://data.example.org"],
+        },
       },
     };
     renderWithProviders(<ArtifactPage />);

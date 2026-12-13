@@ -2,7 +2,7 @@ import type { TFunction } from "i18next";
 import { uiHref } from "@/utils/uiHref";
 
 import type { Artifact, ArtifactDomains, ArtifactVisibility } from "./api";
-import { isDomain } from "./domains";
+import { dataOrigin, isDomain } from "./domains";
 
 export const ARTIFACT_VISIBILITIES = [
   "private",
@@ -55,18 +55,21 @@ export const selectableVisibilities = (allowed: SharingAllowed, current: Artifac
 /** Whether new people can be invited. A limit of none still lets the people already invited be removed. */
 export const allowsNewInvites = (maxAudience?: ArtifactAudience | null): boolean => maxAudience !== "none";
 
-const framePolicy = (images: string[]) =>
-  [
+const framePolicy = (images: string[], data: string[]) => {
+  const origins = data.map(dataOrigin).filter(Boolean);
+  return [
     "default-src 'none'",
     "script-src 'unsafe-inline'",
     "style-src 'unsafe-inline'",
     ["img-src data: blob:", ...images.filter(isDomain).map((domain) => `https://${domain}`)].join(" "),
+    ...(origins.length ? [`connect-src ${origins.join(" ")}`] : []),
     "font-src data:",
     "media-src data: blob:",
     "base-uri 'none'",
     "form-action 'none'",
     "frame-src 'none'",
   ].join("; ");
+};
 
 const asAttribute = (value: string): string =>
   value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -78,7 +81,11 @@ const asAttribute = (value: string): string =>
  * against its parent's policy.
  */
 export const artifactFrameDocument = (html: string, policy?: ArtifactDomains | null): string =>
-  frame(policy?.allowed_link_domains.length ? withLinkRequests(html) : html, policy?.allowed_image_domains ?? []);
+  frame(
+    policy?.allowed_link_domains.length ? withLinkRequests(html) : html,
+    policy?.allowed_image_domains ?? [],
+    policy?.allowed_data_origins ?? [],
+  );
 
 const withLinkRequests = (html: string) =>
   html.replace(
@@ -99,9 +106,9 @@ export const markdownImageDocument = (url: URL, domains: string[]) =>
     domains,
   );
 
-const frame = (html: string, images: string[]): string =>
+const frame = (html: string, images: string[], data: string[] = []): string =>
   `<!doctype html><html><head><meta charset="utf-8">` +
-  `<meta http-equiv="Content-Security-Policy" content="${asAttribute(framePolicy(images))}">` +
+  `<meta http-equiv="Content-Security-Policy" content="${asAttribute(framePolicy(images, data))}">` +
   `<style>html,body{height:100%;margin:0}iframe{display:block;width:100%;height:100%;border:0}</style></head>` +
   `<body><iframe sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="${asAttribute(html)}"></iframe></body></html>`;
 

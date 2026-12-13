@@ -8,6 +8,13 @@ export function isDomain(pattern: string): boolean {
   return !/^\d+$/.test(labels.at(-1) ?? "") && labels.every((part) => label.test(part));
 }
 
+/** Require the whole input to be an origin. Dropping a path would silently broaden the permission. */
+export function dataOrigin(value: string): string | undefined {
+  const match = /^https:\/\/([a-z0-9.-]+)(?::[1-9][0-9]{0,4})?\/?$/.exec(value);
+  if (!match || !isDomain(match[1]) || !URL.canParse(value)) return;
+  return new URL(value).origin;
+}
+
 export function allowedDestination(raw: string, domains: readonly string[]): URL | undefined {
   if (!/^https:\/\//i.test(raw) || !URL.canParse(raw)) return;
   const url = new URL(raw);

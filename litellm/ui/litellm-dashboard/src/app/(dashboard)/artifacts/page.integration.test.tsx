@@ -125,13 +125,59 @@ describe("Artifacts page", () => {
     );
   });
 
+  it("lets a gateway admin enable a specific data origin without changing links or images", async () => {
+    const user = userEvent.setup();
+    useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
+    const listing = {
+      artifacts: [],
+      has_more: false,
+      managed_viewer_fields: [],
+      viewer_policy: {
+        allowed_link_domains: ["*"],
+        allowed_image_domains: ["images.example.org"],
+        allowed_data_origins: [],
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+    );
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const control = dialog.getByRole("combobox", { name: "External data" });
+    expect(control).toHaveTextContent("Off");
+    await user.click(control);
+    expect(screen.queryByRole("option", { name: "Any HTTPS destination" })).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("option", { name: "Specific HTTPS origins" }));
+    const input = dialog.getByRole("textbox", { name: "Data origins" });
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    fireEvent.change(input, { target: { value: "https://*.example.org" } });
+    expect(save).toBeDisabled();
+    fireEvent.change(input, { target: { value: "https://Data.example.org:443/\nhttps://data.example.org" } });
+    await user.click(save);
+    await waitFor(() =>
+      expect(requests("PATCH")).toEqual([
+        {
+          method: "PATCH",
+          path: "/update/ui_settings",
+          body: { artifact_allowed_data_origins: ["https://data.example.org"] },
+        },
+      ]),
+    );
+  });
+
   it("only lets admins edit the fields not managed by config and saves just the changed list", async () => {
     const user = userEvent.setup();
     const listing = {
       artifacts: [],
       has_more: false,
-      managed_viewer_fields: ["allowed_link_domains"],
-      viewer_policy: { allowed_link_domains: ["*"], allowed_image_domains: [] },
+      managed_viewer_fields: ["allowed_link_domains", "allowed_data_origins"],
+      viewer_policy: {
+        allowed_link_domains: ["*"],
+        allowed_image_domains: [],
+        allowed_data_origins: ["https://data.example.org"],
+      },
     };
     vi.stubGlobal(
       "fetch",
@@ -145,7 +191,9 @@ describe("Artifacts page", () => {
     renderPage();
     await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
     const dialog = within(await screen.findByRole("dialog"));
-    expect(dialog.getByText("Managed by config")).toBeVisible();
+    expect(dialog.getAllByText("Managed by config")).toHaveLength(2);
+    expect(dialog.getByRole("combobox", { name: "External data" })).toBeDisabled();
+    expect(dialog.getByRole("textbox", { name: "Data origins" })).toBeDisabled();
     expect(dialog.getByRole("combobox", { name: "External links" })).toBeDisabled();
     await user.click(dialog.getByRole("combobox", { name: "External images" }));
     expect(screen.queryByRole("option", { name: "Any HTTPS destination" })).not.toBeInTheDocument();

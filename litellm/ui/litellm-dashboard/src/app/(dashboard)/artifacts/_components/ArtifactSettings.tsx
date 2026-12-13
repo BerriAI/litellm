@@ -19,7 +19,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/lib/toast";
 import { type ArtifactDomains, type ArtifactListResponse, saveArtifactDomains } from "../api";
-import { isDomain } from "../domains";
+import { dataOrigin, isDomain } from "../domains";
+
+const fields = [
+  { kind: "links", name: "allowed_link_domains" },
+  { kind: "images", name: "allowed_image_domains" },
+  { kind: "data", name: "allowed_data_origins" },
+] as const;
+type Kind = (typeof fields)[number]["kind"];
 
 type Mode = "off" | "specific" | "any";
 type Draft = { mode: Mode; text: string };
@@ -29,18 +36,20 @@ function draft(domains: string[]): Draft {
   return { mode: domains.length ? "specific" : "off", text: domains.join("\n") };
 }
 
-function parse({ mode, text }: Draft) {
+function parse(kind: Kind, { mode, text }: Draft): string[] | null {
   if (mode === "off") return [];
-  if (mode === "any") return ["*"];
-  const domains = [
-    ...new Set(
-      text
-        .trim()
-        .toLowerCase()
-        .split(/[\s,]+/),
-    ),
-  ];
-  return domains.length <= 100 && domains.every(isDomain) ? domains : null;
+  if (mode === "any") return kind === "links" ? ["*"] : null;
+  const entries = text
+    .trim()
+    .toLowerCase()
+    .split(/[\s,]+/);
+  const values = entries.map((entry) => {
+    if (kind === "data") return dataOrigin(entry);
+    return isDomain(entry) ? entry : undefined;
+  });
+  if (!values.every((value) => value !== undefined)) return null;
+  const unique = [...new Set(values)];
+  return unique.length <= 100 ? unique : null;
 }
 
 function DomainField({
@@ -49,7 +58,7 @@ function DomainField({
   onChange,
   managed,
 }: {
-  kind: "links" | "images";
+  kind: Kind;
   value: Draft;
   onChange: (value: Draft) => void;
   managed: boolean;
@@ -57,10 +66,15 @@ function DomainField({
   const { t } = useTranslation();
   const modes = [
     { value: "off", label: t("artifacts.settings.off") },
-    { value: "specific", label: t("artifacts.settings.specific") },
+    {
+      value: "specific",
+      label: kind === "data" ? t("artifacts.settings.specificOrigins") : t("artifacts.settings.specific"),
+    },
     ...(kind === "links" ? [{ value: "any", label: t("artifacts.settings.any") }] : []),
   ];
-  const invalid = value.text.trim() !== "" && !parse(value);
+  const invalid = value.text.trim() !== "" && !parse(kind, value);
+  const hint = kind === "data" ? t("artifacts.settings.dataHint") : t("artifacts.settings.hint");
+  const error = kind === "data" ? t("artifacts.settings.dataInvalid") : t("artifacts.settings.invalid");
   const id = `artifact-${kind}`;
   return (
     <section className="flex flex-col gap-2">
@@ -90,7 +104,7 @@ function DomainField({
       {value.mode === "specific" && (
         <>
           <Textarea
-            aria-label={t(`artifacts.settings.${kind}Domains`)}
+            aria-label={kind === "data" ? t("artifacts.settings.dataOrigins") : t(`artifacts.settings.${kind}Domains`)}
             aria-describedby={`${id}-hint`}
             aria-invalid={invalid}
             value={value.text}
@@ -101,7 +115,7 @@ function DomainField({
             onChange={(event) => onChange({ ...value, text: event.target.value })}
           />
           <p id={`${id}-hint`} className={invalid ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
-            {invalid ? t("artifacts.settings.invalid") : t("artifacts.settings.hint")}
+            {invalid ? error : hint}
           </p>
         </>
       )}
@@ -116,10 +130,24 @@ interface Props {
   onSaved: () => void;
 }
 
+function changedFields(drafts: Record<Kind, Draft>, policy: ArtifactDomains, managed: string[]) {
+  const changes: Partial<ArtifactDomains> = {};
+  for (const { kind, name } of fields) {
+    if (managed.includes(name)) continue;
+    const entries = parse(kind, drafts[kind]);
+    if (!entries) return null;
+    if (entries.join() !== (policy[name] ?? []).join()) changes[name] = entries;
+  }
+  return Object.keys(changes).length ? changes : null;
+}
+
 function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: () => void }) {
   const { t } = useTranslation();
-  const [links, setLinks] = useState(() => draft(policy.allowed_link_domains));
-  const [images, setImages] = useState(() => draft(policy.allowed_image_domains));
+  const [drafts, setDrafts] = useState(() => ({
+    links: draft(policy.allowed_link_domains),
+    images: draft(policy.allowed_image_domains),
+    data: draft(policy.allowed_data_origins ?? []),
+  }));
   const save = useMutation({
     mutationFn: saveArtifactDomains,
     onSuccess: () => {
@@ -128,22 +156,7 @@ function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: ()
       toast.success(t("artifacts.settings.saved"));
     },
   });
-  const linkDomains = parse(links);
-  const imageDomains = parse(images);
-  const changes: Partial<ArtifactDomains> = {};
-  if (
-    linkDomains &&
-    !managed.includes("allowed_link_domains") &&
-    linkDomains.join() !== policy.allowed_link_domains.join()
-  )
-    changes.allowed_link_domains = linkDomains;
-  if (
-    imageDomains &&
-    !managed.includes("allowed_image_domains") &&
-    imageDomains.join() !== policy.allowed_image_domains.join()
-  )
-    changes.allowed_image_domains = imageDomains;
-  const hasChanges = Object.keys(changes).length > 0 && linkDomains !== null && imageDomains !== null;
+  const changes = changedFields(drafts, policy, managed);
   return (
     <Dialog
       open
@@ -156,18 +169,15 @@ function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: ()
           <DialogTitle>{t("artifacts.settings.title")}</DialogTitle>
           <DialogDescription>{t("artifacts.settings.description")}</DialogDescription>
         </DialogHeader>
-        <DomainField
-          kind="links"
-          value={links}
-          onChange={setLinks}
-          managed={managed.includes("allowed_link_domains")}
-        />
-        <DomainField
-          kind="images"
-          value={images}
-          onChange={setImages}
-          managed={managed.includes("allowed_image_domains")}
-        />
+        {fields.map(({ kind, name }) => (
+          <DomainField
+            key={kind}
+            kind={kind}
+            value={drafts[kind]}
+            onChange={(value) => setDrafts((current) => ({ ...current, [kind]: value }))}
+            managed={managed.includes(name)}
+          />
+        ))}
         {save.error && (
           <p role="alert" className="text-sm text-destructive">
             {save.error.message}
@@ -177,7 +187,7 @@ function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: ()
           <Button variant="outline" disabled={save.isPending} onClick={close}>
             {t("artifacts.shareDialog.cancel")}
           </Button>
-          <Button disabled={!hasChanges || save.isPending} onClick={() => save.mutate(changes)}>
+          <Button disabled={!changes || save.isPending} onClick={() => changes && save.mutate(changes)}>
             {t("artifacts.settings.save")}
           </Button>
         </DialogFooter>

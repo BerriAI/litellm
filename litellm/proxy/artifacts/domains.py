@@ -1,4 +1,4 @@
-"""The viewer receives only validated domain names, never storage or other gateway settings."""
+"""Validate viewer destinations independently of storage and other gateway settings."""
 
 import re
 from collections.abc import Mapping
@@ -16,6 +16,7 @@ from pydantic import (
 )
 
 _LABEL: Final = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_HTTPS_ORIGIN: Final = re.compile(r"https://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?/?")
 
 
 def _valid_domain(pattern: str) -> bool:
@@ -29,11 +30,28 @@ def _valid_domain(pattern: str) -> bool:
     )
 
 
+def _data_origin(value: str) -> str:
+    """Only a literal HTTPS origin can enter connect-src. Never expand a path to its whole host."""
+    match: Final = _HTTPS_ORIGIN.fullmatch(value.strip().lower())
+    if not match or not _valid_domain(match[1]) or re.fullmatch(r"0x[0-9a-f]*", match[1].split(".")[-1]):
+        raise ValueError("Enter an exact HTTPS origin without a path or wildcard.")
+    port: Final = match[2]
+    if port and int(port) > 65535:
+        raise ValueError("Enter a valid HTTPS port.")
+    return f"https://{match[1]}" if not port or port == "443" else f"https://{match[1]}:{port}"
+
+
 class ArtifactDomains(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     allowed_link_domains: tuple[str, ...] = Field(default=(), max_length=100)
     allowed_image_domains: tuple[str, ...] = Field(default=(), max_length=100)
+    allowed_data_origins: tuple[str, ...] = Field(default=(), max_length=100)
+
+    @field_validator("allowed_data_origins")
+    @classmethod
+    def validate_data_origins(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(_data_origin(value) for value in values))
 
     def with_saved_defaults(self, stored: Mapping[str, object]) -> "ArtifactDomains | None":
         """An explicit YAML list, including an empty one, takes precedence over the saved field."""

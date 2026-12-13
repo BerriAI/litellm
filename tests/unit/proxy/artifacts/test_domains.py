@@ -56,3 +56,48 @@ def test_policy_applies_config_per_field_and_does_not_reveal_other_settings() ->
     assert settings.viewer_domains.with_saved_defaults({"artifact_allowed_image_domains": ["*"]}) is None
     assert ArtifactDomains().with_saved_defaults({}) == ArtifactDomains()
     assert load_artifact_settings({"artifacts_enabled": True, "artifact_settings": {"viewer_domains": {}}}) is None
+
+
+def test_data_permissions_are_exact_https_origins_and_explicit_empty_yaml_wins() -> None:
+    origins: Final = ["HTTPS://Data.Example.org:443/", "https://data.example.org", "https://data.example.org:8443"]
+    saved: Final = domain_updates({"artifact_allowed_data_origins": origins})
+    assert saved == {"artifact_allowed_data_origins": ["https://data.example.org", "https://data.example.org:8443"]}
+    configured: Final = load_artifact_settings(
+        {"artifacts_enabled": True, "artifact_settings": {"allowed_data_origins": []}}
+    )
+    assert configured is not None
+    assert configured.viewer_domains.with_saved_defaults(saved) == ArtifactDomains()
+    assert ArtifactDomains().with_saved_defaults(saved) == ArtifactDomains(
+        allowed_data_origins=("https://data.example.org", "https://data.example.org:8443")
+    )
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "*",
+        "https://*",
+        "https://*.example.org",
+        "data.example.org",
+        "http://data.example.org",
+        "https://user@data.example.org",
+        "https://data.example.org/path",
+        "https://data.example.org#fragment",
+        "https://data.example.org?query",
+        "https://data.example.org:0",
+        "https://data.example.org:65536",
+        "https://data.example.org:*",
+        "https://data.example.org; script-src *",
+        "https://data.example.org\nhttps://other.example.org",
+        "https://data.0xff",
+        "https://data..example.org",
+    ],
+)
+def test_data_permissions_reject_wildcards_and_non_origins(origin: str) -> None:
+    with pytest.raises(ValidationError):
+        domain_updates({"artifact_allowed_data_origins": [origin]})
+    assert (
+        load_artifact_settings({"artifacts_enabled": True, "artifact_settings": {"allowed_data_origins": [origin]}})
+        is None
+    )
+    assert ArtifactDomains().with_saved_defaults({"artifact_allowed_data_origins": [origin]}) is None

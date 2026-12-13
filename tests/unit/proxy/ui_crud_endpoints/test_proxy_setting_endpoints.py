@@ -113,22 +113,34 @@ async def test_artifact_domain_updates_are_admin_only_private_and_cannot_overrid
     monkeypatch.setattr(proxy_server, "store_model_in_db", False)
     admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
     reader: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER)
-    images: Final[dict[str, object]] = {"artifact_allowed_image_domains": ["Images.Example.org", "images.example.org"]}
+    destinations: Final[dict[str, object]] = {
+        "artifact_allowed_image_domains": ["Images.Example.org", "images.example.org"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
     with pytest.raises(HTTPException) as denied:
-        await update_ui_settings(images, reader)
+        await update_ui_settings(destinations, reader)
     assert denied.value.status_code == 403
     with pytest.raises(HTTPException) as locked:
-        await update_ui_settings({"artifact_allowed_link_domains": ["*"], **images}, admin)
+        await update_ui_settings({"artifact_allowed_link_domains": ["*"], **destinations}, admin)
     assert locked.value.status_code == 409
     with pytest.raises(HTTPException) as invalid:
         await update_ui_settings({"artifact_allowed_image_domains": ["*"]}, admin)
     assert invalid.value.status_code == 422
     table.upsert.assert_not_awaited()
 
-    await update_ui_settings(images, admin)
+    await update_ui_settings(destinations, admin)
     row.ui_settings = json.loads(table.upsert.await_args.kwargs["data"]["create"]["ui_settings"])
-    assert row.ui_settings == {"artifacts_enabled": True, "artifact_allowed_image_domains": ["images.example.org"]}
-    assert "artifact_allowed_image_domains" not in (await get_ui_settings()).values
+    assert row.ui_settings == {
+        "artifacts_enabled": True,
+        "artifact_allowed_image_domains": ["images.example.org"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
+    assert not destinations.keys() & (await get_ui_settings()).values.keys()
+    settings.load_yaml({"artifact_settings": {"allowed_data_origins": []}})
+    with pytest.raises(HTTPException) as locked_data:
+        await update_ui_settings(destinations, admin)
+    assert locked_data.value.status_code == 409
+    table.upsert.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -1,8 +1,31 @@
 import { describe, expect, it } from "vitest";
 
-import { allowedDestination, isDomain } from "./domains";
+import { allowedDestination, dataOrigin, isDomain } from "./domains";
 
 describe("artifact destinations", () => {
+  it("keeps non-default HTTPS ports and normalizes default ports and trailing slashes", () => {
+    expect(dataOrigin("https://data.example.org:443/")).toBe("https://data.example.org");
+    expect(dataOrigin("https://data.example.org:8443")).toBe("https://data.example.org:8443");
+  });
+
+  it.each([
+    "*",
+    "https://*.example.org",
+    "http://example.org",
+    "example.org",
+    "https://example.org/path",
+    "https://example.org?x",
+    "https://example.org#section",
+    "https://user@example.org",
+    "https://example.org:65536",
+    "https://example.org:0",
+    "https://example.org:*",
+    "https://example.org; script-src *",
+    "https://data.0xff",
+  ])("rejects %s as an external data origin", (value) => {
+    expect(dataOrigin(value)).toBeUndefined();
+  });
+
   it("distinguishes an exact host, its subdomains, and unrelated hosts", () => {
     const exact = ["example.org"];
     const children = ["*.example.org"];

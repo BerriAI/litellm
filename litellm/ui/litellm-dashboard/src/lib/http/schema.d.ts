@@ -30106,6 +30106,11 @@ export interface components {
         /** ArtifactDomains */
         ArtifactDomains: {
             /**
+             * Allowed Data Origins
+             * @default []
+             */
+            allowed_data_origins: string[];
+            /**
              * Allowed Image Domains
              * @default []
              */
