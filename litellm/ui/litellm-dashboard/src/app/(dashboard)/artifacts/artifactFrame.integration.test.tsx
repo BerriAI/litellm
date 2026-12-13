@@ -195,15 +195,14 @@ describe("artifactFrameDocument", () => {
     expect(postMessage).not.toHaveBeenCalled();
   });
 
-  it("inserts the helper script after leading comments and legacy doctypes to preserve standards mode", () => {
+  it("preserves standards mode for documents with leading comments and legacy doctypes", () => {
     const legacy =
       '<!-- generated -->\n<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd"><h1>Report</h1>';
     const outer = framed(legacy);
     const srcdoc = outer.querySelector("iframe")?.getAttribute("srcdoc") ?? "";
+    const parsed = new DOMParser().parseFromString(srcdoc, "text/html");
 
-    expect(srcdoc).toMatch(
-      /^<!-- generated -->\n<!DOCTYPE HTML PUBLIC "-\/\/W3C\/\/DTD HTML 4\.01\/\/EN" "http:\/\/www\.w3\.org\/TR\/html4\/strict\.dtd"><script>/,
-    );
-    expect(srcdoc.endsWith("<h1>Report</h1>")).toBe(true);
+    expect(parsed.compatMode).toBe("CSS1Compat");
+    expect(parsed.querySelector("h1")?.textContent).toBe("Report");
   });
 });
