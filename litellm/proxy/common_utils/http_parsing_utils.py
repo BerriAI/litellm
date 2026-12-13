@@ -264,6 +264,7 @@ def _parse_binary_body(body: bytes) -> dict[str, object]:
 
 
 _BODY_SENT_SCOPE_KEY: Final = "litellm_request_sent_body"
+_RAW_BODY_SCOPE_KEY: Final = "litellm_request_raw_body"
 
 
 def _declared_content_length(headers: Mapping[str, str]) -> int | None:
@@ -299,8 +300,20 @@ def _mark_body_received(byte_count: int | None) -> None:
 async def _receive_body(request: Request) -> bytes:
     body: Final = await request.body()
     _record_body_sent(request, len(body) > 0)
+    if hasattr(request, "scope"):
+        request.scope[_RAW_BODY_SCOPE_KEY] = body  # rebind-ok: the ASGI scope is per-request shared state
     _mark_body_received(len(body))
     return body
+
+
+def request_sent_json_object(request: Request) -> Mapping[str, object] | None:
+    raw: Final[object] = request.scope.get(_RAW_BODY_SCOPE_KEY) if hasattr(request, "scope") else None
+    if not isinstance(raw, bytes) or not raw:
+        return None
+    try:
+        return _decode_json_object(raw)
+    except (ValueError, ValidationError):
+        return None
 
 
 def route_takes_form_json_part(route: str) -> bool:

@@ -48,7 +48,7 @@ from litellm.litellm_core_utils import logging_utils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
-from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
+from litellm.proxy.common_utils.http_parsing_utils import read_request_body, safe_set_request_parsed_body
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
@@ -7042,6 +7042,8 @@ async def _relay_through_pass_through(
     guardrails_config: dict[str, object] | None,
     custom_body: dict[str, object] | None = None,
     strip_litellm_params: bool = True,
+    headers: tuple[tuple[bytes, bytes], ...] = (),
+    before_route: Callable[[Request], Coroutine[object, object, None]] | None = None,
 ) -> Mapping[str, object]:
     async def receive() -> Mapping[str, object]:
         return {"type": "http.request", "body": json.dumps(dict(client_body)).encode()}
@@ -7052,10 +7054,12 @@ async def _relay_through_pass_through(
             "method": "POST",
             "path": "/my-claude-route",
             "query_string": b"",
-            "headers": [(b"content-type", b"application/json")],
+            "headers": [(b"content-type", b"application/json"), *headers],
         },
         receive,
     )
+    if before_route is not None:
+        await before_route(request)
     fake_client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(_echo_upstream_body), timeout=None)
     try:
         with ExitStack() as stack:
@@ -7306,6 +7310,28 @@ async def test_pass_through_forwards_litellm_named_body_keys_only_when_the_route
     assert relayed == expected
     assert list(relayed) == list(expected)
     assert stripped != _SERVICE_BODY
+
+
+async def _merge_header_tags_as_auth_does(request: Request) -> None:
+    LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(
+        request=request,
+        request_data=await read_request_body(request),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-relay-test"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_opted_out_pass_through_keeps_auth_merged_header_tags_out_of_the_forwarded_metadata() -> None:
+    relayed: Final = await _relay_through_pass_through(
+        _SERVICE_BODY,
+        _SERVICE_TARGET,
+        guardrails_config=None,
+        strip_litellm_params=False,
+        headers=((b"x-litellm-tags", b"hdr-tag"),),
+        before_route=_merge_header_tags_as_auth_does,
+    )
+
+    assert relayed == _SERVICE_BODY
 
 
 @pytest.mark.asyncio

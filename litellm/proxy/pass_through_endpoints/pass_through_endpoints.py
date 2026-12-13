@@ -150,6 +150,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     is_opaque_pass_through_request,
     read_request_body,
     request_sent_body,
+    request_sent_json_object,
     safe_get_request_headers,
 )
 from litellm.proxy.common_utils.openai_error_payload import (
@@ -1654,10 +1655,26 @@ class _PassthroughClientBody:
     key_order: tuple[str, ...]
 
 
+def _client_sent_body(
+    request: Request,
+    parsed_body: Mapping[str, object],
+    custom_body: Mapping[str, object] | None,
+    is_multipart: bool,
+    strip_litellm_params: bool,
+) -> Mapping[str, object]:
+    if strip_litellm_params or custom_body or is_multipart:
+        return parsed_body
+    return request_sent_json_object(request) or parsed_body
+
+
 def _prepare_passthrough_client_body(
-    body: Mapping[str, object], auth: UserAPIKeyAuth, custom_llm_provider: str | None, strip_litellm_params: bool
+    body: Mapping[str, object],
+    sent_body: Mapping[str, object],
+    auth: UserAPIKeyAuth,
+    custom_llm_provider: str | None,
+    strip_litellm_params: bool,
 ) -> _PassthroughClientBody:
-    forwarded_litellm_params: Final = _litellm_params_to_forward(body, strip_litellm_params)
+    forwarded_litellm_params: Final = _litellm_params_to_forward(sent_body, strip_litellm_params)
     client_body: Final = dict(body)
     strip_client_guardrail_information(client_body)
     if not _key_or_team_allows_client_pricing_override(auth):
@@ -1679,7 +1696,7 @@ def _prepare_passthrough_client_body(
         eu_jev_body,
         dict(_json_object(scoped_body.get("metadata"))),
         forwarded_litellm_params,
-        tuple(body),
+        tuple(sent_body),
     )
 
 
@@ -1894,8 +1911,10 @@ async def pass_through_request(
             _parsed_body,
         )
 
+        parsed_client_body: Final = TypeAdapter(Mapping[str, object]).validate_python(_parsed_body)
         client_body: Final = _prepare_passthrough_client_body(
-            TypeAdapter(Mapping[str, object]).validate_python(_parsed_body),
+            parsed_client_body,
+            _client_sent_body(request, parsed_client_body, custom_body, is_multipart, strip_litellm_params),
             user_api_key_dict,
             custom_llm_provider,
             strip_litellm_params,
