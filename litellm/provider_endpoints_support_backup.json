@@ -5520,7 +5520,7 @@
     },
     "wowrouter": {
       "display_name": "WowRouter (`wowrouter`)",
-      "url": "https://docs.litellm.ai/docs/providers/wowrouter",
+      "url": "https://wowrouter.org/docs",
       "endpoints": {
         "chat_completions": true,
         "responses": true,
