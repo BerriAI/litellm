@@ -23,7 +23,7 @@ from litellm.redis.stores.router_usage import CounterIncrement, CounterKind, Rou
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import (
     ModelRateLimitingCheck,
 )
-from litellm.types.utils import FailureLoggedCost
+from litellm.types.utils import FailureLoggedCost, Usage
 from litellm.utils import get_utc_datetime
 from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, usage_store
 
@@ -144,7 +144,9 @@ async def test_a_retried_success_counts_only_the_tokens_its_failed_attempt_did_n
     check: Final = _check(usage_store(handle))
     retried: Final = {
         **_SUCCESS_KWARGS,
-        "failure_logged_cost_billed_on_success": FailureLoggedCost(0.5, total_tokens=20),
+        "failure_logged_cost_billed_on_success": FailureLoggedCost(
+            0.5, (Usage(prompt_tokens=15, completion_tokens=5, total_tokens=20),)
+        ),
     }
 
     if use_async:
@@ -1443,3 +1445,169 @@ async def test_only_the_deployment_decides_whether_cache_reads_spend_its_tpm(
 
     assert logged == minute_tokens
     assert b"tpm_counts_cached_tokens" not in sent.calls.last.request.content
+
+
+def _cached_failure_kwargs(setting: bool | None) -> dict[str, object]:
+    success: Final = _cached_success_kwargs(setting, _CACHED_USAGE)
+    params: Final = success["litellm_params"]
+    logged: Final = success["standard_logging_object"]
+    assert isinstance(params, dict) and isinstance(logged, dict)
+    return {
+        "litellm_params": {**params, "litellm_metadata": {**params["litellm_metadata"], "deployment": "gpt-4.1-mini"}},
+        "standard_logging_object": {**logged, "status": "failure"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("setting", "minute_tokens"),
+    [
+        pytest.param(None, _CACHED_RESPONSE_TOKENS, id="unset-counts-cache-reads"),
+        pytest.param(True, _CACHED_RESPONSE_TOKENS, id="true-counts-cache-reads"),
+        pytest.param(False, _CACHED_RESPONSE_TOKENS - _CACHE_READ_TOKENS, id="false-leaves-cache-reads-out"),
+    ],
+)
+async def test_a_billed_failure_spends_the_tpm_an_identical_success_would_and_its_whole_total_of_the_tpd(
+    setting: bool | None, minute_tokens: int, sync_mode: bool
+) -> None:
+    failed: Final = _memory_usage()
+    succeeded: Final = _memory_usage()
+    failure: Final = _cached_failure_kwargs(setting)
+    success: Final = _cached_success_kwargs(setting, _CACHED_USAGE)
+
+    if sync_mode:
+        _check(failed, clock=Clock(DAY_ONE)).log_failure_event(failure, None, None, None)
+        _check(succeeded, clock=Clock(DAY_ONE)).log_success_event(success, None, None, None)
+    else:
+        await _check(failed, clock=Clock(DAY_ONE)).async_log_failure_event(failure, None, None, None)
+        await _check(succeeded, clock=Clock(DAY_ONE)).async_log_success_event(success, None, None, None)
+
+    assert _minute_and_day_tokens(failed) == _minute_and_day_tokens(succeeded)
+    assert _minute_and_day_tokens(failed) == (minute_tokens, _CACHED_RESPONSE_TOKENS)
+
+
+_FAILED_ATTEMPT_USAGE: Final = Usage(
+    prompt_tokens=90, completion_tokens=10, total_tokens=100, prompt_tokens_details={"cached_tokens": 60}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("setting", "minute_tokens"),
+    [
+        pytest.param(None, _CACHED_RESPONSE_TOKENS, id="unset-counts-its-own-cache-reads"),
+        pytest.param(False, _CACHED_RESPONSE_TOKENS - _CACHE_READ_TOKENS, id="false-leaves-out-only-its-own"),
+    ],
+)
+async def test_a_retried_success_leaves_out_only_its_own_cache_reads_after_an_attempt_counted_on_failure(
+    setting: bool | None, minute_tokens: int, sync_mode: bool
+) -> None:
+    usage: Final = _memory_usage()
+    check: Final = _check(usage, clock=Clock(DAY_ONE))
+    combined_total: Final = _CACHED_RESPONSE_TOKENS + _FAILED_ATTEMPT_USAGE.total_tokens
+    success: Final = _cached_success_kwargs(
+        setting,
+        {
+            "prompt_tokens": 45 + _FAILED_ATTEMPT_USAGE.prompt_tokens,
+            "completion_tokens": 5 + _FAILED_ATTEMPT_USAGE.completion_tokens,
+            "total_tokens": combined_total,
+            "prompt_tokens_details": {"cached_tokens": _CACHE_READ_TOKENS + 60},
+        },
+    )
+    logged: Final = success["standard_logging_object"]
+    assert isinstance(logged, dict)
+    retried: Final = {
+        **success,
+        "standard_logging_object": {**logged, "total_tokens": combined_total},
+        "failure_logged_cost_billed_on_success": FailureLoggedCost(0.5, (_FAILED_ATTEMPT_USAGE,)),
+    }
+
+    if sync_mode:
+        check.log_success_event(retried, None, None, None)
+    else:
+        await check.async_log_success_event(retried, None, None, None)
+
+    assert _minute_and_day_tokens(usage) == (minute_tokens, _CACHED_RESPONSE_TOKENS)
+
+
+_LEAVES_CACHE_READS_OUT: Final = {"tpm_counts_cached_tokens": False}
+_REFUSAL_READING_FROM_CACHE: Final = {
+    "promptTokenCount": 900,
+    "candidatesTokenCount": 100,
+    "totalTokenCount": 1000,
+    "cachedContentTokenCount": 600,
+}
+_SERVED_READING_FROM_CACHE: Final = {
+    "promptTokenCount": 200,
+    "candidatesTokenCount": 100,
+    "totalTokenCount": 300,
+    "cachedContentTokenCount": 150,
+}
+
+
+def _image_minute_and_day_tokens(router: Router, deployment_id: str) -> tuple[object, object]:
+    check: Final = next(
+        callback for callback in router.optional_callbacks or [] if isinstance(callback, ModelRateLimitingCheck)
+    )
+    return (
+        check.usage.get_local(
+            UsageCounter.for_deployment(deployment_id, "gemini/gemini-3.1-flash-image", "tpm", "23-59")
+        ),
+        check.usage.get_local(
+            UsageCounter.for_deployment(deployment_id, "gemini/gemini-3.1-flash-image", "tpd", "2026-10-28")
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refuser_setting", "backup_setting", "refuser_minute_tokens", "backup_minute_tokens"),
+    [
+        pytest.param({}, {}, 1000, 300, id="both-count-cache-reads"),
+        pytest.param(_LEAVES_CACHE_READS_OUT, _LEAVES_CACHE_READS_OUT, 400, 150, id="both-leave-cache-reads-out"),
+        pytest.param(_LEAVES_CACHE_READS_OUT, {}, 400, 300, id="only-the-refuser-leaves-cache-reads-out"),
+        pytest.param({}, _LEAVES_CACHE_READS_OUT, 1000, 150, id="only-the-backup-leaves-cache-reads-out"),
+    ],
+)
+async def test_a_fallback_after_a_refused_image_spends_each_attempts_cache_reads_by_its_own_deployments_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    refuser_setting: dict[str, bool],
+    backup_setting: dict[str, bool],
+    refuser_minute_tokens: int,
+    backup_minute_tokens: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            _gemini_image_deployment("refuser", refuser_setting),
+            _gemini_image_deployment("backup", backup_setting),
+        ],
+        fallbacks=[{"refuser": ["backup"]}],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+    _pin_rate_limit_minute(router)
+
+    try:
+        with respx.mock(assert_all_called=False) as upstream:
+            upstream.post(url__startswith="https://refuser.invalid").mock(
+                return_value=httpx.Response(
+                    200, json={"candidates": [_IMAGE_REFUSAL], "usageMetadata": _REFUSAL_READING_FROM_CACHE}
+                )
+            )
+            upstream.post(url__startswith="https://backup.invalid").mock(
+                return_value=httpx.Response(
+                    200, json={"candidates": [_SERVED_IMAGE], "usageMetadata": _SERVED_READING_FROM_CACHE}
+                )
+            )
+            await _served_image_from(router, _refused_request_on_a_shared_logging_object("aimage_generation"))
+        counted: Final = (
+            _image_minute_and_day_tokens(router, "refuser"),
+            _image_minute_and_day_tokens(router, "backup"),
+        )
+    finally:
+        router.discard()
+
+    assert counted == ((refuser_minute_tokens, 1000), (backup_minute_tokens, 300))

@@ -2195,3 +2195,66 @@ async def test_workers_in_different_timezones_share_one_count_for_the_same_minut
     await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
 
     assert await _picked(routing, _capped_deployments(limits), sync_mode) == expected
+
+
+_USAGE_READING_30_OF_50_TOKENS_FROM_CACHE: Final = {
+    "prompt_tokens": 45,
+    "completion_tokens": 5,
+    "total_tokens": 50,
+    "prompt_tokens_details": {"cached_tokens": 30},
+}
+
+
+def _billed_failure_reading_30_of_50_tokens_from_cache(setting: Mapping[str, bool]) -> Mapping[str, object]:
+    model_info: Final = {"id": DEPLOYMENT_ID, **setting}
+    return {
+        "litellm_params": {
+            "metadata": {**KWARGS["litellm_params"]["metadata"], "model_info": model_info},
+            "model_info": model_info,
+        },
+        "standard_logging_object": {
+            "model_group": KWARGS["litellm_params"]["metadata"]["model_group"],
+            "model_id": DEPLOYMENT_ID,
+            "total_tokens": 50,
+            "metadata": {"usage_object": _USAGE_READING_30_OF_50_TOKENS_FROM_CACHE},
+        },
+    }
+
+
+def _counted_minutes(cache: DualCache) -> list[object]:
+    minutes: Final = (cache.get_cache(key="gemini-embedding-001_map") or {})[DEPLOYMENT_ID]
+    return [minute for name, minute in minutes.items() if name not in ("latency_normalized", "latency")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("setting", "minute_tokens"),
+    [
+        pytest.param({}, 50, id="unset-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": True}, 50, id="true-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": False}, 20, id="false-leaves-cache-reads-out"),
+    ],
+)
+async def test_a_billed_failure_counts_the_cache_reads_an_identical_success_would_toward_latency_routing_tpm(
+    setting: Mapping[str, bool], minute_tokens: int, sync_mode: bool
+) -> None:
+    failed: Final = DualCache()
+    succeeded: Final = DualCache()
+    failure: Final = _billed_failure_reading_30_of_50_tokens_from_cache(setting)
+    success: Final = {
+        "kwargs": {"litellm_params": {**KWARGS["litellm_params"], "model_info": {"id": DEPLOYMENT_ID, **setting}}},
+        "response_obj": _chat_response_reading_30_of_50_tokens_from_cache(),
+        "start_time": datetime(2026, 1, 1, 12, 0, 0),
+        "end_time": datetime(2026, 1, 1, 12, 0, 2),
+    }
+
+    if sync_mode:
+        LowestLatencyLoggingHandler(router_cache=failed).log_failure_event(failure, None, 0.0, 3.0)
+        LowestLatencyLoggingHandler(router_cache=succeeded).log_success_event(**success)
+    else:
+        await LowestLatencyLoggingHandler(router_cache=failed).async_log_failure_event(failure, None, 0.0, 3.0)
+        await LowestLatencyLoggingHandler(router_cache=succeeded).async_log_success_event(**success)
+
+    assert _counted_minutes(failed) == _counted_minutes(succeeded)
+    assert _counted_minutes(failed) == [{"tpm": minute_tokens, "rpm": 1}]

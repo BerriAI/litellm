@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Final
 from litellm.constants import ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.router_deprecated import renamed_router_param
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import deployment_tpm_tokens
 from litellm.types.utils import FailureLoggedCost
 
 if TYPE_CHECKING:
@@ -46,6 +47,7 @@ class BilledDeploymentTokens:
     deployment_name: str
     model_group: str | None
     tokens: int
+    tpm_tokens: int
 
 
 def billed_deployment_tokens(kwargs: Mapping[str, object]) -> BilledDeploymentTokens | None:
@@ -61,7 +63,11 @@ def billed_deployment_tokens(kwargs: Mapping[str, object]) -> BilledDeploymentTo
     if deployment_name is None or not isinstance(deployment_id, (str, int)):
         return None
     return BilledDeploymentTokens(
-        str(deployment_id), deployment_name, model_group if isinstance(model_group, str) else None, tokens
+        str(deployment_id),
+        deployment_name,
+        model_group if isinstance(model_group, str) else None,
+        tokens,
+        deployment_tpm_tokens(kwargs, None, tokens),
     )
 
 

@@ -1552,8 +1552,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stash_failure_logged: bool = False
         self._stash_billed_by_continuation: bool = False
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
-        self._failure_logged_cost_owed_on_success: float = 0.0
-        self._failure_logged_tokens_owed_on_success: int = 0
+        self._failure_logged_owed_on_success: FailureLoggedCost = FailureLoggedCost(0.0)
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
         self.logging_only_guardrail_masked: bool = False
@@ -3969,9 +3968,9 @@ class Logging(LiteLLMLoggingBaseClass):
             return
         self._failed_attempts_owed_on_success = (*self._failed_attempts_owed_on_success, attempt)
         if failure_logged:
-            self._failure_logged_cost_owed_on_success = self._failure_logged_cost_owed_on_success + attempt[1]
-            self._failure_logged_tokens_owed_on_success = (
-                self._failure_logged_tokens_owed_on_success + attempt[0].total_tokens
+            self._failure_logged_owed_on_success = FailureLoggedCost(
+                self._failure_logged_owed_on_success.cost + attempt[1],
+                (*self._failure_logged_owed_on_success.usages, attempt[0]),
             )
 
     def _carry_parked_success(self) -> bool:
@@ -4022,7 +4021,7 @@ class Logging(LiteLLMLoggingBaseClass):
             return combined_usage
         self.model_call_details["response_cost"] = own_cost + partial_cost
         self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(
-            partial_cost, partial_usage.total_tokens
+            partial_cost, (partial_usage,)
         )
         if self.cost_breakdown is not None:
             self.cost_breakdown = self.cost_breakdown | CostBreakdown(
@@ -4057,8 +4056,8 @@ class Logging(LiteLLMLoggingBaseClass):
             else FailureLoggedCost(0.0)
         )
         self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(
-            self._failure_logged_cost_owed_on_success + continued_partial.cost,
-            self._failure_logged_tokens_owed_on_success + continued_partial.total_tokens,
+            self._failure_logged_owed_on_success.cost + continued_partial.cost,
+            (*self._failure_logged_owed_on_success.usages, *continued_partial.usages),
         )
         if self.cost_breakdown is not None:
             self.cost_breakdown = _with_failed_attempts_cost(self.cost_breakdown, own_cost, failed_attempts_cost)

@@ -585,3 +585,60 @@ async def test_cost_based_routing_counts_an_image_refusal_from_a_fallback_after_
             await router.aimage_generation(model="image", prompt="a single small red dot")
 
     assert refusing.call_count == 1
+
+
+_USAGE_READING_30_OF_50_TOKENS_FROM_CACHE: Final = {
+    "prompt_tokens": 45,
+    "completion_tokens": 5,
+    "total_tokens": 50,
+    "prompt_tokens_details": {"cached_tokens": 30},
+}
+
+
+def _billed_failure_reading_30_of_50_tokens_from_cache(setting: dict[str, bool]) -> dict[str, object]:
+    failure: Final = _failure(50)
+    params: Final = failure["litellm_params"]
+    logged: Final = failure["standard_logging_object"]
+    assert isinstance(params, dict) and isinstance(logged, dict)
+    model_info: Final = {"id": DEPLOYMENT_ID, **setting}
+    return {
+        "litellm_params": {"metadata": {**params["metadata"], "model_info": model_info}, "model_info": model_info},
+        "standard_logging_object": {
+            **logged,
+            "metadata": {**logged["metadata"], "usage_object": _USAGE_READING_30_OF_50_TOKENS_FROM_CACHE},
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("setting", "minute_tokens"),
+    [
+        pytest.param({}, 50, id="unset-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": True}, 50, id="true-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": False}, 20, id="false-leaves-cache-reads-out"),
+    ],
+)
+async def test_a_billed_failure_counts_the_cache_reads_an_identical_success_would_toward_cost_routing_tpm(
+    setting: dict[str, bool], minute_tokens: int, use_async: bool
+) -> None:
+    failed: Final = DualCache()
+    succeeded: Final = DualCache()
+    failure: Final = _billed_failure_reading_30_of_50_tokens_from_cache(setting)
+    success: Final = {
+        "kwargs": {"litellm_params": {**KWARGS["litellm_params"], "model_info": {"id": DEPLOYMENT_ID, **setting}}},
+        "response_obj": _chat_response_reading_30_of_50_tokens_from_cache(),
+        "start_time": datetime(2026, 1, 1, 12, 0, 0),
+        "end_time": datetime(2026, 1, 1, 12, 0, 2),
+    }
+
+    if use_async:
+        await LowestCostLoggingHandler(router_cache=failed).async_log_failure_event(failure, None, None, None)
+        await LowestCostLoggingHandler(router_cache=succeeded).async_log_success_event(**success)
+    else:
+        LowestCostLoggingHandler(router_cache=failed).log_failure_event(failure, None, None, None)
+        LowestCostLoggingHandler(router_cache=succeeded).log_success_event(**success)
+
+    assert _recorded_minute_counters(failed) == _recorded_minute_counters(succeeded)
+    assert _recorded_minute_counters(failed) == {"tpm": minute_tokens, "rpm": 1}

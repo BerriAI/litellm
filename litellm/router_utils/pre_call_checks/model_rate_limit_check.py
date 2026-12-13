@@ -547,7 +547,9 @@ class ModelRateLimitingCheck(CustomLogger):
                 await async_io_token_refund_failure(self.usage, kwargs)
                 return
             await async_io_token_reconcile_success(self.usage, kwargs, None)
-            await self._async_count_tokens(kwargs, billed.deployment_id, billed.deployment_name, billed.tokens)
+            await self._async_count_tokens(
+                kwargs, billed.deployment_id, billed.deployment_name, billed.tokens, billed.tpm_tokens
+            )
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def log_success_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
@@ -589,4 +591,4 @@ class ModelRateLimitingCheck(CustomLogger):
                 io_token_refund_failure(self.usage, kwargs)
                 return
             io_token_reconcile_success(self.usage, kwargs, None)
-            self._count_tokens(kwargs, billed.deployment_id, billed.deployment_name, billed.tokens)
+            self._count_tokens(kwargs, billed.deployment_id, billed.deployment_name, billed.tokens, billed.tpm_tokens)

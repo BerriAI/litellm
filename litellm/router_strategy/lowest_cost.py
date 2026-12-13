@@ -168,7 +168,7 @@ class LowestCostLoggingHandler(CustomLogger):
         billed: Final = billed_deployment_tokens(kwargs)
         if billed is None or billed.model_group is None:
             return
-        self._count_usage(billed.model_group, billed.deployment_id, billed.tokens)
+        self._count_usage(billed.model_group, billed.deployment_id, billed.tpm_tokens)
 
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_log_failure_event(
@@ -177,7 +177,7 @@ class LowestCostLoggingHandler(CustomLogger):
         billed: Final = billed_deployment_tokens(kwargs)
         if billed is None or billed.model_group is None:
             return
-        await self._async_count_usage(billed.model_group, billed.deployment_id, billed.tokens)
+        await self._async_count_usage(billed.model_group, billed.deployment_id, billed.tpm_tokens)
 
     def _count_usage(self, model_group: str, deployment_id: str, tokens: int) -> None:
         cost_key: Final = f"cost_map:{model_group}"

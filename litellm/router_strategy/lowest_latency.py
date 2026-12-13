@@ -164,7 +164,7 @@ def _with_billed_usage(usage: object, billed: BilledDeploymentTokens, minute: st
             **deployment,
             minute: {
                 **counts,
-                "tpm": (tpm if isinstance(tpm, int) else 0) + billed.tokens,
+                "tpm": (tpm if isinstance(tpm, int) else 0) + billed.tpm_tokens,
                 "rpm": (rpm if isinstance(rpm, int) else 0) + 1,
             },
         },
@@ -413,7 +413,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
             value=_with_billed_usage(self.router_cache.get_cache(key=latency_key), billed, _precise_minute(now)),
             ttl=self.routing_args.ttl,
         )
-        self._increment_shared_usage(billed.model_group, billed.deployment_id, _shared_minute(now), billed.tokens)
+        self._increment_shared_usage(billed.model_group, billed.deployment_id, _shared_minute(now), billed.tpm_tokens)
 
     async def _async_count_billed_usage(self, billed: BilledDeploymentTokens, model_group: str) -> None:
         now: Final = self.clock()
@@ -422,7 +422,9 @@ class LowestLatencyLoggingHandler(CustomLogger):
         await self.router_cache.async_set_cache(
             key=latency_key, value=_with_billed_usage(usage, billed, _precise_minute(now)), ttl=self.routing_args.ttl
         )
-        await self._async_increment_shared_usage(model_group, billed.deployment_id, _shared_minute(now), billed.tokens)
+        await self._async_increment_shared_usage(
+            model_group, billed.deployment_id, _shared_minute(now), billed.tpm_tokens
+        )
 
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_log_failure_event(

@@ -427,7 +427,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         current_minute: Final = get_utc_datetime().strftime("%H-%M")
         self.usage.increment_sync(
             UsageCounter.for_deployment(billed.deployment_id, billed.deployment_name, "tpm", current_minute),
-            billed.tokens,
+            billed.tpm_tokens,
             self.routing_args.ttl,
         )
 
@@ -445,7 +445,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         await self.async_increment_tpm(
             deployment_id=billed.deployment_id,
             deployment_name=billed.deployment_name,
-            tokens=billed.tokens if counted_tokens is None else max(0, billed.tokens - counted_tokens),
+            tokens=billed.tpm_tokens if counted_tokens is None else max(0, billed.tpm_tokens - counted_tokens),
         )
 
     @with_service_target(ROUTER_USAGE_TARGET)
