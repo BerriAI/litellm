@@ -13,6 +13,7 @@ import respx
 
 import litellm
 from litellm.llms.custom_httpx.stream_close import SupportsAclose
+from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
 from litellm.router_rust.invoke.streaming import _RECORDINGS
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
@@ -491,6 +492,8 @@ async def test_stream_holds_the_only_deployment_slot_until_closed_or_exhausted(
 
     first: Final = await open_stream()
     assert isinstance(first, AsyncIterator) and isinstance(first, SupportsAclose)
+    if endpoint != "completions":
+        assert isinstance(getattr(first, "inner", first), BaseResponsesAPIStreamingIterator)
     if end != "close-before-read":
         assert await anext(aiter(first)) is not None
     with pytest.raises(litellm.RateLimitError, match="max_parallel_requests"):
