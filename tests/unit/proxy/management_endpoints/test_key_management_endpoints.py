@@ -21756,7 +21756,7 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
             (_DETACH_KEY_SQL, ACCESS_GROUP_SYNC_TOKEN, ["ag-drop"]),
         ]
     )
-    assert sorted(group for call in invalidate_cache.await_args_list for group in call.args[0]) == ["ag-add", "ag-drop"]
+    assert sorted(tuple(call.args[0]) for call in invalidate_cache.await_args_list) == [("ag-add",), ("ag-drop",)]
 
     authorized_models = await _authorized_models_for_key(
         access_groups,
