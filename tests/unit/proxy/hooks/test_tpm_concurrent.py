@@ -21,6 +21,7 @@ from typing import Any, Final
 import pytest
 
 from litellm.caching.caching import DualCache
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.hooks import parallel_request_limiter_v3
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
@@ -1029,4 +1030,21 @@ def test_reservation_skips_the_history_a_compaction_item_replaces(rate_limiter):
         handler, compacted_request, model="gpt-4o", call_type="aresponses"
     ) == estimate_precise_input_tokens(
         handler, {**compacted_request, "input": _SUMMARY_INPUT}, model="gpt-4o", call_type="aresponses"
+    )
+
+
+def test_reservation_skips_resent_gemini_web_searches(rate_limiter: tuple[RateLimitHandler, DualCache]) -> None:
+    handler, _cache = rate_limiter
+    question: Final = {"role": "user", "content": "Find a fruit tree"}
+    follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+    request: Final = {"model": "gpt-4o", "input": [question, *searches, follow_up], "max_output_tokens": 1}
+
+    assert estimate_input_and_output_tokens(data=request, call_type="aresponses") == estimate_input_and_output_tokens(
+        data={**request, "input": [question, follow_up]}, call_type="aresponses"
+    )
+    assert estimate_precise_input_tokens(
+        handler, request, model="gpt-4o", call_type="aresponses"
+    ) == estimate_precise_input_tokens(
+        handler, {**request, "input": [question, follow_up]}, model="gpt-4o", call_type="aresponses"
     )

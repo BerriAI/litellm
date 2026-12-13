@@ -8948,6 +8948,35 @@ def test_capture_rate_without_the_admin_key_is_503(client, monkeypatch):
     assert "OPENAI_ADMIN_KEY" in response.json()["detail"]
 
 
+def test_capture_rate_for_anthropic_without_its_admin_key_is_503_and_reads_the_configured_workspaces(
+    client, monkeypatch
+):
+    from litellm.proxy.spend_tracking.spend_capture_rate import ProviderBillingCredentialMissing
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr(
+        ps, "general_settings", {"spend_capture_rate_check": {"anthropic_workspace_ids": ["wrkspc_prod"]}}
+    )
+    seen = {}
+
+    async def fake_report(prisma_client, **kwargs):
+        seen.update(kwargs)
+        return ProviderBillingCredentialMissing("anthropic", "ANTHROPIC_ADMIN_KEY")
+
+    monkeypatch.setattr(spend_management_endpoints, "capture_rate_report", fake_report)
+    app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
+    try:
+        response = client.get(
+            "/spend/capture_rate?provider=anthropic&start_date=2026-09-17&end_date=2026-09-23",
+            headers={"Authorization": "Bearer sk-test"},
+        )
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+    assert response.status_code == 503, response.text
+    assert "ANTHROPIC_ADMIN_KEY" in response.json()["detail"]
+    assert (seen["provider"], tuple(seen["anthropic_workspace_ids"])) == ("anthropic", ("wrkspc_prod",))
+
+
 def test_capture_rate_rejects_a_reversed_range(client, monkeypatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
     app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
@@ -8977,6 +9006,7 @@ def test_capture_rate_rejects_a_range_over_the_maximum(client, monkeypatch):
         threshold,
         upper_threshold=None,
         openai_project_ids=(),
+        anthropic_workspace_ids=(),
         bedrock_scope=None,
         azure_scope=None,
         gcp_scope=None,
