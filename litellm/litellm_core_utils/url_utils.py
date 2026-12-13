@@ -265,7 +265,7 @@ def _format_host_header(hostname: str, port: int, default_port: int) -> str:
     return f"{bracketed}:{port}"
 
 
-def _sockaddr_host(sockaddr: _SockAddr) -> str:
+def _sockaddr_host(sockaddr: _SockAddr, *, invalid_host: type[SSRFError] = OutboundDNSResolutionError) -> str:
     """Return the host element of a ``getaddrinfo`` sockaddr as ``str``.
 
     ``getaddrinfo`` with ``IPPROTO_TCP`` returns AF_INET / AF_INET6 sockaddrs
@@ -277,7 +277,7 @@ def _sockaddr_host(sockaddr: _SockAddr) -> str:
     """
     host: Final = sockaddr[0]
     if not isinstance(host, str):
-        raise SSRFError(f"getaddrinfo returned non-string host: {host!r}")
+        raise invalid_host(f"getaddrinfo returned non-string host: {host!r}")
     return host
 
 
@@ -296,6 +296,28 @@ def _is_host_allowlisted(hostname: str, effective_port: int) -> bool:
     candidates: Final[set[str]] = {host_repr, f"{host_repr}:{effective_port}"}
     allowlist: Final[set[str]] = {_normalize_host(entry) for entry in configured if entry}
     return bool(candidates & allowlist)
+
+
+def _resolve_host(hostname: str, port: int) -> Sequence[tuple[int, int, int, str, _SockAddr]]:
+    try:
+        addrinfo: Final = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
+    except (socket.gaierror, UnicodeError) as exc:
+        raise OutboundDNSResolutionError(f"DNS resolution failed for '{hostname}': {exc}") from exc
+
+    if not addrinfo:
+        raise OutboundDNSResolutionError(f"No addresses found for '{hostname}'")
+    return addrinfo
+
+
+def _checked_ip(sockaddr: _SockAddr, *, invalid_host: type[SSRFError]) -> str:
+    ip: Final = _sockaddr_host(sockaddr, invalid_host=invalid_host)
+    if _is_blocked_ip(ip):
+        raise SSRFError(
+            f"URL targets a blocked address ({ip}). "
+            "If this is a legitimate internal service, add the host "
+            "to `user_url_allowed_hosts` in general_settings."
+        )
+    return ip
 
 
 def validate_url(url: str) -> tuple[str, str]:

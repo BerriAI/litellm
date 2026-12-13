@@ -1,6 +1,9 @@
 import asyncio
 import socket
 import threading
+from collections.abc import AsyncIterator, Mapping, Sequence
+from types import MappingProxyType
+from typing import Final
 
 import httpx
 import pytest
@@ -8,6 +11,7 @@ import pytest
 import litellm
 from litellm.litellm_core_utils import url_utils
 from litellm.litellm_core_utils.url_utils import (
+    OutboundDNSResolutionError,
     SSRFError,
     _is_blocked_ip,
     assert_same_origin,
@@ -161,7 +165,7 @@ class TestValidateUrl:
         assert "key=value" in rewritten
 
     def test_dns_failure_raises(self, mock_dns_failure):
-        with pytest.raises(SSRFError, match="DNS resolution failed"):
+        with pytest.raises(OutboundDNSResolutionError, match="DNS resolution failed"):
             validate_url("http://this-domain-does-not-exist-xyz123.invalid/test")
 
     def test_blocks_localhost_hostname(self, monkeypatch):
