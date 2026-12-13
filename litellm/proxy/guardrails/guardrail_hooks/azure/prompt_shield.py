@@ -4,20 +4,20 @@ Azure Prompt Shield Native Guardrail Integrationfor LiteLLM
 """
 
 import math
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, NoReturn, cast
 
 from fastapi import HTTPException
 
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.guardrail_cost import (
+    AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT,
+    azure_prompt_shield_guardrail_cost,
+)
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
-)
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
-    AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT,
-    azure_prompt_shield_guardrail_cost,
 )
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks
@@ -40,9 +40,9 @@ if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.types.guardrails import LitellmParams
     from litellm.types.proxy.guardrails.guardrail_hooks.azure.azure_prompt_shield import (
+        AzurePromptShieldGuardrailConfigModel,
         AzurePromptShieldGuardrailResponse,
     )
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
 
 
 # Per-invocation billing counters. A ContextVar rather than request metadata: the
@@ -125,8 +125,8 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
 
     Configuration:
         guardrail_name: Name of the guardrail instance
-        api_key: Azure Prompt Shield API key
-        api_base: Azure Prompt Shield API endpoint
+        api_base: Azure Content Safety endpoint
+        api_key: Azure Content Safety API key. Omit it to authenticate with Microsoft Entra ID
         default_on: Whether to enable by default
     """
 
@@ -135,9 +135,10 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
     def __init__(
         self,
         guardrail_name: str,
-        api_key: str,
-        api_base: str,
-        **kwargs,
+        api_key: str | None = None,
+        api_base: str | None = None,
+        entra_token_provider: Callable[[], str] | None = None,
+        **kwargs: object,
     ):
         """Initialize Azure Prompt Shield guardrail handler."""
         # AzureGuardrailBase.__init__ stores api_key, api_base, api_version,
@@ -145,6 +146,7 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
         super().__init__(
             api_key=api_key,
             api_base=api_base,
+            entra_token_provider=entra_token_provider,
             guardrail_name=guardrail_name,
             supported_event_hooks=list(self.get_supported_event_hooks()),
             **kwargs,
@@ -223,7 +225,7 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> GenericGuardrailAPIInputs:
@@ -330,14 +332,14 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
 
     def _process_response(
         self,
-        response: dict | None,  # mutable-ok: matches CustomGuardrail._process_response signature
-        request_data: dict,  # mutable-ok: matches CustomGuardrail._process_response signature
+        response: dict[str, object] | None,  # mutable-ok: matches CustomGuardrail._process_response signature
+        request_data: dict[str, object],  # mutable-ok: matches CustomGuardrail._process_response signature
         start_time: float | None = None,
         end_time: float | None = None,
         duration: float | None = None,
         event_type: GuardrailEventHooks | None = None,
         original_inputs: dict | None = None,  # mutable-ok: matches CustomGuardrail._process_response signature
-    ) -> dict | None:  # mutable-ok: matches CustomGuardrail._process_response return
+    ) -> dict[str, object] | None:  # mutable-ok: matches CustomGuardrail._process_response return
         """Override to attach the Azure billing tracing detail (usage counters and
         estimated cost) and the ``azure`` provider label to the recorded guardrail
         information. Follows the OpenAI moderation override pattern
@@ -363,7 +365,7 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
     def _process_error(
         self,
         e: Exception,
-        request_data: dict,  # mutable-ok: matches CustomGuardrail._process_error signature
+        request_data: dict[str, object],  # mutable-ok: matches CustomGuardrail._process_error signature
         start_time: float | None = None,
         end_time: float | None = None,
         duration: float | None = None,
@@ -389,7 +391,7 @@ class AzureContentSafetyPromptShieldGuardrail(AzureGuardrailBase, CustomGuardrai
         raise e
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> "type[AzurePromptShieldGuardrailConfigModel]":
         """
         Get the config model for the Azure Prompt Shield guardrail.
         """

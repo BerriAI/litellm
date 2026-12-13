@@ -1,4 +1,5 @@
 import { organizationKeys, useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useUserModels } from "@/app/(dashboard)/hooks/models/useModels";
 import OrganizationFilters, { FilterState } from "@/app/(dashboard)/organizations/OrganizationFilters";
 import { useQueryClient } from "@tanstack/react-query";
@@ -13,7 +14,7 @@ import { OrgCreateDialog } from "@/components/organization/org-create/OrgCreateD
 import OrganizationInfoView from "@/components/organization/organization_view";
 import { ORGANIZATION_TAB_URL_KEY, ORGANIZATION_TABS } from "@/components/organization/organizationTabs";
 import { Button } from "@/components/ui/button";
-import { Page, PageContent } from "@/components/shared/Page";
+import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderControls, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 
 import OrganizationsTable from "./OrganizationsTable";
@@ -33,6 +34,7 @@ const ORGANIZATION_DETAIL_URL_KEYS = { tab: ORGANIZATION_TAB_URL_KEY };
 
 const OrganizationsPanel: React.FC<OrganizationsPanelProps> = ({ userRole, accessToken, premiumUser }) => {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const [{ org: selectedOrgId }, setOrganizationDetail] = useQueryStates(ORGANIZATION_DETAIL_STATE, {
     history: "push",
     urlKeys: ORGANIZATION_DETAIL_URL_KEYS,
@@ -102,36 +104,34 @@ const OrganizationsPanel: React.FC<OrganizationsPanelProps> = ({ userRole, acces
 
   if (!premiumUser) {
     return (
-      <Page>
-        <PageContent>
-          <PageHeader>
-            <PageHeaderTitle>
-              <Building2 />
-              {t("shell.nav.items.organizations")}
-            </PageHeaderTitle>
-            <PageHeaderDescription>
-              <Trans
-                i18nKey="organizations.panel.enterpriseNotice"
-                components={{
-                  pricing: (
-                    <a
-                      href="https://www.litellm.ai/#pricing"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-primary underline-offset-4 hover:underline"
-                    />
-                  ),
-                }}
-              />
-            </PageHeaderDescription>
-          </PageHeader>
-        </PageContent>
-      </Page>
+      <PageContent>
+        <PageHeader>
+          <PageHeaderTitle>
+            <Building2 />
+            {t("shell.nav.items.organizations")}
+          </PageHeaderTitle>
+          <PageHeaderDescription>
+            <Trans
+              i18nKey="organizations.panel.enterpriseNotice"
+              components={{
+                pricing: (
+                  <a
+                    href="https://www.litellm.ai/#pricing"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-primary underline-offset-4 hover:underline"
+                  />
+                ),
+              }}
+            />
+          </PageHeaderDescription>
+        </PageHeader>
+      </PageContent>
     );
   }
 
   return (
-    <Page>
+    <>
       <PageContent>
         <PageHeader>
           <PageHeaderTitle>
@@ -150,7 +150,7 @@ const OrganizationsPanel: React.FC<OrganizationsPanelProps> = ({ userRole, acces
             organizationId={selectedOrgId}
             onClose={() => void setOrganizationDetail(null)}
             accessToken={accessToken}
-            is_org_admin={true}
+            is_org_admin={!controlPlane || controlPlane.canWrite}
             is_proxy_admin={userRole === "Admin"}
             userModels={userModels}
           />
@@ -188,7 +188,7 @@ const OrganizationsPanel: React.FC<OrganizationsPanelProps> = ({ userRole, acces
         onOk={confirmDelete}
         confirmLoading={isDeleting}
       />
-    </Page>
+    </>
   );
 };
 

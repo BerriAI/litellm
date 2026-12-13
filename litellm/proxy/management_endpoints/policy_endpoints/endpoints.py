@@ -47,6 +47,7 @@ from litellm.proxy.guardrails.guardrail_registry import GuardrailRegistry
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.policy_engine import (
     PolicyGuardrailsResponse,
@@ -123,7 +124,7 @@ class ApplyPoliciesListResult(TypedDict):
 async def apply_policies(
     policy_names: list[str] | None,
     inputs: GenericGuardrailAPIInputs,
-    request_data: dict,
+    request_data: dict[str, object],
     input_type: Literal["request", "response"],
     proxy_logging_obj: "LiteLLMLoggingObj",
     guardrail_names: list[str] | None = None,
@@ -216,7 +217,7 @@ async def apply_policies(
 
 def _chat_body_from_inputs(
     inputs: GenericGuardrailAPIInputs, agent_id: str, request_data: Mapping[str, object]
-) -> dict:
+) -> dict[str, object]:
     """Build a chat completion request body from guardrail inputs and agent_id."""
     messages: list[dict]
     structured: Final = inputs.get("structured_messages")
@@ -284,6 +285,7 @@ class TestPoliciesAndGuardrailsRequest(LiteLLMBaseModel):
 
 @router.post(
     "/utils/test_policies_and_guardrails",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["utils"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -380,7 +382,6 @@ async def test_policies_and_guardrails(
                     )
             results.append(item)
         return ApplyPoliciesListResult(results=results)
-        raise ValueError("Either inputs or inputs_list must be provided")
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -569,6 +570,7 @@ async def get_policy_info(
 
 @router.post(
     "/policy/test",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["policy management"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=PolicyTestResponse,
@@ -735,6 +737,7 @@ def _validate_enrichment_request(data: EnrichTemplateRequest) -> tuple[dict, dic
 
 @router.post(
     "/policy/templates/enrich",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["policy management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -895,6 +898,7 @@ async def _stream_competitor_events(
 
 @router.post(
     "/policy/templates/enrich/stream",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["policy management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -1145,6 +1149,7 @@ class SuggestTemplatesRequest(LiteLLMBaseModel):
 
 @router.post(
     "/policy/templates/suggest",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["policy management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -1153,7 +1158,7 @@ async def suggest_policy_templates(
     data: SuggestTemplatesRequest,
     request: Request,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-) -> dict:
+) -> dict[str, object]:
     """
     Use AI to suggest policy templates based on attack examples and descriptions.
 
@@ -1192,6 +1197,7 @@ class TestPolicyTemplateResponse(TypedDict):
 
 @router.post(
     "/policy/templates/test",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["policy management"],
     dependencies=[Depends(user_api_key_auth)],
 )

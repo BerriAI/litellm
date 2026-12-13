@@ -9,10 +9,10 @@ import asyncio
 import contextlib
 import math
 import sys
-from collections.abc import AsyncGenerator, Callable, Generator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, TypeVar
 
 from litellm._logging import verbose_router_logger
 
@@ -45,6 +45,16 @@ else:
 
     def _rearm(scope: _Scope, when: float) -> None:
         scope.update(when)
+
+
+_T = TypeVar("_T")
+
+
+async def within_deadline(deadline: float, step: Awaitable[_T]) -> _T:
+    """``asyncio.wait_for`` up to a loop-time deadline, but always in the calling task, which 3.10 and 3.11's
+    ``wait_for`` is not, so context variables the step sets, like a rate limiter's request stash, stay visible."""
+    async with _timeout_at(deadline):
+        return await step
 
 
 TOTAL_TIMEOUT_HEADER: Final = "x-litellm-total-timeout"
@@ -105,7 +115,7 @@ class TotalTimeoutExpired(TimeoutError):
 
 
 class TotalDeadline:
-    __slots__ = ("_at", "_clock", "_released", "_scope", "_scope_at", "from_body")
+    __slots__ = ("_at", "_clock", "_holds", "_released", "_scope", "_scope_at", "from_body")
 
     def __init__(
         self, at: float, clock: Callable[[], float], scope: _Scope, scope_at: float, *, from_body: bool
@@ -115,6 +125,7 @@ class TotalDeadline:
         self._scope: Final = scope
         self._scope_at: Final = scope_at
         self._released: bool = False
+        self._holds: int = 0
         self.from_body: Final = from_body
 
     def expired(self) -> bool:
@@ -132,11 +143,14 @@ class TotalDeadline:
         if self._released:
             yield
             return
-        _disarm(self._scope)
+        if self._holds == 0:
+            _disarm(self._scope)
+        self._holds += 1
         try:
             yield
         finally:
-            if not self._released:
+            self._holds -= 1
+            if self._holds == 0 and not self._released:
                 _rearm(self._scope, self._scope_at)
 
     def release(self) -> None:

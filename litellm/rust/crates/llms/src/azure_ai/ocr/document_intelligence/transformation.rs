@@ -8,7 +8,7 @@ use litellm_auth::{InputSource, Sourced};
 use litellm_auth_azure::{AzureAuthInputs, SECRET_NAMES as AZURE_AUTH_SECRET_NAMES};
 use litellm_core_utils::{call_arguments::CallArguments, url_utils::ApiUrl};
 use litellm_llms_types::serde_compat::FiniteF64;
-use litellm_python_compat::pydantic::LaxI64;
+use litellm_python_compat::pydantic::ValidatedI64;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -174,7 +174,7 @@ struct AzureDocumentIntelligenceAnalyzeResult {
 #[derive(Clone, Debug, Deserialize)]
 struct AzureDocumentIntelligencePage {
     #[serde(rename = "pageNumber")]
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pub page_number: Option<i64>,
     #[serde_as(deserialize_as = "Option<FiniteF64>")]
     pub width: Option<f64>,
@@ -723,7 +723,8 @@ fn transform_completed_response(
                     .iter()
                     .flat_map(|page| page.spans.iter().flatten()),
             )
-        });
+        })
+        .filter(|content| span_text_bytes(content, &result.pages) <= content.text.len());
     let pages = result
         .pages
         .into_iter()
@@ -745,6 +746,14 @@ fn transform_completed_response(
             .unwrap_or_default(),
         ..LiteLLMOcrResponse::new(model, pages)
     })
+}
+
+fn span_text_bytes(content: &IndexedText<'_>, pages: &[AzureDocumentIntelligencePage]) -> usize {
+    pages
+        .iter()
+        .flat_map(|page| page.spans.iter().flatten())
+        .map(|span| content.slice(span).len())
+        .fold(0, usize::saturating_add)
 }
 
 fn transform_azure_page(

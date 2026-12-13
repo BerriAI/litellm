@@ -1,4 +1,3 @@
-
 import gzip
 import itertools
 import json
@@ -8,7 +7,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from itertools import chain
-from typing import Final
+from typing import Final, Literal, cast
 from unittest.mock import Mock
 
 import httpx
@@ -20,13 +19,14 @@ from litellm._logging import verbose_logger
 from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import CONVERTED_SYSTEM_NOTE
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
 from litellm.llms.vertex_ai.gemini import transformation
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     VertexGeminiConfig,
 )
 from litellm.types.llms import openai
 from litellm.types import completion
-from litellm.types.llms.vertex_ai import RequestBody
+from litellm.types.llms.vertex_ai import ContentType, RequestBody
 from tests.unit.conftest import AsyncOnlyImageFetch
 
 
@@ -84,9 +84,7 @@ async def test__transform_request_body_metadata():
         {"role": "user", "content": "hi"},
     ]
     optional_params = {}
-    litellm_params = {
-        "metadata": {"requester_metadata": {"rparam1": "rvalue1", "rparam2": "rvalue2"}}
-    }
+    litellm_params = {"metadata": {"requester_metadata": {"rparam1": "rvalue1", "rparam2": "rvalue2"}}}
     transform_request_params = {
         "messages": messages,
         "model": model,
@@ -127,9 +125,7 @@ async def test__transform_request_body_labels_and_metadata():
         {"role": "user", "content": "hi"},
     ]
     optional_params = {"labels": {"lparam1": "lvalue1", "lparam2": "lvalue2"}}
-    litellm_params = {
-        "metadata": {"requester_metadata": {"rparam1": "rvalue1", "rparam2": "rvalue2"}}
-    }
+    litellm_params = {"metadata": {"requester_metadata": {"rparam1": "rvalue1", "rparam2": "rvalue2"}}}
     transform_request_params = {
         "messages": messages,
         "model": model,
@@ -234,9 +230,7 @@ async def test__transform_request_body_image_config_with_image_size():
     messages = [
         {
             "role": "user",
-            "content": [
-                {"type": "text", "text": "Generate a 4K image of Tokyo skyline"}
-            ],
+            "content": [{"type": "text", "text": "Generate a 4K image of Tokyo skyline"}],
         }
     ]
     optional_params = {
@@ -489,7 +483,9 @@ def _echo_request_parts(request: httpx.Request) -> httpx.Response:
     return httpx.Response(
         200,
         json={
-            "candidates": [{"content": {"parts": [{"text": json.dumps(parts)}], "role": "model"}, "finishReason": "STOP"}],
+            "candidates": [
+                {"content": {"parts": [{"text": json.dumps(parts)}], "role": "model"}, "finishReason": "STOP"}
+            ],
             "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
         },
     )
@@ -886,7 +882,10 @@ def test_a_message_image_that_fails_to_download_still_raises_its_fetch_error(cus
     turns: Final = [
         {
             "role": "user",
-            "content": [{"type": "text", "text": "Describe it"}, {"type": "image_url", "image_url": {"url": image_url}}],
+            "content": [
+                {"type": "text", "text": "Describe it"},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ],
         }
     ]
 
@@ -954,6 +953,109 @@ def test_image_only_user_content_logs_the_blank_text_fixup_at_debug(caplog: pyte
     fixups: Final = tuple(r for r in caplog.records if "No text in user content" in r.getMessage())
     assert tuple(r.levelno for r in fixups) == (logging.DEBUG,)
     assert contents[0]["parts"][-1] == {"text": " "}
+
+
+_EMPTY_USER_MESSAGES: Final = (
+    pytest.param({"role": "user", "content": ""}, id="empty_string"),
+    pytest.param({"role": "user", "content": []}, id="empty_list"),
+    pytest.param({"role": "user", "content": None}, id="null"),
+    pytest.param({"role": "user"}, id="missing"),
+    pytest.param({"role": "user", "content": [{"type": "text", "text": ""}]}, id="empty_text_block"),
+)
+
+
+@pytest.mark.parametrize("empty_user_message", _EMPTY_USER_MESSAGES)
+def test_an_empty_trailing_user_message_still_ends_the_request_on_a_user_turn(
+    empty_user_message: openai.AllMessageValues,
+) -> None:
+    contents: Final = transformation.gemini_convert_messages_with_history(
+        [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello! How can I help?"},
+            empty_user_message,
+        ]
+    )
+
+    assert contents == [
+        {"role": "user", "parts": [{"text": "Hi"}]},
+        {"role": "model", "parts": [{"text": "Hello! How can I help?"}]},
+        {"role": "user", "parts": [{"text": " "}]},
+    ]
+
+
+@pytest.mark.parametrize("malformed_content", [pytest.param(0, id="int"), pytest.param({}, id="object")])
+def test_a_trailing_user_message_with_malformed_content_gets_no_blank_user_turn(malformed_content: object) -> None:
+    contents: Final = transformation.gemini_convert_messages_with_history(
+        cast(
+            list[openai.AllMessageValues],
+            [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+                {"role": "user", "content": malformed_content},
+            ],
+        )
+    )
+
+    assert contents == [
+        {"role": "user", "parts": [{"text": "Hi"}]},
+        {"role": "model", "parts": [{"text": "Hello!"}]},
+    ]
+
+
+_WEATHER_TOOL_CALL: Final = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [
+        {
+            "id": "call_weather",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+        }
+    ],
+}
+_WEATHER_TOOL_RESULT: Final = {"role": "tool", "tool_call_id": "call_weather", "content": "Sunny"}
+
+
+def _all_parts(contents: list[ContentType]) -> list[object]:
+    return list(chain.from_iterable(content["parts"] for content in contents))
+
+
+@pytest.mark.parametrize(
+    "later_turns",
+    [
+        pytest.param(
+            [{"role": "assistant", "content": "Still there?"}, {"role": "user", "content": "Yes"}],
+            id="assistant_reply",
+        ),
+        pytest.param([_WEATHER_TOOL_CALL, _WEATHER_TOOL_RESULT], id="function_call"),
+    ],
+)
+@pytest.mark.parametrize("empty_user_message", _EMPTY_USER_MESSAGES)
+def test_an_empty_user_message_before_later_turns_gets_no_blank_user_turn(
+    empty_user_message: openai.AllMessageValues, later_turns: list[openai.AllMessageValues]
+) -> None:
+    contents: Final = transformation.gemini_convert_messages_with_history(
+        [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!"},
+            empty_user_message,
+            *later_turns,
+        ]
+    )
+
+    assert {"text": " "} not in _all_parts(contents)
+
+
+@pytest.mark.parametrize("empty_user_message", _EMPTY_USER_MESSAGES)
+def test_an_empty_user_message_after_tool_results_gets_no_blank_user_turn(
+    empty_user_message: openai.AllMessageValues,
+) -> None:
+    contents: Final = transformation.gemini_convert_messages_with_history(
+        [{"role": "user", "content": "Weather in Paris?"}, _WEATHER_TOOL_CALL, _WEATHER_TOOL_RESULT, empty_user_message]
+    )
+
+    assert [tuple(part) for part in contents[2]["parts"]] == [("function_response",)]
+    assert {"text": " "} not in _all_parts(contents)
 
 
 @pytest.mark.parametrize("custom_llm_provider, expected_provider", [("gemini", "gemini"), (None, "vertex_ai")])
@@ -1075,7 +1177,16 @@ def _declarations(model: str, tool_choice: str, extra_body: dict[str, object] | 
         ({"toolConfig": {"retrievalConfig": {"languageCode": "en"}}}, False),
         (None, False),
     ],
-    ids=["any", "validated-snake-case", "lowercase-any", "any-named-union-tool", "any-named-other-tool", "auto", "no-mode", "none"],
+    ids=[
+        "any",
+        "validated-snake-case",
+        "lowercase-any",
+        "any-named-union-tool",
+        "any-named-other-tool",
+        "auto",
+        "no-mode",
+        "none",
+    ],
 )
 @pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-4-argon"])
 def test_a_tool_call_forced_through_extra_body_keeps_a_bare_root_union_tool_as_tool_choice_does(
@@ -1088,6 +1199,150 @@ def test_a_tool_call_forced_through_extra_body_keeps_a_bare_root_union_tool_as_t
     assert "parameters" in forced_lookup and "parametersJsonSchema" in free_lookup
     assert lookup == (forced_lookup if forced else free_lookup)
     assert weather == forced_weather
+
+
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(("choice", "mode"), [("validated", "VALIDATED"), ("required", "ANY")])
+def test_gemini_serializes_schema_constrained_tool_choice(
+    provider: Literal["gemini", "vertex_ai"], drop_params: bool, choice: str, mode: str
+) -> None:
+    model: Final = "gemini-3.8-flash"
+    config: Final = GoogleAIStudioGeminiConfig() if provider == "gemini" else VertexGeminiConfig()
+    params: Final = config.map_openai_params(
+        non_default_params={"tools": [_LOOKUP_TOOL], "tool_choice": choice},
+        optional_params={},
+        model=model,
+        drop_params=drop_params,
+    )
+    body: Final = transformation.transform_request_body(
+        messages=[{"role": "user", "content": "Find the record named Atlas"}],
+        model=model,
+        optional_params=params,
+        custom_llm_provider=provider,
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert body["toolConfig"]["functionCallingConfig"]["mode"] == mode
+    assert "parameters" in body["tools"][0]["function_declarations"][0]
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "caller_calling", "expected"),
+    [
+        (
+            "required",
+            {"streamFunctionCallArguments": True},
+            {"mode": "ANY", "streamFunctionCallArguments": True},
+        ),
+        (
+            {"type": "function", "function": {"name": "lookup"}},
+            {"streamFunctionCallArguments": True},
+            {"mode": "ANY", "allowed_function_names": ["lookup"], "streamFunctionCallArguments": True},
+        ),
+        (
+            "required",
+            {"mode": "AUTO", "streamFunctionCallArguments": True},
+            {"mode": "AUTO", "streamFunctionCallArguments": True},
+        ),
+        (
+            {"type": "function", "function": {"name": "lookup"}},
+            {"allowedFunctionNames": ["weather"]},
+            {"allowedFunctionNames": ["weather"]},
+        ),
+    ],
+    ids=["flag-only-keeps-required", "flag-only-keeps-named-function", "caller-mode-wins", "caller-names-win"],
+)
+def test_an_extra_body_function_calling_config_keeps_the_tool_choice_it_does_not_override(
+    tool_choice: str | dict[str, object], caller_calling: dict[str, object], expected: dict[str, object]
+) -> None:
+    model: Final = "gemini-3.8-flash"
+    params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": [_LOOKUP_TOOL], "tool_choice": tool_choice},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    body: Final = transformation.transform_request_body(
+        messages=[{"role": "user", "content": "Find the record named Atlas"}],
+        model=model,
+        optional_params={**params, "extra_body": {"toolConfig": {"functionCallingConfig": caller_calling}}},
+        custom_llm_provider="vertex_ai",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert body["toolConfig"]["functionCallingConfig"] == expected
+
+
+_GEMINI_ANSWER: Final = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": "Hi"}]}, "finishReason": "STOP", "index": 0}],
+    "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4},
+}
+
+
+def _gemini_reply(stream: bool) -> httpx.Response:
+    if stream:
+        return httpx.Response(
+            200,
+            content=f"data: {json.dumps(_GEMINI_ANSWER)}\r\n\r\n".encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+    return httpx.Response(200, json=_GEMINI_ANSWER)
+
+
+@pytest.mark.parametrize(
+    "flag_body",
+    [
+        {"toolConfig": {"functionCallingConfig": {"streamFunctionCallArguments": True}}},
+        {"tool_config": {"function_calling_config": {"stream_function_call_arguments": True}}},
+    ],
+    ids=["camel-case", "snake-case"],
+)
+@pytest.mark.parametrize("with_tools", [True, False], ids=["tools", "no-tools"])
+@pytest.mark.parametrize(
+    ("stream", "drop_params", "sends_flag"),
+    [(False, True, False), (False, False, True), (True, True, True)],
+    ids=["unary-drop-params", "unary-keeps-flag", "stream-keeps-flag"],
+)
+def test_a_deployment_wide_streamed_arguments_flag_leaves_unary_calls_under_drop_params(
+    flag_body: dict[str, object], with_tools: bool, stream: bool, drop_params: bool, sends_flag: bool
+) -> None:
+    tool_params: Final = {"tools": [_LOOKUP_TOOL], "tool_choice": "required"} if with_tools else {}
+    with respx.mock:
+        route: Final = respx.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*").mock(
+            return_value=_gemini_reply(stream)
+        )
+        response: Final = litellm.completion(
+            model="gemini/gemini-3.5-flash",
+            messages=[{"role": "user", "content": "Find the record named Atlas"}],
+            stream=stream,
+            api_key="test-gemini-key",
+            drop_params=drop_params,
+            extra_body=flag_body,
+            **tool_params,
+        )
+        if stream:
+            assert [chunk for chunk in response]
+        sent_body: Final = json.loads(route.calls.last.request.content)
+
+    sent: Final = json.dumps(sent_body)
+    assert ("streamFunctionCallArguments" in sent or "stream_function_call_arguments" in sent) is sends_flag
+    assert not with_tools or sent_body["toolConfig"]["functionCallingConfig"]["mode"] == "ANY"
+    assert with_tools or sends_flag or not {"toolConfig", "tool_config"} & sent_body.keys()
+
+
+def test_gemini_rejects_unknown_tool_choice_even_with_dropping_enabled() -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="validatd") as error:
+        VertexGeminiConfig().map_openai_params(
+            non_default_params={"tool_choice": "validatd"},
+            optional_params={},
+            model="gemini-3.8-flash",
+            drop_params=True,
+        )
+
+    assert error.value.status_code == 400
 
 
 def _gemini_request_body(messages: list[openai.AllMessageValues]) -> RequestBody:
@@ -1137,7 +1392,10 @@ def test_a_mid_conversation_system_message_reaches_gemini_as_a_user_part_after_t
 
     assert body["system_instruction"] == {"parts": [{"text": "You are terse."}, {"text": "Answer in French."}]}
     assert body["contents"] == [
-        {"role": "user", "parts": [{"text": "question 1"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "1 of 8 turns used"}]}
+        {
+            "role": "user",
+            "parts": [{"text": "question 1"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "1 of 8 turns used"}],
+        }
     ]
     assert messages == sent
 
@@ -1271,3 +1529,139 @@ def test_tool_result_cannot_answer_a_call_from_an_earlier_assistant_turn() -> No
 
     with pytest.raises(Exception, match="Missing corresponding tool call"):
         transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-3.8-flash")
+
+
+SPEECH_TTS_MODEL: Final = "gemini-speech-style-tts"
+SPEECH_TEXT_MODEL: Final = "gemini-speech-style-text"
+TTS_TEXT: Final = "Hello from LiteLLM"
+
+
+def _convert_speech_text(
+    speech_metadata: object,
+    model: str = SPEECH_TTS_MODEL,
+    custom_llm_provider: Literal["vertex_ai", "gemini"] = "vertex_ai",
+    drop_params: bool = False,
+) -> list[ContentType]:
+    return transformation.gemini_convert_messages_with_history(
+        messages=[
+            {"role": "user", "content": [{"type": "text", "text": TTS_TEXT, "speech_metadata": speech_metadata}]}
+        ],
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        litellm_params={"drop_params": True} if drop_params else {},
+    )
+
+
+def _text_part(**speech_metadata: str) -> list[ContentType]:
+    part: Final = {"text": TTS_TEXT, "speechMetadata": speech_metadata} if speech_metadata else {"text": TTS_TEXT}
+    return [{"role": "user", "parts": [part]}]
+
+
+@pytest.mark.parametrize(
+    ("speech_metadata", "expected"),
+    [
+        pytest.param({"style": "Whisper"}, _text_part(style="Whisper"), id="style"),
+        pytest.param({"speaker": "Joe"}, _text_part(speaker="Joe"), id="speaker"),
+        pytest.param({"style": "Whisper", "speaker": "Joe"}, _text_part(style="Whisper", speaker="Joe"), id="both"),
+        pytest.param({}, _text_part(), id="empty"),
+        pytest.param({"style": ""}, _text_part(), id="empty-style"),
+    ],
+)
+@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
+def test_gemini_conversion_sends_speech_metadata_to_a_model_that_takes_it(
+    monkeypatch: pytest.MonkeyPatch,
+    custom_llm_provider: Literal["vertex_ai", "gemini"],
+    speech_metadata: Mapping[str, object],
+    expected: list[ContentType],
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, f"{custom_llm_provider}/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": True}
+    )
+
+    assert _convert_speech_text(speech_metadata, custom_llm_provider=custom_llm_provider) == expected
+
+
+def test_gemini_conversion_sends_speech_metadata_to_a_tts_model_missing_from_the_cost_map() -> None:
+    assert _convert_speech_text({"style": "Whisper"}, model="gemini-speech-style-unlisted-tts") == _text_part(
+        style="Whisper"
+    )
+
+
+def test_gemini_conversion_drops_speech_metadata_for_a_tts_model_missing_from_the_cost_map_with_drop_params() -> None:
+    assert _convert_speech_text(
+        {"style": "Whisper"}, model="gemini-speech-style-unlisted-tts", drop_params=True
+    ) == _text_part()
+
+
+def test_gemini_conversion_reads_the_speech_metadata_flag_of_the_calling_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": True})
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": False})
+
+    assert _convert_speech_text({"style": "Whisper"}, custom_llm_provider="vertex_ai") == _text_part(style="Whisper")
+    with pytest.raises(litellm.UnsupportedParamsError, match="does not support speech_metadata"):
+        _convert_speech_text({"style": "Whisper"}, custom_llm_provider="gemini")
+
+
+@pytest.mark.parametrize(
+    ("speech_metadata", "model", "cost_map_row", "message"),
+    [
+        pytest.param(
+            {"style": "Whisper"},
+            SPEECH_TTS_MODEL,
+            {"supports_speech_metadata": False},
+            "does not support",
+            id="flag-false",
+        ),
+        pytest.param(
+            {"speaker": "Joe"},
+            SPEECH_TTS_MODEL,
+            {"supports_speech_metadata": False},
+            "does not support",
+            id="speaker-flag-false",
+        ),
+        pytest.param({"style": "Whisper"}, SPEECH_TEXT_MODEL, {"mode": "chat"}, "does not support", id="text-model"),
+        pytest.param({"style": 3}, SPEECH_TTS_MODEL, {"supports_speech_metadata": True}, "only string", id="not-str"),
+        pytest.param(
+            {"tone": "calm"}, SPEECH_TTS_MODEL, {"supports_speech_metadata": True}, "only string", id="unknown-key"
+        ),
+        pytest.param("Whisper", SPEECH_TTS_MODEL, {"supports_speech_metadata": True}, "only string", id="not-a-dict"),
+    ],
+)
+def test_gemini_conversion_rejects_speech_metadata_it_cannot_send_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+    speech_metadata: object,
+    model: str,
+    cost_map_row: dict[str, object],
+    message: str,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", cost_map_row)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=message) as error:
+        _convert_speech_text(speech_metadata, model=model)
+    assert error.value.status_code == 400
+
+    assert _convert_speech_text(speech_metadata, model=model, drop_params=True) == _text_part()
+
+
+def test_gemini_conversion_rejects_speech_metadata_on_an_assistant_message_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{SPEECH_TTS_MODEL}", {"supports_speech_metadata": True})
+    messages: Final = [
+        {"role": "user", "content": "Say it"},
+        {"role": "assistant", "content": [{"type": "text", "text": TTS_TEXT, "speech_metadata": {"style": "Whisper"}}]},
+        {"role": "user", "content": "Again"},
+    ]
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="only on user messages") as error:
+        transformation.gemini_convert_messages_with_history(
+            messages=messages, model=SPEECH_TTS_MODEL, custom_llm_provider="vertex_ai"
+        )
+    assert error.value.status_code == 400
+
+    dropped: Final = transformation.gemini_convert_messages_with_history(
+        messages=messages, model=SPEECH_TTS_MODEL, custom_llm_provider="vertex_ai", litellm_params={"drop_params": True}
+    )
+    assert dropped[1] == {"role": "model", "parts": [{"text": TTS_TEXT}]}

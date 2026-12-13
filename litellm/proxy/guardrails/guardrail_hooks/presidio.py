@@ -9,6 +9,7 @@
 
 
 import asyncio
+import copy
 import json
 import re
 import sys
@@ -71,9 +72,14 @@ from litellm.llms.anthropic.messages.stream_assembly import (
     anthropic_sse_event_types,
     anthropic_sse_frames,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    MessageTextSlot,
+    message_speech_styles,
+    stream_item_field,
+    with_speech_style,
+)
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
+from litellm.proxy.common_utils.sse_keepalive import last_sse_frame_end
 from litellm.proxy.guardrails.anthropic_sse import (
     anthropic_sse_blocks,
     anthropic_sse_chunks_of_events,
@@ -117,6 +123,7 @@ _PRESIDIO_ANONYMIZE_ADAPTER: Final[TypeAdapter[_PresidioAnonymizeResponse | None
     _PresidioAnonymizeResponse | None
 )
 _DECODED_JSON: Final = TypeAdapter(object)
+_TRANSLATED_RESPONSE: Final = TypeAdapter(object)
 
 
 class _JsonResponse(Protocol):
@@ -187,6 +194,32 @@ def _flush_unmaskable_buffer(all_chunks: list[ModelResponseStream]) -> Iterator[
         len(all_chunks),
     )
     yield from all_chunks
+
+
+def _classify_completed_frames(pending: bytearray, classified: int, appended: int) -> tuple[bytes, bytes, int]:
+    """
+    Split the frames a read of ``appended`` bytes completed into ``(preface, classifiable, next classified offset)``.
+    Only a buffer with no data-bearing frame yet (``classified == 0``) has a preface, which the caller relays and
+    removes from its buffer.
+    """
+    frames_end: Final = last_sse_frame_end(pending, classified, appended)
+    new_frames: Final = bytes(pending[classified:frames_end])
+    preface, classifiable = _split_sse_preface(new_frames) if classified == 0 else (b"", new_frames)
+    return preface, classifiable, frames_end - len(preface)
+
+
+_FrameClassifier: TypeAlias = Callable[[bytearray, int, int], tuple[bytes, bytes, int]]
+
+
+def _is_responses_event(chunk: object) -> bool:
+    event_type: Final = attribute_or_none(chunk, "type")
+    return isinstance(event_type, str) and event_type.startswith("response.")
+
+
+async def _prepended(first: object, rest: AsyncIterator[object]) -> AsyncGenerator[object, None]:
+    yield first
+    async for item in rest:
+        yield item
 
 
 _JSON_TOKEN: Final = re.compile(
@@ -438,7 +471,9 @@ async def _processed_tool_call(
     return tool_call.model_copy(update={"function": tool_call.function.model_copy(update={"arguments": processed})})
 
 
-async def _coalesce_first_sse_frame(stream: AsyncIterator[object]) -> AsyncGenerator[object, None]:
+async def _coalesce_first_sse_frame(
+    stream: AsyncIterator[object], classify: _FrameClassifier = _classify_completed_frames
+) -> AsyncGenerator[object, None]:
     """
     Relay leading data-less SSE frames (comment keepalives, events with no
     data) as they complete, and join raw ``bytes`` chunks until they
@@ -448,29 +483,29 @@ async def _coalesce_first_sse_frame(stream: AsyncIterator[object]) -> AsyncGener
     is forwarded untouched. The byte cap bounds a single unterminated frame
     and a run of frames with no JSON object.
     """
-    pending = b""
+    pending: Final = bytearray()
+    classified = 0  # rebind-ok: offset of the first byte no read has classified yet, advanced on every read
     try:
         async for chunk in stream:
             if not isinstance(chunk, bytes):
                 yield chunk
                 continue
-            pending += chunk
-            complete_frames, tail = split_complete_sse_frames(pending)
-            preface, classifiable = _split_sse_preface(complete_frames)
+            pending.extend(chunk)
+            preface, classifiable, classified = classify(pending, classified, len(chunk))
             if preface:
                 yield _SsePreface(preface)
-            pending = classifiable + tail
+                del pending[: len(preface)]
             if _holds_json_object_frame(classifiable) or len(pending) >= _MAX_FIRST_SSE_FRAME_BYTES:
                 break
         else:
             if pending:
-                yield pending
+                yield bytes(pending)
             return
     except Exception:
         if pending:
-            yield pending
+            yield bytes(pending)
         raise
-    yield pending
+    yield bytes(pending)
     async for chunk in stream:
         yield chunk
 
@@ -727,7 +762,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self,
         text: str,
         presidio_config: PresidioPerRequestConfig | None,
-        request_data: dict,
+        request_data: dict[str, object],
     ) -> PresidioAnalyzeRequest:
         """
         Construct the payload for the Presidio analyze request
@@ -763,7 +798,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self,
         text: str,
         presidio_config: PresidioPerRequestConfig | None,
-        request_data: dict,
+        request_data: dict[str, object],
     ) -> list[PresidioAnalyzeResponseItem] | _PresidioAnonymizeResponse:
         """
         Send text to the Presidio analyzer endpoint and get analysis results
@@ -914,7 +949,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self,
         text: str,
         presidio_config: PresidioPerRequestConfig | None,
-        request_data: dict,  # mutable-ok: shared per-request state dict, matching analyze_text's parameter
+        request_data: dict[str, object],  # mutable-ok: shared per-request state dict, matching analyze_text's parameter
     ) -> list[PresidioAnalyzeResponseItem]:  # mutable-ok: analyze_text's declared return type requires list
         """
         Analyze an oversized text by splitting it into overlapping chunks.
@@ -1209,7 +1244,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         analyze_results: list[PresidioAnalyzeResponseItem] | _PresidioAnonymizeResponse,
         output_parse_pii: bool,
         masked_entity_count: dict[str, int],
-        request_data: dict | None = None,
+        request_data: dict[str, object] | None = None,
     ) -> str:
         """
         Send analysis results to the Presidio anonymizer endpoint to get redacted text
@@ -1309,7 +1344,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         text: str,
         output_parse_pii: bool,
         presidio_config: PresidioPerRequestConfig | None,
-        request_data: dict,
+        request_data: dict[str, object],
     ) -> str:
         """
         Calls Presidio Analyze + Anonymize endpoints for PII Analysis + Masking
@@ -1367,7 +1402,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             ####################################################
             # Create Guardrail Trace for logging on Langfuse, Datadog, etc.
             ####################################################
-            guardrail_json_response: Exception | str | dict | list[dict] = {}
+            guardrail_json_response: Exception | str | dict[str, object] | list[dict[str, object]] = {}
             if status == "success":
                 if isinstance(analyze_results, list):
                     guardrail_json_response = [dict(item) for item in analyze_results]
@@ -1383,6 +1418,55 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 duration=(datetime.now() - start_time).total_seconds(),
                 masked_entity_count=masked_entity_count,
             )
+
+    async def _mask_message_texts(
+        self,
+        request_data: dict[str, object],
+        output_parse_pii: bool,
+        presidio_config: PresidioPerRequestConfig | None,
+    ) -> None:
+        messages: Final = request_data.get("messages", None)
+        if not isinstance(messages, list):
+            return
+
+        def indexed_texts() -> Iterator[tuple[MessageTextSlot, str]]:
+            for msg_idx, message in enumerate(messages):
+                content = message.get("content", None)
+                if isinstance(content, str):
+                    yield (msg_idx, None), content
+                elif isinstance(content, list):
+                    for content_idx, part in enumerate(content):
+                        text = part.get("text", None)
+                        if text is not None:
+                            yield (msg_idx, content_idx), text
+                    for content_idx, style in message_speech_styles(message):
+                        yield (msg_idx, content_idx, "style"), style
+
+        slots_and_texts: Final = tuple(indexed_texts())
+        responses: Final = await asyncio.gather(
+            *(
+                self.check_pii(
+                    text=text,
+                    output_parse_pii=output_parse_pii,
+                    presidio_config=presidio_config,
+                    request_data=request_data,
+                )
+                for _, text in slots_and_texts
+            )
+        )
+
+        for (mapping, _), r in zip(slots_and_texts, responses, strict=True):
+            msg_idx = mapping[0]
+            content_idx_optional = mapping[1]
+            content = messages[msg_idx].get("content", None)
+            if content is None:
+                continue
+            if isinstance(content, str) and content_idx_optional is None:
+                messages[msg_idx]["content"] = r
+            elif isinstance(content, list) and len(mapping) == 3:
+                content[mapping[1]]["speech_metadata"] = with_speech_style(messages[msg_idx], mapping[1], r)
+            elif isinstance(content, list) and content_idx_optional is not None:
+                messages[msg_idx]["content"][content_idx_optional]["text"] = r
 
     async def async_pre_call_hook(
         self,
@@ -1421,52 +1505,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             messages: Final = data.get("messages", None)
             if messages is None:
                 return data
-            tasks: Final = []
-            task_mappings: list[tuple[int, int | None]] = []  # Track (message_index, content_index) for each task
-
-            for msg_idx, m in enumerate(messages):
-                content = m.get("content", None)
-                if content is None:
-                    continue
-                if isinstance(content, str):
-                    tasks.append(
-                        self.check_pii(
-                            text=content,
-                            output_parse_pii=self.output_parse_pii,
-                            presidio_config=presidio_config,
-                            request_data=data,
-                        )
-                    )
-                    task_mappings.append((msg_idx, None))  # None indicates string content
-                elif isinstance(content, list):
-                    for content_idx, c in enumerate(content):
-                        text_str = c.get("text", None)
-                        if text_str is None:
-                            continue
-                        tasks.append(
-                            self.check_pii(
-                                text=text_str,
-                                output_parse_pii=self.output_parse_pii,
-                                presidio_config=presidio_config,
-                                request_data=data,
-                            )
-                        )
-                        task_mappings.append((msg_idx, int(content_idx)))
-
-            responses: Final = await asyncio.gather(*tasks)
-
-            # Map responses back to the correct message and content item
-            for task_idx, r in enumerate(responses):
-                mapping = task_mappings[task_idx]
-                msg_idx = cast(int, mapping[0])
-                content_idx_optional = cast(int | None, mapping[1])
-                content = messages[msg_idx].get("content", None)
-                if content is None:
-                    continue
-                if isinstance(content, str) and content_idx_optional is None:
-                    messages[msg_idx]["content"] = r  # replace content with redacted string
-                elif isinstance(content, list) and content_idx_optional is not None:
-                    messages[msg_idx]["content"][content_idx_optional]["text"] = r
+            await self._mask_message_texts(data, self.output_parse_pii, presidio_config)
 
             verbose_proxy_logger.debug("Presidio PII Masking: Redacted pii message: %s", data["messages"])
             data["messages"] = messages
@@ -1474,7 +1513,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         except Exception as e:
             raise e
 
-    def logging_hook(self, kwargs: dict, result: object, call_type: str) -> tuple[dict, object]:
+    def logging_hook(self, kwargs: dict[str, object], result: object, call_type: str) -> tuple[dict, object]:
         from concurrent.futures import ThreadPoolExecutor
 
         def run_in_new_loop():
@@ -1506,59 +1545,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         """
         Masks the input and output before logging to langfuse, datadog, etc.
         """
-        if call_type == "completion" or call_type == "acompletion":  # /chat/completions requests
+        masks_response_only: Final = self._callback_role is not None and self.apply_to_output
+        if call_type in ("completion", "acompletion") and not masks_response_only:  # /chat/completions requests
             messages: Final[list | None] = kwargs.get("messages", None)
-            tasks: Final = []
-            task_mappings: list[tuple[int, int | None]] = []  # Track (message_index, content_index) for each task
-
             if messages is None:
                 return kwargs, result
 
-            presidio_config: Final = self.get_presidio_settings_from_request_data(kwargs)
-
-            for msg_idx, m in enumerate(messages):
-                content = m.get("content", None)
-                if content is None:
-                    continue
-                if isinstance(content, str):
-                    tasks.append(
-                        self.check_pii(
-                            text=content,
-                            output_parse_pii=False,
-                            presidio_config=presidio_config,
-                            request_data=kwargs,
-                        )
-                    )  # need to pass separately b/c presidio has context window limits
-                    task_mappings.append((msg_idx, None))  # None indicates string content
-                elif isinstance(content, list):
-                    for content_idx, c in enumerate(content):
-                        text_str = c.get("text", None)
-                        if text_str is None:
-                            continue
-                        tasks.append(
-                            self.check_pii(
-                                text=text_str,
-                                output_parse_pii=False,
-                                presidio_config=presidio_config,
-                                request_data=kwargs,
-                            )
-                        )
-                        task_mappings.append((msg_idx, int(content_idx)))
-
-            responses: Final = await asyncio.gather(*tasks)
-
-            # Map responses back to the correct message and content item
-            for task_idx, r in enumerate(responses):
-                mapping = task_mappings[task_idx]
-                msg_idx = cast(int, mapping[0])
-                content_idx_optional = cast(int | None, mapping[1])
-                content = messages[msg_idx].get("content", None)
-                if content is None:
-                    continue
-                if isinstance(content, str) and content_idx_optional is None:
-                    messages[msg_idx]["content"] = r  # replace content with redacted string
-                elif isinstance(content, list) and content_idx_optional is not None:
-                    messages[msg_idx]["content"][content_idx_optional]["text"] = r
+            await self._mask_message_texts(kwargs, False, self.get_presidio_settings_from_request_data(kwargs))
 
             verbose_proxy_logger.debug("Presidio PII Masking: Redacted pii message: %s", messages)
             kwargs["messages"] = messages
@@ -1575,8 +1568,30 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     request_data=kwargs,
                     mode="mask",
                 )
+        else:
+            return kwargs, await self._masked_copy_of_logged_response(kwargs, result, call_type)
 
         return kwargs, result
+
+    async def _masked_copy_of_logged_response(
+        self, kwargs: Mapping[str, object], result: object, call_type: str
+    ) -> object:
+        from litellm.llms import get_guardrail_translation_mapping
+        from litellm.types.utils import CallTypes
+
+        if isinstance(result, ModelResponse):
+            return await self._process_response_for_pii(response=result, request_data={**kwargs}, mode="mask")
+        try:
+            translation: Final = get_guardrail_translation_mapping(CallTypes(call_type))()
+        except ValueError:
+            return result
+        return _TRANSLATED_RESPONSE.validate_python(
+            await translation.process_output_response(
+                response=copy.deepcopy(result),
+                guardrail_to_apply=self,
+                request_data={"metadata": {}, "litellm_call_id": kwargs.get("litellm_call_id")},
+            )
+        )
 
     async def async_post_call_success_hook(
         self,
@@ -1655,7 +1670,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     async def _process_anthropic_response_for_pii(
         self,
         response: dict,
-        request_data: dict,
+        request_data: dict[str, object],
         mode: Literal["mask", "unmask"],
     ) -> dict:
         """
@@ -1721,7 +1736,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     async def _process_response_for_pii(
         self,
         response: ModelResponse,
-        request_data: dict,
+        request_data: dict[str, object],
         mode: Literal["mask", "unmask"],
     ) -> ModelResponse:
         """
@@ -1750,6 +1765,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     item["text"] = await pii_processed_text(text_value)
 
             await self._process_server_tool_calls_for_pii(message, pii_processed_arguments)
+
+            refusal = attribute_or_none(message, "refusal")
+            if isinstance(refusal, str) and refusal:
+                message.refusal = await pii_processed_text(refusal)
 
             # 2. Process tool calls
             for tool_call in attribute_items(message, "tool_calls"):
@@ -1787,7 +1806,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     async def _mask_output_response(
         self,
         response: ModelResponse | EmbeddingResponse | ImageResponse,
-        request_data: dict,
+        request_data: dict[str, object],
     ):
         """
         Apply Presidio masking on model responses (non-streaming).
@@ -1824,7 +1843,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     async def _stream_apply_output_masking(
         self,
         response: AsyncIterable[object],
-        request_data: dict,
+        request_data: dict[str, object],
     ) -> AsyncGenerator[object, None]:
         """Apply Presidio masking to streaming output (apply_to_output=True path)."""
         all_chunks: list[ModelResponseStream] = []
@@ -1832,6 +1851,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         try:
             stream: Final = _coalesce_first_sse_frame(response.__aiter__())
             async for chunk in stream:
+                whole_stream_masking = (
+                    None
+                    if all_chunks or passthrough_due_to_unknown_stream_shape
+                    else self._whole_stream_masking(chunk, stream, request_data)
+                )
+                if whole_stream_masking is not None:
+                    for masked_chunk in await whole_stream_masking:
+                        yield masked_chunk
+                    return
                 if isinstance(chunk, ModelResponseStream):
                     if passthrough_due_to_unknown_stream_shape:
                         yield chunk
@@ -1840,20 +1868,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 elif isinstance(chunk, _SsePreface):
                     yield chunk.raw
                 elif isinstance(chunk, bytes):
-                    first_frame_is_anthropic = (
-                        not passthrough_due_to_unknown_stream_shape
-                        and not all_chunks
-                        and self._is_anthropic_first_frame(chunk)
-                    )
-                    if not first_frame_is_anthropic:
-                        passthrough_due_to_unknown_stream_shape = (
-                            passthrough_due_to_unknown_stream_shape or not all_chunks
-                        )
-                        yield chunk
-                        continue
-                    for masked_chunk in await self._mask_anthropic_sse_stream(chunk, stream, request_data):
-                        yield masked_chunk
-                    return
+                    passthrough_due_to_unknown_stream_shape = passthrough_due_to_unknown_stream_shape or not all_chunks
+                    yield chunk
                 else:
                     for buffered_chunk in _flush_unmaskable_buffer(all_chunks):
                         yield buffered_chunk
@@ -1863,7 +1879,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             if passthrough_due_to_unknown_stream_shape:
                 verbose_proxy_logger.warning(
                     "Presidio apply_to_output: streaming response was not a parsed chat completion stream "
-                    "(raw non-Anthropic SSE passthrough or /v1/responses events). "
+                    "(raw non-Anthropic SSE passthrough or a mixed stream). "
                     "Output PII masking was skipped for this response."
                 )
                 return
@@ -1885,6 +1901,20 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             for chunk in all_chunks:
                 yield chunk
 
+    def _whole_stream_masking(
+        self,
+        first_item: object,
+        rest: AsyncIterator[object],
+        request_data: dict[str, object],  # mutable-ok: the per-request state dict every guardrail hook shares
+    ) -> Awaitable[tuple[object, ...]] | None:
+        if isinstance(first_item, bytes):
+            if not self._is_anthropic_first_frame(first_item):
+                return None
+            return self._mask_anthropic_sse_stream(first_item, rest, request_data)
+        if not _is_responses_event(first_item):
+            return None
+        return self._mask_responses_stream(first_item, rest, request_data)
+
     def _is_anthropic_first_frame(self, chunk: bytes) -> bool:
         if is_anthropic_sse_stream((chunk,)):
             return True
@@ -1899,8 +1929,20 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             should_wrap_with_default_message=False,
         )
 
+    async def _mask_responses_stream(
+        self,
+        first_event: object,
+        rest: AsyncIterator[object],
+        request_data: dict[str, object],  # mutable-ok: the per-request state dict every guardrail hook shares
+    ) -> tuple[object, ...]:
+        from litellm.llms.openai.responses.guardrail_translation.handler import (
+            rewrite_buffered_responses_stream,
+        )
+
+        return await rewrite_buffered_responses_stream(_prepended(first_event, rest), self, request_data)
+
     async def _mask_anthropic_sse_stream(
-        self, first_chunk: bytes, rest: AsyncIterator[object], request_data: dict
+        self, first_chunk: bytes, rest: AsyncIterator[object], request_data: dict[str, object]
     ) -> tuple[object, ...]:
         """The frames the client gets: only what Presidio read and masked, or a refusal.
 
@@ -2000,7 +2042,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         from litellm.types.utils import ModelResponse
 
         metadata: Final = (request_data.get("metadata") or {}) if request_data else {}
-        pii_tokens: Final[dict[str, str]] = metadata.get("pii_tokens", {})
+        pii_tokens: Final = cast("dict[str, str]", metadata.get("pii_tokens", {}))  # cast-ok: this hook's map
 
         remaining_chunks: list[ModelResponseStream] = []
         saw_non_chat_chunk = False
@@ -2142,7 +2184,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
         scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await masker.text(text) for text in texts]}
         tool_calls: Final = inputs.get("tool_calls")
-        if input_type == "request" or not self.mask_tool_calls or not tool_calls:
+        masks_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
+        if not masks_tool_calls or not tool_calls:
             return scanned
         scanned_tool_calls: Final = [await _processed_tool_call(call, masker.json) for call in tool_calls]
         return {

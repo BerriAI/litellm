@@ -44,6 +44,71 @@
       "error": null,
       "throttle_pct": null
     },
+    "access_group_soft_alerts_at_the_boundary": {
+      "alerts": [
+        [
+          "soft_budget",
+          {
+            "alert_emails": null,
+            "customer_id": null,
+            "event_group": "model_access_group",
+            "key_alias": null,
+            "max_budget": null,
+            "max_budget_alert_emails": null,
+            "model_access_group": "group-checks",
+            "organization_id": null,
+            "project_id": null,
+            "projected_exceeded_date": null,
+            "projected_spend": null,
+            "soft_budget": 2.0,
+            "spend": 2.0,
+            "tag": null,
+            "team_alias": null,
+            "team_id": null,
+            "token": null,
+            "user_email": null,
+            "user_id": null
+          }
+        ]
+      ],
+      "error": null,
+      "throttle_pct": null
+    },
+    "access_group_soft_alerts_on_recorded_spend_above_a_stale_counter": {
+      "alerts": [
+        [
+          "soft_budget",
+          {
+            "alert_emails": null,
+            "customer_id": null,
+            "event_group": "model_access_group",
+            "key_alias": null,
+            "max_budget": null,
+            "max_budget_alert_emails": null,
+            "model_access_group": "group-checks",
+            "organization_id": null,
+            "project_id": null,
+            "projected_exceeded_date": null,
+            "projected_spend": null,
+            "soft_budget": 2.0,
+            "spend": 3.0,
+            "tag": null,
+            "team_alias": null,
+            "team_id": null,
+            "token": null,
+            "user_email": null,
+            "user_id": null
+          }
+        ]
+      ],
+      "error": null,
+      "throttle_pct": null
+    },
+    "access_group_soft_stays_quiet_under": {
+      "alerts": [],
+      "error": null,
+      "throttle_pct": null
+    },
     "end_user_passes_a_nan_budget": {
       "alerts": [],
       "error": null,
@@ -99,11 +164,14 @@
             "key_alias": null,
             "max_budget": "nan",
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": null,
             "spend": 12.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -129,11 +197,14 @@
             "key_alias": null,
             "max_budget": 10.0,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": null,
             "spend": 4.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -159,11 +230,14 @@
             "key_alias": null,
             "max_budget": 10.0,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": null,
             "spend": 12.5,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -215,11 +289,14 @@
             "key_alias": null,
             "max_budget": 10.0,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": null,
             "spend": 10.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -271,11 +348,14 @@
             "key_alias": null,
             "max_budget": 10.0,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": null,
             "spend": 12.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -327,11 +407,14 @@
             "key_alias": "ops",
             "max_budget": 10.0,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": null,
             "spend": 12.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -383,11 +466,14 @@
             "key_alias": null,
             "max_budget": 10.0,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": null,
             "spend": 12.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -413,11 +499,14 @@
             "key_alias": null,
             "max_budget": 10.0,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": 5.0,
             "spend": 5.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -514,11 +603,14 @@
             "key_alias": null,
             "max_budget": 5.0,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": "org-checks",
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": null,
             "spend": 5.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -570,11 +662,14 @@
             "key_alias": null,
             "max_budget": 0.0,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": "org-checks",
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": null,
             "spend": 0.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -631,11 +726,14 @@
             "key_alias": null,
             "max_budget": 2.0,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": "project-checks",
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": null,
             "spend": 2.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -687,11 +785,14 @@
             "key_alias": null,
             "max_budget": null,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": "project-checks",
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": 2.0,
             "spend": 2.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -748,6 +849,11 @@
       "throttle_pct": null
     },
     "tag_passes_at_the_boundary": {
+      "alerts": [],
+      "error": null,
+      "throttle_pct": null
+    },
+    "tag_passes_at_the_boundary_when_a_higher_soft_budget_is_set": {
       "alerts": [],
       "error": null,
       "throttle_pct": null
@@ -817,6 +923,189 @@
       ],
       "throttle_pct": null
     },
+    "tag_refuses_over_after_alerting_a_later_tag": {
+      "alerts": [
+        [
+          "soft_budget",
+          {
+            "alert_emails": null,
+            "customer_id": null,
+            "event_group": "tag",
+            "key_alias": null,
+            "max_budget": null,
+            "max_budget_alert_emails": null,
+            "model_access_group": null,
+            "organization_id": null,
+            "project_id": null,
+            "projected_exceeded_date": null,
+            "projected_spend": null,
+            "soft_budget": 1.0,
+            "spend": 2.0,
+            "tag": "tag-checks",
+            "team_alias": null,
+            "team_id": null,
+            "token": null,
+            "user_email": null,
+            "user_id": null
+          }
+        ]
+      ],
+      "error": [
+        "litellm.exceptions.BudgetExceededError",
+        "Budget has been exceeded! Tag=tag-blocked Current cost: 3.5, Max budget: 3.0",
+        {
+          "current_cost": [
+            "builtins.float",
+            3.5
+          ],
+          "entity_id": [
+            "builtins.str",
+            "tag-blocked"
+          ],
+          "entity_type": [
+            "builtins.str",
+            "tag"
+          ],
+          "max_budget": [
+            "builtins.float",
+            3.0
+          ],
+          "message": [
+            "builtins.str",
+            "Budget has been exceeded! Tag=tag-blocked Current cost: 3.5, Max budget: 3.0"
+          ],
+          "status_code": [
+            "builtins.int",
+            422
+          ]
+        }
+      ],
+      "throttle_pct": null
+    },
+    "tag_refuses_over_and_still_sends_the_soft_alert": {
+      "alerts": [
+        [
+          "soft_budget",
+          {
+            "alert_emails": null,
+            "customer_id": null,
+            "event_group": "tag",
+            "key_alias": null,
+            "max_budget": null,
+            "max_budget_alert_emails": null,
+            "model_access_group": null,
+            "organization_id": null,
+            "project_id": null,
+            "projected_exceeded_date": null,
+            "projected_spend": null,
+            "soft_budget": 1.0,
+            "spend": 3.5,
+            "tag": "tag-checks",
+            "team_alias": null,
+            "team_id": null,
+            "token": null,
+            "user_email": null,
+            "user_id": null
+          }
+        ]
+      ],
+      "error": [
+        "litellm.exceptions.BudgetExceededError",
+        "Budget has been exceeded! Tag=tag-checks Current cost: 3.5, Max budget: 3.0",
+        {
+          "current_cost": [
+            "builtins.float",
+            3.5
+          ],
+          "entity_id": [
+            "builtins.str",
+            "tag-checks"
+          ],
+          "entity_type": [
+            "builtins.str",
+            "tag"
+          ],
+          "max_budget": [
+            "builtins.float",
+            3.0
+          ],
+          "message": [
+            "builtins.str",
+            "Budget has been exceeded! Tag=tag-checks Current cost: 3.5, Max budget: 3.0"
+          ],
+          "status_code": [
+            "builtins.int",
+            422
+          ]
+        }
+      ],
+      "throttle_pct": null
+    },
+    "tag_soft_alerts_at_the_boundary": {
+      "alerts": [
+        [
+          "soft_budget",
+          {
+            "alert_emails": null,
+            "customer_id": null,
+            "event_group": "tag",
+            "key_alias": null,
+            "max_budget": null,
+            "max_budget_alert_emails": null,
+            "model_access_group": null,
+            "organization_id": null,
+            "project_id": null,
+            "projected_exceeded_date": null,
+            "projected_spend": null,
+            "soft_budget": 2.0,
+            "spend": 2.0,
+            "tag": "tag-checks",
+            "team_alias": null,
+            "team_id": null,
+            "token": null,
+            "user_email": null,
+            "user_id": null
+          }
+        ]
+      ],
+      "error": null,
+      "throttle_pct": null
+    },
+    "tag_soft_alerts_on_recorded_spend_above_a_stale_counter": {
+      "alerts": [
+        [
+          "soft_budget",
+          {
+            "alert_emails": null,
+            "customer_id": null,
+            "event_group": "tag",
+            "key_alias": null,
+            "max_budget": null,
+            "max_budget_alert_emails": null,
+            "model_access_group": null,
+            "organization_id": null,
+            "project_id": null,
+            "projected_exceeded_date": null,
+            "projected_spend": null,
+            "soft_budget": 2.0,
+            "spend": 3.0,
+            "tag": "tag-checks",
+            "team_alias": null,
+            "team_id": null,
+            "token": null,
+            "user_email": null,
+            "user_id": null
+          }
+        ]
+      ],
+      "error": null,
+      "throttle_pct": null
+    },
+    "tag_soft_stays_quiet_under": {
+      "alerts": [],
+      "error": null,
+      "throttle_pct": null
+    },
     "team_max_passes_at_the_boundary": {
       "alerts": [],
       "error": null,
@@ -833,11 +1122,14 @@
             "key_alias": null,
             "max_budget": 10.0,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": null,
             "spend": 10.5,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
@@ -964,11 +1256,14 @@
             "key_alias": null,
             "max_budget": null,
             "max_budget_alert_emails": null,
+            "model_access_group": null,
             "organization_id": null,
+            "project_id": null,
             "projected_exceeded_date": null,
             "projected_spend": null,
             "soft_budget": 2.0,
             "spend": 2.0,
+            "tag": null,
             "team_alias": null,
             "team_id": "team-checks",
             "token": "hashed-checks",
