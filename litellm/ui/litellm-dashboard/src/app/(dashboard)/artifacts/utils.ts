@@ -93,7 +93,7 @@ const withLinkRequests = (html: string) =>
     `$&<script>
   document.addEventListener("click", event => {
     const href = event.target.closest?.("a[href]")?.getAttribute("href");
-    if (!href || href.startsWith("#")) return;
+    if (!href || /^\\s*(#|javascript:)/i.test(href)) return;
     event.preventDefault();
     if (event.isTrusted) parent.parent.postMessage({type:"artifact-link", href}, "*");
   }, true);
