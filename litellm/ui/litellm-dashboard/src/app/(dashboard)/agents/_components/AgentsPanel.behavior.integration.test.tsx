@@ -159,6 +159,22 @@ describe("AgentsPanel", () => {
     expect(networking.listChangeRequestsCall).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the full list after health check is disabled even when its refresh fails", async () => {
+    const other = { ...refundBot, agent_id: "agent-2", agent_name: "other-bot" };
+    vi.mocked(networking.getAgentsList)
+      .mockResolvedValueOnce({ agents: [refundBot, other] })
+      .mockResolvedValueOnce({ agents: [refundBot] })
+      .mockRejectedValueOnce(new Error("Unavailable"));
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+
+    expect(await screen.findByText("other-bot")).toBeInTheDocument();
+    await user.click(screen.getByRole("switch"));
+    await waitFor(() => expect(screen.queryByText("other-bot")).not.toBeInTheDocument());
+    await user.click(screen.getByRole("switch"));
+    expect(await screen.findByText("other-bot")).toBeInTheDocument();
+  });
+
   it("should delete an agent through the ⋯ menu and confirm modal, then refetch", async () => {
     const user = userEvent.setup();
     vi.mocked(networking.getAgentsList).mockResolvedValue({
@@ -1009,15 +1025,17 @@ describe("AgentsPanel", () => {
     render(<AgentsPanel accessToken="test-token" userRole="Internal User" teams={[team]} />);
     const open = await screen.findByRole("button", { name: "Propose New Agent" });
     await user.click(open);
-    await user.type(await screen.findByLabelText("Agent Name"), "first-agent");
-    await user.type(screen.getByLabelText("Display Name"), "First agent");
-    await user.type(screen.getByPlaceholderText("Describe what this agent does..."), "Example");
+    fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "first-agent" } });
+    fireEvent.change(screen.getByLabelText("Display Name"), { target: { value: "First agent" } });
+    fireEvent.change(screen.getByPlaceholderText("Describe what this agent does..."), {
+      target: { value: "Example" },
+    });
     await user.click(screen.getByRole("button", { name: /^Next/ }));
     await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
     await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     await user.click(open);
-    await user.type(await screen.findByLabelText("Agent Name"), "second-agent");
+    fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "second-agent" } });
 
     await act(async () => pending.resolve(proposal("one", "first-agent", "alice")));
     expect(screen.queryByText("Change Proposed")).not.toBeInTheDocument();
@@ -1085,12 +1103,15 @@ describe("AgentsPanel", () => {
     it("keeps revision actions when health filtering starts before the first list arrives", async () => {
       const request = Promise.withResolvers<{ agents: Agent[] }>();
       vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([rejected]);
-      vi.mocked(networking.getAgentsList).mockReturnValueOnce(request.promise).mockResolvedValue({ agents: [] });
+      vi.mocked(networking.getAgentsList).mockReturnValueOnce(request.promise).mockImplementation(async (_, healthy) => ({
+        agents: healthy ? [] : [refundBot],
+      }));
       render(<AgentsPanel accessToken="test-token" userRole="Internal User" userId="alice" teams={[team]} />);
 
       await userEvent.click(await screen.findByRole("switch"));
       await act(async () => request.resolve({ agents: [refundBot] }));
       expect(await screen.findByRole("button", { name: "Propose the change to refund-bot-v2 again" })).toBeVisible();
+      expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, healthy]) => healthy)).toEqual([false, false, true]);
     });
 
     it("offers no propose again to a team member on no team", async () => {

@@ -248,7 +248,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
 
     try {
       const needsLiveAgents = queuedProposals || deployments.size || saved;
-      if (healthCheck && !needsLiveAgents) {
+      if (healthCheck && agentsList !== null && !needsLiveAgents) {
         const healthy = await getAgentsList(accessToken, true);
         if (activeRefresh.current === refresh) setHealthyAgents(healthy.agents || []);
         return;
@@ -264,7 +264,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
       const rows = saved && !listed.some((row) => row.agent_id === saved.agent_id) ? [...listed, saved] : listed;
       if (agents || saved) {
         setAgentsList(rows);
-        setHealthyAgents((current) => (healthCheck ? filterHealthyAgents(rows, current) : null));
+        setHealthyAgents((current) => (healthCheck ? (filterHealthyAgents(rows, current) ?? []) : null));
       }
       if (Number.isFinite(retryIn)) {
         refresh.timer = window.setTimeout(() => refetchAgents(healthCheck, undefined, saved), retryIn);
@@ -281,6 +281,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
 
   const handleHealthCheckToggle = async (checked: boolean) => {
     setHealthCheckEnabled(checked);
+    if (!checked) setHealthyAgents(null);
     setIsHealthCheckLoading(true);
     try {
       await refetchAgents(checked);
