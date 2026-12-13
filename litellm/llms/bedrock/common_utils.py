@@ -2221,8 +2221,9 @@ def bedrock_converse_supports_strict_tools(model: str) -> bool:
     """
     Whether ``toolSpec.strict`` can be forwarded to Bedrock Converse for ``model``.
 
-    Non-Anthropic Bedrock families (Nova, Llama, GPT-OSS) reject the field
-    outright. Anthropic models forward it unless their entry in
+    Non-Anthropic Bedrock families never get it. GPT-OSS, for example,
+    accepts the field without enforcing the schema.
+    Anthropic models forward it unless their entry in
     ``model_prices_and_context_window.json`` sets
     ``bedrock_converse_supports_strict_tools: false`` — Bedrock routes those
     (Opus 4.7/4.8, see #31582) through a stricter validator that rejects the

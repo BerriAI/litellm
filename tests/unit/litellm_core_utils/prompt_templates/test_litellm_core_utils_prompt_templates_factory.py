@@ -4163,8 +4163,8 @@ def test_bedrock_tools_pt_strict_parameter():
 
     Claude on Bedrock honours strict in toolSpec (with additionalProperties, which
     Bedrock requires alongside strict); without forwarding it the model ignores the
-    enum constraint the caller asked for. Every other Bedrock family (Nova, Llama,
-    GPT-OSS) rejects the strict field, so it must only be forwarded for Claude.
+    enum constraint the caller asked for. Other Bedrock families never get it,
+    and GPT-OSS, for example, accepts it without enforcing the schema.
     """
     tools_with_strict = [
         {

@@ -6805,11 +6805,13 @@ def _bedrock_tools_pt(
     )
 
     _valid_json_schema_root_types = frozenset(("array", "boolean", "integer", "null", "number", "object", "string"))
-    # Only Claude on Bedrock honours strict tool schemas; other families
-    # (Nova, Llama, GPT-OSS) reject the strict field outright. Opus 4.7/4.8
-    # also reject `strict` on Bedrock Converse (see #31582) — their validator
-    # maps toolSpec to the native Anthropic tool shape, which has no strict
-    # field, even though Anthropic's native API accepts it as a top-level key.
+    # Bedrock honours strict tool schemas only on some Claude models, so the
+    # field is dropped for every other family. GPT-OSS, for example, accepts
+    # it without enforcing the schema. Claude models flagged with
+    # `bedrock_converse_supports_strict_tools: false` reject it outright. For
+    # Opus 4.7/4.8 (see #31582) the validator maps toolSpec to the native
+    # Anthropic tool shape, which has no strict field, even though
+    # Anthropic's native API accepts it as a top-level key.
     supports_strict_tools: Final = bool(model and bedrock_converse_supports_strict_tools(model))
     resolves_schema_defs: Final = bedrock_converse_resolves_tool_schema_defs(model)
     tool_block_list: Final[list[BedrockToolBlock]] = []
