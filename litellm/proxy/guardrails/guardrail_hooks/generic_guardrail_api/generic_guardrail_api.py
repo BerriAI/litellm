@@ -28,6 +28,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.proxy.guardrails._content_utils import json_contained_in
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.payload_policy import (
     PayloadLoss,
     accepted_rewrites,
@@ -242,32 +243,13 @@ def _extract_inbound_headers(
     return None
 
 
-def _is_contained_in(part: JsonValue, whole: JsonValue) -> bool:
-    pending: Final[list[tuple[JsonValue, JsonValue]]] = [(part, whole)]  # mutable-ok: worklist, recursion is banned
-    while pending:
-        match pending.pop():
-            case dict() as part_dict, dict() as whole_dict:
-                if any(value is not None and key not in whole_dict for key, value in part_dict.items()):
-                    return False
-                pending.extend((value, whole_dict.get(key)) for key, value in part_dict.items())
-            case list() as part_list, list() as whole_list:
-                if len(part_list) != len(whole_list):
-                    return False
-                pending.extend(zip(part_list, whole_list, strict=True))
-            case part_leaf, whole_leaf if part_leaf != whole_leaf:
-                return False
-            case _:
-                pass
-    return True
-
-
 def _is_shown_row(shown: AllMessageValues, returned: AllMessageValues) -> bool:
     try:
         posted: Final[JsonValue] = _JSON.validate_python(shown)
         echoed: Final[JsonValue] = _JSON.validate_python(returned)
     except ValidationError:
         return False
-    return _is_contained_in(echoed, posted) and _is_contained_in(posted, echoed)
+    return json_contained_in(echoed, posted) and json_contained_in(posted, echoed)
 
 
 def _is_echo(original: AllMessageValues, returned: AllMessageValues) -> bool:
@@ -285,7 +267,7 @@ def _is_echo(original: AllMessageValues, returned: AllMessageValues) -> bool:
         echoed: Final[JsonValue] = _JSON.validate_python(returned)
     except (ValidationError, PydanticSerializationError):
         return False
-    return _is_contained_in(echoed, sent) and _is_contained_in(declared, echoed)
+    return json_contained_in(echoed, sent) and json_contained_in(declared, echoed)
 
 
 def _structured_rows_to_write_back(

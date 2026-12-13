@@ -20,7 +20,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import image_part_url
 from litellm.llms.base_llm.guardrail_translation.utils import unappliable_request_rewrite
-from litellm.proxy.guardrails._content_utils import map_messages_image_urls
+from litellm.proxy.guardrails._content_utils import json_contained_in, map_messages_image_urls
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.config_parsing import config_strings
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import (
@@ -33,6 +33,8 @@ from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import
 PROTECTED_PAYLOAD_FIELDS: Final = frozenset({"input_type", "litellm_call_id"})
 
 _BOOL: Final = TypeAdapter(bool)
+_ANY: Final = TypeAdapter(object)
+_JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _PARTS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
@@ -221,7 +223,10 @@ def accepted_rewrites(
 
 
 def _changes(accepted: object, posted: JsonValue) -> bool:
-    return accepted is not None and not same_json_ignoring_nulls(accepted, posted)
+    if accepted is None:
+        return False
+    returned: Final = _JSON.validate_json(_ANY.dump_json(accepted))
+    return not (json_contained_in(returned, posted) and json_contained_in(posted, returned))
 
 
 def raise_if_intervention_was_refused(
