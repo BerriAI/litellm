@@ -3254,7 +3254,7 @@ class LiteLLMCompletionResponsesConfig:
             content_list: Final[list[str | dict[str, object]]] = []
             for item in content:
                 if isinstance(item, str):
-                    content_list.append(item)
+                    content_list.append({"type": "text", "text": item})
                 elif (
                     isinstance(item, dict)
                     and (

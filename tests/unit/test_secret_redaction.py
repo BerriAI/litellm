@@ -257,6 +257,11 @@ torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"""
             "litellm.APIConnectionError: 'str' object has no attribute 'get'",
             id="reason_already_in_the_message",
         ),
+        pytest.param(
+            "upstream failed Traceback (most recent call last): see the log\nValueError: boom",
+            "upstream failed",
+            id="marker_line_that_is_not_a_python_traceback",
+        ),
     ],
 )
 def test_client_redaction_drops_a_traceback_but_keeps_its_reason(

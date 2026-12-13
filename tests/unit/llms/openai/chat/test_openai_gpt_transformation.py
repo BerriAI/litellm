@@ -6,7 +6,7 @@ import base64
 import copy
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import Final
 
 import httpx
@@ -187,16 +187,13 @@ def test_a_bare_string_content_part_reaches_openai_unchanged(respx_mock: respx.M
 
 
 @pytest.mark.asyncio
-async def test_async_transform_request_passes_a_bare_string_content_part_through() -> None:
-    request: Final = await OpenAIGPTConfig().async_transform_request(
-        model="gpt-4o-mini",
-        messages=copy.deepcopy(_BARE_STRING_PART_MESSAGES),
-        optional_params={},
-        litellm_params={"custom_llm_provider": "openai"},
-        headers={},
+async def test_async_message_transform_passes_a_bare_string_content_part_through() -> None:
+    transformed: Final = OpenAIGPTConfig().transform_messages(
+        copy.deepcopy(_BARE_STRING_PART_MESSAGES), model="gpt-4o-mini", is_async=True
     )
 
-    assert request["messages"] == _BARE_STRING_PART_MESSAGES
+    assert isinstance(transformed, Coroutine)
+    assert await transformed == _BARE_STRING_PART_MESSAGES
 
 
 class TestGetOptionalParamsIntegration:

@@ -688,6 +688,23 @@ def test_empty_responses_tool_output_reaches_anthropic_without_json_text(
     }
 
 
+@pytest.mark.usefixtures(httpx_transport.__name__)
+def test_a_bare_string_input_content_item_reaches_anthropic_as_text(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "ok"})
+    )
+    response: Final = litellm.responses(
+        model=_MODEL,
+        api_key="mock_api_key",
+        input=[{"role": "user", "content": ["Say hi", {"type": "input_text", "text": "and bye"}]}],
+    )
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert response.output_text == "ok"
+    assert sent["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": "Say hi"}, {"type": "text", "text": "and bye"}]}
+    ]
+
+
 def _replay(output: Sequence[BaseModel]) -> list[object]:
     return [*_FIRST_INPUT, *(item.model_dump(exclude_none=True) for item in output), *_NEXT_INPUT]
 
