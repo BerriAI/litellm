@@ -137,6 +137,9 @@ from litellm.proxy.auth.auth_utils import (
     log_model_access_denial,
     mark_authentication_failure,
     normalize_request_route,
+    pass_through_auth_enabled,
+    pass_through_request_is_open,
+    pass_through_serving_entries,
     pre_db_read_auth_checks,
     refusals_fail_authentication,
     request_dispatched_to_pass_through_endpoint,
@@ -3078,10 +3081,12 @@ async def run_centralized_common_checks(
     # admin-only. The "auth" flag on the endpoint config is the
     # contract; honor it.
     pass_through_endpoints: Final = general_settings.get("pass_through_endpoints", None)
-    if not force_virtual_key_checks and pass_through_endpoints is not None:
-        for endpoint in pass_through_endpoints:
-            if isinstance(endpoint, dict) and endpoint.get("path", "") == route and endpoint.get("auth") is not True:
-                return
+    if (
+        not force_virtual_key_checks
+        and pass_through_endpoints is not None
+        and pass_through_request_is_open(pass_through_endpoints, route, request, default_auth=False)
+    ):
+        return
 
     # No-auth dev mode: master_key unset AND no JWT/OAuth2 auth
     # configured. The builder returns an INTERNAL_USER token for any

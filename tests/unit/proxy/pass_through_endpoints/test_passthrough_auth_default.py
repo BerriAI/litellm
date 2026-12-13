@@ -19,11 +19,13 @@ defaults to ``True`` so a config dict (raw, not Pydantic) without an
 ``auth`` key still requires authentication.
 """
 
+from collections.abc import Iterator
 from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
-from fastapi import FastAPI
+import respx
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.requests import Request
@@ -32,6 +34,7 @@ from starlette.requests import Request
 from litellm.proxy._types import LiteLLMRoutes, PassThroughGenericEndpoint, ProxyException
 from litellm.proxy.auth.user_api_key_auth import pass_through_auth_off, pass_through_key
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    InitPassThroughEndpointHelpers,
     _register_pass_through_endpoint,
 )
 from litellm.proxy.proxy_server import openai_exception_handler
