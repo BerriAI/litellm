@@ -844,7 +844,11 @@ class AnthropicResponsesSSEByteStream:
         keep_responses_stream_open_for_disconnect_drain(self._wrapper.responses_stream)
 
     async def settle_after_consumer_left(self, *, drain: bool) -> bool:
-        return await settle_responses_stream_after_consumer_left(self._wrapper.responses_stream, drain=drain)
+        from litellm.llms.anthropic.messages.native.streaming_iterator import try_claim_detached_drain_slot
+
+        return await settle_responses_stream_after_consumer_left(
+            self._wrapper.responses_stream, drain=drain and try_claim_detached_drain_slot()
+        )
 
     @property
     def stream_failure(self) -> Exception | None:

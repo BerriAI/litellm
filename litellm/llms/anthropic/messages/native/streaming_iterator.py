@@ -274,7 +274,7 @@ def _is_terminal_stream_chunk(chunk: object) -> bool:
     return is_message_stop_chunk(chunk) or is_provider_error_chunk(chunk)
 
 
-def _try_claim_detached_drain_slot() -> bool:
+def try_claim_detached_drain_slot() -> bool:
     """Claim a detached-drain slot for the current task, bounding concurrency.
 
     Returns True if a slot was claimed (the caller may keep draining upstream
@@ -893,7 +893,7 @@ class BaseAnthropicMessagesStreamingIterator:
                             _start_detached_drain_deadline(drain_deadline)
                         continue
                     if not draining_detached:
-                        if not _try_claim_detached_drain_slot():
+                        if not try_claim_detached_drain_slot():
                             over_drain_cap = True
                             break
                         draining_detached = True

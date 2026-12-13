@@ -2005,6 +2005,29 @@ async def test_a_bridged_messages_stream_settled_without_a_drain_closes_the_prov
 
 
 @pytest.mark.asyncio
+async def test_a_bridged_messages_stream_does_not_read_on_when_messages_drains_are_turned_off(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.llms.anthropic.messages.native import streaming_iterator as native_streaming_iterator
+    from litellm.responses.streaming_iterator import keep_responses_stream_open_for_disconnect_drain
+
+    monkeypatch.setattr(native_streaming_iterator, "ANTHROPIC_MESSAGES_MAX_DETACHED_STREAM_DRAINS", 0)
+    provider_stream: Final = _ProviderStreamThatHoldsItsUsageUntilReleased()
+    success_recorder: Final = _SuccessRecorder()
+    sse: Final = _bridged_anthropic_sse(provider_stream, success_recorder)
+    keep_responses_stream_open_for_disconnect_drain(sse)
+
+    await _cut_the_client_after_the_first_text_delta(sse, provider_stream)
+    provider_stream.released.set()
+    drained: Final = await _settle_and_await_the_logging_it_spawned(sse, drain=True)
+
+    assert drained is False
+    assert provider_stream.closed is True
+    assert provider_stream.read_after_the_cut is False
+    assert success_recorder.billed_tokens == ()
+
+
+@pytest.mark.asyncio
 async def test_a_superseded_bridged_messages_attempt_closes_its_provider_response_at_once_even_when_kept_open():
     from litellm.responses.streaming_iterator import keep_responses_stream_open_for_disconnect_drain
 

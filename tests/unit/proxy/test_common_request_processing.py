@@ -14277,7 +14277,7 @@ def _openai_responses_stream_with_late_usage() -> _ProviderStreamThatPausesAfter
         },
     }
     return _ProviderStreamThatPausesAfterItsFirstWord(
-        deployment=MappingProxyType({"model": "openai/responses/gpt-5.4-nano", "api_key": "sk-test"}),
+        deployment=MappingProxyType({"model": "openai/responses/gpt-5.4-nano", "api_key": "<API_KEY>"}),
         url_pattern=r"https://api\.openai\.com/v1/responses",
         events=_SentAroundThePause(
             before=(
