@@ -7473,6 +7473,8 @@
       }
     },
     "alertTypes": {
+      "retry": "无法加载日志和告警设置。重试",
+      "webhooksReadOnly": "部分 Webhook 无法在此显示。请在代理配置中编辑 Webhook URL。你仍可在此开启或关闭告警。",
       "intro": "告警会发送到任意兼容 Slack 的传入 Webhook URL（Slack、Rocket.Chat、Mattermost 等）。请从<docs>此处</docs>获取 Slack Webhook URL",
       "columns": {
         "webhookUrl": "Webhook URL（兼容 Slack）"
