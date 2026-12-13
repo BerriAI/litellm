@@ -3,14 +3,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Final
 from unittest.mock import patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
+from litellm.llms.custom_httpx.stream_close import SupportsAclose
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
 from litellm.router_rust.invoke.streaming import _RECORDINGS
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
@@ -422,3 +424,64 @@ async def test_aspeech_cools_a_deployment_down_for_a_clip_that_stalled_after_the
     await (await _clip()).aclose()
 
     assert hosts == ["first.test", next_host]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ("responses", "completions"))
+@pytest.mark.parametrize("end", ("close-before-read", "close-after-read", "exhaust"))
+async def test_stream_holds_the_only_deployment_slot_until_closed_or_exhausted(
+    endpoint: str, end: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    base: Final = "https://limited.test/v1"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {
+                    "model": "hosted_vllm/local",
+                    "api_key": "<API_KEY>",
+                    "api_base": base,
+                    "max_parallel_requests": 1,
+                },
+            }
+        ],
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+    event: Final = (
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"hi",'
+        '"item_id":"msg_local","output_index":0,"content_index":0,"sequence_number":1,"logprobs":[]}\n\n'
+        'event: response.completed\ndata: {"type":"response.completed","sequence_number":2,'
+        '"response":{"id":"resp_local","object":"response","created_at":1,"model":"local","status":"completed","output":[]}}'
+        if endpoint == "responses"
+        else 'data: {"id":"cmpl-local","object":"text_completion","created":1,"model":"local",'
+        '"choices":[{"index":0,"text":"hi","finish_reason":null}]}'
+    )
+    respx_mock.post(f"{base}/{endpoint}").respond(
+        200, headers={"content-type": "text/event-stream"}, text=f"{event}\n\ndata: [DONE]\n\n"
+    )
+
+    async def open_stream() -> object:
+        if endpoint == "responses":
+            return await router.aresponses(model="limited", input="hi", stream=True)
+        return await router.atext_completion(model="limited", prompt="hi", stream=True)
+
+    first: Final = await open_stream()
+    assert isinstance(first, AsyncIterator) and isinstance(first, SupportsAclose)
+    if end != "close-before-read":
+        assert await anext(aiter(first)) is not None
+    with pytest.raises(litellm.RateLimitError, match="max_parallel_requests"):
+        await open_stream()
+    if end == "exhaust":
+        async for _ in first:
+            pass
+    else:
+        await first.aclose()
+    second: Final = await open_stream()
+    assert isinstance(second, AsyncIterator) and isinstance(second, SupportsAclose)
+    assert await anext(aiter(second)) is not None
+    await first.aclose()
+    with pytest.raises(litellm.RateLimitError, match="max_parallel_requests"):
+        await open_stream()
+    await second.aclose()
