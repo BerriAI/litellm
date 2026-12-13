@@ -5757,7 +5757,7 @@ def get_optional_params_embeddings(
         )
         _check_valid_arg(supported_params=supported_params)
         optional_params = litellm.MistralEmbeddingConfig().map_openai_params(
-            non_default_params=non_default_params, optional_params={}
+            non_default_params=non_default_params, optional_params={}, model=model
         )
     elif custom_llm_provider == "jina_ai":
         supported_params = get_supported_openai_params(
@@ -8441,6 +8441,7 @@ def _look_up_model_info(
                 supports_audio_output=_model_info.get("supports_audio_output", None),
                 supports_pdf_input=_model_info.get("supports_pdf_input", None),
                 supports_embedding_image_input=_model_info.get("supports_embedding_image_input", None),
+                supports_embedding_dimensions=_model_info.get("supports_embedding_dimensions", None),
                 supports_native_streaming=_model_info.get("supports_native_streaming", None),
                 supports_native_structured_output=native_structured_output_support(_model_info),
                 supports_bedrock_native_structured_output=_model_info.get(

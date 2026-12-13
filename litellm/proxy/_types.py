@@ -844,6 +844,7 @@ class LiteLLMRoutes(enum.Enum):
             "/public/mcp_hub",
             "/public/skill_hub",
             "/public/artifact",
+            "/public/artifact/upload",
             "/public/litellm_model_cost_map",
             "/moyai/connect/exchange",
         )
@@ -2670,6 +2671,22 @@ DEFAULT_RESPONSES_WEBSOCKET_SESSION_LIMIT_SECONDS: Final[float] = 3600.0
 RequiredCustomerHeaders: TypeAlias = tuple[Annotated[str, Field(pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")], ...]
 REQUIRED_CUSTOMER_HEADERS_SETTING: Final = "required_customer_headers"
 REQUIRED_CUSTOMER_HEADERS_ADAPTER: Final = TypeAdapter[RequiredCustomerHeaders](RequiredCustomerHeaders)
+CLAUDE_CODE_GATEWAY_SETTING: Final = "claude_code_gateway"
+CLI_SSO_DEFAULT_TEAM_ID: Final = "default_team_id"
+CLI_SSO_AUTO_ENROLL: Final = "auto_enroll"
+
+
+class ClaudeCodeGatewaySettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    default_team_id: Annotated[str, Field(pattern=r"\S")] | None = None
+    auto_enroll: bool = False
+
+    @model_validator(mode="after")
+    def _require_team_for_auto_enrollment(self) -> Self:
+        if self.auto_enroll and self.default_team_id is None:
+            raise ValueError("auto_enroll requires default_team_id")
+        return self
 
 
 class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
@@ -3176,7 +3193,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     spend_capture_rate_check: SpendCaptureRateCheckSettings | None = Field(
         None,
         description=(
-            "Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY). "
+            "Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY, Anthropic via ANTHROPIC_ADMIN_KEY). "
             "Publishes litellm_spend_capture_rate per provider and alerts when the ratio over the lookback window "
             "falls under the threshold (default 0.9). Off unless set."
         ),

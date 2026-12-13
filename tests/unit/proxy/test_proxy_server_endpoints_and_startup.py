@@ -72,8 +72,10 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
 from litellm.redis.stores.spend_counters import SpendCounterStore
+from litellm.rust_bridge import _rust
 from litellm.rust_bridge._rust import RedisStoreError
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy.conftest import start_as_fips_build
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.redis.stores.auth_cache_double import shared_cache
@@ -2011,35 +2013,39 @@ async def test_proxy_startup_refuses_an_unsafe_master_key_even_when_the_database
 
 
 @pytest.mark.asyncio
-async def test_proxy_startup_reads_fips_mode_from_the_config_file(
+async def test_a_fips_build_refuses_to_start_where_openssl_does_not_enforce_fips_whatever_the_config_says(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from litellm.proxy.common_utils.fips import FipsModeError
     from litellm.proxy.proxy_server import proxy_startup_event
 
-    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": True})
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": False})
+    monkeypatch.setenv("LITELLM_FIPS_MODE", "false")
+    monkeypatch.setattr(_rust, "fips_build", lambda: True)
     monkeypatch.setattr("litellm.proxy.common_utils.fips.openssl_enforces_fips", lambda: False)
 
-    with pytest.raises(FipsModeError, match=r"general_settings\.fips_mode is on but OpenSSL does not enforce FIPS"):
+    with pytest.raises(FipsModeError, match=r"^This FIPS build of LiteLLM needs an OpenSSL that enforces FIPS\."):
         async with proxy_startup_event(FastAPI()):
             pass
 
 
 @pytest.mark.asyncio
-async def test_proxy_startup_refuses_a_fips_mode_reference_to_an_unset_variable(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("fips_mode", [True, "os.environ/FIPS_MODE_NOT_SET"], ids=["true", "unset-reference"])
+async def test_a_standard_build_starts_in_standard_mode_with_fips_mode_left_in_the_config_and_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fips_mode: object
 ) -> None:
-    from litellm.proxy.common_utils.fips import FipsModeError
+    from litellm.proxy.common_utils.fips import fips_mode_active
     from litellm.proxy.proxy_server import proxy_startup_event
 
-    _boot_with_general_settings(
-        monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": "os.environ/FIPS_MODE_NOT_SET"}
-    )
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key", "fips_mode": fips_mode})
     monkeypatch.delenv("FIPS_MODE_NOT_SET", raising=False)
+    monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+    monkeypatch.setenv("LITELLM_FIPS_MODE", "true")
+    monkeypatch.setattr(_rust, "fips_build", lambda: False)
 
-    with pytest.raises(FipsModeError, match=r"general_settings\.fips_mode has no value"):
-        async with proxy_startup_event(FastAPI()):
-            pass
+    async with proxy_startup_event(FastAPI()):
+        started_in_fips_mode: Final = fips_mode_active()
+    assert started_in_fips_mode is False
 
 
 _HEX_KEY: Final = "sk-" + bytes(range(32)).hex()
@@ -2048,9 +2054,10 @@ _HEX_KEY: Final = "sk-" + bytes(range(32)).hex()
 def _boot_in_fips_mode(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, master_key: str, environment: Mapping[str, str]
 ) -> None:
-    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": master_key, "fips_mode": True})
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": master_key})
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setattr(_rust, "fips_build", lambda: True)
     monkeypatch.setattr("litellm.proxy.common_utils.fips.openssl_enforces_fips", lambda: True)
     monkeypatch.setattr("litellm.proxy.common_utils.fips.cryptography_enforces_fips", lambda: True)
 
@@ -2059,9 +2066,9 @@ def _boot_in_fips_mode(
 @pytest.mark.parametrize(
     "master_key, environment, refusal",
     [
-        (_HEX_KEY, {"LITELLM_SALT_KEY": "thirteen-byte"}, r"but LITELLM_SALT_KEY is too short"),
-        ("sk-a-safe-master-key", {}, r"but LITELLM_SALT_KEY is not set"),
-        (_HEX_KEY, {}, r"but LITELLM_SALT_KEY is not set"),
+        (_HEX_KEY, {"LITELLM_SALT_KEY": "thirteen-byte"}, r"^LITELLM_SALT_KEY is too short for this FIPS build"),
+        ("sk-a-safe-master-key", {}, r"^This FIPS build of LiteLLM needs LITELLM_SALT_KEY\."),
+        (_HEX_KEY, {}, r"^This FIPS build of LiteLLM needs LITELLM_SALT_KEY\."),
     ],
     ids=["13-byte-salt-key-and-hex-master-key", "20-byte-master-key-and-no-salt-key", "hex-master-key-and-no-salt-key"],
 )
@@ -2091,7 +2098,7 @@ async def test_proxy_startup_refuses_fips_mode_without_a_salt_key_of_at_least_11
 async def test_proxy_startup_starts_fips_mode_with_a_salt_key_of_at_least_112_bits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, master_key: str, environment: Mapping[str, str]
 ) -> None:
-    from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_active
+    from litellm.proxy.common_utils.fips import fips_mode_active
     from litellm.proxy.proxy_server import proxy_startup_event
 
     _boot_in_fips_mode(monkeypatch, tmp_path, master_key, environment)
@@ -2100,7 +2107,7 @@ async def test_proxy_startup_starts_fips_mode_with_a_salt_key_of_at_least_112_bi
         async with proxy_startup_event(FastAPI()):
             started_in_fips_mode: Final = fips_mode_active()
     finally:
-        enforce_fips_mode({})
+        start_as_fips_build(monkeypatch, False)
     assert started_in_fips_mode is True
 
 
@@ -13882,6 +13889,7 @@ def _patched_coordination_redis_module_state(
         ),
         patch.object(proxy_server_module, "user_api_key_cache", UserApiKeyCache()),
         patch.object(proxy_server_module, "cli_sso_session_cache", DualCache()),
+        patch.object(proxy_server_module, "saml_sso_cache", DualCache()),
         patch.object(proxy_server_module, "llm_router", None),
         patch.object(proxy_server_module, "litellm_config_cache", config_cache),
         patch.object(proxy_server_module, "RedisCache", redis_cache_class),
@@ -14253,6 +14261,39 @@ async def test_startup_applies_coordination_redis_saved_in_database():
     assert result.init_kwargs["host"] == "db-host"
     assert fresh_spend_cache.redis_cache is result
     assert fresh_config_cache.redis_cache is result
+
+
+@pytest.mark.asyncio
+async def test_startup_attaches_the_saved_coordination_redis_over_the_file_block():
+    """A consumer keeps the first Redis it is given, so startup resolves the file
+    block without attaching it and the block saved in the database is the one the
+    spend counter and config caches end up on."""
+    fresh_spend_cache = DualCache()
+    fresh_config_cache = types.SimpleNamespace(redis_cache=None)
+
+    with (
+        _patched_coordination_redis_module_state(spend_cache=fresh_spend_cache, config_cache=fresh_config_cache),
+        patch.object(
+            proxy_server_module,
+            "get_persisted_coordination_redis_settings",
+            AsyncMock(return_value={"host": "db-host", "port": 6381}),
+        ),
+    ):
+        from_file = proxy_server_module.ProxyConfig()._init_coordination_redis(
+            config={"general_settings": {"coordination_redis": {"host": "file-host", "port": 6380}}},
+            attach=False,
+        )
+        attached_before_saved_block = fresh_spend_cache.redis_cache
+        saved = await proxy_server_module.ProxyStartupEvent._init_coordination_redis_from_db(
+            litellm_settings={},
+            llm_router=None,
+        )
+
+    assert from_file.init_kwargs["host"] == "file-host"
+    assert attached_before_saved_block is None
+    assert saved.init_kwargs["host"] == "db-host"
+    assert fresh_spend_cache.redis_cache is saved
+    assert fresh_config_cache.redis_cache is saved
 
 
 @pytest.mark.asyncio
@@ -16940,6 +16981,7 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
         call(api_provider="bedrock", capture_rate=None),
         call(api_provider="azure", capture_rate=None),
         call(api_provider="vertex_ai", capture_rate=None),
+        call(api_provider="anthropic", capture_rate=None),
     ]
 
 

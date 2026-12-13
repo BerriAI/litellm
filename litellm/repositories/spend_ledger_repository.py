@@ -157,8 +157,9 @@ async def _try_watermark(transaction: LedgerTransaction) -> _Watermark | None:
 
 
 class SpendLedgerRepository:
-    def __init__(self, database: LedgerDatabase) -> None:
+    def __init__(self, database: LedgerDatabase, *, transaction_timeout: timedelta = _TIMEOUT) -> None:
         self._database = database
+        self._timeout = transaction_timeout
 
     async def roll_up(
         self, apply: _Apply[_Applied], *, limit: int, dead_letter: DeadLetter | None = None
@@ -168,7 +169,7 @@ class SpendLedgerRepository:
         decode, and the ``dead_letter`` row when it is in the window, are recorded as dead letters and skipped."""
         if limit < 1:
             raise ValueError("Ledger window size must be positive")
-        async with self._database.tx(timeout=_TIMEOUT) as transaction:
+        async with self._database.tx(timeout=self._timeout) as transaction:
             mark: Final = await _try_watermark(transaction)
             if mark is None:
                 return None
@@ -198,11 +199,11 @@ class SpendLedgerRepository:
         return LedgerWindow(rows=len(rows), first_seq=rows[0].seq, dead_lettered=skipped, applied=applied)
 
     async def backlog(self) -> DeliveryBacklog:
-        async with self._database.tx(timeout=_TIMEOUT) as transaction:
+        async with self._database.tx(timeout=self._timeout) as transaction:
             return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
 
     async def storage(self) -> DeliveryStorage:
-        async with self._database.tx(timeout=_TIMEOUT) as transaction:
+        async with self._database.tx(timeout=self._timeout) as transaction:
             return DeliveryStorage.model_validate((await transaction.query_raw(_STORAGE))[0])
 
     async def cleanup_rolled_up(self, *, retention_days: int = 7, batch_size: int = 1000) -> int:
@@ -210,5 +211,5 @@ class SpendLedgerRepository:
         is what stops a repeated poll of the job from charging it again."""
         if retention_days < 1 or batch_size < 1:
             raise ValueError("Ledger retention and cleanup batch size must be positive")
-        async with self._database.tx(timeout=_TIMEOUT) as transaction:
+        async with self._database.tx(timeout=self._timeout) as transaction:
             return await transaction.execute_raw(_CLEANUP, retention_days, batch_size)

@@ -18,7 +18,6 @@ from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAl
 from litellm.repositories.accounting_delivery_repository import (
     DeliveryProjection,
     LedgerTransaction,
-    is_permanent_failure,
 )
 from litellm.repositories.spend_ledger_repository import (
     DeadLetter,
@@ -49,6 +48,14 @@ def _is_contention(error: Exception) -> bool:
     ) or PrismaDBExceptionHandler.is_transaction_expired_error(error)
 
 
+def _is_permanent_failure(error: Exception) -> bool:
+    """A row whose own data failed fails the same way on every retry, while any other error is the database's and
+    clears once it recovers."""
+    if PrismaDBExceptionHandler.is_database_service_unavailable_error(error) or _is_contention(error):
+        return False
+    return isinstance(error, (ValueError, TypeError, KeyError)) or PrismaDBExceptionHandler.is_rejected_row_error(error)
+
+
 def _after_failure(state: LedgerWindowState, failed: LedgerWindowFailed, error: BaseException) -> LedgerWindowState:
     if failed.rows > 1:
         return LedgerWindowState(limit=failed.rows // 2)
@@ -71,7 +78,7 @@ async def _after_window_failed(
     if is_conflict_key_mismatch(error):
         _ = await destructive_migration_runner.refresh(prisma_client)
     verbose_proxy_logger.warning("Spend ledger window of %d rows will retry after %r", failed.rows, error)
-    if is_permanent_failure(error):
+    if _is_permanent_failure(error):
         return _after_failure(state, failed, error), failed.rows > 1
     if _is_contention(error):
         return LedgerWindowState(limit=max(1, failed.rows // 2)), False
