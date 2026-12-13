@@ -826,7 +826,34 @@ def _lock_waiters(url: str) -> int:
 
 
 @pytest.mark.asyncio(loop_scope=_LOOP)
-async def test_a_grant_update_answers_409_when_the_key_changed_after_it_was_read(proxy: str) -> None:
+@pytest.mark.parametrize("replace", [False, True], ids=["narrow", "replace"])
+async def test_a_permission_edit_with_the_same_key_timestamp_still_conflicts(proxy: str, replace: bool) -> None:
+    token: Final = await _key()
+    edit: Final = {"mcp_auth_profiles": {"tickets": "Writer"}} if replace else {"mcp_servers": ["wiki"]}
+    with psycopg.connect(proxy) as holder:
+        link: Final = holder.execute(
+            'SELECT object_permission_id FROM "LiteLLM_VerificationToken" WHERE token = %s', (token,)
+        ).fetchone()
+        assert link is not None
+        holder.execute('SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = %s FOR UPDATE', link)
+        pending: Final = asyncio.create_task(_update(token, {"object_permission": edit, "max_budget": 33}))
+        await asyncio.to_thread(eventually, lambda: _lock_waiters(proxy), lambda waiting: waiting > 0)
+        holder.execute(
+            'UPDATE "LiteLLM_ObjectPermissionTable" SET mcp_auth_profiles = %s::jsonb WHERE object_permission_id = %s',
+            (json.dumps({"tickets": "Reader"}), link[0]),
+        )
+    with pytest.raises((HTTPException, ProxyException)) as changed:
+        await pending
+    assert _refusal(changed.value)[0] == 409
+    assert (_stored(proxy, token), _key_columns(proxy, token)) == (
+        ({"tickets": "Reader"}, ["tickets"]),
+        (None, None, []),
+    )
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.parametrize("move_org", [False, True], ids=["timestamp", "organization-only"])
+async def test_a_grant_update_answers_409_when_the_key_changed_after_it_was_read(proxy: str, move_org: bool) -> None:
     token: Final = await _key({"tickets": "Reader"}, {"key_alias": "before"})
     with psycopg.connect(proxy) as db:
         permission: Final = db.execute(
@@ -842,10 +869,15 @@ async def test_a_grant_update_answers_409_when_the_key_changed_after_it_was_read
             _update(token, {"key_alias": "late", "object_permission": {"mcp_auth_profiles": {"tickets": "Writer"}}})
         )
         await asyncio.to_thread(eventually, lambda: _lock_waiters(proxy), lambda waiting: waiting > 0)
-        holder.execute(
-            'UPDATE "LiteLLM_VerificationToken" SET key_alias = %s, settings_updated_at = now() WHERE token = %s',
-            ("concurrent", token),
-        )
+        if move_org:
+            holder.execute(
+                'UPDATE "LiteLLM_VerificationToken" SET organization_id = %s WHERE token = %s', ("wiki-org", token)
+            )
+        else:
+            holder.execute(
+                'UPDATE "LiteLLM_VerificationToken" SET key_alias = %s, settings_updated_at = now() WHERE token = %s',
+                ("concurrent", token),
+            )
     with pytest.raises((HTTPException, ProxyException)) as changed:
         await update
 
@@ -855,7 +887,7 @@ async def test_a_grant_update_answers_409_when_the_key_changed_after_it_was_read
     )
     assert (_stored(proxy, token), _key_columns(proxy, token)) == (
         ({"tickets": "Reader"}, ["tickets"]),
-        ("concurrent", None, []),
+        ("before" if move_org else "concurrent", None, []),
     )
 
 

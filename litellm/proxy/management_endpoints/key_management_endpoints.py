@@ -19,6 +19,7 @@ import re
 import secrets
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain, groupby
@@ -200,6 +201,7 @@ from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import (
     KEY_CHANGED,
     REACH_CHANGE_NOT_YET,
     GrantedKeyWriter,
+    KeyGrantUpdate,
     KeyUpdateGuard,
     grant_transaction,
     granted_key_writer,
@@ -263,7 +265,7 @@ from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
-from litellm.repositories.mcp_auth_profile_grant_repository import GrantOwner, PermissionGrantWrite
+from litellm.repositories.mcp_auth_profile_grant_repository import GrantOwner
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -3403,6 +3405,8 @@ async def _update_key_row_assigning_project(
         tx: Final[_KeyUpdateTx] = cast(  # cast-ok: the transaction object exposes the same table actions
             "_KeyUpdateTx", tx_ctx
         )
+        if guard is not None:
+            await guard.lock_permission(tx, existing_key_row)
         update_values: Final[Mapping[str, object]] = await _apply_object_permission_update(
             data_json=non_default_values,
             existing_key_row=existing_key_row,
@@ -3448,6 +3452,8 @@ async def _update_key_row_with_soft_budget(
         tx: Final[_KeyUpdateTx] = cast(  # cast-ok: the transaction object exposes the same table actions
             "_KeyUpdateTx", tx_ctx
         )
+        if guard is not None:
+            await guard.lock_permission(tx, existing_key_row)
         update_input: Final[Mapping[str, object]] = (
             await _apply_object_permission_update(
                 data_json=non_default_values,
@@ -3516,6 +3522,7 @@ async def _write_key_update(
     async with prisma_client.tx() as tx_ctx:
         tx: Final = cast("_KeyUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
         if guard is not None:
+            await guard.lock_permission(tx, existing_key_row)
             await _guard_key_update(tx, hashed_token, existing_key_row, guard)
             if persist_rotation is not None:
                 await persist_rotation(tx_ctx)
@@ -3569,8 +3576,7 @@ async def _lock_key_snapshot(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": KEY_CHANGED})
     if guard.check_settings:
         locked: Final = await tx.litellm_verificationtoken.find_unique(where={"token": token})
-        if locked is None or locked.settings_updated_at != key.settings_updated_at:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": KEY_CHANGED})
+        guard.check_key(key, locked)
 
 
 async def _guard_key_update(
@@ -3591,15 +3597,16 @@ async def _update_key_row_with_grants(
     key: str,
     update_values: Mapping[str, object],
     existing_key_row: LiteLLM_VerificationToken,
-    grant_write: PermissionGrantWrite,
+    grant_write: KeyGrantUpdate,
 ) -> _KeyUpdateResult:
     hashed_token: Final = hash_token_if_needed(key)
     async with grant_transaction(prisma_client) as tx_ctx:
         tx: Final = cast("_KeyUpdateTx", tx_ctx)  # cast-ok: the transaction exposes the same table actions
-        object_permission_id: Final = await write_key_grants(tx_ctx, grant_write, GrantOwner("key", hashed_token))
-        locked: Final = await tx.litellm_verificationtoken.find_unique(where={"token": hashed_token})
-        if locked is None or locked.settings_updated_at != existing_key_row.settings_updated_at:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": KEY_CHANGED})
+        await grant_write.guard.lock_permission(tx, existing_key_row)
+        await _lock_key_snapshot(tx, hashed_token, existing_key_row, grant_write.guard)
+        object_permission_id: Final = await write_key_grants(
+            tx_ctx, grant_write.intent, GrantOwner("key", hashed_token)
+        )
         payload: Final = {**update_values, "token": hashed_token}
         updated: Final = await tx.litellm_verificationtoken.update(
             where={"token": hashed_token},
@@ -3645,7 +3652,7 @@ async def _commit_project_or_budget_update(
         existing_key_row=existing_key_row,
         changed_by=changed_by,
         expect_unassigned_project=is_project_assignment,
-        guard=KeyUpdateGuard(None, guard.check_settings) if is_project_assignment and guard is not None else guard,
+        guard=replace(guard, permission=None) if is_project_assignment and guard is not None else guard,
     )
 
 
@@ -3655,9 +3662,9 @@ async def _commit_key_update(
     key_update_values: Mapping[str, object],
     upsert: ObjectPermissionUpsert | None,
     existing_key_row: LiteLLM_VerificationToken,
-    grant_write: PermissionGrantWrite | KeyUpdateGuard | None,
+    grant_write: KeyGrantUpdate | KeyUpdateGuard | None,
 ) -> tuple[Mapping[str, object], _KeyUpdateResult | None]:
-    if isinstance(grant_write, PermissionGrantWrite):
+    if isinstance(grant_write, KeyGrantUpdate):
         written: Final = await _update_key_row_with_grants(
             prisma_client, key, key_update_values, existing_key_row, grant_write
         )
@@ -5118,7 +5125,7 @@ async def update_key_fn(
             prisma_client, grants, existing_key_row, update_fields, object_permission_upsert
         )
         project_or_budget: Final = is_project_assignment or "soft_budget" in data.model_fields_set
-        if isinstance(grant_write, PermissionGrantWrite) and project_or_budget:
+        if isinstance(grant_write, KeyGrantUpdate) and project_or_budget:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail={"error": REACH_CHANGE_NOT_YET})
         update_values, response = (
             await _commit_project_or_budget_update(

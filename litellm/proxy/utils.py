@@ -7177,6 +7177,10 @@ def _raise_user_unique_conflict(error: "UniqueViolationError", user_id: object, 
     ) from error
 
 
+class InsertRefused(HTTPException):
+    """A rejected write that cannot succeed by retrying the same input."""
+
+
 class KeyWriter(Protocol):
     async def __call__(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_VerificationToken": ...
 
@@ -7988,7 +7992,9 @@ class PrismaClient:
         max_tries=3,  # maximum number of retries
         max_time=10,  # maximum total time to retry for
         on_backoff=on_backoff,  # specifying the function to call on backoff
-        giveup=lambda exc: isinstance(exc, HTTPException) and 400 <= exc.status_code < 500,
+        giveup=lambda exc: (
+            isinstance(exc, InsertRefused) or (isinstance(exc, HTTPException) and exc.status_code == 409)
+        ),
     )
     @log_db_metrics
     async def insert_data(
@@ -8045,7 +8051,7 @@ class PrismaClient:
                         db_data, allow_existing=allow_existing_user
                     )
                     if new_user_row is None:
-                        raise HTTPException(
+                        raise InsertRefused(
                             status_code=403,
                             detail="SSO for more than 5 users requires a LiteLLM Enterprise license. Existing users can still sign in.",
                         )
@@ -8056,7 +8062,7 @@ class PrismaClient:
                         "Foreign key constraint failed on the field: `LiteLLM_UserTable_organization_id_fkey (index)`"
                         in str(e)
                     ):
-                        raise HTTPException(
+                        raise InsertRefused(
                             status_code=400,
                             detail={
                                 "error": f"Foreign Key Constraint failed. Organization ID={db_data['organization_id']} does not exist in LiteLLM_OrganizationTable. Create via `/organization/new`."

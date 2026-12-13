@@ -49,7 +49,6 @@ from litellm.repositories.mcp_auth_profile_grant_repository import (
     stored_grants,
     write_grants_in,
 )
-from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest, UpdateKeyRequest
@@ -79,7 +78,9 @@ _MCP_REACH_FIELDS: Final = frozenset({"mcp_servers", "mcp_access_groups", "mcp_t
 
 
 def _refused(status_code: int, message: str) -> HTTPException:
-    return HTTPException(status_code=status_code, detail={"error": message})
+    from litellm.proxy.utils import InsertRefused
+
+    return InsertRefused(status_code=status_code, detail={"error": message})
 
 
 def _refuse_grants_with(field: str | None) -> None:
@@ -140,12 +141,67 @@ async def granted_key_writer(
     return GrantedKeyWriter(prisma_client, intent, NewOwner(object_permission_id), budget)
 
 
+# Reading the grant through JSON also works before the grant column has been added.
+_REACH_SQL: Final = """
+SELECT jsonb_build_object(
+    'object_permission_id', p.object_permission_id,
+    'mcp_servers', p.mcp_servers,
+    'mcp_access_groups', p.mcp_access_groups,
+    'mcp_toolsets', p.mcp_toolsets,
+    'mcp_tool_permissions', p.mcp_tool_permissions,
+    'mcp_auth_profiles', to_jsonb(p)->'mcp_auth_profiles'
+)::text AS state
+FROM "LiteLLM_ObjectPermissionTable" p WHERE p.object_permission_id = $1"""
+
+
+async def _permission_state(db: RawQueries, permission_id: str | None, *, lock: bool = False) -> str | None:
+    if permission_id is None:
+        return None
+    rows: Final = await db.query_raw(_REACH_SQL + (" FOR UPDATE" if lock else ""), permission_id)
+    if not rows:
+        return None
+    state: Final = optional_str(rows[0].get("state"))
+    if state is None:
+        raise _refused(status.HTTP_409_CONFLICT, KEY_CHANGED)
+    return state
+
+
+def _grant_context(
+    key: "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken",
+) -> Mapping[str, object]:
+    return key.model_dump(include={*_KEY_OWNER_FIELDS, "settings_updated_at"})
+
+
 @dataclass(frozen=True, slots=True)
 class KeyUpdateGuard:
-    """Guard the permission link, and the validated key settings for reach changes."""
-
     permission: ObjectPermissionUpsert | None
     check_settings: bool = True
+    state: str | None = None
+    missing_permission: bool = False
+
+    def check_key(
+        self, key: "LiteLLM_VerificationToken", locked: "prisma_models.LiteLLM_VerificationToken | None"
+    ) -> None:
+        if locked is None or _grant_context(key) != _grant_context(locked):
+            raise _refused(status.HTTP_409_CONFLICT, KEY_CHANGED)
+
+    async def lock_permission(self, tx: RawQueries, key: "LiteLLM_VerificationToken") -> None:
+        if self.missing_permission:
+            created: Final = await tx.query_raw(
+                'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id) VALUES ($1) '
+                "ON CONFLICT DO NOTHING RETURNING object_permission_id",
+                key.object_permission_id,
+            )
+            if not created:
+                raise _refused(status.HTTP_409_CONFLICT, KEY_CHANGED)
+        elif self.state is not None and self.state != await _permission_state(tx, key.object_permission_id, lock=True):
+            raise _refused(status.HTTP_409_CONFLICT, KEY_CHANGED)
+
+
+@dataclass(frozen=True, slots=True)
+class KeyGrantUpdate:
+    guard: KeyUpdateGuard
+    intent: PermissionGrantWrite
 
 
 async def key_update_grant_write(
@@ -154,7 +210,7 @@ async def key_update_grant_write(
     key: "LiteLLM_VerificationToken",
     sent: Mapping[str, object],
     permission: ObjectPermissionUpsert | None,
-) -> PermissionGrantWrite | KeyUpdateGuard | None:
+) -> KeyGrantUpdate | KeyUpdateGuard | None:
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 
     sends_owner: Final = not _KEY_OWNER_FIELDS.isdisjoint(sent)
@@ -163,23 +219,25 @@ async def key_update_grant_write(
     if not grants and key.object_permission_id is None:
         return KeyUpdateGuard(permission)
     sent_permission: Final = as_str_mapping(sent.get("object_permission")) or {}
-    current: Final[Mapping[str, object]] = key.model_dump(include=set(_KEY_OWNER_FIELDS))
+    current: Final = _grant_context(key)
     moves: Final = _sends_change(current, sent, _KEY_OWNER_FIELDS)
     if grants is None and not moves and _MCP_REACH_FIELDS.isdisjoint(sent_permission):
         return KeyUpdateGuard(permission, check_settings=sends_owner)
-    retained: Final = (
-        await _read_key_grants(prisma_client.writer_db, (key.object_permission_id,)) if grants is None else None
+    state: Final = await _permission_state(prisma_client.writer_db, key.object_permission_id)
+    guard: Final = KeyUpdateGuard(
+        permission, state=state, missing_permission=state is None and key.object_permission_id is not None
     )
-    if grants is None and not retained:
-        return KeyUpdateGuard(permission)
-    selected: Final = grants if grants is not None else (retained or {}).get(key.object_permission_id or "")
-    stored: Final = await _stored_permission(prisma_client, key.object_permission_id)
-    if (
-        grants is None
-        and not moves
-        and not _sends_change(stored.model_dump(include=set(_MCP_REACH_FIELDS)), sent_permission, _MCP_REACH_FIELDS)
-    ):
-        return KeyUpdateGuard(permission)
+    stored: Final = (
+        LiteLLM_ObjectPermissionTable.model_validate_json(state)
+        if state is not None
+        else LiteLLM_ObjectPermissionTable(object_permission_id=str(uuid4()))
+    )
+    if grants is None:
+        if not stored.mcp_auth_profiles:
+            return guard
+        old_reach: Final = stored.model_dump(include=set(_MCP_REACH_FIELDS))
+        if not moves and not _sends_change(old_reach, sent_permission, _MCP_REACH_FIELDS):
+            return guard
     owners: Final = key.model_copy(update={field: sent[field] for field in _KEY_OWNER_FIELDS & sent.keys()})
     reach: Final = await MCPRequestHandler.grant_reach(
         stored.model_copy(update=sent_permission),
@@ -190,13 +248,15 @@ async def key_update_grant_write(
         access_group_ids=owners.access_group_ids or (),
     )
     record: Final = {} if permission is None else permission.record
-    return PermissionGrantWrite(
+    selected: Final = grants if grants is not None else stored.mcp_auth_profiles
+    intent: Final = PermissionGrantWrite(
         permission={field: value for field, value in record.items() if field != "object_permission_id"},
         grants=grants or {},
         reachable=reach,
         config_profiles=_config_profiles(selected if isinstance(selected, Mapping) else ()),
         keep_stored=grants is None,
     )
+    return KeyGrantUpdate(guard, intent)
 
 
 def _sends_change(current: Mapping[str, object], sent: Mapping[str, object], fields: frozenset[str]) -> bool:
@@ -210,7 +270,7 @@ async def regenerate_reach_guard(
     permission: ObjectPermissionUpsert | None,
 ) -> KeyUpdateGuard | None:
     write: Final = await key_update_grant_write(prisma_client, None, key, sent, permission)
-    if isinstance(write, PermissionGrantWrite):
+    if isinstance(write, KeyGrantUpdate):
         raise _refused(status.HTTP_400_BAD_REQUEST, REGENERATE_REACH_CHANGE)
     return write
 
@@ -242,19 +302,6 @@ async def _read_key_grants(database: RawQueries, permission_ids: Iterable[str | 
         if PrismaDBExceptionHandler.postgres_sqlstate(error) != "42703":
             raise
         return None
-
-
-async def _stored_permission(
-    prisma_client: "PrismaClient", object_permission_id: str | None
-) -> LiteLLM_ObjectPermissionTable:
-    stored: Final = (
-        await ObjectPermissionRepository(prisma_client).find_by_object_permission_id(
-            object_permission_id, use_writer=True
-        )
-        if object_permission_id
-        else None
-    )
-    return stored or LiteLLM_ObjectPermissionTable(object_permission_id=object_permission_id or str(uuid4()))
 
 
 class _LockContended(Exception):
