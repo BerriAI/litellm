@@ -1206,8 +1206,22 @@ def _document_part() -> dict:
         ({"type": "refusal", "refusal": f"my ssn is {SSN}"}, {"type": "refusal"}),
         (_document_part(), {"type": "document"}),
         (_document_part(), {"type": "document", "source": {"type": "text", "media_type": "text/plain"}}),
+        (
+            {"type": "tool_use", "id": "t1", "name": "lookup", "input": {"detail": SSN}},
+            {"type": "tool_use", "id": "t1", "name": "lookup", "input": {}},
+        ),
+        (
+            {"type": "tool_use", "id": "t1", "name": "lookup", "input": {"cache_control": SSN}},
+            {"type": "tool_use", "id": "t1", "name": "lookup", "input": {}},
+        ),
     ],
-    ids=["refusal_deleted", "document_emptied", "document_source_data_deleted"],
+    ids=[
+        "refusal_deleted",
+        "document_emptied",
+        "document_source_data_deleted",
+        "nested_detail_deleted",
+        "nested_cache_control_deleted",
+    ],
 )
 async def test_a_rewrite_that_deletes_the_content_of_a_part_next_to_a_withheld_image_is_not_undone(
     content_part: dict, stripped_part: dict

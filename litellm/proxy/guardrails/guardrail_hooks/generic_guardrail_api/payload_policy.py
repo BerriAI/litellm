@@ -30,7 +30,6 @@ _BOOL: Final = TypeAdapter(bool)
 _ANY: Final = TypeAdapter(object)
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _PARTS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
-_DROPPABLE_PART_METADATA: Final = frozenset(("cache_control", "detail"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,8 +242,24 @@ def _only_drops_metadata_of(returned: object, sent: object) -> bool:
     returned_json: Final = _as_json(returned)
     sent_json: Final = _as_json(sent)
     return json_contained_in(returned_json, sent_json) and json_contained_in(
-        sent_json, returned_json, ignoring=_DROPPABLE_PART_METADATA
+        _without_droppable_metadata(sent_json), returned_json
     )
+
+
+def _without_droppable_metadata(part: JsonValue) -> JsonValue:
+    if not isinstance(part, dict):
+        return part
+    return {
+        key: _without_detail(value) if key == "image_url" else value
+        for key, value in part.items()
+        if key != "cache_control"
+    }
+
+
+def _without_detail(image_url: JsonValue) -> JsonValue:
+    if not isinstance(image_url, dict):
+        return image_url
+    return {key: value for key, value in image_url.items() if key != "detail"}
 
 
 def raise_if_intervention_was_refused(
