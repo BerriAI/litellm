@@ -17318,6 +17318,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/skill-hub/refresh-schedule": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Refresh Schedule
+         * @description Read the schedule that refreshes cached skills from their remote Git sources.
+         */
+        get: operations["get_refresh_schedule_skill_hub_refresh_schedule_get"];
+        put?: never;
+        /**
+         * Set Refresh Schedule
+         * @description Refresh every cached skill from its stored remote Git source on an interval.
+         *
+         *     Each run downloads without credentials, so a skill whose source needs an access token is skipped and
+         *     stays on the manual refresh. A new version is published only when the source content changed.
+         */
+        post: operations["set_refresh_schedule_skill_hub_refresh_schedule_post"];
+        /**
+         * Cancel Refresh Schedule
+         * @description Stop refreshing cached skills on an interval.
+         */
+        delete: operations["cancel_refresh_schedule_skill_hub_refresh_schedule_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/skill-hub/skills": {
         parameters: {
             query?: never;
@@ -52020,6 +52051,29 @@ export interface components {
         };
         /** SkillHubPublication */
         SkillHubPublication: Record<string, never>;
+        /** SkillHubRefreshSchedule */
+        SkillHubRefreshSchedule: {
+            /**
+             * Interval Hours
+             * @description Hours between refreshes, or null when no refresh is scheduled
+             */
+            interval_hours: number | null;
+            /**
+             * Last Run
+             * @description When the most recent scheduled refresh started
+             */
+            last_run: string | null;
+            /**
+             * Next Run
+             * @description When the next scheduled refresh is due
+             */
+            next_run: string | null;
+            /**
+             * Scheduled
+             * @description Whether cached skills are refreshed from their sources on an interval
+             */
+            scheduled: boolean;
+        };
         /** SkillHubRegistration */
         SkillHubRegistration: {
             author?: components["schemas"]["PluginAuthor"] | null;
@@ -84072,6 +84126,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_refresh_schedule_skill_hub_refresh_schedule_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
+                };
+            };
+        };
+    };
+    set_refresh_schedule_skill_hub_refresh_schedule_post: {
+        parameters: {
+            query: {
+                /** @description Hours between refreshes */
+                hours: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_refresh_schedule_skill_hub_refresh_schedule_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillHubRefreshSchedule"];
                 };
             };
         };

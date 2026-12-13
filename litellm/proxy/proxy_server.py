@@ -9388,13 +9388,18 @@ class ProxyConfig:
 
     async def check_periodic_reloads(self, prisma_client: PrismaClient):
         """
-        Run the admin-configured periodic model cost map reload.
+        Run the admin-configured periodic model cost map reload and cached skill refresh.
 
         Scheduled on its own job so a schedule configured from the Admin UI fires whether
         or not `store_model_in_db` is enabled.
         """
         if self._should_load_db_object(object_type="model_cost_map"):
             await self._check_and_reload_model_cost_map(prisma_client=prisma_client)
+        from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (  # noqa: PLC0415  # lazy: optional Skills Hub feature
+            run_scheduled_skill_refresh,
+        )
+
+        await run_scheduled_skill_refresh(prisma_client)
 
     async def _check_and_reload_model_cost_map(self, prisma_client: PrismaClient):
         """

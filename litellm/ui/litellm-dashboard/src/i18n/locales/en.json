@@ -2493,6 +2493,23 @@
       "loadFailed": "Could not refresh published skills. The last loaded list may be out of date",
       "detailFailed": "Could not load the latest skill details. Retry before editing"
     },
+    "autoRefresh": {
+      "title": "Automatic refresh",
+      "description": "Re-fetch every skill imported from a Git source on an interval and publish a new version when its source changed. Sources that need an access token are skipped and stay on the manual refresh.",
+      "intervalLabel": "Refresh every (hours)",
+      "schedule": "Schedule",
+      "cancel": "Turn off",
+      "notScheduled": "Automatic refresh is off",
+      "scheduledEvery": "Refreshing every {{hours}} hours. Last run: {{lastRun}}. Next run: {{nextRun}}",
+      "never": "Never",
+      "soon": "Within the next few minutes",
+      "loadFailed": "Could not load the automatic refresh schedule",
+      "toasts": {
+        "scheduled": "Skills will refresh from their sources every {{hours}} hours",
+        "cancelled": "Automatic refresh turned off",
+        "failed": "Could not update the automatic refresh schedule"
+      }
+    },
     "refresh": {
       "button": "Refresh from source",
       "title": "Refresh skill from source",

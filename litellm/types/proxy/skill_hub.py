@@ -199,6 +199,15 @@ class SkillHubVersions(LiteLLMBaseModel):
     next_offset: int | None
 
 
+class SkillHubRefreshSchedule(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    scheduled: bool = Field(description="Whether cached skills are refreshed from their sources on an interval")
+    interval_hours: int | None = Field(description="Hours between refreshes, or null when no refresh is scheduled")
+    last_run: datetime | None = Field(description="When the most recent scheduled refresh started")
+    next_run: datetime | None = Field(description="When the next scheduled refresh is due")
+
+
 class SkillHubAgentSkill(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 

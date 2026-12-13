@@ -25,6 +25,7 @@ from litellm.caching.caching import DualCache
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.proxy.proxy_server import UserApiKeyCache
+from litellm.proxy.deps.database import get_database
 from litellm.proxy.deps.repositories import get_plugin_upload_repository, get_skill_submission_repository
 from litellm.proxy.discovery_endpoints.agent_skills_archive import (
     MAX_ARCHIVE_ENTRIES,
@@ -2181,9 +2182,7 @@ async def test_refresh_survives_second_skill_added_to_upstream_repo(
         f"skills/{NAME}/SKILL.md": (
             f"---\nname: {NAME}\ndescription: Updated in multi-skill repo.\n---\n\nVersion 2 body.\n"
         ).encode(),
-        "skills/second-skill/SKILL.md": (
-            b"---\nname: second-skill\ndescription: Added later.\n---\n\nOther skill.\n"
-        ),
+        "skills/second-skill/SKILL.md": (b"---\nname: second-skill\ndescription: Added later.\n---\n\nOther skill.\n"),
     }
     hub.upstream.return_value = httpx.Response(200, content=_zip(multi_skill_v2, "skills-main/"))
     refreshed: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MASTER_KEY))
@@ -2391,3 +2390,145 @@ async def test_refresh_browser_url_ref_override_persists_winning_candidate_path(
     )
     assert second_refresh.status_code == 200, second_refresh.text
     assert second_refresh.json()["version"] == "1.0.2"
+
+
+REFRESH_SCHEDULE: Final = "/skill-hub/refresh-schedule"
+
+
+def _skill_files(body: str) -> Mapping[str, bytes]:
+    return {"SKILL.md": f"---\nname: {NAME}\ndescription: {body} description.\n---\n\n{body} body.\n".encode()}
+
+
+@pytest.fixture
+async def scheduled_hub(hub: HubClient, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[HubClient]:
+    from litellm.proxy.discovery_endpoints import skill_hub_endpoints
+    from tests.unit.proxy.common_utils.test_periodic_reload_schedule import _FakeConfigTable
+
+    hub.database.litellm_config = _FakeConfigTable()
+    monkeypatch.setitem(
+        proxy_server.app.dependency_overrides, get_database, lambda: MagicMock(prisma=proxy_server.prisma_client)
+    )
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("First"), "repository/"))
+    imported: Final = await hub.client.post(
+        f"{HUB}/import", headers=_headers(MASTER_KEY), json={"url": "https://github.com/example/skills"}
+    )
+    assert imported.status_code == 200, imported.text
+    _stored_upload(hub)
+    hub.upstream.reset_mock()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(hub.upstream), trust_env=False) as source_client:
+        monkeypatch.setattr(skill_hub_endpoints, "import_http_client", lambda: source_client)
+        yield hub
+
+
+async def _make_refresh_overdue(hub: HubClient) -> None:
+    from litellm.proxy.common_utils.periodic_reload_schedule import record_reload_run
+
+    await record_reload_run(
+        proxy_server.prisma_client, "skill_hub_refresh_config", datetime.now(timezone.utc) - timedelta(hours=7)
+    )
+
+
+@pytest.mark.asyncio
+async def test_refresh_schedule_is_admin_only_and_bounded(scheduled_hub: HubClient) -> None:
+    hub: Final = scheduled_hub
+    for method, path, key in (
+        ("GET", REFRESH_SCHEDULE, MEMBER_KEY),
+        ("POST", f"{REFRESH_SCHEDULE}?hours=6", VIEWER_KEY),
+        ("DELETE", REFRESH_SCHEDULE, MEMBER_KEY),
+    ):
+        denied = await hub.client.request(method, path, headers=_headers(key))
+        assert denied.status_code in {401, 403}, denied.text
+    for hours in (0, 169):
+        rejected = await hub.client.post(f"{REFRESH_SCHEDULE}?hours={hours}", headers=_headers(MASTER_KEY))
+        assert rejected.status_code == 422
+    unscheduled: Final = await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))
+    assert unscheduled.json() == {"scheduled": False, "interval_hours": None, "last_run": None, "next_run": None}
+
+    scheduled: Final = await hub.client.post(f"{REFRESH_SCHEDULE}?hours=6", headers=_headers(MASTER_KEY))
+    assert scheduled.status_code == 200, scheduled.text
+    assert scheduled.json() == {"scheduled": True, "interval_hours": 6, "last_run": None, "next_run": None}
+    assert (await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))).json() == scheduled.json()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_publishes_changed_sources_once_per_interval_without_credentials(
+    scheduled_hub: HubClient,
+) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
+        AUTO_REFRESH_PUBLISHER,
+        SkillRefreshSummary,
+        run_scheduled_skill_refresh,
+    )
+
+    hub: Final = scheduled_hub
+    prisma: Final = proxy_server.prisma_client
+    assert await run_scheduled_skill_refresh(prisma) is None
+    hub.upstream.assert_not_called()
+
+    await hub.client.post(f"{REFRESH_SCHEDULE}?hours=6", headers=_headers(MASTER_KEY))
+    assert await run_scheduled_skill_refresh(prisma) == SkillRefreshSummary(unchanged=(NAME,))
+    hub.plugins.update.assert_not_awaited()
+    sent: Final = hub.upstream.call_args.args[0]
+    assert "authorization" not in sent.headers
+    assert "private-token" not in sent.headers
+
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    assert await run_scheduled_skill_refresh(prisma) is None
+    hub.plugins.update.assert_not_awaited()
+
+    await _make_refresh_overdue(hub)
+    previous_source: Final = json.loads(hub.plugins.find_unique.return_value.manifest_json)["source"]
+    assert await run_scheduled_skill_refresh(prisma) == SkillRefreshSummary(refreshed=(NAME,))
+    published: Final = hub.plugins.update.await_args.kwargs["data"]
+    manifest: Final = json.loads(published["manifest_json"])
+    assert published["version"] == "1.0.1"
+    assert published["description"] == "Second description."
+    assert manifest["_litellm_published_by"] == AUTO_REFRESH_PUBLISHER
+    assert manifest["agent_skill"]["import_source"]["url"] == "https://github.com/example/skills"
+    assert manifest["source"]["sha256"] != previous_source["sha256"]
+    assert manifest["source"]["url"] == previous_source["url"].replace(
+        previous_source["sha256"], manifest["source"]["sha256"]
+    )
+    status: Final = await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))
+    assert status.json()["last_run"] is not None
+    assert datetime.fromisoformat(status.json()["next_run"]) - datetime.fromisoformat(
+        status.json()["last_run"]
+    ) == timedelta(hours=6)
+
+
+@pytest.mark.asyncio
+async def test_scheduled_refresh_leaves_unreadable_uploaded_and_cancelled_skills_untouched(
+    scheduled_hub: HubClient,
+) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
+        SkillRefreshSummary,
+        run_scheduled_skill_refresh,
+    )
+
+    hub: Final = scheduled_hub
+    prisma: Final = proxy_server.prisma_client
+    await hub.client.post(f"{REFRESH_SCHEDULE}?hours=6", headers=_headers(MASTER_KEY))
+    hub.upstream.return_value = httpx.Response(401)
+    assert await run_scheduled_skill_refresh(prisma) == SkillRefreshSummary(failed=(NAME,))
+
+    imported_record: Final = hub.plugins.find_unique.return_value
+    manifest: Final = json.loads(imported_record.manifest_json)
+    manifest["agent_skill"].pop("import_source")
+    manifest["agent_skill"]["origin"] = None
+    uploaded_record: Final = imported_record.model_copy(update={"manifest_json": json.dumps(manifest)})
+    hub.plugins.find_unique.return_value = uploaded_record
+    hub.plugins.find_many.return_value = [uploaded_record]
+    hub.upstream.reset_mock()
+    await _make_refresh_overdue(hub)
+    assert await run_scheduled_skill_refresh(prisma) == SkillRefreshSummary()
+    hub.upstream.assert_not_called()
+
+    hub.plugins.find_unique.return_value = imported_record
+    hub.plugins.find_many.return_value = [imported_record]
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    cancelled: Final = await hub.client.delete(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))
+    assert cancelled.json()["scheduled"] is False
+    await _make_refresh_overdue(hub)
+    assert await run_scheduled_skill_refresh(prisma) is None
+    hub.upstream.assert_not_called()
+    hub.plugins.update.assert_not_awaited()
