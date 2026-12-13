@@ -174,6 +174,7 @@ _HARD_STOP_MARGIN_SECONDS: Final = 5.0
 _SHORTEST_TRANSACTION_SECONDS: Final = 1.0
 _SPLIT_LIMIT_REACHED: Final = "SplitLimitReached"
 _LOCK_TIMEOUT: Final = "LockTimeout"
+_STATEMENT_TIMEOUT: Final = "StatementTimeout"
 _DRAIN_SLOTS_BUSY: Final = "DrainSlotsBusy"
 
 
@@ -225,7 +226,9 @@ def _is_lock_timeout(error: Exception) -> bool:
 
 
 def _error_label(error: Exception) -> str:
-    return _LOCK_TIMEOUT if _is_lock_timeout(error) else type(error).__name__
+    if _is_lock_timeout(error):
+        return _LOCK_TIMEOUT
+    return _STATEMENT_TIMEOUT if "due to statement timeout" in str(error) else type(error).__name__
 
 
 def _snapshot(deliveries: Iterable[_Delivery]) -> str:
@@ -400,6 +403,7 @@ class AccountingDeliveryRepository:
             return None
         try:
             async with self._database.tx(timeout=timeout) as transaction:
+                await _end_statements_after(transaction, timeout)
                 claimed, parked = await claim(transaction)  # rebind-ok: retain claimed identities after rollback
                 committed: Final = await _apply(transaction, claimed, apply) if claimed else ()
             return DeliveryBatchResult(applied=len(claimed), parked=parked, committed=committed)
