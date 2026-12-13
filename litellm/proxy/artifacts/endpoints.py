@@ -179,10 +179,10 @@ async def upload_artifact_files(
     Send one files field per file in the declared order. Do not send gateway credentials.
     To publish, pass the returned upload_id back to the same MCP tool as the original caller.
     """
+    await _enabled()
     reservation: Final = await uploads.pending(upload_id)
     if isinstance(reservation, Refused):
         _upload_error(reservation)
-    await _enabled()
     manifest: Final = reservation.manifest
     limit: Final = sum(file.size for file in manifest.files) + 64 * 1024
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "multipart/form-data":

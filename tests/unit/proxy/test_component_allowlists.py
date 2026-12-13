@@ -209,6 +209,36 @@ def test_backend_serves_the_signed_in_artifact_list_and_uploads(monkeypatch: pyt
     assert upload.status_code == 503 and "Redis" in upload.json()["detail"]
 
 
+def test_public_artifact_upload_answers_404_before_redis_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.artifacts.endpoints import router
+    from tests.unit.proxy.artifacts.fakes import fake_prisma
+
+    redis_called = False
+
+    def fail_if_called(script: str) -> object:
+        nonlocal redis_called
+        redis_called = True
+        raise AssertionError("Redis should not be touched when artifacts are disabled")
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": False})
+    monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma())
+    application: Final = FastAPI()
+    application.include_router(router)
+    application.router.lifespan_context = partial(_backend_lifespan, lifespan=application.router.lifespan_context)
+
+    for cache in (None, SimpleNamespace(async_register_script=fail_if_called)):
+        monkeypatch.setattr(proxy_server, "redis_usage_cache", cache)
+        with TestClient(application) as client:
+            upload: Final = client.post("/public/artifact/upload", params={"upload_id": "0" * 32})
+        assert upload.status_code == 404, upload.text
+        assert upload.json() == {"detail": "Artifact not found"}
+
+    assert not redis_called
+
+
 def test_backend_serves_wrapped_summary_with_its_admin_check() -> None:
     application: Final = FastAPI()
     application.include_router(wrapped_endpoints.router)
