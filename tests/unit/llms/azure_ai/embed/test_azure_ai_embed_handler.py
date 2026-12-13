@@ -111,8 +111,13 @@ def test_azure_ai_embedding_on_azure_openai_resource_calls_v1_route(api_base: st
     assert [item["embedding"] for item in response.data] == [[0.1, 0.2]]
 
 
+@pytest.mark.parametrize(
+    "image_input",
+    [["data:image/png;base64,aGVsbG8="], "data:image/png;base64,aGVsbG8="],
+    ids=["list", "bare-string"],
+)
 @respx.mock
-def test_azure_ai_cohere_image_embedding_calls_image_route():
+def test_azure_ai_cohere_image_embedding_calls_image_route(image_input: str | list[str]) -> None:
     route = respx.post("https://my-foundry.services.ai.azure.com/models/images/embeddings").mock(
         return_value=httpx.Response(
             200,
@@ -126,7 +131,7 @@ def test_azure_ai_cohere_image_embedding_calls_image_route():
 
     response = embedding(
         model="azure_ai/Cohere-embed-v3-multilingual",
-        input=["data:image/png;base64,aGVsbG8="],
+        input=image_input,
         api_base="https://my-foundry.services.ai.azure.com",
         api_key="fake-key",
     )
