@@ -22,10 +22,12 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.proxy_server import app
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
+from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 
 
 _ClientAndMocks: TypeAlias = tuple[TestClient, MagicMock, MagicMock, MagicMock, MagicMock]
@@ -846,25 +848,30 @@ def test_access_group_write_evicts_cached_teams_aliases_and_keys(
     mock_prisma.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=key)
 
     cache, _fake = shared_cache()
+    peer: Final = UserApiKeyCache()
     monkeypatch.setattr(ps, "user_api_key_cache", cache)
+    invalidation, channel_fake = channel(Worker(peer))
+    monkeypatch.setattr(ps.proxy_config, "cache_invalidation", invalidation)
     team_obj: Final = LiteLLM_TeamTableCachedObj(team_id="team-1", team_alias="team-one")
     untouched: Final = AuthObject.team("team-other")
-    for cache_key, value in (
-        (AuthObject.team("team-1"), team_obj),
-        (AuthObject.team_alias("team-one"), team_obj),
-        (AuthObject.virtual_key("hashed-key-1"), UserAPIKeyAuth(token="hashed-key-1")),
-        (AuthObject.access_group("ag-1"), {"access_group_id": "ag-1"}),
-        (untouched, LiteLLM_TeamTableCachedObj(team_id="team-other")),
-    ):
-        asyncio.run(cache.async_set_cache(key=cache_key, value=value))
+    for worker_cache in (cache, peer):
+        for cache_key, value in (
+            (AuthObject.team("team-1"), team_obj),
+            (AuthObject.team_alias("team-one"), team_obj),
+            (AuthObject.virtual_key("hashed-key-1"), UserAPIKeyAuth(token="hashed-key-1")),
+            (AuthObject.access_group("ag-1"), {"access_group_id": "ag-1"}),
+            (untouched, LiteLLM_TeamTableCachedObj(team_id="team-other")),
+        ):
+            asyncio.run(worker_cache.async_set_cache(key=cache_key, value=value))
 
     resp = client.request(method, url, json=body)
 
     assert resp.status_code < 300, resp.text
-    assert {
-        cache_key.key: cache.get_cache(cache_key) for cache_key in (*_ASSIGNMENT_CACHE_KEYS, *evicted_group)
-    } == dict.fromkeys(cache_key.key for cache_key in (*_ASSIGNMENT_CACHE_KEYS, *evicted_group))
-    assert cache.get_cache(untouched) is not None
+    evicted: Final = (*_ASSIGNMENT_CACHE_KEYS, *evicted_group)
+    for worker_cache in (cache, peer):
+        assert {key.key: worker_cache.get_cache(key) for key in evicted} == dict.fromkeys(key.key for key in evicted)
+        assert worker_cache.get_cache(untouched) is not None
+    assert [frozenset(batch) for batch in channel_fake.bulk] == [frozenset(key.key for key in evicted)], channel_fake.bulk
 
 
 def test_delete_access_group_503_on_db_connection_error(client_and_mocks):

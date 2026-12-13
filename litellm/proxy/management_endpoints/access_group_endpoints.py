@@ -30,7 +30,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_team_object_from_cache,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions, evict_local, evict_shared
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_helpers.access_group_team_sync import AccessGroupSyncTx
 from litellm.proxy.management_helpers.resource_display_names import (
@@ -546,17 +546,18 @@ async def _evict_cached_assignments(
     key_tokens: Sequence[str],
     group_keys: Sequence[str] = (),
 ) -> None:
+    """One pipelined broadcast, so a group assigned to many teams or keys cannot pass the publisher's pending cap."""
     from litellm.proxy.proxy_server import user_api_key_cache
 
-    await evict_and_broadcast(
-        cache_keys=(
-            *group_keys,
-            *(AuthObject.team(team_id).key for team_id in team_ids),
-            *(AuthObject.team_alias(alias).key for alias in team_aliases),
-            *(AuthObject.virtual_key(token).key for token in key_tokens),
-        ),
-        user_api_key_cache=user_api_key_cache,
+    cache_keys: Final = (
+        *group_keys,
+        *(AuthObject.team(team_id).key for team_id in team_ids),
+        *(AuthObject.team_alias(alias).key for alias in team_aliases),
+        *(AuthObject.virtual_key(token).key for token in key_tokens),
     )
+    evict_local(cache_keys=cache_keys, user_api_key_cache=user_api_key_cache)
+    await evict_shared(cache_keys=cache_keys, cache=user_api_key_cache)
+    await broadcast_evictions(cache_keys=cache_keys)
 
 
 # ---------------------------------------------------------------------------
