@@ -762,6 +762,7 @@
         "description": "智能体可以使用虚拟密钥进行认证，也可以通过 JWT 使用受信任的身份提供商进行认证。请在添加或编辑智能体时配置身份绑定。JWT 认证无需虚拟密钥。"
       },
       "addAgent": "添加智能体",
+      "proposeAgent": "提议添加智能体",
       "deleteDialog": {
         "title": "删除智能体",
         "description": "确定删除智能体 {{name}} 吗？此操作无法撤销。",
@@ -832,6 +833,8 @@
       "settings": {
         "title": "智能体设置",
         "edit": "编辑设置",
+        "proposeHint": "你在此保存的更改将提交给管理员审核。只有管理员可以更改身份、请求头、速率限制、访问组、MCP 权限和紧急停止开关。如果智能体已保存凭据，请联系管理员更改模型或费用。",
+        "staleRevision": "自你提交提案后，智能体已发生变更。请在当前设置上重新应用你的修改。",
         "agentId": "智能体 ID",
         "rateLimits": "速率限制",
         "tpmLimit": "TPM 上限",
@@ -862,7 +865,8 @@
         "governance": "治理",
         "agentManagement": "智能体管理",
         "ready": "就绪",
-        "ariaLabel": "智能体创建步骤"
+        "ariaLabel": "智能体创建步骤",
+        "proposalAriaLabel": "智能体提议步骤"
       },
       "agentType": {
         "custom": "自定义／其他"
@@ -871,6 +875,8 @@
         "noAccessToken": "没有可用的访问令牌，请重新登录。",
         "selectExistingKey": "请选择要分配的现有密钥",
         "buildFailed": "构建智能体数据失败",
+        "proposeFailedWithError": "提交智能体提议失败：{{error}}",
+        "proposeFailed": "提交智能体提议失败",
         "createFailedWithError": "创建智能体失败：{{error}}",
         "createFailed": "创建智能体失败"
       },
@@ -978,8 +984,14 @@
             "placeholder": "描述此智能体的用途…"
           }
         },
+        "revisionHint": "请检查已保存的字段，并重新输入上游 URL 和所需的凭据。",
         "typeSettings": "{{type}} 设置",
-        "enterField": "请输入 {{field}}"
+        "enterField": "请输入 {{field}}",
+        "team": {
+          "label": "团队",
+          "placeholder": "选择团队",
+          "required": "请选择要代表的团队"
+        }
       },
       "assignKey": {
         "agentNameFallback": "your-agent",
@@ -1010,6 +1022,8 @@
       },
       "ready": {
         "title": "智能体已创建！",
+        "proposedTitle": "已提交变更提议",
+        "proposedHint": "管理员会在变更生效前进行审核。你的团队或 API 密钥可能仍需获得访问授权。",
         "keyAssigned": "密钥 <alias/> 已分配给此智能体。",
         "entraConfigured": "Microsoft Entra ID 已配置，请发送经过认证的智能体请求以验证连接。",
         "noKey": "未分配密钥，可在虚拟密钥页面创建。"
@@ -1017,11 +1031,14 @@
       "dialog": {
         "logoLabel": "智能体",
         "title": "添加智能体",
+        "proposeTitle": "提议添加智能体",
         "back": "返回",
         "cancel": "取消",
         "next": "下一步",
         "creating": "正在创建...",
+        "proposing": "正在提交提议...",
         "create": "创建智能体",
+        "propose": "提交提议",
         "done": "完成"
       }
     }
