@@ -20,7 +20,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.openai.openai import OpenAIChatCompletion
 from litellm.types.llms.azure_ai import ImageEmbeddingRequest
-from litellm.types.utils import EmbeddingResponse
+from litellm.types.utils import EmbeddingResponse, Usage
 from litellm.utils import convert_to_model_response_object
 
 from .cohere_transformation import AzureAICohereConfig
@@ -48,34 +48,74 @@ def _embedding_api_base(api_base: str | None) -> str | None:
     return _foundry_models_route_base(api_base)
 
 
+def _at_index(item: object, index: int) -> object:
+    if isinstance(item, dict):
+        return {**item, "index": index}
+    return item
+
+
+def _text_route_input(input: str | list[str], image_embeddings_idx: list[int]) -> str | list[str]:
+    if not image_embeddings_idx or isinstance(input, str):
+        return input
+    return [item for idx, item in enumerate(input) if idx not in image_embeddings_idx]
+
+
+def _image_route_data(image_response: EmbeddingResponse | None) -> list[object] | None:
+    if image_response is None:
+        return None
+    if image_response.data is None:
+        raise Exception("/image/embeddings route returned None Embeddings.")
+    return image_response.data
+
+
+def _text_route_data(text_response: EmbeddingResponse | None) -> list[object] | None:
+    if text_response is None:
+        return None
+    if text_response.data is None:
+        raise Exception("/v1/embeddings route returned None Embeddings.")
+    return text_response.data
+
+
+def _usage_snapshot(response: EmbeddingResponse | None) -> Usage | None:
+    if response is None or response.usage is None:
+        return None
+    return response.usage.model_copy()
+
+
+def _summed_usage(text_usage: Usage | None, image_usage: Usage | None) -> Usage | None:
+    if text_usage is None or image_usage is None:
+        return text_usage or image_usage
+    return Usage(
+        prompt_tokens=text_usage.prompt_tokens + image_usage.prompt_tokens,
+        completion_tokens=0,
+        total_tokens=text_usage.total_tokens + image_usage.total_tokens,
+    )
+
+
 class AzureAIEmbedding(OpenAIChatCompletion):
     def _process_response(
         self,
         image_embedding_responses: list[object] | None,
+        image_usage: Usage | None,
         text_embedding_responses: list[object] | None,
         image_embeddings_idx: list[int],
         model_response: EmbeddingResponse,
         input: Sequence[object],
     ) -> EmbeddingResponse:
-        combined_responses: Final[list[object]] = []
         if image_embedding_responses is not None and text_embedding_responses is not None:
-            # Combine and order the results
-            text_idx = 0
-            image_idx = 0
-
-            for idx in range(len(input)):
-                if idx in image_embeddings_idx:
-                    combined_responses.append(image_embedding_responses[image_idx])
-                    image_idx += 1
-                else:
-                    combined_responses.append(text_embedding_responses[text_idx])
-                    text_idx += 1
-
-            model_response.data = combined_responses
-        elif image_embedding_responses is not None:
-            model_response.data = image_embedding_responses
-        elif text_embedding_responses is not None:
-            model_response.data = text_embedding_responses
+            image_items: Final = iter(image_embedding_responses)
+            text_items: Final = iter(text_embedding_responses)
+            model_response.data = [
+                _at_index(next(image_items) if idx in image_embeddings_idx else next(text_items), idx)
+                for idx in range(len(input))
+            ]
+            model_response.usage = _summed_usage(model_response.usage, image_usage)
+        else:
+            single_route_data: Final = (
+                image_embedding_responses if image_embedding_responses is not None else text_embedding_responses
+            )
+            if single_route_data is not None:
+                model_response.data = single_route_data
 
         response: Final = AzureAICohereConfig().transform_response(response=model_response)
 
@@ -185,11 +225,8 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             image_embeddings_idx,
         ) = AzureAICohereConfig().transform_request(input=inputs, optional_params=optional_params, model=model)
 
-        image_embedding_responses: list[object] | None = None
-        text_embedding_responses: list[object] | None = None
-
-        if image_embeddings_request["input"]:
-            image_response: Final = await self.async_image_embedding(
+        image_response: Final = (
+            await self.async_image_embedding(
                 model=model,
                 data=image_embeddings_request,
                 timeout=timeout,
@@ -200,15 +237,16 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 api_base=_foundry_models_route_base(api_base),
                 client=client,
             )
+            if image_embeddings_request["input"]
+            else None
+        )
+        image_embedding_responses: Final = _image_route_data(image_response)
+        image_usage: Final = _usage_snapshot(image_response)
 
-            image_embedding_responses = image_response.data
-            if image_embedding_responses is None:
-                raise Exception("/image/embeddings route returned None Embeddings.")
-
-        if v1_embeddings_request["input"]:
-            response: Final[EmbeddingResponse] = await super().embedding(
+        text_response: Final[EmbeddingResponse | None] = (
+            await super().embedding(
                 model=model,
-                input=input,
+                input=_text_route_input(input, image_embeddings_idx),
                 timeout=timeout,
                 logging_obj=logging_obj,
                 model_response=model_response,
@@ -218,13 +256,14 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 client=client,
                 aembedding=True,
             )
-            text_embedding_responses = response.data
-            if text_embedding_responses is None:
-                raise Exception("/v1/embeddings route returned None Embeddings.")
+            if v1_embeddings_request["input"]
+            else None
+        )
 
         return self._process_response(
             image_embedding_responses=image_embedding_responses,
-            text_embedding_responses=text_embedding_responses,
+            image_usage=image_usage,
+            text_embedding_responses=_text_route_data(text_response),
             image_embeddings_idx=image_embeddings_idx,
             model_response=model_response,
             input=inputs,
@@ -273,11 +312,8 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             image_embeddings_idx,
         ) = AzureAICohereConfig().transform_request(input=inputs, optional_params=optional_params, model=model)
 
-        image_embedding_responses: list[object] | None = None
-        text_embedding_responses: list[object] | None = None
-
-        if image_embeddings_request["input"]:
-            image_response: Final = self.image_embedding(
+        image_response: Final = (
+            self.image_embedding(
                 model=model,
                 data=image_embeddings_request,
                 timeout=timeout,
@@ -288,15 +324,16 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 api_base=_foundry_models_route_base(api_base),
                 client=client,
             )
+            if image_embeddings_request["input"]
+            else None
+        )
+        image_embedding_responses: Final = _image_route_data(image_response)
+        image_usage: Final = _usage_snapshot(image_response)
 
-            image_embedding_responses = image_response.data
-            if image_embedding_responses is None:
-                raise Exception("/image/embeddings route returned None Embeddings.")
-
-        if v1_embeddings_request["input"]:
-            response: Final[EmbeddingResponse] = super().embedding(
+        text_response: Final[EmbeddingResponse | None] = (
+            super().embedding(
                 model,
-                input,
+                _text_route_input(input, image_embeddings_idx),
                 timeout,
                 logging_obj,
                 model_response,
@@ -307,14 +344,14 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 aembedding=aembedding,
                 shared_session=shared_session,
             )
-
-            text_embedding_responses = response.data
-            if text_embedding_responses is None:
-                raise Exception("/v1/embeddings route returned None Embeddings.")
+            if v1_embeddings_request["input"]
+            else None
+        )
 
         return self._process_response(
             image_embedding_responses=image_embedding_responses,
-            text_embedding_responses=text_embedding_responses,
+            image_usage=image_usage,
+            text_embedding_responses=_text_route_data(text_response),
             image_embeddings_idx=image_embeddings_idx,
             model_response=model_response,
             input=inputs,

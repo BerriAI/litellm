@@ -181,3 +181,49 @@ async def test_azure_ai_aembedding_bare_string_goes_to_its_route_as_sent(
     assert route.call_count == 1
     assert json.loads(route.calls.last.request.content)["input"] == expected_body_input
     assert [item["embedding"] for item in response.data] == [[0.1, 0.2]]
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.asyncio
+@respx.mock
+async def test_azure_ai_mixed_image_and_text_embeds_each_on_its_own_route(
+    use_async: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    image: Final = "data:image/png;base64,aGVsbG8="
+    image_route: Final = respx.post("https://my-foundry.services.ai.azure.com/models/images/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "embedding": [0.1, 0.2], "index": 0}],
+                "model": "embed-v-4-0",
+                "usage": {"prompt_tokens": 44, "total_tokens": 44},
+            },
+        )
+    )
+    text_route: Final = respx.post("https://my-foundry.services.ai.azure.com/models/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "embedding": [0.3, 0.4], "index": 0}],
+                "model": "embed-v-4-0",
+                "usage": {"prompt_tokens": 16, "total_tokens": 16},
+            },
+        )
+    )
+    request: Final = {
+        "model": "azure_ai/embed-v-4-0",
+        "input": [image, "hello world"],
+        "api_base": "https://my-foundry.services.ai.azure.com",
+        "api_key": "fake-key",
+    }
+
+    response: Final = await aembedding(**request) if use_async else embedding(**request)
+
+    assert json.loads(image_route.calls.last.request.content)["input"] == [{"image": image}]
+    assert json.loads(text_route.calls.last.request.content)["input"] == ["hello world"]
+    assert [(item["index"], item["embedding"]) for item in response.data] == [(0, [0.1, 0.2]), (1, [0.3, 0.4])]
+    assert (response.usage.prompt_tokens, response.usage.total_tokens) == (60, 60)
