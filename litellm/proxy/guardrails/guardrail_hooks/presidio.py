@@ -1222,17 +1222,21 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         runs: Final = _resolve_overlapping_spans(_analyze_items(analyze_results))
         # Every message and content part numbers its runs from 1 into this one map, so a
-        # token another part already holds for a different value takes a spare number.
+        # token another part already holds for a different value takes a spare number, and
+        # so does one whose name the text already spells out, which unmasking would rewrite.
         # No token in the map is numbered above its size, so spares start above both.
         spare_numbers: Final = count(max(len(pii_tokens), len(runs)) + 1)
 
         for seq, run in reversed(tuple(enumerate(runs, start=1))):
             original = text[run.start : run.end]
-            numbered = f"<{run.entity_type}_{seq}>"
-            replacement = (
-                numbered
-                if pii_tokens.get(numbered, original) == original
-                else f"<{run.entity_type}_{next(spare_numbers)}>"
+            entity_type = run.entity_type
+            replacement = next(
+                token
+                for token in chain(
+                    (f"<{entity_type}_{seq}>",),
+                    (f"<{entity_type}_{spare}>" for spare in spare_numbers),
+                )
+                if pii_tokens.get(token, original) == original and token[1:-1] not in text
             )
             pii_tokens[replacement] = original
             new_text = new_text[: run.start] + replacement + new_text[run.end :]

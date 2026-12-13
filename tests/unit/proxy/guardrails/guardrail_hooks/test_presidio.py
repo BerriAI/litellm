@@ -6062,6 +6062,28 @@ def test_numbered_tokens_collapse_overlapping_detections_into_one_token_per_run(
             {"<PERSON_1>": "Ann Lee", "<PERSON_2>": "Bob Ray", "<PERSON_3>": "John Smith"},
             id="spare-number-starts-above-every-earlier-part",
         ),
+        pytest.param(
+            (
+                (
+                    "Ion Popescu saves the form as PERSON_1.txt",
+                    [{"entity_type": "PERSON", "start": 0, "end": 11, "score": 0.85}],
+                ),
+            ),
+            ("<PERSON_2> saves the form as PERSON_1.txt",),
+            {"<PERSON_2>": "Ion Popescu"},
+            id="token-name-the-text-already-spells-out-is-skipped",
+        ),
+        pytest.param(
+            (
+                (
+                    "Ion Popescu keeps <PERSON_1> and PERSON_2 as written",
+                    [{"entity_type": "PERSON", "start": 0, "end": 11, "score": 0.85}],
+                ),
+            ),
+            ("<PERSON_3> keeps <PERSON_1> and PERSON_2 as written",),
+            {"<PERSON_3>": "Ion Popescu"},
+            id="every-spare-the-text-spells-out-is-skipped",
+        ),
     ],
 )
 def test_numbered_tokens_stay_unique_across_parts_of_one_request(
