@@ -148,7 +148,13 @@ def select_auth_profile(server: MCPServer, carriers: Sequence[ProfileGrants]) ->
     granted: Final = next((carrier[server.server_id] for carrier in carriers if server.server_id in carrier), None)
     if granted is None or profile_id_key(granted) == RESERVED_PROFILE_ID:
         return None
-    if not takes_profiles(transport=server.transport, is_byok=server.is_byok, spec_path=server.spec_path):
+    if not takes_profiles(
+        transport=server.transport,
+        is_byok=server.is_byok,
+        spec_path=server.spec_path,
+        auth_type=server.auth_type,
+        delegated=server.delegate_auth_to_upstream,
+    ):
         return UnsupportedProfileHost(server.server_id, granted)
     if server.auth_profiles_unreadable:
         return UnreadableProfiles(server.server_id, granted)

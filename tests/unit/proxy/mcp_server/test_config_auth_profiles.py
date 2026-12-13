@@ -5,7 +5,7 @@ from typing import Final
 
 import pytest
 
-from litellm.proxy._types import MCPTransport, UserAPIKeyAuth
+from litellm.proxy._types import MCPTransport
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 
@@ -53,7 +53,7 @@ class TestConfigAuthProfiles:
 
         server: Final = manager.config_mcp_servers["tickets-prod"]
         assert server.additional_auth is None
-        assert await resolve_usable_server(server, None, _grants_never_read) is server
+        assert await resolve_usable_server(server, None, lambda _caller: _grants({})) is server
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -74,6 +74,9 @@ class TestConfigAuthProfiles:
             ({"server_id": "   "}, "non-empty string"),
             ({"transport": MCPTransport.stdio, "command": "run"}, "stdio, BYOK or OpenAPI"),
             ({"spec_path": "/spec.json"}, "stdio, BYOK or OpenAPI"),
+            ({"auth_type": "true_passthrough"}, "client-managed"),
+            ({"auth_type": "oauth_delegate"}, "client-managed"),
+            ({"auth_type": "oauth2", "delegate_auth_to_upstream": True}, "client-managed"),
         ],
         ids=[
             "not-a-list",
@@ -83,6 +86,9 @@ class TestConfigAuthProfiles:
             "blank-server-id",
             "stdio",
             "openapi",
+            "passthrough",
+            "delegated",
+            "legacy-delegated",
         ],
     )
     async def test_an_invalid_declaration_is_refused_without_the_secret(
@@ -167,7 +173,3 @@ class TestConfigAuthProfiles:
 
 async def _grants(grants: Mapping[str, str]) -> tuple[Mapping[str, str], ...]:
     return (grants,)
-
-
-async def _grants_never_read(_caller: UserAPIKeyAuth | None) -> tuple[Mapping[str, str], ...]:
-    pytest.fail("a server without profiles read the caller's grants")

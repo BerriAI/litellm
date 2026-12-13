@@ -736,6 +736,8 @@ def _config_profile_refusal(
         transport=server_config.get("transport"),
         is_byok=False,
         spec_path=server_config.get("spec_path"),
+        auth_type=server_config.get("auth_type"),
+        delegated=server_config.get("delegate_auth_to_upstream", False),
     ) or profile_credentials_error(server_name, profiles)
 
 
