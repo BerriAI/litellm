@@ -81,6 +81,22 @@ pub(super) async fn spend_log_jobs_charged_by_legacy(
     .await?)
 }
 
+/// The call id of the log stored under each of `request_ids`, as `(request_id, call id)`.
+pub(super) async fn spend_log_call_ids(
+    executor: impl PgExecutor<'_>,
+    request_ids: &[String],
+) -> Result<Vec<(String, Option<String>)>, Error> {
+    Ok(sqlx::query_file!(
+        "src/spend_log/queries/select_spend_log_call_ids.sql",
+        request_ids
+    )
+    .fetch_all(executor)
+    .await?
+    .into_iter()
+    .map(|holder| (holder.request_id, holder.litellm_call_id))
+    .collect())
+}
+
 /// Points each delivery in `moves` (a JSON array of `delivery_id` and `request_id`) at the
 /// request id its log was stored under.
 pub(super) async fn update_spend_log_delivery_request_ids(

@@ -219,9 +219,9 @@ struct DeliveryMove<'a> {
     request_id: &'a str,
 }
 
-/// Writes the logs of accepted deliveries. A log whose `request_id` another request already
-/// holds, in this commit or in the table, is written under its call id and its delivery moved
-/// with it.
+/// Writes the logs of accepted deliveries. A log whose `request_id` another call already holds,
+/// in this commit or in the table, is written under its call id and its delivery moved with it.
+/// A second log of the call that holds the id stays skipped.
 async fn write_logs(
     transaction: &mut impl Connections,
     logged: &[(&SpendLogDelivery, &SpendLogRecord)],
@@ -239,11 +239,29 @@ async fn write_logs(
             queries::insert_spend_log_rows(db, json_text(&first_logs)?).await
         })
         .await?;
-    let moved: Vec<(&SpendLogDelivery, SpendLogRecord)> = firsts
+    let unstored: Vec<_> = firsts
         .iter()
         .filter(|(_, log)| !inserted.contains(&log.request_id))
         .chain(repeats.iter())
         .filter(|(delivery, _)| !delivery.is_batch)
+        .collect();
+    if unstored.is_empty() {
+        return Ok(());
+    }
+    let taken: Vec<String> = unstored
+        .iter()
+        .map(|(_, log)| log.request_id.clone())
+        .collect();
+    let holders: BTreeMap<String, Option<String>> = transaction
+        .with(Side::Writer, async |db| {
+            queries::spend_log_call_ids(db, &taken).await
+        })
+        .await?
+        .into_iter()
+        .collect();
+    let moved: Vec<(&SpendLogDelivery, SpendLogRecord)> = unstored
+        .into_iter()
+        .filter(|(_, log)| holders.get(&log.request_id) != Some(&log.litellm_call_id))
         .filter_map(|(delivery, log)| Some((*delivery, under_its_call_id(log)?)))
         .collect();
     if moved.is_empty() {
@@ -690,6 +708,33 @@ mod tests {
         assert_eq!(
             ids(&mut *tx, RESPONSE_IDS, &["reused-call-2", "reused-call-3"]).await?,
             ["reused-id", "reused-id"]
+        );
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_call_delivered_again_is_not_logged_again(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        let first = [
+            request("again-delivery-1", "again-id", "again-call"),
+            request("again-delivery-2", "again-id", "again-call"),
+        ];
+        let second = [request("again-delivery-3", "again-id", "again-call")];
+        let first_writes: Vec<&SpendLogWrite> = first.iter().collect();
+        let second_writes: Vec<&SpendLogWrite> = second.iter().collect();
+
+        write_ledger(&mut OneTransaction(&mut tx), &first_writes).await?;
+        write_ledger(&mut OneTransaction(&mut tx), &second_writes).await?;
+
+        assert_eq!(
+            ids(&mut *tx, LOGS, &["again-id", "again-call"]).await?,
+            ["again-id"]
         );
         tx.rollback().await?;
         Ok(())

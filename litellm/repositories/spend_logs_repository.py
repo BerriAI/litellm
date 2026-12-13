@@ -132,16 +132,17 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
         """A log whose request_id another call's log already holds is stored under its own call id, so a provider
         that answers every request with one response id cannot leave a request without its log."""
         inserted: Final = await self.table.create_many(data=rows, skip_duplicates=True)
-        if inserted == len(rows):
+        movable: Final = tuple(row for row in rows if _under_its_call_id(row) is not None)
+        if inserted == len(rows) or not movable:
             return inserted
         database: Final = require_attributes(self._connected_client(), _RawQueryWriterClientView, "writer_db").writer_db
         holders: Final = await database.query_raw(
             'SELECT request_id, litellm_call_id FROM "LiteLLM_SpendLogs" WHERE request_id = ANY($1::text[])',
-            [str(row["request_id"]) for row in rows],
+            [str(row["request_id"]) for row in movable],
         )
         held_by: Final = {str(holder["request_id"]): holder["litellm_call_id"] for holder in holders}
         held_by_another_call: Final = tuple(
-            row for row in rows if held_by.get(str(row["request_id"])) != row.get("litellm_call_id")
+            row for row in movable if held_by.get(str(row["request_id"])) != row.get("litellm_call_id")
         )
         moved: Final = tuple(
             rekeyed for rekeyed in map(_under_its_call_id, held_by_another_call) if rekeyed is not None
