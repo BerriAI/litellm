@@ -156,9 +156,14 @@ def _fetch_latest_version() -> str | None:
         return None
 
 
-def package_manager_env(environ: Mapping[str, str]) -> Mapping[str, str]:
-    """The environment for uv, without the proxy credentials `lite` reads from it"""
+def _without_proxy_credentials(environ: Mapping[str, str]) -> Mapping[str, str]:
     return {name: value for name, value in environ.items() if not name.startswith("LITELLM_")}
+
+
+def package_manager_env(environ: Mapping[str, str], prefix: Path) -> Mapping[str, str]:
+    """The environment for uv, pointed at the tool directory this install lives in, since uv only reads it from
+    `UV_TOOL_DIR`, and without the proxy credentials `lite` reads from it"""
+    return {**_without_proxy_credentials(environ), "UV_TOOL_DIR": str(prefix.parent)}
 
 
 def spawn_background_update(working_dir: Path) -> "subprocess.Popen[bytes]":
@@ -167,7 +172,7 @@ def spawn_background_update(working_dir: Path) -> "subprocess.Popen[bytes]":
     return subprocess.Popen(
         (sys.executable, "-m", BACKGROUND_MODULE),
         cwd=working_dir,
-        env={**package_manager_env(os.environ), "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        env={**_without_proxy_credentials(os.environ), "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -175,10 +180,10 @@ def spawn_background_update(working_dir: Path) -> "subprocess.Popen[bytes]":
     )
 
 
-def _run_quietly(command: tuple[str, ...]) -> None:
+def _run_quietly(command: tuple[str, ...], env: Mapping[str, str]) -> None:
     subprocess.run(
         command,
-        env=package_manager_env(os.environ),
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -260,9 +265,10 @@ def background_update(
     state_path: Path,
     prefix: Path,
     auto_update: bool,
+    environ: Mapping[str, str] = os.environ,
     installed: str = litellm_version,
     fetch_latest: Callable[[], str | None] = _fetch_latest_version,
-    run: Callable[[tuple[str, ...]], None] = _run_quietly,
+    run: Callable[[tuple[str, ...], Mapping[str, str]], None] = _run_quietly,
     which: Callable[[str], str | None] = shutil.which,
 ) -> None:
     """Record the latest release, then upgrade an unpinned uv tool install when one is newer. When pypi.org cannot
@@ -275,20 +281,23 @@ def background_update(
         return
     ensure_private_dir(state_path.parent)
     with FileLock(str(state_path.parent / UPGRADE_LOCK_NAME), timeout=UPGRADE_TIMEOUT_SECONDS, mode=0o600):
-        run(command)
+        run(command, package_manager_env(environ, prefix))
 
 
 @click.command()
 def update() -> None:
     """Upgrade lite to the latest release"""
-    command: Final = upgrade_command(Path(sys.prefix))
+    prefix: Final = Path(sys.prefix)
+    command: Final = upgrade_command(prefix)
     if command is None:
         raise click.ClickException(MANUAL_UPGRADE_HELP)
     state_dir: Final = update_state_path().parent
     ensure_private_dir(state_dir)
     try:
         with FileLock(str(state_dir / UPGRADE_LOCK_NAME), timeout=UPGRADE_TIMEOUT_SECONDS, mode=0o600):
-            returncode: Final = subprocess.run(command, env=package_manager_env(os.environ), check=False).returncode
+            returncode: Final = subprocess.run(
+                command, env=package_manager_env(os.environ, prefix), check=False
+            ).returncode
     except Timeout:
         raise click.ClickException("Another lite upgrade is still running, try again in a few minutes")
     sys.exit(returncode)

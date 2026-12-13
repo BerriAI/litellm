@@ -268,25 +268,27 @@ def _rerun_lite() -> int:
 
 
 def run_lite(
-    lite: Callable[[], None],
+    load: Callable[[], Callable[[], None]],
     *,
     lock_path: Path,
     may_rerun: bool,
     rerun: Callable[[], int] = _rerun_lite,
     timeout: float = UPGRADE_WAIT_SECONDS,
 ) -> None:
-    """Run lite, and run it once more when an import failed because a background upgrade was replacing its files"""
+    """Load lite and run it, starting it once more when loading failed because a background upgrade was replacing
+    its files. A command that already started is never run again, since it may have changed saved state"""
     try:
-        lite()
+        lite: Final = load()
     except ImportError:
         if not may_rerun or not waited_for_upgrade(lock_path, timeout):
             raise
         sys.exit(rerun())
+    lite()
 
 
 def cli() -> None:
     run_lite(
-        lambda: _entry_points()[0](),
+        lambda: _entry_points()[0],
         lock_path=Path.home() / UPGRADE_LOCK,
         may_rerun=os.environ.pop(RERUN_AFTER_UPGRADE, None) is None,
     )

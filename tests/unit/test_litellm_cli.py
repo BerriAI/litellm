@@ -1,5 +1,6 @@
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
@@ -17,7 +18,7 @@ else:
 _PYPROJECT: Final = Path(__file__).resolve().parents[2] / "pyproject.toml"
 
 
-def _lite_missing_a_module() -> None:
+def _lite_missing_a_module() -> Callable[[], None]:
     raise ModuleNotFoundError("No module named 'litellm.proxy.client.cli.commands.auth'")
 
 
@@ -62,6 +63,26 @@ def test_an_import_error_with_no_upgrade_running_is_not_retried(tmp_path: Path):
     lock_path.touch()
     with pytest.raises(ModuleNotFoundError):
         run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=lambda: 0, timeout=30)
+
+
+def test_a_command_that_fails_on_an_import_after_it_started_is_never_run_again(tmp_path: Path):
+    lock_path: Final = tmp_path / "upgrade.lock"
+    stop: Final = threading.Event()
+    holder, _ = _hold_upgrade_lock(lock_path, stop)
+    threading.Timer(0.5, stop.set).start()
+    reruns: Final[list[bool]] = []
+
+    def rerun() -> int:
+        reruns.append(True)
+        return 0
+
+    try:
+        with pytest.raises(ModuleNotFoundError):
+            run_lite(lambda: _lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=rerun, timeout=30)
+    finally:
+        stop.set()
+        holder.join()
+    assert reruns == []
 
 
 def test_lite_that_already_ran_again_after_an_upgrade_never_runs_a_third_time(tmp_path: Path):

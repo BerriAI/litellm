@@ -1,9 +1,10 @@
 import datetime
+import os
 import socketserver
 import ssl
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -27,7 +28,6 @@ from litellm.proxy.client.cli.commands.update import (
     background_update,
     latest_stable_version,
     notify_and_schedule_update,
-    package_manager_env,
     read_state,
     schedule_update_check,
     spawn_background_update,
@@ -88,7 +88,7 @@ def _background(tmp_path: Path, *, receipt: str | None = UNPINNED, latest: str |
         auto_update=auto_update,
         installed="1.110.0",
         fetch_latest=lambda: latest,
-        run=ran.append,
+        run=lambda command, env: ran.append(command),
         which=_which_uv,
     )
     return ran, read_state(state_path)
@@ -143,7 +143,7 @@ def test_lite_waits_on_the_lock_the_background_upgrade_holds_while_uv_runs(tmp_p
     home_lock: Final = tmp_path / UPGRADE_LOCK
     held_while_running: Final[list[bool]] = []
 
-    def run(command: tuple[str, ...]) -> None:
+    def run(command: tuple[str, ...], env: Mapping[str, str]) -> None:
         try:
             with FileLock(str(home_lock), timeout=0):
                 held_while_running.append(False)
@@ -490,6 +490,35 @@ def test_auto_update_config_defaults_on_and_can_be_turned_off():
     assert auto_update_enabled() is False
 
 
-def test_uv_never_sees_the_proxy_credentials():
-    environ: Final = {"PATH": "/usr/bin", "LITELLM_PROXY_API_KEY": "proxy-key", "LITELLM_PROXY_URL": "http://proxy"}
-    assert package_manager_env(environ) == {"PATH": "/usr/bin"}
+def test_background_update_upgrades_the_tool_directory_lite_runs_from_without_the_proxy_credentials(tmp_path: Path):
+    tool_dir: Final = tmp_path / "tools"
+    (tool_dir / "litellm").mkdir(parents=True)
+    envs: Final[list[Mapping[str, str]]] = []
+    background_update(
+        state_path=tmp_path / "state" / "update_check.json",
+        prefix=_tool_env(tool_dir / "litellm", UNPINNED),
+        auto_update=True,
+        environ={"PATH": "/usr/bin", "UV_TOOL_DIR": str(tmp_path / "other-tools"), "LITELLM_PROXY_API_KEY": "key"},
+        installed="1.110.0",
+        fetch_latest=lambda: "1.111.0",
+        run=lambda command, env: envs.append(env),
+        which=_which_uv,
+    )
+    assert envs == [{"PATH": "/usr/bin", "UV_TOOL_DIR": str(tool_dir)}]
+
+
+def test_lite_update_upgrades_the_tool_directory_lite_runs_from(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    tool_dir: Final = tmp_path / "tools"
+    (tool_dir / "litellm").mkdir(parents=True)
+    bin_dir: Final = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv_call: Final = tmp_path / "uv_call"
+    fake_uv: Final = bin_dir / "uv"
+    fake_uv.write_text(f'#!/bin/sh\nprintf "%s %s" "$UV_TOOL_DIR" "$*" > "{uv_call}"\n', encoding="utf-8")
+    fake_uv.chmod(0o755)
+    monkeypatch.setattr("sys.prefix", str(_tool_env(tool_dir / "litellm", UNPINNED)))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("UV_TOOL_DIR", str(tmp_path / "other-tools"))
+    assert CliRunner().invoke(cli, ["update"]).exit_code == 0
+    assert uv_call.read_text(encoding="utf-8") == f"{tool_dir} tool upgrade litellm"
