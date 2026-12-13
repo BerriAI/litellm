@@ -9777,6 +9777,34 @@ def test_every_converse_route_drops_sampling_params_the_cost_map_row_rejects(
         )
 
 
+@pytest.mark.parametrize("route_prefix", ["", "converse/", "converse_like/"])
+@pytest.mark.parametrize(
+    "reasoning_param",
+    [{"reasoning_effort": "low"}, {"thinking": {"type": "enabled", "budget_tokens": 1024}}],
+)
+def test_every_converse_route_maps_nova_2_reasoning_the_same(
+    route_prefix: str, reasoning_param: dict[str, object]
+) -> None:
+    plain: Final = litellm.utils.get_optional_params(
+        model="us.amazon.nova-2-lite-v1:0",
+        custom_llm_provider="bedrock",
+        max_tokens=2000,
+        drop_params=True,
+        **reasoning_param,
+    )
+
+    routed: Final = litellm.utils.get_optional_params(
+        model=f"{route_prefix}us.amazon.nova-2-lite-v1:0",
+        custom_llm_provider="bedrock",
+        max_tokens=2000,
+        drop_params=True,
+        **reasoning_param,
+    )
+
+    assert "thinking" not in routed, f"{route_prefix} sent Anthropic thinking to Nova 2: {routed}"
+    assert routed == plain
+
+
 def test_converse_sampling_params_forwarded_on_models_that_accept_them():
     config = AmazonConverseConfig()
 
