@@ -1372,6 +1372,47 @@ def _schedule_all(connection: psycopg.Connection[tuple[object, ...]], at: str) -
 
 
 @pytest.mark.asyncio
+async def test_a_batch_waiting_on_a_row_lock_is_ended_by_the_database_at_the_cutoff_before_its_drain_lock_expires(
+    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+) -> None:
+    delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
+    _insert(delivery_database, (_row("a"),))
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
+    release: Final = threading.Event()
+    holding: Final = threading.Event()
+
+    def hold_the_totals() -> None:
+        with psycopg.connect(url) as holder:
+            holder.execute("SELECT spend FROM totals FOR UPDATE")
+            holding.set()
+            assert release.wait(timeout=120)
+
+    holder: Final = asyncio.create_task(asyncio.to_thread(hold_the_totals))
+    assert await asyncio.to_thread(holding.wait, 30)
+    repository: Final = AccountingDeliveryRepository(
+        delivery_client, drain_lock=DrainLock("pod", timedelta(seconds=20))
+    )
+    started: Final = time.monotonic()
+    try:
+        result: Final = await repository.apply_pending(_charge_total)
+        waited: Final = time.monotonic() - started
+        still_waiting: Final = delivery_database.execute(
+            "SELECT query FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
+        ).fetchall()
+    finally:
+        release.set()
+        await holder
+
+    assert_enforced_within(waited, configured=20 - 15, slack=10)
+    assert still_waiting == [], "the statement that waited on the held row is gone from the server"
+    assert (result.applied, result.failed) == (0, 1)
+    assert delivery_database.execute(
+        """SELECT state::text, attempts FROM "LiteLLM_SpendLogDelivery" WHERE true"""
+    ).fetchall() == [("pending", 1)]
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.0,)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stalled_seconds", [46.0, 61.0], ids=["inside-the-lock-margin", "after-the-lock-expired"])
 async def test_a_flush_that_stalls_until_its_drain_lock_is_about_to_end_starts_no_further_batch(
     delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma, stalled_seconds: float
@@ -1453,7 +1494,7 @@ async def _charge_slowly(transaction: LedgerTransaction, rows: tuple[DeliveryPro
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("apply", "transaction_seconds", "error"),
-    [(_charge_unless_bad, 60, "RuntimeError"), (_charge_slowly, 1, "TransactionExpiredError")],
+    [(_charge_unless_bad, 60, "RuntimeError"), (_charge_slowly, 1, "StatementTimeout")],
     ids=["one-delivery-cannot-be-charged", "the-database-is-too-slow-for-the-batch"],
 )
 async def test_a_batch_that_keeps_failing_is_retried_whole_after_4_then_8_seconds_and_parks_whole_on_its_third_failure(
