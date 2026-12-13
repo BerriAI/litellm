@@ -160,7 +160,9 @@ def _written_permission_id(
         case GrantsWritten(object_permission_id=object_permission_id):
             return object_permission_id
         case TooManyGrants() | UnreachableServer() | UnknownServer() | UnknownProfile() | AmbiguousProfile():
-            raise HTTPException(
+            from litellm.proxy.utils import InsertRefused
+
+            raise InsertRefused(
                 status_code=status.HTTP_400_BAD_REQUEST, detail={"error": describe_grant_error(written)}
             )
         case NothingWritten() | OwnerMissing() | GrantPermissionChanged() | StoredProfileGrantError():
