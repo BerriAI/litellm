@@ -405,6 +405,15 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "bladecp": {
+    "base_url": "https://api.bladecp.com/api/v1/inference/v1",
+    "api_key_env": "BLADECP_AI_KEY",
+    "api_base_env": "BLADECP_AI_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    },
+    "supported_endpoints": ["/v1/chat/completions"]
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
