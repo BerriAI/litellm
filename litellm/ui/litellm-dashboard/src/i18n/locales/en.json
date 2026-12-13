@@ -2495,7 +2495,7 @@
     },
     "autoRefresh": {
       "title": "Automatic refresh",
-      "description": "Re-fetch every skill imported from a Git source on an interval and publish a new version when its source changed. Sources that need an access token are skipped and stay on the manual refresh.",
+      "description": "Re-fetch every skill imported from a Git source on an interval and publish a new version when its source changed. Sources that need an access token are skipped and stay on the manual refresh, unless the proxy config sets a token for their Git host in general_settings.skill_hub_refresh_tokens.",
       "intervalLabel": "Refresh every (hours)",
       "schedule": "Schedule",
       "cancel": "Turn off",

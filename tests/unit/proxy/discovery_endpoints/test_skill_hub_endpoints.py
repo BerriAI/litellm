@@ -2738,6 +2738,50 @@ async def test_scheduled_refresh_follows_the_source_again_once_it_matched_an_upl
 
 
 @pytest.mark.asyncio
+async def test_scheduled_refresh_sends_a_configured_token_only_to_its_own_git_host(
+    scheduled_hub: HubClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
+        run_scheduled_skill_refresh,
+    )
+
+    hub: Final = scheduled_hub
+    prisma: Final = proxy_server.prisma_client
+    host_token: Final = "unit-test-" + "scheduled-host-token"
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+
+    monkeypatch.setitem(proxy_server.general_settings, "skill_hub_refresh_tokens", {"gitlab.example.com": host_token})
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+    other_host_request: Final = hub.upstream.call_args.args[0]
+    assert other_host_request.url.host == "codeload.github.com"
+    assert "authorization" not in other_host_request.headers
+    assert "private-token" not in other_host_request.headers
+
+    _stored_upload(hub)
+    await _make_refresh_overdue(hub)
+    monkeypatch.setitem(proxy_server.general_settings, "skill_hub_refresh_tokens", {"GitHub.com": host_token})
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Third"), "repository/"))
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+    own_host_request: Final = hub.upstream.call_args.args[0]
+    assert own_host_request.url.host == "api.github.com"
+    assert own_host_request.headers["authorization"] == f"Bearer {host_token}"
+
+    await _make_refresh_overdue(hub)
+    hub.upstream.return_value = httpx.Response(401)
+    rejected: Final = await run_scheduled_skill_refresh(prisma)
+    assert rejected is not None
+    assert [skip.name for skip in rejected.skipped] == [NAME]
+    assert host_token not in rejected.skipped[0].reason
+
+    await _make_refresh_overdue(hub)
+    monkeypatch.setitem(proxy_server.general_settings, "skill_hub_refresh_tokens", ["not", "a", "mapping"])
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Third"), "repository/"))
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
+    assert "authorization" not in hub.upstream.call_args.args[0].headers
+
+
+@pytest.mark.asyncio
 async def test_scheduled_refresh_continues_after_one_skill_cannot_be_read(scheduled_hub: HubClient) -> None:
     from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
         run_scheduled_skill_refresh,
