@@ -21726,7 +21726,7 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ) as invalidate_cache,
     ):
@@ -21756,10 +21756,7 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
             (_DETACH_KEY_SQL, ACCESS_GROUP_SYNC_TOKEN, ["ag-drop"]),
         ]
     )
-    assert {call.args[0] for call in invalidate_cache.call_args_list} == {
-        "ag-drop",
-        "ag-add",
-    }
+    assert sorted(group for call in invalidate_cache.await_args_list for group in call.args[0]) == ["ag-add", "ag-drop"]
 
     authorized_models = await _authorized_models_for_key(
         access_groups,
@@ -21861,7 +21858,7 @@ async def test_bulk_update_keys_syncs_access_group_assigned_key_ids(monkeypatch)
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
         patch(
@@ -21928,7 +21925,7 @@ async def test_delete_key_withdraws_token_from_its_access_groups(monkeypatch):
     mock_cache.delete_cache = MagicMock()
 
     with patch(
-        "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+        "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
         new_callable=AsyncMock,
     ):
         await delete_verification_tokens(
@@ -21974,7 +21971,7 @@ async def test_generate_key_records_token_in_its_access_groups(monkeypatch):
     monkeypatch.setattr("litellm.store_audit_logs", False)
 
     with patch(
-        "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+        "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
         new_callable=AsyncMock,
     ):
         await generate_key_helper_fn(
@@ -22041,7 +22038,7 @@ async def test_regenerate_key_repoints_access_group_assigned_key_ids(monkeypatch
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22117,7 +22114,7 @@ async def test_key_write_paths_revoke_the_key_cache_before_syncing_access_groups
             side_effect=lambda **kwargs: order.append("revoke_key_cache"),
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22181,7 +22178,7 @@ async def test_update_key_syncs_many_access_groups_in_one_statement_per_directio
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22268,7 +22265,7 @@ async def test_regenerate_key_repoints_live_membership_not_the_key_row_it_read(
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
