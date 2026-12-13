@@ -73,7 +73,8 @@ class LiteLLMFineTuningJob(FineTuningJob):
         every_error_field_is_unset: Final = error is not None and all(value is None for value in error.values())
         fields: Final = {**kwargs, "error": None} if every_error_field_is_unset else kwargs
         super().__init__(**fields)  # pyright: ignore[reportArgumentType]  # pydantic validates the caller's fields
-        self._hidden_params = _as_json_object(kwargs.get("_hidden_params")) or {}
+        hidden_params: Final = _as_json_object(kwargs.get("_hidden_params"))
+        self._hidden_params = {} if hidden_params is None else hidden_params
 
 
 __all__ = [
