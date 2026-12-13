@@ -12,6 +12,7 @@ import re
 import sys
 import threading
 import traceback
+import weakref
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from datetime import datetime
 from logging import Formatter
@@ -100,8 +101,7 @@ def redact_string(value: str) -> str:
 _redact_string = redact_string
 
 
-_REDACTED_RECORD_ATTR: Final = "litellm_redacted"
-_REDACTED_STAMP: Final = object()
+_REDACTED_RECORDS: Final[weakref.WeakValueDictionary[int, logging.LogRecord]] = weakref.WeakValueDictionary()
 _CALLER_ERROR_RECORD_ATTR: Final = "litellm_caller_error"
 CALLER_ERROR_LOG_EXTRA: Final = MappingProxyType({_CALLER_ERROR_RECORD_ATTR: True})
 _DECODED_LOG_PAYLOAD: Final = TypeAdapter(object)
@@ -109,7 +109,7 @@ _UNREDACTED_SCALAR_TYPES: Final = (bool, int, float, type(None))
 
 
 def _is_redacted(record: logging.LogRecord) -> bool:
-    return getattr(record, _REDACTED_RECORD_ATTR, None) is _REDACTED_STAMP
+    return _REDACTED_RECORDS.get(id(record)) is record
 
 
 def _record_attributes(record: logging.LogRecord) -> Mapping[str, object]:
@@ -543,9 +543,7 @@ def _process_record(record: logging.LogRecord, *, base64_limit: int, text_limit:
                 ),
             )
             for key, value in _record_attributes(record).items()
-            if key not in _STANDARD_RECORD_ATTRS
-            and key != _REDACTED_RECORD_ATTR
-            and not isinstance(value, _UNREDACTED_SCALAR_TYPES)
+            if key not in _STANDARD_RECORD_ATTRS and not isinstance(value, _UNREDACTED_SCALAR_TYPES)
         )
         if redact
         else ()
@@ -589,7 +587,7 @@ def _process_record(record: logging.LogRecord, *, base64_limit: int, text_limit:
     )
     if raw_color_changed and getattr(record, "color_message", None) == substituted_color:
         setattr(record, "color_message", "REDACTED")
-    setattr(record, _REDACTED_RECORD_ATTR, _REDACTED_STAMP)
+    _REDACTED_RECORDS[id(record)] = record
     return True
 
 
@@ -851,7 +849,7 @@ def _get_standard_record_attrs() -> frozenset[str]:
 
 
 _STANDARD_RECORD_ATTRS: Final = _get_standard_record_attrs()
-_NON_EXTRA_RECORD_ATTRS: Final = _STANDARD_RECORD_ATTRS | {_REDACTED_RECORD_ATTR, _CALLER_ERROR_RECORD_ATTR}
+_NON_EXTRA_RECORD_ATTRS: Final = _STANDARD_RECORD_ATTRS | {_CALLER_ERROR_RECORD_ATTR}
 
 # CorrelationContextFilter is the only legitimate source for these two JSON fields;
 # see JsonFormatter.format() for why they're excluded from the generic message-content
@@ -1195,19 +1193,6 @@ def _startup_json_handler() -> logging.Handler:
     return handler
 
 
-def _suppress_loggers():
-    """Suppress noisy loggers at INFO level"""
-    # Suppress httpx request logging at INFO level
-    httpx_logger: Final = logging.getLogger("httpx")
-    httpx_logger.setLevel(logging.WARNING)
-
-    # Suppress APScheduler logging at INFO level
-    apscheduler_executors_logger: Final = logging.getLogger("apscheduler.executors.default")
-    apscheduler_executors_logger.setLevel(logging.WARNING)
-    apscheduler_scheduler_logger: Final = logging.getLogger("apscheduler.scheduler")
-    apscheduler_scheduler_logger.setLevel(logging.WARNING)
-
-
 _REDACTED_THIRD_PARTY_LOGGERS: Final[tuple[str, ...]] = (
     "apscheduler.executors.default",
     "apscheduler.scheduler",
@@ -1252,8 +1237,6 @@ def _redact_third_party_loggers() -> None:
         logging.getLogger(name).addFilter(_access_log_filter)
 
 
-# Call the suppression function
-_suppress_loggers()
 _redact_third_party_loggers()
 
 ALL_LOGGERS: Final = [

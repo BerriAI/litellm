@@ -4,8 +4,8 @@ from unittest.mock import patch
 import pytest
 
 import litellm
-from litellm.litellm_core_utils.llm_cost_calc.finalization import finalize_cost
-from litellm.litellm_core_utils.llm_cost_calc.pricing_bridge import adjusted_cost
+from litellm.cost.shared.finalization import finalize_cost
+from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.spend_tracking.customer_cost_margin import (
     apply_customer_cost_margin,

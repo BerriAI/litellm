@@ -208,7 +208,7 @@ describe("AddGuardrailForm decision model questions", () => {
     await user.click(screen.getByRole("button", { name: "Next" }));
 
     expect(await screen.findByRole("note", { name: "No decision models" })).toHaveTextContent(
-      "Add a decision model from the Databricks (Qwen API) provider to use this guardrail",
+      "Add a decision model from the Databricks provider to use this guardrail",
     );
   });
 

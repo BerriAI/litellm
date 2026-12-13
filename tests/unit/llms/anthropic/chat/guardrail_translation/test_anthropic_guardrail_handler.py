@@ -165,6 +165,24 @@ class MockStructuredMaskingGuardrail(CustomGuardrail):
         return masked
 
 
+class MockStructuredMaskingGuardrailWithTexts(MockStructuredMaskingGuardrail):
+    def __init__(self, texts: Callable[[list[str]], list[str]]):
+        super().__init__()
+        self.texts = texts
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        masked: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+        return GenericGuardrailAPIInputs(
+            texts=self.texts(masked.get("texts", [])), structured_messages=masked.get("structured_messages", [])
+        )
+
+
 class MockNumberMaskingGuardrail(MockStructuredMaskingGuardrail):
     @staticmethod
     def _mask(text: str) -> str:
@@ -1121,6 +1139,105 @@ class TestAnthropicMessagesHandlerInputProcessing:
 
         assert data.get("litellm_metadata", {}).get("guardrails")
         assert guardrail.dynamic_params == {"policy_id": "policy-123"}
+
+    @pytest.mark.asyncio
+    async def test_messages_without_a_valid_role_are_still_guardrailed_and_left_for_the_bridge_to_reject(self):
+        handler: Final = AnthropicMessagesHandler()
+        guardrail: Final = MockMaskingGuardrail()
+        data: Final = {
+            "model": "fireworks_ai/accounts/fireworks/models/kimi-k3",
+            "messages": [
+                {"content": "no role"},
+                {"role": "bogus", "content": "made up role"},
+                {"role": "user", "content": "prohibited correction"},
+            ],
+        }
+
+        await handler.process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert guardrail.inputs is not None
+        assert guardrail.inputs["texts"] == ["no role", "made up role", "prohibited correction"]
+        assert data["messages"] == [
+            {"content": "no role"},
+            {"role": "bogus", "content": "made up role"},
+            {"role": "user", "content": "[MASKED]"},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "guardrail",
+        [
+            MockStructuredMaskingGuardrail(),
+            MockStructuredMaskingGuardrailWithTexts(lambda texts: texts[:-1]),
+            MockStructuredMaskingGuardrailWithTexts(lambda texts: []),
+        ],
+    )
+    async def test_a_structured_rewrite_keeps_messages_without_a_valid_role_in_place_without_their_content(
+        self, guardrail: CustomGuardrail
+    ):
+        data: Final = {
+            "model": "anthropic/claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "mail bob@example.com"},
+                {"content": "no role bob@example.com"},
+                {"role": "assistant", "content": "Sure."},
+                {
+                    "role": "bogus",
+                    "content": [
+                        {"type": "text", "text": "made up role bob@example.com"},
+                        {"type": "tool_use", "id": "toolu_1", "name": "send", "input": {"to": "bob@example.com"}},
+                    ],
+                },
+                {"role": "user", "content": "thanks bob@example.com"},
+            ],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert data["messages"] == [
+            {"role": "user", "content": [{"type": "text", "text": "mail <EMAIL>"}]},
+            {"content": ""},
+            {"role": "assistant", "content": [{"type": "text", "text": "Sure."}]},
+            {"role": "bogus", "content": ""},
+            {"role": "user", "content": [{"type": "text", "text": "thanks <EMAIL>"}]},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_structured_rewrite_empties_a_message_object_whose_role_messages_does_not_accept(self):
+        data: Final = {
+            "model": "anthropic/claude-opus-5-5",
+            "messages": [
+                {"role": "user", "content": "mail bob@example.com"},
+                litellm.Message(role="tool", content="tool output bob@example.com"),
+            ],
+        }
+
+        await AnthropicMessagesHandler().process_input_messages(
+            data=data, guardrail_to_apply=MockStructuredMaskingGuardrail()
+        )
+
+        restored: Final = data["messages"][1]
+        assert (restored["role"], restored["content"]) == ("tool", "")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("guardrail", [MockMaskingGuardrail(), MockStructuredMaskingGuardrail()])
+    @pytest.mark.parametrize(
+        "not_an_object", ["hi bob@example.com", None, 5, [{"type": "text", "text": "bob@example.com"}]]
+    )
+    async def test_a_message_that_is_not_an_object_is_rejected_with_a_400_before_the_guardrail_reads_the_request(
+        self, guardrail: CustomGuardrail, not_an_object: object
+    ):
+        data: Final = {
+            "model": "anthropic/claude-opus-5-5",
+            "messages": [{"role": "user", "content": "prohibited correction"}, not_an_object],
+        }
+
+        with pytest.raises(litellm.MissingMessageRoleError) as raised:
+            await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+        assert "messages.1: Input does not match the expected shape." in str(raised.value)
+        assert raised.value.body == {"type": "invalid_request_error", "param": "messages.1"}
+        assert data["messages"] == [{"role": "user", "content": "prohibited correction"}, not_an_object]
 
     @pytest.mark.asyncio
     async def test_provider_native_tools_survive_guardrail_round_trip(self):

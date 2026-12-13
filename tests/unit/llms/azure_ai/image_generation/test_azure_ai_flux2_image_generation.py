@@ -6,8 +6,9 @@ import httpx
 import pytest
 
 import litellm
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.llm_cost_calc.utils import CostCalculatorUtils
+from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.azure.azure import AzureChatCompletion
 from litellm.llms.azure.image_generation import get_azure_image_generation_config
 from litellm.llms.azure.image_generation.http_utils import azure_deployment_image_generation_json_body
@@ -16,7 +17,6 @@ from litellm.llms.azure_ai.image_generation.flux_transformation import (
 )
 from litellm.types.utils import ImageObject, ImageResponse
 from litellm.utils import get_optional_params_image_gen
-from litellm.litellm_core_utils.model_cost_table import publish
 
 
 @pytest.fixture(autouse=True)

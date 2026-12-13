@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypeAlias
 
 from pydantic import ConfigDict, Field, model_validator
 from typing_extensions import Self
@@ -106,6 +106,7 @@ class ManagedFleetTeam(LiteLLMBaseModel):
     team_alias: str
     revision: str
     desired: FleetTeamBudget | None
+    deleted: bool = False
 
 
 class FleetTeamDataplaneStatus(LiteLLMBaseModel):
@@ -116,8 +117,55 @@ class FleetTeamDataplaneStatus(LiteLLMBaseModel):
     desired_revision: str | None
     applied_revision: str | None
     last_error: str | None
-    state: Literal["pending", "applied", "drifted", "unreachable"]
+    state: Literal["pending", "applied", "drifted", "unreachable", "deleted"]
 
 
 class FleetTeamStatus(ManagedFleetTeam):
     dataplanes: tuple[FleetTeamDataplaneStatus, ...]
+
+
+class FleetRelease(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    dataplanes: tuple[Annotated[str, Field(min_length=1)], ...] = Field(
+        default=(), description="Dataplanes to release. Leave empty to release every target and forget the resource."
+    )
+
+    @model_validator(mode="after")
+    def validate_targets(self) -> "FleetRelease":
+        if len(frozenset(self.dataplanes)) != len(self.dataplanes):
+            raise ValueError("Dataplane IDs must be distinct.")
+        return self
+
+
+class FleetReleased(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    remaining: tuple[str, ...]
+
+
+FleetDriftKind: TypeAlias = Literal["team", "model", "key"]
+FleetDriftState: TypeAlias = Literal["in_sync", "drifted", "missing", "pending", "error", "unmanaged"]
+
+
+class FleetDriftItem(LiteLLMBaseModel):
+    """One regional object on one dataplane. Unmanaged objects are candidates for adoption."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: FleetDriftKind
+    dataplane_id: str
+    regional_id: str
+    name: str | None
+    fleet_id: str | None
+    state: FleetDriftState
+    fields: tuple[str, ...] = ()
+    error: str | None = None
+
+
+class FleetDriftReport(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    items: tuple[FleetDriftItem, ...]
+    partial: bool
+    unreachable: tuple[UnreachableDataplane, ...]

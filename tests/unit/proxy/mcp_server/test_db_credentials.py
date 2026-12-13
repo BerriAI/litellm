@@ -509,6 +509,7 @@ def _prisma_map_row(data: dict[str, object], quoted: bool = False) -> PrismaMCPS
             "delegate_auth_to_upstream": False,
             "oauth_passthrough": False,
             "per_server_oauth_discovery": False,
+            "forward_client_meta": False,
             "is_byok": False,
             "byok_description": [],
             **data,
