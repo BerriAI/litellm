@@ -1194,6 +1194,29 @@ async def test_a_video_or_container_create_is_resent_only_when_the_providers_ans
     assert create_route.call_count == expected_posts
 
 
+@pytest.mark.parametrize("create", ("video", "remix", "edit", "extension", "character", "container"))
+async def test_a_video_or_container_create_the_provider_accepted_with_an_unreadable_answer_is_sent_once(
+    create: str,
+    request: pytest.FixtureRequest,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _patch_asyncio_sleep(monkeypatch)
+    api_bases: Final = tuple(f"https://router-{request.node.callspec.id}-unreadable-order-{order}.test" for order in (1, 2))
+    accepted_route: Final = respx_mock.post(url__startswith=api_bases[0]).mock(
+        return_value=httpx.Response(200, content=b"<html>the gateway rewrote the answer</html>")
+    )
+    fallback_route: Final = respx_mock.post(url__startswith=api_bases[1]).mock(
+        return_value=httpx.Response(500, json={"error": {"message": "the fallback must not be called"}})
+    )
+
+    with pytest.raises(openai.APIError):
+        await _create(_batch_router(api_bases, num_retries=2), create)
+
+    assert (accepted_route.call_count, fallback_route.call_count) == (1, 0)
+
+
 @pytest.mark.parametrize("create", ["batch", "file"])
 async def test_a_create_the_provider_rejected_with_should_retry_false_still_falls_back(
     create: str,

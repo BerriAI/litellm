@@ -6313,25 +6313,28 @@ class TestHandleLLMApiExceptionCreateMayExist:
         assert "The provider may already have created this video," in proxy_exc.message
 
     @pytest.mark.parametrize(
-        ("route_type", "created"),
+        ("route_type", "created", "where_to_check"),
         (
-            ("avideo_generation", "video"),
-            ("avideo_remix", "video"),
-            ("avideo_edit", "video"),
-            ("avideo_extension", "video"),
-            ("avideo_create_character", "character"),
-            ("acreate_container", "container"),
+            ("avideo_generation", "video", "check with the provider"),
+            ("avideo_remix", "video", "check with the provider"),
+            ("avideo_edit", "video", "check with the provider"),
+            ("avideo_extension", "video", "check with the provider"),
+            ("avideo_create_character", "character", "check with the provider"),
+            ("acreate_container", "container", "check your newest containers"),
         ),
     )
     async def test_a_create_that_timed_out_tells_the_caller_not_to_send_it_again(
-        self, route_type: ProxyRouteType, created: str, monkeypatch: pytest.MonkeyPatch
+        self, route_type: ProxyRouteType, created: str, where_to_check: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         exc: Final = litellm.Timeout(message="Request timed out", model="sora-2", llm_provider="openai")
 
         proxy_exc: Final = await self._invoke(exc, route_type, monkeypatch)
 
         assert proxy_exc.headers["x-should-retry"] == "false"
-        assert f"The provider may already have created this {created}," in proxy_exc.message
+        assert (
+            f"The provider may already have created this {created}, so {where_to_check} before you send it again"
+            in proxy_exc.message
+        )
 
     @pytest.mark.parametrize(
         ("route_type", "exc"),

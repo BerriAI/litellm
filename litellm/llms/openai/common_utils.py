@@ -122,9 +122,22 @@ _STATUSES_THE_SDK_RETRIES: Final = frozenset({408, 409, 429})
 _REQUEST_TIMEOUT: Final = 408
 _GATEWAY_TIMEOUT: Final = 504
 _LONGEST_CAUSE_CHAIN: Final = 10
+
+
+class CreatedButUnreadable(Exception):
+    def __init__(self, failure: Exception) -> None:
+        super().__init__(f"The provider accepted the create, but its answer could not be read: {failure}")
+
+
 _WIRE_FAILURES: Final = (httpx.TransportError, httpx.HTTPStatusError, openai.APIStatusError)
 _LITELLM_WRAPPERS: Final = (openai.APIError, BaseLLMException)
-_ERRORS_LITELLM_WRAPS_IMPLICITLY: Final = (BaseLLMException, Timeout, httpx.TransportError, httpx.HTTPStatusError)
+_ERRORS_LITELLM_WRAPS_IMPLICITLY: Final = (
+    BaseLLMException,
+    Timeout,
+    httpx.TransportError,
+    httpx.HTTPStatusError,
+    CreatedButUnreadable,
+)
 
 
 def _cannot_have_created(error: openai.APIError) -> bool:
@@ -225,9 +238,18 @@ NON_IDEMPOTENT_CREATES: Final[Mapping[str, CreatedResource]] = MappingProxyType(
 )
 
 
+def read_create_answer(read: Callable[[], _CreatedT]) -> _CreatedT:
+    try:
+        return read()
+    except (BaseLLMException, openai.APIError):
+        raise
+    except Exception as failure:
+        raise CreatedButUnreadable(failure) from failure
+
+
 def create_may_already_exist(error: BaseException) -> bool:
     chain: Final = _cause_chain(error)
-    if any(isinstance(link, CreatedOnSomeDeployments) for link in chain):
+    if any(isinstance(link, (CreatedOnSomeDeployments, CreatedButUnreadable)) for link in chain):
         return True
     wire_failures: Final = tuple(link for link in chain if isinstance(link, _WIRE_FAILURES))
     if wire_failures and _failed_on_a_read(wire_failures[-1]):

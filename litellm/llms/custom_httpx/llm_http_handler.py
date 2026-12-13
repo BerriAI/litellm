@@ -199,6 +199,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.llms.custom_httpx.stream_close import aiter_bytes_then_close
+from litellm.llms.openai.common_utils import read_create_answer
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     MockResponsesAPIStreamingIterator,
@@ -8741,12 +8742,14 @@ class BaseLLMHTTPHandler:
                 provider_config=video_generation_provider_config,
             )
 
-        return video_generation_provider_config.transform_video_create_response(
-            model=model,
-            raw_response=response,
-            logging_obj=logging_obj,
-            custom_llm_provider=custom_llm_provider,
-            request_data=data,
+        return read_create_answer(
+            lambda: video_generation_provider_config.transform_video_create_response(
+                model=model,
+                raw_response=response,
+                logging_obj=logging_obj,
+                custom_llm_provider=custom_llm_provider,
+                request_data=data,
+            )
         )
 
     async def async_video_generation_handler(
@@ -8850,12 +8853,14 @@ class BaseLLMHTTPHandler:
                 provider_config=video_generation_provider_config,
             )
 
-        return video_generation_provider_config.transform_video_create_response(
-            model=model,
-            raw_response=response,
-            logging_obj=logging_obj,
-            custom_llm_provider=custom_llm_provider,
-            request_data=data,
+        return read_create_answer(
+            lambda: video_generation_provider_config.transform_video_create_response(
+                model=model,
+                raw_response=response,
+                logging_obj=logging_obj,
+                custom_llm_provider=custom_llm_provider,
+                request_data=data,
+            )
         )
 
     ###### VIDEO CONTENT HANDLER ######
@@ -9122,10 +9127,12 @@ class BaseLLMHTTPHandler:
                 timeout=timeout,
             )
 
-            return video_remix_provider_config.transform_video_remix_response(
-                raw_response=response,
-                logging_obj=logging_obj,
-                custom_llm_provider=custom_llm_provider,
+            return read_create_answer(
+                lambda: video_remix_provider_config.transform_video_remix_response(
+                    raw_response=response,
+                    logging_obj=logging_obj,
+                    custom_llm_provider=custom_llm_provider,
+                )
             )
 
         except Exception as e:
@@ -9207,10 +9214,12 @@ class BaseLLMHTTPHandler:
                 timeout=timeout,
             )
 
-            return video_remix_provider_config.transform_video_remix_response(
-                raw_response=response,
-                logging_obj=logging_obj,
-                custom_llm_provider=custom_llm_provider,
+            return read_create_answer(
+                lambda: video_remix_provider_config.transform_video_remix_response(
+                    raw_response=response,
+                    logging_obj=logging_obj,
+                    custom_llm_provider=custom_llm_provider,
+                )
             )
 
         except Exception as e:
@@ -9296,9 +9305,11 @@ class BaseLLMHTTPHandler:
                 timeout=timeout,
             )
             response.raise_for_status()
-            return video_provider_config.transform_video_create_character_response(
-                raw_response=response,
-                logging_obj=logging_obj,
+            return read_create_answer(
+                lambda: video_provider_config.transform_video_create_character_response(
+                    raw_response=response,
+                    logging_obj=logging_obj,
+                )
             )
         except Exception as e:
             raise self._handle_error(e=e, provider_config=video_provider_config)
@@ -9369,9 +9380,11 @@ class BaseLLMHTTPHandler:
                 timeout=timeout,
             )
             response.raise_for_status()
-            return video_provider_config.transform_video_create_character_response(
-                raw_response=response,
-                logging_obj=logging_obj,
+            return read_create_answer(
+                lambda: video_provider_config.transform_video_create_character_response(
+                    raw_response=response,
+                    logging_obj=logging_obj,
+                )
             )
         except Exception as e:
             raise self._handle_error(e=e, provider_config=video_provider_config)
@@ -9607,11 +9620,13 @@ class BaseLLMHTTPHandler:
                 else sync_httpx_client.post(url=url, headers=headers, json=data, timeout=timeout)
             )
             response.raise_for_status()
-            return video_provider_config.transform_video_edit_response(
-                raw_response=response,
-                logging_obj=logging_obj,
-                custom_llm_provider=custom_llm_provider,
-                request_data=data,
+            return read_create_answer(
+                lambda: video_provider_config.transform_video_edit_response(
+                    raw_response=response,
+                    logging_obj=logging_obj,
+                    custom_llm_provider=custom_llm_provider,
+                    request_data=data,
+                )
             )
         except Exception as e:
             raise self._handle_error(e=e, provider_config=video_provider_config)
@@ -9706,11 +9721,13 @@ class BaseLLMHTTPHandler:
                 else async_httpx_client.post(url=url, headers=headers, json=data, timeout=timeout)
             )
             response.raise_for_status()
-            return video_provider_config.transform_video_edit_response(
-                raw_response=response,
-                logging_obj=logging_obj,
-                custom_llm_provider=custom_llm_provider,
-                request_data=data,
+            return read_create_answer(
+                lambda: video_provider_config.transform_video_edit_response(
+                    raw_response=response,
+                    logging_obj=logging_obj,
+                    custom_llm_provider=custom_llm_provider,
+                    request_data=data,
+                )
             )
         except Exception as e:
             raise self._handle_error(e=e, provider_config=video_provider_config)
@@ -9796,10 +9813,12 @@ class BaseLLMHTTPHandler:
                 timeout=timeout,
             )
             response.raise_for_status()
-            return video_provider_config.transform_video_extension_response(
-                raw_response=response,
-                logging_obj=logging_obj,
-                custom_llm_provider=custom_llm_provider,
+            return read_create_answer(
+                lambda: video_provider_config.transform_video_extension_response(
+                    raw_response=response,
+                    logging_obj=logging_obj,
+                    custom_llm_provider=custom_llm_provider,
+                )
             )
         except Exception as e:
             raise self._handle_error(e=e, provider_config=video_provider_config)
@@ -9872,10 +9891,12 @@ class BaseLLMHTTPHandler:
                 timeout=timeout,
             )
             response.raise_for_status()
-            return video_provider_config.transform_video_extension_response(
-                raw_response=response,
-                logging_obj=logging_obj,
-                custom_llm_provider=custom_llm_provider,
+            return read_create_answer(
+                lambda: video_provider_config.transform_video_extension_response(
+                    raw_response=response,
+                    logging_obj=logging_obj,
+                    custom_llm_provider=custom_llm_provider,
+                )
             )
         except Exception as e:
             raise self._handle_error(e=e, provider_config=video_provider_config)
@@ -10384,9 +10405,11 @@ class BaseLLMHTTPHandler:
             response=response,
             container_provider_config=container_provider_config,
         )
-        return container_provider_config.transform_container_create_response(
-            raw_response=response,
-            logging_obj=logging_obj,
+        return read_create_answer(
+            lambda: container_provider_config.transform_container_create_response(
+                raw_response=response,
+                logging_obj=logging_obj,
+            )
         )
 
     async def async_container_create_handler(
@@ -10464,9 +10487,11 @@ class BaseLLMHTTPHandler:
             response=response,
             container_provider_config=container_provider_config,
         )
-        return container_provider_config.transform_container_create_response(
-            raw_response=response,
-            logging_obj=logging_obj,
+        return read_create_answer(
+            lambda: container_provider_config.transform_container_create_response(
+                raw_response=response,
+                logging_obj=logging_obj,
+            )
         )
 
     def container_list_handler(

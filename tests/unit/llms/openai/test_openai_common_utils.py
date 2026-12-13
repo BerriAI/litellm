@@ -11,11 +11,13 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.common_utils import (
     BaseOpenAILLM,
     create_may_already_exist,
     drop_params_from_unprocessable_entity_error,
     is_openai_backed_api_base,
+    read_create_answer,
 )
 
 # Test parameters for different API functions
@@ -783,6 +785,19 @@ def test_a_vertex_post_that_timed_out_says_a_create_may_exist_only_when_it_was_n
     )
 
     assert create_may_already_exist(httpx.ReadTimeout("no answer in time", request=sent)) is may_exist
+
+
+def test_a_create_answer_the_provider_config_reads_as_a_rejection_keeps_its_error() -> None:
+    rejection: Final = BaseLLMException(status_code=400, message="the provider did not return a video task id")
+
+    def read() -> object:
+        raise rejection
+
+    with pytest.raises(BaseLLMException) as raised:
+        read_create_answer(read)
+
+    assert raised.value is rejection
+    assert create_may_already_exist(raised.value) is False
 
 
 def test_a_gateway_timeout_on_a_followed_redirect_says_the_create_may_exist() -> None:
