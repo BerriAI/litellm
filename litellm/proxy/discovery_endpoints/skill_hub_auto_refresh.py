@@ -142,7 +142,10 @@ async def _run_when_due(prisma_client: "PrismaClient") -> SkillHubRefreshResult 
         len(summary.unchanged),
         len(summary.skipped),
     )
-    await ConfigRepository(prisma_client).set_param(SKILL_HUB_REFRESH_RESULT_PARAM_NAME, summary.model_dump())
+    latest: Final = await read_reload_schedule(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME)
+    superseded: Final = latest is not None and latest.last_run_at is not None and latest.last_run_at > current_time
+    if not superseded:
+        await ConfigRepository(prisma_client).set_param(SKILL_HUB_REFRESH_RESULT_PARAM_NAME, summary.model_dump())
     return summary
 
 
