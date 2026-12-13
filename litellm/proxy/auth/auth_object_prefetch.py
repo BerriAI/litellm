@@ -4,6 +4,7 @@ the readers and the fallback, so enforcement never depends on this running."""
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -182,6 +183,15 @@ async def _write_back(entries: Sequence[tuple[_CacheEntry, BaseModel]], cache: U
         await cache.store.write_back(payloads)
 
 
+def _can_batch_read(entry: _CacheEntry) -> bool:
+    if entry.row != "team_row":
+        return True
+    from litellm.proxy.change_requests.routes import change_requests_enabled
+
+    # A batch can return a pre-deploy snapshot. The team getter takes a lease before reading the writer.
+    return not os.getenv("DATABASE_URL_READ_REPLICA") and not change_requests_enabled()
+
+
 async def _fill_from_db(refs: AuthObjectRefs, entries: Sequence[_CacheEntry], cache: UserApiKeyCache) -> None:
     if not entries:
         return
@@ -212,7 +222,8 @@ async def prefetch_auth_objects(
             await _fill_from_redis(missing, user_api_key_cache, before_read)
         if prisma_client is None:
             return
-        await _fill_from_db(refs, _missing_in_memory(missing, user_api_key_cache), user_api_key_cache)
+        cold: Final = _missing_in_memory(missing, user_api_key_cache)
+        await _fill_from_db(refs, tuple(entry for entry in cold if _can_batch_read(entry)), user_api_key_cache)
     except Exception as e:  # noqa: BLE001  # warm-up only; the getters enforce and fail closed on their own
         verbose_proxy_logger.warning("auth prefetch skipped, falling back to per-object lookups: %s", e)
 
