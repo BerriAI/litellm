@@ -21,7 +21,7 @@ from pydantic import TypeAdapter
 from litellm import in_memory_llm_clients_cache
 from litellm.accounting import metrics
 from litellm.accounting.application import apply_deliveries
-from litellm.accounting.worker import flush_accounting_deliveries
+from litellm.accounting.worker import flush_accounting_deliveries, flush_spend_ledger
 from litellm.caching.redis_cache import RedisCache
 from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
@@ -30,6 +30,7 @@ from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_te
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
 from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.repositories.spend_ledger_repository import LedgerWindowState
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryProjection,
@@ -1025,3 +1026,20 @@ async def test_a_batch_still_running_at_the_drain_time_limit_finishes_and_is_cha
     )
 
     assert (ledger.pending, ledger.spend) == (False, 0.25), "the batch that outran the limit was not rolled back"
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_transaction_timeout_setting_does_not_stop_the_rest_of_the_spend_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "")
+    state: Final = LedgerWindowState()
+
+    returned: Final = await flush_spend_ledger(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        _database_over(_Ledger(pending=True, unavailable=False)),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        state,
+    )
+
+    assert returned is state

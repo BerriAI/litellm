@@ -91,11 +91,11 @@ async def flush_spend_ledger(
     """Rolls the ledger up and returns the window state the next flush starts from."""
     if not _applies_deliveries():
         return state
-    ledger: Final = SpendLedgerRepository(
-        cast(LedgerDatabase, prisma_client),  # cast-ok: PrismaClient.tx owns writer routing
-        transaction_timeout=_transaction_timeout(),
-    )
     try:
+        ledger: Final = SpendLedgerRepository(
+            cast(LedgerDatabase, prisma_client),  # cast-ok: PrismaClient.tx owns writer routing
+            transaction_timeout=_transaction_timeout(),
+        )
         run: Final = await roll_up_spend_ledger(writer, prisma_client, proxy_logging_obj, ledger, state)
     except Exception:  # noqa: BLE001  # the watermark did not move, so the window retries on the next flush
         verbose_proxy_logger.exception("Spend ledger rollup failed; the window will retry")
