@@ -11,6 +11,7 @@ test-support = []
 [dependencies]
 indexmap = "2.14.0"
 litellm-callbacks.workspace = true
+litellm-circuit-breaker.workspace = true
 litellm-python-compat.workspace = true
 memmap2 = "0.9"
 serde.workspace = true

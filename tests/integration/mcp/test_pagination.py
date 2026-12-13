@@ -535,7 +535,7 @@ def test_missing_user_keeps_explicit_key_and_team_grants(
     import uuid
 
     from integration._support.database import read_rows, scratch_database
-    from integration._support.mcp import McpCaller, register_mcp, tool_calls
+    from integration._support.mcp import ARTIFACT_TOOL_NAMES, McpCaller, register_mcp, tool_calls
 
     with scratch_database() as database_url:
         monkeypatch.setenv("DATABASE_URL", database_url)
@@ -570,7 +570,9 @@ def test_missing_user_keeps_explicit_key_and_team_grants(
                         private.drain()
                         listing = caller.list_tools()
                         assert listing.ok, listing
-                        assert len(listing.tools) == 3, listing
+                        upstream_tools: Final = {"allowed-add0", "allowed-add1", "allowed-add2"}
+                        expected: Final = upstream_tools | ARTIFACT_TOOL_NAMES if entry == "mcp" else upstream_tools
+                        assert sorted(listing.tools) == sorted(expected), listing
                         name = next(name for name in listing.tools if name.endswith("add2"))
                         called = caller.call(name, {"a": 3, "b": 4})
                         assert called.ok and called.text == "7", called
@@ -708,3 +710,62 @@ def test_tool_listing_walks_session_bound_upstream_cursors(tmp_path: Path, route
     sessions: Final = continuation_sessions(bound)
     assert error is None, f"listing failed after {len(names)} tools: {error!r}; upstream (cursor, session): {sessions}"
     assert sorted(names) == sorted(expected)
+
+
+def test_aggregate_tool_listing_isolates_failed_continuation_while_single_server_fails(tmp_path: Path) -> None:
+    async def exercise(gateway: Gateway) -> tuple[tuple[str, ...], list[dict[str, object]], MCPError | None]:
+        aggregate_tools: list[str] = []
+        aggregate_outcomes: list[dict[str, object]] = []
+        async with catalog_session(gateway, path="/mcp/") as session:
+            cursor: str | None = None
+            for _ in range(MAX_PAGES):
+                page: Final = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+                aggregate_tools.extend(tool.name for tool in page.tools)
+                aggregate_outcomes.append(dict((page.meta or {}).get("litellm.ai/server_outcomes") or {}))
+                if page.next_cursor is None:
+                    break
+                cursor = page.next_cursor
+            else:
+                raise AssertionError(f"aggregate tools/list did not end within {MAX_PAGES} pages")
+
+        single_error: MCPError | None = None
+        async with catalog_session(gateway, path="/failing/mcp") as session:
+            first_single: Final = await session.list_tools(params=PaginatedRequestParams())
+            assert first_single.next_cursor is not None
+            try:
+                await session.list_tools(params=PaginatedRequestParams(cursor=first_single.next_cursor))
+            except MCPError as error:
+                single_error = error
+        return tuple(aggregate_tools), aggregate_outcomes, single_error
+
+    with (
+        paginated_mcp_peer(page_size=2, total_tools=4, fail_continuation=True) as failing,
+        paginated_mcp_peer(page_size=2, total_tools=5) as healthy,
+        httpx.Client() as client,
+    ):
+        seed: Final = Gateway(client, MASTER_KEY, failing.url)
+        config: Final = config_file(tmp_path, {"failing": failing.url, "healthy": healthy.url}, "2025-11-25")
+        environment: Final = {
+            "STORE_MODEL_IN_DB": "False",
+            "DISABLE_SCHEMA_UPDATE": "true",
+            "LITELLM_SALT_KEY": "aggregate-continuation-isolation-test",
+        }
+        with owned_proxy(
+            seed, tmp_path / "proxy", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+        ) as gateway:
+            failing.drain()
+            healthy.drain()
+            names, outcomes_per_page, single_error = asyncio.run(exercise(gateway))
+            failing_list_calls: Final = [
+                event for event in failing.drain() if event["body"].get("method") == "tools/list"
+            ]
+
+    assert sorted(names) == sorted(
+        ["failing-add0", "failing-add1", "healthy-add0", "healthy-add1", "healthy-add2", "healthy-add3", "healthy-add4"]
+    )
+    assert len(outcomes_per_page) == 3
+    assert outcomes_per_page[1]["failing"]["status"] == "internal"
+    assert outcomes_per_page[2]["failing"]["status"] == "internal"
+    assert len(failing_list_calls) == 4  # 2 aggregate (page 1 + failed page 2, not page 3) + 2 single-server
+    assert single_error is not None
+    assert "Upstream continuation failed; start a fresh listing" in str(single_error)

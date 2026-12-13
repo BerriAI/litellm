@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.aws_partition import (
     get_bedrock_host_region,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     decoded_json_object,
     int_of,
@@ -51,6 +52,8 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     require_get,
 )
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
@@ -256,8 +259,6 @@ def get_cached_model_info():
 
 @functools.lru_cache(maxsize=1)
 def _get_local_model_cost_map() -> dict:
-    from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-
     return GetModelCostMap.load_local_model_cost_map()
 
 
@@ -475,7 +476,14 @@ def is_bedrock_native_output_rejection(status_code: int, error_text: str) -> boo
     return status_code == 400 and any(rejection in error_text for rejection in _BEDROCK_NATIVE_OUTPUT_REJECTIONS)
 
 
-def warn_bedrock_native_output_rejected(model: str, error_text: str) -> None:
+def warn_bedrock_native_output_rejected(
+    model: str,
+    error_text: str,
+    *,
+    status_code: int = 400,
+    trigger: str = "native_output_fallback",
+    attempt: int = 2,
+) -> None:
     opt_out_advice: Final = (
         " Set `supports_bedrock_native_structured_output: false` in this deployment's model_info to skip the "
         "rejected call."
@@ -483,8 +491,12 @@ def warn_bedrock_native_output_rejected(model: str, error_text: str) -> None:
         else ""
     )
     verbose_logger.warning(
-        "Bedrock rejected native structured output for model=%s, so litellm sent the request again without it.%s",
+        "Bedrock rejected native structured output "
+        "(status=%s, trigger=%s, model=%s, attempt=%s), so litellm sent the request again without it.%s",
+        status_code,
+        trigger,
         model,
+        attempt,
         opt_out_advice,
     )
 
@@ -493,11 +505,21 @@ def is_bedrock_stream_permission_denial(status_code: int, error_text: str) -> bo
     return status_code == 403 and "bedrock:InvokeModelWithResponseStream" in error_text
 
 
-def warn_bedrock_native_output_stream_denied(model: str) -> None:
+def warn_bedrock_native_output_stream_denied(
+    model: str,
+    *,
+    status_code: int = 403,
+    trigger: str = "buffered_stream_fallback",
+    attempt: int = 2,
+) -> None:
     verbose_logger.warning(
-        "Bedrock denied bedrock:InvokeModelWithResponseStream for model=%s, so litellm sent the structured output "
+        "Bedrock denied bedrock:InvokeModelWithResponseStream "
+        "(status=%s, trigger=%s, model=%s, attempt=%s), so litellm sent the structured output "
         "request again as a buffered stream. Allow that action to stream it.",
+        status_code,
+        trigger,
         model,
+        attempt,
     )
 
 
@@ -511,11 +533,21 @@ _TOOLS_ADAPTER: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _TOOL_SPEC_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
-def warn_bedrock_strict_tools_dropped(model: str) -> None:
+def warn_bedrock_strict_tools_dropped(
+    model: str,
+    *,
+    status_code: int = 400,
+    trigger: str = "strict_tools_drop",
+    attempt: int = 2,
+) -> None:
     verbose_logger.warning(
-        "Bedrock rejected the strict tool schemas for model=%s, so litellm sent the request again without `strict` "
+        "Bedrock rejected the strict tool schemas "
+        "(status=%s, trigger=%s, model=%s, attempt=%s), so litellm sent the request again without `strict` "
         "because drop_params is set.",
+        status_code,
+        trigger,
         model,
+        attempt,
     )
 
 
@@ -1351,15 +1383,33 @@ def _cost_map_row_names_a_provider(key: str) -> bool:
     return entry is not None and entry.get("litellm_provider") is not None
 
 
+def _bedrock_price_map_keys(model: str) -> tuple[str, ...]:
+    return (model, strip_bedrock_routing_prefix(model), split_bedrock_region_path(model)[1])
+
+
 def _bedrock_price_map_entries(model: str) -> tuple[Mapping[str, object] | None, ...]:
-    return tuple(
-        _model_cost_entry(key)
-        for key in (model, strip_bedrock_routing_prefix(model), split_bedrock_region_path(model)[1])
-    )
+    return tuple(_model_cost_entry(key) for key in _bedrock_price_map_keys(model))
 
 
 def _bedrock_price_map_flag(model: str, flag: str) -> bool:
     return any(entry is not None and entry.get(flag) is True for entry in _bedrock_price_map_entries(model))
+
+
+def _loaded_catalog_reasoning_effort_levels(model: str) -> tuple[Sequence[object], ...]:
+    catalog: Final = GetModelCostMap.loaded_model_cost_map()
+    keys: Final = (GetModelCostMap.loaded_model_cost_map_key(key) for key in _bedrock_price_map_keys(model))
+    rows: Final = (catalog.get(key) for key in keys if key is not None)
+    listed: Final = (as_object_list(row.get("reasoning_effort_levels")) for row in rows if row is not None)
+    return tuple(levels for levels in listed if levels is not None)
+
+
+def _catalog_leaves_out_reasoning_effort(model: str, level: str, model_info: Mapping[str, object] | None) -> bool:
+    from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
+
+    if deployment_reasoning_effort_levels(model_info):
+        return False
+    catalog_levels: Final = _loaded_catalog_reasoning_effort_levels(model)
+    return bool(catalog_levels) and all(level not in levels for levels in catalog_levels)
 
 
 def _bedrock_inference_profile_entries(model: str) -> tuple[Mapping[str, object] | None, ...]:
@@ -1577,7 +1627,34 @@ def _response_format_needs_converse(model: str, response_format: object) -> bool
     return not (is_json_schema and bedrock_runtime_chat_completions_enforces_response_format(model))
 
 
-def bedrock_request_needs_converse(model: str, request_params: Mapping[str, object]) -> bool:
+def _bedrock_body_needs_converse(model: str, params: Mapping[str, object]) -> bool:
+    converse_only_keys: Final = (
+        BEDROCK_CONVERSE_ONLY_REQUEST_KEYS - {"stop"}
+        if bedrock_rejects_stop_sequences(model)
+        else BEDROCK_CONVERSE_ONLY_REQUEST_KEYS
+    )
+    return any(params.get(key) is not None for key in converse_only_keys) or _response_format_needs_converse(
+        model, params.get("response_format")
+    )
+
+
+def _flagged_tool_call_needs_converse(
+    model: str, request_params: Mapping[str, object], model_info: Mapping[str, object] | None
+) -> bool:
+    extra_body: Final = as_str_mapping(request_params.get("extra_body"))
+    if extra_body is not None and _bedrock_body_needs_converse(model, extra_body):
+        return True
+    reasoning_effort: Final = request_params.get("reasoning_effort")
+    if reasoning_effort is None:
+        return False
+    return not isinstance(reasoning_effort, str) or _catalog_leaves_out_reasoning_effort(
+        model, reasoning_effort, model_info
+    )
+
+
+def bedrock_request_needs_converse(
+    model: str, request_params: Mapping[str, object], model_info: Mapping[str, object] | None = None
+) -> bool:
     """Whether a request on the native Chat Completions route must still be served by Converse.
 
     The route is the default for GPT 5.6 and newer (``bedrock_runtime_chat_completions_is_default``) and the
@@ -1593,43 +1670,46 @@ def bedrock_request_needs_converse(model: str, request_params: Mapping[str, obje
     ``bedrock_rejects_stop_sequences``, where both routes drop it), operator-owned request metadata is only
     written onto the Converse body,
     function tools (``tools`` or legacy ``functions``) on a model without
-    ``supports_bedrock_runtime_chat_completions_tools_with_reasoning`` are rejected there unless
-    ``reasoning_effort`` is exactly ``"none"``, and a ``response_format`` goes native only as
+    ``supports_bedrock_runtime_chat_completions_tools_with_reasoning`` (a boolean in the deployment's
+    ``model_info`` overrides the catalog's, though a deployment's ``true`` keeps an object ``reasoning_effort``,
+    and one the loaded catalog's ``reasoning_effort_levels`` leave out when the deployment lists none of its own,
+    on Converse) are
+    rejected there unless ``reasoning_effort`` is exactly ``"none"``, and a ``response_format`` goes native only as
     ``{"type": "json_schema", "json_schema": ...}`` (a pydantic model is converted to that) on a model with
     ``supports_bedrock_runtime_chat_completions_response_format``: a schema on any other model is only
     honored by Converse, and every ``json_object`` form (``response_schema`` included) keeps Converse's
     handling everywhere, since AWS's native surface rejects that type with a 400 unless the prompt
     mentions json.
     """
-    converse_only_keys: Final = (
-        BEDROCK_CONVERSE_ONLY_REQUEST_KEYS - {"stop"}
-        if bedrock_rejects_stop_sequences(model)
-        else BEDROCK_CONVERSE_ONLY_REQUEST_KEYS
-    )
-    if any(request_params.get(key) is not None for key in converse_only_keys):
+    if bedrock_request_metadata_is_owned() or _bedrock_body_needs_converse(model, request_params):
         return True
-    if bedrock_request_metadata_is_owned():
-        return True
-    if _response_format_needs_converse(model, request_params.get("response_format")):
-        return True
-    if not (request_params.get("tools") or request_params.get("functions")):
+    if (
+        not (request_params.get("tools") or request_params.get("functions"))
+        or request_params.get("reasoning_effort") == "none"
+    ):
         return False
-    return (
-        not bedrock_runtime_chat_completions_serves_tools_with_reasoning(model)
-        and request_params.get("reasoning_effort") != "none"
-    )
+    declared: Final = lax_bool((model_info or {}).get("supports_bedrock_runtime_chat_completions_tools_with_reasoning"))
+    if declared is False:
+        return True
+    catalog_serves: Final = bedrock_runtime_chat_completions_serves_tools_with_reasoning(model)
+    if declared is True and not catalog_serves:
+        return _flagged_tool_call_needs_converse(model, request_params, model_info)
+    return not catalog_serves
 
 
 def _chat_completions_unless_converse_needed(
-    model: str, request_params: Mapping[str, object] | None
+    model: str, request_params: Mapping[str, object] | None, model_info: Mapping[str, object] | None
 ) -> Literal["converse", "chat_completions"]:
-    if request_params is not None and bedrock_request_needs_converse(model, request_params):
+    if request_params is not None and bedrock_request_needs_converse(model, request_params, model_info):
         return "converse"
     return "chat_completions"
 
 
 def bedrock_route_for_request(
-    model: str, request_params: Mapping[str, object], additional_drop_params: Sequence[str] | None
+    model: str,
+    request_params: Mapping[str, object],
+    additional_drop_params: Sequence[object] | None,
+    model_info: Mapping[str, object] | None = None,
 ) -> BedrockRoute:
     """The route for one request, decided from the caller's raw params before any provider mapping.
 
@@ -1637,8 +1717,25 @@ def bedrock_route_for_request(
     Converse is mapped with the Converse config and sent to Converse, never one without the other.
     """
     dropped: Final = frozenset(additional_drop_params or ())
+    extra_body: Final = as_str_mapping(request_params.get("extra_body")) if "extra_body" not in dropped else None
+    nested_drops: Final = tuple(
+        path.removeprefix("extra_body.")
+        for path in (additional_drop_params or ())
+        if isinstance(path, str) and path.startswith("extra_body.")
+    )
+    kept_extra_body: Final = (
+        delete_nested_values(extra_body, nested_drops) if extra_body is not None and nested_drops else extra_body
+    )
     return BedrockModelInfo.get_bedrock_route(
-        model, MappingProxyType({key: value for key, value in request_params.items() if key not in dropped})
+        model,
+        MappingProxyType(
+            {
+                key: kept_extra_body if key == "extra_body" and kept_extra_body is not None else value
+                for key, value in request_params.items()
+                if key not in dropped
+            }
+        ),
+        model_info,
     )
 
 
@@ -2244,7 +2341,7 @@ def normalize_bedrock_opus_output_config_effort(model: str, output_config: objec
         return
 
     effort: Final = output_config.get("effort")
-    if effort not in _BEDROCK_OUTPUT_CONFIG_EFFORT_ORDER:
+    if not isinstance(effort, str) or effort not in _BEDROCK_OUTPUT_CONFIG_EFFORT_ORDER:
         return
 
     ceiling: Final = _get_bedrock_output_config_effort_ceiling(model)
@@ -2387,6 +2484,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
     def get_bedrock_route(
         model: str,
         request_params: Mapping[str, object] | None = None,
+        model_info: Mapping[str, object] | None = None,
     ) -> BedrockRoute:
         """
         Get the bedrock route for the given model.
@@ -2398,7 +2496,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
         model stays on Converse without the prefix. A model the cost map does not list as Converse goes to
         Invoke only when its id names an Invoke provider, and to Converse otherwise.
         """
-        named_route: Final = BedrockModelInfo.named_bedrock_route(model, request_params)
+        named_route: Final = BedrockModelInfo.named_bedrock_route(model, request_params, model_info)
         if named_route is not None:
             return named_route
         return "converse" if _names_no_invoke_provider(model) else "invoke"
@@ -2407,6 +2505,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
     def named_bedrock_route(
         model: str,
         request_params: Mapping[str, object] | None,
+        model_info: Mapping[str, object] | None = None,
     ) -> BedrockRoute | None:
         route_mappings: dict[
             str,
@@ -2443,7 +2542,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
                 return route_type
 
         if BedrockModelInfo._model_has_route_prefix(model, "chat_completions/"):
-            return _chat_completions_unless_converse_needed(model, request_params)
+            return _chat_completions_unless_converse_needed(model, request_params, model_info)
 
         # Check for nova spec prefixes (nova/ and nova-2/)
         _model_after_bedrock: Final = model.replace("bedrock/", "", 1)
@@ -2454,7 +2553,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
             return "converse"
 
         if bedrock_runtime_chat_completions_is_default(model):
-            return _chat_completions_unless_converse_needed(model, request_params)
+            return _chat_completions_unless_converse_needed(model, request_params, model_info)
 
         base_model: Final = BedrockModelInfo.get_base_model(model)
         alt_model: Final = BedrockModelInfo.get_non_litellm_routing_model_name(model=model)

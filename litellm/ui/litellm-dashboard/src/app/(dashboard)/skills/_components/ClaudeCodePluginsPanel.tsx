@@ -61,6 +61,7 @@ interface CatalogSkillDetailProps {
   isAdmin: boolean;
   onBack: () => void;
   onEdit: (skill: SkillHubSkill) => void;
+  onRefreshed: (response: SkillMutationResponse) => void;
 }
 
 function CatalogSkillDetail({
@@ -73,6 +74,7 @@ function CatalogSkillDetail({
   isAdmin,
   onBack,
   onEdit,
+  onRefreshed,
 }: CatalogSkillDetailProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -106,6 +108,13 @@ function CatalogSkillDetail({
         isAdmin={isAdmin}
         onRestored={(restored) => queryClient.setQueryData(detailKey, restored)}
         onEditClick={canWrite && detail.isSuccess && !detail.isFetching ? () => onEdit(detail.data) : undefined}
+        canRefresh={canWrite && detail.isSuccess}
+        onRefreshed={(response) => {
+          if (!isPendingSkill(response)) {
+            queryClient.setQueryData(detailKey, response);
+          }
+          onRefreshed(response);
+        }}
       />
     </>
   );
@@ -200,6 +209,7 @@ const SkillsPanelContent: React.FC<ClaudeCodePluginsPanelProps> = ({
           canWrite={canWrite}
           onBack={() => setSelectedSkillId(null)}
           onEdit={setEditingSkill}
+          onRefreshed={(response) => void handleSaved(response)}
         />
       ) : (
         <>

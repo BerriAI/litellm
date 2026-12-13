@@ -283,7 +283,7 @@ def _daily_rows(
                 (
                     (table.entity_id_column, _text(identity)),
                     *(
-                        (column, _text(row.get("user" if entity == "team" and column == "user_id" else column)))
+                        (column, _text(row.get(column)))
                         for column in table.parent_id_columns
                         if column not in ("app_id", "app_group_id") or row.get(column)
                     ),

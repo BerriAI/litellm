@@ -27,6 +27,8 @@ from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_teams
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
+from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -74,7 +76,11 @@ class _Ledger:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts"):
-            if not self.pending or (self.attempts > 0) is not args[1] or (self.attempts and not self.retry_due):
+            if (
+                not self.pending
+                or (self.attempts > 0) is not ("attempts > 0" in query)
+                or (self.attempts and not self.retry_due)
+            ):
                 return ()
             return ({"delivery_id": "delivery", "attempts": self.attempts, "accounting_payload": _PAYLOAD},)
         if "SET attempts = attempts + 1" in query:
@@ -108,10 +114,14 @@ def _deferred_total() -> float:
     return next(sample.value for sample in family.samples if sample.name == family.name + "_total")
 
 
-def _transaction_over(ledger: _LedgerSQL) -> MagicMock:
+def _transaction_over(ledger: _LedgerSQL, leader: str | None = None) -> MagicMock:
+    """A transaction on a database where ``leader`` holds the drain lock, or nobody does yet."""
+
     async def query(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
-        if "pg_try_advisory_xact_lock" in statement:
-            return ({"acquired": 1},)
+        if '"LiteLLM_CronJob"' in statement:
+            return ({"taken_at": "2026-01-01 00:00:00"},) if leader in (None, args[0]) else ()
+        if "set_config('statement_timeout'" in statement:
+            return ({"set_config": args[0]},)
         return await ledger.query(statement, *args)
 
     transaction: Final = MagicMock()
@@ -120,8 +130,8 @@ def _transaction_over(ledger: _LedgerSQL) -> MagicMock:
     return transaction
 
 
-def _database_over(ledger: _FakeLedger) -> PrismaClient:
-    transaction: Final = _transaction_over(ledger)
+def _database_over(ledger: _FakeLedger, leader: str | None = None) -> PrismaClient:
+    transaction: Final = _transaction_over(ledger, leader)
     batcher: Final = MagicMock()
     batcher.litellm_verificationtoken.update_many.side_effect = ledger.update_key
     transaction.batch_.return_value.__aenter__ = AsyncMock(return_value=batcher)
@@ -175,7 +185,7 @@ class _CustomerLedger:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts"):
-            if not self.pending or (self.attempts > 0) is not args[1]:
+            if not self.pending or (self.attempts > 0) is not ("attempts > 0" in query):
                 return ()
             return (
                 {
@@ -303,6 +313,42 @@ async def test_a_lock_timeout_leaves_the_delivery_for_the_next_flush_instead_of_
     assert _deferred_total() == deferred_before + 1
 
 
+@dataclass
+class _CountedLedger(_Ledger):
+    statements: int = 0
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        self.statements += 1
+        return await super().query(query, *args)
+
+    async def execute(self, query: str, *args: object) -> int:
+        self.statements += 1
+        return await super().execute(query, *args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setting", "applied"),
+    [("false", False), (" False ", False), ("true", True), ("0", True), ("", True), (None, True)],
+)
+async def test_a_deployment_applies_pending_deliveries_unless_delivery_is_switched_off_for_it(
+    monkeypatch: pytest.MonkeyPatch, setting: str | None, applied: bool
+) -> None:
+    if setting is None:
+        monkeypatch.delenv("LITELLM_ACCOUNTING_DELIVERY_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_ENABLED", setting)
+    ledger: Final = _CountedLedger(pending=True, unavailable=False)
+    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+
+    await flush_accounting_deliveries(
+        writer, _database_over(ledger), ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+
+    assert (ledger.pending, ledger.spend) == ((False, 0.25) if applied else (True, 0.0)), setting
+    assert (ledger.statements > 0) is applied, f"{setting!r} sent the database {ledger.statements} statements"
+
+
 @pytest.mark.asyncio
 async def test_a_retried_delivery_waits_without_an_attempt_when_its_lock_timeout_message_is_translated() -> None:
     ledger: Final = _Ledger(pending=True, unavailable=False, attempts=1, retry_due=True)
@@ -351,6 +397,7 @@ class _TeamLedger:
     ) -> None:
         self.held_teams = frozenset(team for team in (held_team, also_held) if team)
         self.lock_wait_seconds = 0.0
+        self.lock_timeout_seconds = SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000
         self.failure = failure
         self.lost_team = lost_team
         self.locked_key = locked_key
@@ -381,15 +428,12 @@ class _TeamLedger:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
-            if args[1] is not (self.retried > 0):
+            if ("attempts > 0" in query) is not (self.retried > 0):
                 return ()
             return tuple(
                 {"delivery_id": delivery_id, "attempts": self.retried, "accounting_payload": self._payload(delivery_id)}
                 for delivery_id in self._due()
             )
-        if query.startswith("SELECT delivery_id, attempts FROM"):
-            retaken: Final = {"delivery_id": args[0], "attempts": args[1]}
-            return (retaken,) if self._current(retaken) and args[0] not in self.deferred else ()
         if query.startswith("SELECT delivery.delivery_id, delivery.attempts"):
             if self.lost_team and any(delivery_id.startswith(self.lost_team) for delivery_id in _snapshot_ids(args[0])):
                 raise ConnectionError("database connection lost")
@@ -409,6 +453,8 @@ class _TeamLedger:
         return ({"batch_count": 0, "table_bytes": 0},)
 
     async def execute(self, query: str, *args: object) -> int:
+        if query == ROLLUP_LOCK_TIMEOUT_SQL:
+            self.lock_timeout_seconds = int(str(args[0]).removesuffix("ms")) / 1000
         if "pg_advisory_xact_lock" in query:
             self.team_lock_waits += 1
         if "pg_advisory_xact_lock" in query and args[0] in self.held_teams:
@@ -426,6 +472,7 @@ class _TeamLedger:
     def update_key(self, *, where: object, data: object) -> None:
         token: Final = str(_FIELDS.validate_python(where)["token"])
         if token == self.locked_key:
+            self.lock_wait_seconds += self.lock_timeout_seconds
             raise _lock_timeout()
         increment: Final = _INCREMENTS.validate_python({"spend": _FIELDS.validate_python(data)["spend"]})["spend"]
         self.spend = MappingProxyType({**self.spend, token: self.spend.get(token, 0.0) + increment["increment"]})
@@ -450,23 +497,8 @@ async def _lock_teams(transaction: LedgerTransaction, deliveries: tuple[Delivery
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retried", [0, 8], ids=["new", "retried"])
-@pytest.mark.parametrize(
-    ("failure", "held_attempts", "held_deferred", "held_error"),
-    [
-        (_lock_timeout(), 0, True, "LockTimeout"),
-        (
-            TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"),
-            1,
-            False,
-            "TransactionExpiredError",
-        ),
-    ],
-    ids=["lock-timeout", "transaction-expired"],
-)
-async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_in_the_same_flush(
-    failure: Exception, held_attempts: int, held_deferred: bool, held_error: str, retried: int
-) -> None:
-    ledger: Final = _TeamLedger("held", failure, "held-1", "free-1", retried=retried)
+async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_in_the_same_flush(retried: int) -> None:
+    ledger: Final = _TeamLedger("held", _lock_timeout(), "held-1", "free-1", retried=retried)
     deferred_before: Final = _deferred_total()
 
     await flush_accounting_deliveries(
@@ -477,10 +509,31 @@ async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_
 
     assert ledger.pending == {"held-1"}
     assert ledger.spend == {"free-key": 0.25}
-    assert ledger.attempts.get("held-1", 0) == held_attempts
-    assert ("held-1" in ledger.deferred) is held_deferred
-    assert ledger.errors == {"held-1": held_error}
-    assert _deferred_total() == deferred_before + int(held_deferred)
+    assert ledger.attempts.get("held-1", 0) == 0, "waiting on a team's lock costs no attempt"
+    assert "held-1" in ledger.deferred
+    assert ledger.errors == {"held-1": "LockTimeout"}
+    assert _deferred_total() == deferred_before + 1
+
+
+@pytest.mark.asyncio
+async def test_a_batch_whose_transaction_expires_is_not_split_by_team_and_every_delivery_in_it_is_charged_an_attempt() -> (
+    None
+):
+    ledger: Final = _TeamLedger(
+        "held", TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"), "held-1", "free-1"
+    )
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        _database_over(ledger),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert ledger.pending == {"held-1", "free-1"}
+    assert ledger.spend == {}
+    assert ledger.attempts == {"held-1": 1, "free-1": 1}
+    assert ledger.deferred == frozenset()
+    assert ledger.errors == {"held-1": "TransactionExpiredError", "free-1": "TransactionExpiredError"}
 
 
 @pytest.mark.asyncio
@@ -488,12 +541,12 @@ async def test_a_team_whose_lock_is_held_does_not_hold_back_another_teams_spend_
     ("held_team", "locked_key", "retried", "waiting", "team_lock_waits"),
     [
         ("team", None, 8, {"team-a-1", "team-b-1", "team-a-2"}, 1),
-        (None, "team-b-key", 8, {"team-b-1"}, 4),
+        (None, "team-b-key", 8, {"team-a-1", "team-b-1", "team-a-2"}, 1),
         (None, "team-b-key", 0, {"team-a-1", "team-b-1", "team-a-2"}, 1),
     ],
-    ids=["the-teams-lock", "one-key-row", "one-key-row-on-new-rows"],
+    ids=["the-teams-lock", "one-key-row-on-retries", "one-key-row-on-new-rows"],
 )
-async def test_a_lock_timeout_holds_back_a_whole_batch_unless_it_holds_retries_and_only_a_row_was_locked(
+async def test_a_lock_timeout_holds_back_the_whole_batch_of_one_team_at_the_same_attempt(
     held_team: str | None, locked_key: str | None, retried: int, waiting: set[str], team_lock_waits: int
 ) -> None:
     ledger: Final = _TeamLedger(
@@ -536,67 +589,13 @@ async def test_a_split_under_two_held_teams_bills_the_free_team_and_backs_both_o
     )
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: ledger.lock_wait_seconds)
 
-    result: Final = await repository.apply_pending(
-        _lock_teams, batch_size=3, retry_batch_size=3, lock_group=_team_of
-    )
+    result: Final = await repository.apply_pending(_lock_teams, batch_size=3, retry_batch_size=3, lock_group=_team_of)
 
     assert (result.applied, result.deferred, result.failed) == (1, 2, 0)
     assert ledger.pending == {"held-1", "other-1"}
     assert ledger.deferred == {"held-1", "other-1"}
     assert ledger.attempts == {}
     assert ledger.lock_wait_seconds == 2 * SPEND_ROLLUP_LOCK_TIMEOUT_MS / 1000
-
-
-@pytest.mark.asyncio
-async def test_retries_whose_batch_expired_go_one_at_a_time_instead_of_splitting_into_batches_that_can_expire() -> None:
-    ledger: Final = _TeamLedger(None, _lock_timeout(), "a-1", "b-1", "a-2", "b-2", retried=8)
-    database: Final = _SlowDatabase()
-    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
-
-    result: Final = await repository.apply_pending(database.apply, retry_batch_size=4, lock_group=_team_of)
-
-    assert database.batches == (4, 1, 1)
-    assert (result.applied, result.failed, result.deferred) == (2, 0, 2)
-    assert ledger.pending == {"a-2", "b-2"}
-    assert (ledger.deferred, ledger.attempts) == (frozenset(), {})
-
-
-@pytest.mark.asyncio
-async def test_a_team_whose_batch_expires_after_a_split_uses_up_the_split_time_of_the_teams_after_it() -> None:
-    ledger: Final = _TeamLedger(None, _lock_timeout(), "a-1", "a-2", "a-3", "b-1", retried=8)
-    database: Final = _SlowDatabase(lock_timeout_across_teams=True)
-    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=database.clock)
-
-    result: Final = await repository.apply_pending(database.apply, retry_batch_size=4, lock_group=_team_of)
-
-    assert database.batches == (4, 3, 1, 1)
-    assert (result.applied, result.failed, result.deferred) == (2, 0, 2)
-    assert ledger.pending == {"a-3", "b-1"}
-    assert (ledger.deferred, ledger.attempts) == (frozenset(), {})
-
-
-class _SlowDatabase:
-    """Every batch of more than one delivery outlives the 60 s transaction timeout, and each single takes 3 s."""
-
-    def __init__(self, *, lock_timeout_across_teams: bool = False) -> None:
-        self.lock_timeout_across_teams = lock_timeout_across_teams
-        self.now = 0.0
-        self.batches: tuple[int, ...] = ()
-
-    def clock(self) -> float:
-        return self.now
-
-    async def apply(
-        self, transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]
-    ) -> tuple[str, ...]:
-        self.batches = (*self.batches, len(deliveries))
-        if self.lock_timeout_across_teams and len(_teams(deliveries)) > 1:
-            raise _lock_timeout()
-        if len(deliveries) > 1:
-            self.now += 60
-            raise TransactionExpiredError("Transaction already closed: the timeout was 60000 ms")
-        self.now += 3
-        return await _lock_teams(transaction, deliveries)
 
 
 @pytest.mark.asyncio
@@ -613,23 +612,23 @@ async def test_a_connection_lost_partway_through_a_split_keeps_the_teams_that_al
 
 
 class _RetryLedger:
-    """Retried deliveries, all due, claimed in the given order. Retaking a delivery in ``lost`` loses the connection."""
+    """Retried deliveries, all due, claimed in the given order."""
 
-    def __init__(self, *delivery_ids: str, lost: frozenset[str] = frozenset()) -> None:
+    def __init__(self, *delivery_ids: str) -> None:
         self.order = delivery_ids
-        self.lost = lost
         self.pending = frozenset(delivery_ids)
         self.parked: frozenset[str] = frozenset()
         self.backed_off: frozenset[str] = frozenset()
-        self.retaken: tuple[str, ...] = ()
+        self.deferred: frozenset[str] = frozenset()
+        self.retaken: tuple[tuple[str, ...], ...] = ()
         self.attempts: Mapping[str, int] = MappingProxyType({delivery_id: 1 for delivery_id in delivery_ids})
 
     def _due(self, delivery_id: str) -> bool:
-        return delivery_id in self.pending and delivery_id not in self.backed_off
+        return delivery_id in self.pending and delivery_id not in self.backed_off | self.deferred
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
-            if args[1] is not True:
+            if "attempts > 0" not in query:
                 return ()
             due: Final = tuple(delivery_id for delivery_id in self.order if self._due(delivery_id))
             return tuple(
@@ -640,22 +639,27 @@ class _RetryLedger:
                 }
                 for delivery_id in due[: TypeAdapter(int).validate_python(args[0])]
             )
-        if query.startswith("SELECT delivery_id, attempts FROM"):
-            retaken: Final = str(args[0])
-            self.retaken = (*self.retaken, retaken)
-            if retaken in self.lost:
-                raise ConnectionError("database connection lost while retaking a retry")
-            current: Final = self._due(retaken) and self.attempts[retaken] == args[1]
-            return ({"delivery_id": retaken, "attempts": args[1]},) if current else ()
+        if query.startswith("SELECT delivery.delivery_id, delivery.attempts"):
+            retaken: Final = _CLAIMED_ROWS.validate_json(str(args[0]))
+            self.retaken = (*self.retaken, tuple(str(row["delivery_id"]) for row in retaken))
+            return tuple(
+                row
+                for row in retaken
+                if self._due(str(row["delivery_id"])) and self.attempts[str(row["delivery_id"])] == row["attempts"]
+            )
         if "SET attempts = attempts + 1" in query:
             failed: Final = tuple(str(row["delivery_id"]) for row in _CLAIMED_ROWS.validate_json(str(args[0])))
             self.attempts = MappingProxyType(
                 {**self.attempts, **{delivery_id: self.attempts[delivery_id] + 1 for delivery_id in failed}}
             )
             self.backed_off = self.backed_off | frozenset(failed)
-            if args[2] == "parked":
-                self.parked = self.parked | frozenset(failed)
-                self.pending = self.pending - frozenset(failed)
+            used_up: Final = frozenset(
+                delivery_id
+                for delivery_id in failed
+                if self.attempts[delivery_id] >= TypeAdapter(int).validate_python(args[2])
+            )
+            self.parked = self.parked | used_up
+            self.pending = self.pending - used_up
             return tuple({"delivery_id": delivery_id, "attempts": self.attempts[delivery_id]} for delivery_id in failed)
         raise AssertionError(f"Unexpected ledger query: {query}")
 
@@ -663,6 +667,9 @@ class _RetryLedger:
         if "SET state = 'applied'" in query:
             self.pending = self.pending - frozenset(_ids(args[0]))
             return len(_ids(args[0]))
+        if query.lstrip().startswith("WITH deferred"):
+            self.deferred = self.deferred | frozenset(_snapshot_ids(args[0]))
+            return len(_snapshot_ids(args[0]))
         raise AssertionError(f"Unexpected ledger statement: {query}")
 
     def update_key(self, *, where: object, data: object) -> None:
@@ -683,135 +690,38 @@ def _raising_for(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "parks"),
+    "error",
     [
-        (RuntimeError("the apply callback failed for one delivery"), False),
-        (TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"), False),
-        (ValueError("Invalid projected destination"), True),
+        RuntimeError("the apply callback failed for one delivery"),
+        TransactionExpiredError("Transaction already closed: the timeout was 60000 ms"),
+        ConnectionError("database connection lost"),
+        ValueError("Invalid projected destination"),
     ],
-    ids=["callback-runtime-error", "transaction-expired", "rejected-row"],
+    ids=["callback-runtime-error", "transaction-expired", "connection-lost", "rejected-row"],
 )
-async def test_a_failed_batch_of_retries_applies_the_others_and_fails_only_the_delivery_that_raised(
-    error: Exception, parks: bool
+async def test_a_failed_batch_of_retries_is_retried_whole_and_parks_whole_once_its_attempts_are_used_up(
+    error: Exception,
 ) -> None:
     ledger: Final = _RetryLedger("r1", "r2", "r3")
     repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
 
-    result: Final = await repository.apply_pending(
-        _raising_for("r2", error), retry_only=True, max_attempts=2, retry_batch_size=3
+    first: Final = await repository.apply_pending(
+        _raising_for("r2", error), retry_only=True, max_attempts=3, retry_batch_size=3
     )
 
-    assert result.committed == (("r1",), ("r3",))
-    assert (result.applied, result.failed, result.parked) == (2, 1, ("r2",) if parks else ())
-    assert ledger.retaken == ("r1", "r2", "r3"), "a delivery retaken and then failed does not stop the pass"
-    assert ledger.attempts == {"r1": 1, "r2": 2, "r3": 1}
-    assert ledger.pending == (frozenset() if parks else {"r2"})
-
-
-@pytest.mark.asyncio
-async def test_a_batch_of_retries_that_lost_the_database_retries_only_its_first_delivery_alone() -> None:
-    ledger: Final = _RetryLedger("r1", "r2", "r3")
-    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
-
-    result: Final = await repository.apply_pending(
-        _raising_for("r1", ConnectionError("database connection lost")), retry_only=True, retry_batch_size=3
-    )
-
-    assert (result.applied, result.failed, result.deferred, result.parked) == (0, 1, 2, ())
-    assert ledger.attempts == {"r1": 2, "r2": 1, "r3": 1}
+    assert (first.applied, first.failed, first.parked, first.committed) == (0, 3, (), ())
+    assert ledger.retaken == (), "a failed batch is not split or retried a delivery at a time"
+    assert ledger.attempts == {"r1": 2, "r2": 2, "r3": 2}
     assert ledger.pending == {"r1", "r2", "r3"}
 
-
-@pytest.mark.asyncio
-async def test_a_retry_raising_an_os_error_backs_off_alone_while_its_neighbours_apply_over_later_flushes() -> None:
-    ledger: Final = _RetryLedger("r1", "r2", "r3")
-    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
-    apply: Final = _raising_for("r2", OSError("the apply callback hit a broken pipe for one delivery"))
-
-    async def flush() -> tuple[int, int, int]:
-        result: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
-        return result.applied, result.failed, result.deferred
-
-    assert await flush() == (1, 0, 2), "the first delivery is retried alone and the rest wait untouched"
-    assert await flush() == (0, 1, 1), "the delivery that raised backs off once on its own"
-    assert await flush() == (1, 0, 0)
-    assert await flush() == (0, 0, 0)
-    assert ledger.attempts == {"r1": 1, "r2": 2, "r3": 1}
-    assert ledger.pending == {"r2"}
-
-
-@pytest.mark.asyncio
-async def test_retries_applied_before_a_retake_loses_the_connection_stay_committed_for_cache_refresh() -> None:
-    ledger: Final = _RetryLedger("r1", "r2", "r3", lost=frozenset({"r2"}))
-    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
-    batches: Final[asyncio.Queue[tuple[str, ...]]] = asyncio.Queue()
-
-    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> tuple[str, ...]:
-        delivery_ids: Final = tuple(str(delivery.row["request_id"]) for delivery in deliveries)
-        await batches.put(delivery_ids)
-        if len(delivery_ids) > 1:
-            raise RuntimeError("the batch failed")
-        return delivery_ids
-
-    result: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
-
-    assert result.committed == (("r1",), ("r3",)), "deliveries applied around the lost retake still refresh caches"
-    assert (result.applied, result.failed, result.deferred, result.error) == (2, 0, 1, "ConnectionError")
-    assert [batches.get_nowait() for _ in range(3)] == [("r1", "r2", "r3"), ("r1",), ("r3",)]
-    assert batches.empty(), "the delivery whose retake failed never reached the apply callback"
-    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1}
-    assert ledger.pending == {"r2"}
-
-
-@pytest.mark.asyncio
-async def test_retries_left_when_the_one_at_a_time_pass_runs_out_of_time_stay_untouched() -> None:
-    ledger: Final = _RetryLedger("r1", "r2", "r3")
-    ticks: Final = chain((0.0, 0.0), repeat(10.0))
-    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: next(ticks))
-
-    result: Final = await repository.apply_pending(
-        _raising_for("r3", RuntimeError("the apply callback failed for one delivery")),
-        retry_only=True,
-        retry_batch_size=3,
+    ledger.backed_off = frozenset()
+    last: Final = await repository.apply_pending(
+        _raising_for("r2", error), retry_only=True, max_attempts=3, retry_batch_size=3
     )
 
-    assert (result.applied, result.failed, result.deferred, result.error) == (1, 0, 2, "SplitLimitReached")
-    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1}
-    assert ledger.pending == {"r2", "r3"}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("taken", "committed"), [("r1", ()), ("r2", (("r1",),))], ids=["first-taken", "middle-taken"]
-)
-async def test_a_retry_pass_stops_at_a_delivery_another_worker_took_and_a_later_flush_batches_the_rest(
-    taken: str, committed: tuple[tuple[str, ...], ...]
-) -> None:
-    ledger: Final = _RetryLedger("r1", "r2", "r3")
-    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: 0.0)
-    batch_failed: Final = asyncio.Event()
-
-    async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> tuple[str, ...]:
-        delivery_ids: Final = tuple(str(delivery.row["request_id"]) for delivery in deliveries)
-        if len(delivery_ids) > 1 and not batch_failed.is_set():
-            batch_failed.set()
-            ledger.attempts = MappingProxyType({**ledger.attempts, taken: 2})
-            raise RuntimeError(f"the batch failed while another worker retried {taken}")
-        return delivery_ids
-
-    first: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
-
-    assert first.committed == committed
-    assert (first.applied, first.failed, first.error) == (len(committed), 0, "ClaimLost")
-    assert ledger.retaken == (*(ids[0] for ids in committed), taken), "no delivery is retaken after one was taken"
-    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1, taken: 2}
-
-    remaining: Final = tuple(delivery_id for delivery_id in ("r1", "r2", "r3") if (delivery_id,) not in committed)
-    second: Final = await repository.apply_pending(apply, retry_only=True, retry_batch_size=3)
-
-    assert second.committed == (remaining,), "the untouched retries apply together on the next flush"
+    assert (last.applied, last.failed, last.parked) == (0, 3, ("r1", "r2", "r3"))
+    assert ledger.parked == {"r1", "r2", "r3"}, "every delivery of the batch parks, whatever failed it"
     assert ledger.pending == frozenset()
-    assert ledger.attempts == {"r1": 1, "r2": 1, "r3": 1, taken: 2}
 
 
 class _RetryBacklog:
@@ -824,7 +734,7 @@ class _RetryBacklog:
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
         if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
-            if args[1] is not True:
+            if "attempts > 0" not in query:
                 return ()
             return tuple(
                 {
@@ -878,3 +788,240 @@ async def test_a_flush_applies_due_retries_together_up_to_the_configured_batch_s
     assert ledger.acknowledged == (("r1", "r2"), ("r3",)), "retries apply in batches of the configured size"
     assert ledger.pending == ()
     assert ledger.spend == 0.75
+
+
+class _KeySwappedLedger(_Ledger):
+    def update_key(self, *, where: object, data: object) -> None:
+        raise DataError(
+            {
+                "user_facing_error": {
+                    "message": "there is no unique or exclusion constraint matching the ON CONFLICT specification"
+                }
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_delivery_rejected_for_its_conflict_key_rechecks_the_key_after_its_transaction_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", True)
+    monkeypatch.setattr(destructive_migration_runner, "_finished", False)
+    monkeypatch.setattr(destructive_migration_runner, "_pending", ())
+    database: Final = _database_over(_KeySwappedLedger(pending=True, unavailable=False))
+    open_transactions: Final[list[bool]] = []
+    reads_inside_a_transaction: Final[list[bool]] = []
+
+    async def enter() -> object:
+        open_transactions.append(True)
+        return transaction
+
+    async def leave(*_: object) -> bool:
+        _ = open_transactions.pop()
+        return False
+
+    async def read(_statement: str, *_args: object) -> tuple[Mapping[str, object], ...]:
+        reads_inside_a_transaction.append(bool(open_transactions))
+        return ()
+
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    database.tx.return_value.__aenter__ = AsyncMock(side_effect=enter)
+    database.tx.return_value.__aexit__ = AsyncMock(side_effect=leave)
+    database.db = SimpleNamespace(query_raw=read)
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0), database, ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+
+    assert reads_inside_a_transaction
+    assert not any(reads_inside_a_transaction)
+    assert destructive_migration_runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("lock_holder", "applied"), [("this-pod", True), ("another-pod", False)])
+async def test_a_flush_applies_deliveries_only_on_the_pod_that_takes_the_drain_lock_and_releases_it_when_it_ends(
+    lock_holder: str, applied: bool
+) -> None:
+    ledger: Final = _Ledger(pending=True, unavailable=False)
+    writer: Final = DBSpendUpdateWriter(accounting_clock=lambda: 0.0)
+    writer.pod_lock_manager.pod_id = "this-pod"
+    database: Final = _database_over(ledger, lock_holder)
+
+    await flush_accounting_deliveries(writer, database, ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    taken: Final = [call.args[1:] for call in transaction.query_raw.call_args_list if "LiteLLM_CronJob" in call.args[0]]
+    released: Final = [
+        call.args[1:] for call in transaction.execute_raw.call_args_list if "LiteLLM_CronJob" in call.args[0]
+    ]
+    assert (ledger.pending, ledger.spend) == ((False, 0.25) if applied else (True, 0.0))
+    assert taken == [("this-pod", 60.0)], "the lock is taken once a flush for 60 seconds and never extended"
+    assert released == ([("this-pod", "2026-01-01 00:00:00")] if applied else []), "only the lock this flush took"
+
+
+@pytest.mark.asyncio
+async def test_a_flush_that_fails_partway_still_releases_the_drain_lock() -> None:
+    ledger: Final = _Ledger(pending=True, unavailable=False)
+    database: Final = _database_over(ledger)
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    answer: Final = transaction.query_raw.side_effect
+
+    async def fail_after_the_first_batch(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if ledger.spend and "LiteLLM_CronJob" not in statement:
+            raise ConnectionError("the database went away")
+        return await answer(statement, *args)
+
+    transaction.query_raw.side_effect = fail_after_the_first_batch
+
+    with pytest.raises(ConnectionError):
+        await flush_accounting_deliveries(
+            DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+            database,
+            ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        )
+
+    assert [call.args[0] for call in transaction.execute_raw.call_args_list if "LiteLLM_CronJob" in call.args[0]]
+
+
+@pytest.mark.asyncio
+async def test_the_longest_a_ledger_transaction_may_run_is_a_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "20")
+    database: Final = _database_over(_Ledger(pending=True, unavailable=False))
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0), database, ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+
+    assert {call.kwargs["timeout"].total_seconds() for call in database.tx.call_args_list} == {20.0}
+
+
+class _BusyBacklog(_RetryBacklog):
+    """Due retries behind new deliveries that never run out, where every claim of new deliveries takes a set time."""
+
+    def __init__(self, seconds_per_claim: float, *delivery_ids: str) -> None:
+        super().__init__(*delivery_ids)
+        self.seconds_per_claim = seconds_per_claim
+        self.now = 0.0
+        self.fresh_claims = 0
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT delivery_id, attempts, accounting_payload") and "attempts > 0" not in query:
+            self.now += self.seconds_per_claim
+            self.fresh_claims += 1
+            return tuple(
+                {
+                    "delivery_id": f"fresh-{self.fresh_claims}-{row}",
+                    "attempts": 0,
+                    "accounting_payload": json.dumps(
+                        {
+                            "request_id": f"fresh-{self.fresh_claims}-{row}",
+                            "spend": 0.25,
+                            "metadata": {"accounting_entities": {"api_key": "creator"}},
+                        }
+                    ),
+                }
+                for row in range(TypeAdapter(int).validate_python(args[0]))
+            )
+        return await super().query(query, *args)
+
+
+class _HungBacklog(_RetryBacklog):
+    """New deliveries whose claim never returns, and a record of every statement that reached the database."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.executed: tuple[str, ...] = ()
+        self.cancelled = False
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT delivery_id, attempts, accounting_payload"):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+        return await super().query(query, *args)
+
+    async def execute(self, query: str, *args: object) -> int:
+        self.executed = (*self.executed, query)
+        return await super().execute(query, *args)
+
+
+@pytest.mark.asyncio
+async def test_a_flush_that_hangs_is_cancelled_a_margin_before_its_drain_lock_expires_and_gives_the_lock_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.accounting.worker._HARD_STOP_MARGIN_SECONDS", 59.8)
+    ledger: Final = _HungBacklog()
+
+    await asyncio.wait_for(
+        flush_accounting_deliveries(
+            DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+            _database_over(ledger),
+            ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        ),
+        timeout=4,
+    )
+
+    assert ledger.cancelled, "the hung batch was cancelled 59.8 seconds before the 60 second lock ends"
+    assert any('"LiteLLM_CronJob"' in statement for statement in ledger.executed), "the drain lock is given back"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seconds_per_claim", "fresh_claims", "retried", "left"),
+    [(9.0, 3, (("r1", "r2"), ("r3",)), ()), (16.0, 2, (("r1", "r2"),), ("r3",))],
+    ids=["new-deliveries-stop-at-27-seconds", "new-deliveries-run-past-the-limit"],
+)
+async def test_a_flush_that_new_deliveries_fill_keeps_its_last_seconds_for_retries_and_always_runs_one_batch_of_them(
+    monkeypatch: pytest.MonkeyPatch,
+    seconds_per_claim: float,
+    fresh_claims: int,
+    retried: tuple[tuple[str, ...], ...],
+    left: tuple[str, ...],
+) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "2")
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_DRAIN_TIMEOUT_SECONDS", "30")
+    ledger: Final = _BusyBacklog(seconds_per_claim, "r1", "r2", "r3")
+    monkeypatch.setattr("litellm.accounting.worker.time", SimpleNamespace(monotonic=lambda: ledger.now))
+
+    await asyncio.wait_for(
+        flush_accounting_deliveries(
+            DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+            _database_over(ledger),
+            ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        ),
+        timeout=10,
+    )
+
+    assert ledger.fresh_claims == fresh_claims, "new deliveries stop being claimed 5 seconds before the 30 second limit"
+    assert ledger.acknowledged[fresh_claims:] == retried, "one batch of retries runs even past the limit, and no more"
+    assert len(ledger.acknowledged) == fresh_claims + len(retried), "every claimed batch was applied, none cancelled"
+    assert ledger.pending == left
+
+
+@pytest.mark.asyncio
+async def test_a_batch_still_running_at_the_drain_time_limit_finishes_and_is_charged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_DRAIN_TIMEOUT_SECONDS", "0.05")
+    ledger: Final = _Ledger(pending=True, unavailable=False)
+    database: Final = _database_over(ledger)
+    transaction: Final = database.tx.return_value.__aenter__.return_value
+    answer: Final = transaction.query_raw.side_effect
+
+    async def claim_slowly(statement: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if "LiteLLM_SpendLogDelivery" in statement and "FOR UPDATE" in statement:
+            await asyncio.sleep(0.2)
+        return await answer(statement, *args)
+
+    transaction.query_raw.side_effect = claim_slowly
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        database,
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert (ledger.pending, ledger.spend) == (False, 0.25), "the batch that outran the limit was not rolled back"
