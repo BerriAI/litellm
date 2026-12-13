@@ -182,6 +182,46 @@ async def test_new_user_applies_generated_alias_to_the_created_key(mocker: Mocke
 
 
 @pytest.mark.asyncio
+async def test_new_user_without_auto_created_key_skips_key_alias_uniqueness_check(
+    mocker: MockerFixture,
+) -> None:
+    user_table: Final = SimpleNamespace(
+        find_first=AsyncMock(return_value=None),
+        count=AsyncMock(return_value=0),
+        create=AsyncMock(return_value=LiteLLM_UserTable(user_id="user-without-key")),
+    )
+    mocker.patch("prisma.Prisma", return_value=SimpleNamespace(litellm_usertable=user_table))
+    database: Final = PrismaClient(
+        database_url="postgresql://unused:unused@localhost/unused",
+        proxy_logging_obj=proxy_server.proxy_logging_obj,
+    )
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", database)
+    mocker.patch.object(litellm, "key_alias_generation", {})
+
+    alias_lookup: Final = AsyncMock(
+        return_value=LiteLLM_VerificationToken(token="existing-token", key_alias="shared-alias")
+    )
+    mocker.patch(
+        "litellm.proxy.management_endpoints.key_management_endpoints._prisma_table",
+        return_value=SimpleNamespace(find_first=alias_lookup),
+    )
+
+    response: Final = await new_user(
+        data=NewUserRequest(
+            user_id="user-without-key",
+            auto_create_key=False,
+            key_alias="shared-alias",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+        ),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert response.user_id == "user-without-key"
+    user_table.create.assert_awaited_once()
+    alias_lookup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_new_user_rejects_a_malformed_default_key_allowlist_before_writing(mocker: MockerFixture) -> None:
     table: Final = SimpleNamespace(find_first=AsyncMock(return_value=None), count=AsyncMock(return_value=0))
     database: Final = SimpleNamespace(db=SimpleNamespace(litellm_usertable=table), insert_data=AsyncMock())

@@ -9606,6 +9606,13 @@ async def _generate_key_with_alias_retry(
     request_type: Literal["key", "user"] = "key",
 ) -> dict[str, object]:
     """Retry generated aliases when the database unique index wins a concurrent race."""
+    if request_type == "user" and data_json.get("table_name") == "user":
+        return await generate_key_helper_fn(
+            request_type=request_type,
+            **data_json,
+            **generate_key_kwargs,
+        )
+
     requested_key_alias = data_json.get("key_alias")
     key_alias_generated = _key_alias_generation_enabled() and isinstance(requested_key_alias, str)
     max_attempts = _KEY_ALIAS_GENERATION_MAX_ATTEMPTS if key_alias_generated else 1
