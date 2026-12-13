@@ -2025,7 +2025,7 @@ def test_unmask_graceful_degradation():
         ("Signed by <PERSON_1", "Signed by Ion Popescu"),
         ("PERSON_2 and <PERSON_1", "Maria Ionescu and Ion Popescu"),
         ("Signed by PERSON_2", "Signed by Maria Ionescu"),
-        ("A stream chunk can end at PERSON_1",) * 2,
+        ("A finished reply can end at PERSON_1", "A finished reply can end at Ion Popescu"),
         ("<PERSON_3> wrote to PERSON_2.", "PERSON_2 Fan Club wrote to Maria Ionescu."),
     ],
 )
@@ -2041,6 +2041,24 @@ def test_unmask_tokens_without_angle_brackets(text: str, expected: str):
         "<PERSON_3>": "PERSON_2 Fan Club",
     }
     assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, pii_tokens) == expected
+
+
+@pytest.mark.parametrize(
+    ("delta", "expected"),
+    [
+        ("Signed by PERSON_1", "Signed by PERSON_1"),
+        ("Signed by PERSON_2", "Signed by Maria Ionescu"),
+        ("PERSON_1 signed", "Ion Popescu signed"),
+    ],
+)
+def test_unmask_keeps_a_bare_token_a_later_stream_delta_could_extend(delta: str, expected: str):
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import (
+        OPTIONAL_PresidioPIIMasking,
+    )
+
+    pii_tokens = {"<PERSON_1>": "Ion Popescu", "<PERSON_2>": "Maria Ionescu", "<PERSON_10>": "Ana Pop"}
+    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(delta, pii_tokens, more_text_may_follow=True) == expected
+
 
 
 # ---------------------------------------------------------------------------

@@ -5094,7 +5094,7 @@ class TestNativeWebSocketGuardrails:
             def get_presidio_settings_from_request_data(self, request_data):
                 return None
 
-            def _unmask_pii_text(self, text, pii_tokens):
+            def _unmask_pii_text(self, text, pii_tokens, *, more_text_may_follow=False):
                 return text
 
         event = '{"type":"response.completed","response":null}'
@@ -5127,7 +5127,7 @@ class TestNativeWebSocketGuardrails:
             def get_presidio_settings_from_request_data(self, request_data):
                 return None
 
-            def _unmask_pii_text(self, text, pii_tokens):
+            def _unmask_pii_text(self, text, pii_tokens, *, more_text_may_follow=False):
                 return text
 
             async def check_pii(
@@ -5202,7 +5202,7 @@ class TestNativeWebSocketGuardrails:
             def get_presidio_settings_from_request_data(self, request_data):
                 return None
 
-            def _unmask_pii_text(self, text, pii_tokens):
+            def _unmask_pii_text(self, text, pii_tokens, *, more_text_may_follow=False):
                 return text
 
             async def check_pii(
@@ -5316,7 +5316,7 @@ class _FakeWSGuardrail:
             metadata.setdefault("pii_tokens", {}).update(tokens)
         return masked
 
-    def _unmask_pii_text(self, text, pii_tokens):
+    def _unmask_pii_text(self, text, pii_tokens, *, more_text_may_follow=False):
         for token, original in pii_tokens.items():
             text = text.replace(token, original)
         return text

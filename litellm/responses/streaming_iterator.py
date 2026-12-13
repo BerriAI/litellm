@@ -2851,7 +2851,7 @@ def _unmask_responses_event(response_str: str, pii_tokens: Mapping[str, str], un
     if event_type in _PII_DELTA_EVENT_TYPES:
         delta: Final = evt_obj.get("delta")
         if isinstance(delta, str):
-            unmasked = callable_of(unmask_pii_text)(delta, pii_tokens)
+            unmasked = callable_of(unmask_pii_text)(delta, pii_tokens, more_text_may_follow=True)
             if unmasked != delta:
                 evt_obj["delta"] = unmasked
                 return json.dumps(evt_obj)

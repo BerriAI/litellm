@@ -1632,14 +1632,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         return response
 
     @staticmethod
-    def _unmask_pii_text(text: str, pii_tokens: dict[str, str]) -> str:
+    def _unmask_pii_text(text: str, pii_tokens: dict[str, str], *, more_text_may_follow: bool = False) -> str:
         """
         Replace PII tokens in *text* with their original values, also when the
         model echoed a token without its angle brackets (``PERSON_1``).
 
-        A bare token is only restored as a whole word, and not at the very end
-        of *text* while a longer token (``PERSON_10``) could still be arriving
-        in the next stream chunk.
+        A bare token is only restored as a whole word. With
+        *more_text_may_follow* (a stream delta), a bare token at the very end
+        of *text* is left alone while a longer token (``PERSON_10``) could
+        still be arriving in the next delta.
 
         Includes a fallback for tokens that were truncated by ``max_tokens``:
         if the *end* of ``text`` matches the *beginning* of a token and the
@@ -1685,7 +1686,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             if found in pii_tokens:
                 return pii_tokens[found]
             may_continue: Final = (
-                truncated is None
+                more_text_may_follow
+                and truncated is None
                 and match.end() == len(head)
                 and any(other != found and other.startswith(found) for other in bare_tokens)
             )
@@ -2034,7 +2036,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         and delta.get("type") == "text_delta"
                         and isinstance(delta.get("text"), str)
                     ):
-                        unmasked = OPTIONAL_PresidioPIIMasking._unmask_pii_text(delta["text"], pii_tokens)
+                        unmasked = OPTIONAL_PresidioPIIMasking._unmask_pii_text(
+                            delta["text"], pii_tokens, more_text_may_follow=True
+                        )
                         if unmasked != delta["text"]:
                             event["delta"]["text"] = unmasked
                             line = "data: " + json.dumps(event, ensure_ascii=False)
