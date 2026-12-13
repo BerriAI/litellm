@@ -1474,90 +1474,95 @@ async fn dense(#[future(awt)] database: Database) -> Dense {
     Dense { database, rows }
 }
 
+const DENSE_SORTS: [&str; 7] = [
+    "startTime",
+    "spend",
+    "total_tokens",
+    "endTime",
+    "request_duration_ms",
+    "model",
+    "ttft_ms",
+];
+
 #[rstest]
 #[tokio::test]
-async fn spend_log_page_deep_in_large_parts_follows_the_sort(
-    #[future(awt)] dense: Dense,
-    #[values(
-        "startTime",
-        "spend",
-        "total_tokens",
-        "endTime",
-        "request_duration_ms",
-        "model",
-        "ttft_ms"
-    )]
-    sort_by: &str,
-    #[values(true, false)] descending: bool,
-    #[values(0, 4_950, 9_950)] offset: u64,
-) {
-    let page = SpendLogPage {
-        filter: dense.window(sort_by),
-        limit: 50,
-        offset,
-    };
+async fn spend_log_page_deep_in_large_parts_follows_the_sort(#[future(awt)] dense: Dense) {
     let (client, config) = (&dense.database.client, &dense.database.config);
-    let body = if descending {
-        read::<SpendLogsNewestFirst>(client, config, &page).await
-    } else {
-        read::<SpendLogsOldestFirst>(client, config, &page).await
+    let mut wrong = Vec::new();
+    for sort_by in DENSE_SORTS {
+        for descending in [true, false] {
+            for offset in [0, 4_950, 9_950] {
+                let page = SpendLogPage {
+                    filter: dense.window(sort_by),
+                    limit: 50,
+                    offset,
+                };
+                let body = if descending {
+                    read::<SpendLogsNewestFirst>(client, config, &page).await
+                } else {
+                    read::<SpendLogsOldestFirst>(client, config, &page).await
+                }
+                .unwrap();
+                let expected = dense.expected(descending, offset, 50, |left, right, descending| {
+                    let (left_key, right_key) = (left.sort_key(sort_by), right.sort_key(sort_by));
+                    left_key
+                        .0
+                        .cmp(&right_key.0)
+                        .then(directed(
+                            (left_key.1, left_key.2, left.start).cmp(&(
+                                right_key.1,
+                                right_key.2,
+                                right.start,
+                            )),
+                            descending,
+                        ))
+                        .then(left.id.cmp(&right.id))
+                });
+                if request_ids(&body) != expected {
+                    wrong.push((sort_by, descending, offset));
+                }
+            }
+        }
     }
-    .unwrap();
-    let expected = dense.expected(descending, offset, 50, |left, right, descending| {
-        let (left_key, right_key) = (left.sort_key(sort_by), right.sort_key(sort_by));
-        left_key
-            .0
-            .cmp(&right_key.0)
-            .then(directed(
-                (left_key.1, left_key.2, left.start).cmp(&(right_key.1, right_key.2, right.start)),
-                descending,
-            ))
-            .then(left.id.cmp(&right.id))
-    });
-    assert_eq!(request_ids(&body), expected);
+    assert!(wrong.is_empty(), "wrong pages: {wrong:?}");
     dense.database.close().await;
 }
 
 #[rstest]
 #[tokio::test]
-async fn session_page_deep_in_large_parts_follows_the_sort(
-    #[future(awt)] dense: Dense,
-    #[values(
-        "startTime",
-        "spend",
-        "total_tokens",
-        "endTime",
-        "request_duration_ms",
-        "model",
-        "ttft_ms"
-    )]
-    sort_by: &str,
-    #[values(true, false)] descending: bool,
-) {
-    let offset = 4_950;
-    let page = SpendLogSessionPage {
-        sessions: SessionFilter {
-            filter: dense.window(sort_by),
-            ..SessionFilter::default()
-        },
-        limit: 50,
-        offset,
-        ..SpendLogSessionPage::default()
-    };
+async fn session_page_deep_in_large_parts_follows_the_sort(#[future(awt)] dense: Dense) {
     let (client, config) = (&dense.database.client, &dense.database.config);
-    let body = if descending {
-        read::<SpendLogSessionsNewestFirst>(client, config, &page).await
-    } else {
-        read::<SpendLogSessionsOldestFirst>(client, config, &page).await
+    let offset = 4_950;
+    let mut wrong = Vec::new();
+    for sort_by in DENSE_SORTS {
+        for descending in [true, false] {
+            let page = SpendLogSessionPage {
+                sessions: SessionFilter {
+                    filter: dense.window(sort_by),
+                    ..SessionFilter::default()
+                },
+                limit: 50,
+                offset,
+                ..SpendLogSessionPage::default()
+            };
+            let body = if descending {
+                read::<SpendLogSessionsNewestFirst>(client, config, &page).await
+            } else {
+                read::<SpendLogSessionsOldestFirst>(client, config, &page).await
+            }
+            .unwrap();
+            let expected = dense.expected(descending, offset, 50, |left, right, descending| {
+                let (left_key, right_key) = (left.sort_key(sort_by), right.sort_key(sort_by));
+                left_key.0.cmp(&right_key.0).then(directed(
+                    (left_key.1, left_key.2, &left.id).cmp(&(right_key.1, right_key.2, &right.id)),
+                    descending,
+                ))
+            });
+            if request_ids(&body) != expected {
+                wrong.push((sort_by, descending));
+            }
+        }
     }
-    .unwrap();
-    let expected = dense.expected(descending, offset, 50, |left, right, descending| {
-        let (left_key, right_key) = (left.sort_key(sort_by), right.sort_key(sort_by));
-        left_key.0.cmp(&right_key.0).then(directed(
-            (left_key.1, left_key.2, &left.id).cmp(&(right_key.1, right_key.2, &right.id)),
-            descending,
-        ))
-    });
-    assert_eq!(request_ids(&body), expected);
+    assert!(wrong.is_empty(), "wrong pages: {wrong:?}");
     dense.database.close().await;
 }
