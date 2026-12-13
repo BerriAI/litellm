@@ -413,6 +413,7 @@ def calculate_img_tokens(
 
 _IMAGE_HEADER_BASE64_CHARS: Final = 65_536
 _MAX_IMAGE_PATCHES: Final = 30_000
+_MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
 _ANTHROPIC_IMAGE_LIMITS: Final = MappingProxyType(
     {"claude-standard": (ANTHROPIC_IMAGE_MAX_LONG_EDGE_PX, 1568), "claude-high": (2576, 4784)}
 )
@@ -440,6 +441,13 @@ _PATCH_IMAGE_MULTIPLIERS: Final = MappingProxyType(
         "gpt-5.4-nano": 1.2,
         "gpt-5.2": 1.2,
         "gpt-4.1-mini": 1.62,
+    }
+)
+_GRID_IMAGE_TOKEN_COSTS: Final = MappingProxyType(
+    {
+        "jina-clip-v2": (512, 4000),
+        "jina-embeddings-v5-omni-small": (32, 1),
+        "jina-embeddings-v5-omni-nano": (32, 1),
     }
 )
 
@@ -499,7 +507,7 @@ def _image_policy_model_name(model: str) -> str | None:
     provider, separator, provider_model = model.partition("/")
     if not separator:
         return model
-    if provider == "openai":
+    if provider in ("openai", "jina_ai"):
         return provider_model
     if provider == "openrouter":
         return provider_model.removeprefix("openai/") if provider_model.startswith("openai/") else None
@@ -568,16 +576,24 @@ def _image_model_family(model: str) -> str | None:
         return _anthropic_image_family(model)
     family: Final = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", provider_model)
     canonical: Final = litellm.azure_llms.get(f"azure/{family}", family) if model.startswith("azure/") else family
-    return (
-        canonical
-        if canonical in _TILE_IMAGE_TOKEN_COSTS or canonical in _PATCH_IMAGE_MULTIPLIERS
-        else _anthropic_image_family(model)
-    )
+    known_families: Final = (_TILE_IMAGE_TOKEN_COSTS, _PATCH_IMAGE_MULTIPLIERS, _GRID_IMAGE_TOKEN_COSTS)
+    return canonical if any(canonical in families for families in known_families) else _anthropic_image_family(model)
 
 
-def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str) -> int:
+def _grid_image_tokens(grid: tuple[int, int], dimensions: tuple[int, int] | None, data: str) -> int:
+    if dimensions is None:
+        return len(data) // _MEDIA_FILE_CHARS_PER_TOKEN
+    cell_edge, cell_tokens = grid
+    width, height = dimensions
+    return math.ceil(width / cell_edge) * math.ceil(height / cell_edge) * cell_tokens
+
+
+def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str, data: str) -> int:
     if family is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
+    grid: Final = _GRID_IMAGE_TOKEN_COSTS.get(family)
+    if grid is not None:
+        return _grid_image_tokens(grid, dimensions, data)
     anthropic_limits: Final = _ANTHROPIC_IMAGE_LIMITS.get(family)
     if anthropic_limits is not None:
         return _anthropic_image_tokens(dimensions, anthropic_limits)
@@ -621,16 +637,21 @@ def estimate_image_tokens(
     if all(family is None for family in families):
         return DEFAULT_IMAGE_TOKEN_COUNT
     dimensions: Final = _inline_image_dimensions(data)
-    return max(_image_policy_tokens(family, dimensions, detail) for family in families)
+    return max(_image_policy_tokens(family, dimensions, detail, data) for family in families)
 
 
-_MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
 _EmbeddingInputT = TypeVar("_EmbeddingInputT")
+_BEDROCK_ASYNC_INVOKE_ROUTE: Final = "bedrock/async_invoke/"
 
 
 def _max_input_tokens(model: str) -> int | None:
+    catalog_model: Final = (
+        f"bedrock/{model.removeprefix(_BEDROCK_ASYNC_INVOKE_ROUTE)}"
+        if model.startswith(_BEDROCK_ASYNC_INVOKE_ROUTE)
+        else model
+    )
     try:
-        limit: Final = litellm.get_model_info(model).get("max_input_tokens")
+        limit: Final = litellm.get_model_info(catalog_model).get("max_input_tokens")
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
         return None
     return limit if isinstance(limit, int) and limit > 0 else None

@@ -3,6 +3,7 @@ Unit Tests for the max parallel request limiter v3 for the proxy
 """
 
 import asyncio
+import base64
 import logging
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -1599,6 +1600,35 @@ async def test_embedding_media_no_deployment_prices_refunds_its_tpm_reservation_
     )
 
     assert counted == 0
+
+
+def _png_data_uri(width: int, height: int) -> str:
+    header: Final = (
+        b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + width.to_bytes(4, "big") + height.to_bytes(4, "big")
+    )
+    return "data:image/png;base64," + base64.b64encode(header + b"\x08\x06\x00\x00\x00").decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["jina_ai/jina-clip-v2", "jina_ai/jina-embeddings-v5-omni-nano"])
+async def test_an_image_a_jina_model_bills_by_its_pixels_is_refused_past_the_key_tpm_limit(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.delenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", raising=False)
+    cache: Final = DualCache()
+    handler: Final = NativeLimiter(
+        internal_usage_cache=InternalUsageCache(cache), media_model_resolver=lambda _model, _team_id: (model,)
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-jina-image"), tpm_limit=1_000),
+            cache=cache,
+            data={"model": "jina-image", "input": [_png_data_uri(2048, 1536)]},
+            call_type="aembedding",
+        )
+
+    assert exc_info.value.status_code == 429
 
 
 @pytest.mark.asyncio
