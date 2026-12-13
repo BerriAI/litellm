@@ -137,7 +137,7 @@ async def test_background_alert_failure_preserves_denial_and_releases_task(
     assert pending and not any(task.done() for task in pending)
     release.set()
     await asyncio.gather(*pending, return_exceptions=True)
-    assert "Budget refusal alert delivery failed (RuntimeError)" in caplog.text
+    assert "Budget alert dispatch failed (RuntimeError)" in caplog.text
     assert not _tasks()
 
 

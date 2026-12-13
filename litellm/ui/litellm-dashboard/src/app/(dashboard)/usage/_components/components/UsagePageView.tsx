@@ -17,7 +17,7 @@ import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/s
 import { ErrorState } from "@/components/shared/ErrorState";
 import { PageContent } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
-import { WrappedBanner, WrappedButton } from "@/components/Wrapped/Wrapped";
+import { WrappedBanner } from "@/components/Wrapped/Wrapped";
 import { ProviderLogo } from "@/components/molecules/models/ProviderLogo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -26,6 +26,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
@@ -154,6 +156,8 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   const { data: agentsResponse } = useAgents();
   const { data: currentUser } = useCurrentUser();
   const isAdmin = hasProxyWideSpendView(userRole);
+  const controlPlane = useControlPlane();
+  const canViewErrors = isAdmin && !controlPlane;
   const canViewTagUsage = isAdmin || internalUserRoles.includes(userRole || "");
   const isOrgAdmin = useIsOrgAdmin();
   const canViewAgentUsage = hasCapability(userRole, "viewAgentUsage");
@@ -168,7 +172,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
   const [isCloudZeroModalOpen, setIsCloudZeroModalOpen] = useState(false);
   const [isGlobalExportModalOpen, setIsGlobalExportModalOpen] = useState(false);
   const selectedUsageView = usageViewFromParams(urlParams);
-  const selectedTab = usageTabFromParams(urlParams, isAdmin);
+  const selectedTab = usageTabFromParams(urlParams, isAdmin, canViewErrors);
   const usageView = allowedViews.includes(selectedUsageView) ? selectedUsageView : DEFAULT_USAGE_VIEW;
 
   const selectedClient = CLIENT_USAGE_VIEWS.includes(usageView) ? urlParams.client : null;
@@ -280,7 +284,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     errorMessage: aggregatedError,
     reload: reloadAggregated,
   } = useAggregatedDailyActivity({
-    fetch: () => ENTITY_API.user.aggregated(dailyActivityRequest as DailyActivityRequest),
+    fetch: (signal) => ENTITY_API.user.aggregated({ ...(dailyActivityRequest as DailyActivityRequest), signal }),
     enabled: dailyActivityRequest !== null && !reconciliationSelected,
     deps: [accessToken, startTime, endTime, effectiveUserId],
   });
@@ -295,7 +299,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     [accessToken, startTime, endTime],
   );
   const { data: tagDailyRaw, loading: tagDailyLoading } = useAggregatedDailyActivity({
-    fetch: () => ENTITY_API.tag.aggregated(tagDailyRequest as DailyActivityRequest),
+    fetch: (signal) => ENTITY_API.tag.aggregated({ ...(tagDailyRequest as DailyActivityRequest), signal }),
     enabled: tagDailyRequest !== null && needsAgentSummary,
     deps: [accessToken, startTime, endTime, needsAgentSummary],
   });
@@ -318,10 +322,10 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
 
   // Gateway request counts (SGR). Admin-only: the source table is
   // deployment-wide, so a non-admin must not see it.
-  const gatewayRequest = useMemo(
-    () => (accessToken && startTime && endTime ? { accessToken, startTime, endTime } : null),
-    [accessToken, startTime, endTime],
-  );
+  const gatewayRequest = useMemo(() => {
+    if (controlPlane) return null;
+    return accessToken && startTime && endTime ? { accessToken, startTime, endTime } : null;
+  }, [controlPlane, accessToken, startTime, endTime]);
   const gatewayFetchIdRef = useRef(0);
   useEffect(() => {
     if (!isAdmin || !gatewayRequest) return;
@@ -467,12 +471,12 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
     [dailyActivityRequest],
   );
   const fetchKeyDetail = useCallback(
-    (apiKey: string) =>
-      dailyActivityRequest === null
-        ? Promise.resolve(undefined)
-        : ENTITY_API.user
-            .aggregated({ ...dailyActivityRequest, apiKey, apiKeyLimit: 1 })
-            .then((response) => keyDetailFromResponse(response, apiKey, teams)),
+    async (apiKey: string, signal: AbortSignal) => {
+      if (dailyActivityRequest === null) return undefined;
+      const detailRequest = { ...dailyActivityRequest, apiKey, apiKeyLimit: 1, signal };
+      const response = await ENTITY_API.user.aggregated(detailRequest);
+      return keyDetailFromResponse(response, apiKey, teams);
+    },
     [dailyActivityRequest, teams],
   );
 
@@ -485,7 +489,6 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
         </PageHeaderTitle>
         <PageHeaderDescription>{t("usage.viewSelect.description")}</PageHeaderDescription>
         <PageHeaderControls>
-          <WrappedButton />
           <UsageViewSelect
             title={null}
             value={usageView}
@@ -579,9 +582,13 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                         {t("usage.pageView.tabs.endpointActivity")}
                       </TabsTrigger>
                       {isAdmin && (
-                        <TabsTrigger value="errors" className="flex-none px-3">
-                          {t("usage.pageView.tabs.errors")}
-                        </TabsTrigger>
+                        <ControlPlaneActionTooltip
+                          reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}
+                        >
+                          <TabsTrigger value="errors" className="flex-none px-3" disabled={!canViewErrors}>
+                            {t("usage.pageView.tabs.errors")}
+                          </TabsTrigger>
+                        </ControlPlaneActionTooltip>
                       )}
                       {isAdmin && (
                         <TabsTrigger value="reconciliation" className="flex-none px-3">
@@ -781,6 +788,12 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                       loading={loading}
                       thresholdPct={cacheAlertThreshold}
                       onThresholdChange={setCacheAlertThreshold}
+                      dimension={modelViewType === "groups" ? "model_groups" : "models"}
+                      claudeSettingsAccessToken={
+                        isProxyAdminRole(userRole || "") && hasCapability(userRole, "viewProxyWideCostData")
+                          ? accessToken
+                          : null
+                      }
                     />
                   </TabsContent>
                   <TabsContent value="keys" keepMounted>
@@ -802,7 +815,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations, teamsLoadin
                   <TabsContent value="endpoints" keepMounted>
                     <EndpointUsage userSpendData={userSpendData} />
                   </TabsContent>
-                  {isAdmin && (
+                  {canViewErrors && (
                     <TabsContent value="errors">
                       <ErrorsTab
                         activity={requestErrorActivity}

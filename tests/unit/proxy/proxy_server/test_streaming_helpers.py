@@ -34,8 +34,9 @@ from pydantic import BaseModel, model_serializer
 
 import litellm
 import litellm.proxy.proxy_server as ps
-from litellm.constants import RETURN_RAW_MODEL_NAME_METADATA_KEY
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RETURN_RAW_MODEL_NAME_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import create_response
 from litellm.proxy.common_utils.responses_stream_errors import ResponsesStreamErrorState
@@ -69,6 +70,7 @@ from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     Delta,
     Function,
+    ModelResponse,
     ModelResponseStream,
     StreamingChoices,
     TextChoices,
@@ -712,6 +714,20 @@ def test_restamp_streaming_chunk_model_respects_raw_model_name_toggle(return_raw
     assert logged is (not return_raw_model_name)
 
 
+@pytest.mark.parametrize("global_opt_out", [False, True])
+def test_restamp_streaming_chunk_model_respects_global_raw_model_name(global_opt_out: bool) -> None:
+    chunk: Final = _simple_chunk(model="provider-model")
+    new_chunk, logged = _restamp_streaming_chunk_model(
+        chunk=chunk,
+        requested_model_from_client="public-alias",
+        request_data={},
+        model_mismatch_logged=False,
+        response_model_settings={"return_raw_model_name": global_opt_out},
+    )
+    assert new_chunk.model == ("provider-model" if global_opt_out else "public-alias")
+    assert logged is (not global_opt_out)
+
+
 def test_restamp_streaming_chunk_model_overrides_model_on_dict():
     chunk = {"model": "internal", "choices": []}
     new_chunk, logged = _restamp_streaming_chunk_model(
@@ -895,6 +911,39 @@ def test_restamp_streaming_chunk_model_records_the_client_model_on_the_logging_o
         model_mismatch_logged=False,
     )
     assert logging_obj.client_facing_stream_model == "gpt-4"
+
+
+@pytest.mark.parametrize(
+    "upstream_model, served_model",
+    [("databricks/meta-llama-served", "meta-llama-served"), ("databricks/", "databricks/")],
+)
+def test_global_raw_stream_logs_the_model_the_client_received(upstream_model: str, served_model: str) -> None:
+    import time
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = Logging(
+        model=upstream_model,
+        messages=[],
+        stream=True,
+        call_type="acompletion",
+        start_time=time.time(),
+        litellm_call_id="test-id",
+        function_id="test-id",
+    )
+    chunk: Final = _simple_chunk(model=upstream_model)
+    set_hidden_param(chunk, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "databricks/")
+
+    sent_chunk, _ = _restamp_streaming_chunk_model(
+        chunk=chunk,
+        requested_model_from_client="public-alias",
+        request_data={"litellm_logging_obj": logging_obj},
+        model_mismatch_logged=False,
+        response_model_settings={"return_raw_model_name": True},
+    )
+    logged_response: Final = logging_obj._with_client_facing_stream_model(ModelResponse(model=upstream_model))
+
+    assert (sent_chunk.model, logged_response.model) == (served_model, served_model)
 
 
 def test_format_fallback_metadata_sse_event():
@@ -1711,6 +1760,68 @@ async def test_async_data_generator_emits_fallback_error_metadata_event(monkeypa
     assert metadata_payload["object"] == "chat.completion.chunk"
     assert metadata_payload["model"] == "fallback-model"
     assert isinstance(metadata_payload["created"], int)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("return_raw_model_name", [False, True])
+async def test_responses_stream_keeps_the_upstream_model_on_every_event_when_the_global_opt_out_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    return_raw_model_name: bool,
+) -> None:
+    _patch_logging_flags(monkeypatch)
+    monkeypatch.setitem(ps.general_settings, "expose_fallback_errors_to_caller", True)
+    monkeypatch.setitem(ps.general_settings, "return_raw_model_name", return_raw_model_name)
+    fallback_errors: Final = [
+        {"message": "litellm.RateLimitError: upstream limited request", "type": "RateLimitError", "code": "429"}
+    ]
+    response: Final = ResponsesAPIResponse(
+        id="resp_fallback", created_at=1, model="openai/internal-fallback", output=[]
+    )
+    upstream: Final = _FakeStream(
+        [
+            ResponseCreatedEvent.model_validate(
+                {"type": "response.created", "sequence_number": 0, "response": response}
+            ),
+            ResponseCompletedEvent.model_validate(
+                {"type": "response.completed", "sequence_number": 1, "response": response}
+            ),
+        ],
+        hidden_params={
+            "additional_headers": {
+                "x-litellm-attempted-fallbacks": 1,
+                "x-litellm-model-group": "fallback-model",
+                "x-litellm-fallback-errors": json.dumps(fallback_errors),
+            }
+        },
+    )
+
+    frames: Final = tuple(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in async_data_generator(
+                response=upstream,
+                user_api_key_dict=_user_auth(),
+                request_data={"model": "primary-model", "include_fallback_errors": True},
+                responses_stream_errors=True,
+            )
+        ]
+    )
+    payloads: Final = tuple(
+        json.loads(next(line.removeprefix("data: ") for line in frame.splitlines() if line.startswith("data: ")))
+        for frame in frames
+        if frame != "data: [DONE]\n\n"
+    )
+    nested_models: Final = tuple(payload["response"]["model"] for payload in payloads if "response" in payload)
+
+    assert tuple(payload.get("type") for payload in payloads) == (
+        "response.created",
+        "litellm.fallback_metadata",
+        "response.completed",
+    )
+    assert {payload.get("model") for payload in payloads} == {None if return_raw_model_name else "fallback-model"}
+    assert nested_models == (
+        ("openai/internal-fallback",) * 2 if return_raw_model_name else ("fallback-model",) * 2
+    )
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,7 @@ from collections.abc import Collection
 from typing import Final
 
 from litellm.exceptions import GuardrailRaisedException
+from litellm.types.guardrails import Mode
 
 
 def is_fastapi_http_exception(e: Exception, block_status_codes: Collection[int]) -> bool:
@@ -32,7 +33,7 @@ def enrich_http_exception_with_guardrail_context(exc: BaseException, callback: o
     if guardrail_name:
         detail.setdefault("guardrail_name", guardrail_name)
     event_hook: Final[object] = getattr(callback, "event_hook", None)
-    if event_hook:
+    if event_hook and not isinstance(event_hook, Mode):
         detail.setdefault("guardrail_mode", event_hook)
 
 

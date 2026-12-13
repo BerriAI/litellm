@@ -12,10 +12,10 @@ from pydantic import TypeAdapter
 import litellm
 import litellm.proxy.proxy_server as ps
 from litellm._internal_context import nested_tool_call_failure
+from litellm.cost.shared.finalization import FinalizedCost, finalize_cost
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.integrations.custom_logger_v2.rust import RustLogger
-from litellm.litellm_core_utils.llm_cost_calc.finalization import FinalizedCost, finalize_cost
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
