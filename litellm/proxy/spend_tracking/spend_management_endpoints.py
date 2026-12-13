@@ -1298,7 +1298,9 @@ async def get_spend_capture_rate(
         SpendCaptureProvider,
         fastapi.Query(
             description=(
-                "Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY set on the proxy; bedrock reads "
+                "Provider whose bill to compare against. openai needs OPENAI_ADMIN_KEY and anthropic needs "
+                "ANTHROPIC_ADMIN_KEY set on the proxy, anthropic scoped by "
+                "spend_capture_rate_check.anthropic_workspace_ids; bedrock reads "
                 "AWS Cost Explorer with the proxy's AWS credentials and azure reads Azure Cost Management with the "
                 "proxy's Azure identity and vertex_ai reads the Cloud Billing BigQuery export with the proxy's Google "
                 "credentials, all three scoped by general_settings.spend_capture_rate_check"
@@ -1326,7 +1328,7 @@ async def get_spend_capture_rate(
     Compare the spend LiteLLM captured for a provider against that provider's own bill, per UTC day.
 
     Admin only. Reads the provider's billing API with the billing credential set on the proxy
-    (OpenAI: `OPENAI_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
+    (OpenAI: `OPENAI_ADMIN_KEY`; Anthropic: `ANTHROPIC_ADMIN_KEY`; Bedrock: the proxy's AWS credentials with `ce:GetCostAndUsage`) and sums `LiteLLM_DailyUserSpend` for the same days.
 
     Example:
     ```
@@ -1360,6 +1362,7 @@ async def get_spend_capture_rate(
         threshold=threshold,
         upper_threshold=upper_threshold,
         openai_project_ids=tuple(project_ids) if project_ids else configured.openai_project_ids,
+        anthropic_workspace_ids=configured.anthropic_workspace_ids,
         bedrock_scope=BedrockBillingScope(
             configured.bedrock_cost_explorer_services, configured.bedrock_linked_account_ids
         ),
