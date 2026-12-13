@@ -16,7 +16,7 @@ from litellm._providers import (
 )
 from litellm.batches.native_batch_input import bedrock_batch_input, vertex_batch_input
 from litellm.cost.chat.providers.anthropic import advisor_iterations, is_priced
-from litellm.cost.shared.utils import parse_prompt_tokens_details
+from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.litellm_core_utils import batch_utils as core_batch_utils
 from litellm.litellm_core_utils.cloud_storage_security import stored_s3_bucket_kwargs
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object

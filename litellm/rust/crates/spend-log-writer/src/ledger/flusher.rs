@@ -8,10 +8,8 @@ use litellm_db::{Error, ErrorKind};
 use litellm_error::Report;
 use litellm_repositories::SpendLogWrite;
 
-use crate::{
-    QueuedSpendLog, Retention, WriterSettings,
-    statement::{delivery, spend_log_write},
-};
+use super::statement::{delivery, spend_log_write};
+use crate::{QueuedSpendLog, Retention, WriterSettings};
 
 const STATEMENT_FRAMING_BYTES: usize = 2;
 const ROW_SEPARATOR_BYTES: usize = 2;
@@ -428,7 +426,7 @@ mod tests {
     async fn a_systemic_failure_is_not_isolated(#[case] code: &'static str) {
         let flusher = flusher(FakeStore::new(Box::new(move |_, _| Some(sqlstate(code)))));
         let writes = vec![
-            crate::statement::spend_log_write(&charged("a"), None, chrono::Utc::now().naive_utc())
+            crate::ledger::spend_log_write(&charged("a"), None, chrono::Utc::now().naive_utc())
                 .expect("write"),
         ];
 
@@ -452,7 +450,7 @@ mod tests {
             }))
         })));
         let writes = vec![
-            crate::statement::spend_log_write(
+            crate::ledger::spend_log_write(
                 &charged("rejected"),
                 None,
                 chrono::Utc::now().naive_utc(),
@@ -497,7 +495,7 @@ mod tests {
         let now = chrono::Utc::now().naive_utc();
         let writes: Vec<_> = [charged("a"), charged("b")]
             .iter()
-            .map(|row| crate::statement::spend_log_write(row, None, now).expect("write"))
+            .map(|row| crate::ledger::spend_log_write(row, None, now).expect("write"))
             .collect();
 
         assert_eq!(flusher.isolate(&writes, budget).await.expect("drops"), 0);

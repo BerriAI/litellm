@@ -11500,6 +11500,29 @@ async def _drive_passthrough_request_and_capture_logging(
 
 
 @pytest.mark.asyncio
+async def test_pass_through_request_honors_a_team_redaction_flag_beside_malformed_callback_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="test-key",
+        team_id="test-team",
+        team_metadata={
+            "callback_settings": {"callback_vars": {"turn_off_message_logging": True, "bogus_var": "x"}},
+        },
+    )
+
+    status_code, logging_obj = await _drive_passthrough_request_and_capture_logging(user_api_key_dict)
+
+    assert status_code == 200
+    assert logging_obj is not None
+    assert should_redact_message_logging(logging_obj.model_call_details) is True
+
+
+@pytest.mark.asyncio
 async def test_pass_through_request_wires_team_callbacks():
     """LIT-5152 regression: pass_through_request must resolve team-level logging
     callbacks from key/team metadata and wire them into the Logging object, the

@@ -20,6 +20,7 @@ from litellm.redis.stores.router_session_pins import DeploymentSessionPin, Route
 from litellm.redis.stores.router_usage import RouterUsageStore, UsageCounter
 from litellm.redis.stores.sensitive_route_pins import SensitiveRoutePinStore
 from litellm.redis.stores.spend_counters import SpendCounterStore
+from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 
 _NOW: Final = 1730000000.0
 
@@ -124,8 +125,8 @@ _FLUSHES: Final[Mapping[type, Callable[[], Awaitable[_Reads]]]] = {
     SpendCounterStore: _spend_counters,
 }
 
-# Publishes and subscribes only, so its `flush_local()` has nothing to drop.
-_HOLDS_NOTHING: Final = frozenset({CacheInvalidation})
+# These keep nothing in this process: one publishes and subscribes only, the other reads and writes Redis lists only.
+_HOLDS_NOTHING: Final = frozenset({CacheInvalidation, TransactionBufferStore})
 
 
 def _holds_a_native_handle(member: type) -> bool:

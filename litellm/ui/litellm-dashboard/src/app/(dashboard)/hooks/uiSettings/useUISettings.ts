@@ -1,4 +1,5 @@
 import { getProxyBaseUrl, getUiSettings } from "@/components/networking";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useQuery } from "@tanstack/react-query";
 import { createQueryKeys } from "../common/queryKeysFactory";
 
@@ -7,6 +8,7 @@ const uiSettingsKeys = createQueryKeys("uiSettings");
 export type AriaInternalUserAccess = "none" | "own_usage" | "own_and_team_usage";
 type UISettings = {
   supports_similarity_threshold?: boolean;
+  ui_theme_image_uploads_available?: boolean;
   values?: Record<string, unknown> & {
     aria_internal_user_access?: AriaInternalUserAccess;
     disable_aria?: boolean;
@@ -31,6 +33,7 @@ type UISettings = {
  * so a caller that needs to notice a change also has to poll.
  */
 export const useUISettings = (options?: { staleTime?: number; refetchInterval?: number; enabled?: boolean }) => {
+  const controlPlane = useControlPlane();
   const proxyBaseUrl = getProxyBaseUrl();
   const queryOptions = {
     queryKey: [...uiSettingsKeys.list({}), proxyBaseUrl],
@@ -38,7 +41,7 @@ export const useUISettings = (options?: { staleTime?: number; refetchInterval?: 
     staleTime: options?.staleTime ?? 60 * 60 * 1000, // 1 hour - data rarely changes
     gcTime: 60 * 60 * 1000, // 1 hour - keep in cache for 1 hour
     refetchInterval: options?.refetchInterval,
-    enabled: options?.enabled,
+    enabled: !controlPlane && options?.enabled !== false,
   };
   return useQuery<UISettings>(queryOptions);
 };
