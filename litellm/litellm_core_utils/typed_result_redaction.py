@@ -1,17 +1,11 @@
 import copy
-from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
-import httpx
 from pydantic import TypeAdapter
 
 from litellm.constants import REDACTED_BY_LITELLM
-from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse
-from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
-from litellm.types.agents import LiteLLMSendMessageResponse
 from litellm.types.interactions.generated import InteractionsAPIResponse
-from litellm.types.llms.openai import BatchInputFormat, HttpxBinaryResponseContent
 from litellm.types.rerank import RerankResponse, RerankResponseDocument, RerankResponseResult
 from litellm.types.utils import (
     ImageObject,
@@ -38,26 +32,22 @@ def redacted_typed_result(result: object) -> object:
             return _redacted_transcription_response(result)
         case RerankResponse():
             return _redacted_rerank_response(result)
-        case HttpxBinaryResponseContent(response=httpx.Response() as served):
-            return _redacted_binary_response(
-                served, result.content_type, result.usage, result.batch_input_format, result.hidden_params
-            )
-        case OCRResponse():
-            return _redacted_ocr_response(result)
-        case SearchResponse():
-            return _redacted_search_response(result)
         case LiteLLMRealtimeStreamLoggingObject():
             return _redacted_realtime_session(result)
         case InteractionsAPIResponse():
             return _redacted_interaction(result)
-        case LiteLLMSendMessageResponse():
-            return _redacted_agent_message(result)
         case LiteLLMBatch():
             return _redacted_batch(result)
         case VideoObject():
-            return copy.deepcopy(result)
+            return _copied_video(result)
         case _:
             return {"text": REDACTED_BY_LITELLM}
+
+
+def _copied_video(video: VideoObject) -> VideoObject:
+    copied: Final = video.model_copy()
+    copied.hidden_params = dict(video.hidden_params)
+    return copied
 
 
 def _redacted_image_response(response: ImageResponse) -> ImageResponse:
@@ -72,7 +62,7 @@ def _redacted_image_response(response: ImageResponse) -> ImageResponse:
             "svg_usage": copy.deepcopy(response.svg_usage),
         }
     )
-    redacted.hidden_params = copy.deepcopy(response.hidden_params)
+    redacted.hidden_params = dict(response.hidden_params)
     return redacted
 
 
@@ -87,7 +77,7 @@ def _redacted_transcription_response(response: TranscriptionResponse) -> Transcr
     redacted: Final = TranscriptionResponse(text=REDACTED_BY_LITELLM).model_copy(
         update={"usage": copy.deepcopy(response.usage), **languages, **metadata}
     )
-    redacted.hidden_params = copy.deepcopy(response.hidden_params)
+    redacted.hidden_params = dict(response.hidden_params)
     return redacted
 
 
@@ -112,55 +102,7 @@ def _redacted_rerank_response(response: RerankResponse) -> RerankResponse:
             "provider_usage": copy.deepcopy(response.provider_usage),
         }
     )
-    redacted.hidden_params = copy.deepcopy(response.hidden_params)
-    return redacted
-
-
-def _redacted_binary_response(
-    served: httpx.Response,
-    content_type: str | None,
-    usage: Usage | None,
-    batch_input_format: BatchInputFormat,
-    hidden_params: Mapping[str, object],
-) -> HttpxBinaryResponseContent[httpx.Response]:
-    redacted: Final = HttpxBinaryResponseContent(
-        httpx.Response(
-            status_code=served.status_code,
-            headers={} if content_type is None else {"content-type": content_type},
-        ),
-        usage=copy.deepcopy(usage),
-        batch_input_format=batch_input_format,
-    )
-    redacted.hidden_params = copy.deepcopy(dict(hidden_params))
-    return redacted
-
-
-def _redacted_ocr_page(page: OCRPage) -> OCRPage:
-    return OCRPage(index=page.index, markdown=REDACTED_BY_LITELLM).model_copy(
-        update={"dimensions": copy.deepcopy(page.dimensions)}
-    )
-
-
-def _redacted_ocr_response(response: OCRResponse) -> OCRResponse:
-    redacted: Final = OCRResponse(pages=[_redacted_ocr_page(page) for page in response.pages], model="").model_copy(
-        update={
-            "model": response.model,
-            "usage_info": copy.deepcopy(response.usage_info),
-            "object": response.object,
-        }
-    )
-    redacted.hidden_params = copy.deepcopy(response.hidden_params)
-    return redacted
-
-
-def _redacted_search_response(response: SearchResponse) -> SearchResponse:
-    redacted: Final = SearchResponse(
-        results=[
-            SearchResult(title=REDACTED_BY_LITELLM, url=REDACTED_BY_LITELLM, snippet=REDACTED_BY_LITELLM)
-            for _ in response.results
-        ]
-    ).model_copy(update={"object": response.object})
-    redacted.hidden_params = copy.deepcopy(response.hidden_params)
+    redacted.hidden_params = dict(response.hidden_params)
     return redacted
 
 
@@ -168,7 +110,7 @@ def _redacted_realtime_session(session: LiteLLMRealtimeStreamLoggingObject) -> L
     redacted: Final = LiteLLMRealtimeStreamLoggingObject(results=[], usage=Usage()).model_copy(
         update={"usage": copy.deepcopy(session.usage), "service_tier": session.service_tier, "id": session.id}
     )
-    redacted.hidden_params = copy.deepcopy(session.hidden_params)
+    redacted.hidden_params = dict(session.hidden_params)
     return redacted
 
 
@@ -185,19 +127,11 @@ def _redacted_interaction(interaction: InteractionsAPIResponse) -> InteractionsA
             "usage": copy.deepcopy(interaction.usage),
         }
     )
-    redacted.hidden_params = copy.deepcopy(interaction.hidden_params)
-    return redacted
-
-
-def _redacted_agent_message(message: LiteLLMSendMessageResponse) -> LiteLLMSendMessageResponse:
-    redacted: Final = LiteLLMSendMessageResponse().model_copy(
-        update={"id": message.id, "jsonrpc": message.jsonrpc, "usage": copy.deepcopy(message.usage)}
-    )
-    redacted.hidden_params = copy.deepcopy(message.hidden_params)
+    redacted.hidden_params = dict(interaction.hidden_params)
     return redacted
 
 
 def _redacted_batch(batch: LiteLLMBatch) -> LiteLLMBatch:
     redacted: Final = LiteLLMBatch.model_validate(batch.model_dump(include=_BATCH_METADATA_FIELDS))
-    redacted.hidden_params = copy.deepcopy(batch.hidden_params)
+    redacted.hidden_params = dict(batch.hidden_params)
     return redacted

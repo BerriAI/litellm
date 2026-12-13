@@ -9,6 +9,7 @@ import asyncio
 import copy
 import importlib
 import json
+import logging
 import os
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -22,16 +23,21 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi.encoders import jsonable_encoder
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from mcp.types import CallToolResult, TextContent
 from mcp.types import Tool as MCPTool
 from openai.types.responses.response_function_web_search import ResponseFunctionWebSearch
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import Field, Patch
+from litellm.integrations.opentelemetry import OpenTelemetry
 from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot, ShadowEvalLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -2422,7 +2428,14 @@ class _SuccessRecorder(CustomLogger):
         self.delivered = (*self.delivered, response_obj)
 
 
-async def _deliver_success(call_type: str, served: object, loggers: list[CustomLogger], *, sync: bool) -> None:
+async def _deliver_success(
+    call_type: str,
+    served: object,
+    loggers: list[CustomLogger],
+    *,
+    sync: bool,
+    request_kwargs: dict[str, object] | None = None,
+) -> None:
     logging_obj: Final = Logging(
         model="gpt-5.6",
         messages=[{"role": "user", "content": SECRET}],
@@ -2433,6 +2446,7 @@ async def _deliver_success(call_type: str, served: object, loggers: list[CustomL
         function_id=call_type,
         dynamic_success_callbacks=loggers if sync else None,
         dynamic_async_success_callbacks=None if sync else loggers,
+        kwargs=request_kwargs,
     )
     logging_obj.update_environment_variables(
         model="gpt-5.6",
@@ -2445,12 +2459,6 @@ async def _deliver_success(call_type: str, served: object, loggers: list[CustomL
         logging_obj.success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
         return
     await logging_obj.async_success_handler(result=served, start_time=_LOGGED_AT, end_time=_LOGGED_AT)
-
-
-def _rendered(result: object) -> str:
-    if isinstance(result, HttpxBinaryResponseContent):
-        return result.response.content.decode()
-    return repr(result)
 
 
 def _image_result() -> ImageResponse:
@@ -2530,11 +2538,6 @@ def _speech_result() -> HttpxBinaryResponseContent[httpx.Response]:
     return served
 
 
-def _speech_metadata(result: object) -> object:
-    assert isinstance(result, HttpxBinaryResponseContent)
-    return (result.usage, result.content_type, result.hidden_params)
-
-
 def _ocr_result() -> OCRResponse:
     served: Final = OCRResponse(
         pages=[OCRPage(index=0, markdown=SECRET, dimensions=OCRPageDimensions(dpi=72, height=10, width=10))],
@@ -2546,23 +2549,12 @@ def _ocr_result() -> OCRResponse:
     return served
 
 
-def _ocr_metadata(result: object) -> object:
-    assert isinstance(result, OCRResponse)
-    pages: Final = tuple((page.index, page.dimensions) for page in result.pages)
-    return (result.model, result.usage_info, pages, result.hidden_params)
-
-
 def _search_result() -> SearchResponse:
     served: Final = SearchResponse(
         results=[SearchResult(title=SECRET, url=f"https://search.example/{SECRET}", snippet=SECRET)]
     )
     served.hidden_params = {"response_cost": 0.005}
     return served
-
-
-def _search_metadata(result: object) -> object:
-    assert isinstance(result, SearchResponse)
-    return (len(result.results), result.object, result.hidden_params)
 
 
 def _realtime_result() -> LiteLLMRealtimeStreamLoggingObject:
@@ -2607,11 +2599,6 @@ def _agent_message_result() -> LiteLLMSendMessageResponse:
     return served
 
 
-def _agent_message_metadata(result: object) -> object:
-    assert isinstance(result, LiteLLMSendMessageResponse)
-    return (result.id, result.usage, result.hidden_params)
-
-
 def _batch_result() -> LiteLLMBatch:
     served: Final = LiteLLMBatch(
         id="batch",
@@ -2637,14 +2624,29 @@ _TYPED_RESULTS: Final = (
     pytest.param("image_generation", _image_result, _image_metadata, id="image"),
     pytest.param("transcription", _transcription_result, _transcription_metadata, id="transcription"),
     pytest.param("rerank", _rerank_result, _rerank_metadata, id="rerank"),
-    pytest.param("speech", _speech_result, _speech_metadata, id="speech"),
-    pytest.param("ocr", _ocr_result, _ocr_metadata, id="ocr"),
-    pytest.param("search", _search_result, _search_metadata, id="search"),
     pytest.param("_arealtime", _realtime_result, _realtime_metadata, id="realtime"),
     pytest.param("create_interaction", _interaction_result, _interaction_metadata, id="interaction"),
-    pytest.param("send_message", _agent_message_result, _agent_message_metadata, id="agent_message"),
     pytest.param("create_batch", _batch_result, _batch_metadata, id="batch"),
 )
+
+_RESULTS_WITHOUT_DICT_ACCESS: Final = (
+    pytest.param("speech", _speech_result, id="speech"),
+    pytest.param("ocr", _ocr_result, id="ocr"),
+    pytest.param("search", _search_result, id="search"),
+    pytest.param("send_message", _agent_message_result, id="agent_message"),
+)
+
+
+def _video_result() -> VideoObject:
+    return VideoObject(id="video", object="video", status="completed", seconds="4", usage={"seconds": 4})
+
+
+_TYPED_RESULTS_AND_VIDEO: Final = (
+    *(pytest.param(*typed.values[:2], id=typed.id) for typed in _TYPED_RESULTS),
+    pytest.param("video_generation", _video_result, id="video"),
+)
+
+_EVERY_RESULT: Final = (*_TYPED_RESULTS_AND_VIDEO, *_RESULTS_WITHOUT_DICT_ACCESS)
 
 
 @pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
@@ -2663,8 +2665,8 @@ async def test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_ke
     (as_served,) = next_logger.delivered
     assert type(redacted) is type(as_served)
     assert metadata(redacted) == metadata(as_served)
-    assert SECRET in _rendered(as_served)
-    assert SECRET not in _rendered(redacted)
+    assert SECRET in repr(as_served)
+    assert SECRET not in repr(redacted)
     assert isinstance(redacted, _HasHiddenParams)
     assert isinstance(as_served, _HasHiddenParams)
     redacted.hidden_params["set_by_the_opted_out_logger"] = True
@@ -2693,7 +2695,7 @@ async def test_turning_off_message_logging_keeps_the_result_type_usage_and_cost_
     (redacted,) = logged_redacted.delivered
     assert type(redacted) is type(as_served)
     assert metadata(redacted) == metadata(as_served)
-    assert SECRET not in _rendered(redacted)
+    assert SECRET not in repr(redacted)
 
 
 @pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
@@ -2702,14 +2704,141 @@ async def test_turning_off_message_logging_keeps_the_result_type_usage_and_cost_
 async def test_an_opted_out_callback_gets_its_own_copy_of_a_video_job_with_its_usage(sync: bool) -> None:
     opted_out: Final = _SuccessRecorder(message_logging=False)
     next_logger: Final = _SuccessRecorder()
-    served: Final = VideoObject(id="video", object="video", status="completed", seconds="4", usage={"seconds": 4})
+    served: Final = _video_result()
 
     await _deliver_success("video_generation", served, [opted_out, next_logger], sync=sync)
 
     (redacted,) = opted_out.delivered
     assert redacted == served
-    assert redacted is not served
+    assert isinstance(redacted, VideoObject)
     assert next_logger.delivered == (served,)
+    redacted.hidden_params["set_by_the_opted_out_logger"] = True
+    assert "set_by_the_opted_out_logger" not in served.hidden_params
+
+
+class _AddsAHiddenParamWhileCopied:
+    def __init__(self, hidden_params: dict[str, object]) -> None:
+        self.hidden_params = hidden_params
+
+    def __deepcopy__(self, memo: dict[int, object]) -> "_AddsAHiddenParamWhileCopied":
+        self.hidden_params[f"added_by_another_thread_{len(self.hidden_params)}"] = True
+        return self
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _TYPED_RESULTS_AND_VIDEO)
+async def test_every_callback_gets_a_result_whose_hidden_params_change_while_the_opted_out_copy_is_taken(
+    call_type: str, build_served: Callable[[], object], sync: bool
+) -> None:
+    served: Final = build_served()
+    assert isinstance(served, _HasHiddenParams)
+    served.hidden_params["changes_while_copied"] = _AddsAHiddenParamWhileCopied(served.hidden_params)
+    opted_out: Final = _SuccessRecorder(message_logging=False)
+    next_logger: Final = _SuccessRecorder()
+
+    await _deliver_success(call_type, served, [opted_out, next_logger], sync=sync)
+
+    (redacted,) = opted_out.delivered
+    (as_served,) = next_logger.delivered
+    assert type(redacted) is type(as_served) is type(served)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _RESULTS_WITHOUT_DICT_ACCESS)
+async def test_an_opted_out_callback_gets_a_result_without_dict_access_fully_redacted_and_the_next_gets_it_as_served(
+    call_type: str, build_served: Callable[[], object], sync: bool
+) -> None:
+    opted_out: Final = _SuccessRecorder(message_logging=False)
+    next_logger: Final = _SuccessRecorder()
+    served: Final = build_served()
+
+    await _deliver_success(call_type, served, [opted_out, next_logger], sync=sync)
+
+    assert opted_out.delivered == ({"text": REDACTED_BY_LITELLM},)
+    assert next_logger.delivered == (served,)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _RESULTS_WITHOUT_DICT_ACCESS)
+async def test_turning_off_message_logging_fully_redacts_a_result_without_dict_access(
+    call_type: str, build_served: Callable[[], object], sync: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logged: Final = _SuccessRecorder()
+
+    await _deliver_success(call_type, build_served(), [logged], sync=sync)
+
+    assert logged.delivered == ({"text": REDACTED_BY_LITELLM},)
+
+
+class _ErrorLogRecorder(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.messages: tuple[str, ...] = ()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages = (*self.messages, record.getMessage())
+
+
+async def _otel_request_span_and_errors(
+    call_type: str,
+    served: object,
+    message_logging: bool,
+    *,
+    sync: bool,
+    request_kwargs: dict[str, object] | None = None,
+) -> tuple[Mapping[str, object], tuple[str, ...]]:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel_logger: Final = OpenTelemetry(tracer_provider=provider, message_logging=message_logging)
+    errors: Final = _ErrorLogRecorder()
+    verbose_logger.addHandler(errors)
+    try:
+        await _deliver_success(call_type, served, [otel_logger], sync=sync, request_kwargs=request_kwargs)
+    finally:
+        verbose_logger.removeHandler(errors)
+    (request_span,) = (span for span in exporter.get_finished_spans() if span.name == "litellm_request")
+    return (request_span.attributes or {}, errors.messages)
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _EVERY_RESULT)
+async def test_an_opted_out_otel_logger_records_the_call_id_and_response_id_of_every_result(
+    call_type: str, build_served: Callable[[], object], sync: bool
+) -> None:
+    attributes, errors = await _otel_request_span_and_errors(
+        call_type, build_served(), message_logging=False, sync=sync
+    )
+
+    assert attributes.get("litellm.call_id") == call_type
+    assert attributes.get("gen_ai.response.id")
+    assert errors == ()
+
+
+@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
+@pytest.mark.parametrize(("call_type", "build_served"), _EVERY_RESULT)
+async def test_turning_off_message_logging_for_a_request_keeps_its_otel_call_id_response_id_and_operation(
+    call_type: str, build_served: Callable[[], object], sync: bool
+) -> None:
+    attributes, errors = await _otel_request_span_and_errors(
+        call_type, build_served(), message_logging=True, sync=sync, request_kwargs={"turn_off_message_logging": True}
+    )
+
+    assert attributes.get("litellm.call_id") == call_type
+    assert attributes.get("gen_ai.response.id")
+    assert attributes.get("gen_ai.operation.name") == call_type
+    assert errors == ()
 
 
 class _OptedOutShadowEvalRecorder(ShadowEvalLogger):
