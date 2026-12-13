@@ -2,6 +2,8 @@ import asyncio
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import timedelta
+from itertools import chain
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -19,7 +21,12 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     UserAPIKeyAuth,
 )
-from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+from litellm.proxy.agent_endpoints.agent_registry import (
+    AGENT_INCLUDE,
+    VersionedAgentRow,
+    agent_history_version,
+    global_agent_registry,
+)
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _cache_access_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _cache_key_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -31,6 +38,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_team_object_from_cache,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.change_requests.versions import record_version_updates, version_transaction
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_helpers.access_group_team_sync import AccessGroupSyncTx, invalidate_access_group_cache
@@ -44,6 +52,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manage
 from litellm.proxy.utils import PrismaClient, ProxyLogging, get_prisma_client_or_throw
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.access_group_repository import AccessGroupRepository
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
 from litellm.repositories.table_repositories import TeamRepository
 from litellm.types.access_group import (
     AccessGroupCreateRequest,
@@ -133,18 +142,10 @@ class _KeyTable(Protocol):
     async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
 
 
-class _AgentRecord(Protocol):
-    @property
-    def agent_id(self) -> str: ...
-
-    @property
-    def access_group_ids(self) -> Sequence[str] | None: ...
-
-
 class _AgentTable(Protocol):
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_AgentRecord]: ...
-
-    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
+    async def find_many(
+        self, *, where: Mapping[str, object], include: Mapping[str, object]
+    ) -> Sequence[VersionedAgentRow]: ...
 
 
 class _HasSomeFilter(TypedDict):
@@ -153,10 +154,6 @@ class _HasSomeFilter(TypedDict):
 
 class _AgentAccessGroupsWhere(TypedDict):
     access_group_ids: ReadOnly[_HasSomeFilter]
-
-
-class _AgentIdWhere(TypedDict):
-    agent_id: ReadOnly[str]
 
 
 class _AgentAccessGroupsData(TypedDict):
@@ -189,7 +186,13 @@ class _AccessGroupTransaction(Protocol):
     ) -> None: ...
 
 
-def _access_group_transaction(prisma_client: PrismaClient) -> _AccessGroupTransaction:
+# Group deletion also records each detached agent's history in this transaction.
+_GROUP_DELETE_TIMEOUT: Final = timedelta(seconds=30)
+
+
+def _access_group_transaction(prisma_client: PrismaClient, *, deleting: bool = False) -> _AccessGroupTransaction:
+    if deleting:
+        return prisma_client.db.tx(timeout=_GROUP_DELETE_TIMEOUT)
     return prisma_client.db.tx()
 
 
@@ -255,11 +258,16 @@ async def _pin_assignment(
 
 @asynccontextmanager
 async def _locked_assignment(
-    client: PrismaClient, group_id: str, requested: Sequence[str] | None, *, new_name: str | None = None
+    client: PrismaClient,
+    group_id: str,
+    requested: Sequence[str] | None,
+    *,
+    new_name: str | None = None,
+    deleting: bool = False,
 ) -> AsyncGenerator[tuple[_AccessGroupTx, _PinnedAssignments, frozenset[str]], None]:
     """Lock changed teams before the group. Retry if the pinned group requires another team lock."""
     for _ in range(3):
-        async with _access_group_transaction(client) as tx:
+        async with _access_group_transaction(client, deleting=deleting) as tx:
             if (assignment := await _pin_assignment(tx, group_id, requested, new_name)) is not None:
                 yield tx, *assignment
                 return
@@ -507,18 +515,48 @@ def _without_access_group(access_group_ids: Sequence[str] | None, access_group_i
     return tuple(ag for ag in (access_group_ids or ()) if ag != access_group_id)
 
 
-async def _detach_access_group_from_agents(tx: _AccessGroupTx, access_group_id: str) -> tuple[str, ...]:
+# Sorted like the spend writer's agent updates. Reading after the lock keeps a concurrent removal's change.
+_LOCK_AGENTS_WITH_GROUP: Final = (
+    'SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE access_group_ids @> ARRAY[$1]::text[] '
+    'ORDER BY agent_id COLLATE "C" FOR UPDATE'
+)
+
+
+async def _detach_access_group_from_agents(
+    tx: _AccessGroupTx, access_group_id: str, updated_by: str
+) -> tuple[str, ...]:
+    _ = await tx.query_raw(_LOCK_AGENTS_WITH_GROUP, access_group_id)
     agents_with_group: Final = await tx.litellm_agentstable.find_many(
-        where=_AgentAccessGroupsWhere(access_group_ids=_HasSomeFilter(hasSome=(access_group_id,)))
+        where=_AgentAccessGroupsWhere(access_group_ids=_HasSomeFilter(hasSome=(access_group_id,))),
+        include=AGENT_INCLUDE,
     )
-    for agent in agents_with_group:
-        await tx.litellm_agentstable.update(
-            where=_AgentIdWhere(agent_id=agent.agent_id),
-            data=_AgentAccessGroupsData(
-                access_group_ids=_without_access_group(agent.access_group_ids, access_group_id)
-            ),
+    if not agents_with_group:
+        return ()
+    agent_ids: Final = tuple(agent.agent_id for agent in agents_with_group)
+    writer: Final = version_transaction(tx)
+    _ = await writer.execute_raw(
+        'UPDATE "LiteLLM_AgentsTable" SET access_group_ids = array_remove(access_group_ids, $1), '
+        "version = version + 1, updated_at = statement_timestamp() AT TIME ZONE 'UTC' "
+        "WHERE agent_id = ANY($2::text[])",
+        access_group_id,
+        list(agent_ids),
+    )
+    pages: Final = [
+        await tx.litellm_agentstable.find_many(
+            # bounded-ok: each slice holds at most IN_LIST_CHUNK_SIZE agent IDs.
+            where={"agent_id": {"in": agent_ids[start : start + IN_LIST_CHUNK_SIZE]}},
+            include=AGENT_INCLUDE,
         )
-    return tuple(agent.agent_id for agent in agents_with_group)
+        for start in range(0, len(agent_ids), IN_LIST_CHUNK_SIZE)
+    ]
+    await record_version_updates(
+        writer,
+        "agent",
+        {agent.agent_id: agent_history_version(agent) for agent in agents_with_group},
+        {agent.agent_id: agent_history_version(agent) for agent in chain.from_iterable(pages)},
+        updated_by,
+    )
+    return agent_ids
 
 
 def _detach_access_group_from_agent_registry(agent_ids: Sequence[str], access_group_id: str) -> None:
@@ -865,7 +903,7 @@ async def delete_access_group(
         affected_key_tokens: list[str] = []
 
         tx: _AccessGroupTx
-        async with _locked_assignment(prisma_client, access_group_id, ()) as (tx, existing, attached):
+        async with _locked_assignment(prisma_client, access_group_id, (), deleting=True) as (tx, existing, attached):
             affected_team_ids: Final = list(attached.union(existing.assigned_team_ids or ()))
 
             # Union of: keys that have this access_group_id in their own access_group_ids
@@ -881,7 +919,9 @@ async def delete_access_group(
             await _sync_access_group_on_teams(tx, (), tuple(attached), access_group_id)
             await _sync_access_group_on_keys(tx, (), affected_key_tokens, access_group_id)
 
-            detached_agent_ids: Final = await _detach_access_group_from_agents(tx, access_group_id)
+            detached_agent_ids: Final = await _detach_access_group_from_agents(
+                tx, access_group_id, user_api_key_dict.user_id or "unknown"
+            )
 
             await tx.litellm_accessgrouptable.delete(where={"access_group_id": access_group_id})
 

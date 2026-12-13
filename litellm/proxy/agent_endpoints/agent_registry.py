@@ -1,12 +1,14 @@
 import asyncio
 import hashlib
 import json
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from datetime import datetime, timezone
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict, TypeVar, runtime_checkable
 
 from fastapi import HTTPException
+from httpx import TransportError
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly
 
@@ -23,10 +25,28 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
+from litellm.proxy.change_requests.agent_config import agent_config, unreadable_agent_config, unrestored_fields
+from litellm.proxy.change_requests.agent_grant import (
+    GrantTransaction,
+    grant_agent_to_restricted_team,
+    invalidate_team_grant,
+)
+from litellm.proxy.change_requests.types import SnapshotConfig
+from litellm.proxy.change_requests.versions import (
+    VERSION_FIELDS,
+    DeployFailed,
+    Version,
+    VersionConflict,
+    VersionTransaction,
+    record_version,
+    require_deploy,
+    version_transaction,
+)
+from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
 )
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, query_raw_rows
 from litellm.repositories.base_repository import is_unique_violation
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
@@ -38,14 +58,19 @@ from litellm.types.agents import AgentConfig, AgentKillSwitchConfig, AgentRespon
 from litellm.types.proxy.agent_identity import AgentIdentityFailure, OktaIdentityConfig, identity_config_model
 
 if TYPE_CHECKING:
+    from prisma import Prisma
     from prisma import models as prisma_models
-    from prisma.types import LiteLLM_RetiredAgentIdentityWhereUniqueInput
+    from prisma.types import LiteLLM_AgentsTableInclude, LiteLLM_RetiredAgentIdentityWhereUniqueInput
 
 
 class AgentObjectPermissionRecord(Protocol):
     def model_dump(self) -> dict[str, object]: ...
 
     def dict(self) -> dict[str, object]: ...
+
+
+class AgentAlreadyDeleted(ValueError):
+    """The agent was gone by the time the delete acquired the row lock."""
 
 
 class AgentIdWhere(TypedDict):
@@ -93,10 +118,22 @@ class AgentRecord(Protocol):
     def access_group_ids(self) -> Sequence[str] | None: ...
 
     @property
+    def agent_access_groups(self) -> Sequence[str]: ...
+
+    @property
     def kill_switch(self) -> Mapping[str, object] | None: ...
 
     @property
     def spend(self) -> float: ...
+
+    @property
+    def version(self) -> int: ...
+
+    @property
+    def updated_by(self) -> str: ...
+
+    @property
+    def updated_at(self) -> datetime: ...
 
     def model_dump(self) -> AgentRecordDump: ...
 
@@ -137,16 +174,243 @@ class AgentTableClient(Protocol):
     ) -> AgentRecord | None: ...
 
 
-def agents_table(prisma_client: PrismaClient) -> AgentTableClient:
-    table: Final[AgentTableClient] = AgentsRepository(prisma_client).table  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as dict[str, Any]
+def agents_table(prisma_client: PrismaClient, *, use_writer: bool = False) -> AgentTableClient:
+    table: Final[AgentTableClient] = AgentsRepository(prisma_client, use_writer=use_writer).table  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as a plain dict, not AgentRecordDump
     return table
+
+
+class VersionedAgentRow(Protocol):
+    @property
+    def agent_access_groups(self) -> Sequence[str]: ...
+
+    @property
+    def agent_id(self) -> str: ...
+
+    @property
+    def version(self) -> int: ...
+
+    @property
+    def updated_by(self) -> str: ...
+
+    @property
+    def updated_at(self) -> datetime: ...
+
+    def model_dump(self) -> Mapping[str, object]: ...
+
+
+_WrittenRow = TypeVar("_WrittenRow", bound=VersionedAgentRow | None)
+
+
+AGENT_INCLUDE: Final["LiteLLM_AgentsTableInclude"] = {"object_permission": True, "identity": True}
+_AGENT_WRITE_TIMEOUT: Final = timedelta(seconds=30)
+_AGENT_LOCK_SQL: Final = 'SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id = $1 FOR UPDATE'
+_MANAGED_AGENT_KEYS: Final = (
+    'SELECT token FROM "LiteLLM_VerificationToken" WHERE agent_id = $1 '
+    'AND EXISTS (SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id = $1 AND identity_managed) '
+    'ORDER BY token COLLATE "C"'
+)
+
+
+def _key_tokens(rows: Sequence[Mapping[str, object]]) -> tuple[str, ...]:
+    return tuple(str(row["token"]) for row in rows)
+
+
+@asynccontextmanager
+async def _locked_agent_deletion(
+    client: PrismaClient, agent_id: str
+) -> AsyncGenerator[tuple["Prisma", tuple[str, ...]], None]:
+    """Lock keys before the agent, like group removal and spend updates. Retry if a key arrived while waiting."""
+    for _ in range(3):
+        async with client.tx(timeout=_AGENT_WRITE_TIMEOUT) as tx:
+            keys = await tx.query_raw(_MANAGED_AGENT_KEYS + " FOR UPDATE", agent_id)
+            _ = await tx.query_raw(_AGENT_LOCK_SQL, agent_id)
+            if keys == await tx.query_raw(_MANAGED_AGENT_KEYS, agent_id):
+                yield tx, _key_tokens(keys)
+                return
+    raise HTTPException(status_code=409, detail="Agent keys changed concurrently. Retry the request.")
+
+
+def agent_version(row: VersionedAgentRow) -> Version | None:
+    agent: Final = _readable_agent(row.model_dump())
+    if agent is None:
+        return None
+    config: Final = agent_config(agent, agent_access_groups=row.agent_access_groups)
+    return Version(row.version, config, row.updated_by, row.updated_at)
+
+
+def _grant_tx(tx: object) -> GrantTransaction:
+    grants: Final[GrantTransaction] = tx  # pyright: ignore[reportAssignmentType]  # prisma's generated inputs are TypedDicts; the grant passes plain mappings
+    return grants
+
+
+class AgentDeploy(NamedTuple):
+    proposal_id: str
+    note: str | None = None
+    decided_at: datetime | None = None
+    grant_team_id: str | None = None
+    team_reviewer: str | None = None
+
+
+class AgentRollback(NamedTuple):
+    version: int
+    config: SnapshotConfig
+    source_version: int
+
+
+def agent_history_version(row: VersionedAgentRow, deploy: AgentDeploy | None = None) -> Version:
+    version: Final = agent_version(row)
+    if version is not None:
+        return version
+    if deploy is not None:
+        raise HTTPException(
+            409, f"Change request {deploy.proposal_id} was made against an agent this release cannot read"
+        )
+    return Version(row.version, unreadable_agent_config(row.model_dump()), row.updated_by, row.updated_at)
+
+
+# interface-ok: every writer of agent config records its write through this one call
+async def record_agent_version(
+    tx: VersionTransaction,
+    before: VersionedAgentRow | None,
+    after: VersionedAgentRow | None,
+    by: str,
+    deploy: AgentDeploy | None = None,
+    *,
+    restored_from: int | None = None,
+    restore_note: str | None = None,
+) -> None:
+    """Record an agent write as its next deployed version; rows must be read with AGENT_INCLUDE."""
+    written: Final = after or before
+    if written is None:
+        return
+    refusal: Final = await record_version(
+        tx,
+        "agent",
+        written.agent_id,
+        before=agent_history_version(before, deploy) if before is not None else None,
+        after=agent_history_version(after, deploy) if after is not None else None,
+        by=by,
+        proposal_id=deploy.proposal_id if deploy else None,
+        note=deploy.note if deploy else restore_note,
+        decided_at=deploy.decided_at if deploy else None,
+        restored_from=restored_from,
+    )
+    require_deploy(refusal)
+
+
+def _prepared_version(agent: Mapping[str, object], row: AgentRecord | None) -> int | None:
+    if row is None or {"identity", "execution_mode", "enabled", "object_permission"}.isdisjoint(agent):
+        return None
+    return row.version
+
+
+async def _write_agent(
+    prisma_client: PrismaClient,
+    write: Callable[[AgentTableClient, AgentRecord | None], Awaitable[_WrittenRow]],
+    *,
+    agent_id: str | None,
+    by: str,
+    deploy: AgentDeploy | AgentRollback | None = None,
+    permission_id: str | None = None,
+    prepared_version: int | None = None,
+) -> tuple[_WrittenRow, "prisma_models.LiteLLM_ResourceVersion | None"]:
+    async with prisma_client.tx(timeout=_AGENT_WRITE_TIMEOUT) as tx:
+        if isinstance(deploy, AgentRollback):
+            await _lock_rollback_groups(tx, deploy)
+        co_owners: Final = (
+            await _lock_permission_owners(tx, permission_id, excluding=agent_id)
+            if permission_id is not None and agent_id is not None
+            else ()
+        )
+        table: Final[AgentTableClient] = tx.litellm_agentstable  # pyright: ignore[reportAssignmentType]  # prisma rows type model_dump() as a plain dict, not AgentRecordDump
+        if agent_id is not None:
+            _ = await tx.query_raw(_AGENT_LOCK_SQL, agent_id)
+        before: Final = (
+            await table.find_unique(where={"agent_id": agent_id}, include=AGENT_INCLUDE)
+            if agent_id is not None
+            else None
+        )
+        if agent_id is not None and before is None:
+            raise _gone(agent_id, deploy, ValueError(f"Agent not found, passed agent_id={agent_id}"))
+        if before is not None and prepared_version is not None and before.version != prepared_version:
+            raise HTTPException(409, "Agent changed while preparing the update. Retry the request.")
+        written: Final = await write(table, before)
+        proposal: Final = deploy if isinstance(deploy, AgentDeploy) else None
+        # Team deletion locks the team before clearing the proposal’s foreign key.
+        grant: Final = (
+            await grant_agent_to_restricted_team(
+                _grant_tx(tx), proposal.grant_team_id, written.agent_id, proposal.proposal_id, proposal.team_reviewer
+            )
+            if written is not None and proposal is not None and proposal.grant_team_id is not None
+            else None
+        )
+        grant_keys: Final = require_deploy(grant)
+        if written is not None:
+            if isinstance(deploy, AgentRollback):
+                _require_restored(deploy, written)
+            try:
+                await record_agent_version(
+                    version_transaction(tx),
+                    before,
+                    written,
+                    by,
+                    proposal,
+                    restored_from=deploy.source_version if isinstance(deploy, AgentRollback) else None,
+                    restore_note=(
+                        "This snapshot omitted legacy agent groups. The current groups were kept."
+                        if isinstance(deploy, AgentRollback) and "agent_access_groups" not in deploy.config
+                        else None
+                    ),
+                )
+                await _version_permission_owners(tx, co_owners, by)
+            except VersionConflict as exc:
+                raise HTTPException(status_code=500, detail="Failed to record agent version") from exc
+        restored: Final = (
+            await _restored_version(tx, written.agent_id, deploy.version)
+            if isinstance(deploy, AgentRollback) and written is not None
+            else None
+        )
+    await publish_config_change_for_object_type(AgentsRepository.table_name)
+    if grant_keys is not None:
+        await invalidate_team_grant(grant_keys)
+    return written, restored
+
+
+async def _restored_version(tx: "Prisma", agent_id: str, version: int) -> "prisma_models.LiteLLM_ResourceVersion":
+    from prisma.models import LiteLLM_ResourceVersion
+
+    rows: Final = await tx.query_raw(
+        f"""SELECT {VERSION_FIELDS}
+            FROM "LiteLLM_ResourceVersion" WHERE resource_type = 'agent' AND resource_id = $1 AND version = $2""",
+        agent_id,
+        version,
+    )
+    if not rows:
+        raise DeployFailed(409, "The restored version is unavailable")
+    return LiteLLM_ResourceVersion.model_validate(rows[0])
+
+
+def _require_restored(rollback: AgentRollback, written: VersionedAgentRow) -> None:
+    if written.version != rollback.version:
+        raise HTTPException(409, "The agent changed during rollback")
+    version: Final = agent_version(written)
+    if version is None:
+        raise HTTPException(409, "This release cannot read the restored agent")
+    # Older snapshots did not capture legacy groups. Preserve the current grants in that case.
+    expected: Final = {"agent_access_groups": version.config["agent_access_groups"], **rollback.config}
+    unrestored: Final = unrestored_fields(expected, version.config)
+    if unrestored:
+        raise DeployFailed(
+            409,
+            f"The agent writer cannot restore this version exactly, so nothing was written: {', '.join(unrestored)}",
+        )
 
 
 def object_permission_table(
     prisma_client: PrismaClient,
 ) -> "TableActions[prisma_models.LiteLLM_ObjectPermissionTable]":
     table: Final[TableActions[prisma_models.LiteLLM_ObjectPermissionTable]] = ObjectPermissionRepository(
-        prisma_client
+        prisma_client, use_writer=True
     ).table
     return table
 
@@ -258,6 +522,17 @@ async def _evict_cached_bindings(*identities: _BoundIdentity | None) -> None:
         chain.from_iterable(_binding_cache_keys(identity) for identity in identities if identity is not None)
     )
     await evict_cached_bindings(user_api_key_cache, keys)
+
+
+async def _was_deleted(client: PrismaClient, agent_id: str) -> bool:
+    rows: Final = await query_raw_rows(
+        client.writer_db,
+        'SELECT config IS NULL AS deleted FROM "LiteLLM_ResourceVersion" '
+        "WHERE resource_type = 'agent' AND resource_id = $1 AND status = 'deployed' AND version IS NOT NULL "
+        "ORDER BY version DESC LIMIT 1",
+        agent_id,
+    )
+    return bool(rows) and rows[0]["deleted"] is True
 
 
 def _registration_conflict(agent: Mapping[str, object], existing_identity: object = None) -> HTTPException:
@@ -415,7 +690,7 @@ def _restore_redacted_nested_value(incoming_value: object, existing_value: objec
             if isinstance(existing_value, Mapping)
             else _EMPTY_LITELLM_PARAMS
         )
-        return _restore_redacted_litellm_params(typed_incoming_map, existing_map, _depth + 1)
+        return restore_redacted_litellm_params(typed_incoming_map, existing_map, _depth + 1)
     if isinstance(incoming_value, (list, tuple)):
         typed_incoming_seq: Final = _AGENT_PARAMS_SEQUENCE_ADAPTER.validate_python(incoming_value)
         existing_seq: Final = (
@@ -458,13 +733,38 @@ def _patched_access_group_ids(agent: PatchAgentRequest) -> Mapping[str, object]:
     return MappingProxyType({"access_group_ids": tuple(dict.fromkeys(agent.get("access_group_ids") or ()))})
 
 
-def _patched_kill_switch(agent: PatchAgentRequest, existing: object) -> Mapping[str, object]:
-    if "kill_switch" not in agent:
+def _restored_legacy_groups(deploy: AgentDeploy | AgentRollback | None) -> Mapping[str, object]:
+    """Older snapshots omitted legacy groups. Keep the live grants when restoring one."""
+    if not isinstance(deploy, AgentRollback) or "agent_access_groups" not in deploy.config:
         return MappingProxyType({})
-    return MappingProxyType({"kill_switch": serialize_agent_kill_switch(agent.get("kill_switch"), existing)})
+    try:
+        groups: Final = TypeAdapter(list[str]).validate_python(deploy.config["agent_access_groups"], strict=True)
+    except ValidationError:
+        raise HTTPException(409, "This release cannot restore the stored agent access groups") from None
+    return MappingProxyType({"agent_access_groups": groups})
 
 
-def _restore_redacted_litellm_params(
+def _credential_fields(
+    agent: AgentConfig | PatchAgentRequest,
+    locked: AgentRecord | None,
+    *,
+    replace: bool = False,
+    dump: Callable[[object], str] = safe_dumps,
+) -> Mapping[str, object]:
+    # An earlier read may predate a rotation that committed while we waited for the lock.
+    switch: Final = (
+        {"kill_switch": serialize_agent_kill_switch(agent.get("kill_switch"), locked.kill_switch if locked else None)}
+        if replace or "kill_switch" in agent
+        else {}
+    )
+    if not replace and "litellm_params" not in agent:
+        return switch
+    incoming: Final = _dump_agent_params(agent.get("litellm_params") or _EMPTY_LITELLM_PARAMS)
+    existing: Final = parse_agent_litellm_params(locked.litellm_params if locked else None)
+    return {**switch, "litellm_params": dump(restore_redacted_litellm_params(incoming, existing))}
+
+
+def restore_redacted_litellm_params(
     incoming: Mapping[str, object],
     existing: Mapping[str, object],
     _depth: int = 0,
@@ -490,9 +790,115 @@ def _restore_redacted_litellm_params(
     }
 
 
+_GRANT_MIGRATION_ACTOR: Final = "system:agent-grant-migration"
+
+
+async def _lock_rollback_groups(tx: "Prisma", rollback: AgentRollback) -> None:
+    """Keep access groups from disappearing between validation and commit."""
+    groups: Final = rollback.config.get("access_group_ids")
+    if not groups:
+        return
+    if not isinstance(groups, list):
+        raise HTTPException(409, "This release cannot restore the stored access groups")
+    locked: Final = await tx.query_raw(
+        'SELECT access_group_id FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = ANY($1::text[]) '
+        "ORDER BY access_group_id FOR KEY SHARE",
+        groups,
+    )
+    if len(locked) != len(groups):
+        raise HTTPException(409, "This version refers to a deleted access group")
+
+
+async def _check_rollback_grants(
+    client: PrismaClient, agent_id: str, agent: PatchAgentRequest, deploy: AgentDeploy | AgentRollback | None
+) -> None:
+    """After a config edit only history remembers which grants the startup migration replaced."""
+    if not isinstance(deploy, AgentRollback):
+        return
+    permission: Final = agent.get("object_permission")
+    grants: Final = permission.get("agents") if permission else None
+    if not grants:
+        return
+    retired: Final = await query_raw_rows(
+        client.writer_db,
+        """SELECT 1 FROM "LiteLLM_ResourceVersion" migrated
+           JOIN "LiteLLM_ResourceVersion" previous
+             ON previous.resource_type = migrated.resource_type AND previous.resource_id = migrated.resource_id
+            AND previous.version = migrated.made_from
+           WHERE migrated.resource_type = 'agent' AND migrated.resource_id = $1
+             AND migrated.status = 'deployed' AND migrated.created_by = $2
+             AND EXISTS (
+                 SELECT FROM unnest($3::text[]) AS requested(id)
+                 WHERE jsonb_exists(previous.config->'object_permission'->'agents', requested.id)
+                   AND NOT COALESCE(jsonb_exists(migrated.config->'object_permission'->'agents', requested.id), false)
+             ) LIMIT 1""",
+        agent_id,
+        _GRANT_MIGRATION_ACTOR,
+        list(grants),
+    )
+    if retired:
+        raise HTTPException(409, "This version contains migrated agent grants")
+
+
+async def _lock_permission_owners(
+    tx: "Prisma", permission_id: str, *, excluding: str | None = None
+) -> Sequence[VersionedAgentRow]:
+    """Lock every owner in the same order, including the agent the caller versions directly."""
+    locked: Final = await tx.query_raw(
+        'SELECT agent_id FROM "LiteLLM_AgentsTable" WHERE object_permission_id = $1 '
+        'ORDER BY agent_id COLLATE "C" FOR UPDATE',
+        permission_id,
+    )
+    if not locked or (excluding is not None and len(locked) == 1):
+        return ()
+    owners: Final = await tx.litellm_agentstable.find_many(
+        where={"object_permission_id": permission_id}, include=AGENT_INCLUDE
+    )
+    return tuple(owner for owner in owners if owner.agent_id != excluding)
+
+
+async def _version_permission_owners(tx: "Prisma", owners: Sequence[VersionedAgentRow], by: str) -> None:
+    for owner in owners:
+        written = await tx.litellm_agentstable.update(
+            where={"agent_id": owner.agent_id},
+            data={"version": {"increment": 1}, "updated_by": by},
+            include=AGENT_INCLUDE,
+        )
+        if written is None:
+            raise RuntimeError("Missing locked agent during permission update")
+        await record_agent_version(version_transaction(tx), owner, written, by)
+
+
+async def _migrate_agent_grant(
+    client: PrismaClient, permission_id: str, original: Sequence[str], translated: Sequence[str]
+) -> int:
+    """A permission may belong to several agents. Lock all owners before changing their shared config."""
+    async with client.tx(timeout=_AGENT_WRITE_TIMEOUT) as tx:
+        owners: Final = await _lock_permission_owners(tx, permission_id)
+        if not owners:
+            return 0
+        updated: Final = await tx.litellm_objectpermissiontable.update_many(
+            where={"object_permission_id": permission_id, "agents": {"equals": list(original)}},
+            data={"agents": list(translated)},
+        )
+        if not updated:
+            return 0
+        await _version_permission_owners(tx, owners, _GRANT_MIGRATION_ACTOR)
+    await publish_config_change_for_object_type(AgentsRepository.table_name)
+    return updated
+
+
 class GrantMigrationResult(NamedTuple):
     rewritten: int
     missed: int
+
+
+def _gone(agent_id: str, deploy: AgentDeploy | AgentRollback | None, otherwise: Exception) -> Exception:
+    if deploy is None:
+        return otherwise
+    if isinstance(deploy, AgentRollback):
+        return HTTPException(409, f"Agent {agent_id} was deleted during rollback")
+    return HTTPException(409, f"Agent {agent_id} was deleted after it was proposed")
 
 
 def _readable_agent(db_agent: Mapping[str, object]) -> AgentResponse | None:
@@ -517,9 +923,58 @@ class AgentRegistry:
     def register_agent(self, agent_config: AgentResponse):
         self.agent_list.append(agent_config)
 
+    def has_config_agent_name(self, name: str) -> bool:
+        """Check configured names independently of the cached database agents."""
+        return any(
+            config.get("agent_name") == name and bool(config.get("agent_card_params")) for config in self.config_agents
+        )
+
     def deregister_agent(self, agent_name: str):
         self.agent_list = [agent for agent in self.agent_list if agent.agent_name != agent_name]
         self.db_agent_names = self.db_agent_names.difference((agent_name,))
+
+    async def publish_write(
+        self, before: AgentResponse | None, written: AgentResponse, prisma_client: PrismaClient
+    ) -> None:
+        """An empty cache cannot distinguish a cold write from a subsequent deletion."""
+        async with AGENT_RECONCILE_LOCK:
+            if (
+                before is not None
+                and self.get_agent_by_id(written.agent_id) is before
+                and self.get_agent_by_name(written.agent_name) is before
+            ):
+                self.deregister_agent(written.agent_name)
+                self.db_agent_names = self.db_agent_names.union((written.agent_name,))
+                self.register_agent(written)
+                return
+        await self.apply_deploy(written.agent_id, prisma_client)
+
+    def _evict_by_id(self, agent_id: str) -> None:
+        # A peer may have renamed the agent and its old name may now belong to someone else.
+        removed: Final = {agent.agent_name for agent in self.agent_list if agent.agent_id == agent_id}
+        self.agent_list = [agent for agent in self.agent_list if agent.agent_id != agent_id]
+        self.db_agent_names = self.db_agent_names.difference(removed)
+
+    async def publish_deletion(self, agent_id: str) -> None:
+        async with AGENT_RECONCILE_LOCK:
+            self._evict_by_id(agent_id)
+
+    async def apply_deploy(self, agent_id: str, prisma_client: PrismaClient) -> None:
+        """Publish the writer's current row. Deploys can reach this lock in a different order than they committed."""
+        from prisma.errors import PrismaError
+
+        async with AGENT_RECONCILE_LOCK:
+            try:
+                current: Final = await agents_table(prisma_client, use_writer=True).find_unique(
+                    where={"agent_id": agent_id}, include=AGENT_INCLUDE
+                )
+            except (PrismaError, TransportError, TimeoutError, ValidationError):
+                verbose_proxy_logger.warning("Agent %s committed but could not be refreshed. Evicting it.", agent_id)
+                return
+            finally:
+                self._evict_by_id(agent_id)
+            if current is not None:
+                self.register_agent_from_db(current.model_dump())
 
     def register_agent_from_db(self, db_agent: Mapping[str, object]) -> bool:
         name: Final = db_agent.get("agent_name")
@@ -558,6 +1013,14 @@ class AgentRegistry:
 
     def stable_agent_id(self, agent_id: str) -> str:
         return self.config_agent_legacy_ids.get(agent_id, agent_id)
+
+    def is_config_agent(self, agent_id: str) -> bool:
+        agent: Final = self.get_agent_by_id(agent_id)
+        return (
+            agent is not None
+            and agent.agent_name not in self.db_agent_names
+            and agent.agent_id in self.config_agent_legacy_ids.values()
+        )
 
     def load_agents_from_config(self, agent_config: Sequence[AgentConfig] | None = None):
         """
@@ -632,9 +1095,7 @@ class AgentRegistry:
         self.load_agents_from_config(agent_config if agent_config is not None else self.config_agents)
         return self.agent_list
 
-    async def migrate_legacy_grant_ids(
-        self, table: "TableActions[prisma_models.LiteLLM_ObjectPermissionTable]"
-    ) -> GrantMigrationResult:
+    async def migrate_legacy_grant_ids(self, client: PrismaClient) -> GrantMigrationResult:
         """
         Rewrite object_permission.agents rows holding a legacy full-entry hash to the
         stable name-derived id.
@@ -652,6 +1113,7 @@ class AgentRegistry:
         legacy_ids: Final = tuple(legacy for legacy, stable in self.config_agent_legacy_ids.items() if legacy != stable)
         if not legacy_ids:
             return GrantMigrationResult(rewritten=0, missed=0)
+        table: Final = object_permission_table(client)
         rows: Final = await table.find_many(where={"agents": {"has_some": legacy_ids}})
         updates: Final = tuple(
             (
@@ -661,16 +1123,24 @@ class AgentRegistry:
             )
             for row in rows
         )
+        # Keep the direct compare-and-swap for grants that are not part of an agent's versioned config.
         counts: Final = await asyncio.gather(
             *(
                 table.update_many(
-                    where={"object_permission_id": object_permission_id, "agents": {"equals": snapshot_agents}},
+                    where={
+                        "object_permission_id": object_permission_id,
+                        "agents": {"equals": snapshot_agents},
+                        "agents_table": {"none": {}},
+                    },
                     data={"agents": translated_agents},
                 )
                 for object_permission_id, snapshot_agents, translated_agents in updates
             )
         )
-        rewritten: Final = sum(counts)
+        agent_counts: Final = [
+            await _migrate_agent_grant(client, *update) for count, update in zip(counts, updates) if not count
+        ]
+        rewritten: Final = sum(counts) + sum(agent_counts)
         return GrantMigrationResult(rewritten=rewritten, missed=len(updates) - rewritten)
 
     ###########################################################
@@ -682,6 +1152,7 @@ class AgentRegistry:
         prisma_client: PrismaClient,
         created_by: str,
         agent_id: str | None = None,
+        deploy: AgentDeploy | None = None,
     ) -> AgentResponse:
         """
         Add an agent to the database.
@@ -699,15 +1170,16 @@ class AgentRegistry:
             # marker (e.g. a stray client re-post) is dropped rather than
             # persisted as the literal placeholder string.
             litellm_params_obj: Final = agent.get("litellm_params", {})
-            litellm_params_dict: Final = _restore_redacted_litellm_params(
+            litellm_params_dict: Final = restore_redacted_litellm_params(
                 _dump_agent_params(litellm_params_obj), _EMPTY_LITELLM_PARAMS
             )
-            litellm_params: Final[str] = safe_dumps(litellm_params_dict)
+            dump: Final = json.dumps if deploy is not None else safe_dumps
+            litellm_params: Final[str] = dump(litellm_params_dict)
 
             # Serialize agent_card_params
             agent_card_params_obj: Final = agent.get("agent_card_params", {})
             agent_card_params_dict: Final[dict[str, object]] = _dump_agent_params(agent_card_params_obj)
-            agent_card_params: Final[str] = safe_dumps(agent_card_params_dict)
+            agent_card_params: Final[str] = dump(agent_card_params_dict)
 
             permission_write: Final = await _permission_write(agent, None, prisma_client)
 
@@ -749,13 +1221,20 @@ class AgentRegistry:
                 if _val is not None:
                     create_data[rate_field] = _val
 
-            # Create agent in DB
-            created_agent: Final = await agents_table(prisma_client).create(
-                data={**create_data, **await _managed_fields(agent, None, created_by, prisma_client)},
-                include={"object_permission": True, "identity": True},
+            managed: Final = await _managed_fields(agent, None, created_by, prisma_client)
+            created_agent, _ = await _write_agent(
+                prisma_client,
+                lambda table, _: table.create(data={**create_data, **managed, "version": 1}, include=AGENT_INCLUDE),
+                agent_id=None,
+                by=created_by,
+                deploy=deploy,
             )
 
-        except HTTPException:
+        except HTTPException as exc:
+            if agent_id is None or exc.status_code != 500:
+                raise
+            if isinstance(exc.__cause__, VersionConflict) and await _was_deleted(prisma_client, agent_id):
+                raise HTTPException(status_code=409, detail="Agent ID was deleted. Use a new agent ID.") from exc
             raise
         except Exception as e:
             if is_unique_violation(e):
@@ -766,7 +1245,9 @@ class AgentRegistry:
             await _evict_cached_bindings(written.identity)
             return written
 
-    async def delete_agent_from_db(self, agent_id: str, prisma_client: PrismaClient) -> Mapping[str, object]:
+    async def delete_agent_from_db(
+        self, agent_id: str, prisma_client: PrismaClient, deleted_by: str = "unknown", deploy: AgentDeploy | None = None
+    ) -> Mapping[str, object]:
         """
         Delete an agent from the database
         """
@@ -775,26 +1256,30 @@ class AgentRegistry:
             LiteLLM_RetiredAgentCreateInput,
             LiteLLM_RetiredAgentUpsertInput,
             LiteLLM_RetiredAgentWhereUniqueInput,
-            LiteLLM_VerificationTokenWhereInput,
         )
 
         where: Final[LiteLLM_AgentsTableWhereUniqueInput] = {"agent_id": agent_id}
-        async with prisma_client.tx() as tx:
-            existing: Final = await tx.litellm_agentstable.find_unique(where=where, include={"identity": True})
+        async with _locked_agent_deletion(prisma_client, agent_id) as (tx, locked_tokens):
+            existing: Final = await tx.litellm_agentstable.find_unique(where=where, include=AGENT_INCLUDE)
             if existing is None:
-                raise ValueError(f"Agent not found, passed agent_id={agent_id}")
+                raise _gone(agent_id, deploy, AgentAlreadyDeleted(f"Agent not found, passed agent_id={agent_id}"))
             if existing.identity_managed:
                 history_where: Final[LiteLLM_RetiredAgentWhereUniqueInput] = {"original_agent_id": agent_id}
                 history_create: Final = LiteLLM_RetiredAgentCreateInput(original_agent_id=agent_id)
                 history_data: Final[LiteLLM_RetiredAgentUpsertInput] = {"create": history_create, "update": {}}
                 await tx.litellm_retiredagent.upsert(where=history_where, data=history_data)
-                keys_where: Final[LiteLLM_VerificationTokenWhereInput] = {"agent_id": agent_id}
-                await tx.litellm_verificationtoken.delete_many(where=keys_where)
+                await tx.execute_raw(
+                    'DELETE FROM "LiteLLM_VerificationToken" WHERE agent_id = $1 AND token = ANY($2::text[])',
+                    agent_id,
+                    list(locked_tokens),
+                )
+            await record_agent_version(version_transaction(tx), existing, None, deleted_by, deploy)
             deleted_agent: Final = await tx.litellm_agentstable.delete(where=where)
             if deleted_agent is None:
-                raise ValueError(f"Agent not found, passed agent_id={agent_id}")
+                raise _gone(agent_id, deploy, ValueError(f"Agent not found, passed agent_id={agent_id}"))
+        await publish_config_change_for_object_type(AgentsRepository.table_name)
         await _evict_cached_bindings(existing.identity)
-        return deleted_agent.model_dump()
+        return deleted_agent.model_dump(exclude={"version"})
 
     async def patch_agent_in_db(
         self,
@@ -802,7 +1287,19 @@ class AgentRegistry:
         agent: PatchAgentRequest,
         prisma_client: PrismaClient,
         updated_by: str,
+        deploy: AgentDeploy | None = None,
     ) -> AgentResponse:
+        patched, _ = await self.write_agent_patch(agent_id, agent, prisma_client, updated_by, deploy)
+        return patched
+
+    async def write_agent_patch(
+        self,
+        agent_id: str,
+        agent: PatchAgentRequest,
+        prisma_client: PrismaClient,
+        updated_by: str,
+        deploy: AgentDeploy | AgentRollback | None,
+    ) -> tuple[AgentResponse, "prisma_models.LiteLLM_ResourceVersion | None"]:
         """
         Patch an agent in the database.
 
@@ -813,35 +1310,28 @@ class AgentRegistry:
             agent: The new agent values to patch
             prisma_client: The Prisma client to use
             updated_by: The user ID of the user who is patching the agent
+            deploy: The proposal to mark deployed or the rollback version and config the write must match
 
         Returns:
             The patched agent
         """
-        existing_record: Final = await agents_table(prisma_client).find_unique(
-            where={"agent_id": agent_id}, include={"identity": True}
+        existing_record: Final = await agents_table(prisma_client, use_writer=True).find_unique(
+            where={"agent_id": agent_id}, include=AGENT_INCLUDE
         )
         if existing_record is None:
-            raise Exception(f"Agent with ID {agent_id} not found")
+            raise _gone(agent_id, deploy, Exception(f"Agent with ID {agent_id} not found"))
         try:
-            existing_agent: Final[Mapping[str, object]] = dict(existing_record)
-
-            augment_agent: Final = {**existing_agent, **agent}
             update_data: Final[dict[str, object]] = {
                 **_patched_access_group_ids(agent),
-                **_patched_kill_switch(agent, existing_agent.get("kill_switch")),
+                **_restored_legacy_groups(deploy),
             }
-            if augment_agent.get("agent_name"):
-                update_data["agent_name"] = augment_agent.get("agent_name")
-            if "litellm_params" in agent:
-                existing_litellm_params: Final = parse_agent_litellm_params(existing_agent.get("litellm_params"))
-                update_data["litellm_params"] = safe_dumps(
-                    _restore_redacted_litellm_params(
-                        _dump_agent_params(agent.get("litellm_params") or _EMPTY_LITELLM_PARAMS),
-                        existing_litellm_params,
-                    )
-                )
-            if augment_agent.get("agent_card_params"):
-                update_data["agent_card_params"] = safe_dumps(augment_agent.get("agent_card_params"))
+            if agent.get("agent_name"):
+                update_data["agent_name"] = agent.get("agent_name")
+            # Snapshots are already JSON. Truncating deep values would make an exact restore impossible.
+            dump: Final = json.dumps if deploy is not None else safe_dumps
+            card: Final = agent.get("agent_card_params")
+            if card or (isinstance(deploy, AgentRollback) and "agent_card_params" in agent):
+                update_data["agent_card_params"] = dump(card or {})
 
             for rate_field in (
                 "tpm_limit",
@@ -857,6 +1347,7 @@ class AgentRegistry:
             if "extra_headers" in agent:
                 extra_headers_value: Final = agent.get("extra_headers")
                 update_data["extra_headers"] = extra_headers_value if extra_headers_value is not None else []
+            await _check_rollback_grants(prisma_client, agent_id, agent, deploy)
             permission_write: Final = await _permission_write(
                 agent, existing_record.object_permission_id, prisma_client
             )
@@ -864,18 +1355,28 @@ class AgentRegistry:
                 update_data["object_permission"] = permission_write
             # Patch agent in DB
             previous: Final = AgentResponse.model_validate(existing_record.model_dump())
-            patched_agent: Final = await agents_table(prisma_client).update(
-                where={"agent_id": agent_id},
-                data={
-                    **update_data,
-                    **await _managed_fields(agent, previous, updated_by, prisma_client),
-                    "updated_by": updated_by,
-                    "updated_at": datetime.now(timezone.utc),
-                },
-                include={"object_permission": True, "identity": True},
+            patch_data: Final = {
+                **update_data,
+                **await _managed_fields(agent, previous, updated_by, prisma_client),
+                "updated_by": updated_by,
+                "updated_at": datetime.now(timezone.utc),
+                "version": {"increment": 1},
+            }
+            patched_agent, restored = await _write_agent(
+                prisma_client,
+                lambda table, locked: table.update(
+                    where={"agent_id": agent_id},
+                    data={**patch_data, **_credential_fields(agent, locked, dump=dump)},
+                    include=AGENT_INCLUDE,
+                ),
+                agent_id=agent_id,
+                by=updated_by,
+                prepared_version=_prepared_version(agent, existing_record),
+                permission_id=existing_record.object_permission_id if permission_write is not None else None,
+                deploy=deploy,
             )
             if patched_agent is None:
-                raise ValueError(f"Agent not found, passed agent_id={agent_id}")
+                raise _gone(agent_id, deploy, ValueError(f"Agent not found, passed agent_id={agent_id}"))
         except HTTPException:
             raise
         except Exception as e:
@@ -885,7 +1386,7 @@ class AgentRegistry:
         else:
             written: Final = AgentResponse.model_validate(patched_agent.model_dump())
             await _evict_cached_bindings(previous.identity, written.identity)
-            return written
+            return written, restored
 
     async def update_agent_in_db(
         self,
@@ -904,26 +1405,11 @@ class AgentRegistry:
                 prisma_client=prisma_client,
                 updated_by=updated_by,
             )
-        # A PUT fully replaces litellm_params from the request body, so the
-        # existing row is read up front to restore any sensitive key the
-        # caller echoed back redacted (or omitted) rather than persisting
-        # the marker -- or nothing -- over the real stored credential.
-        existing_row: Final = await agents_table(prisma_client).find_unique(
-            where={"agent_id": agent_id}, include={"identity": True}
+        existing_row: Final = await agents_table(prisma_client, use_writer=True).find_unique(
+            where={"agent_id": agent_id}, include=AGENT_INCLUDE
         )
         try:
             agent_name: Final = agent.get("agent_name")
-            existing_litellm_params: Final = parse_agent_litellm_params(
-                existing_row.litellm_params if existing_row is not None else None
-            )
-
-            # Serialize litellm_params
-            litellm_params_obj: Final = agent.get("litellm_params", {})
-            litellm_params_dict: Final = _restore_redacted_litellm_params(
-                _dump_agent_params(litellm_params_obj), existing_litellm_params
-            )
-            litellm_params: Final[str] = safe_dumps(litellm_params_dict)
-
             # Serialize agent_card_params
             agent_card_params_obj: Final = agent.get("agent_card_params", {})
             agent_card_params_dict: Final[dict[str, object]] = _dump_agent_params(agent_card_params_obj)
@@ -936,17 +1422,11 @@ class AgentRegistry:
             )
             extra_headers_val_u: Final = agent.get("extra_headers") or []
             access_group_ids_val_u: Final = tuple(dict.fromkeys(agent.get("access_group_ids") or ()))
-            kill_switch_val_u: Final = serialize_agent_kill_switch(
-                agent.get("kill_switch"), existing_row.kill_switch if existing_row is not None else None
-            )
-
             update_data: Final[dict[str, object]] = {
                 "agent_name": agent_name,
-                "litellm_params": litellm_params,
                 "agent_card_params": agent_card_params,
                 "static_headers": static_headers_val_u,
                 "extra_headers": extra_headers_val_u,
-                "kill_switch": kill_switch_val_u,
                 "access_group_ids": access_group_ids_val_u,
                 "updated_by": updated_by,
                 "updated_at": datetime.now(timezone.utc),
@@ -969,19 +1449,24 @@ class AgentRegistry:
                 update_data["object_permission"] = permission_write
 
             previous: Final = AgentResponse.model_validate(existing_row.model_dump()) if existing_row else None
-            # Update agent in DB
-            updated_agent: Final = await agents_table(prisma_client).update(
-                where={"agent_id": agent_id},
-                data={
-                    **update_data,
-                    **await _managed_fields(
-                        agent,
-                        previous,
-                        updated_by,
-                        prisma_client,
-                    ),
-                },
-                include={"object_permission": True, "identity": True},
+            replace_data: Final = {
+                **update_data,
+                **await _managed_fields(agent, previous, updated_by, prisma_client),
+                "version": {"increment": 1},
+            }
+            updated_agent, _ = await _write_agent(
+                prisma_client,
+                lambda table, locked: table.update(
+                    where={"agent_id": agent_id},
+                    data={**replace_data, **_credential_fields(agent, locked, replace=True)},
+                    include=AGENT_INCLUDE,
+                ),
+                agent_id=agent_id,
+                by=updated_by,
+                prepared_version=_prepared_version(agent, existing_row),
+                permission_id=existing_row.object_permission_id
+                if permission_write is not None and existing_row
+                else None,
             )
 
             if updated_agent is None:
@@ -1012,7 +1497,8 @@ class AgentRegistry:
 
             agents: Final[list[dict[str, object]]] = []
             for agent in agents_from_db:
-                agent_dict = agent.model_dump()
+                agent_dict = dict(agent.model_dump())
+                agent_dict.pop("version", None)
                 # object_permission is eagerly loaded via include above
                 if agent.object_permission is not None:
                     try:
@@ -1061,6 +1547,18 @@ class AgentRegistry:
             return None
         except Exception as e:
             raise Exception(f"Error getting agent from DB: {e}")
+
+
+async def check_create_name(registry: AgentRegistry, client: PrismaClient, name: str) -> AgentResponse | None:
+    """Refuse a taken name or return the stale entry the new agent will replace."""
+    cached: Final = registry.get_agent_by_name(agent_name=name)
+    # A peer can still list a deleted agent. Only the writer knows who owns the name now.
+    if registry.has_config_agent_name(name) or (
+        cached is not None
+        and await AgentsRepository(client, use_writer=True).table.count(where={"agent_name": name}, take=1)
+    ):
+        raise HTTPException(status_code=400, detail=f"Agent with name {name} already exists")
+    return cached
 
 
 global_agent_registry: Final = AgentRegistry()

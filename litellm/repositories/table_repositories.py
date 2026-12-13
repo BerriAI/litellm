@@ -89,6 +89,10 @@ class AgentsRepository(PrismaTableRepository["prisma_models.LiteLLM_AgentsTable"
     table_name = "litellm_agentstable"
 
 
+class ResourceVersionRepository(PrismaTableRepository["prisma_models.LiteLLM_ResourceVersion"]):
+    table_name = "litellm_resourceversion"
+
+
 class AgentIdentityRepository(PrismaTableRepository["prisma_models.LiteLLM_AgentIdentity"]):
     table_name = "litellm_agentidentity"
 

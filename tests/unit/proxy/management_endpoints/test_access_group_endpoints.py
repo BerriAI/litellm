@@ -5,9 +5,9 @@ Tests for access group management endpoints.
 import types
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Final, TypeAlias
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,7 +20,7 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     UserAPIKeyAuth,
 )
-from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+from litellm.proxy.agent_endpoints.agent_registry import AGENT_INCLUDE, global_agent_registry
 from litellm.proxy.proxy_server import app
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
@@ -88,7 +88,24 @@ def _make_key_record(token: str, key_alias: str | None = None):
 
 
 @pytest.fixture
-def client_and_mocks(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ClientAndMocks]:
+def execute_raw() -> AsyncMock:
+    return AsyncMock(return_value=1)
+
+
+@pytest.fixture
+def find_agents() -> AsyncMock:
+    return AsyncMock(return_value=[])
+
+
+@pytest.fixture
+def delete_group() -> AsyncMock:
+    return AsyncMock(return_value=None)
+
+
+@pytest.fixture
+def client_and_mocks(
+    monkeypatch: pytest.MonkeyPatch, execute_raw: AsyncMock, find_agents: AsyncMock, delete_group: AsyncMock
+) -> Iterator[_ClientAndMocks]:
     """Setup mock prisma and admin auth for access group endpoints."""
     mock_access_group_table = MagicMock()
     mock_prisma = MagicMock()
@@ -127,7 +144,7 @@ def client_and_mocks(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ClientAndMock
             updated_by=data.get("updated_by"),
         )
     )
-    mock_access_group_table.delete = AsyncMock(return_value=None)
+    mock_access_group_table.delete = delete_group
 
     mock_team_table = MagicMock()
     mock_team_table.find_many = AsyncMock(return_value=[])
@@ -143,8 +160,7 @@ def client_and_mocks(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ClientAndMock
     mock_mcp_server_table.find_many = AsyncMock(return_value=[])
 
     mock_agents_table = MagicMock()
-    mock_agents_table.find_many = AsyncMock(return_value=[])
-    mock_agents_table.update = AsyncMock(return_value=None)
+    mock_agents_table.find_many = find_agents
 
     mock_vector_store_table = MagicMock()
     mock_vector_store_table.find_many = AsyncMock(return_value=[])
@@ -164,13 +180,15 @@ def client_and_mocks(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ClientAndMock
         return [{"team_id": team.team_id} for team in teams]
 
     @asynccontextmanager
-    async def mock_tx():
+    async def mock_tx(*, timeout: timedelta | None = None):
         tx = types.SimpleNamespace(
             query_raw=AsyncMock(side_effect=read_transaction_rows),
+            execute_raw=execute_raw,
             litellm_accessgrouptable=mock_access_group_table,
             litellm_teamtable=mock_team_table,
             litellm_verificationtoken=mock_key_table,
             litellm_agentstable=mock_agents_table,
+            litellm_resourceversion=types.SimpleNamespace(create=AsyncMock(), create_many=AsyncMock()),
         )
         yield tx
 
@@ -734,37 +752,41 @@ def test_delete_access_group_cleans_up_teams_and_keys(client_and_mocks):
     mock_access_group_table.delete.assert_awaited_once_with(where={"access_group_id": "ag-to-delete"})
 
 
-def test_delete_access_group_detaches_group_from_agents(client_and_mocks):
+def test_delete_access_group_detaches_group_from_agents(
+    client_and_mocks: _ClientAndMocks, execute_raw: AsyncMock, find_agents: AsyncMock, delete_group: AsyncMock
+) -> None:
     """Delete strips the group from every agent that had it attached, so agents are not left
     pointing at a group that no longer exists (which would deny them every model, server and agent)."""
-    client, mock_prisma, mock_access_group_table, _mock_cache, _mock_proxy_logging = client_and_mocks
-    mock_agents_table = mock_prisma.db.litellm_agentstable
+    client, _, mock_access_group_table, _, _ = client_and_mocks
 
     existing = _make_access_group_record(access_group_id="ag-to-delete")
     mock_access_group_table.find_unique = AsyncMock(return_value=existing)
 
-    agent_with_group = MagicMock()
-    agent_with_group.agent_id = "agent-1"
-    agent_with_group.access_group_ids = ["ag-keep", "ag-to-delete"]
-    mock_agents_table.find_many = AsyncMock(return_value=[agent_with_group])
-    global_agent_registry.register_agent(
-        AgentResponse(
-            agent_id="agent-1",
-            agent_name="detach-test-agent",
-            agent_card_params={"name": "detach-test-agent", "url": "http://localhost:9", "version": "1"},
-            access_group_ids=["ag-keep", "ag-to-delete"],
-        )
+    agent: Final = AgentResponse(
+        agent_id="agent-1",
+        agent_name="detach-test-agent",
+        agent_card_params={"name": "detach-test-agent", "url": "http://localhost:9", "version": "1"},
+        access_group_ids=["ag-keep", "ag-to-delete"],
+        updated_by="admin",
+        updated_at=datetime(2025, 1, 1, tzinfo=timezone.utc),
     )
+    detached: Final = agent.model_copy(update={"access_group_ids": ["ag-keep"]})
+    before: Final = types.SimpleNamespace(
+        **agent.model_dump(), version=0, agent_access_groups=[], model_dump=agent.model_dump
+    )
+    after: Final = types.SimpleNamespace(
+        **detached.model_dump(), version=1, agent_access_groups=[], model_dump=detached.model_dump
+    )
+    find_agents.side_effect = [[before], [after]]
+    global_agent_registry.register_agent(agent)
 
     try:
         resp = client.delete("/v1/access_group/ag-to-delete")
         assert resp.status_code == 204
 
-        mock_agents_table.update.assert_awaited_once_with(
-            where={"agent_id": "agent-1"},
-            data={"access_group_ids": ("ag-keep",)},
-        )
-        mock_access_group_table.delete.assert_awaited_once_with(where={"access_group_id": "ag-to-delete"})
+        execute_raw.assert_any_await(ANY, "ag-to-delete", ["agent-1"])
+        find_agents.assert_awaited_with(where={"agent_id": {"in": ("agent-1",)}}, include=AGENT_INCLUDE)
+        delete_group.assert_awaited_once_with(where={"access_group_id": "ag-to-delete"})
         registered = global_agent_registry.get_agent_by_id("agent-1")
         assert registered is not None
         assert tuple(registered.access_group_ids or ()) == ("ag-keep",)
@@ -772,9 +794,10 @@ def test_delete_access_group_detaches_group_from_agents(client_and_mocks):
         global_agent_registry.deregister_agent("detach-test-agent")
 
 
-def test_delete_access_group_without_attached_agents_leaves_agents_untouched(client_and_mocks):
-    client, mock_prisma, mock_access_group_table, _mock_cache, _mock_proxy_logging = client_and_mocks
-    mock_agents_table = mock_prisma.db.litellm_agentstable
+def test_delete_access_group_without_attached_agents_leaves_agents_untouched(
+    client_and_mocks: _ClientAndMocks, execute_raw: AsyncMock, find_agents: AsyncMock
+) -> None:
+    client, _, mock_access_group_table, _, _ = client_and_mocks
 
     mock_access_group_table.find_unique = AsyncMock(
         return_value=_make_access_group_record(access_group_id="ag-to-delete")
@@ -783,8 +806,10 @@ def test_delete_access_group_without_attached_agents_leaves_agents_untouched(cli
     resp = client.delete("/v1/access_group/ag-to-delete")
     assert resp.status_code == 204
 
-    mock_agents_table.find_many.assert_awaited_once_with(where={"access_group_ids": {"hasSome": ("ag-to-delete",)}})
-    mock_agents_table.update.assert_not_awaited()
+    find_agents.assert_awaited_once_with(
+        where={"access_group_ids": {"hasSome": ("ag-to-delete",)}}, include=AGENT_INCLUDE
+    )
+    execute_raw.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

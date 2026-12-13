@@ -12,6 +12,7 @@ import asyncio
 import os
 import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from types import MappingProxyType
 from typing import Annotated, Final, NamedTuple, TypedDict
 
@@ -37,7 +38,9 @@ from litellm.proxy.a2a.agent_card import (
     point_agent_card_at_proxy,
 )
 from litellm.proxy.agent_endpoints.agent_registry import (
+    AgentAlreadyDeleted,
     AgentIdWhere,
+    check_create_name,
     parse_agent_kill_switch,
     parse_agent_litellm_params,
     redact_sensitive_agent_litellm_params,
@@ -98,11 +101,6 @@ from litellm.types.proxy.management_endpoints.common_daily_activity import (
 )
 
 
-def _proxy_base_url(http_request: Request) -> str:
-    """Return the proxy's public base URL, preferring PROXY_BASE_URL when set."""
-    return get_custom_url(str(http_request.base_url), route=None)
-
-
 def _validate_protocol_version(upstream_card: AgentCard | None) -> None:
     """Reject an agent card pinning an unsupported A2A protocol version."""
     version: Final = upstream_card.get("protocolVersion") if upstream_card else None
@@ -116,15 +114,15 @@ def _validate_protocol_version(upstream_card: AgentCard | None) -> None:
         )
 
 
-def _build_merged_agent_card(
+def merged_agent_card(
     upstream_card: AgentCard | None,
     *,
     agent_id: str,
-    http_request: Request,
+    request_base_url: str,
     agent_name: str | None = None,
-) -> dict[str, object]:
+) -> Mapping[str, object]:
     """Apply the LiteLLM-fronting merge to ``upstream_card`` for ``agent_id``."""
-    proxy_base: Final = _proxy_base_url(http_request)
+    proxy_base: Final = get_custom_url(request_base_url, route=None)
     _validate_protocol_version(upstream_card)
     # Prefer a card-supplied ``name`` (the discovery UI exposes an editable
     # "Name (shown to API clients)" field that flows into
@@ -209,7 +207,7 @@ def _non_admin_agent_card(
     }
 
 
-def _redact_sensitive_agent_fields(
+def redact_sensitive_agent_fields(
     agents: Sequence[AgentResponse],
     *,
     is_admin: bool,
@@ -433,7 +431,7 @@ async def get_agents(
         Query(ge=1, le=100, description="With query: the maximum number of ranked agents to return."),
     ] = DEFAULT_AGENT_SEARCH_TOP_K,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),  # Used for auth
-):
+) -> Sequence[AgentResponse]:
     """
     Example usage:
     ```
@@ -528,15 +526,15 @@ async def get_agents(
             user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
             or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
         )
-        returned_agents = _redact_sensitive_agent_fields(
+        redacted: Final = redact_sensitive_agent_fields(
             returned_agents,
             is_admin=is_admin,
             request_base_url=str(request.base_url),
         )
 
         if query is None:
-            return returned_agents
-        return await _rank_agents_by_query(query, returned_agents, top_k, user_api_key_dict)
+            return redacted
+        return await _rank_agents_by_query(query, redacted, top_k, user_api_key_dict)
     except HTTPException:
         raise
     except Exception as e:
@@ -653,7 +651,7 @@ async def create_agent(
     request: AgentConfig,
     http_request: Request,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+) -> AgentResponse:
     """
     Create a new agent
 
@@ -707,13 +705,8 @@ async def create_agent(
         _validate_managed_identity_request(request)
         reject_legacy_identity(request.get("litellm_params"))
 
-        # check for naming conflicts
-        existing_agent: Final = AGENT_REGISTRY.get_agent_by_name(agent_name=request.get("agent_name"))
-        if existing_agent is not None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Agent with name {request.get('agent_name')} already exists",
-            )
+        agent_name: Final = request["agent_name"]
+        existing_agent: Final = await check_create_name(AGENT_REGISTRY, prisma_client, agent_name)
 
         # Apply the LiteLLM-fronting merge only when the admin actually
         # provided an agent card. Plain chat/LLM agents register without
@@ -727,10 +720,10 @@ async def create_agent(
             # Pre-generate the agent_id so the merged card can reference it
             # in ``supportedInterfaces`` before the DB row exists.
             new_agent_id = str(uuid.uuid4())
-            merged_card: Final = _build_merged_agent_card(
+            merged_card: Final = merged_agent_card(
                 upstream_card,
                 agent_id=new_agent_id,
-                http_request=http_request,
+                request_base_url=str(http_request.base_url),
                 agent_name=request.get("agent_name"),
             )
             agent_to_create = {**request, "agent_card_params": merged_card}
@@ -742,12 +735,11 @@ async def create_agent(
             agent_id=new_agent_id,
         )
 
-        agent_name: Final = result.agent_name
         agent_id: Final = result.agent_id
 
         # Also register in memory
         try:
-            AGENT_REGISTRY.register_agent(agent_config=result)
+            await AGENT_REGISTRY.publish_write(existing_agent, result, prisma_client)
             verbose_proxy_logger.info("Successfully registered agent '%s' (ID: %s) in memory", agent_name, agent_id)
         except Exception as reg_error:
             verbose_proxy_logger.warning(
@@ -756,7 +748,7 @@ async def create_agent(
 
         # The caller is a proxy admin (enforced above); litellm_params
         # secrets are still never echoed back in the response.
-        return _redact_sensitive_agent_fields(
+        return redact_sensitive_agent_fields(
             (result,),
             is_admin=True,
             request_base_url=str(http_request.base_url),
@@ -779,7 +771,7 @@ async def get_agent_by_id(
     agent_id: str,
     request: Request,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+) -> AgentResponse:
     """
     Get a specific agent by ID
 
@@ -840,13 +832,11 @@ async def get_agent_by_id(
             user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
             or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value
         )
-        agent = _redact_sensitive_agent_fields(
+        return redact_sensitive_agent_fields(
             (agent,),
             is_admin=is_admin,
             request_base_url=str(request.base_url),
         )[0]
-
-        return agent
     except HTTPException:
         raise
     except Exception as e:
@@ -865,7 +855,7 @@ async def update_agent(
     request: AgentConfig,
     http_request: Request,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+) -> AgentResponse:
     """
     Update an existing agent
 
@@ -929,14 +919,15 @@ async def update_agent(
         upstream_card: Final = request.get("agent_card_params")
         agent_to_update: AgentConfig = request
         if upstream_card is not None:
-            merged_card: Final = _build_merged_agent_card(
+            merged_card: Final = merged_agent_card(
                 upstream_card,
                 agent_id=agent_id,
-                http_request=http_request,
+                request_base_url=str(http_request.base_url),
                 agent_name=request.get("agent_name"),
             )
             agent_to_update = {**request, "agent_card_params": merged_card}
 
+        cached: Final = AGENT_REGISTRY.get_agent_by_id(agent_id)
         result: Final = await AGENT_REGISTRY.update_agent_in_db(
             agent_id=agent_id,
             agent=agent_to_update,
@@ -944,16 +935,13 @@ async def update_agent(
             updated_by=updated_by,
         )
 
-        # deregister in memory
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
-        # register in memory
-        AGENT_REGISTRY.register_agent(agent_config=result)
+        await AGENT_REGISTRY.publish_write(cached, result, prisma_client)
 
         verbose_proxy_logger.info(
             "Successfully updated agent '%s' (ID: %s) in memory", existing_agent.get("agent_name"), agent_id
         )
 
-        return _redact_sensitive_agent_fields(
+        return redact_sensitive_agent_fields(
             (result,),
             is_admin=True,
             request_base_url=str(http_request.base_url),
@@ -976,7 +964,7 @@ async def patch_agent(
     request: PatchAgentRequest,
     http_request: Request,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+) -> AgentResponse:
     """
     Update an existing agent
 
@@ -1041,14 +1029,15 @@ async def patch_agent(
         patch_payload: PatchAgentRequest = request
         upstream_card: Final = request.get("agent_card_params")
         if upstream_card is not None:
-            merged_card: Final = _build_merged_agent_card(
+            merged_card: Final = merged_agent_card(
                 upstream_card,
                 agent_id=agent_id,
-                http_request=http_request,
+                request_base_url=str(http_request.base_url),
                 agent_name=request.get("agent_name"),
             )
             patch_payload = {**request, "agent_card_params": merged_card}
 
+        cached: Final = AGENT_REGISTRY.get_agent_by_id(agent_id)
         result: Final = await AGENT_REGISTRY.patch_agent_in_db(
             agent_id=agent_id,
             agent=patch_payload,
@@ -1056,16 +1045,13 @@ async def patch_agent(
             updated_by=updated_by,
         )
 
-        # deregister in memory
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
-        # register in memory
-        AGENT_REGISTRY.register_agent(agent_config=result)
+        await AGENT_REGISTRY.publish_write(cached, result, prisma_client)
 
         verbose_proxy_logger.info(
             "Successfully updated agent '%s' (ID: %s) in memory", existing_agent.get("agent_name"), agent_id
         )
 
-        return _redact_sensitive_agent_fields(
+        return redact_sensitive_agent_fields(
             (result,),
             is_admin=True,
             request_base_url=str(http_request.base_url),
@@ -1079,13 +1065,14 @@ async def patch_agent(
 
 @router.delete(
     "/v1/agents/{agent_id}",
+    response_model=None,
     tags=["Agents"],
     dependencies=[Depends(user_api_key_auth)],
 )
 async def delete_agent(
     agent_id: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
-):
+) -> Mapping[str, str]:
     """
     Delete an agent
 
@@ -1122,9 +1109,12 @@ async def delete_agent(
         if existing_agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found in DB.")
 
-        await AGENT_REGISTRY.delete_agent_from_db(agent_id=agent_id, prisma_client=prisma_client)
+        with suppress(AgentAlreadyDeleted):
+            await AGENT_REGISTRY.delete_agent_from_db(
+                agent_id=agent_id, prisma_client=prisma_client, deleted_by=user_api_key_dict.user_id or "unknown"
+            )
 
-        AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
+        await AGENT_REGISTRY.publish_deletion(agent_id)
 
         return {"message": f"Agent {agent_id} deleted successfully"}
     except HTTPException:

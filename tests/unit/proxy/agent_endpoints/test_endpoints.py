@@ -128,8 +128,7 @@ def test_update_agent_success(mock_prisma_client, mock_user_api_key_auth, monkey
 
     mock_registry = MagicMock()
     mock_registry.update_agent_in_db = AsyncMock(return_value=_sample_agent_response(agent_id="agent-123"))
-    mock_registry.deregister_agent = MagicMock()
-    mock_registry.register_agent = MagicMock()
+    mock_registry.publish_write = AsyncMock()
     monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", mock_registry)
 
     response = client.put(
@@ -169,7 +168,8 @@ class _AgentPersistence:
     async def update(self, *, data: Mapping[str, object], **kwargs: object) -> LiteLLM_AgentsTable:
         from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row
 
-        self.row = _stored_agent_row({**self.row.model_dump(), **data})
+        assert data["version"] == {"increment": 1}
+        self.row = _stored_agent_row({**self.row.model_dump(), **data, "version": self.row.version + 1})
         return self.row
 
 
@@ -180,7 +180,7 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
 ) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
-    from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row
+    from tests.unit.proxy.agent_endpoints.test_agent_registry import _prisma_client, _stored_agent_row
 
     runtime: Final = {
         "agent_card_params": {} if cardless else _sample_agent_card_params(),
@@ -192,11 +192,10 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
     }
     row: Final = _stored_agent_row(runtime)
     table: Final = _AgentPersistence(row)
-    database: Final = SimpleNamespace(
-        litellm_agentstable=table,
-        litellm_verificationtoken=SimpleNamespace(find_many=AsyncMock(return_value=[])),
-    )
-    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+    prisma: Final = _prisma_client()
+    prisma.db.litellm_agentstable = table
+    prisma.db.litellm_verificationtoken = SimpleNamespace(find_many=AsyncMock(return_value=[]))
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", AgentRegistry())
 
     response: Final = client.request(
@@ -205,6 +204,7 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
     assert response.status_code == 200, response.text
     readback: Final = client.get("/v1/agents/agent-123")
     assert readback.status_code == 200, readback.text
+    assert [snapshot["version"] for snapshot in prisma.db.snapshots] == [0, 1]
     stored: Final = AgentResponse.model_validate(table.row.model_dump())
     expected: Final = AgentResponse.model_validate(row.model_dump()).model_copy(
         update={"agent_name": "Renamed agent", "enabled": False}
@@ -609,13 +609,14 @@ class TestAgentRBACProxyAdmin:
     def _setup(self, monkeypatch):
         self.admin_client = _make_app_with_role(LitellmUserRoles.PROXY_ADMIN)
         self.mock_registry = MagicMock()
+        self.mock_registry.has_config_agent_name.return_value = False
+        self.mock_registry.publish_write = AsyncMock()
         monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", self.mock_registry)
 
     def test_should_allow_admin_to_create_agent(self, monkeypatch):
         with patch("litellm.proxy.proxy_server.prisma_client"):
             self.mock_registry.get_agent_by_name = MagicMock(return_value=None)
             self.mock_registry.add_agent_to_db = AsyncMock(return_value=_sample_agent_response())
-            self.mock_registry.register_agent = MagicMock()
             resp = self.admin_client.post(
                 "/v1/agents",
                 json=_sample_agent_config(),
@@ -648,7 +649,6 @@ class TestAgentRBACProxyAdmin:
         with patch("litellm.proxy.proxy_server.prisma_client"):
             self.mock_registry.get_agent_by_name = MagicMock(return_value=None)
             self.mock_registry.add_agent_to_db = AsyncMock(return_value=_sample_agent_response())
-            self.mock_registry.register_agent = MagicMock()
 
             self.admin_client.post(
                 "/v1/agents",
@@ -687,7 +687,6 @@ class TestAgentRBACProxyAdmin:
                     },
                 )
             )
-            self.mock_registry.register_agent = MagicMock()
 
             resp = self.admin_client.post(
                 "/v1/agents",
@@ -726,8 +725,6 @@ class TestAgentRBACProxyAdmin:
                     litellm_params={"aws_secret_access_key": SENTINEL_AGENT_API_KEY},
                 )
             )
-            self.mock_registry.deregister_agent = MagicMock()
-            self.mock_registry.register_agent = MagicMock()
 
             resp = self.admin_client.put(
                 "/v1/agents/agent-123",
@@ -761,8 +758,6 @@ class TestAgentRBACProxyAdmin:
                     litellm_params={"aws_secret_access_key": SENTINEL_AGENT_API_KEY},
                 )
             )
-            self.mock_registry.deregister_agent = MagicMock()
-            self.mock_registry.register_agent = MagicMock()
 
             resp = self.admin_client.patch(
                 "/v1/agents/agent-123",
@@ -783,7 +778,7 @@ class TestAgentRBACProxyAdmin:
         with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
             mock_prisma.db.litellm_agentstable.find_unique = AsyncMock(return_value=existing)
             self.mock_registry.delete_agent_from_db = AsyncMock()
-            self.mock_registry.deregister_agent = MagicMock()
+            self.mock_registry.publish_deletion = AsyncMock()
             resp = self.admin_client.delete("/v1/agents/agent-123", headers={"Authorization": "Bearer k"})
             assert resp.status_code == 200
 
@@ -796,6 +791,8 @@ class TestAgentProtocolVersionValidation:
     def _setup(self, monkeypatch):
         self.admin_client = _make_app_with_role(LitellmUserRoles.PROXY_ADMIN)
         self.mock_registry = MagicMock()
+        self.mock_registry.has_config_agent_name.return_value = False
+        self.mock_registry.publish_write = AsyncMock()
         monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", self.mock_registry)
 
     def _create_agent_with_protocol_version(self, protocol_version: str):
@@ -804,7 +801,6 @@ class TestAgentProtocolVersionValidation:
         with patch("litellm.proxy.proxy_server.prisma_client"):
             self.mock_registry.get_agent_by_name = MagicMock(return_value=None)
             self.mock_registry.add_agent_to_db = AsyncMock(return_value=_sample_agent_response())
-            self.mock_registry.register_agent = MagicMock()
             return self.admin_client.post(
                 "/v1/agents",
                 json=config,
@@ -1200,21 +1196,20 @@ class TestCheckAgentUrlHealth:
     "base_url",
     ["http://0.0.0.0:4000/", "http://localhost:4000/", "https://api.example.com/"],
 )
-def test_merged_agent_card_url_has_no_double_slash_without_proxy_base_url(monkeypatch, base_url):
+def test_merged_agent_card_url_has_no_double_slash_without_proxy_base_url(
+    monkeypatch: pytest.MonkeyPatch, base_url: str
+) -> None:
     """Without PROXY_BASE_URL, request.base_url carries a trailing slash; the merged
     card's supportedInterfaces URL must still join cleanly (no `//a2a`)."""
-    from litellm.proxy.agent_endpoints.endpoints import _build_merged_agent_card
+    from litellm.proxy.agent_endpoints.endpoints import merged_agent_card
 
     monkeypatch.delenv("PROXY_BASE_URL", raising=False)
     monkeypatch.delenv("SERVER_ROOT_PATH", raising=False)
 
-    http_request = MagicMock()
-    http_request.base_url = base_url
-
-    merged = _build_merged_agent_card(
+    merged: Final = merged_agent_card(
         _sample_agent_card_params(),
         agent_id="agent-xyz",
-        http_request=http_request,
+        request_base_url=base_url,
         agent_name="Test Agent",
     )
 
@@ -1308,7 +1303,7 @@ def test_jwt_authentication_status_does_not_require_virtual_keys(
     monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": enabled})
     monkeypatch.setattr(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth(agent_id_jwt_field=claim_field))
     agent: Final = _sample_agent_response()
-    response: Final = agent_endpoints._redact_sensitive_agent_fields(
+    response: Final = agent_endpoints.redact_sensitive_agent_fields(
         (agent,),
         is_admin=True,
         request_base_url="http://testserver",
