@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT call.position AS \"position!\"\nFROM unnest($1::text[], $2::timestamp[]) WITH ORDINALITY AS call(litellm_call_id, start_time, position)\nWHERE EXISTS (\n    SELECT 1 FROM \"LiteLLM_SpendLogs\" AS log\n    WHERE log.litellm_call_id = call.litellm_call_id\n      AND log.\"startTime\" - call.start_time BETWEEN interval '-1 millisecond' AND interval '1 millisecond'\n)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "position!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TimestampArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b3119360cb61eb302c2734e142bf58fcf49f331efdd74d964a24ccc0061d580b"
+}

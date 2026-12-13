@@ -26,6 +26,7 @@ use litellm_db::Error;
 use serde::Serialize;
 use serde_json::{Value, value::RawValue};
 use sqlx::types::Json;
+use uuid::Uuid;
 
 use super::queries;
 use super::record::{JsonText, SpendLogDelivery, SpendLogRecord, SpendLogWrite};
@@ -197,22 +198,27 @@ const COST_ROW_REQUEST_ID_SUFFIXES: [&str; 5] = [
     "_guardrail_cost",
 ];
 
-/// `log` under its own call id with the provider's response id kept in `metadata.response_id`,
-/// or `None` when the row has no call id of its own to move to.
-fn under_its_call_id(log: &SpendLogRecord) -> Option<SpendLogRecord> {
-    let call_id = log
-        .litellm_call_id
-        .as_ref()
-        .filter(|call_id| !call_id.is_empty() && **call_id != log.request_id)?;
+/// The call id of a log that is one request's own row, or `None` when the row is not one or names
+/// no call.
+fn call_id_of_its_request(log: &SpendLogRecord) -> Option<&str> {
     if !CALL_TYPES_LOGGED_PER_REQUEST.contains(&log.call_type.as_str()) {
         return None;
     }
-    if COST_ROW_REQUEST_ID_SUFFIXES
-        .iter()
-        .any(|suffix| call_id.ends_with(suffix))
-    {
-        return None;
-    }
+    log.litellm_call_id
+        .as_deref()
+        .filter(|call_id| !call_id.is_empty())
+}
+
+/// Whether a log may be stored under `call_id` when its own `request_id` is taken.
+fn is_free_to_hold_a_log(call_id: &str, log: &SpendLogRecord) -> bool {
+    call_id != log.request_id
+        && !COST_ROW_REQUEST_ID_SUFFIXES
+            .iter()
+            .any(|suffix| call_id.ends_with(suffix))
+}
+
+/// `log` under `request_id` with the provider's response id kept in `metadata.response_id`.
+fn stored_under(log: &SpendLogRecord, request_id: &str) -> Option<SpendLogRecord> {
     let mut metadata: BTreeMap<String, Box<RawValue>> = log
         .metadata
         .as_ref()
@@ -223,7 +229,7 @@ fn under_its_call_id(log: &SpendLogRecord) -> Option<SpendLogRecord> {
         serde_json::value::to_raw_value(&log.request_id).ok()?,
     );
     Some(SpendLogRecord {
-        request_id: call_id.clone(),
+        request_id: request_id.to_owned(),
         metadata: Some(JsonText::new(serde_json::to_string(&metadata).ok()?).ok()?),
         ..log.clone()
     })
@@ -236,9 +242,29 @@ struct DeliveryMove<'a> {
     request_id: &'a str,
 }
 
-/// Writes the logs of accepted deliveries. A log whose `request_id` another call already holds,
-/// in this commit or in the table, is written under its call id and its delivery moved with it.
-/// A second log of the call that holds the id stays skipped.
+/// Inserts `moved` logs and returns the ones the table took.
+async fn insert_moved<'a>(
+    transaction: &mut impl Connections,
+    moved: Vec<(&'a SpendLogDelivery, SpendLogRecord)>,
+) -> Result<Vec<(&'a SpendLogDelivery, SpendLogRecord)>, Error> {
+    if moved.is_empty() {
+        return Ok(moved);
+    }
+    let logs: Vec<&SpendLogRecord> = moved.iter().map(|(_, log)| log).collect();
+    let stored = transaction
+        .with(Side::Writer, async |db| {
+            queries::insert_spend_log_rows(db, json_text(&logs)?).await
+        })
+        .await?;
+    Ok(moved
+        .into_iter()
+        .filter(|(_, log)| stored.contains(&log.request_id))
+        .collect())
+}
+
+/// Writes the logs of accepted deliveries. A log whose `request_id` is taken, in this commit or
+/// in the table, is written under its call id, or under an id made here when that is taken too,
+/// and its delivery moved with it. A call that already has a log stays skipped.
 async fn write_logs(
     transaction: &mut impl Connections,
     logged: &[(&SpendLogDelivery, &SpendLogRecord)],
@@ -256,43 +282,65 @@ async fn write_logs(
             queries::insert_spend_log_rows(db, json_text(&first_logs)?).await
         })
         .await?;
-    let unstored: Vec<_> = firsts
+    let unstored: Vec<(&SpendLogDelivery, &SpendLogRecord, &str)> = firsts
         .iter()
         .filter(|(_, log)| !inserted.contains(&log.request_id))
         .chain(repeats.iter())
         .filter(|(delivery, _)| !delivery.is_batch)
+        .filter_map(|(delivery, log)| Some((*delivery, *log, call_id_of_its_request(log)?)))
         .collect();
     if unstored.is_empty() {
         return Ok(());
     }
-    let taken: Vec<String> = unstored
+    let call_ids: Vec<String> = unstored
         .iter()
-        .map(|(_, log)| log.request_id.clone())
+        .map(|(_, _, call_id)| (*call_id).to_owned())
         .collect();
-    let holders: BTreeMap<String, Option<String>> = transaction
+    let started: Vec<_> = unstored.iter().map(|(_, log, _)| log.start_time).collect();
+    let already_logged: BTreeSet<i64> = transaction
         .with(Side::Writer, async |db| {
-            queries::spend_log_call_ids(db, &taken).await
+            queries::spend_log_calls_already_logged(db, &call_ids, &started).await
         })
         .await?
         .into_iter()
         .collect();
-    let moved: Vec<(&SpendLogDelivery, SpendLogRecord)> = unstored
-        .into_iter()
-        .filter(|(_, log)| holders.get(&log.request_id) != Some(&log.litellm_call_id))
-        .filter_map(|(delivery, log)| Some((*delivery, under_its_call_id(log)?)))
-        .collect();
-    if moved.is_empty() {
-        return Ok(());
-    }
-    let moved_logs: Vec<&SpendLogRecord> = moved.iter().map(|(_, log)| log).collect();
-    let stored = transaction
-        .with(Side::Writer, async |db| {
-            queries::insert_spend_log_rows(db, json_text(&moved_logs)?).await
-        })
-        .await?;
+    let mut calls = BTreeSet::new();
+    let mut taken = BTreeSet::new();
+    let (under_call_id, without_one): (Vec<_>, Vec<_>) = (1_i64..)
+        .zip(unstored)
+        .filter(|(position, _)| !already_logged.contains(position))
+        .map(|(_, call)| call)
+        .filter(|(_, log, call_id)| calls.insert((*call_id, log.start_time)))
+        .partition(|(_, log, call_id)| {
+            is_free_to_hold_a_log(call_id, log) && taken.insert(*call_id)
+        });
+    let moved = insert_moved(
+        transaction,
+        under_call_id
+            .iter()
+            .filter_map(|(delivery, log, call_id)| Some((*delivery, stored_under(log, call_id)?)))
+            .collect(),
+    )
+    .await?;
+    let made = insert_moved(
+        transaction,
+        under_call_id
+            .iter()
+            .filter(|(delivery, _, _)| {
+                !moved
+                    .iter()
+                    .any(|(stored, _)| stored.delivery_id == delivery.delivery_id)
+            })
+            .chain(without_one.iter())
+            .filter_map(|(delivery, log, _)| {
+                Some((*delivery, stored_under(log, &Uuid::new_v4().to_string())?))
+            })
+            .collect(),
+    )
+    .await?;
     let moves: Vec<DeliveryMove<'_>> = moved
         .iter()
-        .filter(|(_, log)| stored.contains(&log.request_id))
+        .chain(made.iter())
         .map(|(delivery, log)| DeliveryMove {
             delivery_id: &delivery.delivery_id,
             request_id: &log.request_id,
@@ -369,8 +417,8 @@ mod tests {
     use sqlx::{PgExecutor, PgPool};
 
     use super::{
-        commit_ledger, first_write_per_delivery, json_text, queries, under_its_call_id,
-        write_ledger,
+        call_id_of_its_request, commit_ledger, first_write_per_delivery, is_free_to_hold_a_log,
+        json_text, queries, stored_under, write_ledger,
     };
     use crate::{
         spend_log::record::{JsonText, SpendLogDelivery, SpendLogRecord, SpendLogWrite},
@@ -757,6 +805,83 @@ mod tests {
         Ok(())
     }
 
+    const LOGS_OF_A_CALL: &str = r#"SELECT request_id FROM "LiteLLM_SpendLogs" WHERE litellm_call_id = ANY($1) ORDER BY "startTime""#;
+
+    fn started(write: SpendLogWrite, start: &str) -> SpendLogWrite {
+        SpendLogWrite {
+            log: write.log.map(|log| SpendLogRecord {
+                start_time: at(start),
+                ..log
+            }),
+            ..write
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn requests_sharing_a_provider_id_and_a_call_id_are_each_logged_once(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        let first = [
+            request("shared-delivery-1", "shared-id", "shared-call"),
+            started(
+                request("shared-delivery-2", "shared-id", "shared-call"),
+                "2026-11-02 12:00:05",
+            ),
+            started(
+                request("shared-delivery-3", "shared-id", "shared-call"),
+                "2026-11-02 12:00:06",
+            ),
+        ];
+        let again = [
+            started(
+                request("shared-delivery-4", "shared-id", "shared-call"),
+                "2026-11-02 12:00:06",
+            ),
+            started(
+                request("shared-delivery-5", "shared-id", "shared-call"),
+                "2026-11-02 12:00:07",
+            ),
+        ];
+        let first_writes: Vec<&SpendLogWrite> = first.iter().collect();
+        let again_writes: Vec<&SpendLogWrite> = again.iter().collect();
+
+        write_ledger(&mut OneTransaction(&mut tx), &first_writes).await?;
+        write_ledger(&mut OneTransaction(&mut tx), &again_writes).await?;
+
+        let logs = ids(&mut *tx, LOGS_OF_A_CALL, &["shared-call"]).await?;
+        assert_eq!(logs.len(), 4);
+        assert_eq!(
+            logs.get(..2),
+            Some(["shared-id".to_owned(), "shared-call".to_owned()].as_slice())
+        );
+        assert_eq!(
+            ids(
+                &mut *tx,
+                DELIVERY_REQUEST_IDS,
+                &["shared-delivery-3", "shared-delivery-5"]
+            )
+            .await?
+            .len(),
+            2
+        );
+        assert_eq!(
+            ids(
+                &mut *tx,
+                r#"SELECT delivery.request_id FROM "LiteLLM_SpendLogDelivery" AS delivery JOIN "LiteLLM_SpendLogs" AS log USING (request_id) WHERE delivery.delivery_id = ANY($1) ORDER BY 1"#,
+                &["shared-delivery-1", "shared-delivery-2", "shared-delivery-3", "shared-delivery-5"]
+            )
+            .await?
+            .len(),
+            4
+        );
+        tx.rollback().await?;
+        Ok(())
+    }
+
     #[rstest]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
@@ -785,6 +910,14 @@ mod tests {
         assert_eq!(
             ids(&mut *tx, LOGS, &["shaped-id", &job_cost_row]).await?,
             ["shaped-id"]
+        );
+        assert_eq!(
+            ids(&mut *tx, LOGS_OF_A_CALL, &[&job_cost_row]).await?,
+            ids(&mut *tx, DELIVERY_REQUEST_IDS, &["shaped-delivery-2"]).await?
+        );
+        assert_eq!(
+            ids(&mut *tx, LOGS_OF_A_CALL, &[&job_cost_row]).await?.len(),
+            1
         );
         tx.rollback().await?;
         Ok(())
@@ -862,7 +995,9 @@ mod tests {
             ..row("provider-id")
         };
 
-        let moved = under_its_call_id(&log);
+        let moved = call_id_of_its_request(&log)
+            .filter(|call_id| is_free_to_hold_a_log(call_id, &log))
+            .and_then(|call_id| stored_under(&log, call_id));
 
         assert_eq!(
             moved.as_ref().map(|log| (

@@ -3,7 +3,8 @@ Spend logs repository: the ledger write of request logs with their accounting de
 spend sums budget counters reseed from.
 """
 
-from collections.abc import Mapping, Sequence
+import uuid
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from itertools import groupby
@@ -79,20 +80,41 @@ _COST_ROW_REQUEST_ID_SUFFIXES: Final = (
 )
 
 
-def _under_its_call_id(row: Mapping[str, object]) -> Mapping[str, object] | None:
-    """The row under its own call id with the provider's response id kept in metadata.response_id, for a
-    completion, embedding or response whose provider answered an earlier request with the same id."""
+_CALLS_ALREADY_LOGGED: Final = """SELECT call.position::integer AS position
+FROM unnest($1::text[], $2::text[]) WITH ORDINALITY AS call(litellm_call_id, started, position)
+WHERE EXISTS (
+    SELECT 1 FROM "LiteLLM_SpendLogs" AS log
+    WHERE log.litellm_call_id = call.litellm_call_id
+      AND log."startTime" - (call.started::timestamptz AT TIME ZONE 'UTC')
+          BETWEEN interval '-1 millisecond' AND interval '1 millisecond'
+)"""
+
+_Call = tuple[str, str]
+
+
+def _call_of_its_request(row: Mapping[str, object]) -> _Call | None:
+    """The call id and UTC start of a completion, embedding or response row, which is one request's own log."""
     call_id: Final = row.get("litellm_call_id")
-    if not isinstance(call_id, str) or call_id in {"", row["request_id"]}:
+    started: Final = row.get("startTime")
+    if not isinstance(call_id, str) or not call_id or row.get("call_type") not in _CALL_TYPES_LOGGED_PER_REQUEST:
         return None
-    if call_id.endswith(_COST_ROW_REQUEST_ID_SUFFIXES):
+    if not isinstance(started, (str, datetime)):
         return None
-    if row.get("call_type") not in _CALL_TYPES_LOGGED_PER_REQUEST:
-        return None
+    at: Final = datetime.fromisoformat(started) if isinstance(started, str) else started
+    utc: Final = at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at.astimezone(timezone.utc)
+    return call_id, utc.isoformat()
+
+
+def _is_free_to_hold_a_log(call_id: str, row: Mapping[str, object]) -> bool:
+    return call_id != row["request_id"] and not call_id.endswith(_COST_ROW_REQUEST_ID_SUFFIXES)
+
+
+def _stored_under(row: Mapping[str, object], request_id: str) -> Mapping[str, object]:
+    """The row under ``request_id`` with the provider's response id kept in metadata.response_id."""
     stored: Final = row.get("metadata")
     parsed: Final = _SPEND_LOG_METADATA.validate_json(stored) if isinstance(stored, str) else stored
     metadata: Final = _SPEND_LOG_FIELDS.validate_python(parsed) if isinstance(parsed, Mapping) else {}
-    return {**row, "request_id": call_id, "metadata": safe_dumps({**metadata, "response_id": row["request_id"]})}
+    return {**row, "request_id": request_id, "metadata": safe_dumps({**metadata, "response_id": row["request_id"]})}
 
 
 class SpendLogOwner(str, Enum):
@@ -141,25 +163,45 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
         return legacy_count + accepted
 
     async def _insert_without_ledger(self, rows: Sequence[Mapping[str, object]]) -> int:
-        """A log whose request_id another call's log already holds is stored under its own call id, so a provider
-        that answers every request with one response id cannot leave a request without its log."""
+        """A log whose request_id is taken is stored under its own call id, or under an id made here when that is
+        taken too, so a provider that answers every request with one response id cannot leave a request without
+        its log. A call that already has a log stays skipped."""
         inserted: Final = await self.table.create_many(data=rows, skip_duplicates=True)
-        movable: Final = tuple(row for row in rows if _under_its_call_id(row) is not None)
-        if inserted == len(rows) or not movable:
+        calls: Final = {call: row for row in reversed(rows) if (call := _call_of_its_request(row)) is not None}
+        if inserted == len(rows) or not calls:
             return inserted
         database: Final = require_attributes(self._connected_client(), _RawQueryWriterClientView, "writer_db").writer_db
-        holders: Final = await database.query_raw(
-            'SELECT request_id, litellm_call_id FROM "LiteLLM_SpendLogs" WHERE request_id = ANY($1::text[])',
-            [str(row["request_id"]) for row in movable],
+        unlogged: Final = await self._calls_without_a_log(database, calls)
+        under_call_id: Final = {
+            call[0]: (call, row) for call, row in reversed(unlogged.items()) if _is_free_to_hold_a_log(call[0], row)
+        }
+        moved: Final = await self._insert_moved(
+            _stored_under(row, call_id) for call_id, (_, row) in under_call_id.items()
         )
-        held_by: Final = {str(holder["request_id"]): holder["litellm_call_id"] for holder in holders}
-        held_by_another_call: Final = tuple(
-            row for row in movable if held_by.get(str(row["request_id"])) != row.get("litellm_call_id")
+        holding_its_call_id: Final = dict(under_call_id.values())
+        unmoved: Final = (
+            await self._calls_without_a_log(database, holding_its_call_id) if moved < len(holding_its_call_id) else {}
         )
-        moved: Final = tuple(
-            rekeyed for rekeyed in map(_under_its_call_id, held_by_another_call) if rekeyed is not None
+        without_one: Final = tuple(row for call, row in unlogged.items() if call not in holding_its_call_id)
+        made: Final = await self._insert_moved(
+            _stored_under(row, str(uuid.uuid4())) for row in (*unmoved.values(), *without_one)
         )
-        return inserted + (await self.table.create_many(data=moved, skip_duplicates=True) if moved else 0)
+        return inserted + moved + made
+
+    async def _insert_moved(self, rows: Iterable[Mapping[str, object]]) -> int:
+        moved: Final = tuple(rows)
+        return await self.table.create_many(data=moved, skip_duplicates=True) if moved else 0
+
+    @staticmethod
+    async def _calls_without_a_log(
+        database: LedgerTransaction, calls: Mapping[_Call, Mapping[str, object]]
+    ) -> Mapping[_Call, Mapping[str, object]]:
+        ordered: Final = tuple(calls)
+        logged: Final = await database.query_raw(
+            _CALLS_ALREADY_LOGGED, [call_id for call_id, _ in ordered], [started for _, started in ordered]
+        )
+        positions: Final = frozenset(found["position"] for found in logged)
+        return {call: calls[call] for position, call in enumerate(ordered, start=1) if position not in positions}
 
     @staticmethod
     async def _insert_ledger(

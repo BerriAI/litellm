@@ -178,3 +178,60 @@ def test_caller_call_id_shaped_like_a_job_cost_row_never_becomes_a_request_id_wi
     ledger_off_gateway: Gateway, suffix: str
 ) -> None:
     assert _rows_stored_under_a_caller_call_id_shaped_like_a_job_cost_row(ledger_off_gateway, suffix) == []
+
+
+def _logs_of_requests_sent_with_one_call_id(target: Gateway) -> list[dict[str, JsonValue]]:
+    reused_id: Final = f"chatcmpl-reused-{uuid4().hex}"
+    call_id: Final = f"client-call-{uuid4().hex}"
+    with wire_server(lambda _request: _completion(reused_id)) as wire, target.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/local-model",
+            api_base=f"{wire.url}/v1",
+            api_key="synthetic-key",
+            input_cost_per_token=_INPUT_COST,
+            output_cost_per_token=_OUTPUT_COST,
+        )
+        key: Final = scenario.key(models=[model])
+        statuses: Final = [
+            target.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": model, "messages": [{"role": "user", "content": f"turn {uuid4().hex}"}]},
+                key=key,
+                headers={"x-litellm-call-id": call_id},
+            ).status_code
+            for _ in range(4)
+        ]
+        assert statuses == [200, 200, 200, 200]
+        return eventually(
+            lambda: target.rows(
+                "SELECT request_id, spend, metadata->>'response_id' AS response_id FROM \"LiteLLM_SpendLogs\""
+                ' WHERE litellm_call_id=%s ORDER BY "startTime"',
+                (call_id,),
+            ),
+            lambda found: len(found) >= 4,
+            seconds=70,
+        )
+
+
+def _assert_each_request_has_its_own_log(logs: list[dict[str, JsonValue]]) -> None:
+    assert len(logs) == 4, logs
+    assert len({log["request_id"] for log in logs}) == 4, logs
+    assert sum(float(str(log["spend"])) for log in logs) == pytest.approx(4 * (10 * _INPUT_COST + 5 * _OUTPUT_COST))
+    assert sorted(log["request_id"] == log["response_id"] for log in logs) == [False] * 4, logs
+    assert sorted(str(log["response_id"]).startswith("chatcmpl-reused-") for log in logs) == [
+        False,
+        True,
+        True,
+        True,
+    ], logs
+
+
+def test_every_request_is_logged_when_a_client_reuses_one_call_id_on_a_reused_completion_id(gateway: Gateway) -> None:
+    _assert_each_request_has_its_own_log(_logs_of_requests_sent_with_one_call_id(gateway))
+
+
+def test_every_request_is_logged_with_the_ledger_off_when_a_client_reuses_one_call_id_on_a_reused_completion_id(
+    ledger_off_gateway: Gateway,
+) -> None:
+    _assert_each_request_has_its_own_log(_logs_of_requests_sent_with_one_call_id(ledger_off_gateway))

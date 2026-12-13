@@ -81,20 +81,20 @@ pub(super) async fn spend_log_jobs_charged_by_legacy(
     .await?)
 }
 
-/// The call id of the log stored under each of `request_ids`, as `(request_id, call id)`.
-pub(super) async fn spend_log_call_ids(
+/// Which of the calls, each a call id in `call_ids` with its start in `started` at the same
+/// place, already have a log, as places counted from one.
+pub(super) async fn spend_log_calls_already_logged(
     executor: impl PgExecutor<'_>,
-    request_ids: &[String],
-) -> Result<Vec<(String, Option<String>)>, Error> {
-    Ok(sqlx::query_file!(
-        "src/spend_log/queries/select_spend_log_call_ids.sql",
-        request_ids
+    call_ids: &[String],
+    started: &[NaiveDateTime],
+) -> Result<Vec<i64>, Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/select_spend_log_calls_already_logged.sql",
+        call_ids,
+        started
     )
     .fetch_all(executor)
-    .await?
-    .into_iter()
-    .map(|holder| (holder.request_id, holder.litellm_call_id))
-    .collect())
+    .await?)
 }
 
 /// Points each delivery in `moves` (a JSON array of `delivery_id` and `request_id`) at the
