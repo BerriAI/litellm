@@ -43,7 +43,7 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
-from pydantic import TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.routing import BaseRoute, Match, Route
 from starlette.types import Scope
@@ -1572,8 +1572,8 @@ def _with_client_metadata(
     return {**body, "metadata": metadata}
 
 
-_LITELLM_PARAM_NAMES: Final = frozenset(types_utils.all_litellm_params)
-_BOOL_SETTING: Final = TypeAdapter(bool)
+_LITELLM_PARAM_NAMES: Final = frozenset(types_utils.all_litellm_params) | {PRICING_CURRENCY_FIELD}
+_BOOL_SETTING: Final = TypeAdapter(bool, config=ConfigDict(title="strip_litellm_params"))
 
 
 def _strip_litellm_params_setting(value: object) -> bool:
@@ -1602,9 +1602,23 @@ def _json_object_or_none(value: object) -> Mapping[str, object] | None:
     return cast("Mapping[str, object]", value) if isinstance(value, Mapping) else None  # cast-ok: json
 
 
+def _json_list_or_none(value: object) -> Sequence[object] | None:
+    return cast("Sequence[object]", value) if isinstance(value, list) else None  # cast-ok: json
+
+
+def _without_items_litellm_added(
+    client: Sequence[object], before: Sequence[object], after: Sequence[object]
+) -> Sequence[object]:
+    added_by_litellm: Final = tuple(item for item in before if item not in client)
+    return [item for item in after if item not in added_by_litellm]
+
+
 def _with_hook_edit(client: object, before: object, after: object) -> object:
     if after == before:
         return client
+    client_list, before_list, after_list = map(_json_list_or_none, (client, before, after))
+    if client_list is not None and before_list is not None and after_list is not None:
+        return _without_items_litellm_added(client_list, before_list, after_list)
     client_object, before_object, after_object = map(_json_object_or_none, (client, before, after))
     if client_object is None or before_object is None or after_object is None:
         return after
@@ -1618,7 +1632,7 @@ def _with_hook_edits(
     return {k: v for k, v in edited.items() if v is not _ABSENT}
 
 
-def _forwarded_litellm_params(
+def client_params_with_hook_edits(
     client_params: Mapping[str, object], before_hooks: Mapping[str, object], hooked_body: Mapping[str, object]
 ) -> Mapping[str, object]:
     if not client_params:
@@ -1679,7 +1693,7 @@ def _prepare_passthrough_client_body(
     strip_client_guardrail_information(client_body)
     if not _key_or_team_allows_client_pricing_override(auth):
         _strip_client_pricing_overrides(client_body)
-    if client_body.pop(PRICING_CURRENCY_FIELD, None) is not None:
+    if client_body.pop(PRICING_CURRENCY_FIELD, None) is not None and strip_litellm_params:
         raise ProxyException(
             message=f"{PRICING_CURRENCY_FIELD} is only supported on /v1/chat/completions",
             type=ProxyErrorTypes.bad_request_error,
@@ -1987,6 +2001,7 @@ async def pass_through_request(
         client_params_before_hooks: Final = _client_params_before_hooks(
             guardrail_body, client_body.forwarded_litellm_params
         )
+        logging_obj.passthrough_client_params_before_hooks = client_params_before_hooks
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
         _parsed_body = await proxy_logging_obj.pre_call_hook(
@@ -2036,7 +2051,7 @@ async def pass_through_request(
         forwarded_client_metadata: Final = _client_metadata_to_forward(
             client_body.metadata, hooked_body, str(url), proxy_logging_obj.request_has_pre_call_guardrails
         )
-        upstream_litellm_params: Final = _forwarded_litellm_params(
+        upstream_litellm_params: Final = client_params_with_hook_edits(
             client_body.forwarded_litellm_params, client_params_before_hooks, hooked_body
         )
         kwargs = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(  # rebind-ok: pre-existing rebinding on a rename-only line

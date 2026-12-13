@@ -7044,6 +7044,7 @@ async def _relay_through_pass_through(
     strip_litellm_params: bool = True,
     headers: tuple[tuple[bytes, bytes], ...] = (),
     before_route: Callable[[Request], Coroutine[object, object, None]] | None = None,
+    key_metadata: Mapping[str, object] | None = None,
 ) -> Mapping[str, object]:
     async def receive() -> Mapping[str, object]:
         return {"type": "http.request", "body": json.dumps(dict(client_body)).encode()}
@@ -7073,7 +7074,7 @@ async def _relay_through_pass_through(
                 request=request,
                 target=target,
                 custom_headers={},
-                user_api_key_dict=UserAPIKeyAuth(api_key="sk-relay-test"),
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-relay-test", metadata=dict(key_metadata or {})),
                 custom_body=custom_body,
                 guardrails_config=guardrails_config,
                 strip_litellm_params=strip_litellm_params,
@@ -7409,6 +7410,79 @@ async def test_opted_out_pass_through_forwards_a_pre_call_hook_edit_to_the_clien
     assert list(relayed) == list(expected)
 
 
+class _TaggingPreCallHook(CustomLogger):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: str,
+    ) -> dict:
+        data["metadata"]["tags"] = [*data["metadata"]["tags"], "hook-tag"]
+        return data
+
+
+@pytest.mark.asyncio
+async def test_opted_out_pass_through_keeps_header_tags_out_when_a_hook_edits_the_tags() -> None:
+    client_body: Final = MappingProxyType({k: v for k, v in _SERVICE_BODY.items() if k != "litellm_metadata"})
+
+    with patch.object(litellm, "callbacks", [_TaggingPreCallHook()]):
+        relayed: Final = await _relay_through_pass_through(
+            client_body,
+            _SERVICE_TARGET,
+            guardrails_config=None,
+            strip_litellm_params=False,
+            headers=((b"x-litellm-tags", b"hdr-tag"),),
+            before_route=_merge_header_tags_as_auth_does,
+        )
+
+    assert relayed == {**client_body, "metadata": {"source": "checkout", "tags": ["svc", "hook-tag"]}}
+
+
+class _CleaningPreCallHook(CustomLogger):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict,
+        call_type: str,
+    ) -> dict:
+        data["metadata"]["note"] = "clean"
+        return data
+
+
+@pytest.mark.asyncio
+async def test_opted_out_pass_through_guardrail_checks_the_value_an_earlier_hook_cleaned() -> None:
+    guardrail: Final = _BlockedWordGuardrail(guardrail_name="route-guard", event_hook=GuardrailEventHooks.pre_call)
+    client_body: Final = MappingProxyType({**_SERVICE_BODY, "metadata": {"note": "forbiddenword"}})
+
+    with patch.object(litellm, "callbacks", [_CleaningPreCallHook(), guardrail]):
+        relayed: Final = await _relay_through_pass_through(
+            client_body, _SERVICE_TARGET, guardrails_config={"route-guard": {}}, strip_litellm_params=False
+        )
+
+    assert relayed == {**client_body, "metadata": {"note": "clean"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_client_pricing_override", [False, True])
+async def test_opted_out_pass_through_forwards_the_client_pricing_currency(
+    allow_client_pricing_override: bool,
+) -> None:
+    client_body: Final = MappingProxyType({"id": 7, "pricing_currency": "EUR", "amount": 5})
+
+    relayed: Final = await _relay_through_pass_through(
+        client_body,
+        _SERVICE_TARGET,
+        guardrails_config=None,
+        strip_litellm_params=False,
+        key_metadata={"allow_client_pricing_override": allow_client_pricing_override},
+    )
+
+    assert relayed == client_body
+    assert list(relayed) == list(client_body)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("configured", "strips"),
@@ -7432,6 +7506,26 @@ async def test_config_strip_litellm_params_parses_yaml_style_booleans(configured
 
     assert registered
     assert all(route["passthrough_params"]["strip_litellm_params"] is strips for route in registered)
+
+
+@pytest.mark.asyncio
+async def test_config_strip_litellm_params_typo_names_the_setting() -> None:
+    from pydantic import ValidationError
+
+    endpoint: Final = {
+        "id": "orders-route",
+        "path": "/orders",
+        "target": "http://orders.test",
+        "strip_litellm_params": "flase",
+    }
+    with (
+        patch.dict(_registered_pass_through_routes, clear=True),
+        patch("litellm.proxy.proxy_server.app", FastAPI()),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.config_passthrough_endpoints", None),
+        pytest.raises(ValidationError, match="strip_litellm_params"),
+    ):
+        await initialize_pass_through_endpoints([endpoint])
 
 
 _MISTRAL_CHAT_BODY: Final = MappingProxyType(
