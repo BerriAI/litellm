@@ -7,7 +7,10 @@ import pytest
 import responses
 
 import litellm
-from litellm.litellm_core_utils.clientside_credential_handler import get_dynamic_litellm_params
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    DISABLE_WORKLOAD_IDENTITY_PARAM,
+    get_dynamic_litellm_params,
+)
 from litellm.llms.anthropic_google_cloud.chat.transformation import AnthropicGoogleCloudConfig
 from litellm.llms.anthropic_google_cloud.common_utils import GoogleAccessTokenSource
 from litellm.llms.anthropic_google_cloud.messages.transformation import AnthropicGoogleCloudMessagesConfig
@@ -20,6 +23,8 @@ from tests.unit.llms.anthropic_google_cloud.gateway import (
     GoogleTokens,
     NoGoogleTokens,
 )
+from tests.unit.test_router.core.fallbacks_helpers import complete
+from tests.unit.test_router.core.scripted_host import ScriptedHost, rust_core
 
 URL_TEMPLATE: Final = (
     "https://claude.googleapis.com/v1/projects/{project}/locations/global/workspaces/{workspace}/invoke/v1/messages"
@@ -91,7 +96,9 @@ def test_no_workspace_anywhere_is_an_authentication_error(monkeypatch: pytest.Mo
 
 
 def test_the_base_url_env_replaces_the_invoke_base_and_needs_no_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
-    url: Final = _url(monkeypatch, {}, {"ANTHROPIC_GOOGLE_CLOUD_BASE_URL": "https://claude-proxy.internal.example/invoke"})
+    url: Final = _url(
+        monkeypatch, {}, {"ANTHROPIC_GOOGLE_CLOUD_BASE_URL": "https://claude-proxy.internal.example/invoke"}
+    )
 
     assert url == "https://claude-proxy.internal.example/invoke/v1/messages"
 
@@ -157,6 +164,26 @@ def test_the_base_url_env_alone_mints_a_token_when_nothing_names_a_project(monke
 
 
 CLIENT_API_BASE: Final = "https://client-chosen.example/invoke"
+
+
+@pytest.mark.asyncio
+async def test_router_uses_only_the_saved_google_cloud_endpoint() -> None:
+    host: Final = ScriptedHost()
+    deployment: Final = {
+        "model_name": "claude",
+        "litellm_params": {
+            "model": "anthropic_google_cloud/claude-opus-5-5",
+            "api_base": URL_TEMPLATE.format(project=PROJECT, workspace=WORKSPACE).removesuffix("/v1/messages"),
+        },
+    }
+    router: Final = rust_core(host, model_list=[deployment], num_retries=0)
+
+    with pytest.raises(litellm.BadRequestError, match="use the endpoint configured on the deployment"):
+        await complete(router, "claude", api_base=CLIENT_API_BASE)
+
+    assert not host.calls_to("acompletion")
+
+
 Surface = Literal["chat", "messages", "async-messages"]
 
 
@@ -182,28 +209,45 @@ async def _authorization(
     config: Final = AnthropicGoogleCloudMessagesConfig(token_source=token_source)
     headers, _ = (
         config.validate_anthropic_messages_environment(
-            headers={}, model="claude-opus-5-5", messages=messages, optional_params={},
-            litellm_params=litellm_params, api_key=api_key, api_base=api_base,
+            headers={},
+            model="claude-opus-5-5",
+            messages=messages,
+            optional_params={},
+            litellm_params=litellm_params,
+            api_key=api_key,
+            api_base=api_base,
         )
         if surface == "messages"
         else await config.avalidate_anthropic_messages_environment(
-            headers={}, model="claude-opus-5-5", messages=messages, optional_params={},
-            litellm_params=litellm_params, api_key=api_key, api_base=api_base,
+            headers={},
+            model="claude-opus-5-5",
+            messages=messages,
+            optional_params={},
+            litellm_params=litellm_params,
+            api_key=api_key,
+            api_base=api_base,
         )
     )
     return str(headers["authorization"])
 
 
-def _client_redirected_params(client_api_key: str | None) -> dict[str, object]:  # mutable-ok: validate_environment takes the request params dict
-    return get_dynamic_litellm_params(
-        litellm_params={
-            "model": "anthropic_google_cloud/claude-opus-5-5",
-            "vertex_project": PROJECT,
-            "workspace_id": WORKSPACE,
-            "vertex_credentials": '{"type": "service_account"}',
-        },
-        request_kwargs={"api_base": CLIENT_API_BASE, **({"api_key": client_api_key} if client_api_key else {})},
-    )
+@pytest.mark.parametrize("endpoint_param", ["api_base", "base_url"])
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"model": "anthropic_google_cloud/claude-opus-5-5"},
+        {"model": "claude-opus-5-5", "custom_llm_provider": "anthropic_google_cloud"},
+    ],
+    ids=["qualified-model", "declared-provider"],
+)
+def test_google_cloud_deployments_keep_their_configured_endpoint(
+    endpoint_param: str, deployment: Mapping[str, object]
+) -> None:
+    with pytest.raises(litellm.BadRequestError, match="use the endpoint configured on the deployment"):
+        get_dynamic_litellm_params(
+            litellm_params=dict(deployment),
+            request_kwargs={endpoint_param: CLIENT_API_BASE, "api_key": GOOGLE_TOKEN},
+        )
 
 
 @pytest.mark.asyncio
@@ -215,22 +259,32 @@ async def test_a_client_chosen_api_base_never_gets_a_token_from_the_proxys_crede
         monkeypatch.delenv(name, raising=False)
 
     with pytest.raises(litellm.AuthenticationError, match="Send your own Google access token as api_key"):
-        await _authorization(surface, NoGoogleTokens(), _client_redirected_params(None), None, CLIENT_API_BASE)
+        await _authorization(surface, NoGoogleTokens(), {DISABLE_WORKLOAD_IDENTITY_PARAM: True}, None, CLIENT_API_BASE)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["chat", "messages", "async-messages"])
-async def test_a_client_chosen_api_base_carries_the_clients_own_google_token(
+async def test_a_custom_sdk_endpoint_can_use_an_explicit_google_token(
     monkeypatch: pytest.MonkeyPatch, surface: Surface
 ) -> None:
     for name in ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
 
-    authorization: Final = await _authorization(
-        surface, NoGoogleTokens(), _client_redirected_params(GOOGLE_TOKEN), GOOGLE_TOKEN, CLIENT_API_BASE
-    )
+    authorization: Final = await _authorization(surface, NoGoogleTokens(), {}, GOOGLE_TOKEN, CLIENT_API_BASE)
 
     assert authorization == f"Bearer {GOOGLE_TOKEN}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["chat", "messages", "async-messages"])
+@pytest.mark.parametrize(
+    "api_base",
+    [CLIENT_API_BASE, "http://claude.googleapis.com/invoke"],
+    ids=["different-host", "wrong-scheme"],
+)
+async def test_google_token_minting_is_bound_to_the_https_google_endpoint(surface: Surface, api_base: str) -> None:
+    with pytest.raises(litellm.AuthenticationError, match="mints tokens only for the Google Cloud Claude endpoint"):
+        await _authorization(surface, NoGoogleTokens(), {}, None, api_base)
 
 
 @pytest.mark.asyncio
@@ -250,9 +304,7 @@ async def test_credentials_that_name_no_project_get_an_error_naming_where_to_set
     )
 
     with responses.RequestsMock(assert_all_requests_are_fired=False) as google_oauth:
-        google_oauth.add(
-            responses.POST, re.compile(r".*"), json={"access_token": MINTED_TOKEN, "expires_in": 3600}
-        )
+        google_oauth.add(responses.POST, re.compile(r".*"), json={"access_token": MINTED_TOKEN, "expires_in": 3600})
         with pytest.raises(litellm.AuthenticationError) as raised:
             await _authorization(
                 surface, VertexBase(), {"vertex_credentials": credentials, "workspace_id": WORKSPACE}, None, None

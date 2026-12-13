@@ -16,7 +16,7 @@ from typing import Final, cast  # noqa: TID251  # narrows the untyped request di
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
-from litellm.types.utils import server_owned_wif_litellm_params
+from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
 clientside_credential_keys: Final = ["api_key", "api_base", "base_url"]
 
@@ -109,9 +109,24 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str
 
     for generating a unique model_id.
     """
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
     from litellm.llms.github_copilot.app_auth import app_config
 
     app_params: Final = cast("dict[str, object]", litellm_params)  # cast-ok: the existing request boundary is untyped
+    if "api_base" in request_kwargs or "base_url" in request_kwargs:
+        model: Final = app_params.get("model")
+        provider: Final = app_params.get("custom_llm_provider")
+        if (
+            declared_provider(
+                model if isinstance(model, str) else None, provider if isinstance(provider, str) else None
+            )
+            == LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value
+        ):
+            raise BadRequestError(
+                message="Claude on Google Cloud deployments use the endpoint configured on the deployment.",
+                llm_provider=LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
+                model=model if isinstance(model, str) else None,
+            )
     if is_clientside_credential(request_kwargs) and _uses_provider_oauth(app_params):
         raise BadRequestError(
             message="OAuth client credentials deployments do not accept client-side credential or endpoint overrides.",

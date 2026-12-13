@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from typing import Final, Protocol, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
+import httpx
+
 import litellm
 from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.attribute_shapes import has_attributes
@@ -14,6 +16,7 @@ from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 
 ANTHROPIC_GOOGLE_CLOUD: Final = "anthropic_google_cloud"
 ANTHROPIC_GOOGLE_CLOUD_HOST: Final = "https://claude.googleapis.com"
+_GOOGLE_API_ORIGIN: Final = httpx.URL(ANTHROPIC_GOOGLE_CLOUD_HOST)
 ANTHROPIC_GOOGLE_CLOUD_LOCATION: Final = "global"
 ANTHROPIC_GOOGLE_CLOUD_NON_REQUEST_PARAMS: Final = frozenset({"workspace_id"})
 GOOGLE_CLOUD_DEPLOYMENT_KWARGS: Final = ("vertex_credentials", "vertex_project")
@@ -103,8 +106,20 @@ class GoogleCloudDeployment:
             )
         return self.workspace_id
 
-    def token_project(self, api_base: str | None) -> str | None:
-        return self.project or _project_in_url(self.configured_api_base(api_base))
+    def token_project(self, api_base: str | None, model: str) -> str | None:
+        configured: Final = self.configured_api_base(api_base)
+        if self.client_chose_api_base:
+            raise AuthenticationError(
+                message=_CLIENT_API_BASE_MESSAGE, llm_provider=ANTHROPIC_GOOGLE_CLOUD, model=model
+            )
+        if configured and not _is_google_api_origin(configured):
+            raise AuthenticationError(
+                message="LiteLLM mints tokens only for the Google Cloud Claude endpoint. "
+                "Pass a Google access token as api_key for a custom endpoint.",
+                llm_provider=ANTHROPIC_GOOGLE_CLOUD,
+                model=model,
+            )
+        return self.project or _project_in_url(configured)
 
     def invoke_base(self, project: str, model: str) -> str:
         return (
@@ -122,16 +137,14 @@ class AnthropicGoogleCloudAuth:
     ) -> str:
         if api_key:
             return api_key
-        _refuse_minting_for_client_api_base(deployment, model)
-        return self._mint(deployment, deployment.token_project(api_base), model)[0]
+        return self._mint(deployment, deployment.token_project(api_base, model), model)[0]
 
     async def aaccess_token(
         self, api_key: str | None, api_base: str | None, deployment: GoogleCloudDeployment, model: str
     ) -> str:
         if api_key:
             return api_key
-        _refuse_minting_for_client_api_base(deployment, model)
-        return (await self._amint(deployment, deployment.token_project(api_base), model))[0]
+        return (await self._amint(deployment, deployment.token_project(api_base, model), model))[0]
 
     def _mint(self, deployment: GoogleCloudDeployment, project: str | None, model: str) -> tuple[str, str]:
         try:
@@ -149,14 +162,18 @@ class AnthropicGoogleCloudAuth:
         if configured := deployment.configured_api_base(api_base):
             return configured
         deployment.required_workspace_id(model)
-        project: Final = deployment.project or self._mint(deployment, deployment.project, model)[1]
+        project: Final = (
+            deployment.project or self._mint(deployment, deployment.token_project(api_base, model), model)[1]
+        )
         return deployment.invoke_base(project, model)
 
     async def aapi_base(self, api_base: str | None, deployment: GoogleCloudDeployment, model: str) -> str:
         if configured := deployment.configured_api_base(api_base):
             return configured
         deployment.required_workspace_id(model)
-        project: Final = deployment.project or (await self._amint(deployment, deployment.project, model))[1]
+        project: Final = (
+            deployment.project or (await self._amint(deployment, deployment.token_project(api_base, model), model))[1]
+        )
         return deployment.invoke_base(project, model)
 
     def messages_url(self, api_base: str | None, deployment: GoogleCloudDeployment, model: str) -> str:
@@ -168,9 +185,17 @@ class AnthropicGoogleCloudAuth:
         return urlunsplit(parts._replace(path=path + suffix))
 
 
-def _refuse_minting_for_client_api_base(deployment: GoogleCloudDeployment, model: str) -> None:
-    if deployment.client_chose_api_base:
-        raise AuthenticationError(message=_CLIENT_API_BASE_MESSAGE, llm_provider=ANTHROPIC_GOOGLE_CLOUD, model=model)
+def _is_google_api_origin(api_base: str) -> bool:
+    try:
+        url: Final = httpx.URL(api_base)
+    except httpx.InvalidURL:
+        return False
+    return (
+        not url.userinfo
+        and url.scheme == _GOOGLE_API_ORIGIN.scheme
+        and url.host == _GOOGLE_API_ORIGIN.host
+        and url.port == _GOOGLE_API_ORIGIN.port
+    )
 
 
 def without_route_owned_headers(headers: Mapping[str, _HeaderValue]) -> Mapping[str, _HeaderValue]:
