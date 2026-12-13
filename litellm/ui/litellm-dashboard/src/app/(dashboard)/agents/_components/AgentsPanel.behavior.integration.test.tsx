@@ -175,6 +175,40 @@ describe("AgentsPanel", () => {
     expect(await screen.findByText("other-bot")).toBeInTheDocument();
   });
 
+  it("turns health check off without hiding agents when the health read fails", async () => {
+    const other = { ...refundBot, agent_id: "agent-2", agent_name: "other-bot" };
+    vi.mocked(networking.getAgentsList)
+      .mockResolvedValueOnce({ agents: [refundBot, other] })
+      .mockRejectedValueOnce(new Error("Unavailable"));
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+
+    expect(await screen.findByText("other-bot")).toBeInTheDocument();
+    const healthCheck = screen.getByRole("switch");
+    await user.click(healthCheck);
+    await waitFor(() => expect(healthCheck).not.toBeChecked());
+    expect(screen.getByText("other-bot")).toBeInTheDocument();
+  });
+
+  it("uses the health result when the first full refresh fails", async () => {
+    const initial = Promise.withResolvers<{ agents: Agent[] }>();
+    const other = { ...refundBot, agent_id: "agent-2", agent_name: "other-bot" };
+    vi.mocked(networking.getAgentsList)
+      .mockReturnValueOnce(initial.promise)
+      .mockRejectedValueOnce(new Error("Unavailable"))
+      .mockResolvedValueOnce({ agents: [refundBot] });
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+
+    await user.click(screen.getByRole("switch"));
+    await waitFor(() =>
+      expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, healthy]) => healthy)).toEqual([false, false, true]),
+    );
+    await act(async () => initial.resolve({ agents: [refundBot, other] }));
+    expect(await screen.findByText("refund-bot")).toBeInTheDocument();
+    expect(screen.queryByText("other-bot")).not.toBeInTheDocument();
+  });
+
   it("should delete an agent through the ⋯ menu and confirm modal, then refetch", async () => {
     const user = userEvent.setup();
     vi.mocked(networking.getAgentsList).mockResolvedValue({

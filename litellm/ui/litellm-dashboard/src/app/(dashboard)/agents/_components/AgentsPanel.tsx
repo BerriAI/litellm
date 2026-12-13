@@ -264,18 +264,24 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
       const rows = saved && !listed.some((row) => row.agent_id === saved.agent_id) ? [...listed, saved] : listed;
       if (agents || saved) {
         setAgentsList(rows);
-        setHealthyAgents((current) => (healthCheck ? (filterHealthyAgents(rows, current) ?? []) : null));
+        setHealthyAgents((current) => (healthCheck ? filterHealthyAgents(rows, current) : null));
       }
       if (Number.isFinite(retryIn)) {
         refresh.timer = window.setTimeout(() => refetchAgents(healthCheck, undefined, saved), retryIn);
         return;
       }
-      if (!healthCheck || (!agents && !saved)) return;
+      if (!healthCheck) return;
       const healthy = await getAgentsList(accessToken, true);
       if (activeRefresh.current !== refresh) return;
-      setHealthyAgents(filterHealthyAgents(rows, healthy.agents));
+      const hasLiveRows = agents !== null || agentsList !== null || saved !== undefined;
+      setHealthyAgents(hasLiveRows ? filterHealthyAgents(rows, healthy.agents) : healthy.agents || []);
     } catch (error) {
       console.error("Error fetching agents:", error);
+      const isCurrentRefresh = activeRefresh.current === refresh;
+      if (healthCheck && isCurrentRefresh) {
+        setHealthCheckEnabled(false);
+        setHealthyAgents(null);
+      }
     }
   };
 
