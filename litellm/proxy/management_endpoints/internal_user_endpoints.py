@@ -82,6 +82,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 )
 from litellm.proxy.management_endpoints.key_management_endpoints import (  # noqa: F401  # legacy module exports
     _check_permissions_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    _generate_key_with_alias_retry,  # pyright: ignore[reportPrivateUsage]  # shared key-creation flow for /user/new
     check_permissions_caller_permission,
     customer_key_actor,
     generate_key_helper_fn,
@@ -730,13 +731,18 @@ async def new_user(
         organization_ids: Final = cast(list[str] | None, data_json.pop("organizations", None))
 
         key_params: Final = {name: value for name, value in data_json.items() if name != "allowed_ips"}
-        response: Final = await generate_key_helper_fn(
+        response: Final = await _generate_key_with_alias_retry(
+            data=data,
+            data_json=key_params,
+            actor_user_id=(actor.user_id if actor is not None else user_api_key_dict.user_id),
+            prisma_client=prisma_client,
             request_type="user",
-            **key_params,
-            allowed_ips=effective_allowed_ips,
-            llm_router=None,
-            actor=actor,
-            key_writer=None,
+            generate_key_kwargs={
+                "allowed_ips": effective_allowed_ips,
+                "llm_router": None,
+                "actor": actor,
+                "key_writer": None,
+            },
         )
         created_user_id: Final = cast(str | None, response.get("user_id", None))
         if created_user_id is not None:

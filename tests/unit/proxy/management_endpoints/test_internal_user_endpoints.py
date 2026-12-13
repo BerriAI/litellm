@@ -129,6 +129,59 @@ async def test_new_user_omits_unset_json_budget_windows(
 
 
 @pytest.mark.asyncio
+async def test_new_user_applies_generated_alias_to_the_created_key(mocker: MockerFixture) -> None:
+    alias_lookup: Final = AsyncMock(return_value=None)
+    mocker.patch(
+        "litellm.proxy.management_endpoints.key_management_endpoints._prisma_table",
+        return_value=SimpleNamespace(find_first=alias_lookup),
+    )
+    mocker.patch.object(litellm, "key_alias_generation", {"enabled": True})
+    mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints._check_duplicate_user_email",
+        AsyncMock(return_value=None),
+    )
+    mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints._check_duplicate_user_id",
+        AsyncMock(return_value=None),
+    )
+    mock_prisma_client: Final = mocker.MagicMock()
+    mock_prisma_client.db.litellm_usertable.count = AsyncMock(return_value=0)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+    license_check: Final = mocker.MagicMock()
+    license_check.is_over_limit.return_value = False
+    mocker.patch("litellm.proxy.proxy_server._license_check", license_check)
+
+    created_with: Final[list[dict[str, object]]] = []
+
+    async def capture_key_generation(**kwargs: object) -> dict[str, object]:
+        created_with.append(dict(kwargs))
+        return {"user_id": "alias-user", "key": "sk-alias", "expires": None}
+
+    mocker.patch(
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
+        capture_key_generation,
+    )
+
+    await new_user(
+        data=NewUserRequest(
+            user_id="alias-user",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            key_alias="dashboard",
+        ),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert len(created_with) == 1
+    generated_alias: Final = created_with[0]["key_alias"]
+    expected_owner_hash: Final = hashlib.sha256(b"alias-user").hexdigest()[:8]
+    assert isinstance(generated_alias, str)
+    assert generated_alias.startswith(f"dashboard-u{expected_owner_hash}-")
+    assert created_with[0]["key_alias_generated"] is True
+    assert created_with[0]["request_type"] == "user"
+    alias_lookup.assert_awaited_once_with(where={"key_alias": generated_alias})
+
+
+@pytest.mark.asyncio
 async def test_new_user_rejects_a_malformed_default_key_allowlist_before_writing(mocker: MockerFixture) -> None:
     table: Final = SimpleNamespace(find_first=AsyncMock(return_value=None), count=AsyncMock(return_value=0))
     database: Final = SimpleNamespace(db=SimpleNamespace(litellm_usertable=table), insert_data=AsyncMock())
@@ -1150,7 +1203,7 @@ async def test_new_user_license_gate_counts_only_billable_users(mocker):
     mocker.patch("litellm.proxy.proxy_server._license_check", license_check)
 
     key_gen = mocker.patch(
-        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
         new=mocker.AsyncMock(side_effect=RuntimeError("reached key generation")),
     )
 
@@ -1380,7 +1433,7 @@ async def test_new_user_non_admin_omits_permissions_succeeds(mocker):
         return stub_response
 
     mocker.patch(
-        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
         stub_helper,
     )
 
@@ -1428,7 +1481,7 @@ async def test_new_user_admin_can_set_permissions(mocker):
         return {"user_id": "alice", "key": "sk-alice", "expires": None}
 
     mocker.patch(
-        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
         stub_helper,
     )
 
@@ -1481,7 +1534,7 @@ async def test_new_user_only_proxy_admin_sets_batch_limits_on_the_created_key(mo
         return {"user_id": "alice", "key": "sk-alice", "expires": None}
 
     mocker.patch(
-        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
         stub_helper,
     )
     org_admin = UserAPIKeyAuth(user_id="org-admin", user_role=LitellmUserRoles.ORG_ADMIN)
@@ -1513,7 +1566,7 @@ async def test_only_proxy_admin_can_enable_budget_throttle_on_auto_created_key(m
     prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=None)
     mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma_client)
     create_user: Final = mocker.patch(
-        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
         new_callable=mocker.AsyncMock,
         return_value={"user_id": "alice", "token": "hashed-token"},
     )
@@ -1550,7 +1603,7 @@ async def test_org_admin_cannot_set_semantic_cache_policy_on_user_creation(mocke
     prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=None)
     mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma_client)
     create_user: Final = mocker.patch(
-        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
         new_callable=mocker.AsyncMock,
         return_value={"user_id": "alice", "token": "sk-alice"},
     )
@@ -1575,7 +1628,7 @@ async def test_proxy_admin_cannot_create_a_user_with_invalid_semantic_cache_meta
     prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=None)
     mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma_client)
     create_user: Final = mocker.patch(
-        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
         new_callable=mocker.AsyncMock,
         return_value={"user_id": "alice"},
     )
@@ -1881,7 +1934,7 @@ async def test_new_user_default_teams_flow(mocker):
         mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
         mocker.patch("litellm.proxy.proxy_server._license_check", mock_license_check)
         mocker.patch(
-            "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+            "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
             mock_generate_key_helper_fn,
         )
         mocker.patch(
@@ -1966,7 +2019,7 @@ async def test_new_user_clears_recent_missing_user_lookup(
         return_value=None,
     )
     mocker.patch(
-        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
         new=mocker.AsyncMock(return_value={"user_id": user_id, "token": "sk-sso-created-user", "expires": None}),
     )
 
@@ -5779,7 +5832,7 @@ async def test_new_user_persists_the_requested_mcp_entitlement(mocker):
         return_value=None,
     )
     mock_generate = mocker.patch(
-        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
         new=mocker.AsyncMock(return_value={"user_id": "new-human", "token": "sk-x", "expires": None}),
     )
     mocker.patch(
@@ -6910,7 +6963,7 @@ async def test_new_user_refuses_an_org_admin_opting_the_new_key_out_of_default_g
 
     _prisma_for_user_creation(mocker)
     generate_key_helper: Final = mocker.patch(  # test-quality-ok: the user write must not run
-        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
         new=mocker.AsyncMock(),
     )
 
@@ -6930,7 +6983,7 @@ async def test_new_user_keeps_accepting_the_disable_flag_from_an_org_admin(mocke
 
     _prisma_for_user_creation(mocker)
     generate_key_helper: Final = mocker.patch(  # test-quality-ok: the user write is outside what this test is about
-        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        "litellm.proxy.management_endpoints.key_management_endpoints.generate_key_helper_fn",
         new=mocker.AsyncMock(return_value={"user_id": "new-user", "key": "test-new-user-token", "expires": None}),
     )
 

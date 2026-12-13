@@ -5985,6 +5985,7 @@ async def info_key_fn_v2(
                 k_dump = require_attributes(k, _KeyRowDumpable, "model_dump").model_dump()
             except Exception:
                 k_dump = _legacy_model_dict(require_attributes(k, _LegacyDumpable, "dict"))
+            k_dump.pop("key_alias_generated", None)
             k_dict = without(k_dump, "token")
             dumped_token = k_dump.get("token")
             k_token_hash = dumped_token if isinstance(dumped_token, str) else None
@@ -6127,6 +6128,7 @@ async def info_key_fn(
             )
         ## REMOVE HASHED TOKEN INFO BEFORE RETURNING ##
         key_info_dict: Final = key_info.model_dump()
+        key_info_dict.pop("key_alias_generated", None)
         popped_token: Final = _DECODED_JSON.validate_python(key_info_dict.pop("token"))
         key_token_hash: Final = popped_token if isinstance(popped_token, str) else None
         key_info_dict["status"] = (
@@ -6264,6 +6266,7 @@ async def generate_key_helper_fn(
     update_key_values: Mapping[str, object] | None = None,
     key_alias: str | None = None,
     key_alias_generated: bool = False,
+    user_data_already_persisted: bool = False,
     allowed_cache_controls: list | None = [],
     permissions: Mapping[str, object] | None = {},
     model_max_budget: dict[str, object] | None = {},
@@ -6482,7 +6485,7 @@ async def generate_key_helper_fn(
         if prisma_client is not None:
             if table_name is None or table_name == "user":  # do not auto-create users for `/key/generate`
                 ## CREATE USER (If necessary)
-                if query_type == "insert_data":
+                if query_type == "insert_data" and not user_data_already_persisted:
                     user_row = cast(  # cast-ok: table_name="user" is the insert_data branch returning the user row
                         "prisma_models.LiteLLM_UserTable | None",
                         await prisma_client.insert_data(
@@ -9574,8 +9577,12 @@ async def _enforce_unique_key_alias(
             )
 
 
+class _KeyAliasMutableRequest(Protocol):
+    key_alias: str | None
+
+
 def _apply_generated_key_alias(
-    data: GenerateKeyRequest,
+    data: _KeyAliasMutableRequest,
     data_json: dict[str, object],
     key_alias: str | None,
 ) -> None:
@@ -9591,11 +9598,12 @@ def _apply_generated_key_alias(
 
 async def _generate_key_with_alias_retry(
     *,
-    data: GenerateKeyRequest,
+    data: _KeyAliasMutableRequest,
     data_json: dict[str, object],
     actor_user_id: str | None,
     prisma_client: PrismaClient | None,
     generate_key_kwargs: Mapping[str, Any],
+    request_type: Literal["key", "user"] = "key",
 ) -> dict[str, object]:
     """Retry generated aliases when the database unique index wins a concurrent race."""
     requested_key_alias = data_json.get("key_alias")
@@ -9612,11 +9620,16 @@ async def _generate_key_with_alias_retry(
         )
         _apply_generated_key_alias(data=data, data_json=data_json, key_alias=generated_key_alias)
         try:
+            attempt_kwargs = dict(generate_key_kwargs)
+            if request_type == "user" and attempt > 0:
+                # /user/new persists the user before inserting its key. If the key
+                # insert loses a generated-alias race, retry only the key insert.
+                attempt_kwargs["user_data_already_persisted"] = True
             return await generate_key_helper_fn(
-                request_type="key",
+                request_type=request_type,
                 **data_json,
                 key_alias_generated=key_alias_generated,
-                **generate_key_kwargs,
+                **attempt_kwargs,
             )
         except KeyAliasConflictError:
             if not key_alias_generated or attempt + 1 == max_attempts:

@@ -261,8 +261,34 @@ async def test_info_key_fn_v2_returns_only_the_calling_service_account_key(monke
         "litellm.proxy.management_helpers.team_member_permission_checks.get_team_object", AsyncMock(return_value=team)
     )
     caller: Final = UserAPIKeyAuth(api_key="caller-key", team_id=team.team_id, metadata={"service_account_id": "sa-1"})
-    own: Final = LiteLLM_VerificationToken(token="caller-key", team_id=team.team_id, key_alias="own")
-    other: Final = LiteLLM_VerificationToken(token="other-key", team_id=team.team_id, key_alias="other")
+    own: Final = SimpleNamespace(
+        token="caller-key",
+        user_id=None,
+        team_id=team.team_id,
+        metadata={"service_account_id": "sa-1"},
+        model_dump=lambda: {
+            "token": "caller-key",
+            "user_id": None,
+            "team_id": team.team_id,
+            "metadata": {"service_account_id": "sa-1"},
+            "key_alias": "own",
+            "key_alias_generated": True,
+        },
+    )
+    other: Final = SimpleNamespace(
+        token="other-key",
+        user_id=None,
+        team_id=team.team_id,
+        metadata={"service_account_id": "sa-2"},
+        model_dump=lambda: {
+            "token": "other-key",
+            "user_id": None,
+            "team_id": team.team_id,
+            "metadata": {"service_account_id": "sa-2"},
+            "key_alias": "other",
+            "key_alias_generated": True,
+        },
+    )
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(get_data=AsyncMock(return_value=[own, other]))
     )
@@ -270,6 +296,7 @@ async def test_info_key_fn_v2_returns_only_the_calling_service_account_key(monke
     response: Final = await info_key_fn_v2(data=KeyRequest(keys=["caller-key", "other-key"]), user_api_key_dict=caller)
 
     assert [row["key_alias"] for row in response["info"]] == ["own"]
+    assert "key_alias_generated" not in response["info"][0]
 
 
 @pytest.mark.asyncio
@@ -1502,6 +1529,7 @@ async def test_key_info_returns_object_permission(monkeypatch):
         "user_id": "user123",
         "team_id": None,
         "litellm_budget_table": None,
+        "key_alias_generated": True,
     }
     mock_key_info.dict.return_value = mock_key_info.model_dump.return_value
 
@@ -1544,6 +1572,7 @@ async def test_key_info_returns_object_permission(monkeypatch):
     assert "info" in result
     assert "object_permission_id" in result["info"]
     assert result["info"]["object_permission_id"] == test_object_permission_id
+    assert "key_alias_generated" not in result["info"]
 
     # CRITICAL: Verify that object_permission object is included in response
     assert "object_permission" in result["info"], (
@@ -7460,6 +7489,7 @@ async def test_info_key_fn_reports_live_key_status(monkeypatch, blocked, expires
         "user_id": "user-x",
         "team_id": None,
         "object_permission_id": None,
+        "key_alias_generated": True,
         "blocked": blocked,
         "expires": expires,
     }
@@ -7471,6 +7501,7 @@ async def test_info_key_fn_reports_live_key_status(monkeypatch, blocked, expires
     )
 
     assert result["info"]["status"] == expected_status
+    assert "key_alias_generated" not in result["info"]
     mock_prisma_client.db.litellm_deletedverificationtoken.find_first.assert_not_called()
 
 
@@ -17926,6 +17957,7 @@ async def test_info_key_fn_v2_includes_model_max_budget_usage(monkeypatch):
         "user_id": "user-v2",
         "team_id": None,
         "litellm_budget_table": None,
+        "key_alias_generated": True,
     }
     mock_key.dict.return_value = mock_key.model_dump.return_value
 
@@ -17944,6 +17976,7 @@ async def test_info_key_fn_v2_includes_model_max_budget_usage(monkeypatch):
 
     assert len(result["info"]) == 1
     key_info = result["info"][0]
+    assert "key_alias_generated" not in key_info
     assert "model_max_budget_usage" in key_info
     usage = key_info["model_max_budget_usage"]
     assert usage["gpt-4o"]["current_spend"] == 0.55
@@ -26616,6 +26649,50 @@ class TestAutomaticKeyAliasGeneration:
         assert not key_module._is_generated_key_alias_unique_conflict(
             UniqueViolationError(["token"]), key_alias_generated=True
         )
+
+    @pytest.mark.asyncio
+    async def test_user_creation_uses_generated_alias_retry_path(self, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        from litellm.proxy._types import NewUserRequest
+        from litellm.proxy.management_endpoints import key_management_endpoints as key_module
+
+        monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
+        generated_aliases = ["dashboard-u12345678-aaaaaa", "dashboard-u12345678-bbbbbb"]
+        monkeypatch.setattr(
+            key_module, "_prepare_key_alias_for_generation", AsyncMock(side_effect=generated_aliases)
+        )
+        conflict = key_module.KeyAliasConflictError(
+            message="concurrent insert conflict",
+            type=key_module.ProxyErrorTypes.bad_request_error,
+            param="key_alias",
+            code=400,
+        )
+        generate = AsyncMock(side_effect=[conflict, {"user_id": "new-user", "token": "sk-test"}])
+        monkeypatch.setattr(key_module, "generate_key_helper_fn", generate)
+
+        data = NewUserRequest(user_id="new-user", key_alias="dashboard")
+        data_json = data.model_dump(exclude_unset=True)
+        result = await key_module._generate_key_with_alias_retry(
+            data=data,
+            data_json=data_json,
+            actor_user_id="admin-user",
+            prisma_client=object(),
+            request_type="user",
+            generate_key_kwargs={"actor": None, "llm_router": None, "key_writer": None},
+        )
+
+        assert result["user_id"] == "new-user"
+        assert data.key_alias == generated_aliases[1]
+        assert generate.await_count == 2
+        assert generate.await_args_list[0].kwargs["request_type"] == "user"
+        assert generate.await_args_list[0].kwargs["key_alias"] == generated_aliases[0]
+        assert generate.await_args_list[0].kwargs["key_alias_generated"] is True
+        assert "user_data_already_persisted" not in generate.await_args_list[0].kwargs
+        assert generate.await_args_list[1].kwargs["request_type"] == "user"
+        assert generate.await_args_list[1].kwargs["key_alias"] == generated_aliases[1]
+        assert generate.await_args_list[1].kwargs["key_alias_generated"] is True
+        assert generate.await_args_list[1].kwargs["user_data_already_persisted"] is True
 
     @pytest.mark.asyncio
     async def test_retries_when_database_rejects_concurrent_generated_alias(self, monkeypatch):
