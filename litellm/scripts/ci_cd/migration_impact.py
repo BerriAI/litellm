@@ -584,12 +584,12 @@ def _after_index_statement(live: Mapping[str, str], statement: str) -> Mapping[s
 def unique_indexes(statements: Sequence[str]) -> Mapping[str, tuple[str, tuple[str, ...]]]:
     """Non-partial unique indexes without ambiguous history at the base ref."""
     definitions: Final = {
-        named.group("index"): statement
+        _folded(named, "index"): statement
         for statement in statements
         if _UNIQUE_INDEX.search(statement) is not None and (named := _INDEX_NAME.search(statement)) is not None
     }
     partial: Final = frozenset(
-        partial_named.group("index")
+        _folded(partial_named, "index")
         for statement in statements
         if _UNIQUE_INDEX.search(statement) is not None
         and (_WHERE.search(statement) is not None or _UNIQUE_IF_NOT_EXISTS.search(statement) is not None)
@@ -991,7 +991,7 @@ _ALTER_TABLE_HEAD: Final = re.compile(
 _INNER_PARENS: Final = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
 # The ALTER TABLE clauses the rules above rate; any other clause is one nobody has looked at.
 _RATED_CLAUSE: Final = re.compile(
-    r"""\s*(?:ADD\b(?!\s+GENERATED\b)
+    r"""\s*(?:ADD\s+(?!(?:GENERATED|PRIMARY|UNIQUE|FOREIGN|CHECK|EXCLUDE)\b)
     |DROP\s+(?!CONSTRAINT\b|EXPRESSION\b|IDENTITY\b)
     |RENAME\b
     |ALTER\s+(?:COLUMN\s+)?\S+\s+(?:SET\s+DEFAULT|DROP\s+DEFAULT|SET\s+NOT\s+NULL|DROP\s+NOT\s+NULL|TYPE|SET\s+DATA\s+TYPE)\b)""",
