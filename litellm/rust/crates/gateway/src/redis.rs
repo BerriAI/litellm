@@ -309,8 +309,8 @@ mod tests {
     use std::{collections::HashMap, sync::Arc, time::Duration};
 
     use litellm_config::{Config, Environment};
-    use litellm_redis_client::{Standalone, StaticAuth, commands};
-    use litellm_redis_store::RouterTiers;
+    use litellm_redis_client::{Namespace, Standalone, StaticAuth, commands};
+    use litellm_redis_store::{RouterTiers, cache_invalidation, config_sync};
     use litellm_redis_testing::RedisServer;
     use litellm_redis_types::{Auth, HealthCheck};
     use litellm_router_core::{RouterCache, health::CooldownValue};
@@ -419,6 +419,33 @@ mod tests {
         #[case] expected: Plan,
     ) {
         assert_eq!(resolved(yaml, environment).await.unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case::omitted("", None)]
+    #[case::null("namespace: null", None)]
+    #[case::empty("namespace: ''", Some(""))]
+    #[case::named("namespace: app", Some("app"))]
+    #[tokio::test]
+    async fn coordination_channels_match_the_proxy(
+        #[case] setting: &str,
+        #[case] proxy: Option<&str>,
+    ) {
+        let yaml =
+            format!("general_settings:\n  coordination_redis:\n    host: redis\n    {setting}");
+        let Some(Target::Configured(params)) = resolved(&yaml, &[]).await.unwrap().coordination
+        else {
+            panic!("expected configured coordination Redis");
+        };
+        let namespace = params.namespace.map(Namespace::new).unwrap_or_default();
+        assert_eq!(
+            cache_invalidation::channel(namespace.as_str()),
+            cache_invalidation::channel(proxy)
+        );
+        assert_eq!(
+            config_sync::channel(namespace.as_str()),
+            config_sync::channel(proxy)
+        );
     }
 
     #[rstest]
