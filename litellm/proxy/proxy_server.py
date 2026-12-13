@@ -7101,7 +7101,9 @@ class ProxyConfig:
                         if (
                             not (
                                 cache_type == "redis"
-                                and litellm._redis.password_refresh_enabled(cache_params.get("password_refresh"))
+                                and litellm._redis.password_refresh_enabled(
+                                    _CACHE_PARAMS.validate_python(cache_params).get("password_refresh")
+                                )
                             )
                             and get_secret("REDIS_PASSWORD", None) is not None
                         ):
