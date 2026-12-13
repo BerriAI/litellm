@@ -57,6 +57,10 @@ class _CheckedToolCall(BaseModel):
 _CHECKED_TOOL_CALLS: Final = TypeAdapter(tuple[_CheckedToolCall, ...])
 
 
+def _rewrote_texts(inputs: GenericGuardrailAPIInputs, checked: GenericGuardrailAPIInputs) -> bool:
+    return (checked.get("texts") or []) != (inputs.get("texts") or [])
+
+
 def _rewrote_tool_calls(inputs: GenericGuardrailAPIInputs, checked: GenericGuardrailAPIInputs) -> bool:
     returned: Final = checked.get("tool_calls")
     if returned is None:
@@ -160,9 +164,7 @@ class RealmLabsGuardrail(GenericGuardrailAPI):
         checked: GenericGuardrailAPIInputs,
         request_data: Mapping[str, object],
     ) -> bool:
-        if checked.get("texts") != inputs.get("texts") and stream_drops_rewrites(
-            request_data, self.streaming_transform_mode
-        ):
+        if _rewrote_texts(inputs, checked) and stream_drops_rewrites(request_data, self.streaming_transform_mode):
             return True
         return is_streamed(request_data) and _rewrote_tool_calls(inputs, checked)
 

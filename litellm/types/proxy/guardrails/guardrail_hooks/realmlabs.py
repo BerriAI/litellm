@@ -24,8 +24,8 @@ class RealmLabsGuardrailConfigModelOptionalParams(LiteLLMBaseModel):
     streaming_buffer_until_moderated: bool | None = Field(
         default=None,
         description=(
-            "When True (default when unset), withhold the streamed reply until Realm Labs has checked all of it, so "
-            "a reply that gets blocked shows the client nothing and the first token waits for the whole answer."
+            "When True (default when unset), withhold a streamed reply's text until Realm Labs has checked it, so "
+            "nothing Realm Labs blocks or redacts reaches the client, and the first token waits for that check."
         ),
     )
     streaming_end_of_stream_only: bool | None = Field(

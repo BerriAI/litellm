@@ -592,6 +592,36 @@ async def _streamed_anthropic_reply(*texts: str) -> AsyncIterator[bytes]:
     yield _anthropic_event("message_stop", {})
 
 
+async def _streamed_anthropic_tool_use(*partial_json: str) -> AsyncIterator[bytes]:
+    yield _anthropic_event(
+        "message_start",
+        {
+            "message": {
+                "id": "msg_01XFDUDYJgAACzvnptvVoYEM",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 40, "output_tokens": 0},
+            }
+        },
+    )
+    yield _anthropic_event(
+        "content_block_start",
+        {"index": 0, "content_block": {"type": "tool_use", "id": "toolu_01A", "name": "send", "input": {}}},
+    )
+    for part in partial_json:
+        yield _anthropic_event(
+            "content_block_delta", {"index": 0, "delta": {"type": "input_json_delta", "partial_json": part}}
+        )
+    yield _anthropic_event("content_block_stop", {"index": 0})
+    yield _anthropic_event(
+        "message_delta", {"delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 12}}
+    )
+    yield _anthropic_event("message_stop", {})
+
+
 async def _released_before_refusal(stream: AsyncIterator[object], released: list[str]) -> None:
     async for chunk in stream:
         released.append(chunk.decode() if isinstance(chunk, bytes) else str(chunk))  # noqa: PERF401  # the partial list is the point when the stream is refused
@@ -717,3 +747,25 @@ async def test_streamed_tool_call_the_service_leaves_alone_reaches_the_client() 
     calls: Final = chain.from_iterable(chunk.choices[0].delta.tool_calls or () for chunk in chunks)
     arguments: Final = "".join(call.function.arguments or "" for call in calls)
     assert arguments == '{"to": "the front desk"}'
+
+
+@pytest.mark.usefixtures("service")
+async def test_streamed_tool_use_the_service_leaves_alone_reaches_the_client_on_a_route_without_stream_rewrites() -> (
+    None
+):
+    streamed: Final = "".join(
+        [
+            chunk.decode() if isinstance(chunk, bytes) else str(chunk)
+            async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+                response=_streamed_anthropic_tool_use('{"to": "the ', 'front desk"}'),
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/messages"),
+                request_data={**CHAT.request("Send it on."), "stream": True},
+            )
+        ]
+    )
+
+    events: Final = [json.loads(line.removeprefix("data: ")) for line in streamed.splitlines() if line.startswith("data: ")]
+    tool_input: Final = "".join(
+        event["delta"]["partial_json"] for event in events if event["type"] == "content_block_delta"
+    )
+    assert tool_input == '{"to": "the front desk"}'
