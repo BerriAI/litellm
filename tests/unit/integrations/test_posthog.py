@@ -70,6 +70,56 @@ async def test_create_posthog_event_payload():
     assert event_payload["properties"]["$ai_output_tokens"] == 10
 
 
+@pytest.mark.parametrize(
+    ("enabled", "provider", "cost", "expected"),
+    [
+        (True, "hosted_vllm", 0.0, True),
+        (False, "hosted_vllm", 0.0, False),
+        (True, "hosted_vllm", None, False),
+        (True, "hosted_vllm", 0.1, False),
+        (True, "openai", 0.0, False),
+    ],
+)
+def test_zero_cost_passthrough(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool, provider: str, cost: float | None, expected: bool
+) -> None:
+    if enabled:
+        monkeypatch.setenv("POSTHOG_ZERO_COST_PASSTHROUGH", "true")
+    else:
+        monkeypatch.delenv("POSTHOG_ZERO_COST_PASSTHROUGH", raising=False)
+    payload = create_standard_logging_payload()
+    payload["custom_llm_provider"] = provider
+    payload["response_cost"] = cost or 0.0
+    properties = PostHogLogger().create_posthog_event_payload(
+        {"standard_logging_object": payload, "response_cost": cost}
+    )["properties"]
+    assert properties["$ai_total_cost_usd"] == payload["response_cost"]
+    if expected:
+        assert properties["$ai_cost_passthrough"] is True
+    else:
+        assert "$ai_cost_passthrough" not in properties
+
+
+@pytest.mark.parametrize("reason", ["failed_request", "pricing_error", "missing_rate"])
+def test_unconfirmed_zero_keeps_posthog_cost_lookup(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    monkeypatch.setenv("POSTHOG_ZERO_COST_PASSTHROUGH", "true")
+    payload = create_standard_logging_payload()
+    payload["custom_llm_provider"] = "hosted_vllm"
+    payload["response_cost"] = 0.0
+    if reason == "failed_request":
+        payload["status"] = "failure"
+    elif reason == "pricing_error":
+        payload["response_cost_failure_debug_info"] = {}
+    else:
+        payload["zero_cost_diagnostic"] = {
+            "reason": "missing_pricing_key",
+            "pricing_model": "local",
+            "missing_pricing_keys": ("output_cost_per_token",),
+        }
+    event = PostHogLogger().create_posthog_event_payload({"standard_logging_object": payload, "response_cost": 0.0})
+    assert "$ai_cost_passthrough" not in event["properties"]
+
+
 @pytest.mark.asyncio
 async def test_posthog_failure_logging():
     posthog_logger = PostHogLogger()

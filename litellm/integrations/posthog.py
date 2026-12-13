@@ -47,6 +47,7 @@ class PostHogLiteLLMParams(TypedDict, total=False):
 
 
 class PostHogLogKwargs(TypedDict, total=False):
+    response_cost: ReadOnly[float | None]
     standard_logging_object: ReadOnly[StandardLoggingPayload]
     standard_callback_dynamic_params: ReadOnly[StandardCallbackDynamicParams]
     litellm_params: ReadOnly[PostHogLiteLLMParams]
@@ -60,6 +61,7 @@ class PostHogLogger(CustomBatchLogger):
         Required environment variables:
         `POSTHOG_API_KEY` - your PostHog API key
         `POSTHOG_API_URL` - your PostHog API URL (defaults to https://app.posthog.com)
+        `POSTHOG_ZERO_COST_PASSTHROUGH` - set to true to preserve zero-cost hosted_vllm calls in PostHog
         """
         try:
             verbose_logger.debug("PostHog: in init posthog logger")
@@ -76,6 +78,7 @@ class PostHogLogger(CustomBatchLogger):
             self.sync_client = get_httpx_client()
 
             self.POSTHOG_API_KEY = os.getenv("POSTHOG_API_KEY")
+            self.zero_cost_passthrough = os.getenv("POSTHOG_ZERO_COST_PASSTHROUGH", "false").lower() == "true"
             posthog_api_url: Final = os.getenv("POSTHOG_API_URL", "https://us.i.posthog.com")
             self.posthog_host = posthog_api_url.rstrip("/")
             self.capture_url = f"{self.posthog_host}/batch/"
@@ -224,6 +227,16 @@ class PostHogLogger(CustomBatchLogger):
         response_cost: Final = self._safe_get(standard_logging_object, "response_cost")
         if response_cost is not None:
             properties["$ai_total_cost_usd"] = response_cost
+        if (
+            self.zero_cost_passthrough
+            and response_cost == 0
+            and kwargs.get("response_cost") == 0
+            and standard_logging_object.get("custom_llm_provider") == "hosted_vllm"
+            and standard_logging_object.get("status") == "success"
+            and standard_logging_object.get("response_cost_failure_debug_info") is None
+            and standard_logging_object.get("zero_cost_diagnostic") is None
+        ):
+            properties["$ai_cost_passthrough"] = True
 
         properties["$ai_latency"] = self._safe_get(standard_logging_object, "response_time", 0.0)
 
