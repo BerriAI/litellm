@@ -10,7 +10,11 @@
       "transport": "http",
       "url": "https://api.githubcopilot.com/mcp/",
       "env_vars": [
-        {"name": "GITHUB_PERSONAL_ACCESS_TOKEN", "description": "GitHub Personal Access Token", "secret": true}
+        {
+          "name": "GITHUB_PERSONAL_ACCESS_TOKEN",
+          "description": "GitHub Personal Access Token",
+          "secret": true
+        }
       ]
     },
     {
@@ -23,7 +27,11 @@
       "transport": "http",
       "url": "https://gitlab.com/api/v4/mcp",
       "env_vars": [
-        {"name": "GITLAB_PERSONAL_ACCESS_TOKEN", "description": "GitLab Personal Access Token", "secret": true}
+        {
+          "name": "GITLAB_PERSONAL_ACCESS_TOKEN",
+          "description": "GitLab Personal Access Token",
+          "secret": true
+        }
       ]
     },
     {
@@ -59,9 +67,16 @@
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.getsentry%2Fsentry-mcp",
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@sentry/mcp-server"],
+      "args": [
+        "-y",
+        "@sentry/mcp-server"
+      ],
       "env_vars": [
-        {"name": "SENTRY_ACCESS_TOKEN", "description": "Sentry Access Token", "secret": true}
+        {
+          "name": "SENTRY_ACCESS_TOKEN",
+          "description": "Sentry Access Token",
+          "secret": true
+        }
       ]
     },
     {
@@ -73,10 +88,21 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-slack"],
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-slack"
+      ],
       "env_vars": [
-        {"name": "SLACK_BOT_TOKEN", "description": "Slack Bot User OAuth Token", "secret": true},
-        {"name": "SLACK_TEAM_ID", "description": "Slack Team/Workspace ID", "secret": false}
+        {
+          "name": "SLACK_BOT_TOKEN",
+          "description": "Slack Bot User OAuth Token",
+          "secret": true
+        },
+        {
+          "name": "SLACK_TEAM_ID",
+          "description": "Slack Team/Workspace ID",
+          "secret": false
+        }
       ]
     },
     {
@@ -88,9 +114,16 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-discord"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-discord"
+      ],
       "env_vars": [
-        {"name": "DISCORD_BOT_TOKEN", "description": "Discord Bot Token", "secret": true}
+        {
+          "name": "DISCORD_BOT_TOKEN",
+          "description": "Discord Bot Token",
+          "secret": true
+        }
       ]
     },
     {
@@ -102,9 +135,16 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-postgres"],
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-postgres"
+      ],
       "env_vars": [
-        {"name": "POSTGRES_CONNECTION_STRING", "description": "PostgreSQL connection string (e.g., postgresql://user:pass@host:5432/db)", "secret": true}
+        {
+          "name": "POSTGRES_CONNECTION_STRING",
+          "description": "PostgreSQL connection string (e.g., postgresql://user:pass@host:5432/db)",
+          "secret": true
+        }
       ]
     },
     {
@@ -116,9 +156,16 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-sqlite"],
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-sqlite"
+      ],
       "env_vars": [
-        {"name": "SQLITE_DB_PATH", "description": "Path to SQLite database file", "secret": false}
+        {
+          "name": "SQLITE_DB_PATH",
+          "description": "Path to SQLite database file",
+          "secret": false
+        }
       ]
     },
     {
@@ -130,12 +177,31 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-mysql"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-mysql"
+      ],
       "env_vars": [
-        {"name": "MYSQL_HOST", "description": "MySQL host", "secret": false},
-        {"name": "MYSQL_USER", "description": "MySQL username", "secret": false},
-        {"name": "MYSQL_PASSWORD", "description": "MySQL password", "secret": true},
-        {"name": "MYSQL_DATABASE", "description": "MySQL database name", "secret": false}
+        {
+          "name": "MYSQL_HOST",
+          "description": "MySQL host",
+          "secret": false
+        },
+        {
+          "name": "MYSQL_USER",
+          "description": "MySQL username",
+          "secret": false
+        },
+        {
+          "name": "MYSQL_PASSWORD",
+          "description": "MySQL password",
+          "secret": true
+        },
+        {
+          "name": "MYSQL_DATABASE",
+          "description": "MySQL database name",
+          "secret": false
+        }
       ]
     },
     {
@@ -147,9 +213,16 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-mongodb"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-mongodb"
+      ],
       "env_vars": [
-        {"name": "MONGODB_CONNECTION_STRING", "description": "MongoDB connection string", "secret": true}
+        {
+          "name": "MONGODB_CONNECTION_STRING",
+          "description": "MongoDB connection string",
+          "secret": true
+        }
       ]
     },
     {
@@ -161,9 +234,16 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-redis"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-redis"
+      ],
       "env_vars": [
-        {"name": "REDIS_URL", "description": "Redis connection URL (e.g., redis://localhost:6379)", "secret": true}
+        {
+          "name": "REDIS_URL",
+          "description": "Redis connection URL (e.g., redis://localhost:6379)",
+          "secret": true
+        }
       ]
     },
     {
@@ -175,11 +255,25 @@
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.Snowflake-Labs%2Fmcp",
       "transport": "stdio",
       "command": "uvx",
-      "args": ["snowflake-labs-mcp"],
+      "args": [
+        "snowflake-labs-mcp"
+      ],
       "env_vars": [
-        {"name": "SNOWFLAKE_ACCOUNT", "description": "Snowflake account identifier (e.g., xy12345.us-east-1)", "secret": false},
-        {"name": "SNOWFLAKE_USER", "description": "Snowflake username", "secret": false},
-        {"name": "SNOWFLAKE_PASSWORD", "description": "Snowflake password", "secret": true}
+        {
+          "name": "SNOWFLAKE_ACCOUNT",
+          "description": "Snowflake account identifier (e.g., xy12345.us-east-1)",
+          "secret": false
+        },
+        {
+          "name": "SNOWFLAKE_USER",
+          "description": "Snowflake username",
+          "secret": false
+        },
+        {
+          "name": "SNOWFLAKE_PASSWORD",
+          "description": "Snowflake password",
+          "secret": true
+        }
       ]
     },
     {
@@ -247,10 +341,21 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-google-calendar"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-google-calendar"
+      ],
       "env_vars": [
-        {"name": "GOOGLE_CLIENT_ID", "description": "Google OAuth Client ID", "secret": false},
-        {"name": "GOOGLE_CLIENT_SECRET", "description": "Google OAuth Client Secret", "secret": true}
+        {
+          "name": "GOOGLE_CLIENT_ID",
+          "description": "Google OAuth Client ID",
+          "secret": false
+        },
+        {
+          "name": "GOOGLE_CLIENT_SECRET",
+          "description": "Google OAuth Client Secret",
+          "secret": true
+        }
       ]
     },
     {
@@ -273,9 +378,16 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-obsidian"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-obsidian"
+      ],
       "env_vars": [
-        {"name": "OBSIDIAN_VAULT_PATH", "description": "Path to Obsidian vault directory", "secret": false}
+        {
+          "name": "OBSIDIAN_VAULT_PATH",
+          "description": "Path to Obsidian vault directory",
+          "secret": false
+        }
       ]
     },
     {
@@ -287,9 +399,16 @@
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.brave%2Fbrave-search-mcp-server",
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@brave/brave-search-mcp-server"],
+      "args": [
+        "-y",
+        "@brave/brave-search-mcp-server"
+      ],
       "env_vars": [
-        {"name": "BRAVE_API_KEY", "description": "Brave Search API Key", "secret": true}
+        {
+          "name": "BRAVE_API_KEY",
+          "description": "Brave Search API Key",
+          "secret": true
+        }
       ]
     },
     {
@@ -302,7 +421,11 @@
       "transport": "http",
       "url": "https://mcp.exa.ai/mcp",
       "env_vars": [
-        {"name": "EXA_API_KEY", "description": "Exa API Key", "secret": true}
+        {
+          "name": "EXA_API_KEY",
+          "description": "Exa API Key",
+          "secret": true
+        }
       ]
     },
     {
@@ -325,9 +448,16 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-tavily"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-tavily"
+      ],
       "env_vars": [
-        {"name": "TAVILY_API_KEY", "description": "Tavily API Key", "secret": true}
+        {
+          "name": "TAVILY_API_KEY",
+          "description": "Tavily API Key",
+          "secret": true
+        }
       ]
     },
     {
@@ -339,7 +469,10 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-puppeteer"],
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-puppeteer"
+      ],
       "env_vars": []
     },
     {
@@ -351,7 +484,10 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-playwright"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-playwright"
+      ],
       "env_vars": []
     },
     {
@@ -363,10 +499,21 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-browserbase"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-browserbase"
+      ],
       "env_vars": [
-        {"name": "BROWSERBASE_API_KEY", "description": "Browserbase API Key", "secret": true},
-        {"name": "BROWSERBASE_PROJECT_ID", "description": "Browserbase Project ID", "secret": false}
+        {
+          "name": "BROWSERBASE_API_KEY",
+          "description": "Browserbase API Key",
+          "secret": true
+        },
+        {
+          "name": "BROWSERBASE_PROJECT_ID",
+          "description": "Browserbase Project ID",
+          "secret": false
+        }
       ]
     },
     {
@@ -378,11 +525,26 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-aws"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-aws"
+      ],
       "env_vars": [
-        {"name": "AWS_ACCESS_KEY_ID", "description": "AWS Access Key ID", "secret": true},
-        {"name": "AWS_SECRET_ACCESS_KEY", "description": "AWS Secret Access Key", "secret": true},
-        {"name": "AWS_REGION", "description": "AWS Region (e.g., us-east-1)", "secret": false}
+        {
+          "name": "AWS_ACCESS_KEY_ID",
+          "description": "AWS Access Key ID",
+          "secret": true
+        },
+        {
+          "name": "AWS_SECRET_ACCESS_KEY",
+          "description": "AWS Secret Access Key",
+          "secret": true
+        },
+        {
+          "name": "AWS_REGION",
+          "description": "AWS Region (e.g., us-east-1)",
+          "secret": false
+        }
       ]
     },
     {
@@ -405,7 +567,10 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem"],
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem"
+      ],
       "env_vars": []
     },
     {
@@ -417,7 +582,10 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-docker"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-docker"
+      ],
       "env_vars": []
     },
     {
@@ -441,10 +609,21 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-shopify"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-shopify"
+      ],
       "env_vars": [
-        {"name": "SHOPIFY_ACCESS_TOKEN", "description": "Shopify Admin API Access Token", "secret": true},
-        {"name": "SHOPIFY_STORE_URL", "description": "Shopify Store URL (e.g., mystore.myshopify.com)", "secret": false}
+        {
+          "name": "SHOPIFY_ACCESS_TOKEN",
+          "description": "Shopify Admin API Access Token",
+          "secret": true
+        },
+        {
+          "name": "SHOPIFY_STORE_URL",
+          "description": "Shopify Store URL (e.g., mystore.myshopify.com)",
+          "secret": false
+        }
       ]
     },
     {
@@ -456,10 +635,21 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-twilio"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-twilio"
+      ],
       "env_vars": [
-        {"name": "TWILIO_ACCOUNT_SID", "description": "Twilio Account SID", "secret": false},
-        {"name": "TWILIO_AUTH_TOKEN", "description": "Twilio Auth Token", "secret": true}
+        {
+          "name": "TWILIO_ACCOUNT_SID",
+          "description": "Twilio Account SID",
+          "secret": false
+        },
+        {
+          "name": "TWILIO_AUTH_TOKEN",
+          "description": "Twilio Auth Token",
+          "secret": true
+        }
       ]
     },
     {
@@ -471,11 +661,34 @@
       "registry_url": null,
       "transport": "stdio",
       "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-supabase"],
+      "args": [
+        "-y",
+        "@anthropic/mcp-server-supabase"
+      ],
       "env_vars": [
-        {"name": "SUPABASE_URL", "description": "Supabase Project URL", "secret": false},
-        {"name": "SUPABASE_SERVICE_ROLE_KEY", "description": "Supabase Service Role Key", "secret": true}
+        {
+          "name": "SUPABASE_URL",
+          "description": "Supabase Project URL",
+          "secret": false
+        },
+        {
+          "name": "SUPABASE_SERVICE_ROLE_KEY",
+          "description": "Supabase Service Role Key",
+          "secret": true
+        }
       ]
+    },
+    {
+      "name": "mint",
+      "title": "Mint",
+      "description": "Generate and revise 3D models (GLB), playable 3D worlds, PBR materials, asset packs, and animations for AI agents",
+      "icon_url": "https://mcp.mint.gg/brand/mint_icon_mint.png",
+      "category": "Developer Tools",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/gg.mint.mcp%2Fmcp",
+      "transport": "http",
+      "url": "https://mcp.mint.gg/mcp",
+      "auth_type": "oauth2",
+      "env_vars": []
     }
   ]
 }
