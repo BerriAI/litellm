@@ -342,6 +342,34 @@ async def test_app_the_client_names_in_a_forwarded_header_is_enough_to_ask_the_s
     assert check["request_headers"] == {"x-realm-appid": APP_ID, "x-request-id": "[present]"}
 
 
+async def test_app_the_config_names_with_a_number_refuses_the_request_without_asking_the_service() -> None:
+    service: Final = _RealmLabsService()
+    _customer_guardrail(
+        service.respond, CONFIG_WITHOUT_APP_SETTINGS + "  additional_provider_specific_params: {realm_app_id: 8841}\n"
+    )
+
+    with pytest.raises(GuardrailRaisedException, match=r"^Guardrail 'realmguard' needs realm_app_id to be a string, not int"):
+        await CHAT.pre_call(CHAT.request("Is invoice 8841 paid?"))
+
+    assert service.checks == ()
+
+
+async def test_app_a_request_names_with_a_list_refuses_the_request_without_asking_the_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    service: Final = _RealmLabsService()
+    _customer_guardrail(service.respond, CONFIG_WITHOUT_APP_SETTINGS)
+    requested: Final = {"realm_app_id": [APP_ID]}
+
+    with pytest.raises(GuardrailRaisedException, match=r"^Guardrail 'realmguard' needs realm_app_id to be a string, not list"):
+        await CHAT.pre_call(
+            {**CHAT.request("Is invoice 8841 paid?"), "guardrails": [{"realmguard": {"extra_body": requested}}]}
+        )
+
+    assert service.checks == ()
+
+
 @pytest.mark.parametrize(
     ("config", "header_app"),
     [
@@ -661,6 +689,31 @@ async def test_streamed_reply_the_service_redacts_is_blocked_before_the_client_s
         )
 
     assert "The receipt was sent to" not in "".join(released)
+
+
+async def test_streamed_reply_the_service_redacts_writes_one_guardrail_log_entry_per_check() -> None:
+    service: Final = _RealmLabsService()
+    _customer_guardrail(service.respond)
+    request: Final = {**CHAT.request("Where did the receipt go?"), "stream": True}
+    released: Final[list[str]] = []  # mutable-ok: what the client received before the stream was refused
+
+    with pytest.raises(GuardrailRaisedException, match="cannot carry the redacted text"):
+        await _released_before_refusal(
+            ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+                response=_streamed_anthropic_reply("The receipt was sent to ", "alex@example.com."),
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/messages"),
+                request_data=request,
+            ),
+            released,
+        )
+
+    logged: Final = TypeAdapter(list[Mapping[str, object]]).validate_python(
+        TypeAdapter(dict[str, object]).validate_python(request["litellm_metadata"])[
+            "standard_logging_guardrail_information"
+        ]
+    )
+    assert len(logged) == len(service.checks)
+    assert logged[-1]["guardrail_status"] == "guardrail_intervened"
 
 
 @pytest.mark.usefixtures("service")
