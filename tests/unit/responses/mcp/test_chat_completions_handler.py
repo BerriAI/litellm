@@ -3259,3 +3259,93 @@ async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
 
     call_tool.assert_awaited_once()
     assert len(respx_mock.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_top_level_require_approval_never_auto_executes_and_strips_from_upstream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    _serve_chat_rounds(respx_mock, monkeypatch, (_ok(_CHAT_ROUND_ONE), _ok(_CHAT_ROUND_TWO)))
+
+    await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo"}],
+        require_approval="never",
+        api_key="sk-mcp-chat-rounds",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+    )
+
+    call_tool.assert_awaited_once()
+    assert len(respx_mock.calls) == 2
+    for call in respx_mock.calls:
+        body = json.loads(call.request.content)
+        assert "require_approval" not in body
+
+
+@pytest.mark.asyncio
+async def test_top_level_require_approval_always_does_not_auto_execute(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    _serve_chat_rounds(respx_mock, monkeypatch, (_ok(_CHAT_ROUND_ONE),))
+
+    await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo"}],
+        require_approval="always",
+        api_key="sk-mcp-chat-rounds",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+    )
+
+    call_tool.assert_not_awaited()
+    assert len(respx_mock.calls) == 1
+    assert "require_approval" not in json.loads(respx_mock.calls[0].request.content)
+
+
+@pytest.mark.asyncio
+async def test_per_tool_require_approval_overrides_top_level(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="PING")]))
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+    _serve_chat_rounds(respx_mock, monkeypatch, (_ok(_CHAT_ROUND_ONE),))
+
+    await litellm.acompletion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Call echo with PING"}],
+        tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "always"}],
+        require_approval="never",
+        api_key="sk-mcp-chat-rounds",
+        api_base="https://mcp-chat-rounds.example.com/v1",
+    )
+
+    call_tool.assert_not_awaited()
+    assert len(respx_mock.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_invalid_top_level_require_approval_raises_bad_request(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    call_tool: Final = AsyncMock()
+    _served_by_a_recording_mcp_server(monkeypatch, call_tool)
+
+    with pytest.raises(litellm.BadRequestError) as exc:
+        await litellm.acompletion(
+            model="openai/gpt-5.6",
+            messages=[{"role": "user", "content": "Call echo with PING"}],
+            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo"}],
+            require_approval="invalid",
+            api_key="sk-mcp-chat-rounds",
+            api_base="https://mcp-chat-rounds.example.com/v1",
+        )
+
+    assert exc.value.status_code == 400
+    assert "require_approval must be 'never' or 'always'" in exc.value.message
+    assert not respx_mock.calls
+    call_tool.assert_not_awaited()
