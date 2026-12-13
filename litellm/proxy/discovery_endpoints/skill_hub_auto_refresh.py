@@ -167,8 +167,12 @@ class _FinishedRun(LiteLLMBaseModel):
 
 async def _last_finished_run(prisma_client: "PrismaClient") -> _FinishedRun | None:
     stored: Final = await ConfigRepository(prisma_client).get_param(SKILL_HUB_REFRESH_RESULT_PARAM_NAME)
+    return _finished_run(stored.param_value) if stored is not None else None
+
+
+def _finished_run(stored: object) -> _FinishedRun | None:
     try:
-        return _FinishedRun.model_validate(stored.param_value) if stored is not None else None
+        return _FinishedRun.model_validate(stored) if stored is not None else None
     except ValidationError:
         return None
 
@@ -176,13 +180,13 @@ async def _last_finished_run(prisma_client: "PrismaClient") -> _FinishedRun | No
 async def _store_result_unless_a_later_run_finished_first(
     prisma_client: "PrismaClient", result: SkillHubRefreshResult, claimed_at: datetime
 ) -> None:
-    stored: Final = await _last_finished_run(prisma_client)
-    if stored is not None and stored.claimed_at > claimed_at:
-        return
-    await ConfigRepository(prisma_client).set_param(
-        SKILL_HUB_REFRESH_RESULT_PARAM_NAME,
-        _FinishedRun(claimed_at=claimed_at, result=result).model_dump(mode="json"),
-    )
+    def newest_finished_run(stored: object) -> tuple[object, None]:
+        finished: Final = _finished_run(stored)
+        if finished is not None and finished.claimed_at > claimed_at:
+            return None, None
+        return _FinishedRun(claimed_at=claimed_at, result=result).model_dump(mode="json"), None
+
+    await ConfigRepository(prisma_client).edit_param(SKILL_HUB_REFRESH_RESULT_PARAM_NAME, newest_finished_run)
 
 
 async def _schedule_response(prisma_client: "PrismaClient") -> SkillHubRefreshSchedule:
