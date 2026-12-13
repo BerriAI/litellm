@@ -13914,6 +13914,46 @@ class _RecordingFailureLogger(_RecordingSuccessLogger):
         self.logged.set()
 
 
+def _through_the_response_cache(stream: AsyncIterator[bytes]) -> object:
+    """The stream as /v1/messages hands it on when the proxy has a response cache set up."""
+    from litellm.caching.caching_handler import LLMCachingHandler
+    from litellm.llms.anthropic.messages.native import handler
+    from litellm.llms.anthropic.messages.native.response_cache import AnthropicMessagesStreamCacheWriter
+
+    return AnthropicMessagesStreamCacheWriter(
+        stream=stream,
+        caching_handler=LLMCachingHandler(
+            original_function=handler.anthropic_messages,
+            request_kwargs={},
+            start_time=datetime.datetime(2026, 12, 13, 8, 0, 0),
+        ),
+    )
+
+
+def _through_deferred_tool_emulation(stream: AsyncIterator[bytes]) -> object:
+    """The stream as /v1/messages hands it on when it emulates deferred tool loading for the model."""
+    from litellm.llms.anthropic.messages.deferred_tool_emulation import Dispatcher, DispatcherRestoringStream
+
+    return DispatcherRestoringStream(stream, Dispatcher(name="tool_search", catalog=frozenset({"get_weather"})))
+
+
+def _through_a_pod_lease(stream: AsyncIterator[bytes]) -> object:
+    """The stream as the router hands it on while it holds the stream's pod lease."""
+    from litellm.router_rust.invoke.streaming import _LeasedAsyncStream
+
+    return _LeasedAsyncStream(stream)
+
+
+_MESSAGES_STREAM_WRAPPERS: Final[Mapping[str, Callable[[AsyncIterator[bytes]], object]]] = MappingProxyType(
+    {
+        "unwrapped": lambda stream: stream,
+        "response-cache-writer": _through_the_response_cache,
+        "deferred-tool-emulation": _through_deferred_tool_emulation,
+        "pod-lease": _through_a_pod_lease,
+    }
+)
+
+
 class TestStreamingDisconnectDrainsProviderUsage:
     async def _disconnect_mid_read(
         self,
@@ -14206,7 +14246,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert provider.closed is True
 
     async def _cut_a_messages_stream_bridged_to_the_responses_api(
-        self, through_response_cache: bool = False
+        self, served_through: Callable[[AsyncIterator[bytes]], object] = lambda stream: stream
     ) -> tuple[object, dict[str, object], "_ProviderStreamThatPausesAfterItsFirstWord", _RecordingSuccessLogger]:
         from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
         from litellm.responses.streaming_iterator import (
@@ -14240,7 +14280,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
             ),
             model="gpt-5.4-nano",
         ).async_anthropic_sse_wrapper()
-        sse: Final = _through_the_response_cache(bridged) if through_response_cache else bridged
+        sse: Final = served_through(bridged)
         keep_responses_stream_open_for_disconnect_drain(sse)
         while b'"text_delta"' not in await sse.__anext__():
             pass
@@ -14252,13 +14292,13 @@ class TestStreamingDisconnectDrainsProviderUsage:
         await sse.aclose()
         return sse, {"litellm_logging_obj": logging_obj}, provider, recorder
 
-    @pytest.mark.parametrize("through_response_cache", [False, True], ids=["uncached", "response-cache-writer"])
+    @pytest.mark.parametrize("served_through", _MESSAGES_STREAM_WRAPPERS.values(), ids=_MESSAGES_STREAM_WRAPPERS.keys())
     @pytest.mark.asyncio
     async def test_disconnect_from_a_messages_stream_bridged_to_the_responses_api_bills_the_usage_the_provider_reported(
-        self, through_response_cache: bool
+        self, served_through: Callable[[AsyncIterator[bytes]], object]
     ) -> None:
         sse, request_data, provider, recorder = await self._cut_a_messages_stream_bridged_to_the_responses_api(
-            through_response_cache
+            served_through
         )
         finalizing: Final = asyncio.ensure_future(
             ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
@@ -14317,17 +14357,54 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert provider.read_after_the_cut is False
         assert provider.closed is True
 
-    @pytest.mark.parametrize("through_response_cache", [False, True], ids=["uncached", "response-cache-writer"])
+    @pytest.mark.asyncio
+    async def test_a_bridged_messages_read_on_running_when_the_pod_starts_draining_bills_what_was_sent_right_away(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.health_endpoints._health_endpoints import health_drain
+        from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+
+        monkeypatch.setitem(proxy_server.general_settings, "enable_drain_endpoint", True)
+        monkeypatch.delitem(proxy_server.general_settings, "drain_endpoint_token", raising=False)
+        monkeypatch.delenv("DRAIN_ENDPOINT_TOKEN", raising=False)
+        sse, request_data, provider, recorder = await self._cut_a_messages_stream_bridged_to_the_responses_api()
+        finalizing: Final = asyncio.ensure_future(
+            ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+                request=None,
+                request_data=request_data,
+                response=sse,
+                stream_completed=False,
+                client_disconnected=True,
+            )
+        )
+        await asyncio.sleep(0.2)
+        reading_on_before_the_drain: Final = not finalizing.done()
+        try:
+            drained: Final = await health_drain(MagicMock(spec=Request))
+            await asyncio.wait_for(finalizing, timeout=5)
+        finally:
+            GracefulShutdownManager.reset()
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+        assert reading_on_before_the_drain is True
+        assert drained["status"] == "drained"
+        assert len(recorder.success_events) == 1, recorder.success_events
+        assert 0 < recorder.success_events[0]["kwargs"]["standard_logging_object"]["completion_tokens"] < 900
+        assert provider.read_after_the_cut is False
+        assert provider.closed is True
+
+    @pytest.mark.parametrize("served_through", _MESSAGES_STREAM_WRAPPERS.values(), ids=_MESSAGES_STREAM_WRAPPERS.keys())
     @pytest.mark.asyncio
     async def test_a_bridged_messages_stream_cut_during_shutdown_bills_what_was_sent_without_reading_on(
-        self, through_response_cache: bool
+        self, served_through: Callable[[AsyncIterator[bytes]], object]
     ) -> None:
         from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
         GracefulShutdownManager.start_shutdown()
         try:
             sse, request_data, provider, recorder = await self._cut_a_messages_stream_bridged_to_the_responses_api(
-                through_response_cache
+                served_through
             )
             provider.released.set()
             await asyncio.wait_for(
@@ -14348,22 +14425,6 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert 0 < recorder.success_events[0]["kwargs"]["standard_logging_object"]["completion_tokens"] < 900
         assert provider.read_after_the_cut is False
         assert provider.closed is True
-
-
-def _through_the_response_cache(stream: AsyncIterator[bytes]) -> object:
-    """The stream as /v1/messages hands it on when the proxy has a response cache set up."""
-    from litellm.caching.caching_handler import LLMCachingHandler
-    from litellm.llms.anthropic.messages.native import handler
-    from litellm.llms.anthropic.messages.native.response_cache import AnthropicMessagesStreamCacheWriter
-
-    return AnthropicMessagesStreamCacheWriter(
-        stream=stream,
-        caching_handler=LLMCachingHandler(
-            original_function=handler.anthropic_messages,
-            request_kwargs={},
-            start_time=datetime.datetime(2026, 12, 13, 8, 0, 0),
-        ),
-    )
 
 
 @dataclass(frozen=True, slots=True)

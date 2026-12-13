@@ -252,7 +252,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
 )
 from litellm.responses.mcp.parked_stream_dispatch import in_flight_round_biller, parked_success
 from litellm.responses.streaming_iterator import (
-    OutlivesItsConsumer,
+    keep_responses_stream_open_for_disconnect_drain,
     partial_responses_incomplete_event_on_disconnect,
     settle_responses_stream_after_consumer_left,
     spawn_logging_task,
@@ -4637,8 +4637,8 @@ class ProxyBaseLLMRequestProcessing:
 
         response = responses[1]
         reads_on: Final = read_stream_on_after_disconnect and general_settings.get("cancel_on_disconnect") is not True
-        if reads_on and isinstance(responses[1], OutlivesItsConsumer):
-            responses[1].outlive_consumer_until_settled()
+        if reads_on:
+            keep_responses_stream_open_for_disconnect_drain(responses[1])
 
         _exception_raised = False
         try:
