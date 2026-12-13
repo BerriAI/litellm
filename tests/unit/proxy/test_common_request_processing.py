@@ -14205,9 +14205,8 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert provider.read_after_the_cut is False
         assert provider.closed is True
 
-
     async def _cut_a_messages_stream_bridged_to_the_responses_api(
-        self,
+        self, through_response_cache: bool = False
     ) -> tuple[object, dict[str, object], "_ProviderStreamThatPausesAfterItsFirstWord", _RecordingSuccessLogger]:
         from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
         from litellm.responses.streaming_iterator import (
@@ -14230,7 +14229,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
         logging_obj.update_environment_variables(
             model="gpt-5.4-nano", optional_params={"stream": True}, litellm_params={"custom_llm_provider": "openai"}
         )
-        sse: Final = AnthropicResponsesStreamWrapper(
+        bridged: Final = AnthropicResponsesStreamWrapper(
             responses_stream=ResponsesAPIStreamingIterator(
                 response=httpx.Response(200, stream=provider),
                 model="gpt-5.4-nano",
@@ -14241,6 +14240,7 @@ class TestStreamingDisconnectDrainsProviderUsage:
             ),
             model="gpt-5.4-nano",
         ).async_anthropic_sse_wrapper()
+        sse: Final = _through_the_response_cache(bridged) if through_response_cache else bridged
         keep_responses_stream_open_for_disconnect_drain(sse)
         while b'"text_delta"' not in await sse.__anext__():
             pass
@@ -14251,6 +14251,33 @@ class TestStreamingDisconnectDrainsProviderUsage:
             await waiting_on_the_provider
         await sse.aclose()
         return sse, {"litellm_logging_obj": logging_obj}, provider, recorder
+
+    @pytest.mark.parametrize("through_response_cache", [False, True], ids=["uncached", "response-cache-writer"])
+    @pytest.mark.asyncio
+    async def test_disconnect_from_a_messages_stream_bridged_to_the_responses_api_bills_the_usage_the_provider_reported(
+        self, through_response_cache: bool
+    ) -> None:
+        sse, request_data, provider, recorder = await self._cut_a_messages_stream_bridged_to_the_responses_api(
+            through_response_cache
+        )
+        finalizing: Final = asyncio.ensure_future(
+            ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+                request=None,
+                request_data=request_data,
+                response=sse,
+                stream_completed=False,
+                client_disconnected=True,
+            )
+        )
+        provider.released.set()
+        await asyncio.wait_for(finalizing, timeout=10)
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+        assert len(recorder.success_events) == 1, recorder.success_events
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert (logged["prompt_tokens"], logged["completion_tokens"]) == (1200, 900)
+        assert provider.read_after_the_cut is True
+        assert provider.closed is True
 
     @pytest.mark.asyncio
     async def test_a_bridged_messages_read_on_running_when_sigterm_arrives_bills_what_was_sent_right_away(self) -> None:
@@ -14290,13 +14317,18 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert provider.read_after_the_cut is False
         assert provider.closed is True
 
+    @pytest.mark.parametrize("through_response_cache", [False, True], ids=["uncached", "response-cache-writer"])
     @pytest.mark.asyncio
-    async def test_a_bridged_messages_stream_cut_during_shutdown_bills_what_was_sent_without_reading_on(self) -> None:
+    async def test_a_bridged_messages_stream_cut_during_shutdown_bills_what_was_sent_without_reading_on(
+        self, through_response_cache: bool
+    ) -> None:
         from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
         GracefulShutdownManager.start_shutdown()
         try:
-            sse, request_data, provider, recorder = await self._cut_a_messages_stream_bridged_to_the_responses_api()
+            sse, request_data, provider, recorder = await self._cut_a_messages_stream_bridged_to_the_responses_api(
+                through_response_cache
+            )
             provider.released.set()
             await asyncio.wait_for(
                 ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
@@ -14316,6 +14348,23 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert 0 < recorder.success_events[0]["kwargs"]["standard_logging_object"]["completion_tokens"] < 900
         assert provider.read_after_the_cut is False
         assert provider.closed is True
+
+
+def _through_the_response_cache(stream: AsyncIterator[bytes]) -> object:
+    """The stream as /v1/messages hands it on when the proxy has a response cache set up."""
+    from litellm.caching.caching_handler import LLMCachingHandler
+    from litellm.llms.anthropic.messages.native import handler
+    from litellm.llms.anthropic.messages.native.response_cache import AnthropicMessagesStreamCacheWriter
+
+    return AnthropicMessagesStreamCacheWriter(
+        stream=stream,
+        caching_handler=LLMCachingHandler(
+            original_function=handler.anthropic_messages,
+            request_kwargs={},
+            start_time=datetime.datetime(2026, 12, 13, 8, 0, 0),
+        ),
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class _SentAroundThePause:
@@ -16643,7 +16692,9 @@ def _logging_obj_of_a_stream_left_early(call_type: str) -> LiteLLMLoggingObj:
     )
 
 
-async def _messages_stream_fed(provider_events: list[dict[str, object]]) -> FallbackAwareAnthropicMessagesStream:
+async def _messages_stream_fed(
+    provider_events: list[dict[str, object]], through_response_cache: bool
+) -> FallbackAwareAnthropicMessagesStream:
     """The stream the router returns for /v1/messages to a Responses API model, read up to where the provider
     has sent ``provider_events`` and is still working."""
     from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -16661,10 +16712,12 @@ async def _messages_stream_fed(provider_events: list[dict[str, object]]) -> Fall
         logging_obj=_logging_obj_of_a_stream_left_early("aresponses"),
         request_data={"model": "m", "input": "hi"},
     )
-    return await _messages_stream_left_once(provider_stream.all_sent, upstream)
+    return await _messages_stream_left_once(provider_stream.all_sent, upstream, through_response_cache)
 
 
-async def _messages_stream_over_a_chat_model_that_sent_nothing() -> FallbackAwareAnthropicMessagesStream:
+async def _messages_stream_over_a_chat_model_that_sent_nothing(
+    through_response_cache: bool,
+) -> FallbackAwareAnthropicMessagesStream:
     """The same stream when the Responses API call is itself served by a chat completions model."""
     from litellm.responses.litellm_completion_transformation.streaming_iterator import (
         LiteLLMCompletionStreamingIterator,
@@ -16689,13 +16742,14 @@ async def _messages_stream_over_a_chat_model_that_sent_nothing() -> FallbackAwar
         responses_api_request={},
         custom_llm_provider="openai",
     )
-    return await _messages_stream_left_once(provider_is_working, upstream)
+    return await _messages_stream_left_once(provider_is_working, upstream, through_response_cache)
 
 
 async def _messages_stream_left_once(
-    provider_went_quiet: asyncio.Event, upstream: object
+    provider_went_quiet: asyncio.Event, upstream: object, through_response_cache: bool
 ) -> FallbackAwareAnthropicMessagesStream:
-    sse: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+    bridged: Final = AnthropicResponsesStreamWrapper(responses_stream=upstream, model="m").async_anthropic_sse_wrapper()
+    sse: Final = _through_the_response_cache(bridged) if through_response_cache else bridged
     reading: Final = asyncio.ensure_future(_read_on(sse))
     await provider_went_quiet.wait()
     await asyncio.sleep(0)
@@ -17110,14 +17164,18 @@ class TestDetachedStreamFailureHook:
             ),
         ],
     )
+    @pytest.mark.parametrize("through_response_cache", [False, True], ids=["uncached", "response-cache-writer"])
     async def test_client_leaving_a_messages_stream_over_the_responses_api_reports_a_499_until_output_is_billable(
-        self, provider_events: list[dict[str, object]] | None, reported_statuses: list[int]
+        self,
+        provider_events: list[dict[str, object]] | None,
+        reported_statuses: list[int],
+        through_response_cache: bool,
     ):
         recorder: Final = _FailureHookRecorder()
         translated: Final = await (
-            _messages_stream_over_a_chat_model_that_sent_nothing()
+            _messages_stream_over_a_chat_model_that_sent_nothing(through_response_cache)
             if provider_events is None
-            else _messages_stream_fed(provider_events)
+            else _messages_stream_fed(provider_events, through_response_cache)
         )
 
         def iterator_hook_for(_logging_obj):

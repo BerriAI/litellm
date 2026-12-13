@@ -15,12 +15,17 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
     is_message_stop_chunk,
     is_provider_error_chunk,
 )
+from litellm.responses.streaming_iterator import (
+    keep_responses_stream_open_for_disconnect_drain,
+    partial_responses_incomplete_event_on_disconnect,
+    settle_responses_stream_after_consumer_left,
+)
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-    from litellm.types.llms.openai import AllMessageValues
+    from litellm.types.llms.openai import AllMessageValues, ResponseIncompleteEvent
     from litellm.types.utils import ModelResponseStream
 
 _EMPTY_MAPPING: Final[Mapping[str, object]] = MappingProxyType({})
@@ -53,6 +58,21 @@ class AnthropicMessagesStreamCacheWriter:
     @property
     def has_buffered_provider_output(self) -> bool:
         return getattr(self.stream, "has_buffered_provider_output", False) is True
+
+    @property
+    def relayed_no_provider_output(self) -> bool:
+        return getattr(self.stream, "relayed_no_provider_output", False) is True
+
+    def outlive_consumer_until_settled(self) -> None:
+        keep_responses_stream_open_for_disconnect_drain(self.stream)
+
+    async def settle_after_consumer_left(self, *, drain: bool, drain_timeout_seconds: float | None = None) -> bool:
+        return await settle_responses_stream_after_consumer_left(
+            self.stream, drain=drain, drain_timeout_seconds=drain_timeout_seconds
+        )
+
+    def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
+        return partial_responses_incomplete_event_on_disconnect(self.stream)
 
     @property
     def litellm_logging_obj(self) -> "LiteLLMLoggingObj | None":
