@@ -65,7 +65,17 @@ _CALL_TYPES_LOGGED_PER_REQUEST: Final = frozenset(
         "embedding",
         "aresponses",
         "responses",
+        "anthropic_messages",
     }
+)
+
+
+_COST_ROW_REQUEST_ID_SUFFIXES: Final = (
+    "_batch_cost",
+    "_video_cost",
+    "_video_status",
+    "_background_cost",
+    "_guardrail_cost",
 )
 
 
@@ -74,6 +84,8 @@ def _under_its_call_id(row: Mapping[str, object]) -> Mapping[str, object] | None
     completion, embedding or response whose provider answered an earlier request with the same id."""
     call_id: Final = row.get("litellm_call_id")
     if not isinstance(call_id, str) or call_id in {"", row["request_id"]}:
+        return None
+    if call_id.endswith(_COST_ROW_REQUEST_ID_SUFFIXES):
         return None
     if row.get("call_type") not in _CALL_TYPES_LOGGED_PER_REQUEST:
         return None

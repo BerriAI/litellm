@@ -119,3 +119,62 @@ def test_every_request_is_logged_with_the_ledger_off_when_the_provider_reuses_on
     ledger_off_gateway: Gateway,
 ) -> None:
     _logs_of_requests_answered_with_one_id(ledger_off_gateway, f"chatcmpl-reused-{uuid4().hex}")
+
+
+_COST_ROW_SUFFIXES: Final = ("_batch_cost", "_video_cost", "_video_status", "_background_cost", "_guardrail_cost")
+
+
+def _rows_stored_under_a_caller_call_id_shaped_like_a_job_cost_row(
+    target: Gateway, suffix: str
+) -> list[dict[str, JsonValue]]:
+    reused_id: Final = f"chatcmpl-reused-{uuid4().hex}"
+    job_cost_row: Final = f"batch_{uuid4().hex}{suffix}"
+    with wire_server(lambda _request: _completion(reused_id)) as wire, target.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/local-model",
+            api_base=f"{wire.url}/v1",
+            api_key="synthetic-key",
+            input_cost_per_token=_INPUT_COST,
+            output_cost_per_token=_OUTPUT_COST,
+        )
+        key: Final = scenario.key(models=[model])
+
+        def body() -> dict[str, JsonValue]:
+            return {"model": model, "messages": [{"role": "user", "content": f"turn {uuid4().hex}"}]}
+
+        first: Final = target.request("POST", "/v1/chat/completions", body(), key=key)
+        assert first.status_code == 200, first.text
+        eventually(
+            lambda: target.rows('SELECT request_id FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (reused_id,)),
+            lambda found: len(found) == 1,
+            seconds=70,
+        )
+        second: Final = target.request(
+            "POST", "/v1/chat/completions", body(), key=key, headers={"x-litellm-call-id": job_cost_row}
+        )
+        assert second.status_code == 200, second.text
+        assert second.headers["x-litellm-call-id"] == job_cost_row, dict(second.headers)
+        follow_up: Final = target.request("POST", "/v1/chat/completions", body(), key=key)
+        assert follow_up.status_code == 200, follow_up.text
+        eventually(
+            lambda: target.rows(
+                'SELECT request_id FROM "LiteLLM_SpendLogs" WHERE request_id=%s',
+                (follow_up.headers["x-litellm-call-id"],),
+            ),
+            lambda found: len(found) == 1,
+            seconds=70,
+        )
+
+        return target.rows('SELECT request_id FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (job_cost_row,))
+
+
+@pytest.mark.parametrize("suffix", _COST_ROW_SUFFIXES)
+def test_caller_call_id_shaped_like_a_job_cost_row_never_becomes_a_request_id(gateway: Gateway, suffix: str) -> None:
+    assert _rows_stored_under_a_caller_call_id_shaped_like_a_job_cost_row(gateway, suffix) == []
+
+
+@pytest.mark.parametrize("suffix", _COST_ROW_SUFFIXES)
+def test_caller_call_id_shaped_like_a_job_cost_row_never_becomes_a_request_id_with_the_ledger_off(
+    ledger_off_gateway: Gateway, suffix: str
+) -> None:
+    assert _rows_stored_under_a_caller_call_id_shaped_like_a_job_cost_row(ledger_off_gateway, suffix) == []

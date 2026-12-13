@@ -175,7 +175,7 @@ fn first_write_per_delivery<'a>(
 
 /// The call types whose log is one request's own row, so two of them sharing a `request_id` are
 /// two requests the provider answered with one id, never one row written twice.
-const CALL_TYPES_LOGGED_PER_REQUEST: [&str; 8] = [
+const CALL_TYPES_LOGGED_PER_REQUEST: [&str; 9] = [
     "acompletion",
     "completion",
     "atext_completion",
@@ -184,6 +184,17 @@ const CALL_TYPES_LOGGED_PER_REQUEST: [&str; 8] = [
     "embedding",
     "aresponses",
     "responses",
+    "anthropic_messages",
+];
+
+/// The endings of the ids a job's cost row is stored under. A caller picks its own call id, so one
+/// with such an ending is never used as a `request_id`: it would read as that job's settlement.
+const COST_ROW_REQUEST_ID_SUFFIXES: [&str; 5] = [
+    "_batch_cost",
+    "_video_cost",
+    "_video_status",
+    "_background_cost",
+    "_guardrail_cost",
 ];
 
 /// `log` under its own call id with the provider's response id kept in `metadata.response_id`,
@@ -194,6 +205,12 @@ fn under_its_call_id(log: &SpendLogRecord) -> Option<SpendLogRecord> {
         .as_ref()
         .filter(|call_id| !call_id.is_empty() && **call_id != log.request_id)?;
     if !CALL_TYPES_LOGGED_PER_REQUEST.contains(&log.call_type.as_str()) {
+        return None;
+    }
+    if COST_ROW_REQUEST_ID_SUFFIXES
+        .iter()
+        .any(|suffix| call_id.ends_with(suffix))
+    {
         return None;
     }
     let mut metadata: BTreeMap<String, Box<RawValue>> = log
@@ -743,6 +760,39 @@ mod tests {
     #[rstest]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_call_id_shaped_like_a_cost_row_is_never_a_request_id(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[values(
+            "_batch_cost",
+            "_video_cost",
+            "_video_status",
+            "_background_cost",
+            "_guardrail_cost"
+        )]
+        suffix: &str,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        let job_cost_row = format!("shaped-job{suffix}");
+        let writes = [
+            request("shaped-delivery-1", "shaped-id", "shaped-call-1"),
+            request("shaped-delivery-2", "shaped-id", &job_cost_row),
+        ];
+        let refs: Vec<&SpendLogWrite> = writes.iter().collect();
+
+        write_ledger(&mut OneTransaction(&mut tx), &refs).await?;
+
+        assert_eq!(
+            ids(&mut *tx, LOGS, &["shaped-id", &job_cost_row]).await?,
+            ["shaped-id"]
+        );
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn a_settle_once_job_never_moves_to_its_call_id(
         #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
     ) -> Result<(), Box<dyn StdError>> {
@@ -792,6 +842,13 @@ mod tests {
     #[case::without_a_call_id("acompletion", None, None, None)]
     #[case::with_an_empty_call_id("acompletion", Some(""), None, None)]
     #[case::a_row_that_settles_an_earlier_request("aretrieve_batch", Some("call-1"), None, None)]
+    #[case::an_anthropic_messages_request("anthropic_messages", Some("call-1"), None, Some(("call-1", r#"{"response_id":"provider-id"}"#)))]
+    #[case::a_call_id_shaped_like_a_batch_cost_row(
+        "acompletion",
+        Some("batch-1_batch_cost"),
+        None,
+        None
+    )]
     fn a_log_moves_to_its_call_id_only_when_it_is_its_request_s_own_row(
         #[case] call_type: &str,
         #[case] call_id: Option<&str>,
