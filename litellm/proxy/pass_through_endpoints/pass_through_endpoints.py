@@ -3448,14 +3448,14 @@ async def _client_frame_verdict(
     )
 
 
-def _refusal_close_reason(message: str) -> str:
+def refusal_close_reason(message: str) -> str:
     first_sentence: Final = _FIRST_SENTENCE.match(message)
     return truncated_close_reason(message if first_sentence is None else first_sentence.group(0))
 
 
 async def refuse_websocket(websocket: WebSocket, refusal: WebsocketFrameModelRefused) -> None:
     await websocket.send_text(realtime_error_event(refusal.message, error_type=refusal.error_type))
-    await websocket.close(code=CloseCode.POLICY_VIOLATION, reason=_refusal_close_reason(refusal.message))
+    await websocket.close(code=CloseCode.POLICY_VIOLATION, reason=refusal_close_reason(refusal.message))
 
 
 def _stamp_billed_turn(kwargs: Mapping[str, object], turn: _TurnAuthorization) -> None:

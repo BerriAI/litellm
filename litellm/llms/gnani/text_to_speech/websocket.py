@@ -27,6 +27,12 @@ _NOT_A_JSON_OBJECT_ANSWER: Final = WebSocketClientFrameAnswer(
 GNANI_TTS_BINARY_FRAME_ANSWER: Final = WebSocketClientFrameAnswer(
     json.dumps({"type": "error", "message": "Binary messages are not supported: send each message as JSON text"})
 )
+_MAX_TEXT_CHARACTERS: Final = 2048
+_TEXT_TOO_LONG_ANSWER: Final = WebSocketClientFrameAnswer(
+    json.dumps(
+        {"type": "error", "message": f"Text is too long: send at most {_MAX_TEXT_CHARACTERS} characters per message"}
+    )
+)
 
 
 def gnani_tts_websocket_target(api_base: str | None) -> str:
@@ -50,8 +56,13 @@ def logs_gnani_tts_frame(frame: Mapping[str, object]) -> bool:
 
 
 def pin_tts_frame_model(model: str, client_text: str) -> str | WebSocketClientFrameAnswer:
-    message: Final = loads_json_object(client_text)
-    return _NOT_A_JSON_OBJECT_ANSWER if message is None else json.dumps({**message, "model": model})
+    match loads_json_object(client_text):
+        case None:
+            return _NOT_A_JSON_OBJECT_ANSWER
+        case {"text": str() as text} if len(text) > _MAX_TEXT_CHARACTERS:
+            return _TEXT_TOO_LONG_ANSWER
+        case message:
+            return json.dumps({**message, "model": model})
 
 
 @dataclass(frozen=True, slots=True)

@@ -1139,7 +1139,30 @@ async def test_http_exception_on_an_accepted_websocket_closes_it_with_a_matching
     response: Final = await otlp_http_exception_handler(websocket, HTTPException(status_code, "late failure"))
 
     assert response is None
-    assert sent[-1] == {"type": "websocket.close", "code": close_code, "reason": ""}
+    assert sent[-1] == {"type": "websocket.close", "code": close_code, "reason": "late failure"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "detail",
+    [
+        pytest.param(
+            "Rate limit exceeded for api_key: 3f9a. Limit type: requests. Current limit: 1, Remaining: 0.",
+            id="rate limiter text",
+        ),
+        pytest.param({"error": "Rate limit exceeded for api_key: 3f9a. Current limit: 1."}, id="error mapping"),
+    ],
+)
+async def test_http_exception_on_an_accepted_websocket_tells_the_client_why_in_one_sentence(
+    detail: str | dict[str, str],
+) -> None:
+    sent: Final[list[Message]] = []
+    websocket: Final = _websocket(sent)
+    await websocket.accept()
+
+    _ = await otlp_http_exception_handler(websocket, HTTPException(429, detail))
+
+    assert sent[-1] == {"type": "websocket.close", "code": 1008, "reason": "Rate limit exceeded for api_key: 3f9a."}
 
 
 def test_websocket_auth_rejection_reaches_the_client_as_a_denial_instead_of_a_server_error() -> None:

@@ -1062,6 +1062,7 @@ from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import (
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     initialize_pass_through_endpoints,
+    refusal_close_reason,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     router as pass_through_router,
@@ -2695,7 +2696,9 @@ async def _websocket_http_exception_response(
         case WebSocketState.CONNECTING:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=headers)
         case WebSocketState.CONNECTED:
-            await websocket.close(code=_websocket_close_code(exc.status_code))
+            await websocket.close(
+                code=_websocket_close_code(exc.status_code), reason=_websocket_close_reason(exc.detail)
+            )
             return None
         case WebSocketState.RESPONSE | WebSocketState.DISCONNECTED:
             return None
@@ -2705,6 +2708,16 @@ async def _websocket_http_exception_response(
 
 def _websocket_close_code(status_code: int) -> int:
     return status.WS_1011_INTERNAL_ERROR if status_code >= 500 else status.WS_1008_POLICY_VIOLATION
+
+
+def _websocket_close_reason(detail: object) -> str:
+    match detail:
+        case str():
+            return refusal_close_reason(detail)
+        case {"error": str() as error}:
+            return refusal_close_reason(error)
+        case _:
+            return refusal_close_reason(str(detail))
 
 
 def _close_dangling_otel_server_span(request: Request, status_code: int, exc: Exception | None = None) -> None:

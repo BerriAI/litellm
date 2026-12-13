@@ -331,6 +331,23 @@ async def test_gnani_tts_pins_every_frame_to_the_deployment_model(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("letter", ["a", "\u0927"], ids=("latin", "devanagari"))
+async def test_gnani_tts_answers_text_over_gnanis_length_cap_without_forwarding_it(letter: str):
+    # docs.gnani.ai/api/TTS/tts-websocket.md caps text at 2,048 characters per message (read 2026-12-12)
+    _, relay = await _serve(f"model={ALIAS}", _router(_gnani_deployment()))
+    rewriter: Final = _only_call(relay).client_text_rewriter
+    assert rewriter is not None
+
+    at_cap: Final = rewriter(json.dumps({"text": letter * 2048}))
+    over_cap: Final = rewriter(json.dumps({"text": letter * 2049}))
+
+    assert isinstance(at_cap, str)
+    assert json.loads(at_cap) == {"text": letter * 2048, "model": PROVIDER_MODEL}
+    assert isinstance(over_cap, WebSocketClientFrameAnswer)
+    assert json.loads(over_cap.text)["type"] == "error"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("deployment", "rate"),
     [
@@ -585,6 +602,35 @@ async def test_gnani_tts_keeps_serving_other_keys_when_gnani_rejects_a_teams_own
 
 
 @pytest.mark.asyncio
+async def test_gnani_tts_logs_a_teams_own_credential_session_under_its_own_deployment_id_as_rest_speech_does(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    llm_router: Final = _router({**_gnani_deployment(), "model_info": {"id": "gnani-deployment-1"}})
+    caller: Final = _team_with_its_own_gnani_credential(monkeypatch)
+
+    routed: Final = [
+        _only_call((await _serve(f"model={ALIAS}", llm_router, caller))[1]).routed_deployment for _ in range(2)
+    ]
+
+    assert routed[0] is not None and routed[1] is not None
+    assert routed[0].model_info["id"] not in (None, "gnani-deployment-1")
+    assert routed[0].model_info["id"] == routed[1].model_info["id"]
+    assert routed[0].model_info["original_model_id"] == "gnani-deployment-1"
+
+
+@pytest.mark.asyncio
+async def test_gnani_tts_counts_each_session_against_the_deployments_rpm():
+    llm_router: Final = litellm.Router(model_list=[dict(_gnani_deployment(rpm=1))], routing_strategy="usage-based-routing-v2")
+
+    served: Final = [await _serve(f"model={ALIAS}", llm_router) for _ in range(2)]
+
+    assert [(len(relay.calls), websocket.closed) for websocket, relay in served] == [
+        (1, None),
+        (0, (1008, f"The deployments for '{ALIAS}' are over their rate limit, try again shortly")),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_gnani_tts_refuses_a_key_whose_enforced_params_a_socket_cannot_send(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
 
@@ -595,6 +641,7 @@ async def test_gnani_tts_refuses_a_key_whose_enforced_params_a_socket_cannot_sen
     assert websocket.closed is not None
     assert websocket.closed[0] == 1008
     assert "param=user" in websocket.closed[1]
+    assert websocket.closed[1].endswith("request body.")
     assert len(websocket.closed[1].encode()) <= WEBSOCKET_CLOSE_REASON_MAX_BYTES
     assert relay.calls == []
 

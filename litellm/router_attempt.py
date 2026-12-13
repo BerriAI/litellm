@@ -146,7 +146,7 @@ def attempt_kwargs(
     """The keyword arguments for ``litellm.<op>`` against one deployment
     (``_update_kwargs_with_deployment`` and the call sites that merge ``litellm_params``)."""
     params: Final = _as_mapping(deployment.get("litellm_params"))
-    model_info: Final = _model_info_for(request, deployment, model_group)
+    model_info: Final = model_info_for(request, deployment, model_group)
     field: Final = metadata_field(op)
     metadata: Final = dict(_as_mapping(request.get(field)))
     metadata.update(
@@ -176,7 +176,7 @@ def attempt_kwargs(
     return without_router_only_kwargs({**params, **call, "model": params.get("model")})
 
 
-def _model_info_for(
+def model_info_for(
     request: Mapping[str, object], deployment: Mapping[str, object], model_group: str
 ) -> dict[str, object]:  # mutable-ok: a fresh dict for the call
     """The deployment's ``model_info``, or, for a request carrying its own credentials, the

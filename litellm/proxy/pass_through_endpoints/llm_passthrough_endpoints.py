@@ -204,6 +204,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     YieldsToConfiguredPassThroughRoute,
     create_pass_through_route,
     create_websocket_passthrough_route,
+    refusal_close_reason,
     refuse_websocket,
     truncated_close_reason,
     websocket_passthrough_request,
@@ -224,6 +225,7 @@ from litellm.proxy.vector_store_endpoints.utils import (
     is_allowed_to_call_vector_store_endpoint,
     normalize_litellm_params,
 )
+from litellm.router_attempt import model_info_for
 from litellm.secret_managers.main import get_secret_str, normalize_nonempty_secret_str, str_to_bool
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.passthrough_endpoints.eu_jev import EuJevDecisionRequest, EuJevDecisionResponse
@@ -4653,6 +4655,7 @@ _GNANI_WS_UNPRICED_REASON: Final = (
 _GNANI_WS_MISSING_KEY_REASON: Final = "Set api_key on the Gnani deployment or GNANI_API_KEY in the environment"
 _GNANI_WS_GUARDRAILS_REASON: Final = "Guardrails are not supported on Gnani TTS sockets"
 _GNANI_WS_REQUEST_REFUSED_REASON: Final = "This key's request rules cannot be met on a Gnani TTS socket: {detail}"
+_GNANI_WS_RATE_LIMITED_REASON: Final = "The deployments for '{model}' are over their rate limit, try again shortly"
 _GNANI_WS_INPUT_GUARDRAIL_HOOKS: Final = (GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call)
 _GNANI_WS_IDLE_CLOSE_SECONDS: Final = 60.0
 _DEPLOYMENT_PICK_MISSES: Final = (litellm.BadRequestError, RouterRateLimitError)
@@ -4669,6 +4672,11 @@ async def gnani_tts_user_api_key_auth(websocket: WebSocket) -> UserAPIKeyAuth:
 @dataclass(frozen=True, slots=True)
 class _GnaniTtsRequestRefused:
     reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class _DeploymentsRateLimited:
+    pass
 
 
 async def _caller_model_group_alias(user_api_key_dict: UserAPIKeyAuth) -> object:
@@ -4726,13 +4734,15 @@ def _gnani_tts_input_guardrails_apply(
 
 async def _picked_deployment(
     llm_router: Router | None, model: str, request_data: Mapping[str, object]
-) -> Mapping[str, object] | None:
+) -> Mapping[str, object] | _DeploymentsRateLimited | None:
     if llm_router is None:
         return None
     try:
         return as_str_mapping(await llm_router.select(model, dict(request_data)))
     except _DEPLOYMENT_PICK_MISSES:
         return None
+    except litellm.RateLimitError:
+        return _DeploymentsRateLimited()
 
 
 def _str_param(params: Mapping[str, object], name: str) -> str | None:
@@ -4774,6 +4784,14 @@ def _hold_failed_connect_against_deployment(
     return failure
 
 
+async def _routing_checks_admit(llm_router: Router, deployment: Mapping[str, object]) -> bool:
+    try:
+        await llm_router.async_routing_strategy_pre_call_checks(deployment=dict(deployment), parent_otel_span=None)
+    except litellm.RateLimitError:
+        return False
+    return True
+
+
 def _deployment_character_rate(
     llm_router: Router, deployment: Mapping[str, object], litellm_params: Mapping[str, object]
 ) -> float | None:
@@ -4806,7 +4824,7 @@ async def gnani_tts_websocket_route(
     if isinstance(request_data, _GnaniTtsRequestRefused):
         await websocket.close(
             code=1008,
-            reason=truncated_close_reason(_GNANI_WS_REQUEST_REFUSED_REASON.format(detail=request_data.reason)),
+            reason=refusal_close_reason(_GNANI_WS_REQUEST_REFUSED_REASON.format(detail=request_data.reason)),
         )
         return
     model_group: Final = request_served_model(routed_model, user_api_key_dict, group_alias, llm_router)
@@ -4814,6 +4832,11 @@ async def gnani_tts_websocket_route(
         await websocket.close(code=1008, reason=_GNANI_WS_GUARDRAILS_REASON)
         return
     deployment: Final = await _picked_deployment(llm_router, model_group, request_data)
+    if isinstance(deployment, _DeploymentsRateLimited):
+        await websocket.close(
+            code=1008, reason=truncated_close_reason(_GNANI_WS_RATE_LIMITED_REASON.format(model=model))
+        )
+        return
     if llm_router is None or deployment is None:
         await websocket.close(
             code=1008, reason=truncated_close_reason(_GNANI_WS_NO_DEPLOYMENT_REASON.format(model=model))
@@ -4835,6 +4858,12 @@ async def gnani_tts_websocket_route(
     if api_key is None:
         await websocket.close(code=1011, reason=_GNANI_WS_MISSING_KEY_REASON)
         return
+    routed_model_info: Final = model_info_for(request_data, deployment, model_group)
+    if not await _routing_checks_admit(llm_router, {**deployment, "model_info": routed_model_info}):
+        await websocket.close(
+            code=1008, reason=truncated_close_reason(_GNANI_WS_RATE_LIMITED_REASON.format(model=model))
+        )
+        return
     await relay(
         websocket=websocket,
         target=gnani_tts_websocket_target(
@@ -4850,9 +4879,7 @@ async def gnani_tts_websocket_route(
         client_binary_answer=GNANI_TTS_BINARY_FRAME_ANSWER,
         model=model,
         routed_deployment=WebSocketRoutedDeployment(
-            model_group=model_group,
-            model_info=as_str_mapping(deployment.get("model_info")) or {},
-            custom_llm_provider=LlmProviders.GNANI.value,
+            model_group=model_group, model_info=routed_model_info, custom_llm_provider=LlmProviders.GNANI.value
         ),
         logs_upstream_frame=logs_gnani_tts_frame,
         idle_close_seconds=_GNANI_WS_IDLE_CLOSE_SECONDS,
