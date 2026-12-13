@@ -89,10 +89,8 @@ WHERE EXISTS (
           BETWEEN interval '-1 millisecond' AND interval '1 millisecond'
 )"""
 
-_Call = tuple[str, str]
 
-
-def _call_of_its_request(row: Mapping[str, object]) -> _Call | None:
+def _call_of_its_request(row: Mapping[str, object]) -> tuple[str, str] | None:
     """The call id and UTC start of a completion, embedding or response row, which is one request's own log."""
     call_id: Final = row.get("litellm_call_id")
     started: Final = row.get("startTime")
@@ -173,13 +171,15 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
         database: Final = require_attributes(self._connected_client(), _RawQueryWriterClientView, "writer_db").writer_db
         unlogged: Final = await self._calls_without_a_log(database, calls)
         under_call_id: Final = {
-            call[0]: (call, row) for call, row in reversed(unlogged.items()) if _is_free_to_hold_a_log(call[0], row)
+            call[0]: (call, row)
+            for call, row in reversed(tuple(unlogged.items()))
+            if _is_free_to_hold_a_log(call[0], row)
         }
         moved: Final = await self._insert_moved(
             _stored_under(row, call_id) for call_id, (_, row) in under_call_id.items()
         )
         holding_its_call_id: Final = dict(under_call_id.values())
-        unmoved: Final = (
+        unmoved: Final[Mapping[tuple[str, str], Mapping[str, object]]] = (
             await self._calls_without_a_log(database, holding_its_call_id) if moved < len(holding_its_call_id) else {}
         )
         without_one: Final = tuple(row for call, row in unlogged.items() if call not in holding_its_call_id)
@@ -194,8 +194,8 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
 
     @staticmethod
     async def _calls_without_a_log(
-        database: LedgerTransaction, calls: Mapping[_Call, Mapping[str, object]]
-    ) -> Mapping[_Call, Mapping[str, object]]:
+        database: LedgerTransaction, calls: Mapping[tuple[str, str], Mapping[str, object]]
+    ) -> Mapping[tuple[str, str], Mapping[str, object]]:
         ordered: Final = tuple(calls)
         logged: Final = await database.query_raw(
             _CALLS_ALREADY_LOGGED, [call_id for call_id, _ in ordered], [started for _, started in ordered]
