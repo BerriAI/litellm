@@ -1,5 +1,6 @@
 """Tests for the shared guardrail content extraction helpers."""
 
+import copy
 import json
 from functools import reduce
 from typing import Final
@@ -17,6 +18,8 @@ from litellm.proxy.guardrails._content_utils import (
     is_string_batch_input,
     iter_message_text,
     iter_tool_json_text,
+    map_content_image_urls,
+    map_messages_image_urls,
     map_tool_json_text,
     walk_user_text,
 )
@@ -1236,3 +1239,69 @@ def test_walk_user_text_rewrites_the_speech_style_but_not_the_speaker():
             "speech_metadata": {"style": "Read [REDACTED] slowly.", "speaker": "sk_live_123"},
         }
     ]
+
+
+# ── map_content_image_urls / map_messages_image_urls ─────────────────────────────
+
+
+def _omit(url: str) -> str:
+    return f"[omitted {len(url)}]"
+
+
+def test_map_messages_image_urls_covers_every_image_part_shape():
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url", "image_url": {"url": "data:AAA", "detail": "low"}},
+                {"type": "image_url", "image_url": "data:BBBB"},
+            ],
+        }
+    ]
+
+    assert map_messages_image_urls(messages, _omit) == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url", "image_url": {"url": "[omitted 8]", "detail": "low"}},
+                {"type": "image_url", "image_url": "[omitted 9]"},
+            ],
+        }
+    ]
+
+
+def test_map_messages_image_urls_does_not_mutate_its_input():
+    messages = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:AAA"}}]},
+        {"role": "user", "content": [{"type": "image_url", "image_url": "data:BBB"}]},
+    ]
+    snapshot = copy.deepcopy(messages)
+
+    map_messages_image_urls(messages, _omit)
+
+    assert messages == snapshot
+
+
+def test_map_content_image_urls_passes_non_image_parts_through_by_identity():
+    text_part = {"type": "text", "text": "describe"}
+    audio_part = {"type": "input_audio", "input_audio": {"data": "AAA", "format": "wav"}}
+    file_id_image = {"type": "input_image", "file_id": "file-1"}
+    content = [text_part, "bare text", audio_part, file_id_image]
+
+    mapped = map_content_image_urls(content, _omit)
+
+    assert all(after is before for after, before in zip(mapped, content, strict=True))
+
+
+def test_map_messages_image_urls_passes_messages_without_list_content_through_by_identity():
+    string_message = {"role": "user", "content": "just text"}
+    tool_call_message = {"role": "assistant", "content": None, "tool_calls": []}
+    messages = [string_message, tool_call_message]
+
+    mapped = map_messages_image_urls(messages, _omit)
+
+    assert mapped[0] is string_message
+    assert mapped[1] is tool_call_message
+    assert map_messages_image_urls(None, _omit) is None
