@@ -121,9 +121,10 @@ fn shared_client(
             .as_ref()
             .map(|provider| -> PyResult<Arc<dyn CredentialSource>> {
                 Ok(Arc::new(PythonCredentialSource::new(
+                    py,
                     provider.clone_ref(py),
                     PythonContext::capture(py)?,
-                )))
+                )?))
             })
             .transpose()?,
     };
