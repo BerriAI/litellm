@@ -1143,3 +1143,74 @@ def test_truncate_cascade_on_a_fresh_table_is_not_informational() -> None:
     fresh = frozenset({"Fresh"})
     assert _classify('TRUNCATE "Fresh" CASCADE', fresh=fresh, schema=_base_schema()).severity == impact.LOCK
     assert _classify('TRUNCATE "Fresh"', fresh=fresh, schema=_base_schema()).severity == impact.INFO
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'ALTER TABLE "LiteLLM_VerificationToken" DROP CONSTRAINT "LiteLLM_VerificationToken_pkey"',
+        'LOCK TABLE "LiteLLM_VerificationToken" IN ACCESS EXCLUSIVE MODE',
+        'CREATE TRIGGER "audit" BEFORE INSERT ON "LiteLLM_VerificationToken" FOR EACH ROW EXECUTE PROCEDURE audit()',
+        'BEGIN IF EXISTS (SELECT 1) THEN REINDEX TABLE "LiteLLM_VerificationToken"',
+        "DROP SCHEMA public CASCADE",
+    ],
+)
+def test_a_statement_no_rule_covers_is_unrated_not_informational(statement: str) -> None:
+    rated = _classify(statement, schema=_base_schema())
+    assert rated.severity == impact.UNRATED, rated
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SET LOCAL lock_timeout = '10s'",
+        "END IF",
+        "BEGIN IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'JobStatus') THEN CREATE TYPE \"JobStatus\" AS ENUM ('a')",
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx" ON "LiteLLM_VerificationToken"("spend")',
+        'ALTER TABLE "LiteLLM_VerificationToken" ALTER COLUMN "spend" SET DEFAULT 0',
+    ],
+)
+def test_a_statement_that_only_adds_or_changes_nothing_is_informational(statement: str) -> None:
+    rated = _classify(statement, schema=_base_schema())
+    assert rated.severity == impact.INFO, rated
+
+
+def test_dropping_a_unique_key_the_old_pods_upsert_on_is_a_write_reject() -> None:
+    history = (
+        'CREATE UNIQUE INDEX "daily_key" ON "LiteLLM_VerificationToken"("key_name")',
+        'DROP INDEX "daily_key"',
+        'CREATE UNIQUE INDEX "daily_key" ON "LiteLLM_VerificationToken"("key_name", "spend")',
+        'CREATE INDEX "plain_idx" ON "LiteLLM_VerificationToken"("spend")',
+    )
+    context = dataclasses.replace(
+        _context(schema=_base_schema()), base_unique_tables=impact.unique_index_tables(history)
+    )
+    assert impact.classify("m", 'DROP INDEX "daily_key"', context).severity == impact.WRITE_REJECT
+    assert impact.classify("m", 'DROP INDEX "plain_idx"', context).severity == impact.INFO
+
+
+def test_fail_on_unrated_exits_one_for_an_unrated_statement(tmp_path: Path) -> None:
+    repo = _two_version_repo(tmp_path)
+    _write_migration(repo, "20250301000000_lock", 'LOCK TABLE "LiteLLM_TeamTable" IN ACCESS EXCLUSIVE MODE;\n')
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "lock")
+    assert impact.main(["--repo", str(repo), "--base", "v1.1.0", "--head", "HEAD", "--fail-on", "unrated"]) == 1
+    assert impact.main(["--repo", str(repo), "--base", "v1.1.0", "--head", "HEAD", "--fail-on", "lock"]) == 0
+
+
+def test_an_update_that_aliases_its_table_is_a_lock_finding() -> None:
+    statement = 'UPDATE "LiteLLM_VerificationToken" v SET "spend" = 0 FROM "LiteLLM_TeamTable" t WHERE v."team_id" = t."team_id"'
+    rated = _classify(statement, schema=_base_schema())
+    assert (rated.severity, rated.table) == (impact.LOCK, "LiteLLM_VerificationToken")
+
+
+def test_report_row_shows_a_trigger_statement_from_its_start(tmp_path: Path) -> None:
+    repo = _two_version_repo(tmp_path)
+    trigger = (
+        'CREATE TRIGGER "audit" AFTER INSERT OR UPDATE ON "LiteLLM_TeamTable" FOR EACH ROW EXECUTE PROCEDURE audit()'
+    )
+    _write_migration(repo, "20250301000000_trigger", f"{trigger};\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "trigger")
+    rendered = impact.render_markdown(impact.build_report(repo, "v1.1.0", "HEAD"))
+    assert '| **UNRATED** | `20250301000000_trigger` | `CREATE TRIGGER "audit" AFTER INSERT OR UPDATE' in rendered

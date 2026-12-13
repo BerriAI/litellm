@@ -59,13 +59,15 @@ BREAKING: Final = "breaking"
 WRITE_REJECT: Final = "write-reject"
 PREPARED_PLAN: Final = "prepared-plan"
 LOCK: Final = "lock"
+UNRATED: Final = "unrated"
 INFO: Final = "info"
-SEVERITY_ORDER: Final = (BREAKING, WRITE_REJECT, PREPARED_PLAN, LOCK, INFO)
+SEVERITY_ORDER: Final = (BREAKING, WRITE_REJECT, PREPARED_PLAN, LOCK, UNRATED, INFO)
 SEVERITY_LABEL: Final = {
     BREAKING: "BREAKING",
     WRITE_REJECT: "WRITE-REJECT",
     PREPARED_PLAN: "PREPARED-PLAN",
     LOCK: "LOCK",
+    UNRATED: "UNRATED",
     INFO: "INFO",
 }
 SCHEMA_PATHS: Final = ("schema.prisma", "litellm/proxy/schema.prisma")
@@ -145,7 +147,9 @@ _CREATE_INDEX: Final = re.compile(
     re.IGNORECASE,
 )
 # The `SET` is what separates a backfill from the `ON UPDATE CASCADE` of a foreign key.
-_UPDATE: Final = re.compile(r'\bUPDATE\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?\s+SET\b', re.IGNORECASE)
+_UPDATE: Final = re.compile(
+    r'\bUPDATE\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?(?:\s+(?:AS\s+)?(?!SET\b)\w+)?\s+SET\b', re.IGNORECASE
+)
 _INSERT: Final = re.compile(r'\bINSERT\s+INTO\s+(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
 
 _TRUNCATE: Final = re.compile(r'\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
@@ -269,6 +273,8 @@ class UpgradeContext:
 
     # Enum types the old client's schema declares; None when that schema could not be read.
     base_enums: frozenset[str] | None = None
+    # The table of every unique index the base migrations ever created, by index name.
+    base_unique_tables: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
     def column(self, table: str, column: str) -> Column | None:
         return None if self.schema is None else self.schema.get(table, {}).get(column)
@@ -512,8 +518,7 @@ def _defaulted_columns(statements: Iterable[str]) -> frozenset[tuple[str, str]]:
     )
 
 
-def unique_indexes_at(repo: Path, ref: str) -> Mapping[str, tuple[str, tuple[str, ...]]]:
-    """Non-partial unique indexes without ambiguous history at the base ref."""
+def _index_statements(repo: Path, ref: str) -> tuple[str, ...]:
     listing: Final = _git_or_none(
         repo,
         "grep",
@@ -527,7 +532,22 @@ def unique_indexes_at(repo: Path, ref: str) -> Mapping[str, tuple[str, tuple[str
     )
     paths: Final = tuple(line.split(":", 1)[1] if ":" in line else line for line in (listing or "").splitlines())
     sources: Final = tuple(text for path in paths if (text := _git_or_none(repo, "show", f"{ref}:{path}")) is not None)
-    statements: Final = tuple(chain.from_iterable(split_statements(source) for source in sources))
+    return tuple(chain.from_iterable(split_statements(source) for source in sources))
+
+
+def unique_index_tables(statements: Sequence[str]) -> Mapping[str, str]:
+    """The table of every unique index the base migrations ever created, by index name."""
+    return MappingProxyType(
+        {
+            named.group("index"): statement_table(statement)
+            for statement in statements
+            if _UNIQUE_INDEX.search(statement) is not None and (named := _INDEX_NAME.search(statement)) is not None
+        }
+    )
+
+
+def unique_indexes(statements: Sequence[str]) -> Mapping[str, tuple[str, tuple[str, ...]]]:
+    """Non-partial unique indexes without ambiguous history at the base ref."""
     definitions: Final = {
         named.group("index"): statement
         for statement in statements
@@ -906,12 +926,51 @@ def _rule_delete(site: _Site) -> Finding | None:
     return None
 
 
+# Statement kinds that add something, or change nothing an old pod reads or writes.
+_HARMLESS: Final = re.compile(
+    r"""\s*(?:$|(?:END|DO|DECLARE|RAISE|RETURN|NULL|EXCEPTION|WHEN|PERFORM|SELECT|GRANT|COMMENT\s+ON)\b
+    |SET\s+(?:LOCAL\s+)?(?:lock_timeout|statement_timeout)\b
+    |CREATE\s+(?:TYPE|TABLE|SEQUENCE|EXTENSION|(?:UNIQUE\s+)?INDEX)\b
+    |CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE|(?:MATERIALIZED\s+)?VIEW)\b
+    |(?:DROP|ALTER)\s+INDEX\b
+    |ALTER\s+TYPE\s+\S+\s+ADD\s+VALUE\b
+    |ALTER\s+TABLE\b.*\b(?:ADD\s+(?:COLUMN|CONSTRAINT)|DROP\s+COLUMN|RENAME\s+CONSTRAINT)\b
+    |ALTER\s+TABLE\b.*\bALTER\s+COLUMN\s+\S+\s+(?:SET\s+DEFAULT|DROP\s+DEFAULT|DROP\s+NOT\s+NULL)\b)""",
+    re.IGNORECASE | re.VERBOSE | re.DOTALL,
+)
+_BLOCK_OPENER: Final = re.compile(r"\s*(?:BEGIN|IF|ELSIF|ELSE|FOR|WHILE|LOOP)\b", re.IGNORECASE)
+_BLOCK_KEYWORD: Final = re.compile(r"\b(?:BEGIN|THEN|ELSE|LOOP)\b", re.IGNORECASE)
+
+
+def _innermost(statement: str) -> str:
+    """The statement a PL/pgSQL block opener guards: `IF ... THEN <statement>` runs `<statement>`."""
+    if _BLOCK_OPENER.match(statement) is None:
+        return statement
+    bare: Final = _QUOTED_TEXT.sub(lambda quoted: "_" * len(quoted.group()), statement)
+    last: Final = max((keyword.end() for keyword in _BLOCK_KEYWORD.finditer(bare)), default=0)
+    return statement[last:]
+
+
+def _rule_unique_key_drop(site: _Site) -> Finding | None:
+    dropped: Final = _DROP_INDEX_NAME.search(site.statement)
+    table: Final = None if dropped is None else site.context.base_unique_tables.get(dropped.group("index"))
+    if table is None or not site.context.knows_table(table):
+        return None
+    return site.rate(
+        WRITE_REJECT,
+        f"Drops a unique key of {_inline_code(table)}. An upsert from the previous version that names its columns "
+        "in `ON CONFLICT` is rejected, and one that does not can insert a duplicate.",
+    )
+
+
 def _rule_rest(site: _Site) -> Finding:
     if _ADD_COLUMN.search(site.statement) is not None:
         return site.rate(INFO, "Adds a nullable column to a table the previous version does not read whole-row.")
     if _INSERT.search(site.statement) is not None:
         return site.rate(INFO, "Inserts rows. The previous version is not affected.")
-    return site.rate(INFO, "No effect on the previous version.")
+    if _HARMLESS.match(_innermost(site.statement)) is not None:
+        return site.rate(INFO, "No effect on the previous version.")
+    return site.rate(UNRATED, "No rule covers this statement, so it is not rated. Read it before a rolling upgrade.")
 
 
 RULES: Final = (
@@ -924,6 +983,7 @@ RULES: Final = (
     _rule_lock,
     _rule_other_objects,
     _rule_delete,
+    _rule_unique_key_drop,
 )
 
 
@@ -955,11 +1015,14 @@ def _context_for(
     defaulted: frozenset[tuple[str, str]],
     base_unique: Mapping[str, tuple[str, tuple[str, ...]]],
     base_enums: frozenset[str] | None = None,
+    base_unique_tables: Mapping[str, str] = MappingProxyType({}),
 ) -> UpgradeContext:
     dropped: Final = frozenset(
         match.group("index") for statement in statements if (match := _DROP_INDEX_NAME.search(statement))
     )
-    return UpgradeContext(fresh_tables, star_reads, schema, dropped, defaulted, base_unique, base_enums)
+    return UpgradeContext(
+        fresh_tables, star_reads, schema, dropped, defaulted, base_unique, base_enums, base_unique_tables
+    )
 
 
 def build_report(repo: Path, base: str, head: str) -> Report:
@@ -980,11 +1043,18 @@ def build_report(repo: Path, base: str, head: str) -> Report:
     # A base older than the migrations directory still has every table its schema declares.
     fresh_tables: Final = created_here - tables_created_before(repo, base) - frozenset(schema or ())
     defaulted: Final = _defaulted_columns(all_statements)
-    base_unique: Final = unique_indexes_at(repo, base)
+    index_statements: Final = _index_statements(repo, base)
 
     # Every new migration is applied in one deploy, so an index dropped in one file is gone for all of them.
     context: Final = _context_for(
-        all_statements, fresh_tables, star_reads, schema, defaulted, base_unique, load_base_enums(repo, base)
+        all_statements,
+        fresh_tables,
+        star_reads,
+        schema,
+        defaulted,
+        unique_indexes(index_statements),
+        load_base_enums(repo, base),
+        unique_index_tables(index_statements),
     )
     findings: Final = tuple(
         chain.from_iterable(
@@ -1020,6 +1090,10 @@ PROCEDURE: Final = MappingProxyType(
             "true` before upgrading, or drain the old pods before the new ones migrate."
         ),
         LOCK: "Apply these migrations in a maintenance window, or during a traffic trough, and watch for lock waits.",
+        UNRATED: (
+            "This report has no rule for the statements marked UNRATED. Read each one and decide whether a pod on "
+            "the previous version can run alongside it before you start a rolling upgrade."
+        ),
         INFO: "Safe to apply during a rolling upgrade.",
     }
 )
@@ -1117,7 +1191,7 @@ MAX_ROWS: Final = 20
 
 def _clip(statement: str, limit: int = 90) -> str:
     """Render a statement for the table: the DDL itself, clipped, without its `DO $$` preamble."""
-    match: Final = _DDL_START.search(statement)
+    match: Final = None if _BLOCK_OPENER.match(statement) is None else _DDL_START.search(statement)
     ddl: Final = statement[match.start() :] if match is not None else statement
     clipped: Final = ddl if len(ddl) <= limit else f"{ddl[: limit - 1]}…"
     return clipped
@@ -1171,7 +1245,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output", help="write the report here instead of stdout")
     parser.add_argument(
         "--fail-on",
-        choices=(BREAKING, WRITE_REJECT, PREPARED_PLAN, LOCK),
+        choices=(BREAKING, WRITE_REJECT, PREPARED_PLAN, LOCK, UNRATED),
         help="exit 1 when a finding at this severity or worse is present",
     )
     return parser.parse_args(argv)

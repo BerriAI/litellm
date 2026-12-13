@@ -157,6 +157,7 @@ migration set between two refs and rates every statement by what it does to thos
 | `write-reject` | A new constraint (foreign key, check, unique) on columns the old pods write. Rows they write that violate it are rejected; whether any do depends on the data |
 | `prepared-plan` | The result type of a query the old pods have prepared changes: a whole-row `SELECT <alias>.*` gains a column, or a column widens. The plans cached on their pooled connections are rejected with `cached plan must not change result type` until those connections are recreated ([#36418](https://github.com/BerriAI/litellm/issues/36418)) |
 | `lock` | The migration takes a blocking lock, or rewrites rows, on a table already serving traffic |
+| `unrated` | The report has no rule for the statement, such as a trigger change or `DROP CONSTRAINT`. Read it by hand |
 | `info` | No effect on the old pods: new tables, changes to them, and columns the old pods do not know |
 
 The evidence is the base version itself, not a hardcoded list. `schema.prisma` at `--base` says
@@ -167,7 +168,9 @@ holds the raw `SELECT <alias>.*` queries whose plans go stale. The report's foot
 The report reads SQL written as string literals in Python under `litellm/` and `enterprise/`. It
 does not see a query assembled from variables or one in Rust code, so a whole-row read written
 that way is not rated. It rates table, column, index, constraint, type, and view statements, plus
-`TRUNCATE` and `DELETE`; trigger and function changes are listed as `info` and need a manual read.
+`TRUNCATE` and `DELETE`. Anything else that could change what the old pods see is `unrated`. Files
+under `destructive_migrations/` are not in the report, because the proxy runs them only after every
+worker is on the new version.
 
 Manually dispatch `migration-impact.yml` to add the report to the workflow summary. Reports are
 not added to release bodies automatically. To see it for
