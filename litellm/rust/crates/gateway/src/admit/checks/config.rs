@@ -181,6 +181,8 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
         spend_log_queue_max_bytes: _,
         spend_log_write_batch_max_bytes: _,
         spend_log_write_batch_max_rows: _,
+        redis_transaction_buffer_max_len: _,
+        redis_transaction_buffer_ttl_seconds: _,
         anthropic_messages_detached_stream_drain_timeout_seconds: _,
         anthropic_messages_max_detached_stream_drains: _,
         legacy_multi_instance_rate_limiting,
