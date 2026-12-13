@@ -22,8 +22,12 @@ const markers = (value: string) => ({
 
 describe("tr locale", () => {
   it("only uses English keys and keeps their placeholders, rich-text tags, references, and URLs", () => {
-    const english = new Map(entries(en));
-    const incompatible = entries(tr).filter(([key, value]) => {
+    const englishEntries = entries(en);
+    const translatedEntries = entries(tr);
+    const english = new Map(englishEntries);
+    const translatedKeys = new Set(translatedEntries.map(([key]) => key));
+    const missing = englishEntries.map(([key]) => key).filter((key) => !translatedKeys.has(key));
+    const incompatible = translatedEntries.filter(([key, value]) => {
       const source = english.get(key);
       return (
         source === undefined ||
@@ -31,7 +35,8 @@ describe("tr locale", () => {
         JSON.stringify(markers(value)) !== JSON.stringify(markers(source))
       );
     });
-    expect(entries(tr).length).toBeGreaterThan(0);
+    expect(translatedEntries.length).toBeGreaterThan(0);
+    expect(missing).toEqual([]);
     expect(incompatible).toEqual([]);
   });
 
