@@ -3369,7 +3369,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     skill_hub_refresh_tokens: Mapping[str, str] | None = Field(
         None,
-        description="Read-only access tokens the scheduled Skills Hub refresh uses, one per Git host, e.g. {'gitlab.example.com': 'os.environ/GITLAB_SKILLS_TOKEN'}. A host on a port other than 443 is written as 'host:port'. A token is sent only to its own host.",
+        description="Read-only access tokens the scheduled Skills Hub refresh uses, one per Git host, e.g. {'gitlab.example.com': 'os.environ/GITLAB_SKILLS_TOKEN'}. A host on a port other than 443 is written as 'host:port'. A token is sent only to its own host. Can only be set in the YAML config file.",
     )
     mcp_required_fields: list[str] | None = Field(
         None,

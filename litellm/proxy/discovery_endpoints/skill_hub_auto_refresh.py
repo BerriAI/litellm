@@ -30,6 +30,7 @@ from litellm.proxy.common_utils.periodic_reload_schedule import (
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.database import DatabaseDep
 from litellm.repositories.config_repository import ConfigRepository
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.skill_hub import (
     SkillHubRefreshResult,
@@ -50,18 +51,19 @@ _HOST_TOKENS: Final[TypeAdapter[Mapping[str, SecretStr]]] = TypeAdapter(Mapping[
 
 
 def _configured_host_tokens() -> Mapping[str, SecretStr]:
-    from litellm.proxy.proxy_server import (  # noqa: PLC0415  # lazy: proxy_server imports this module's job
-        general_settings_view,
-    )
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # lazy: proxy_server imports this module's job
 
     try:
-        tokens: Final = _HOST_TOKENS.validate_python(general_settings_view().get("skill_hub_refresh_tokens") or {})
+        configured: Final = _HOST_TOKENS.validate_python(proxy_config.skill_hub_refresh_tokens or {})
     except ValidationError:
         verbose_proxy_logger.warning(
             "general_settings.skill_hub_refresh_tokens must map each Git host to a token, so it is ignored"
         )
         return {}
-    return {host.strip().lower(): token for host, token in tokens.items() if token.get_secret_value()}
+    resolved: Final = {
+        host.strip().lower(): get_secret_str(token.get_secret_value()) for host, token in configured.items()
+    }
+    return {host: SecretStr(token) for host, token in resolved.items() if token}
 
 
 class _Outcome(Enum):

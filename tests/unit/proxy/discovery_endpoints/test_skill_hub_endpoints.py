@@ -2750,7 +2750,12 @@ async def test_scheduled_refresh_sends_a_configured_token_only_to_its_own_git_ho
     host_token: Final = "unit-test-" + "scheduled-host-token"
     await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
 
-    monkeypatch.setitem(proxy_server.general_settings, "skill_hub_refresh_tokens", {"gitlab.example.com": host_token})
+    monkeypatch.setenv("SKILL_HUB_TEST_HOST_TOKEN", host_token)
+    monkeypatch.setattr(
+        proxy_server.proxy_config,
+        "skill_hub_refresh_tokens",
+        {"gitlab.example.com": "os.environ/SKILL_HUB_TEST_HOST_TOKEN"},
+    )
     hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
     assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
     other_host_request: Final = hub.upstream.call_args.args[0]
@@ -2760,7 +2765,9 @@ async def test_scheduled_refresh_sends_a_configured_token_only_to_its_own_git_ho
 
     _stored_upload(hub)
     await _make_refresh_overdue(hub)
-    monkeypatch.setitem(proxy_server.general_settings, "skill_hub_refresh_tokens", {"GitHub.com": host_token})
+    monkeypatch.setattr(
+        proxy_server.proxy_config, "skill_hub_refresh_tokens", {"GitHub.com": "os.environ/SKILL_HUB_TEST_HOST_TOKEN"}
+    )
     hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Third"), "repository/"))
     assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
     own_host_request: Final = hub.upstream.call_args.args[0]
@@ -2775,7 +2782,7 @@ async def test_scheduled_refresh_sends_a_configured_token_only_to_its_own_git_ho
     assert host_token not in rejected.skipped[0].reason
 
     await _make_refresh_overdue(hub)
-    monkeypatch.setitem(proxy_server.general_settings, "skill_hub_refresh_tokens", ["not", "a", "mapping"])
+    monkeypatch.setattr(proxy_server.proxy_config, "skill_hub_refresh_tokens", ["not", "a", "mapping"])
     hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Third"), "repository/"))
     assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
     assert "authorization" not in hub.upstream.call_args.args[0].headers
