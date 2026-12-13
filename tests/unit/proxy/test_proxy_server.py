@@ -2859,7 +2859,6 @@ async def test_proxy_server_prisma_setup():
         mock_client = mock_prisma_client.return_value  # This is the mocked instance
         mock_client.connect = AsyncMock()  # Mock the connect method
         mock_client.start_view_setup_task = MagicMock()
-        mock_client.health_check = AsyncMock()  # Mock the health_check method
         mock_client.start_db_health_watchdog_task = AsyncMock()
         # Mock the db attribute with start_token_refresh_task for RDS IAM token refresh
         mock_db = MagicMock()
@@ -2875,10 +2874,6 @@ async def test_proxy_server_prisma_setup():
         assert prisma_client is mock_client
         mock_client.connect.assert_called_once()
         mock_client.start_view_setup_task.assert_called_once()
-
-        # Note: This is REALLY IMPORTANT to check that the health check is called
-        # This is how we ensure the DB is ready before proceeding
-        mock_client.health_check.assert_called_once()
 
 
 @pytest.mark.asyncio

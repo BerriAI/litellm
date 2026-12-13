@@ -67,7 +67,7 @@ pub(crate) async fn connect(config: &Config, secrets: &SecretResolver) -> Result
         && database
             .reader
             .as_ref()
-            .is_none_or(litellm_db::Endpoint::names_statements);
+            .is_none_or(litellm_db::ConnectOptions::names_statements);
     let repositories = Database::new(
         pools.clone(),
         Arc::new(Logged),
