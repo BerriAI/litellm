@@ -149,6 +149,33 @@ def test_azure_ai_cohere_image_embedding_calls_image_route(image_input: str | li
 
 
 @pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://my-resource.openai.azure.com/openai/",
+        "https://my-resource.cognitiveservices.azure.com",
+        "https://my-resource.openai.azure.com/openai/?api-version=2024-10-21",
+    ],
+)
+@respx.mock
+def test_azure_ai_cohere_image_embedding_on_azure_openai_resource_calls_models_image_route(api_base: str) -> None:
+    host: Final = httpx.URL(api_base).host
+    route: Final = respx.post(f"https://{host}/models/images/embeddings").mock(
+        return_value=httpx.Response(200, json=EMBEDDING_PAYLOAD)
+    )
+
+    response: Final = embedding(
+        model="azure_ai/embed-v-4-0",
+        input=["data:image/png;base64,aGVsbG8="],
+        api_base=api_base,
+        api_key="fake-key",
+    )
+
+    assert route.call_count == 1
+    assert json.loads(route.calls.last.request.content)["input"] == [{"image": "data:image/png;base64,aGVsbG8="}]
+    assert [item["embedding"] for item in response.data] == [[0.1, 0.2]]
+
+
+@pytest.mark.parametrize(
     ("bare_input", "route_path", "expected_body_input"),
     [
         ("hello world", "/models/embeddings", "hello world"),
@@ -195,6 +222,7 @@ async def test_azure_ai_mixed_image_and_text_embeds_each_on_its_own_route(
     image_route: Final = respx.post("https://my-foundry.services.ai.azure.com/models/images/embeddings").mock(
         return_value=httpx.Response(
             200,
+            headers={"num_tokens": "44", "x-ratelimit-remaining-tokens": "900"},
             json={
                 "object": "list",
                 "data": [{"object": "embedding", "embedding": [0.1, 0.2], "index": 0}],
@@ -206,7 +234,7 @@ async def test_azure_ai_mixed_image_and_text_embeds_each_on_its_own_route(
     text_route: Final = respx.post("https://my-foundry.services.ai.azure.com/models/embeddings").mock(
         return_value=httpx.Response(
             200,
-            headers={"num_tokens": "16"},
+            headers={"num_tokens": "16", "x-ratelimit-remaining-tokens": "950"},
             json={
                 "object": "list",
                 "data": [{"object": "embedding", "embedding": [0.3, 0.4], "index": 0}],
@@ -228,3 +256,5 @@ async def test_azure_ai_mixed_image_and_text_embeds_each_on_its_own_route(
     assert json.loads(text_route.calls.last.request.content)["input"] == ["hello world"]
     assert [(item["index"], item["embedding"]) for item in response.data] == [(0, [0.1, 0.2]), (1, [0.3, 0.4])]
     assert (response.usage.prompt_tokens, response.usage.total_tokens) == (60, 60)
+    headers: Final = response._hidden_params["additional_headers"]
+    assert (headers["llm_provider-num_tokens"], headers["x-ratelimit-remaining-tokens"]) == ("60", "900")

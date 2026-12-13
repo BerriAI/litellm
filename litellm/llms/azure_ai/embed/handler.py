@@ -6,6 +6,8 @@ import httpx
 from openai import OpenAI
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.azure_ai.common_utils import (
@@ -28,6 +30,23 @@ from .cohere_transformation import AzureAICohereConfig
 if TYPE_CHECKING:
     from aiohttp import ClientSession
 
+_SUMMED_HEADERS: Final = frozenset(
+    {
+        "llm_provider-num_tokens",
+        "llm_provider-num_chars",
+        "llm_provider-prompt_token_len",
+        "llm_provider-sampling_token_len",
+    }
+)
+_LOWEST_HEADERS: Final = frozenset(
+    {
+        "x-ratelimit-remaining-tokens",
+        "x-ratelimit-remaining-requests",
+        "llm_provider-x-ratelimit-remaining-tokens",
+        "llm_provider-x-ratelimit-remaining-requests",
+    }
+)
+
 
 def _foundry_models_route_base(api_base: str | None) -> str | None:
     if api_base is None or not is_foundry_model_inference_base(api_base):
@@ -45,6 +64,15 @@ def _embedding_api_base(api_base: str | None) -> str | None:
     base_url: Final = httpx.URL(api_base)
     if is_openai_v1_resource_base(base_url):
         return str(base_url.copy_with(path="/" + "/".join(OPENAI_V1_PATH), params={}))
+    return _foundry_models_route_base(api_base)
+
+
+def _image_route_base(api_base: str | None) -> str | None:
+    if api_base is None:
+        return None
+    base_url: Final = httpx.URL(api_base)
+    if is_openai_v1_resource_base(base_url):
+        return str(base_url.copy_with(path="/models", params={}))
     return _foundry_models_route_base(api_base)
 
 
@@ -82,6 +110,31 @@ def _usage_snapshot(response: EmbeddingResponse | None) -> Usage | None:
     return response.usage.model_copy()
 
 
+def _headers_snapshot(response: EmbeddingResponse | None) -> Mapping[str, object]:
+    hidden_params: Final = None if response is None else get_hidden_params(response)
+    headers: Final = None if hidden_params is None else as_str_mapping(hidden_params.get("additional_headers"))
+    return dict(headers or {})
+
+
+def _combined_header(name: str, text_value: object, image_value: object) -> object:
+    if not (isinstance(text_value, str) and text_value.isdigit()):
+        return text_value
+    if not (isinstance(image_value, str) and image_value.isdigit()):
+        return text_value
+    if name in _SUMMED_HEADERS:
+        return str(int(text_value) + int(image_value))
+    if name in _LOWEST_HEADERS:
+        return str(min(int(text_value), int(image_value)))
+    return text_value
+
+
+def _combined_headers(text_headers: Mapping[str, object], image_headers: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **image_headers,
+        **{name: _combined_header(name, value, image_headers.get(name)) for name, value in text_headers.items()},
+    }
+
+
 def _summed_usage(text_usage: Usage | None, image_usage: Usage | None) -> Usage | None:
     if text_usage is None or image_usage is None:
         return text_usage or image_usage
@@ -97,6 +150,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         self,
         image_embedding_responses: list[object] | None,
         image_usage: Usage | None,
+        image_headers: Mapping[str, object],
         text_embedding_responses: list[object] | None,
         image_embeddings_idx: list[int],
         model_response: EmbeddingResponse,
@@ -111,6 +165,9 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             ]
             combined: Final = AzureAICohereConfig().transform_response(response=model_response)
             combined.usage = _summed_usage(combined.usage, image_usage)
+            set_hidden_param(
+                combined, "additional_headers", _combined_headers(_headers_snapshot(combined), image_headers)
+            )
             return combined
 
         single_route_data: Final = (
@@ -236,7 +293,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 model_response=model_response,
                 optional_params=optional_params,
                 api_key=api_key,
-                api_base=_foundry_models_route_base(api_base),
+                api_base=_image_route_base(api_base),
                 client=client,
             )
             if image_embeddings_request["input"]
@@ -244,6 +301,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         )
         image_embedding_responses: Final = _image_route_data(image_response)
         image_usage: Final = _usage_snapshot(image_response)
+        image_headers: Final = _headers_snapshot(image_response)
 
         text_response: Final[EmbeddingResponse | None] = (
             await super().embedding(
@@ -265,6 +323,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         return self._process_response(
             image_embedding_responses=image_embedding_responses,
             image_usage=image_usage,
+            image_headers=image_headers,
             text_embedding_responses=_text_route_data(text_response),
             image_embeddings_idx=image_embeddings_idx,
             model_response=model_response,
@@ -323,7 +382,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 model_response=model_response,
                 optional_params=optional_params,
                 api_key=api_key,
-                api_base=_foundry_models_route_base(api_base),
+                api_base=_image_route_base(api_base),
                 client=client,
             )
             if image_embeddings_request["input"]
@@ -331,6 +390,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         )
         image_embedding_responses: Final = _image_route_data(image_response)
         image_usage: Final = _usage_snapshot(image_response)
+        image_headers: Final = _headers_snapshot(image_response)
 
         text_response: Final[EmbeddingResponse | None] = (
             super().embedding(
@@ -353,6 +413,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         return self._process_response(
             image_embedding_responses=image_embedding_responses,
             image_usage=image_usage,
+            image_headers=image_headers,
             text_embedding_responses=_text_route_data(text_response),
             image_embeddings_idx=image_embeddings_idx,
             model_response=model_response,
