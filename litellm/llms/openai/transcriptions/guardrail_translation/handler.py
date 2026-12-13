@@ -419,25 +419,33 @@ def _unmasked(copy: str, masked: frozenset[str]) -> str:
     return "" if any(_holds(letters, runs, word) for word in masked) else copy
 
 
-def _resplit_copy(copy: str, owned: str | None, overlaps_change: bool, masked: frozenset[str]) -> str:
+def _resplit_copy(copy: str, owned: str | None, overlaps_change: bool, exposed: frozenset[str]) -> str:
     if owned is not None:
         return owned
-    return "" if overlaps_change else _unmasked(copy, masked)
+    return "" if overlaps_change else _unmasked(copy, exposed)
+
+
+def _cuts_a_token(span: tuple[int, int], boundaries: frozenset[int]) -> bool:
+    start, end = span
+    return start not in boundaries or end not in boundaries
 
 
 def _resplit_span(
     copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], masked: frozenset[str]
 ) -> tuple[str, ...]:
+    original_spans: Final = _letter_spans(originals)
     changed: Final = tuple(
         (span, change)
-        for span, original, change in zip(_letter_spans(originals), originals, changes)
+        for span, original, change in zip(original_spans, originals, changes)
         if _changed(original, change)
     )
     if any(start == end for (start, end), _ in changed):
         return tuple("" for _ in copies)
+    boundaries: Final = frozenset((0, *(end for _, end in original_spans)))
     changed_spans: Final = tuple(span for span, _ in changed)
     changed_ends: Final = tuple(end for _, end in changed_spans)
-    copy_spans: Final = tuple(_touching(*span) for span in _letter_spans(copies))
+    letter_spans: Final = _letter_spans(copies)
+    copy_spans: Final = tuple(_touching(*span) for span in letter_spans)
     copy_ends: Final = tuple(end for _, end in copy_spans)
     owners: Final = tuple(_first_overlapping(copy_spans, copy_ends, *span) for span in changed_spans)
     owned: Final = MappingProxyType(
@@ -448,21 +456,26 @@ def _resplit_span(
     )
     return tuple(
         _resplit_copy(
-            copy, owned.get(index), _first_overlapping(changed_spans, changed_ends, *span) is not None, masked
+            copy,
+            owned.get(index),
+            _first_overlapping(changed_spans, changed_ends, *span) is not None,
+            masked if _cuts_a_token(letters, boundaries) else frozenset(),
         )
-        for index, (copy, span) in enumerate(zip(copies, copy_spans))
+        for index, (copy, span, letters) in enumerate(zip(copies, copy_spans, letter_spans))
     )
 
 
 def _carried_span(
     tag: str, copies: tuple[str, ...], originals: tuple[str, ...], changes: tuple[str, ...], masked: frozenset[str]
 ) -> tuple[str, ...]:
-    if originals == changes:
-        return copies if tag == "equal" else tuple(_unmasked(copy, masked) for copy in copies)
+    if tag == "equal" and originals == changes:
+        return copies
     if tag == "equal":
         return tuple(_carried_token(*token) for token in zip(copies, originals, changes))
     if _spelled_alike(copies, originals):
         return _resplit_span(copies, originals, changes, masked)
+    if originals == changes:
+        return tuple(_unmasked(copy, masked) for copy in copies)
     return _merged_into_first(copies, tuple(change for change in changes if change))
 
 
@@ -574,7 +587,10 @@ def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) 
     returned_counts: Final = Counter(returned)
     sent: Final = tuple(Counter(_tokens(text)) for text in sent_texts)
     overlaps: Final = tuple((tokens & returned_counts).total() for tokens in sent)
-    best: Final = max(range(len(overlaps)), key=overlaps.__getitem__)
+    pieces: Final = len(returned_texts[0].split())
+    best: Final = max(
+        range(len(overlaps)), key=lambda index: (overlaps[index], -abs(len(sent_texts[index].split()) - pieces))
+    )
     if best == 0 or overlaps[best] < _SOURCE_AGREEMENT * sent[best].total():
         return 0
     return best if _places_every_word(_tokens(sent_texts[best]), returned) else 0
