@@ -15,7 +15,7 @@ use litellm_repositories::{
 };
 use rstest::rstest;
 use sqlx::PgConnection;
-use support::{configure_schema, host_overlay};
+use support::host_overlay;
 use tokio::task::JoinSet;
 
 async fn postgres_with_key() -> (MigratedPostgres, String) {
@@ -180,6 +180,14 @@ async fn operations_cut_off_while_pgbouncer_is_saturated_leave_its_server_connec
         matches!(next, Ok(Ok(()))),
         "the pooler's only server connection should be free once the cut-off operations are gone"
     );
+}
+
+async fn configure_schema(postgres: &MigratedPostgres, ddl: &'static str) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "schema DDL configures the test database"
+    )]
+    sqlx::raw_sql(ddl).execute(postgres.pool()).await.unwrap();
 }
 
 async fn tenant_postgres() -> (MigratedPostgres, String) {

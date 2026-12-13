@@ -70,12 +70,12 @@ async fn a_role_change_only_updates_the_model_schema(
     #[case] other_role: &str,
 ) {
     let postgres = MigratedPostgres::start_with_shadow_schema().await.unwrap();
-    support::configure_schema(&postgres, r#"
+    postgres.pool().execute(r#"
         CREATE TABLE "Other Schema"."LiteLLM_UserTable" (LIKE public."LiteLLM_UserTable" INCLUDING ALL);
         CREATE TABLE "Other Schema"."LiteLLM_OrganizationMembership" (LIKE public."LiteLLM_OrganizationMembership" INCLUDING ALL);
         INSERT INTO public."LiteLLM_UserTable" (user_id, user_role) VALUES ('shared', 'internal_user');
         INSERT INTO "Other Schema"."LiteLLM_UserTable" (user_id, user_role) VALUES ('shared', 'internal_user_view_only');
-    "#).await;
+    "#).await.unwrap();
     let url = format!("{}{query}", postgres.url());
     let users = UserRepository::new(support::database(&url, None, 2, None).await);
 

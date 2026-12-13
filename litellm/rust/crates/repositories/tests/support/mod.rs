@@ -6,8 +6,9 @@ use litellm_db::{Observer, Pools, QueryEvent};
 use litellm_db_resolve::{
     Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, REPLICA_URL, Rule, WRITER_URL, interpret,
 };
-use litellm_db_testing::MigratedPostgres;
+use litellm_db_testing::DatabasePair;
 use litellm_repositories::Database;
+use rstest::fixture;
 
 struct NoEvents;
 
@@ -31,12 +32,11 @@ pub fn host_overlay(max_connections: u32) -> Overlay {
     }
 }
 
-pub async fn configure_schema(postgres: &MigratedPostgres, ddl: &'static str) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "schema DDL configures the test database"
-    )]
-    sqlx::raw_sql(ddl).execute(postgres.pool()).await.unwrap();
+#[fixture]
+pub async fn with_replica() -> (DatabasePair, Database) {
+    let pair = DatabasePair::start().await.unwrap();
+    let database = database(pair.writer.url(), Some(pair.reader.url()), 2, None).await;
+    (pair, database)
 }
 
 pub async fn database(

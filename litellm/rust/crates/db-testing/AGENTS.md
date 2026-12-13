@@ -10,7 +10,7 @@ Use `#[tokio::test(start_paused = true)]` for a deadline or retry driven entirel
 
 Hold the first write open in a transaction. Pass it to `run_contended` with `FirstWrite::Commit` or `FirstWrite::Rollback` and the competing repository call on another connection. Keep one contender per fixture so the observed wait is unambiguous. The helper releases the first transaction only after PostgreSQL reports the wait. Early completion and timeouts fail the test.
 
-Exercise the exact method the Python bridge calls. For example, `backfill_email` returns an email, while `backfill_email_returning` reads a full row and can issue another statement. Testing one leaves the other unverified.
+Exercise the exact method the Python bridge calls. Two methods that write the same row can issue different follow-up reads and return different values.
 
 Compare sequential execution, a competing commit, and a competing rollback. Use named `rstest` cases. Different candidate values distinguish the winner. Repeated identical values check retries. Assert the returned value and read the persisted row independently. A correct stored row can still leave the caller with an empty result.
 
@@ -24,6 +24,17 @@ Compare sequential execution, a competing commit, and a competing rollback. Use 
 
 Use `PoolMode` to select session or transaction pooling in PgBouncer or Supavisor. The URL parameter `pgbouncer=true` separately selects unnamed statements on the client. Pass each endpoint through the same URL parser the Python host uses.
 
+## Apply the fixtures to a repository
+
+Use the smallest setup that exposes the behavior. Keep SQL, test rows, and expected results with the repository. A new query needs no workflow changes.
+
+| Query behavior | Fixture |
+| --- | --- |
+| Filters, joins, aggregates, null handling, or row decoding | Seed rows in the rollback transaction from `database_pool`. Include a row that must be excluded. |
+| Several statements on the same connection | Use `OneTransaction` for the steps. It ignores the selected side, so it cannot prove routing. |
+| Committed writes, retries, or separate sessions | Use `MigratedPostgres::start()` and the repository test helper `support::database`. Check the final state through the fixture pool. |
+| Reads that must see the writer despite replica lag | Import `support::with_replica` and inject `#[future(awt)] with_replica: (DatabasePair, Database)`. Pass the `Database` to the repository and keep the pair alive for setup and verification. |
+
 ## Run the tests
 
 Run from `litellm/rust` with Docker available. The fixtures apply the bundled Prisma migrations to disposable databases.
@@ -32,5 +43,3 @@ Run from `litellm/rust` with Docker available. The fixtures apply the bundled Pr
 cargo test --locked -p litellm-db-testing
 cargo test --locked -p litellm-repositories --test routing --test pooler --test contention
 ```
-
-The Rust DB workflow separately runs two known failing assertions on the Python email backfill return value. Run them locally with `cargo test --locked -p litellm-repositories --test contention -- --ignored email_backfill_returns_the_concurrent_winner::`. After the query is fixed, remove their `#[ignore]`, the workflow filter, and the separate diagnostic. Keep the assertions.
