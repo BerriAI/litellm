@@ -174,11 +174,17 @@ class PluginUploadRepository:
             return None
         return _archive_metadata(plugin)
 
-    async def public_metadata(self) -> AsyncIterator[PluginArchiveMetadata]:
+    def public_metadata(self) -> AsyncIterator[PluginArchiveMetadata]:
+        return self._metadata({"enabled": True})
+
+    def all_metadata(self) -> AsyncIterator[PluginArchiveMetadata]:
+        return self._metadata({})
+
+    async def _metadata(self, visibility: Mapping[str, bool]) -> AsyncIterator[PluginArchiveMetadata]:
         after: str | None = None  # rebind-ok: bounded keyset traversal advances after each raw page
         while True:
             plugins: Sequence[prisma_models.LiteLLM_ClaudeCodePluginTable] = await self._plugins.find_many(
-                where={"enabled": True} if after is None else {"enabled": True, "name": {"gt": after}},
+                where={**visibility} if after is None else {**visibility, "name": {"gt": after}},
                 take=PAGE_SIZE,
                 order={"name": "asc"},
             )

@@ -4,7 +4,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Annotated, Final
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.plugin_upload import (
@@ -28,13 +28,12 @@ from litellm.proxy.common_utils.periodic_reload_schedule import (
 )
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.database import DatabaseDep
-from litellm.types.proxy.skill_hub import SkillHubRefreshSchedule
+from litellm.types.proxy.skill_hub import SkillHubRefreshSchedule, SkillHubRefreshScheduleRequest
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 AUTO_REFRESH_PUBLISHER: Final = "skill-hub-auto-refresh"
-MAX_REFRESH_INTERVAL_HOURS: Final = 168
 
 router: Final = APIRouter(prefix="/skill-hub/refresh-schedule", tags=["Skills Hub"])
 
@@ -73,10 +72,15 @@ async def _refresh_skill(name: str, store: PluginUploadStore, client: httpx.Asyn
     from litellm.proxy.discovery_endpoints.skill_import import (  # noqa: PLC0415  # lazy: keeps the Skills Hub routes out of proxy startup
         read_import_source,
     )
+    from litellm.repositories.plugin_publication import (  # noqa: PLC0415  # lazy: keeps the Skills Hub routes out of proxy startup
+        read_plugin_review,
+    )
 
     existing: Final = await store.get_plugin(name)
-    if existing is None or not existing.enabled or read_import_source(existing.manifest) is None:
+    if existing is None or read_import_source(existing.manifest) is None:
         return _Outcome.NOT_REMOTE
+    if read_plugin_review(existing.manifest) is not None:
+        return "it was approved from a submission, so a change to its source needs an admin review"
     archive_url: Final = _stored_archive_url(existing)
     if archive_url is None:
         return "the skill has no stored archive URL"
@@ -94,9 +98,9 @@ async def _refresh_skill(name: str, store: PluginUploadStore, client: httpx.Asyn
 
 
 async def refresh_cached_skills(store: PluginUploadStore, client: httpx.AsyncClient) -> SkillRefreshSummary:
-    """Re-fetch every published skill that was imported from a remote Git source, without credentials, and
-    publish a new version of each one whose source changed"""
-    names: Final = [metadata.name async for metadata in store.public_metadata() if metadata.has_agent_skill_metadata]
+    """Re-fetch every public or private skill that was imported from a remote Git source, without credentials,
+    and publish a new version of each one whose source changed"""
+    names: Final = [metadata.name async for metadata in store.all_metadata() if metadata.has_agent_skill_metadata]
     outcomes: Final = [(name, await _refresh_skill(name, store, client)) for name in names]
     for name, outcome in outcomes:
         if isinstance(outcome, str):
@@ -172,15 +176,17 @@ async def get_refresh_schedule(
 
 @router.post("", response_model=SkillHubRefreshSchedule)
 async def set_refresh_schedule(
-    hours: Annotated[int, Query(ge=1, le=MAX_REFRESH_INTERVAL_HOURS, description="Hours between refreshes")],
+    schedule: SkillHubRefreshScheduleRequest,
     prisma_client: Annotated["PrismaClient", Depends(_admin_database)],
 ) -> SkillHubRefreshSchedule:
     """Refresh every cached skill from its stored remote Git source on an interval.
 
     Each run downloads without credentials, so a skill whose source needs an access token is skipped and
-    stays on the manual refresh. A new version is published only when the source content changed.
+    stays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its
+    source cannot change what is served without a review. A new version is published only when the source
+    content changed.
     """
-    await write_reload_interval(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME, hours)
+    await write_reload_interval(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME, schedule.interval_hours)
     return _schedule_response(await read_reload_schedule(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME))
 
 

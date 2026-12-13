@@ -32,7 +32,7 @@ export function SkillRefreshSchedule({ accessToken }: { accessToken: string }) {
     mutationFn: (interval: number | null) =>
       interval === null
         ? apiClient.delete<RefreshSchedule>(SCHEDULE_PATH, { accessToken })
-        : apiClient.post<RefreshSchedule>(SCHEDULE_PATH, { accessToken, query: { hours: interval } }),
+        : apiClient.post<RefreshSchedule>(SCHEDULE_PATH, { accessToken, body: { interval_hours: interval } }),
     onSuccess: (saved) => {
       queryClient.setQueryData(queryKey, saved);
       toast.success(
@@ -95,3 +95,11 @@ export function SkillRefreshSchedule({ accessToken }: { accessToken: string }) {
     </section>
   );
 }
+
+export const AdminSkillRefreshSchedule = ({
+  accessToken,
+  isAdmin,
+}: {
+  accessToken: string | null;
+  isAdmin: boolean;
+}) => (isAdmin && accessToken ? <SkillRefreshSchedule accessToken={accessToken} /> : null);

@@ -17336,7 +17336,9 @@ export interface paths {
          * @description Refresh every cached skill from its stored remote Git source on an interval.
          *
          *     Each run downloads without credentials, so a skill whose source needs an access token is skipped and
-         *     stays on the manual refresh. A new version is published only when the source content changed.
+         *     stays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its
+         *     source cannot change what is served without a review. A new version is published only when the source
+         *     content changed.
          */
         post: operations["set_refresh_schedule_skill_hub_refresh_schedule_post"];
         /**
@@ -52074,6 +52076,14 @@ export interface components {
              */
             scheduled: boolean;
         };
+        /** SkillHubRefreshScheduleRequest */
+        SkillHubRefreshScheduleRequest: {
+            /**
+             * Interval Hours
+             * @description Hours between refreshes of the cached skills
+             */
+            interval_hours: number;
+        };
         /** SkillHubRegistration */
         SkillHubRegistration: {
             author?: components["schemas"]["PluginAuthor"] | null;
@@ -84152,15 +84162,16 @@ export interface operations {
     };
     set_refresh_schedule_skill_hub_refresh_schedule_post: {
         parameters: {
-            query: {
-                /** @description Hours between refreshes */
-                hours: number;
-            };
+            query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillHubRefreshScheduleRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

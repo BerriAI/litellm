@@ -63745,6 +63745,23 @@
           "title": "SkillHubRefreshSchedule",
           "type": "object"
         },
+        "SkillHubRefreshScheduleRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "interval_hours": {
+              "description": "Hours between refreshes of the cached skills",
+              "maximum": 168.0,
+              "minimum": 1.0,
+              "title": "Interval Hours",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "interval_hours"
+          ],
+          "title": "SkillHubRefreshScheduleRequest",
+          "type": "object"
+        },
         "SkillHubRegistration": {
           "additionalProperties": false,
           "properties": {
@@ -65284,23 +65301,18 @@
           ]
         },
         "post": {
-          "description": "Refresh every cached skill from its stored remote Git source on an interval.\n\nEach run downloads without credentials, so a skill whose source needs an access token is skipped and\nstays on the manual refresh. A new version is published only when the source content changed.",
+          "description": "Refresh every cached skill from its stored remote Git source on an interval.\n\nEach run downloads without credentials, so a skill whose source needs an access token is skipped and\nstays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its\nsource cannot change what is served without a review. A new version is published only when the source\ncontent changed.",
           "operationId": "set_refresh_schedule_skill_hub_refresh_schedule_post",
-          "parameters": [
-            {
-              "description": "Hours between refreshes",
-              "in": "query",
-              "name": "hours",
-              "required": true,
-              "schema": {
-                "description": "Hours between refreshes",
-                "maximum": 168,
-                "minimum": 1,
-                "title": "Hours",
-                "type": "integer"
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SkillHubRefreshScheduleRequest"
+                }
               }
-            }
-          ],
+            },
+            "required": true
+          },
           "responses": {
             "200": {
               "content": {

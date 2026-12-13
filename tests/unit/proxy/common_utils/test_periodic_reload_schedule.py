@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -67,7 +68,12 @@ class _FakeConfigTable:
 
     async def update_many(self, data, where):
         row = self._rows.get(where["param_name"])
-        if row is None or any(getattr(row, field) != value for field, value in where.items() if field != "param_name"):
+        expected = {
+            field: value["equals"] if isinstance(value, dict) else value
+            for field, value in where.items()
+            if field != "param_name"
+        }
+        if row is None or any(getattr(row, field) != value for field, value in expected.items()):
             return 0
         self._apply(row, data)
         return 1
@@ -371,25 +377,39 @@ async def test_record_manual_reload_bumps_the_revision_atomically():
         pytest.param(ReloadSchedule(last_run_at=LAST_RUN), False, id="cancelled-after-a-run"),
     ],
 )
-def test_shared_run_is_due_follows_the_persisted_last_run(schedule, expected):
+def test_shared_run_is_due_follows_the_persisted_last_run(schedule: ReloadSchedule, expected: bool) -> None:
     assert shared_run_is_due(schedule, NOW) is expected
 
 
 @pytest.mark.parametrize("last_run_at", [None, LAST_RUN])
 @pytest.mark.asyncio
-async def test_only_one_of_the_pods_that_read_the_same_schedule_claims_the_run(last_run_at):
-    table = _FakeConfigTable()
-    prisma_client = _fake_prisma(table)
+async def test_only_one_of_the_pods_that_read_the_same_schedule_claims_the_run(last_run_at: datetime | None) -> None:
+    prisma_client: Final = _fake_prisma(_FakeConfigTable())
     await write_reload_interval(prisma_client, "skill_hub_refresh_config", 6)
     if last_run_at is not None:
         await record_reload_run(prisma_client, "skill_hub_refresh_config", last_run_at)
-    seen_by_both_pods = await read_reload_schedule(prisma_client, "skill_hub_refresh_config")
+    seen_by_both_pods: Final = await read_reload_schedule(prisma_client, "skill_hub_refresh_config")
 
-    claims = [
+    claims: Final = [
         await claim_shared_run(prisma_client, "skill_hub_refresh_config", seen_by_both_pods, NOW) for _ in range(2)
     ]
 
     assert claims == [True, False]
-    claimed = await read_reload_schedule(prisma_client, "skill_hub_refresh_config")
+    claimed: Final = await read_reload_schedule(prisma_client, "skill_hub_refresh_config")
     assert claimed.last_run_at == NOW
     assert shared_run_is_due(claimed, NOW) is False
+
+
+@pytest.mark.parametrize("change", ["cancelled", "rescheduled"])
+@pytest.mark.asyncio
+async def test_a_schedule_changed_after_a_pod_read_it_is_not_claimed(change: str) -> None:
+    prisma_client: Final = _fake_prisma(_FakeConfigTable())
+    await write_reload_interval(prisma_client, "skill_hub_refresh_config", 6)
+    seen_before_the_change: Final = await read_reload_schedule(prisma_client, "skill_hub_refresh_config")
+    if change == "cancelled":
+        await clear_reload_interval(prisma_client, "skill_hub_refresh_config")
+    else:
+        await write_reload_interval(prisma_client, "skill_hub_refresh_config", 24)
+
+    assert await claim_shared_run(prisma_client, "skill_hub_refresh_config", seen_before_the_change, NOW) is False
+    assert (await read_reload_schedule(prisma_client, "skill_hub_refresh_config")).last_run_at is None

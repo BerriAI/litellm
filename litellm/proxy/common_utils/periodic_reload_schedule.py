@@ -62,7 +62,9 @@ class _ConfigTable(Protocol):
 
     async def upsert(self, where: Mapping[str, str], data: _ConfigUpsertData) -> "LiteLLM_Config": ...
 
-    async def update_many(self, data: _ConfigRowWrite, where: Mapping[str, str | datetime | None]) -> int: ...
+    async def update_many(
+        self, data: _ConfigRowWrite, where: Mapping[str, str | datetime | Mapping[str, str] | None]
+    ) -> int: ...
 
 
 def _config_table(prisma_client: PrismaClient) -> _ConfigTable:
@@ -246,11 +248,16 @@ async def record_manual_reload(prisma_client: PrismaClient, param_name: str, ran
 async def claim_shared_run(
     prisma_client: PrismaClient, param_name: str, schedule: ReloadSchedule, ran_at: datetime
 ) -> bool:
-    """Job-owned write before a shared run: stamps the last run only while it still holds the value this
-    pod read, so of the pods and workers that find the same interval due, exactly one runs it"""
+    """Job-owned write before a shared run: stamps the last run only while the row still holds the last run
+    and the interval this pod read, so of the pods and workers that find the same interval due exactly one
+    runs it, and none runs a schedule an admin cancelled or changed after it was read"""
     claimed: Final = await _config_table(prisma_client).update_many(
         data={"last_run_at": ran_at},
-        where={"param_name": param_name, "last_run_at": schedule.last_run_at},
+        where={
+            "param_name": param_name,
+            "last_run_at": schedule.last_run_at,
+            "param_value": {"equals": safe_dumps({"interval_hours": schedule.interval_hours})},
+        },
     )
     await evict_config_param(param_name)
     return claimed == 1

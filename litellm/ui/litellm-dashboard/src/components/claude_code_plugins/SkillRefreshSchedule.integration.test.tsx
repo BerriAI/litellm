@@ -40,7 +40,7 @@ describe("SkillRefreshSchedule", () => {
 
     expect(apiClient.post).toHaveBeenCalledWith("/skill-hub/refresh-schedule", {
       accessToken: "token",
-      query: { hours: 12 },
+      body: { interval_hours: 12 },
     });
     expect(await screen.findByText(/Refreshing every 12h/)).toBeInTheDocument();
 
