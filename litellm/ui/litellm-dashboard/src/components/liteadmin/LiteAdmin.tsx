@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useRef,
   useState,
   type ComponentProps,
@@ -19,7 +20,7 @@ import { useRouter } from "next/navigation";
 import { uiHref } from "@/utils/uiHref";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar";
 import { navMenuButtonClassName } from "@/components/shared/sidebarStyles";
-import { RotateCcw } from "lucide-react";
+import { RotateCcw, Search } from "lucide-react";
 import { z } from "zod";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useDisableLiteAdmin } from "@/app/(dashboard)/hooks/useDisableLiteAdmin";
@@ -30,11 +31,20 @@ import { EndpointType, isModeCompatibleWithEndpoint } from "@/components/chat_ui
 import { fetchAvailableModels, type ModelGroup } from "@/components/llm_calls/fetch_models";
 import { createGatewayClient } from "@/components/llm_calls/gateway_client";
 import { getProxyBaseUrl } from "@/components/networking";
-import { SearchSelect } from "@/components/shared/SearchSelect";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Combobox,
+  ComboboxContent,
+  ComboboxEmpty,
+  ComboboxInput,
+  ComboboxItem,
+  ComboboxList,
+  ComboboxTrigger,
+} from "@/components/ui/combobox";
 import { FieldError } from "@/components/ui/field";
+import { InputGroupAddon } from "@/components/ui/input-group";
 import { Kbd } from "@/components/ui/kbd";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/cva.config";
@@ -451,13 +461,7 @@ function LiteAdminComposer({
         placeholder={t("aria.composer.placeholder")}
         className="[&>div>[data-slot=input-group]]:min-h-0 [&>div>[data-slot=input-group]]:rounded-2xl [&>div>[data-slot=input-group]]:border-foreground/15 [&>div>[data-slot=input-group]]:shadow-none [&>div>[data-slot=input-group]]:ring-0 dark:[&>div>[data-slot=input-group]]:bg-foreground/[0.03] [&_textarea]:min-h-20 [&_textarea]:px-5 [&_textarea]:pt-5 [&_textarea]:text-base [&_textarea]:placeholder:text-muted-foreground"
         tools={
-          <ModelPicker
-            models={models}
-            value={model}
-            onChange={onModelChange}
-            disabled={Boolean(props.isLoading)}
-            compact
-          />
+          <ModelPicker models={models} value={model} onChange={onModelChange} disabled={Boolean(props.isLoading)} />
         }
       />
     </div>
@@ -469,28 +473,62 @@ function ModelPicker({
   value,
   onChange,
   disabled,
-  compact = false,
 }: {
   models: UseQueryResult<ModelGroup[]>;
   value: string | null;
   onChange: (value: string | null) => void;
   disabled: boolean;
-  compact?: boolean;
 }) {
   const { t } = useTranslation();
+  const valueId = useId();
   if (models.isPending) return <Skeleton className="h-8 w-full" aria-label={t("aria.modelPicker.loading")} />;
   return (
-    <SearchSelect
-      aria-label={t("aria.modelPicker.ariaLabel", { agent: ARIA_AGENT_LABEL })}
-      options={(models.data ?? []).map((item) => ({ value: item.model_group, label: item.model_group }))}
+    <Combobox
+      items={(models.data ?? []).map((item) => item.model_group)}
       value={value}
-      onValueChange={onChange}
-      placeholder={t("aria.modelPicker.placeholder")}
-      emptyText={models.data?.length ? t("aria.modelPicker.noMatch") : t("aria.modelPicker.noModels")}
+      onValueChange={(model) => {
+        if (model) onChange(model);
+      }}
       disabled={disabled}
-      allowClear={false}
-      className={compact ? "border-transparent shadow-none dark:bg-transparent" : undefined}
-    />
+    >
+      <ComboboxTrigger
+        render={<Button variant="outline" size="sm" />}
+        aria-label={t("aria.modelPicker.ariaLabel", { agent: ARIA_AGENT_LABEL })}
+        aria-describedby={valueId}
+        title={value ?? undefined}
+        className="min-w-0 max-w-full gap-2 text-xs shadow-none sm:max-w-80"
+      >
+        <span className="shrink-0 text-muted-foreground">{t("aria.modelPicker.label")}</span>
+        <span id={valueId} className="min-w-0 truncate">
+          {value ?? t("aria.modelPicker.placeholder")}
+        </span>
+      </ComboboxTrigger>
+      <ComboboxContent
+        side="top"
+        className="w-[min(28rem,calc(100vw-2rem))] min-w-0"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <ComboboxInput
+          aria-label={t("aria.modelPicker.search")}
+          placeholder={t("aria.modelPicker.search")}
+          showTrigger={false}
+        >
+          <InputGroupAddon align="inline-start">
+            <Search className="size-4" aria-hidden="true" />
+          </InputGroupAddon>
+        </ComboboxInput>
+        <ComboboxEmpty>
+          {models.data?.length ? t("aria.modelPicker.noMatch") : t("aria.modelPicker.noModels")}
+        </ComboboxEmpty>
+        <ComboboxList>
+          {(model: string) => (
+            <ComboboxItem key={model} value={model} className="py-2">
+              <span className="min-w-0 text-left whitespace-normal break-all">{model}</span>
+            </ComboboxItem>
+          )}
+        </ComboboxList>
+      </ComboboxContent>
+    </Combobox>
   );
 }
 

@@ -169,7 +169,7 @@ function completionResponse(message: ModelReply | undefined) {
 }
 
 function gateway(
-  replies: (ModelReply | Promise<ModelReply> | ((request: RecordedRequest) => ModelReply))[],
+  replies: (ModelReply | Response | Promise<ModelReply> | ((request: RecordedRequest) => ModelReply))[],
   options: GatewayOptions = {},
 ) {
   const requests: RecordedRequest[] = [];
@@ -212,6 +212,7 @@ function gateway(
     }
     if (path.endsWith("/chat/completions")) {
       const reply = replies.shift();
+      if (reply instanceof Response) return reply;
       return completionResponse(typeof reply === "function" ? reply(recorded) : await reply);
     }
     if (path.endsWith("/team/info"))
@@ -378,7 +379,7 @@ describe("Aria Agent in the gateway", () => {
       view.refresh(false, false, true);
       expect(screen.getByText("Your usage is within budget.")).toBeVisible();
       expect(screen.getByPlaceholderText("Ask Aria…")).toHaveValue("What changed?");
-      expect(screen.getByRole("combobox", { name: "Aria Agent model" })).toHaveValue("chat-model");
+      expect(screen.getByRole("combobox", { name: "Aria Agent model" })).toHaveTextContent("chat-model");
       fireEvent.keyDown(document, { key: "Escape" });
       expect(screen.getByRole("region", { name: "Aria Agent", exact: true })).toBeVisible();
     },
@@ -480,7 +481,7 @@ describe("Aria Agent in the gateway", () => {
       expect(await screen.findByText(description)).toBeVisible();
       const input = await screen.findByPlaceholderText("Ask Aria…");
       await waitFor(() => expect(input).toBeEnabled());
-      expect(screen.getByRole("combobox", { name: "Aria Agent model" })).toHaveValue("chat-model");
+      expect(screen.getByRole("combobox", { name: "Aria Agent model" })).toHaveTextContent("chat-model");
       act(() => {
         fireEvent.change(input, { target: { value: "Summarize my usage" } });
         fireEvent.keyDown(input, { key: "Enter" });
@@ -563,7 +564,7 @@ describe("Aria Agent in the gateway", () => {
     expect(screen.queryByText("Old question")).not.toBeInTheDocument();
     expect(screen.queryByText("Old answer.")).not.toBeInTheDocument();
     expect(screen.getByPlaceholderText("Ask Aria…")).toHaveValue("");
-    expect(screen.getByRole("combobox", { name: "Aria Agent model" })).toHaveValue("other-chat-model");
+    expect(screen.getByRole("combobox", { name: "Aria Agent model" })).toHaveTextContent("other-chat-model");
     expect(screen.queryByRole("button", { name: "Start over" })).not.toBeInTheDocument();
     act(() => send("Fresh question"));
     await screen.findByText("Fresh answer.");
@@ -780,6 +781,49 @@ describe("Aria Agent in the gateway", () => {
     expect(completions[0].body.model).toBe("chat-model");
   });
 
+  it("searches for a replacement model after an authentication error without losing the conversation or draft", async () => {
+    const failingModel = "anthropic/claude-shared-model-prefix-primary-deployment";
+    const replacementModel = "anthropic/claude-shared-model-prefix-backup-deployment";
+    const requests = gateway(
+      [json({ error: { message: "invalid x-api-key", type: "authentication_error" } }, 401), answer("Ready again.")],
+      { models: [failingModel, replacementModel].map((model_group) => ({ model_group, mode: "chat" })) },
+    );
+    renderWidget();
+    const user = userEvent.setup();
+    await waitFor(() => expect(screen.getByPlaceholderText("Ask Aria…")).toBeEnabled());
+    await user.click(await screen.findByRole("combobox", { name: "Aria Agent model" }));
+    await user.click(await screen.findByRole("option", { name: failingModel }));
+    act(() => send("Check my gateway"));
+    expect(await screen.findByText(/invalid x-api-key/)).toBeVisible();
+    const composer = screen.getByPlaceholderText("Ask Aria…");
+    fireEvent.change(composer, { target: { value: "Try the backup" } });
+    const picker = screen.getByRole("combobox", { name: "Aria Agent model" });
+    await waitFor(() => expect(picker).toBeEnabled());
+    await user.click(picker);
+    const search = await screen.findByRole("combobox", { name: "Search models" });
+    await waitFor(() => expect(search).toHaveFocus());
+    await user.type(search, "no-such-model");
+    expect(await screen.findByText("No matching models")).toBeVisible();
+    expect(picker).toHaveTextContent(failingModel);
+    await user.clear(search);
+    await user.type(search, "BACKUP-deployment");
+    expect(screen.queryByRole("option", { name: failingModel })).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("option", { name: replacementModel }));
+    expect(picker).toHaveTextContent(replacementModel);
+    expect(composer).toHaveValue("Try the backup");
+    expect(screen.getByText("Check my gateway")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(await screen.findByText("Ready again.")).toBeVisible();
+    const completions = requests.filter((request) => request.url.endsWith("/chat/completions"));
+    expect(completions.map((request) => request.body.model)).toEqual([failingModel, replacementModel]);
+    expect(completions[1].body.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ role: "user", content: "Check my gateway" }),
+        expect.objectContaining({ role: "user", content: "Try the backup" }),
+      ]),
+    );
+  });
+
   it("shows image descriptions without loading remote images from an admin answer", async () => {
     gateway([answer("Budget summary. ![Team spend chart](https://image.invalid/chart.png?team=private)")]);
     renderWidget();
@@ -856,7 +900,7 @@ describe("Aria Agent in the gateway", () => {
     await userEvent.setup().click(screen.getByRole("button", { name: "Start over" }));
     expect(screen.queryByRole("figure", { name: "Spend by model" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Export answer" })).not.toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "Aria Agent model" })).toHaveValue("other-chat-model");
+    expect(screen.getByRole("combobox", { name: "Aria Agent model" })).toHaveTextContent("other-chat-model");
     act(() => send("Start fresh"));
     expect(await screen.findByText("This is a fresh conversation.")).toBeInTheDocument();
     expect(screen.queryByRole("figure")).not.toBeInTheDocument();
@@ -956,9 +1000,9 @@ describe("Aria Agent in the gateway", () => {
     const input = await screen.findByPlaceholderText("Ask Aria…");
     await waitFor(() => expect(input).toBeEnabled());
     const picker = screen.getByRole("combobox", { name: "Aria Agent model" });
-    expect(picker).toHaveValue("allowed-chat");
+    expect(picker).toHaveTextContent("allowed-chat");
     await user.click(picker);
-    expect(screen.getByRole("option", { name: "allowed-chat" })).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: "allowed-chat" })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: "claude-sonnet-5-5" })).not.toBeInTheDocument();
     expect(screen.queryByRole("option", { name: "allowed-embedding" })).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
@@ -1004,10 +1048,10 @@ describe("Aria Agent in the gateway", () => {
     renderWidget(undefined, false, true);
     await waitFor(() => expect(screen.getByPlaceholderText("Ask Aria…")).toBeEnabled());
     const picker = screen.getByRole("combobox", { name: "Aria Agent model" });
-    expect(picker).toHaveValue("team-chat");
+    expect(picker).toHaveTextContent("team-chat");
     const user = userEvent.setup();
     await user.click(picker);
-    expect(screen.getByRole("option", { name: "team-chat" })).toBeInTheDocument();
+    expect(await screen.findByRole("option", { name: "team-chat" })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: "model_name_team1_def" })).not.toBeInTheDocument();
     expect(screen.queryByRole("option", { name: "renamed-model" })).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
