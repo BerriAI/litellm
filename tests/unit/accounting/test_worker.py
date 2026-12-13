@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
-from itertools import chain
+from itertools import chain, repeat
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal, Protocol
 from unittest.mock import AsyncMock, MagicMock
@@ -568,9 +568,8 @@ async def test_a_lock_timeout_holds_back_the_whole_batch_of_one_team_at_the_same
 @pytest.mark.asyncio
 async def test_a_split_that_runs_out_of_time_leaves_the_untried_teams_due_at_the_head_of_the_queue() -> None:
     ledger: Final = _TeamLedger("held", _lock_timeout(), "free-1", "held-1", "late-1")
-    repository: Final = AccountingDeliveryRepository(
-        _database_over(ledger), clock=lambda: 0.0 if "free-1" in ledger.pending else 10.0
-    )
+    ticks: Final = chain((0.0, 0.0), repeat(10.0))
+    repository: Final = AccountingDeliveryRepository(_database_over(ledger), clock=lambda: next(ticks))
 
     result: Final = await repository.apply_pending(_lock_teams, retry_only=False, lock_group=_team_of)
 
