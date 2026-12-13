@@ -61,9 +61,19 @@ def _configured_host_tokens() -> Mapping[str, SecretStr]:
         )
         return {}
     resolved: Final = {
-        host.strip().lower(): get_secret_str(token.get_secret_value()) for host, token in configured.items()
+        host.strip().lower(): _resolve_token(token.get_secret_value()) for host, token in configured.items()
     }
+    unresolved: Final = sorted(host for host, token in resolved.items() if not token)
+    if unresolved:
+        verbose_proxy_logger.warning(
+            "general_settings.skill_hub_refresh_tokens has no token value for %s, so those hosts are read without one",
+            ", ".join(unresolved),
+        )
     return {host: SecretStr(token) for host, token in resolved.items() if token}
+
+
+def _resolve_token(value: str) -> str | None:
+    return get_secret_str(value) if value.startswith("os.environ/") else value
 
 
 class _Outcome(Enum):
