@@ -2705,6 +2705,38 @@ async def test_scheduled_refresh_does_not_undo_an_uploaded_replacement_until_the
 
 
 @pytest.mark.asyncio
+async def test_scheduled_refresh_follows_the_source_again_once_it_matched_an_uploaded_replacement(
+    scheduled_hub: HubClient,
+) -> None:
+    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import run_scheduled_skill_refresh
+
+    hub: Final = scheduled_hub
+    prisma: Final = proxy_server.prisma_client
+    first_source: Final = hub.upstream.return_value
+    await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
+    uploaded: Final = await hub.client.put(
+        f"{HUB}/{NAME}/upload",
+        headers=_headers(MASTER_KEY),
+        files={"file": ("skill.zip", _zip(_skill_files("Hotfix")), "application/zip")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    held: Final = _published_update(hub, datetime(2026, 1, 2))
+
+    hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Hotfix"), "repository/"))
+    hub.plugins.update_many = AsyncMock(return_value=1)
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
+    released: Final = hub.plugins.update_many.await_args.kwargs
+    assert released["where"] == {"id": held.id, "updated_at": held.updated_at}
+    hub.plugins.find_unique.return_value = held.model_copy(update=released["data"])
+    hub.plugins.find_many.return_value = [hub.plugins.find_unique.return_value]
+
+    hub.upstream.return_value = first_source
+    await _make_refresh_overdue(hub)
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+    assert _published_update(hub, datetime(2026, 1, 3)).description == "First description."
+
+
+@pytest.mark.asyncio
 async def test_scheduled_refresh_continues_after_one_skill_cannot_be_read(scheduled_hub: HubClient) -> None:
     from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
         run_scheduled_skill_refresh,

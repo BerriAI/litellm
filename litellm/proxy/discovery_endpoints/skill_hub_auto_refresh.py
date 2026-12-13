@@ -90,6 +90,8 @@ async def _refresh_skill(name: str, store: PluginUploadStore, client: httpx.Asyn
     if not isinstance(fetched, SourceRefresh):
         return fetched.message
     if not fetched.changed:
+        if RESTORED_OVER_DIGEST_KEY in existing.manifest:
+            await store.drop_manifest_key(existing, RESTORED_OVER_DIGEST_KEY)
         return _Outcome.UNCHANGED
     if existing.manifest.get(RESTORED_OVER_DIGEST_KEY) == fetched.archive.digest:
         return "an admin restored or uploaded other content and the source has not changed since, so refresh it by hand to follow the source again"

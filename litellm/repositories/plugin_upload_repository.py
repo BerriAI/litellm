@@ -1,3 +1,4 @@
+import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -115,6 +116,17 @@ class PluginUploadRepository:
                 return await publish_plugin(tx, publication, expected)
         except UniqueViolationError:
             return PluginPublicationError("conflict", "A skill with this name or version already exists")
+
+    async def drop_manifest_key(self, snapshot: PluginSnapshot, key: str) -> bool:
+        """False when the skill was published again after the snapshot was read"""
+        updated: Final = await self._plugins.update_many(
+            where={"id": snapshot.id, "updated_at": snapshot.updated_at},
+            data={
+                "manifest_json": json.dumps({name: value for name, value in snapshot.manifest.items() if name != key}),
+                "updated_at": snapshot.updated_at,
+            },
+        )
+        return updated == 1
 
     async def versions(self, metadata: PluginArchiveMetadata, limit: int, offset: int) -> tuple[PluginVersion, ...]:
         rows: Final = await self._db.query_raw(
