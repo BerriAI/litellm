@@ -157,6 +157,7 @@ from litellm.litellm_core_utils.streaming_handler import (
 )
 from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, drop_policy, resolve_tool_fields
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
+from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
 from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose, aclose_if_supported
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
@@ -181,6 +182,11 @@ from litellm.proxy.common_utils.callback_utils import (
 )
 from litellm.proxy.common_utils.customer_budget_headers import customer_budget_headers
 from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_body_call_id, with_call_id
+from litellm.proxy.common_utils.google_error_payload import (
+    google_error_body,
+    google_late_body_chunk,
+    google_late_error_chunk,
+)
 from litellm.proxy.common_utils.http_parsing_utils import (
     get_client_requested_model,
     get_tags_from_request_body,
@@ -1957,6 +1963,7 @@ class LateSseFraming:
 
     failure: Callable[[Exception], tuple[str, ...]]
     body: Callable[[object], tuple[bytes, ...]]
+    frames_error_status_streams: bool = False
 
 
 class _RenderedBody(Protocol):
@@ -2046,12 +2053,32 @@ def _responses_late_body_frames(produced: object) -> tuple[bytes, ...]:
     return tuple(frame.encode() for frame in _responses_error_frames(with_status))
 
 
+def _google_late_failure_frames(exc: Exception) -> tuple[str, ...]:
+    error_status: Final = error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
+    error: Final = google_error_body(
+        error_status, redact_internal_details_from_client_message(proxy_exception_from_route_error(exc).message)
+    )
+    return (google_late_error_chunk(error).decode(),)
+
+
+def _google_late_body_frames(produced: object) -> tuple[bytes, ...]:
+    return (
+        google_late_body_chunk(
+            require_attributes(produced, _CarriesStatusCode, "status_code").status_code,
+            bytes(require_attributes(produced, _RenderedBody, "body").body),
+        ),
+    )
+
+
 OPENAI_LATE_SSE_FRAMING: Final = LateSseFraming(failure=_openai_late_failure_frames, body=_openai_late_body_frames)
 ANTHROPIC_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_anthropic_late_failure_frames, body=_openai_late_body_frames
 )
 RESPONSES_LATE_SSE_FRAMING: Final = LateSseFraming(
     failure=_responses_late_failure_frames, body=_responses_late_body_frames
+)
+GOOGLE_LATE_SSE_FRAMING: Final = LateSseFraming(
+    failure=_google_late_failure_frames, body=_google_late_body_frames, frames_error_status_streams=True
 )
 
 
@@ -2314,6 +2341,10 @@ def _abandoned_producer_failure(produce_task: "asyncio.Future[_LateResponseT]") 
     return HTTPException(status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL)
 
 
+def _encoded_chunk(chunk: str | bytes | memoryview) -> bytes:
+    return chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+
+
 async def _relay_late_response(produced: object, framing: LateSseFraming) -> AsyncGenerator[bytes, None]:
     """Replay a Response that was built after a keepalive had already opened the wire."""
     if not isinstance(produced, StreamingResponse):
@@ -2324,8 +2355,13 @@ async def _relay_late_response(produced: object, framing: LateSseFraming) -> Asy
         return
 
     try:
+        if framing.frames_error_status_streams and produced.status_code >= HTTPStatus.BAD_REQUEST:
+            error_body: Final = b"".join([_encoded_chunk(chunk) async for chunk in produced.body_iterator])
+            for frame in framing.body(Response(content=error_body, status_code=produced.status_code)):
+                yield frame
+            return
         async for chunk in produced.body_iterator:
-            yield chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+            yield _encoded_chunk(chunk)
     finally:
         # Starlette never called this response, so the cleanup its __call__ would
         # have run has to happen here or the upstream LLM connection leaks.
@@ -3110,7 +3146,7 @@ _MODEL_ACCESS_GROUP_ENTITY: Final = "Model access group"
 
 
 def _per_token_prices(llm_router: Router, model: str) -> tuple[float, float] | None:
-    info: Final = llm_router.registry().group(model)
+    info: Final = llm_router.registry().group(model, field="cached_info")
     if info is None:
         return None
     try:
@@ -3777,6 +3813,7 @@ class ProxyBaseLLMRequestProcessing:
             user_api_key_dict=user_api_key_dict,
             version=version,
             proxy_config=proxy_config,
+            route_type=route_type,
         )
         request_fields: Final = _REQUEST_FIELDS.validate_python(self.data)
         customer_auth: Final = customer_request_auth(request_fields)
@@ -4586,14 +4623,16 @@ class ProxyBaseLLMRequestProcessing:
         try:
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
-            llm_call: Final = await route_request(
-                data=self.data,
-                route_type=route_type,
-                llm_router=llm_router,
-                user_model=user_model,
-                user_api_key_dict=user_api_key_dict,
-            )
-            llm_call_task: Final = asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
+            stamp: Final = getattr(request.state, "litellm_messages_key_hash_stamp", None)
+            with messages_key_hash_stamp(stamp if isinstance(stamp, MessagesKeyHashStamp) else None):
+                llm_call: Final = await route_request(
+                    data=self.data,
+                    route_type=route_type,
+                    llm_router=llm_router,
+                    user_model=user_model,
+                    user_api_key_dict=user_api_key_dict,
+                )
+                llm_call_task: Final = asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
             try:
                 tasks.append(llm_call_task)
                 llm_responses: Final = asyncio.gather(*tasks)

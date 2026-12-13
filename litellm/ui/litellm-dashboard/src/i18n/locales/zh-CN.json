@@ -1959,6 +1959,7 @@
       "manage": "管理全部作品",
       "options": "资料库选项",
       "exploreHint": "浏览共享给整个网关的作品。",
+      "shareFeedback": "分享反馈",
       "storageRecommendation": "此网关将作品内容存储在 PostgreSQL 中。我们建议使用对象存储。",
       "storageSetup": "配置 S3 或 Azure Blob Storage",
       "openGallery": "打开作品库",
@@ -2052,7 +2053,35 @@
       "stale": "此文档在创建段落链接后已更改。",
       "author": "由 {{owner}} 发布"
     },
+    "settings": {
+      "title": "制品设置",
+      "description": "这些设置适用于整个网关，在已登录的读者打开制品时生效。预览和公开制品始终阻止外部访问。",
+      "data": "外部数据",
+      "specificOrigins": "指定 HTTPS 来源",
+      "dataOrigins": "数据来源",
+      "dataHint": "每行输入一个 HTTPS 来源，例如 https://data.example.org。该来源上的所有路径都将被允许。",
+      "dataInvalid": "最多输入 100 个 HTTPS 来源，不含路径、通配符或凭据。",
+      "dataHelp": "HTML 脚本可以自动发送和接收数据。请仅允许受信任的 API。读取响应需要 CORS 支持。LiteLLM 不提供凭据。",
+      "off": "关闭",
+      "specific": "指定域名",
+      "any": "任何 HTTPS 目标",
+      "managed": "由配置文件管理",
+      "links": "外部链接",
+      "images": "外部图片",
+      "linksDomains": "链接域名",
+      "imagesDomains": "图片域名",
+      "linksHelp": "读者确认目标地址后，链接将在新标签页中打开。",
+      "imagesHelp": "图片会自动加载。仅允许受信任的主机，因为它们可能会收到访问详情和制品中的数据。",
+      "hint": "每行输入一个域名。example.org 仅匹配该域名，*.example.org 仅匹配其子域名。",
+      "invalid": "最多输入 100 个域名，不含协议、路径或端口。使用 *.example.org 匹配子域名。",
+      "saved": "制品设置已保存",
+      "save": "保存更改"
+    },
     "viewer": {
+      "blocked": "此链接不在允许的 HTTPS 目标范围内。",
+      "confirmLink": "打开外部链接？",
+      "leaving": "在新标签页中打开链接前，请检查目标地址。",
+      "openLink": "打开链接",
       "loading": "正在加载制品…",
       "notice": "此页面由用户 {{owner}} 通过此网关发布，并非网关本身提供。切勿在此页面输入密码或 API 密钥。",
       "frameTitle": "制品：{{title}}",
@@ -3624,7 +3653,8 @@
         }
       },
       "maxSpend": "预算上限（USD）",
-      "addWindow": "+ 添加预算周期"
+      "addWindow": "+ 添加预算周期",
+      "incompleteError": "请为每个预算周期填写预算上限，或删除未填写完整的行。"
     },
     "endUserBudgetSelect": {
       "hint": "此密钥通过 `user` 或 x-litellm-end-user-id 创建的新客户（终端用户）都将使用该可复用预算。此设置覆盖代理全局的 max_end_user_budget_id；已有独立预算的客户保持不变。",
@@ -17222,7 +17252,7 @@
       "adminOnly": "提供商成本对账仅对代理管理员开放",
       "description": "按 UTC 日对比每个提供商的账单与 LiteLLM 记录的支出",
       "invalidFilters": "请选择不晚于结束日的开始日、介于 0 和 1 之间的下限，以及大于 1 的上限",
-      "loading": "正在读取提供商账单...",
+      "loading": "正在读取提供商账单，仍在等待 {{providers}}",
       "pendingNote_other": "提供商账单大约需要 {{count}} 天才能最终确定，因此卡片、差额和提供商合计仅涵盖截至 {{day}} 的日期",
       "pendingTitle_other": "{{first}} 至 {{last}} 尚未计入。"
     },
@@ -17240,6 +17270,7 @@
       "gapOver": "LiteLLM 记录高于账单",
       "gapUnder": "账单高于 LiteLLM 记录",
       "gapNone": "账单与 LiteLLM 记录一致",
+      "loading": "加载中",
       "notConnected": "未连接",
       "through": "截至 {{day}}"
     },
@@ -17778,6 +17809,10 @@
         "softBudget": "预算预警阈值：",
         "budgetReset": "预算重置：",
         "never": "永不",
+        "budgetWindow": {
+          "line": "预算周期（{{duration}}）：${{limit}}",
+          "lineWithSpent": "预算周期（{{duration}}）：${{limit}}，已产生费用 ${{spent}}"
+        },
         "perModelBudget": {
           "line": "单模型预算（{{model}}）：${{limit}} / {{period}}",
           "lineWithSpent": "单模型预算（{{model}}）：${{limit}} / {{period}}，已产生费用 ${{spent}}"
@@ -21796,6 +21831,16 @@
         "lastUpdated": "最近更新时间",
         "maxBudget": "预算上限",
         "budgetReset": "预算重置",
+        "budgetWindows": "预算周期",
+        "budgetWindow": {
+          "line": "${{limit}} / {{duration}}",
+          "lineWithSpent": "${{limit}} / {{duration}}，已产生费用 ${{spent}}"
+        },
+        "perModelBudgets": "单模型预算",
+        "perModelBudget": {
+          "line": "{{model}}：${{limit}} / {{period}}",
+          "lineWithSpent": "{{model}}：${{limit}} / {{period}}，已产生费用 ${{spent}}"
+        },
         "metadata": "元数据",
         "mcpPermissions": "MCP 权限",
         "notSet": "未设置",

@@ -36,6 +36,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import UI_THEME_ASSET_MAX_SIZE_BYTES
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_keys
 from litellm.proxy._types import *
+from litellm.proxy.artifacts.domains import DOMAIN_KEYS, domain_updates
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
@@ -61,6 +62,7 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
     TEAM_ADMIN_RAISE_MAX_BUDGET_PERMISSION,
 )
 from litellm.proxy.mcp_server.tool_search import MCP_TOOL_SEARCH_SETTINGS_KEY
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.spend_tracking.ptu_feature_flag import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
     is_ptu_cost_attribution_enabled,
@@ -1939,14 +1941,16 @@ UI_SETTINGS_CACHE_TTL: Final = 600  # 10 minutes
 async def ui_setting_from_primary(prisma_client: object, name: str) -> object:
     """One saved UI setting, read from the primary database on every call. For a setting that decides
     access, where a cached or replica copy must not outlive an admin's change."""
+    return (await ui_settings_from_primary(prisma_client)).get(name)
+
+
+@with_service_target(CONFIG_PARAMS_TARGET)
+async def ui_settings_from_primary(prisma_client: object) -> Mapping[str, JsonValue]:
     record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
         where={"id": "ui_settings"}
     )
-    if record is None:
-        return None
-    stored: Final = record.ui_settings
-    parsed: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored
-    return None if parsed is None else parsed.get(name)
+    stored: Final = record.ui_settings if record else None
+    return _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored or {}
 
 
 async def new_chat_ui_enabled() -> bool:
@@ -2249,7 +2253,9 @@ async def update_ui_settings(
             detail={"error": "Database not connected. Please connect a database."},
         )
 
-    if store_model_in_db is not True and settings_body.keys() != {"artifacts_enabled"}:
+    if store_model_in_db is not True and (
+        not settings_body or not settings_body.keys() <= DOMAIN_KEYS | {"artifacts_enabled"}
+    ):
         raise HTTPException(
             status_code=500,
             detail={"error": "Set `'STORE_MODEL_IN_DB='True'` in your env to enable this feature."},
@@ -2274,6 +2280,7 @@ async def update_ui_settings(
     effective_cls: Final = _get_effective_ui_settings_class()
     try:
         settings: Final = effective_cls.model_validate(settings_body)
+        domains: Final = domain_updates(settings_body)
     except ValidationError as e:
         raise HTTPException(status_code=422, detail=public_validation_errors(e.errors()))
 
@@ -2310,12 +2317,15 @@ async def update_ui_settings(
         changed_keys={k: v for k, v in incoming.items() if k in ("enable_moyai_ui", "artifacts_enabled")},
     )
 
-    if incoming.get("artifacts_enabled") is True:
+    if domains or incoming.get("artifacts_enabled") is True:
         from litellm.proxy.artifacts.service import load_artifact_settings
         from litellm.proxy.proxy_server import general_settings_view
 
-        if load_artifact_settings({**general_settings_view(), "artifacts_enabled": True}) is None:
+        configured: Final = load_artifact_settings({**general_settings_view(), "artifacts_enabled": True})
+        if configured is None:
             raise HTTPException(status_code=400, detail="Correct artifact_settings before enabling Artifacts.")
+        if any(f"artifact_{field}" in domains for field in configured.viewer_domains.model_fields_set):
+            raise HTTPException(status_code=409, detail="This artifact setting is managed by config.")
 
     async with prisma_client.tx() as transaction:
         await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, "ui_settings")
@@ -2325,7 +2335,7 @@ async def update_ui_settings(
         row: Final = await settings_table.find_unique(where={"id": "ui_settings"})
         stored: Final = row.ui_settings if row is not None else None
         existing: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else dict(stored or {})
-        ui_settings: Final = {**existing, **incoming}
+        ui_settings: Final = {**existing, **incoming, **domains}
         encoded: Final = json.dumps(ui_settings)
         await settings_table.upsert(
             where={"id": "ui_settings"},
@@ -2360,6 +2370,7 @@ async def update_ui_settings(
 
 @router.post(
     "/upload/logo",
+    openapi_extra=route_category(RouteCategory.FILE_UPLOAD),
     tags=["UI Theme Settings"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -2465,6 +2476,7 @@ def _ui_theme_asset_upload_response(outcome: StoredThemeAsset | ThemeAssetReject
 
 @router.post(
     "/upload/ui_theme_asset",
+    openapi_extra=route_category(RouteCategory.FILE_UPLOAD),
     tags=["UI Theme Settings"],
     dependencies=[Depends(user_api_key_auth)],
 )

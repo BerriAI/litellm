@@ -2210,6 +2210,7 @@
       "manage": "Manage all artifacts",
       "options": "Library options",
       "exploreHint": "Browse artifacts shared across your gateway.",
+      "shareFeedback": "Share feedback",
       "storageRecommendation": "This gateway stores artifact content in PostgreSQL. We recommend object storage.",
       "storageSetup": "Set up S3 or Azure Blob Storage",
       "openGallery": "Open gallery",
@@ -2303,7 +2304,35 @@
       "stale": "The document has changed since this passage was linked.",
       "author": "Published by {{owner}}"
     },
+    "settings": {
+      "title": "Artifact settings",
+      "description": "These settings apply across this gateway when signed-in readers open an artifact. Previews and public artifacts always block external access.",
+      "data": "External data",
+      "specificOrigins": "Specific HTTPS origins",
+      "dataOrigins": "Data origins",
+      "dataHint": "Enter one HTTPS origin per line (for example, https://data.example.org). This allows every path on that origin.",
+      "dataInvalid": "Enter up to 100 HTTPS origins without paths, wildcards, or credentials.",
+      "dataHelp": "HTML scripts can send and receive data automatically. Only allow trusted APIs. Reading responses requires CORS. LiteLLM supplies no credentials.",
+      "off": "Off",
+      "specific": "Specific domains",
+      "any": "Any HTTPS destination",
+      "managed": "Managed by config",
+      "links": "External links",
+      "images": "External images",
+      "linksDomains": "Link domains",
+      "imagesDomains": "Image domains",
+      "linksHelp": "Readers confirm the destination before a link opens in a new tab.",
+      "imagesHelp": "Images load automatically. Allow only trusted hosts because they can receive visit details and data from the artifact.",
+      "hint": "Enter one domain per line. Use example.org for that domain or *.example.org for subdomains only.",
+      "invalid": "Enter up to 100 domains without protocols, paths or ports. Use *.example.org for subdomains.",
+      "saved": "Artifact settings saved",
+      "save": "Save changes"
+    },
     "viewer": {
+      "blocked": "This link is outside the allowed HTTPS destinations.",
+      "confirmLink": "Open external link?",
+      "leaving": "Check the destination before opening it in a new tab.",
+      "openLink": "Open link",
       "loading": "Loading artifact…",
       "notice": "Published through this gateway by user {{owner}}, not by the gateway itself. Never enter a password or an API key on this page.",
       "frameTitle": "Artifact: {{title}}",
@@ -3902,7 +3931,8 @@
         }
       },
       "maxSpend": "Max Budget",
-      "addWindow": "+ Add Budget Window"
+      "addWindow": "+ Add Budget Window",
+      "incompleteError": "Enter a max budget for each budget window or remove incomplete rows."
     },
     "endUserBudgetSelect": {
       "hint": "Reusable budget applied to every new customer (end user) this key creates via `user` or x-litellm-end-user-id. Overrides the proxy-wide max_end_user_budget_id; customers that already have their own budget keep it.",
@@ -17603,7 +17633,7 @@
       "adminOnly": "Provider cost reconciliation is available to proxy admins only",
       "description": "Every provider's bill against what LiteLLM tracked, by UTC day",
       "invalidFilters": "Pick a start day on or before the end day, a lower bound between 0 and 1, and an upper bound above 1",
-      "loading": "Reading the provider bills...",
+      "loading": "Reading the provider bills, still waiting on {{providers}}",
       "pendingNote_one": "Provider bills take about {{count}} day to finalize, so the cards, the difference and the provider totals cover days through {{day}}",
       "pendingNote_other": "Provider bills take about {{count}} days to finalize, so the cards, the difference and the provider totals cover days through {{day}}",
       "pendingTitle_one": "{{first}} is not included yet.",
@@ -17623,6 +17653,7 @@
       "gapOver": "LiteLLM tracked more than was billed",
       "gapUnder": "Billed more than LiteLLM tracked",
       "gapNone": "Billed matches LiteLLM tracked",
+      "loading": "loading",
       "notConnected": "not connected",
       "through": "Through {{day}}"
     },
@@ -18161,6 +18192,10 @@
         "softBudget": "Soft Budget:",
         "budgetReset": "Budget Reset: ",
         "never": "Never",
+        "budgetWindow": {
+          "line": "Budget Window ({{duration}}): ${{limit}}",
+          "lineWithSpent": "Budget Window ({{duration}}): ${{limit}}, spent ${{spent}}"
+        },
         "perModelBudget": {
           "line": "Per-Model Budget ({{model}}): ${{limit}} per {{period}}",
           "lineWithSpent": "Per-Model Budget ({{model}}): ${{limit}} per {{period}}, spent ${{spent}}"
@@ -22188,6 +22223,16 @@
         "lastUpdated": "Last Updated",
         "maxBudget": "Max Budget",
         "budgetReset": "Budget Reset",
+        "budgetWindows": "Budget Windows",
+        "budgetWindow": {
+          "line": "${{limit}} per {{duration}}",
+          "lineWithSpent": "${{limit}} per {{duration}}, spent ${{spent}}"
+        },
+        "perModelBudgets": "Per-Model Budgets",
+        "perModelBudget": {
+          "line": "{{model}}: ${{limit}} per {{period}}",
+          "lineWithSpent": "{{model}}: ${{limit}} per {{period}}, spent ${{spent}}"
+        },
         "metadata": "Metadata",
         "mcpPermissions": "MCP Permissions",
         "notSet": "Not Set",

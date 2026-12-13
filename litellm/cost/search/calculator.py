@@ -253,7 +253,7 @@ def search_cost(request: CostRequest) -> float:
                     hidden_params, SupportsGetWithDefault, "get"
                 ).get("custom_llm_provider", provider or None)
             if candidate.model is None:
-                raise model_is_none_error(f"{completion_response}", request.litellm_logging_obj)
+                raise model_is_none_error(completion_response, request.litellm_logging_obj)
             model, provider = (
                 _inferred_model_and_provider(candidate.model) if provider is None else (candidate.model, provider)
             )
