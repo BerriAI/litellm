@@ -3,10 +3,9 @@ import base64
 import os
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Final
+from typing import Final, TypeAlias
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -14,12 +13,19 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
+from litellm.litellm_core_utils.env_utils import get_env_float
+from litellm.litellm_core_utils.single_flight import single_flight_lru_cache
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
 )
-from litellm.secret_managers.secret_manager_handler import get_secret_from_manager
+from litellm.secret_managers.secret_manager_handler import (
+    async_get_secret_from_manager,
+    get_secret_from_manager,
+    resolve_secret_manager_type,
+)
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 oidc_cache: Final = DualCache()
 
@@ -27,7 +33,7 @@ _PARSED_LITERAL: Final = TypeAdapter(object)
 _SECRET_MANAGER_CLIENT: Final = TypeAdapter(object)
 
 
-@lru_cache(maxsize=128)
+@single_flight_lru_cache
 def _cached_azure_oidc_token_provider(audience: str) -> Callable[[], str]:
     return get_azure_ad_token_provider(azure_scope=audience)
 
@@ -166,13 +172,159 @@ def get_secret_str(
     return value
 
 
+def _resolve_secret_manager_request(
+    secret_name: str,
+    *,
+    skip_unlisted_kms: bool = False,
+) -> tuple[object, str, KeyManagementSettings | None] | None:
+    key_management_system: Final = litellm._key_management_system
+    key_management_settings: Final = litellm._key_management_settings
+    client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
+    configured_manager: Final = (key_management_system or KeyManagementSystem.LOCAL).value
+    key_manager: Final = resolve_secret_manager_type(client, configured_manager)
+    if key_management_settings is not None and key_management_settings.hosted_keys is not None:
+        if secret_name not in key_management_settings.hosted_keys:
+            local_manager: Final = resolve_secret_manager_type(client, KeyManagementSystem.LOCAL.value)
+            return client, local_manager, key_management_settings
+    elif skip_unlisted_kms and key_manager in (
+        KeyManagementSystem.AWS_KMS.value,
+        KeyManagementSystem.GOOGLE_KMS.value,
+    ):
+        return None
+    return client, key_manager, key_management_settings
+
+
+def _read_secret_from_manager(
+    secret_name: str,
+    fallback_env: Mapping[str, str],
+    *,
+    skip_unlisted_kms: bool = False,
+) -> str | None:
+    try:
+        resolved: Final = _resolve_secret_manager_request(secret_name, skip_unlisted_kms=skip_unlisted_kms)
+        if resolved is None:
+            return fallback_env.get(secret_name)
+        client, key_manager, key_management_settings = resolved
+        if key_manager == KeyManagementSystem.LOCAL.value:
+            return fallback_env.get(secret_name)
+        return get_secret_from_manager(
+            client=client,
+            key_manager=key_manager,
+            secret_name=secret_name,
+            key_management_settings=key_management_settings,
+        )
+    except Exception as e:
+        verbose_logger.error(
+            "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
+            secret_name,
+            e,
+            traceback.format_exc(),
+        )
+        return fallback_env.get(secret_name)
+
+
+def get_secret_str_with_env_fallback(
+    secret_name: str,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve a string secret from the configured secret manager first, then ``env``.
+
+    A ``None`` or empty return from the secret manager (for example AWS Secrets Manager
+    returning ``None`` on a missing secret) or a manager lookup error falls back to ``env``
+    without mutating ``os.environ``.
+    """
+    env_key: Final = secret_name.removeprefix("os.environ/")
+    env_map: Final = os.environ if env is None else env
+    if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
+        secret: Final = _read_secret_from_manager(
+            secret_name=env_key,
+            fallback_env=env_map,
+            skip_unlisted_kms=True,
+        )
+        if isinstance(secret, str) and secret:
+            return secret
+    return env_map.get(env_key)
+
+
+async def _async_read_secret_from_manager(
+    secret_name: str,
+    fallback_env: Mapping[str, str],
+    *,
+    skip_unlisted_kms: bool = False,
+) -> str | None:
+    try:
+        resolved: Final = _resolve_secret_manager_request(secret_name, skip_unlisted_kms=skip_unlisted_kms)
+        if resolved is None:
+            return fallback_env.get(secret_name)
+        client, key_manager, key_management_settings = resolved
+        if key_manager == KeyManagementSystem.LOCAL.value:
+            return fallback_env.get(secret_name)
+        return await async_get_secret_from_manager(
+            client=client,
+            key_manager=key_manager,
+            secret_name=secret_name,
+            key_management_settings=key_management_settings,
+        )
+    except Exception as e:  # noqa: BLE001  # mirrors _read_secret_from_manager fallback on any manager failure
+        verbose_logger.error(
+            "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
+            secret_name,
+            e,
+            traceback.format_exc(),
+        )
+        return fallback_env.get(secret_name)
+
+
+async def async_get_secret_str_with_env_fallback(
+    secret_name: str,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Async counterpart to ``get_secret_str_with_env_fallback`` using async secret manager reads."""
+    env_key: Final = secret_name.removeprefix("os.environ/")
+    env_map: Final = os.environ if env is None else env
+    if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
+        secret: Final = await _async_read_secret_from_manager(
+            secret_name=env_key,
+            fallback_env=env_map,
+            skip_unlisted_kms=True,
+        )
+        if isinstance(secret, str) and secret:
+            return secret
+    return env_map.get(env_key)
+
+
 LOCAL_OIDC_SECRET_PREFIXES: Final = ("oidc/file/", "oidc/env/")
+GOOGLE_OIDC_SECRET_PREFIX: Final = "oidc/google/"
+API_KEY_OIDC_SECRET_PREFIXES: Final = (*LOCAL_OIDC_SECRET_PREFIXES, GOOGLE_OIDC_SECRET_PREFIX)
+_GOOGLE_METADATA_DEFAULT_HOST: Final = "metadata.google.internal"
+_GOOGLE_METADATA_DEFAULT_TIMEOUT_SECONDS: Final = 3.0
+_GOOGLE_TOKEN_UNAVAILABLE: Final = "the metadata server did not return an ID token"
+
+
+def _google_metadata_identity_url() -> str:
+    host: Final = os.getenv("GCE_METADATA_HOST") or _GOOGLE_METADATA_DEFAULT_HOST
+    return f"http://{host}/computeMetadata/v1/instance/service-accounts/default/identity"
+
+
+def _google_metadata_timeout() -> float:
+    seconds: Final = get_env_float("GCE_METADATA_TIMEOUT", _GOOGLE_METADATA_DEFAULT_TIMEOUT_SECONDS)
+    return seconds if seconds > 0 else _GOOGLE_METADATA_DEFAULT_TIMEOUT_SECONDS
+
+
+class GoogleMetadataStatusError(ValueError):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"Google OIDC provider failed with HTTP {status_code}")
+        self.status_code: Final = status_code
 
 
 @dataclass(frozen=True, slots=True)
 class UnresolvableSecretReference:
     kind: str
     reason: str
+    retryable: bool = False
+
+
+OidcResolver: TypeAlias = Callable[[str], "str | UnresolvableSecretReference"]
 
 
 _OIDC_PROVIDERS: Final = frozenset({"google", "circleci", "circleci_v2", "github", "azure", "file", "env", "env_path"})
@@ -198,11 +350,86 @@ def resolve_local_oidc_reference(value: str) -> str | UnresolvableSecretReferenc
     return secret
 
 
-def _logged_unresolvable(reference: str, kind: str, reason: str) -> UnresolvableSecretReference:
+def resolve_api_key_oidc_reference(value: str) -> str | UnresolvableSecretReference:
+    if not value.startswith(GOOGLE_OIDC_SECRET_PREFIX):
+        return resolve_local_oidc_reference(value)
+    try:
+        token: Final = _google_id_token(
+            value, value.removeprefix(GOOGLE_OIDC_SECRET_PREFIX), timeout=_google_metadata_timeout()
+        )
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        return _logged_unresolvable(
+            value,
+            "oidc/google",
+            _GOOGLE_TOKEN_UNAVAILABLE,
+            f"{type(exc).__name__}: {exc}",
+            retryable=_metadata_server_failed_to_answer(exc),
+        )
+    if not token:
+        return _logged_unresolvable(value, "oidc/google", "it resolved to an empty value")
+    return token
+
+
+def _metadata_server_failed_to_answer(exc: httpx.HTTPError | httpx.InvalidURL | ValueError) -> bool:
+    match exc:
+        case httpx.TransportError():
+            return True
+        case GoogleMetadataStatusError(status_code=status_code):
+            return status_code >= 500
+        case _:
+            return False
+
+
+def _google_id_token(reference: str, audience: str, timeout: float | None) -> str:
+    cached: Final = cached_oidc_token(reference)
+    if cached is not None:
+        return cached
+    oidc_client: Final = _get_oidc_http_handler()
+    try:
+        # https://cloud.google.com/compute/docs/instances/verifying-instance-identity#request_signature
+        response: Final = oidc_client.get(
+            _google_metadata_identity_url(),
+            params={"audience": audience},
+            headers={"Metadata-Flavor": "Google"},
+            timeout=timeout,
+        )
+    finally:
+        oidc_client.close()
+    if response.status_code != 200:
+        raise GoogleMetadataStatusError(response.status_code)
+    token: Final = response.text
+    ttl: Final = _oidc_token_cache_ttl(token, 3600 - 60)
+    if not token:
+        verbose_logger.warning("Google OIDC token for %s is empty; not caching it", _single_line(reference))
+    elif ttl > 0:
+        oidc_cache.set_cache(key=reference, value=token, ttl=ttl)
+    else:
+        verbose_logger.warning(
+            "Google OIDC token for %s is already expired or expires within %ss; not caching it",
+            _single_line(reference),
+            _OIDC_TOKEN_EXPIRY_MARGIN_SECONDS,
+        )
+    return token
+
+
+def cached_oidc_token(reference: str) -> str | None:
+    cached: Final = oidc_cache.get_cache(key=reference)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # DualCache.get_cache is untyped
+    return cached if isinstance(cached, str) and cached else None
+
+
+def _logged_unresolvable(
+    reference: str, kind: str, reason: str, detail: str | None = None, retryable: bool = False
+) -> UnresolvableSecretReference:
     verbose_logger.warning(
-        "Secret reference %s could not be resolved: %s", reference.replace("\r", "").replace("\n", ""), reason
+        "Secret reference %s could not be resolved: %s",
+        _single_line(reference),
+        reason if detail is None else f"{reason} ({_single_line(detail)})",
     )
-    return UnresolvableSecretReference(kind=kind, reason=reason)
+    return UnresolvableSecretReference(kind=kind, reason=reason, retryable=retryable)
+
+
+def _single_line(text: str) -> str:
+    return text.replace("\r", "").replace("\n", "")
 
 
 def _unresolvable_reason(kind: str, exc: OSError | ValueError) -> str:
@@ -258,9 +485,7 @@ def get_secret_bool(
 def get_secret(
     secret_name: str,
     default_value: str | bool | None = None,
-):
-    key_management_system: Final = litellm._key_management_system
-    key_management_settings: Final = litellm._key_management_settings
+) -> str | bool | None:
     secret = None
 
     if secret_name.startswith("os.environ/"):
@@ -273,31 +498,7 @@ def get_secret(
         oidc_aud = "/".join(secret_name_split.split("/")[1:])
         # TODO: Add caching for HTTP requests
         if oidc_provider == "google":
-            oidc_token = oidc_cache.get_cache(key=secret_name)
-            if oidc_token is not None:
-                return oidc_token
-
-            oidc_client = _get_oidc_http_handler()
-            # https://cloud.google.com/compute/docs/instances/verifying-instance-identity#request_signature
-            response = oidc_client.get(
-                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity",
-                params={"audience": oidc_aud},
-                headers={"Metadata-Flavor": "Google"},
-            )
-            if response.status_code == 200:
-                oidc_token = response.text
-                ttl: Final = _oidc_token_cache_ttl(oidc_token, 3600 - 60)
-                if ttl > 0:
-                    oidc_cache.set_cache(key=secret_name, value=oidc_token, ttl=ttl)
-                else:
-                    verbose_logger.warning(
-                        "Google OIDC token for %s is already expired or expires within %ss; not caching it",
-                        secret_name,
-                        _OIDC_TOKEN_EXPIRY_MARGIN_SECONDS,
-                    )
-                return oidc_token
-            else:
-                raise ValueError("Google OIDC provider failed")
+            return _google_id_token(secret_name, oidc_aud, timeout=None)
         elif oidc_provider == "circleci":
             # https://circleci.com/docs/openid-connect-tokens/
             env_secret = os.getenv("CIRCLE_OIDC_TOKEN")
@@ -383,34 +584,7 @@ def get_secret(
 
     try:
         if _should_read_secret_from_secret_manager() and litellm.secret_manager_client is not None:
-            try:
-                client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
-                key_manager = "local"
-                if key_management_system is not None:
-                    key_manager = key_management_system.value
-
-                if key_management_settings is not None:
-                    if (
-                        key_management_settings.hosted_keys is not None
-                        and secret_name not in key_management_settings.hosted_keys
-                    ):  # allow user to specify which keys to check in hosted key manager
-                        key_manager = "local"
-
-                # Delegate to the secret manager handler
-                secret = get_secret_from_manager(
-                    client=client,
-                    key_manager=key_manager,
-                    secret_name=secret_name,
-                    key_management_settings=key_management_settings,
-                )
-            except Exception as e:  # check if it's in os.environ
-                verbose_logger.error(
-                    "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
-                    secret_name,
-                    e,
-                    traceback.format_exc(),
-                )
-                secret = os.getenv(secret_name)
+            secret = _read_secret_from_manager(secret_name=secret_name, fallback_env=os.environ)
             try:
                 if isinstance(secret, str):
                     secret_value_as_bool = _PARSED_LITERAL.validate_python(ast.literal_eval(secret))

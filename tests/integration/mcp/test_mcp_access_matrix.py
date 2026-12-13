@@ -6,14 +6,23 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final, Literal
 
 import httpx
 import pytest
 import yaml
-from integration._support.client import JSON_OBJECT, Gateway, gateway_from_environment, object_value, string_value
+from integration._support.client import (
+    JSON_OBJECT,
+    Gateway,
+    eventually,
+    gateway_from_environment,
+    object_value,
+    string_value,
+)
 from integration._support.database import read_rows, scratch_database
 from integration._support.mcp import (
+    ARTIFACT_TOOL_NAMES,
     ENTRY_POINTS,
     EntryPoint,
     JsonRpc,
@@ -30,8 +39,8 @@ from integration._support.mcp import (
     tool_calls,
 )
 from integration._support.mcp_grants import SUBJECTS, Subject, create_toolset, grant
-from integration._support.process import owned_proxy
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from integration._support.process import owned_proxy, owned_proxy_process
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 CALLABLE: Final = {"add": {"a": 1, "b": 2}, "multiply": {"a": 2, "b": 3}}
 RESULTS: Final = {"add": "3", "multiply": "6"}
@@ -113,7 +122,8 @@ def test_subject_grant_lists_only_reachable_tools_and_denies_the_rest(
             if subject in ("toolset", "allowed_tools")
             else {_name(entry, granted_alias, tool) for tool in ("add", "multiply", "fail")}
         )
-        assert _without_foreign_open_servers(listed.tools, open_aliases) == expected, listed.tools
+        artifacts: Final = ARTIFACT_TOOL_NAMES if subject == "user" and entry in ("mcp", "root", "sse") else frozenset()
+        assert _without_foreign_open_servers(listed.tools, open_aliases) == expected | artifacts, listed.tools
         for tool, arguments in CALLABLE.items():
             name: Final = _name(entry, granted_alias, tool)
             if name not in listed.tools:
@@ -181,7 +191,6 @@ def test_same_tool_name_on_two_servers_routes_by_prefix(gateway: Gateway) -> Non
 
 _PROBE: Final = "catalog-probe"
 _ECHO: Final = "catalog-echo"
-_UNLISTED: Final = ""
 _GUARDRAIL_CODE: Final = (
     "def apply_guardrail(inputs, request_data, input_type):\n"
     f'    if "{_PROBE}" not in list(inputs.get("texts") or []):\n'
@@ -217,13 +226,26 @@ def _echoed_description(outcome: Outcome) -> str:
     return found.group(1)
 
 
+def _add_described_anew_per_fetch(described: str) -> ScriptedTool:
+    return ScriptedTool("add", lambda _: text_result("3"), description=lambda _: f"{described} {uuid.uuid4().hex}")
+
+
+def _fetched(described: str) -> re.Pattern[str]:
+    return re.compile(rf"{re.escape(described)} [0-9a-f]{{32}}")
+
+
+def _listed_description(listing: Outcome, described: str) -> str:
+    found: Final = _fetched(described).search(listing.raw)
+    assert found is not None, listing.raw
+    return found.group(0)
+
+
 @pytest.mark.parametrize("subject", SUBJECTS)
 def test_each_subjects_call_is_evaluated_only_against_the_catalog_its_own_listing_served(
     echo_rig: Gateway, subject: Subject
 ) -> None:
     described: Final = "Adds under grant " + uuid.uuid4().hex[:8]
-    tool: Final = ScriptedTool("add", lambda _: text_result("3"), description=described)
-    with scripted_peer(tool) as peer, echo_rig.scenario() as scenario:
+    with scripted_peer(_add_described_anew_per_fetch(described)) as peer, echo_rig.scenario() as scenario:
         group: Final = "grp" + uuid.uuid4().hex[:8]
         alias: Final = "cat" + uuid.uuid4().hex[:8]
         identity: Final = register_mcp(scenario, peer, alias, mcp_access_groups=[group])
@@ -235,8 +257,10 @@ def test_each_subjects_call_is_evaluated_only_against_the_catalog_its_own_listin
         cold: Final = _echoed_description(reach.call(f"{alias}-add", {"probe": _PROBE}))
         listed: Final = reach.list_tools()
         assert listed.ok and f"{alias}-add" in listed.tools, listed.raw
+        served: Final = _listed_description(listed, described)
         warm: Final = _echoed_description(reach.call(f"{alias}-add", {"probe": _PROBE}))
-        assert (cold, warm) == (_UNLISTED, described), (cold, warm)
+        assert _fetched(described).fullmatch(cold) and cold != served, (cold, served)
+        assert warm == served, (cold, served, warm)
         assert tool_calls(peer.drain()) == (), "a blocked probe reached the peer"
 
 
@@ -244,8 +268,7 @@ def test_end_users_of_one_key_share_its_catalog_slot_because_the_identity_exclud
     echo_rig: Gateway,
 ) -> None:
     described: Final = "Adds for end users " + uuid.uuid4().hex[:8]
-    tool: Final = ScriptedTool("add", lambda _: text_result("3"), description=described)
-    with scripted_peer(tool) as peer, echo_rig.scenario() as scenario:
+    with scripted_peer(_add_described_anew_per_fetch(described)) as peer, echo_rig.scenario() as scenario:
         alias: Final = "eu" + uuid.uuid4().hex[:8]
         identity: Final = register_mcp(scenario, peer, alias)
         granted: Final = grant(scenario, "end_user", (identity,), (identity,))
@@ -254,10 +277,12 @@ def test_end_users_of_one_key_share_its_catalog_slot_because_the_identity_exclud
             echo_rig, granted.key, "mcp", alias, {"x-litellm-end-user-id": "integration-" + uuid.uuid4().hex[:10]}
         )
         assert second.initialize().ok
-        assert _echoed_description(second.call(f"{alias}-add", {"probe": _PROBE})) == _UNLISTED
+        cold: Final = _echoed_description(second.call(f"{alias}-add", {"probe": _PROBE}))
         listed: Final = first.list_tools()
         assert listed.ok and f"{alias}-add" in listed.tools, listed.raw
-        assert _echoed_description(second.call(f"{alias}-add", {"probe": _PROBE})) == described, (
+        served: Final = _listed_description(listed, described)
+        assert _fetched(described).fullmatch(cold) and cold != served, (cold, served)
+        assert _echoed_description(second.call(f"{alias}-add", {"probe": _PROBE})) == served, (
             "the end-user header is intentionally not part of the catalog identity: one key, one slot"
         )
         assert tool_calls(peer.drain()) == (), "a blocked probe reached the peer"
@@ -532,10 +557,16 @@ class _ForwardedIpRig:
     internal_peer: McpPeer
     public_alias: str
     internal_alias: str
+    log: Path
 
 
 @contextmanager
-def _forwarded_ip_rig(gateway: Gateway, tmp_path: Path, settings: Mapping[str, JsonValue]) -> Iterator[_ForwardedIpRig]:
+def _forwarded_ip_rig(
+    gateway: Gateway,
+    tmp_path: Path,
+    settings: Mapping[str, JsonValue],
+    environment: Mapping[str, str] = MappingProxyType({}),
+) -> Iterator[_ForwardedIpRig]:
     config: Final = JSON_OBJECT.validate_python(
         yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
     )
@@ -550,14 +581,15 @@ def _forwarded_ip_rig(gateway: Gateway, tmp_path: Path, settings: Mapping[str, J
         peer_of("http") as public_peer,
         peer_of("http") as internal_peer,
         scratch_database() as database_url,
-        owned_proxy(
+        owned_proxy_process(
             gateway,
             tmp_path,
-            {"DATABASE_URL": database_url, "FORWARDED_ALLOW_IPS": "192.0.2.1"},
+            {"DATABASE_URL": database_url, "FORWARDED_ALLOW_IPS": "192.0.2.1", **environment},
             config=path,
             remove_environment=("DATABASE_URL_READ_REPLICA",),
-        ) as candidate,
+        ) as owned,
     ):
+        candidate: Final = owned.gateway
         suffix: Final = uuid.uuid4().hex[:8]
         public: Final = _created_server(
             candidate,
@@ -580,7 +612,7 @@ def _forwarded_ip_rig(gateway: Gateway, tmp_path: Path, settings: Mapping[str, J
             candidate.post("/key/generate", {"object_permission": {"mcp_servers": [public, internal]}})["key"]
         )
         yield _ForwardedIpRig(
-            candidate, public, internal, key, public_peer, internal_peer, "pub" + suffix, "int" + suffix
+            candidate, public, internal, key, public_peer, internal_peer, "pub" + suffix, "int" + suffix, owned.log
         )
 
 
@@ -900,3 +932,30 @@ def test_trusted_hop_count_takes_the_client_from_a_load_balancer_chain_and_ignor
             rig.internal_peer,
         )
         _assert_external_rpc_view(rig, rig.candidate.client, "203.0.113.7")
+
+
+class _LogRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    level: str
+
+
+XFF_DISABLED_ADVISORY: Final = "X-Forwarded-For header but use_x_forwarded_for is not enabled"
+
+
+def _advisory_records(log: Path) -> tuple[_LogRecord, ...]:
+    return tuple(
+        _LogRecord.model_validate_json(line)
+        for line in log.read_text().splitlines()
+        if line.startswith("{") and XFF_DISABLED_ADVISORY in line
+    )
+
+
+def test_forwarded_header_with_use_x_forwarded_for_off_serves_the_call_and_advises_once_at_warning(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with _forwarded_ip_rig(gateway, tmp_path, {"use_x_forwarded_for": False}, {"JSON_LOGS": "true"}) as rig:
+        for _ in range(2):
+            _assert_rpc_served(_rpc_server_call(rig.candidate.client, rig.key, "203.0.113.7", rig.public_alias))
+        records: Final = eventually(lambda: _advisory_records(rig.log), lambda found: len(found) > 0)
+    assert [record.level for record in records] == ["WARNING"], records

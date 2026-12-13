@@ -13,9 +13,10 @@ upstream-rejection logging paths run.
   substituted into the server's ``Authorization`` header.
 - F3: client ``x-mcp-<server>-authorization`` request header.
 
-Positive control: the peer's ``tools/call`` request must carry ``Authorization: Bearer
-<canary>``, or the test fails before sweeping. Sensitivity control: the marker sent as the tool
-argument must be reported where stored prompts belong. Then no sweep may find the canary.
+Positive control: each expected ``tools/call`` must carry ``Authorization: Bearer <canary>``.
+For F2, a 401 triggers one retry and the OAuth double mints the same canary on refresh.
+Sensitivity control: the marker sent as the tool argument must be reported where stored prompts
+belong. Then no sweep may find the canary.
 """
 
 from __future__ import annotations
@@ -314,16 +315,32 @@ def test_mcp_credential_reaches_only_its_peer(
         _wired(slot, rig, scenario, peer, credential) as wiring,
     ):
         response: Final = _send(rig, wiring, via, TOOL[outcome], f"slot {slot} {marker.value}")
-        answer: Final = _answer(response, via)
-        assert (marker.value in answer) if outcome == "success" else ("401" in answer), answer
-        assert _tool_call_authorizations(peer, peer_calls) == (f"Bearer {credential.value}",), (
-            f"Positive control: the MCP peer never received the {slot} canary on tools/call"
+        oauth_retry: Final = slot == "F2" and outcome == "upstream_401"
+        direct_reauth: Final = oauth_retry and via == "direct"
+        if direct_reauth:
+            assert response.status_code == 401, response.text
+            assert response.json() == {"detail": "Unauthorized"}, response.text
+            metadata_url: Final = rig.proxy.client.base_url.join(
+                f"/.well-known/oauth-protected-resource/{wiring.alias}/mcp"
+            )
+            assert response.headers.get("www-authenticate") == f'Bearer resource_metadata="{metadata_url}"'
+        else:
+            answer: Final = _answer(response, via)
+            if oauth_retry:
+                assert answer == f"echo Error executing tool: Upstream MCP server {wiring.alias!r} returned 401"
+            else:
+                assert (marker.value in answer) if outcome == "success" else ("401" in answer), answer
+        expected_authorizations: Final = (f"Bearer {credential.value}",) * (2 if oauth_retry else 1)
+        assert _tool_call_authorizations(peer, peer_calls) == expected_authorizations, (
+            f"Positive control: unexpected {slot} authorizations on tools/call"
         )
-        rows: Final = _spend_rows(
-            marker, started, frozenset({"call_mcp_tool", "acompletion"} if via == "chat" else {"call_mcp_tool"})
+        call_types: Final = frozenset(
+            () if direct_reauth else ("call_mcp_tool", "acompletion") if via == "chat" else ("call_mcp_tool",)
         )
-        tool_row: Final = next(str(row["request_id"]) for row in rows if row["call_type"] == "call_mcp_tool")
-        settle(rig, tool_row, marker)
+        rows: Final = _spend_rows(marker, started, call_types)
+        tool_row: Final = next((str(row["request_id"]) for row in rows if row["call_type"] == "call_mcp_tool"), None)
+        if tool_row is not None:
+            settle(rig, tool_row, marker)
 
         canaries: Final = (marker, credential)
         report: Final = sweep_all(
@@ -332,7 +349,7 @@ def test_mcp_credential_reaches_only_its_peer(
             responses=(response, *wiring.responses),
             sinks={name: sink.requests() for name, sink in rig.sinks.items()},
             ids={
-                "request_id": tool_row,
+                **({"request_id": tool_row} if tool_row is not None else {}),
                 "server_id": wiring.server_id,
                 # The OAuth discovery routes keyed by server name exist only for OAuth servers.
                 **({"mcp_server_name": wiring.alias} if slot == "F2" else {}),
@@ -346,16 +363,17 @@ def test_mcp_credential_reaches_only_its_peer(
             since=started,
         )
         record_route_sweep(report.routes, request.node.nodeid)
-        assert_marker_seen(report, {"S2": f"GET /spend/logs?request_id={tool_row} as admin -> 200"})
-        assert_marker_seen(
-            report,
-            {
-                "S1": "LiteLLM_SpendLogs.proxy_server_request",
-                "S2": f"GET /spend/logs/ui/{tool_row} as admin -> 200",
-                "S4": f"{GENERIC_SINK}[",
-                **({"S3": "response[0] POST"} if outcome == "success" else {}),
-            },
-        )
+        if tool_row is not None:
+            assert_marker_seen(report, {"S2": f"GET /spend/logs?request_id={tool_row} as admin -> 200"})
+            assert_marker_seen(
+                report,
+                {
+                    "S1": "LiteLLM_SpendLogs.proxy_server_request",
+                    "S2": f"GET /spend/logs/ui/{tool_row} as admin -> 200",
+                    "S4": f"{GENERIC_SINK}[",
+                    **({"S3": "response[0] POST"} if outcome == "success" else {}),
+                },
+            )
         other_rows: Final = tuple(str(row["request_id"]) for row in rows if str(row["request_id"]) != tool_row)
         assert_no_hits(
             (*report.credential_hits(), *_drawer_hits(rig, other_rows, (credential,), wiring.caller.callers(rig))),

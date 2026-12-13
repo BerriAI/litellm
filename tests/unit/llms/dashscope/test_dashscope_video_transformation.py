@@ -33,7 +33,14 @@ from litellm.types.videos.utils import (
     decode_video_id_with_provider,
     encode_video_id_with_provider,
 )
-from litellm.videos.main import avideo_content, avideo_generation, avideo_status, video_content
+from litellm.videos.main import (
+    avideo_content,
+    avideo_generation,
+    avideo_status,
+    video_content,
+    video_generation,
+    video_status,
+)
 
 PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -1074,17 +1081,52 @@ class TestDashScopeVideoContentDownload:
         assert sent == [f"{API_BASE}/api/v1/tasks/{TASK_ID}", OSS_URL]
 
 
+class TestDashScopeAsyncHeaderScope:
+    """A dedicated DashScope endpoint answers a task poll that carries X-DashScope-Async with
+    403 'current user api does not support asynchronous calls', and answers a video-synthesis
+    call that lacks it with 403 'does not support synchronous calls'."""
+
+    @staticmethod
+    def _dedicated_endpoint(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == OSS_URL:
+            return httpx.Response(200, content=VIDEO_BYTES)
+        sends_async_header: Final = "x-dashscope-async" in request.headers
+        if request.method == "POST":
+            if sends_async_header:
+                return httpx.Response(200, json={"output": {"task_id": TASK_ID, "task_status": "PENDING"}})
+            return httpx.Response(403, json={"code": "AccessDenied", "message": "does not support synchronous calls"})
+        if sends_async_header:
+            return httpx.Response(403, json={"code": "AccessDenied", "message": "does not support asynchronous calls"})
+        return httpx.Response(200, json=_succeeded_task_payload())
+
+    @pytest.mark.asyncio
+    async def test_async_create_poll_and_download_all_succeed_on_one_endpoint(self):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(self._dedicated_endpoint)) as http_client:
+            handler: Final = AsyncHTTPHandler()
+            await handler.close()
+            handler.client = http_client
+            created = await avideo_generation(
+                model="dashscope/wan3.0-video", prompt="p", api_key="test-key", api_base=API_BASE, client=handler
+            )
+            polled = await avideo_status(video_id=created.id, api_key="test-key", api_base=API_BASE, client=handler)
+            content = await avideo_content(video_id=created.id, api_key="test-key", api_base=API_BASE, client=handler)
+
+        assert (created.status, polled.status, content) == ("queued", "completed", VIDEO_BYTES)
+
+    def test_sync_create_poll_and_download_all_succeed_on_one_endpoint(self):
+        with httpx.Client(transport=httpx.MockTransport(self._dedicated_endpoint)) as http_client:
+            handler: Final = HTTPHandler()
+            handler.client = http_client
+            created = video_generation(
+                model="dashscope/wan3.0-video", prompt="p", api_key="test-key", api_base=API_BASE, client=handler
+            )
+            polled = video_status(video_id=created.id, api_key="test-key", api_base=API_BASE, client=handler)
+            content = video_content(video_id=created.id, api_key="test-key", api_base=API_BASE, client=handler)
+
+        assert (created.status, polled.status, content) == ("queued", "completed", VIDEO_BYTES)
+
+
 class TestDashScopeVideoEnvironment:
-    def test_async_header_is_always_sent(self):
-        """DashScope rejects video-synthesis calls without X-DashScope-Async,
-        with 'current user api does not support synchronous calls'."""
-        headers = DashScopeVideoConfig().validate_environment(
-            headers={}, model="wan3.0-video", api_key="sk-test", litellm_params=GenericLiteLLMParams()
-        )
-
-        assert headers["X-DashScope-Async"] == "enable"
-        assert headers["Authorization"] == "Bearer sk-test"
-
     def test_api_key_from_litellm_params(self):
         headers = DashScopeVideoConfig().validate_environment(
             headers={}, model="wan3.0-video", api_key=None, litellm_params=GenericLiteLLMParams(api_key="sk-params")
@@ -1118,6 +1160,20 @@ class TestDashScopeVideoEnvironment:
         )
 
         assert url == "https://ws-123.cn-beijing.maas.aliyuncs.com"
+
+    def test_every_protocol_base_normalizes_to_the_host(self):
+        workspace: Final = "https://ws-123.cn-beijing.maas.aliyuncs.com"
+
+        for api_base in (
+            f"{workspace}/compatible-mode/v1",
+            f"{workspace}/apps/anthropic",
+            f"{workspace}/api/v1",
+        ):
+            url: Final = DashScopeVideoConfig().get_complete_url(
+                model="wan3.0-video", api_base=api_base, litellm_params={}
+            )
+
+            assert url == workspace
 
     def test_default_host_is_beijing(self, monkeypatch):
         monkeypatch.delenv("DASHSCOPE_API_BASE_VIDEO", raising=False)
@@ -1249,7 +1305,7 @@ class TestDashScopeVideoPricing:
         ],
     )
     def test_delivered_tier_and_duration_bill_at_that_tier_rate(self, usage, expected_cost):
-        from litellm.llms.openai.cost_calculation import video_generation_cost
+        from litellm.cost.video.pricing import video_generation_cost
 
         model_info = {
             "output_cost_per_second": 0.3,
@@ -1420,3 +1476,17 @@ class TestDashScopeVideoEndToEndRequest:
     async def test_a_size_in_a_tier_the_model_lacks_never_reaches_dashscope(self):
         with pytest.raises(UnsupportedParamsError, match="480P"):
             await self._wire_request(model="dashscope/wan2.7-t2v", prompt="p", size="854x480")
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_existing_scalar_parameters_remain_accepted(drop_params: bool) -> None:
+    params: Final = {"seed": 7, "duration": 6, "aspect_ratio": "9:16", "generate_audio": False}
+    assert DashScopeVideoConfig().map_openai_params(params, "wan3.0-video", drop_params) == params
+
+
+@pytest.mark.parametrize("field", ["frame_images", "input_references"])
+def test_first_class_video_fields_are_rejected_or_dropped(field: str) -> None:
+    config: Final = DashScopeVideoConfig()
+    with pytest.raises(UnsupportedParamsError, match=field):
+        config.map_openai_params({field: 1}, "video-model", False)
+    assert config.map_openai_params({field: 1}, "video-model", True) == config.map_openai_params({}, "video-model", True)

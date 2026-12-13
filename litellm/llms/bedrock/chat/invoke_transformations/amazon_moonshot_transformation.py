@@ -52,6 +52,8 @@ class AmazonMoonshotConfig(AmazonInvokeConfig, MoonshotChatConfig):
     Note: The kimi-k2-thinking model DOES support tool calls, unlike kimi-thinking-preview.
     """
 
+    _named_tool_choice_conflicts_with_thinking: bool = False
+
     def __init__(self, **kwargs):
         AmazonInvokeConfig.__init__(self, **kwargs)
         MoonshotChatConfig.__init__(self, **kwargs)
@@ -110,11 +112,11 @@ class AmazonMoonshotConfig(AmazonInvokeConfig, MoonshotChatConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: dict[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Map OpenAI parameters to Moonshot AI parameters for Bedrock.
 
@@ -135,10 +137,10 @@ class AmazonMoonshotConfig(AmazonInvokeConfig, MoonshotChatConfig):
         self,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
+        headers: dict[str, object],
+    ) -> dict[str, object]:
         """
         Transform the request for Bedrock Moonshot AI models.
 
@@ -193,10 +195,10 @@ class AmazonMoonshotConfig(AmazonInvokeConfig, MoonshotChatConfig):
         raw_response: httpx.Response,
         model_response: "ModelResponse",
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: dict[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -244,6 +246,8 @@ class AmazonMoonshotConfig(AmazonInvokeConfig, MoonshotChatConfig):
 
         return model_response
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BedrockError:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BedrockError:
         """Return the appropriate error class for Bedrock."""
         return BedrockError(status_code=status_code, message=error_message, headers=headers)

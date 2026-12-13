@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import chain, groupby
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import TypeAdapter
@@ -33,8 +33,10 @@ from litellm.constants import (
     PTU_ROLLUP_MAX_BACKFILL_DAYS,
     PTU_SENTINEL_API_KEY,
 )
+from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.ptu_pricing import ptu_terms
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import POD_LOCK_TARGET
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.spend_tracking.ptu_feature_flag import is_ptu_cost_attribution_enabled
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -46,6 +48,7 @@ if TYPE_CHECKING:
 
     from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
     from litellm.proxy.utils import PrismaClient
+    from litellm.router import Router
 
 
 class _DailyTeamSpendRepository(PrismaTableRepository["prisma_models.LiteLLM_DailyTeamSpend"]):
@@ -63,19 +66,32 @@ def _proxy_model_table(prisma_client: "PrismaClient") -> "TableActions[prisma_mo
 
 
 class _SentinelBatchTable(Protocol):
+    def create(self, *, data: Mapping[str, object]) -> None: ...
+
     def upsert(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
 
     def delete_many(self, *, where: Mapping[str, object]) -> None: ...
 
 
 class _SentinelBatch(Protocol):
-    litellm_dailyteamspend: _SentinelBatchTable
+    @property
+    def litellm_dailyteamspend(self) -> _SentinelBatchTable: ...
 
 
 class _SentinelBatchManager(Protocol):
     async def __aenter__(self) -> _SentinelBatch: ...
 
-    async def __aexit__(self, exc_type: object, exc_value: object, traceback: object) -> bool | None: ...
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+        /,
+    ) -> bool | None: ...
+
+
+class _SupportsGet(Protocol):
+    def get(self, key: str, /) -> object: ...
 
 
 def _sentinel_batch(prisma_client: "PrismaClient") -> _SentinelBatchManager:
@@ -170,7 +186,7 @@ class _PTUDeployment:
     model_info: Mapping[str, object]
 
 
-def _router_deployment(deployment: Mapping[str, object]) -> _PTUDeployment | None:
+def _router_deployment(deployment: _SupportsGet) -> _PTUDeployment | None:
     """A router ``model_list`` entry in the shape the parser reads, else None.
 
     An id is required rather than defaulted because it keys the sentinel row: every
@@ -303,9 +319,25 @@ def _deployment_day_rows_filter(deployment_day: _DeploymentDay) -> "Mapping[str,
     }
 
 
+def _sentinel_row(charge: _PTUCharge, date_str: str) -> "Mapping[str, object]":
+    return {
+        "team_id": charge.team_id,
+        "date": date_str,
+        "api_key": PTU_SENTINEL_API_KEY,
+        "model": charge.model_id,
+        "model_group": charge.model_name,
+        "custom_llm_provider": "",
+        "mcp_namespaced_tool_name": "",
+        "endpoint": "",
+        "ptu_flat_cost": charge.flat_cost,
+    }
+
+
 def _queue_deployment_day(table: _SentinelBatchTable, deployment_day: _DeploymentDay) -> None:
     """Queue the replacement of one deployment day's sentinel-api_key rows on LiteLLM_DailyTeamSpend:
-    the day's rows go, then one row per charged team is upserted.
+    the day's rows go, then one row per charged team is upserted. While an older release's
+    wider unique key is in place the seven column upsert has no matching constraint, so the
+    rows are created instead, which the delete just before makes equivalent.
 
     Both land in the day's one transaction, so rerunning a priced day after its shares moved
     bills it to the new holders alone, whether or not the run may prune. The delete is scoped
@@ -318,38 +350,32 @@ def _queue_deployment_day(table: _SentinelBatchTable, deployment_day: _Deploymen
     """
     now: Final = datetime.now(timezone.utc)
     table.delete_many(where=_deployment_day_rows_filter(deployment_day))
+    wide_key: Final = bool(destructive_migration_runner.defaulted_key_columns("LiteLLM_DailyTeamSpend"))
     for charge in deployment_day.charges:
-        table.upsert(
-            where={
-                "team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint": {
-                    "team_id": charge.team_id,
-                    "date": deployment_day.date_str,
-                    "api_key": PTU_SENTINEL_API_KEY,
-                    "model": charge.model_id,
-                    "custom_llm_provider": "",
-                    "mcp_namespaced_tool_name": "",
-                    "endpoint": "",
-                }
-            },
-            data={
-                "create": {
-                    "team_id": charge.team_id,
-                    "date": deployment_day.date_str,
-                    "api_key": PTU_SENTINEL_API_KEY,
-                    "model": charge.model_id,
-                    "model_group": charge.model_name,
-                    "custom_llm_provider": "",
-                    "mcp_namespaced_tool_name": "",
-                    "endpoint": "",
-                    "ptu_flat_cost": charge.flat_cost,
+        if wide_key:
+            table.create(data=_sentinel_row(charge, deployment_day.date_str))
+        else:
+            table.upsert(
+                where={
+                    "team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint": {
+                        "team_id": charge.team_id,
+                        "date": deployment_day.date_str,
+                        "api_key": PTU_SENTINEL_API_KEY,
+                        "model": charge.model_id,
+                        "custom_llm_provider": "",
+                        "mcp_namespaced_tool_name": "",
+                        "endpoint": "",
+                    }
                 },
-                "update": {
-                    "model_group": charge.model_name,
-                    "ptu_flat_cost": charge.flat_cost,
-                    "updated_at": now,
+                data={
+                    "create": _sentinel_row(charge, deployment_day.date_str),
+                    "update": {
+                        "model_group": charge.model_name,
+                        "ptu_flat_cost": charge.flat_cost,
+                        "updated_at": now,
+                    },
                 },
-            },
-        )
+            )
 
 
 async def _write_deployment_day_with_retry(prisma_client: "PrismaClient", deployment_day: _DeploymentDay) -> bool:
@@ -367,6 +393,7 @@ async def _write_deployment_day_with_retry(prisma_client: "PrismaClient", deploy
                 _queue_deployment_day(batch.litellm_dailyteamspend, deployment_day)
             return True
         except Exception as exc:  # noqa: BLE001  # one bad deployment day must not stop the batch
+            await destructive_migration_runner.refresh_after_key_mismatch(exc, prisma_client)
             if attempt < _UPSERT_ATTEMPTS:
                 verbose_proxy_logger.warning(
                     "PTU rollup: write attempt %d/%d failed for model=%s teams=%s day=%s: %s",
@@ -412,7 +439,7 @@ class _LoadedDeployments:
     scanned_ids: frozenset[str]
 
 
-def _config_deployments(router: object | None, *, owned_by_db: frozenset[str]) -> tuple[_PTUDeployment, ...]:
+def _config_deployments(router: "Router | None", *, owned_by_db: frozenset[str]) -> tuple[_PTUDeployment, ...]:
     """Deployments the router holds that no ``LiteLLM_ProxyModelTable`` row owns.
 
     ``db_model`` is forced True on every deployment loaded from that table and defaults to
@@ -420,8 +447,8 @@ def _config_deployments(router: object | None, *, owned_by_db: frozenset[str]) -
     credential clone carries ``original_model_id`` and reuses its source's PTU config under
     a fresh id, so pricing it would bill one reservation once per distinct client key.
     """
-    entries: Final = tuple(getattr(router, "model_list", None) or ())
-    records: Final = tuple(_router_deployment(entry) for entry in entries)
+    entries: Final[tuple[object, ...]] = tuple((router.registry().all() if router is not None else None) or ())
+    records: Final = tuple(_router_deployment(require_attributes(entry, _SupportsGet, "get")) for entry in entries)
     return tuple(
         record
         for record in records
@@ -432,7 +459,7 @@ def _config_deployments(router: object | None, *, owned_by_db: frozenset[str]) -
     )
 
 
-async def _load_ptu_models(prisma_client: "PrismaClient", *, router: object | None) -> _LoadedDeployments:
+async def _load_ptu_models(prisma_client: "PrismaClient", *, router: "Router | None") -> _LoadedDeployments:
     """Every deployment carrying valid manual PTU config, and every id the scan saw.
 
     Reserved capacity is billed by the provider whichever file declared it, so a
@@ -456,7 +483,7 @@ async def run_ptu_flat_cost_rollup(
     prisma_client: "PrismaClient",
     target_date: date | None = None,
     may_prune: bool = True,
-    router: object | None = None,
+    router: "Router | None" = None,
 ) -> RollupResult:
     """Rollup one UTC day of flat PTU cost across all PTU-configured model deployments.
 
@@ -613,7 +640,7 @@ async def _existing_sentinel_keys(
 async def run_ptu_flat_cost_backfill(
     prisma_client: "PrismaClient",
     today: date | None = None,
-    router: object | None = None,
+    router: "Router | None" = None,
 ) -> BackfillResult:
     """Price the elapsed days of every PTU window that carry no sentinel row yet.
 
@@ -670,7 +697,7 @@ async def run_scheduled_ptu_rollup(
     pod_lock_manager: "PodLockManager | None" = None,
     target_date: date | None = None,
     alert: Callable[[str], Awaitable[None]] | None = None,
-    router: object | None = None,
+    router: "Router | None" = None,
     *,
     clock: Callable[[], datetime] = get_utc_datetime,
 ) -> RollupResult | None:
@@ -749,7 +776,7 @@ async def _run_and_alert(
     today: date,
     alert: "Callable[[str], Awaitable[None]] | None",
     may_prune: bool = True,
-    router: object | None = None,
+    router: "Router | None" = None,
 ) -> RollupResult:
     """Reconcile the day, catch up any days left unpriced, and alert on charges that did not land.
 
@@ -791,7 +818,7 @@ async def _backfill_and_alert(
     *,
     today: date,
     alert: "Callable[[str], Awaitable[None]] | None",
-    router: object | None = None,
+    router: "Router | None" = None,
 ) -> None:
     """Catch up unpriced PTU days, alerting on charges that did not land.
 

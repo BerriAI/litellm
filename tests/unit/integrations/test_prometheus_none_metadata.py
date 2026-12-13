@@ -7,6 +7,7 @@ in set_llm_deployment_success_metrics.
 """
 
 from datetime import datetime
+from typing import Final
 
 import pytest
 from prometheus_client import REGISTRY
@@ -14,6 +15,7 @@ from prometheus_client import REGISTRY
 
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.types.integrations.prometheus import UserAPIKeyLabelValues
+from litellm.types.interactions.generated import InteractionsAPIResponse
 
 
 @pytest.fixture(scope="function")
@@ -34,9 +36,7 @@ class TestNoneMetadataHandling:
         _metadata.get("model_info") -> AttributeError
     """
 
-    def test_set_llm_deployment_success_metrics_with_none_metadata(
-        self, prometheus_logger
-    ):
+    def test_set_llm_deployment_success_metrics_with_none_metadata(self, prometheus_logger):
         """
         set_llm_deployment_success_metrics should not raise when
         litellm_params.metadata is None.
@@ -81,9 +81,7 @@ class TestNoneMetadataHandling:
             output_tokens=10.0,
         )
 
-    def test_set_llm_deployment_success_metrics_with_missing_litellm_params(
-        self, prometheus_logger
-    ):
+    def test_set_llm_deployment_success_metrics_with_missing_litellm_params(self, prometheus_logger):
         """
         set_llm_deployment_success_metrics should not raise when
         litellm_params is missing entirely.
@@ -124,9 +122,7 @@ class TestNoneMetadataHandling:
             output_tokens=10.0,
         )
 
-    def test_set_llm_deployment_success_metrics_with_litellm_metadata_key(
-        self, prometheus_logger
-    ):
+    def test_set_llm_deployment_success_metrics_with_litellm_metadata_key(self, prometheus_logger):
         """
         set_llm_deployment_success_metrics should pick up litellm_metadata
         when metadata is None, using get_litellm_metadata_from_kwargs.
@@ -170,4 +166,83 @@ class TestNoneMetadataHandling:
             end_time=datetime.now(),
             enum_values=enum_values,
             output_tokens=10.0,
+        )
+
+
+def _requests_recorded() -> float:
+    family: Final = next((f for f in REGISTRY.collect() if f.name == "litellm_requests_metric"), None)
+    return sum(s.value for s in family.samples if s.name.endswith("_total")) if family is not None else 0.0
+
+
+@pytest.mark.parametrize(
+    "call_type", ["aget_interaction", "adelete_interaction", "avideo_content", "adelete_responses"]
+)
+async def test_a_success_event_without_a_logging_payload_is_skipped(
+    prometheus_logger: PrometheusLogger, call_type: str
+):
+    before: Final = _requests_recorded()
+
+    await prometheus_logger.async_log_success_event(
+        kwargs={
+            "model": "gemini-3-flash",
+            "call_type": call_type,
+            "litellm_params": {},
+            "standard_logging_object": None,
+        },
+        response_obj=None,
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+
+    assert _requests_recorded() == before
+
+
+@pytest.mark.parametrize("status", ["in_progress", "queued", "failed", "cancelled", "incomplete", "budget_exceeded"])
+async def test_an_interaction_create_that_produced_no_output_is_skipped_without_usage(
+    prometheus_logger: PrometheusLogger, status: str
+):
+    before: Final = _requests_recorded()
+
+    await prometheus_logger.async_log_success_event(
+        kwargs={
+            "model": "gemini-3-flash",
+            "call_type": "acreate_interaction",
+            "litellm_params": {},
+            "standard_logging_object": None,
+        },
+        response_obj=InteractionsAPIResponse(id="interaction-1", status=status),
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+
+    assert _requests_recorded() == before
+
+
+@pytest.mark.parametrize(
+    ("call_type", "response_obj"),
+    [
+        ("acompletion", None),
+        ("acreate_interaction", InteractionsAPIResponse(id="interaction-1", status="completed")),
+        ("acreate_interaction", InteractionsAPIResponse(id="interaction-1", status="requires_action")),
+        ("acreate_interaction", InteractionsAPIResponse(id="interaction-1", status="requires_continuation")),
+        (
+            "acreate_interaction",
+            InteractionsAPIResponse(id="interaction-1", status="completed", usage={"total_tokens": 12}),
+        ),
+    ],
+)
+async def test_a_billable_success_event_without_a_logging_payload_still_fails(
+    prometheus_logger: PrometheusLogger, call_type: str, response_obj: object
+):
+    with pytest.raises(ValueError, match="standard_logging_object is required"):
+        await prometheus_logger.async_log_success_event(
+            kwargs={
+                "model": "gemini-3-flash",
+                "call_type": call_type,
+                "litellm_params": {},
+                "standard_logging_object": None,
+            },
+            response_obj=response_obj,
+            start_time=datetime.now(),
+            end_time=datetime.now(),
         )

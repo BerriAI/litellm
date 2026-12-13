@@ -13,6 +13,8 @@ SCIM_HEADERS: Final = {"Content-Type": "application/scim+json"}
 SCIM_CORE_USER_SCHEMA: Final = "urn:ietf:params:scim:schemas:core:2.0:User"
 SCIM_ENTERPRISE_USER_SCHEMA: Final = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
 SCIM_LIST_RESPONSE_SCHEMA: Final = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
+SCIM_ERROR_SCHEMA: Final = "urn:ietf:params:scim:api:messages:2.0:Error"
+SCIM_PATCH_OP_SCHEMA: Final = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
 
 
 class ScimResponseModel(BaseModel):
@@ -268,7 +270,10 @@ def test_okta_create_provisions_the_user_into_its_group_and_rejects_a_duplicate(
         duplicate: Final = _scim_request(gateway, "POST", "/scim/v2/Users", requested)
         assert duplicate.status_code == 409, duplicate.text
         assert object_value(duplicate.json()) == {
-            "detail": {"error": f"User already exists with username: {user_name}"}
+            "schemas": [SCIM_ERROR_SCHEMA],
+            "status": "409",
+            "detail": f"User already exists with username: {user_name}",
+            "scimType": "uniqueness",
         }, duplicate.text
         assert read_rows(
             'SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s',
@@ -463,6 +468,129 @@ def test_profile_put_without_groups_keeps_memberships_and_a_new_groups_list_move
         _assert_serving(gateway, model_b, key_b)
 
 
+def test_a_group_with_no_team_does_not_hold_back_a_deactivation(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        team: Final = scenario.team(models=[model])
+        team_info: Final = object_value(gateway.get("/team/info", {"team_id": team})["team_info"])
+        expected_group: Final = ScimGroupRef(value=team, display=string_value(team_info["team_alias"]), type="direct")
+        no_such_team: Final = f"no-such-team-{uuid.uuid4().hex}"
+        user_name: Final = f"scim-leaver-{uuid.uuid4().hex}@example.com"
+        profile: Final[dict[str, JsonValue]] = {
+            "schemas": [SCIM_CORE_USER_SCHEMA],
+            "userName": user_name,
+            "name": {"givenName": "Group", "familyName": "Leaver"},
+            "emails": [{"value": user_name, "primary": True, "type": "work"}],
+            "active": True,
+        }
+        created: Final = _scim_request(gateway, "POST", "/scim/v2/Users", profile)
+        scenario.cleanups.callback(_delete_user_if_present, gateway, user_name)
+        assert created.status_code == 201, created.text
+        key: Final = _key_with_cleanup(scenario, user_id=user_name, models=[model])
+        _assert_serving(gateway, model, key)
+
+        deactivated: Final = _scim_request(
+            gateway,
+            "PATCH",
+            f"/scim/v2/Users/{user_name}",
+            {
+                "schemas": [SCIM_PATCH_OP_SCHEMA],
+                "Operations": [
+                    {"op": "replace", "path": "active", "value": False},
+                    {"op": "replace", "path": "groups", "value": [{"value": no_such_team}]},
+                    {"op": "add", "path": "groups", "value": [{"value": team}]},
+                ],
+            },
+        )
+
+        assert deactivated.status_code == 200, deactivated.text
+        readback: Final = _scim_request(gateway, "GET", f"/scim/v2/Users/{user_name}")
+        assert readback.status_code == 200, readback.text
+        readback_user: Final = ScimUserResponse.model_validate(readback.json())
+        assert readback_user.active is False, readback.text
+        assert readback_user.groups == [expected_group], readback.text
+        assert _has_team_member(gateway, team, user_name), _team_members(gateway, team)
+        assert read_rows('SELECT teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_name,)) == [
+            {"teams": [team]}
+        ], readback.text
+        blocked: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": "SCIM deactivated user"}]},
+            key=key,
+        )
+        assert blocked.status_code == 401, blocked.text
+
+        reactivated: Final = _scim_request(
+            gateway,
+            "PUT",
+            f"/scim/v2/Users/{user_name}",
+            {**profile, "groups": [{"value": team}, {"value": no_such_team}]},
+        )
+        assert reactivated.status_code == 200, reactivated.text
+        reactivated_user: Final = ScimUserResponse.model_validate(reactivated.json())
+        assert reactivated_user.active is True, reactivated.text
+        assert reactivated_user.groups == [expected_group], reactivated.text
+        _assert_serving(gateway, model, key)
+
+        deactivated_by_put: Final = _scim_request(
+            gateway,
+            "PUT",
+            f"/scim/v2/Users/{user_name}",
+            {**profile, "active": False, "groups": [{"value": no_such_team}]},
+        )
+        assert deactivated_by_put.status_code == 200, deactivated_by_put.text
+        deactivated_user: Final = ScimUserResponse.model_validate(deactivated_by_put.json())
+        assert deactivated_user.active is False, deactivated_by_put.text
+        assert deactivated_user.groups == [], deactivated_by_put.text
+        assert not _has_team_member(gateway, team, user_name), _team_members(gateway, team)
+
+
+def test_patch_remove_on_groups_with_no_value_removes_the_user_from_every_team(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        teams: Final = (scenario.team(models=[model]), scenario.team(models=[model]))
+        user_name: Final = f"scim-remove-groups-{uuid.uuid4().hex}@example.com"
+        created: Final = _scim_request(
+            gateway,
+            "POST",
+            "/scim/v2/Users",
+            {
+                "schemas": [SCIM_CORE_USER_SCHEMA],
+                "userName": user_name,
+                "emails": [{"value": user_name, "primary": True}],
+                "groups": [{"value": team} for team in teams],
+            },
+        )
+        scenario.cleanups.callback(_delete_user_if_present, gateway, user_name)
+        assert created.status_code == 201, created.text
+        key: Final = _key_with_cleanup(scenario, user_id=user_name, team_id=teams[0], models=[model])
+        _assert_serving(gateway, model, key)
+
+        removed: Final = _scim_request(
+            gateway,
+            "PATCH",
+            f"/scim/v2/Users/{user_name}",
+            {
+                "schemas": [SCIM_PATCH_OP_SCHEMA],
+                "Operations": [{"op": "remove", "path": "groups"}],
+            },
+        )
+
+        assert removed.status_code == 200, removed.text
+        assert not ScimUserResponse.model_validate(removed.json()).groups, removed.text
+        readback: Final = _scim_request(gateway, "GET", f"/scim/v2/Users/{user_name}")
+        assert not ScimUserResponse.model_validate(readback.json()).groups, readback.text
+        assert not any(_has_team_member(gateway, team, user_name) for team in teams)
+        refused: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": "SCIM removed every group"}]},
+            key=key,
+        )
+        assert refused.status_code == 401, refused.text
+
+
 def test_scim_create_persists_external_id_as_the_sso_user_id(gateway: Gateway) -> None:
     pytest.skip(
         "BUG: POST /scim/v2/Users drops externalId, so the 201 resource and GET readback return externalId null and "
@@ -557,7 +685,7 @@ def test_okta_username_filter_finds_users_by_email_and_by_id(gateway: Gateway) -
             1,
             1,
             1,
-            [(existing, email_a)],
+            [(existing, existing)],
         ), existing_id_text
 
         scim_results, scim_text = lookup(email_b)
@@ -589,3 +717,33 @@ def test_okta_username_filter_finds_users_by_email_and_by_id(gateway: Gateway) -
             0,
             [],
         ), absent_text
+
+
+@pytest.mark.parametrize(
+    "filter_value",
+    ('emails[type eq "work"].value eq "user@example.com"', 'externalId eq "example"', "userName eq Jane Doe"),
+)
+def test_user_list_rejects_an_invalid_filter(gateway: Gateway, filter_value: str) -> None:
+    response: Final = gateway.request("GET", "/scim/v2/Users", params={"filter": filter_value})
+
+    assert response.status_code == 400, response.text
+    assert response.headers["content-type"] == "application/scim+json", response.headers
+    body: Final = object_value(response.json())
+    assert body["schemas"] == [SCIM_ERROR_SCHEMA], body
+    assert body["status"] == "400", body
+    assert body["scimType"] == "invalidFilter", body
+
+
+@pytest.mark.parametrize("filter_value", ("", " \t "))
+def test_user_list_treats_blank_filters_as_no_filter(gateway: Gateway, filter_value: str) -> None:
+    with gateway.scenario() as scenario:
+        existing: Final = scenario.user(user_role="internal_user")
+        unfiltered: Final = gateway.request("GET", "/scim/v2/Users", params={"count": "100"})
+        response: Final = gateway.request("GET", "/scim/v2/Users", params={"count": "100", "filter": filter_value})
+
+        assert unfiltered.status_code == 200, unfiltered.text
+        assert response.status_code == 200, response.text
+        assert response.headers.get_list("content-type") == unfiltered.headers.get_list("content-type"), response.headers
+        expected: Final = ScimListResponse.model_validate(unfiltered.json())
+        assert existing in {resource.id for resource in expected.Resources}, unfiltered.text
+        assert ScimListResponse.model_validate(response.json()) == expected, response.text

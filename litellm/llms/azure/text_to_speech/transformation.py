@@ -34,6 +34,8 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
     Reference: https://learn.microsoft.com/en-us/azure/ai-services/speech-service/rest-text-to-speech
     """
 
+    supports_streaming = True
+
     # Azure endpoint domains
     DEFAULT_VOICE = "en-US-AriaNeural"
     COGNITIVE_SERVICES_DOMAIN = "api.cognitive.microsoft.com"
@@ -65,7 +67,7 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
         model: str,
         input: str,
         voice: str | dict | None,
-        optional_params: dict,
+        optional_params: dict[str, object],
         litellm_params_dict: dict,
         logging_obj: "LiteLLMLoggingObj",
         timeout: float | httpx.Timeout,
@@ -74,6 +76,7 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
         aspeech: bool,
         api_base: str | None,
         api_key: str | None,
+        stream: bool = False,
         **kwargs: object,
     ) -> Union[
         "HttpxBinaryResponseContent",
@@ -92,15 +95,32 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
             api_base or litellm_params_dict.get("api_base") or litellm.api_base or get_secret_str("AZURE_API_BASE")
         )
 
-        # Resolve api_key from multiple sources (Azure-specific)
-        api_key = (
-            api_key
-            or litellm_params_dict.get("api_key")
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret_str("AZURE_OPENAI_API_KEY")
-            or get_secret_str("AZURE_API_KEY")
+        from litellm.litellm_core_utils.call_kwargs import optional_str
+        from litellm.llms.azure.common_utils import (
+            get_azure_ad_token,
+            has_explicit_azure_entra_credentials,
+            resolve_azure_api_key,
         )
+        from litellm.types.router import GenericLiteLLMParams
+
+        # Resolve api_key from multiple sources (Azure-specific)
+        api_key = resolve_azure_api_key(
+            api_key or optional_str(litellm_params_dict.get("api_key")),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # litellm_params_dict is untyped dict
+            litellm_params_dict,  # pyright: ignore[reportUnknownArgumentType]  # litellm_params_dict is untyped dict
+        )
+
+        effective_extra_headers = extra_headers
+        if api_key is None and has_explicit_azure_entra_credentials(litellm_params_dict):  # pyright: ignore[reportUnknownArgumentType]  # litellm_params_dict is untyped dict
+            has_caller_auth: Final = any(
+                key.lower() in ("authorization", "ocp-apim-subscription-key") for key in (extra_headers or {})
+            )
+            if not has_caller_auth:
+                entra_token: Final = get_azure_ad_token(GenericLiteLLMParams(**litellm_params_dict))  # pyright: ignore[reportUnknownArgumentType]  # litellm_params_dict is untyped dict
+                if entra_token:
+                    effective_extra_headers = {
+                        **(extra_headers or {}),
+                        "Authorization": f"Bearer {entra_token}",
+                    }
 
         # Convert voice to string if it's a dict (for Azure AVA, voice must be a string)
         voice_str: str | None = None
@@ -127,14 +147,15 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
             litellm_params=litellm_params_dict,
             logging_obj=logging_obj,
             timeout=timeout,
-            extra_headers=extra_headers,
+            extra_headers=effective_extra_headers,
             client=None,
             _is_async=aspeech,
+            stream=stream,
         )
 
         return response
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Azure AVA TTS supports these OpenAI parameters
 
@@ -183,7 +204,7 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
         if not (style or styledegree or role):
             return content
 
-        express_as_attrs: Final = []
+        express_as_attrs: Final[list[str]] = []
         if style:
             express_as_attrs.append(f"style='{style}'")
         if styledegree:
@@ -229,7 +250,7 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
         optional_params: dict,
         voice: str | dict | None = None,
         drop_params: bool = False,
-        kwargs: dict = {},
+        kwargs: dict[str, object] = {},
     ) -> tuple[str | None, dict]:
         """
         Map OpenAI parameters to Azure AVA TTS parameters
@@ -282,11 +303,11 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Validate Azure environment and set up authentication headers
         """
@@ -315,7 +336,7 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
         self,
         model: str,
         api_base: str | None,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
     ) -> str:
         """
         Get the complete URL for Azure AVA TTS request
@@ -383,8 +404,8 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
         input: str,
         voice: str | None,
         optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
+        litellm_params: dict[str, object],
+        headers: dict[str, str],
     ) -> TextToSpeechRequestData:
         """
         Transform OpenAI TTS request to Azure AVA TTS SSML format
