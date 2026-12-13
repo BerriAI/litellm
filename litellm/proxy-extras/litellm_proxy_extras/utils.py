@@ -1644,17 +1644,24 @@ class ProxyExtrasDBManager:
                AND rolled_back_at IS NULL LIMIT 1"""
         ).format(sql.Identifier(schema, "_prisma_migrations"))
 
-        def migration_recorded() -> bool:
+        def migration_recorded() -> bool | None:
             try:
                 return connection.execute(applied, (migration,)).fetchone() is not None
             except psycopg.errors.UndefinedTable:
                 return False
             except psycopg.errors.InsufficientPrivilege:
-                return True
+                return None
 
-        rows: Final = connection.execute(catalog, (*tables, migration_recorded(), schema, schema)).fetchall()
+        recorded: Final = migration_recorded()
+        rows: Final = connection.execute(catalog, (*tables, recorded is not False, schema, schema)).fetchall()
         if not rows:
             return None
+        if recorded is None:
+            ledger: Final = sql.Identifier(schema, "_prisma_migrations").as_string()
+            return (
+                f"Cannot verify migration {migration}. Grant SELECT on {ledger} "
+                "to the upgrade role or set DIRECT_URL to a role that can read it before retrying."
+            )
         missing: Final = ", ".join(str(name) for (name,) in rows)
         return (
             f"Migration {migration} has missing or incompatible storage: {missing}. "
