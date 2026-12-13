@@ -754,7 +754,7 @@ def _config_profile_refusal(
         auth_type=auth_type,
         delegated=delegated
         or forwards_client_oauth(
-            auth_type, server_config.get("oauth_passthrough", False), server_config.get("extra_headers")
+            auth_type, bool(server_config.get("oauth_passthrough", False)), server_config.get("extra_headers")
         ),
     ) or profile_credentials_error(server_name, profiles)
 
