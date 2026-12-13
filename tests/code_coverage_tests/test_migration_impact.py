@@ -1327,3 +1327,9 @@ def test_an_unnamed_constraint_added_to_a_known_table_is_not_informational(const
 def test_a_bare_index_name_is_folded_the_same_way_when_created_and_dropped() -> None:
     history = ('CREATE UNIQUE INDEX Daily_Key ON "LiteLLM_VerificationToken"("key_name")',)
     assert tuple(impact.unique_indexes(history)) == impact.dropped_index_names("DROP INDEX DAILY_KEY") == ("daily_key",)
+
+
+@pytest.mark.parametrize("name", ["", 'CONSTRAINT "no_overlap" '])
+def test_an_exclusion_constraint_on_a_column_the_old_pods_write_is_a_write_reject(name: str) -> None:
+    statement = f'ALTER TABLE "LiteLLM_VerificationToken" ADD {name}EXCLUDE USING gist ("key_name" WITH =)'
+    assert _classify(statement, schema=_base_schema()).severity == impact.WRITE_REJECT

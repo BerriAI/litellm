@@ -204,7 +204,7 @@ _TYPE_CHANGE: Final = re.compile(
 _CONSTRAINT_COLUMNS: Final = re.compile(
     r"\b(?:FOREIGN\s+KEY|UNIQUE|PRIMARY\s+KEY)\s*\((?P<columns>[^)]*)\)", re.IGNORECASE
 )
-_CHECK_BODY: Final = re.compile(r"\bCHECK\s*\((?P<body>.*)\)", re.IGNORECASE | re.DOTALL)
+_CHECK_BODY: Final = re.compile(r"\b(?:CHECK|EXCLUDE\b[^(]*)\s*\((?P<body>.*)\)", re.IGNORECASE | re.DOTALL)
 _INDEX_OPEN: Final = re.compile(r'\bON\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?\w+"?\s*(?:USING\s+\w+\s*)?\(', re.IGNORECASE)
 _DROP_TABLE_LIST: Final = re.compile(
     r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<tables>.*?)(?:\s+(?:CASCADE|RESTRICT))?\s*;?\s*$",
@@ -612,7 +612,7 @@ def unique_indexes(statements: Sequence[str]) -> Mapping[str, tuple[str, tuple[s
 
 
 def _constraint_columns(statement: str) -> tuple[str, ...]:
-    """Names a new constraint mentions: the listed columns, and every name inside a CHECK expression."""
+    """Names a new constraint mentions: the listed columns, and every name inside a CHECK or EXCLUDE body."""
     listed: Final = tuple(
         chain.from_iterable(_identifiers(match.group("columns")) for match in _CONSTRAINT_COLUMNS.finditer(statement))
     )
