@@ -4045,6 +4045,45 @@ def test_voyage_image_estimate_follows_voyage_pixel_billing(data: str, expected:
     assert estimate_image_tokens(("voyage/voyage-multimodal-3.5",), data) == expected
 
 
+def _jpeg_data_url_behind_metadata(width: int, height: int, segments: int, segment_bytes: int = 65_533) -> str:
+    output: Final = io.BytesIO()
+    Image.new("RGB", (width, height)).save(output, format="JPEG")
+    jpeg: Final = output.getvalue()
+    decoy_frame: Final = b"\xff\xc0\x00\x11\x08\x00\x10\x00\x10"
+    payload: Final = (decoy_frame + b"\0" * segment_bytes)[:segment_bytes]
+    metadata: Final = (b"\xff\xe1" + (segment_bytes + 2).to_bytes(2, "big") + payload) * segments
+    return "data:image/jpeg;base64," + base64.b64encode(jpeg[:2] + metadata + jpeg[2:]).decode()
+
+
+@pytest.mark.parametrize("model", ["voyage/voyage-multimodal-3.5", "gpt-6-astra", "claude-haiku-5-5"])
+def test_image_estimate_reads_a_jpeg_size_behind_large_metadata(model: str) -> None:
+    behind_metadata: Final = _jpeg_data_url_behind_metadata(1024, 768, segments=16)
+    assert estimate_image_tokens(model, behind_metadata) == estimate_image_tokens(model, _png_data_url(1024, 768))
+
+
+def test_image_estimate_skips_fill_bytes_before_a_jpeg_marker() -> None:
+    output: Final = io.BytesIO()
+    Image.new("RGB", (1024, 768)).save(output, format="JPEG")
+    jpeg: Final = output.getvalue()
+    padded: Final = "data:image/jpeg;base64," + base64.b64encode(jpeg[:2] + b"\xff" * 3 + jpeg[2:]).decode()
+    assert estimate_image_tokens("voyage/voyage-multimodal-3.5", padded) == estimate_image_tokens(
+        "voyage/voyage-multimodal-3.5", _png_data_url(1024, 768)
+    )
+
+
+def test_image_estimate_walks_jpeg_metadata_without_decoding_it() -> None:
+    data: Final = _jpeg_data_url_behind_metadata(1024, 768, segments=16)
+    with patch("base64.b64decode", wraps=base64.b64decode) as decode:
+        estimate: Final = estimate_image_tokens("voyage/voyage-multimodal-3.5", data)
+    assert estimate == estimate_image_tokens("voyage/voyage-multimodal-3.5", _png_data_url(1024, 768))
+    assert sum(len(call.args[0]) for call in decode.call_args_list) < 4_096
+
+
+def test_image_estimate_holds_the_maximum_for_a_jpeg_with_endless_metadata_segments() -> None:
+    data: Final = _jpeg_data_url_behind_metadata(1024, 768, segments=5_000, segment_bytes=4)
+    assert estimate_image_tokens("voyage/voyage-multimodal-3.5", data) == 3572
+
+
 @pytest.mark.parametrize(
     "litellm_params",
     [

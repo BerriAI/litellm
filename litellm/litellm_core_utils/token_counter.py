@@ -411,7 +411,9 @@ def calculate_img_tokens(
     return total_tokens
 
 
-_IMAGE_HEADER_BASE64_CHARS: Final = 65_536
+_IMAGE_HEADER_BASE64_CHARS: Final = 64
+_JPEG_SEGMENT_LIMIT: Final = 64
+_JPEG_FRAME_MARKERS: Final = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
 _VOYAGE_PIXELS_PER_TOKEN: Final = 560
 _VOYAGE_BILLED_PIXEL_RANGE: Final = (50_000, 2_000_000)
 _MAX_IMAGE_PATCHES: Final = 30_000
@@ -446,6 +448,25 @@ _PATCH_IMAGE_MULTIPLIERS: Final = MappingProxyType(
 )
 
 
+def _base64_span(data: str, start: int, offset: int, length: int) -> bytes:
+    first: Final = start + offset // 3 * 4
+    decoded: Final = base64.b64decode(data[first : start + math.ceil((offset + length) / 3) * 4], validate=True)
+    return decoded[offset % 3 : offset % 3 + length]
+
+
+def _jpeg_dimensions(
+    data: str, start: int, offset: int = 2, segments_left: int = _JPEG_SEGMENT_LIMIT
+) -> tuple[int, int] | None:
+    segment: Final = _base64_span(data, start, offset, 9)
+    if segments_left == 0 or segment[:1] != b"\xff":
+        return None
+    if segment[1:2] == b"\xff":
+        return _jpeg_dimensions(data, start, offset + 1, segments_left - 1)
+    if segment[1] in _JPEG_FRAME_MARKERS:
+        return int.from_bytes(segment[7:9], "big"), int.from_bytes(segment[5:7], "big")
+    return _jpeg_dimensions(data, start, offset + 2 + int.from_bytes(segment[2:4], "big"), segments_left - 1)
+
+
 def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
     separator: Final = data.find(",", 0, 256)
     if not data.startswith("data:") or separator < 0 or not data[:separator].endswith(";base64"):
@@ -458,8 +479,12 @@ def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
             return None
         if image_type == "webp" and header[12:16] not in (b"VP8X", b"VP8 ", b"VP8L"):
             return None
-        dimensions: Final = _image_dimensions_from_bytes(header)
+        dimensions: Final = (
+            _jpeg_dimensions(data, separator + 1) if image_type == "jpeg" else _image_dimensions_from_bytes(header)
+        )
     except (ValueError, TypeError, struct.error):
+        return None
+    if dimensions is None:
         return None
     width, height = dimensions
     return (width, height) if width > 0 and height > 0 else None
@@ -623,7 +648,7 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
 def estimate_image_tokens(
     model: str | Sequence[str], data: str, detail: str = "auto", *, fallback_model: str | None = None
 ) -> int:
-    """Estimate image policies from at most 48 KiB of inline headers, without fetching media."""
+    """Estimate image policies from inline image headers, without fetching media."""
     if detail not in ("low", "high", "auto", "original"):
         return DEFAULT_IMAGE_TOKEN_COUNT
     models: Final = (model,) if isinstance(model, str) else model
