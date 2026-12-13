@@ -7025,6 +7025,12 @@ export const uploadSkillHubSkill = (
 export const deleteSkillHubSkill = (accessToken: string, name: string) =>
   apiClient.delete(`/skill-hub/skills/${encodeURIComponent(name)}`, { accessToken });
 
+export const getSkillHubSyncStatus = (accessToken: string) =>
+  apiClient.get<components["schemas"]["SkillHubSyncStatus"]>("/skill-hub/sync", { accessToken });
+
+export const triggerSkillHubSync = (accessToken: string) =>
+  apiClient.post<components["schemas"]["SkillHubSyncResult"]>("/skill-hub/sync", { accessToken });
+
 export const listSkillSubmissions = (
   accessToken: string,
   query: { limit: number; offset: number },

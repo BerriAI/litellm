@@ -64151,6 +64151,223 @@
           "title": "SkillHubSubmissionRevision",
           "type": "object"
         },
+        "SkillHubSyncFailure": {
+          "properties": {
+            "error": {
+              "title": "Error",
+              "type": "string"
+            },
+            "skill": {
+              "title": "Skill",
+              "type": "string"
+            }
+          },
+          "required": [
+            "skill",
+            "error"
+          ],
+          "title": "SkillHubSyncFailure",
+          "type": "object"
+        },
+        "SkillHubSyncResult": {
+          "properties": {
+            "added": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Added",
+              "type": "array"
+            },
+            "commit_sha": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Commit Sha"
+            },
+            "error": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Error"
+            },
+            "failed": {
+              "default": [],
+              "items": {
+                "$ref": "#/components/schemas/SkillHubSyncFailure"
+              },
+              "title": "Failed",
+              "type": "array"
+            },
+            "ref": {
+              "title": "Ref",
+              "type": "string"
+            },
+            "repo": {
+              "title": "Repo",
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "success",
+                "error"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "synced_at": {
+              "format": "date-time",
+              "title": "Synced At",
+              "type": "string"
+            },
+            "unchanged": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Unchanged",
+              "type": "array"
+            },
+            "updated": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Updated",
+              "type": "array"
+            }
+          },
+          "required": [
+            "status",
+            "repo",
+            "ref",
+            "synced_at"
+          ],
+          "title": "SkillHubSyncResult",
+          "type": "object"
+        },
+        "SkillHubSyncStatus": {
+          "properties": {
+            "enabled": {
+              "title": "Enabled",
+              "type": "boolean"
+            },
+            "interval_minutes": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Interval Minutes"
+            },
+            "last_added": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Last Added",
+              "type": "array"
+            },
+            "last_commit_sha": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last Commit Sha"
+            },
+            "last_error": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last Error"
+            },
+            "last_synced_at": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last Synced At"
+            },
+            "last_unchanged": {
+              "default": 0,
+              "title": "Last Unchanged",
+              "type": "integer"
+            },
+            "last_updated": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Last Updated",
+              "type": "array"
+            },
+            "ref": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Ref"
+            },
+            "repo": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Repo"
+            },
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Url"
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "title": "SkillHubSyncStatus",
+          "type": "object"
+        },
         "SkillHubUpdate": {
           "additionalProperties": false,
           "properties": {
@@ -66656,6 +66873,58 @@
             }
           ],
           "summary": "Withdraw Submission",
+          "tags": [
+            "skill_hub"
+          ]
+        }
+      },
+      "/skill-hub/sync": {
+        "get": {
+          "description": "Return the configured GitHub repository sync status for Skills Hub.",
+          "operationId": "get_skill_hub_sync_status_skill_hub_sync_get",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillHubSyncStatus"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Get Skill Hub Sync Status",
+          "tags": [
+            "skill_hub"
+          ]
+        },
+        "post": {
+          "description": "Immediately pull skills from the configured Git repository and publish new or changed versions.",
+          "operationId": "trigger_skill_hub_sync_skill_hub_sync_post",
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/SkillHubSyncResult"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Trigger Skill Hub Sync",
           "tags": [
             "skill_hub"
           ]

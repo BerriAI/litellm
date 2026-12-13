@@ -44,6 +44,8 @@ export type SkillImport = Omit<components["schemas"]["ImportSkillRequest"], "ref
 export type SkillRefreshRequest = components["schemas"]["RefreshSkillRequest"];
 export type SkillMutationResponse = SkillHubSkill | components["schemas"]["SkillHubPendingSkill"];
 export type SkillSubmission = components["schemas"]["SkillHubSubmission"];
+export type SkillHubSyncStatus = components["schemas"]["SkillHubSyncStatus"];
+export type SkillHubSyncResult = components["schemas"]["SkillHubSyncResult"];
 
 export const isPendingSkill = (
   response: SkillMutationResponse,

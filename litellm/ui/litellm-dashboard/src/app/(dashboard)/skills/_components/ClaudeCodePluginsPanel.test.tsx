@@ -12,6 +12,8 @@ vi.mock("@/components/networking", () => ({
   listSkillHubSkills: vi.fn(),
   getSkillHubSkill: vi.fn(),
   deleteSkillHubSkill: vi.fn(),
+  getSkillHubSyncStatus: vi.fn().mockResolvedValue({ enabled: false }),
+  triggerSkillHubSync: vi.fn(),
 }));
 
 vi.mock("./PluginTable", () => ({

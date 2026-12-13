@@ -2510,6 +2510,23 @@
         "failed": "Could not refresh skill from source"
       }
     },
+    "sync": {
+      "label": "Synced from",
+      "syncNow": "Sync now",
+      "syncing": "Syncing…",
+      "pulling": "Pulling {{ref}}…",
+      "neverSynced": "Not synced yet",
+      "justNow": "just now",
+      "minutesAgo": "{{count}}m ago",
+      "hoursAgo": "{{count}}h ago",
+      "daysAgo": "{{count}}d ago",
+      "everyMinutes": "every {{count}}m",
+      "everyHours": "every {{count}}h",
+      "addedCount": "{{count}} added",
+      "updatedCount": "{{count}} updated",
+      "upToDate": "Up to date",
+      "failed": "Could not sync skills from repository"
+    },
     "table": {
       "empty": {
         "title": "No skills registered yet",

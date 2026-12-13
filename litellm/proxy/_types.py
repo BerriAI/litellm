@@ -106,6 +106,7 @@ from litellm.types.proxy.carried_budget_state import (
 from litellm.types.proxy.control_plane_endpoints import WorkerRegistryEntry
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 from litellm.types.proxy.request_tag_mappings import RequestTagMapping
+from litellm.types.proxy.skill_hub_sync import SkillHubSyncSettings
 from litellm.types.proxy.skill_scanning import SkillScannerConfig
 from litellm.types.proxy.spend_capture_rate import SpendCaptureRateCheckSettings
 from litellm.types.router import AllowedModelRegion, RouterErrors, UpdateRouterConfig
@@ -2705,6 +2706,11 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     ldap_sync: LDAPSyncSettings | None = Field(
         None,
         description="Periodically synchronize LDAP groups to teams and existing users' memberships. Requires Redis.",
+    )
+
+    skill_hub_sync: SkillHubSyncSettings | None = Field(
+        None,
+        description="Periodically synchronize Skills Hub skills from a GitHub, GitLab, or self-hosted Git repository.",
     )
 
     access_group_rules: tuple[AccessGroupRule, ...] | None = None

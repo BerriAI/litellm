@@ -715,6 +715,7 @@
 {"path": "/skill-hub/submissions/{submission_id}/scan", "methods": ["POST"], "category": "runs_caller_input"},
 {"path": "/skill-hub/submissions/{submission_id}/upload", "methods": ["PUT"], "category": "file_upload"},
 {"path": "/skill-hub/submissions/{submission_id}/withdraw", "methods": ["PUT"], "category": "management"},
+{"path": "/skill-hub/sync", "methods": ["GET", "POST"], "category": "management"},
 {"path": "/spend/calculate", "methods": ["POST"], "category": "management"},
 {"path": "/spend/capture_rate", "methods": ["GET"], "category": "management"},
 {"path": "/spend/keys", "methods": ["GET"], "category": "management"},
