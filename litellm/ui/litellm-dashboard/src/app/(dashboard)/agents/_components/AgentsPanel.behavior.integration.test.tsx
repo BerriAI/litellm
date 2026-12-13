@@ -276,12 +276,14 @@ describe("AgentsPanel", () => {
 
   it("shows a late full list after health filtering is disabled", async () => {
     const initial = Promise.withResolvers<{ agents: Agent[] }>();
+    const refreshedHealth = Promise.withResolvers<{ agents: Agent[] }>();
     const other = { ...refundBot, agent_id: "agent-2", agent_name: "other-bot" };
     vi.mocked(networking.getAgentsList)
       .mockReturnValueOnce(initial.promise)
       .mockRejectedValueOnce(new Error("Unavailable"))
       .mockResolvedValueOnce({ agents: [refundBot] })
-      .mockRejectedValueOnce(new Error("Unavailable"));
+      .mockRejectedValueOnce(new Error("Unavailable"))
+      .mockReturnValueOnce(refreshedHealth.promise);
     const user = userEvent.setup();
     render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
 
@@ -293,6 +295,12 @@ describe("AgentsPanel", () => {
     await act(async () => initial.resolve({ agents: [refundBot, other] }));
 
     expect(await screen.findByText("other-bot")).toBeInTheDocument();
+    await user.click(healthCheck);
+    await waitFor(() => expect(networking.getAgentsList).toHaveBeenLastCalledWith("test-token", true));
+    expect(screen.getByText("other-bot")).toBeInTheDocument();
+
+    await act(async () => refreshedHealth.resolve({ agents: [refundBot] }));
+    await waitFor(() => expect(screen.queryByText("other-bot")).not.toBeInTheDocument());
   });
 
   it("should delete an agent through the ⋯ menu and confirm modal, then refetch", async () => {

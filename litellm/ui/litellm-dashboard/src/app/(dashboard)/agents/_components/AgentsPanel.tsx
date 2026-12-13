@@ -287,7 +287,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
 
   const handleHealthCheckToggle = async (checked: boolean) => {
     setHealthCheckEnabled(checked);
-    if (!checked && agentsList !== null) setHealthyAgents(null);
+    if (agentsList !== null) setHealthyAgents(null);
     setIsHealthCheckLoading(true);
     try {
       await refetchAgents(checked);
