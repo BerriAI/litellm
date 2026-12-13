@@ -756,9 +756,28 @@ def _has_explicit_positive_cost(deployments: Sequence[DeploymentTypedDict]) -> b
     return False
 
 
+_TOKEN_PRICED_RERANK_PROVIDERS: Final = frozenset({"jina_ai", "voyage", "dashscope", "qwencloud", "qwen_ai_platform"})
+
+
 def _deployment_query_price(litellm_params: Mapping[str, object], cost_entry: Mapping[str, object]) -> float | None:
     provider: Final = litellm_params.get("custom_llm_provider") or str(litellm_params.get("model")).partition("/")[0]
-    return decisions_request_price({**cost_entry, "litellm_provider": provider}, decisions_pricing_fields(cost_entry))
+    decisions_price: Final = decisions_request_price(
+        {**cost_entry, "litellm_provider": provider}, decisions_pricing_fields(cost_entry)
+    )
+    if decisions_price is not None:
+        return decisions_price
+    # Rerank providers other than the token-priced ones bill ``input_cost_per_query`` per search
+    # unit. Huggingface/TEI rerank deployments often omit ``mode``, and huggingface chat does not
+    # bill a query price, so huggingface counts as rerank-priced here too. Such a deployment is not
+    # free even when its token rates are explicitly zero.
+    is_rerank: Final = provider == "huggingface" or "rerank" in (
+        cost_entry.get("mode"),
+        litellm_params.get("mode"),
+    )
+    if not is_rerank or provider in _TOKEN_PRICED_RERANK_PROVIDERS:
+        return None
+    query_price: Final = cost_entry.get("input_cost_per_query", litellm_params.get("input_cost_per_query"))
+    return float(query_price) if isinstance(query_price, (int, float)) and not isinstance(query_price, bool) else None
 
 
 _EMPTY_COST_ENTRY: Final[Mapping[str, object]] = MappingProxyType({})

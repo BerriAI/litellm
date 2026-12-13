@@ -8108,7 +8108,10 @@ def _look_up_model_info(
         if (
             not catalog_only
             and custom_llm_provider == "huggingface"
-            and not _is_potential_model_name_in_model_cost(potential_model_names)
+            and not any(
+                get_model_cost_key(str(potential_model_name)) is not None
+                for potential_model_name in potential_model_names.values()
+            )
         ):
             max_tokens: Final = _get_max_position_embeddings(model_name=model)
             return ModelInfoBase(

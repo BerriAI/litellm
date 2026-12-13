@@ -58,6 +58,74 @@ def test_query_price_keeps_budgets_only_where_it_is_billed(model: str, expected_
     assert is_model_cost_zero("query-priced", router) is expected_free
 
 
+@pytest.mark.parametrize(
+    ("model", "model_info", "query_price", "expected_free"),
+    [
+        ("huggingface/tei-rerank", {}, 0.001, False),
+        ("huggingface/tei-rerank", {"mode": "rerank"}, 0.001, False),
+        ("cohere/rerank-english-v3.0", {"mode": "rerank"}, 0.001, False),
+        ("huggingface/tei-rerank", {}, 0.0, True),
+        ("jina_ai/jina-reranker-v2-base-multilingual", {"mode": "rerank"}, 0.001, True),
+    ],
+)
+def test_rerank_query_price_keeps_budget_checks(
+    model: str, model_info: dict[str, str], query_price: float, expected_free: bool
+) -> None:
+    """A rerank deployment priced per query still bills rerank calls when its token rates are
+    explicitly zero, so an exhausted budget must not be waived for it (#45975)."""
+    router = Router(
+        model_list=[
+            {
+                "model_name": "tei-rerank",
+                "litellm_params": {
+                    "model": model,
+                    "api_key": "test-key",
+                    "input_cost_per_token": 0.0,
+                    "output_cost_per_token": 0.0,
+                    "input_cost_per_query": query_price,
+                },
+                "model_info": model_info,
+            }
+        ]
+    )
+
+    assert is_model_cost_zero("tei-rerank", router) is expected_free
+
+
+@pytest.mark.asyncio
+async def test_over_budget_key_is_blocked_on_query_priced_tei_rerank() -> None:
+    router = Router(
+        model_list=[
+            {
+                "model_name": "tei-rerank",
+                "litellm_params": {
+                    "model": "huggingface/tei-rerank",
+                    "api_key": "test-key",
+                    "input_cost_per_token": 0.0,
+                    "output_cost_per_token": 0.0,
+                    "input_cost_per_query": 0.001,
+                },
+            }
+        ]
+    )
+    user_object = LiteLLM_UserTable(user_id="test-user", spend=100.0, max_budget=50.0)
+
+    with pytest.raises(litellm.BudgetExceededError):
+        await common_checks(
+            request_body={"model": "tei-rerank", "query": "q", "documents": ["a", "b"]},
+            team_object=None,
+            user_object=user_object,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/rerank",
+            llm_router=router,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            valid_token=UserAPIKeyAuth(token="test-token", user_id="test-user"),
+            request=MagicMock(),
+        )
+
+
 @pytest.fixture
 def mock_router_with_zero_cost_model():
     """Create a mock router with a zero-cost model."""
