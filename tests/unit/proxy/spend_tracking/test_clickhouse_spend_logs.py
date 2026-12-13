@@ -589,6 +589,7 @@ def test_session_drawer_reads_the_session_from_clickhouse(
         "page": 2,
         "page_size": 2,
         "total_pages": 4,
+        "total_is_capped": False,
     }
     assert body["data"] == [dict(ui_row(_clickhouse_row("req-2"))), dict(ui_row(_clickhouse_row("req-1")))]
     ((page, descending),), (count,) = clickhouse.pages, clickhouse.counts
@@ -612,9 +613,23 @@ def test_session_drawer_with_a_blank_session_is_empty_without_a_read(
     response: Final = _get(client, "/spend/logs/session/ui", session_id="")
     assert (response.status_code, response.json()) == (
         200,
-        {"data": [], "total": 0, "page": 1, "page_size": 50, "total_pages": 0},
+        {"data": [], "total": 0, "page": 1, "page_size": 50, "total_pages": 0, "total_is_capped": False},
     )
     assert (clickhouse.calls, postgres.statements) == (0, [])
+
+
+@pytest.mark.usefixtures("reads_from_clickhouse")
+def test_session_drawer_says_when_the_session_has_more_requests_than_the_total_it_counts_to(
+    client: TestClient, clickhouse: FakeClickHouse
+) -> None:
+    clickhouse.rows = [_clickhouse_row("req-1")]
+    clickhouse.total = str(SPEND_LOGS_PAGINATION_COUNT_CAP + 1)
+    body: Final = _get(client, "/spend/logs/session/ui", session_id="session-1").json()
+    assert (body["total"], body["total_pages"], body["total_is_capped"]) == (
+        SPEND_LOGS_PAGINATION_COUNT_CAP,
+        SPEND_LOGS_PAGINATION_COUNT_CAP // 50,
+        True,
+    )
 
 
 @pytest.mark.usefixtures("reads_from_clickhouse")
