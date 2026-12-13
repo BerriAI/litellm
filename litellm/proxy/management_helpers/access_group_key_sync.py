@@ -72,11 +72,16 @@ _LOCK_LISTED_GROUPS: Final = (
     'WHERE "access_group_id" = ANY($2::text[]) ORDER BY "access_group_id" COLLATE "C" FOR UPDATE) '
 )
 
-_ATTACH_KEY_SQL: Final = (
-    _LOCK_LISTED_GROUPS + 'UPDATE "LiteLLM_AccessGroupTable" '
+_ATTACH_LOCKED: Final = (
+    'UPDATE "LiteLLM_AccessGroupTable" '
     'SET "assigned_key_ids" = array_append("assigned_key_ids", $1) '
     'WHERE "access_group_id" IN (SELECT "access_group_id" FROM locked) AND NOT ($1 = ANY("assigned_key_ids")) '
     'RETURNING "access_group_id"'
+)
+
+_ATTACH_KEY_SQL: Final = _LOCK_LISTED_GROUPS + _ATTACH_LOCKED
+_ATTACH_NEW_KEY_SQL: Final = (
+    _LOCK_LISTED_GROUPS + ", attached AS (" + _ATTACH_LOCKED + ') SELECT "access_group_id" FROM locked'
 )
 
 _DETACH_KEY_SQL: Final = (
@@ -132,10 +137,12 @@ async def invalidate_key_groups(access_group_ids: Sequence[str]) -> None:
             verbose_proxy_logger.warning("Created key with MCP grants, but could not evict an access group from cache")
 
 
-async def attach_new_key_to_groups(tx: _RawExecutor, key_token: str, access_group_ids: Sequence[str]) -> None:
-    """Mirror a new key inside its insert transaction. Invalidate the groups after commit."""
-    if access_group_ids:
-        await tx.query_raw(_ATTACH_KEY_SQL, key_token, sorted(set(access_group_ids)))
+async def attach_new_key_to_groups(tx: _RawExecutor, key_token: str, access_group_ids: Sequence[str]) -> bool:
+    if not access_group_ids:
+        return True
+    requested: Final = sorted(set(access_group_ids))
+    locked: Final = await tx.query_raw(_ATTACH_NEW_KEY_SQL, key_token, requested)
+    return len(locked) == len(requested)
 
 
 async def _write_membership(prisma_client: object, sql: str, access_group_ids: frozenset[str], key_token: str) -> None:

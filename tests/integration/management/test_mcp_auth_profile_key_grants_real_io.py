@@ -35,6 +35,7 @@ from litellm.repositories.database import Database
 from litellm.router import Router
 from litellm.types.mcp_server.auth_profile import StaticAuthProfile
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests.integration._support.client import eventually
 from tests.integration._support.database import scratch_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
 from tests.integration._support.redis_process import owned_redis
@@ -544,3 +545,31 @@ async def test_a_locked_group_rolls_back_the_whole_create_and_allows_retry(proxy
     created: Final = await generate_key_fn(_request(_GRANT, _TICKETS_FIELDS), _ADMIN, None)
     assert _assigned_keys(proxy) == ([created.token_id],)
     assert _written(proxy) == (1, 1, 1)
+
+
+def _lock_waiters(url: str) -> int:
+    with psycopg.connect(url) as db:
+        row: Final = db.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
+        ).fetchone()
+    return 0 if row is None else int(row[0])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("tickets_group_and_project")
+@pytest.mark.parametrize("keep_other", [False, True])
+async def test_a_group_deleted_during_creation_rolls_back_every_write(proxy: str, keep_other: bool) -> None:
+    with psycopg.connect(proxy) as db:
+        db.execute(
+            'INSERT INTO "LiteLLM_AccessGroupTable" (access_group_id, access_group_name) VALUES (%s, %s)',
+            ("retiring", "retiring"),
+        )
+    groups: Final = ["reader-group", "retiring"] if keep_other else ["retiring"]
+    request: Final = _request(_GRANT, {**_TICKETS_FIELDS, "access_group_ids": groups})
+    with psycopg.connect(proxy) as holder:
+        holder.execute('DELETE FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = %s', ("retiring",))
+        pending: Final = asyncio.create_task(generate_key_fn(request, _ADMIN, None))
+        await asyncio.to_thread(eventually, lambda: _lock_waiters(proxy), lambda waiting: waiting > 0)
+    with pytest.raises((HTTPException, ProxyException)) as refused:
+        await pending
+    assert (_refusal(refused.value)[0], _assigned_keys(proxy), _written(proxy)) == (409, ([],), (0, 0, 0))

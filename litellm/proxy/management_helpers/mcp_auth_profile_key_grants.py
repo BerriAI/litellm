@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
@@ -36,6 +36,7 @@ from litellm.repositories.mcp_auth_profile_grant_repository import (
     is_lock_contention,
     write_grants_in,
 )
+from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest
 
@@ -53,6 +54,13 @@ def requested_new_key_grants(data: GenerateKeyRequest, caller: UserAPIKeyAuth) -
     return requested_grants(data.object_permission, caller) or None
 
 
+def _config_profiles(server_ids: Iterable[str]) -> Mapping[str, Sequence[MCPAuthProfile]]:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    catalog: Final = global_mcp_server_manager.config_mcp_servers
+    return {sid: server.additional_auth or () for sid in server_ids if (server := catalog.get(sid)) is not None}
+
+
 async def granted_key_writer(
     prisma_client: "PrismaClient | None",
     grants: Mapping[str, str],
@@ -66,7 +74,6 @@ async def granted_key_writer(
     budget: Mapping[str, object] | None,
 ) -> "KeyWriter":
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
-    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
     if prisma_client is None:
         raise HTTPException(
@@ -87,10 +94,7 @@ async def granted_key_writer(
         permission=new_permission_row(fields),
         grants=grants,
         reachable=reach,
-        config_profiles={
-            server_id: server.additional_auth or ()
-            for server_id, server in global_mcp_server_manager.config_mcp_servers.items()
-        },
+        config_profiles=_config_profiles(grants),
     )
     return GrantedKeyWriter(prisma_client, intent, NewOwner(object_permission_id), budget)
 
@@ -134,7 +138,11 @@ class GrantedKeyWriter:
                     data={**data, "object_permission_id": permission_id},
                     include={"litellm_budget_table": True},
                 )
-                await attach_new_key_to_groups(tx, key.token, key.access_group_ids or ())
+                if not await attach_new_key_to_groups(tx, key.token, key.access_group_ids or ()):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={"error": "An access group was removed. Retry the request."},
+                    )
                 return key
         except UniqueViolationError as error:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": DUPLICATE_KEY}) from error
