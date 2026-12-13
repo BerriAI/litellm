@@ -428,7 +428,7 @@ _CHAT_TOOL_CHOICE: Final = BodyParamShape(
 )
 
 _EVERY_ROUTE_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
-    {"user_config": _OBJECT, "extra_body": _OBJECT}
+    {"user_config": _OBJECT, "extra_body": _OBJECT, "cache": _OBJECT}
 )
 _FORM_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
     {"extra_body": BodyParamShape(accepted=(Mapping, str), description="an object")}

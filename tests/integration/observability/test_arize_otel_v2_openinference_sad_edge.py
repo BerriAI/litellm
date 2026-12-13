@@ -483,7 +483,7 @@ def test_arize_otel_v2_d3_non_dict_tool_call_is_not_a_caller_error(gateway: Gate
         response: Final = _call(rig.proxy, rig.model, marker)
         assert response.status_code not in range(400, 500), response.text
         assert "Traceback" not in response.text, response.text
-        assert "AttributeError" not in response.text, response.text
+        assert 'File \\"' not in response.text, response.text
         readiness: Final = rig.proxy.client.get("/health/readiness")
         assert readiness.status_code == 200, readiness.text
         assert _json_object(readiness.content) == {"status": "healthy", "db": "connected"}, readiness.text

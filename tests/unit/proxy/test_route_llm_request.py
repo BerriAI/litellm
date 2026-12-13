@@ -1812,6 +1812,18 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
         ),
         (
             "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}], "cache": "no-cache"},
+            "cache",
+            "/chat/completions: Invalid type for 'cache': expected an object, but got a string instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": [], "max_tokens": 16, "cache": True},
+            "cache",
+            "/v1/messages: Invalid type for 'cache': expected an object, but got a boolean instead.",
+        ),
+        (
+            "acompletion",
             {
                 "messages": [{"role": "user", "content": "Hello"}],
                 "tools": [{"type": "function", "function": {"name": "f", "parameters": {"properties": "x"}}}],
@@ -1878,6 +1890,8 @@ def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
         ("acompletion", {"user_config": {"model_list": []}}),
         ("aembedding", {"extra_body": {"input_type": "query"}}),
         ("acompletion", {"extra_body": None}),
+        ("acompletion", {"cache": None}),
+        ("aembedding", {"cache": {"no-cache": True}}),
         ("acompletion", {"tools": None}),
         ("acompletion", {"tools": [{"type": "function", "function": {"name": "f"}}]}),
         ("acompletion", {"tools": [{"function": {"name": "f"}}]}),

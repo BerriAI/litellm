@@ -300,6 +300,21 @@ async def test_existing_provider_response_cache_still_hits(copilot_response_cach
 
 
 @pytest.mark.asyncio
+async def test_a_null_cache_control_reads_the_cache_like_an_absent_one(copilot_response_cache: Cache) -> None:
+    messages: Final = [{"role": "user", "content": "null cache control"}]
+    first: Final = await litellm.acompletion(model="gpt-4o", messages=messages, mock_response="first cached response")
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    second: Final = await litellm.acompletion(
+        model="gpt-4o", messages=messages, mock_response="second response should not be used", cache=None
+    )
+
+    assert isinstance(first, ModelResponse)
+    assert isinstance(second, ModelResponse)
+    assert second.choices[0].message.content == "first cached response"
+
+
+@pytest.mark.asyncio
 async def test_cache_hit_logs_the_vertex_location_the_deployment_is_configured_with(
     monkeypatch: pytest.MonkeyPatch, copilot_response_cache: Cache
 ) -> None:

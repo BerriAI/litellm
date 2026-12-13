@@ -1043,7 +1043,7 @@ class Cache:
         Returns:
             str: The final hashed cache key with the redis namespace.
         """
-        dynamic_cache_control: Final[DynamicCacheControl] = kwargs.get("cache", {})
+        dynamic_cache_control: Final[Mapping[str, object]] = kwargs.get("cache") or {}
         metadata: Final = kwargs.get("metadata") or {}
         namespace: Final = dynamic_cache_control.get("namespace") or metadata.get("redis_namespace") or self.namespace
         if namespace:
