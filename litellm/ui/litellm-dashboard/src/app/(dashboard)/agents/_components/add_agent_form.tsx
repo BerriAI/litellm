@@ -372,7 +372,15 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({
       toast.error(t("agents.addForm.configure.team.required"));
       return;
     }
-    await proposeAgentChangeCall(token, { change: proposalChange(agentData), teamId: selectedTeamId });
+    const revisionTarget =
+      revision && !revision.is_create
+        ? { resourceId: revision.resource_id, expectedVersion: revision.version ?? undefined }
+        : {};
+    await proposeAgentChangeCall(token, {
+      change: proposalChange(agentData),
+      teamId: selectedTeamId,
+      ...revisionTarget,
+    });
     setCreatedAgentName(agentData.agent_name || formName || "");
     setStepIndex(flow.steps.length - 1);
     onSuccess();
@@ -1189,7 +1197,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({
               </div>
               <div className="flex gap-3">
                 {currentStep < 4 && (
-                  <Button variant="secondary" onClick={handleClose}>
+                  <Button variant="secondary" onClick={handleClose} disabled={isSubmitting}>
                     {t("agents.addForm.dialog.cancel")}
                   </Button>
                 )}

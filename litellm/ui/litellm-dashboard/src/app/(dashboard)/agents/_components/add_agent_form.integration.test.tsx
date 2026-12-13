@@ -884,11 +884,57 @@ describe("AddAgentForm submit payload", () => {
       await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
       await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
       const back = screen.getByRole("button", { name: /Back/ });
+      const cancel = screen.getByRole("button", { name: "Cancel" });
       expect(back).toBeDisabled();
+      expect(cancel).toBeDisabled();
       pending.reject(new Error("Team unavailable"));
       await waitFor(() => expect(back).toBeEnabled());
+      expect(cancel).toBeEnabled();
       await user.click(back);
       expect(await screen.findByRole("combobox", { name: "Team" })).toHaveTextContent("Support");
+    });
+
+    it("revises the existing agent at the reviewed version", async () => {
+      vi.mocked(networking.proposeAgentChangeCall)
+        .mockReset()
+        .mockResolvedValue({} as never);
+      const revision: networking.ChangeRequest = {
+        id: "cr-1",
+        resource_type: "agent",
+        resource_id: "agent-1",
+        made_from: 7,
+        is_create: false,
+        out_of_date: false,
+        status: "rejected",
+        version: 7,
+        config: { agent_name: "old-name" },
+        team_id: "team-1",
+        created_by: "alice",
+        decided_by: "reviewer",
+        note: null,
+        created_at: "2026-12-01T10:00:00Z",
+        decided_at: "2026-12-01T11:00:00Z",
+      };
+      const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+      render(
+        <AddAgentForm
+          visible
+          onClose={vi.fn()}
+          accessToken="tok"
+          revision={revision}
+          onSuccess={vi.fn()}
+          teams={[platform]}
+          proposeMode
+        />,
+      );
+      await fillAgent();
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
+
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(networking.proposeAgentChangeCall).mock.calls[0][1]).toEqual(
+        expect.objectContaining({ resourceId: "agent-1", expectedVersion: 7, teamId: "team-1" }),
+      );
     });
 
     it("keeps the only team selected when switching agent types", async () => {
