@@ -14,9 +14,12 @@ Requires:
 * `pip install boto3>=1.28.57`
 """
 
+import asyncio
 import json
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass, field
+from time import monotonic
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final
 
@@ -53,6 +56,24 @@ class _SecretStringResponse(TypedDict):
 _SECRET_STRING_RESPONSE: Final = TypeAdapter(_SecretStringResponse)
 _AWS_SECRET_MANAGER_RESPONSE: Final = TypeAdapter(dict[str, object], config=ConfigDict(strict=True))
 _PRIMARY_SECRET_JSON: Final = TypeAdapter(object)
+AWS_BOOTSTRAP_ENV_VARS: Final = frozenset(
+    {
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_REGION_NAME",
+        "AWS_REGION",
+        "AWS_BEDROCK_RUNTIME_ENDPOINT",
+    }
+)
+MICROSOFT_CLIENT_SECRET_NAME: Final = "MICROSOFT_CLIENT_SECRET"
+_MICROSOFT_SECRET_CACHE_SECONDS: Final = 5.0
+
+
+@dataclass(frozen=True, slots=True)
+class _MicrosoftSecretRead:
+    primary_secret_name: str | None
+    expires_at: float
+    value: str | None = field(repr=False)
 
 
 class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
@@ -84,6 +105,8 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         self.aws_sts_endpoint = aws_sts_endpoint
         self.replica_regions: list[str] = replica_regions or []
         self.kms_key_id = kms_key_id
+        self._microsoft_secret_lock = asyncio.Lock()
+        self._microsoft_secret_read: _MicrosoftSecretRead | None = None
 
     @classmethod
     def validate_environment(cls):
@@ -136,6 +159,24 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         except Exception as e:
             raise e
 
+    async def async_read_microsoft_client_secret(self, primary_secret_name: str | None) -> str | None:
+        async with self._microsoft_secret_lock:
+            cached: Final = self._microsoft_secret_read
+            now: Final = monotonic()
+            if cached is not None and cached.primary_secret_name == primary_secret_name and now < cached.expires_at:
+                return cached.value
+
+            value: str | None = None  # rebind-ok: cache a miss if the refresh fails
+            try:
+                value = await self.async_read_secret(  # rebind-ok: cache the refreshed value on success
+                    MICROSOFT_CLIENT_SECRET_NAME, primary_secret_name=primary_secret_name
+                )
+            finally:
+                self._microsoft_secret_read = _MicrosoftSecretRead(
+                    primary_secret_name, monotonic() + _MICROSOFT_SECRET_CACHE_SECONDS, value
+                )
+            return value
+
     async def async_read_secret(
         self,
         secret_name: str,
@@ -156,7 +197,8 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
                 secret_name=secret_name, primary_secret_name=primary_secret_name
             )
 
-        endpoint_url, headers, body = self._prepare_request(
+        endpoint_url, headers, body = await asyncio.to_thread(
+            self._prepare_request,
             action="GetSecretValue",
             secret_name=secret_name,
             optional_params=optional_params,
@@ -194,13 +236,7 @@ class AWSSecretsManagerV2(BaseAWSLLM, BaseSecretManager):
         Done for backwards compatibility with existing codebase, since get_secret is a sync function
         """
         # self._prepare_request uses these env vars, we cannot read them from AWS Secrets Manager. If we do we'd get stuck in an infinite loop
-        if secret_name in [
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_REGION_NAME",
-            "AWS_REGION",
-            "AWS_BEDROCK_RUNTIME_ENDPOINT",
-        ]:
+        if secret_name in AWS_BOOTSTRAP_ENV_VARS:
             return os.getenv(secret_name)
 
         if primary_secret_name:
