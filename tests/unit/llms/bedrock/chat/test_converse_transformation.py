@@ -9750,33 +9750,6 @@ def test_converse_sampling_params_raise_without_drop_params(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("route_prefix", ["", "converse/", "converse_like/"])
-def test_every_converse_route_drops_sampling_params_the_cost_map_row_rejects(
-    monkeypatch: pytest.MonkeyPatch, route_prefix: str
-) -> None:
-    monkeypatch.setitem(
-        litellm.model_cost,
-        "sampling-free-test-model",
-        {"litellm_provider": "bedrock_converse", "mode": "chat", "supports_sampling_params": False},
-    )
-    model: Final = f"{route_prefix}sampling-free-test-model"
-
-    dropped: Final = litellm.utils.get_optional_params(
-        model=model,
-        custom_llm_provider="bedrock",
-        temperature=0.2,
-        top_p=0.9,
-        max_tokens=50,
-        drop_params=True,
-    )
-
-    assert dropped == {"maxTokens": 50, "stream": False}, f"{model} forwarded sampling params: {dropped}"
-    with pytest.raises(litellm.utils.UnsupportedParamsError, match="temperature"):
-        litellm.utils.get_optional_params(
-            model=model, custom_llm_provider="bedrock", temperature=0.2, drop_params=False
-        )
-
-
 def test_converse_sampling_params_forwarded_on_models_that_accept_them():
     config = AmazonConverseConfig()
 

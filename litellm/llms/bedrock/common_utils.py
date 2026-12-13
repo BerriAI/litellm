@@ -1304,17 +1304,7 @@ def bedrock_capability_model(model: str, base_model: object) -> str:
 
 def strip_bedrock_routing_prefix(model: str) -> str:
     """Strip LiteLLM routing prefixes from model name."""
-    for prefix in [
-        "bedrock/",
-        "chat_completions/",
-        "converse/",
-        "converse_like/",
-        "invoke/",
-        "openai/",
-        "mantle/",
-        "nova-2/",
-        "nova/",
-    ]:
+    for prefix in ["bedrock/", "chat_completions/", "converse/", "invoke/", "openai/", "mantle/", "nova-2/", "nova/"]:
         if model.startswith(prefix):
             model = model.split("/", 1)[1]
     return model
