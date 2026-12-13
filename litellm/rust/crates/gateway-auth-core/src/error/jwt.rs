@@ -1,6 +1,6 @@
-use std::{collections::BTreeSet, fmt};
+use std::{borrow::Cow, collections::BTreeSet, fmt};
 
-use litellm_config::{RbacRole, UnregisteredJwtClientBehavior};
+use litellm_config::{OneOrMany, RbacRole, UnregisteredJwtClientBehavior};
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -34,11 +34,11 @@ pub enum JwtDenial {
     #[error(
         "Email domain not allowed. User email: {}. Allowed domain: {}",
         or_unset(user_email.as_deref()),
-        or_unset(allowed_domain.as_deref())
+        allowed_domain_text(allowed_domain.as_ref())
     )]
     EmailDomainNotAllowed {
         user_email: Option<String>,
-        allowed_domain: Option<String>,
+        allowed_domain: Option<OneOrMany>,
     },
     #[error("User doesn't exist in db. 'user_id'={user_id}. Create user via `/user/new` call.")]
     UserNotFound { user_id: String },
@@ -392,6 +392,14 @@ impl JwtDenial {
 
 fn or_unset(value: Option<&str>) -> &str {
     value.unwrap_or("unset")
+}
+
+fn allowed_domain_text(value: Option<&OneOrMany>) -> Cow<'_, str> {
+    match value {
+        None => Cow::Borrowed("unset"),
+        Some(OneOrMany::One(domain)) => Cow::Borrowed(domain),
+        Some(OneOrMany::Many(domains)) => Cow::Owned(json_list(domains.iter())),
+    }
 }
 
 fn upper(behavior: UnregisteredJwtClientBehavior) -> String {

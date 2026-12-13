@@ -331,11 +331,14 @@ pub fn rbac_role(claims: &Claims, settings: &JwtSettings) -> Result<Option<RbacR
     Ok(role_from_mapping(claims, settings))
 }
 
-/// `is_allowed_domain`: the part after the last `@` must be `user_allowed_email_domain`.
+/// `is_allowed_domain`: the part after the last `@` must match `user_allowed_email_domain`.
 pub fn is_allowed_domain(user_email: &str, settings: &JwtSettings) -> bool {
-    match settings.config.user_allowed_email_domain.as_deref() {
+    match settings.config.user_allowed_email_domain.as_ref() {
         None => true,
-        Some(domain) => user_email.rsplit('@').next() == Some(domain),
+        Some(allowed) => user_email
+            .rsplit('@')
+            .next()
+            .is_some_and(|domain| allowed.values().iter().any(|entry| entry == domain)),
     }
 }
 
@@ -429,11 +432,14 @@ pub fn claims(claims: &Claims, settings: &JwtSettings) -> MappedClaims {
 
 #[cfg(test)]
 mod tests {
-    use litellm_config::{JwtAuthSettings, JwtIssuerConfig, JwtLitellmRoleMap, RoleMapping};
+    use litellm_config::{
+        JwtAuthSettings, JwtIssuerConfig, JwtLitellmRoleMap, OneOrMany, RoleMapping,
+    };
     use rstest::rstest;
     use serde_json::json;
 
     use super::*;
+    use crate::test_support::{many, one};
 
     fn claims(value: Value) -> Claims {
         match value {
@@ -635,7 +641,7 @@ mod tests {
         JwtAuthSettings {
             user_id_jwt_field: Some("sub".into()),
             user_email_jwt_field: Some("email".into()),
-            user_allowed_email_domain: Some("corp.com".to_owned()),
+            user_allowed_email_domain: one("corp.com"),
             ..JwtAuthSettings::default()
         }
     }
@@ -675,6 +681,30 @@ mod tests {
             user_info(&claims(json!({"email": "a@x.com"})), &settings(config)).valid_user_email,
             None
         );
+    }
+
+    #[rstest]
+    #[case::unset(None, "a@other.example", true)]
+    #[case::single_match(one("example.com"), "a@example.com", true)]
+    #[case::single_mismatch(one("example.com"), "a@other.example", false)]
+    #[case::single_case_sensitive(one("example.com"), "a@EXAMPLE.COM", false)]
+    #[case::single_does_not_split_commas(one("example.com,example.com.br"), "a@example.com", false)]
+    #[case::list_first_domain(many(&["example.com", "example.com.br"]), "a@example.com", true)]
+    #[case::list_second_domain(many(&["example.com", "example.com.br"]), "a@example.com.br", true)]
+    #[case::list_unlisted_domain(many(&["example.com", "example.com.br"]), "a@other.example", false)]
+    #[case::list_last_at_decides(many(&["example.com", "example.com.br"]), "a@example.com@other.example", false)]
+    #[case::list_case_sensitive(many(&["example.com", "example.com.br"]), "a@EXAMPLE.COM.BR", false)]
+    #[case::empty_list_rejects_all(many(&[]), "a@example.com", false)]
+    fn is_allowed_domain_handles_single_and_multiple_domains(
+        #[case] allowed: Option<OneOrMany>,
+        #[case] email: &str,
+        #[case] expected: bool,
+    ) {
+        let config = JwtAuthSettings {
+            user_allowed_email_domain: allowed,
+            ..user_config()
+        };
+        assert_eq!(is_allowed_domain(email, &settings(config)), expected);
     }
 
     #[rstest]
