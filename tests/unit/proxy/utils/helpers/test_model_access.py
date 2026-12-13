@@ -715,3 +715,54 @@ def test_get_available_models_for_user_fetches_a_live_catalog_without_holding_th
 
     assert catalog_route.calls.last.response.status_code == 200
     assert models == ["openrouter/openai/gpt-5.4-mini"]
+
+
+@pytest.mark.asyncio
+async def test_get_available_models_for_user_expands_tag_inside_team_access_group(
+    monkeypatch,
+):
+    """A model access group tag (model_info.access_groups) stored inside a DB
+    access group must list as its member models, not as the tag itself (#58474)."""
+    from litellm.models.access_group import LiteLLM_AccessGroupTable
+    from litellm.models.team import LiteLLM_TeamTableCachedObj
+
+    team = LiteLLM_TeamTableCachedObj(
+        team_id="team-1",
+        models=["no-default-models"],
+        access_group_ids=["ag-1"],
+    )
+    access_group = LiteLLM_AccessGroupTable(
+        access_group_id="ag-1",
+        access_group_name="tag-group",
+        access_model_names=["my-tag"],
+        assigned_team_ids=["team-1"],
+    )
+
+    async def _get_team_object(**_kwargs):
+        return team
+
+    async def _get_access_object(**_kwargs):
+        return access_group
+
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", _get_team_object)
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_access_object", _get_access_object)
+
+    router = _router_with_models(["tagged-model", "other-model"])
+    router.registry.return_value.access_groups.return_value = {"my-tag": ["tagged-model"]}
+
+    result = await get_available_models_for_user(
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="sk-test-key",
+            user_id="user-1",
+            team_id="team-1",
+            models=["all-team-models"],
+            team_models=["no-default-models"],
+        ),
+        llm_router=router,
+        general_settings={},
+        user_model=None,
+        prisma_client=MagicMock(),
+        proxy_logging_obj=MagicMock(),
+        user_api_key_cache=MagicMock(),
+    )
+    assert result == ["tagged-model"]
