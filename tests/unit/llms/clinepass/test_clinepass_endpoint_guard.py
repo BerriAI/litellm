@@ -142,13 +142,10 @@ def test_transcription_makes_no_outbound_request(no_request_allowed, tmp_path):
     audio = tmp_path / "a.mp3"
     audio.write_bytes(b"\x00\x00")
 
-    with open(audio, "rb") as handle:
-        try:
-            litellm.transcription(model="clinepass/deepseek-v4-flash", file=handle)
-        except AssertionError:
-            raise
-        except Exception:  # noqa: S110 - deliberate; see test_speech_makes_no_outbound_request
-            pass
+    with audio.open("rb") as handle, pytest.raises(
+        litellm.UnsupportedEndpointError, match="does not support audio transcription"
+    ):
+        litellm.transcription(model="clinepass/deepseek-v4-flash", file=handle)
 
     assert no_request_allowed == []
 

@@ -247,6 +247,7 @@ async def test_managed_responses_websocket_sends_only_clinepass_credentials(
         if changed_model is not None
         else []
     )
+    assert all(event["status"] == 400 for event in received if event["type"] == "error")
     assert foreign_requests == []
     assert ("response.completed" in [event["type"] for event in received]) == bool(sent)
 
@@ -320,13 +321,7 @@ def test_clinepass_is_not_in_openai_compatible_providers():
     assert "clinepass" not in litellm.constants.OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS
 
 
-def test_clinepass_is_not_in_openai_compatible_providers_via_behaviour():
-    """ClinePass must NOT be in `openai_compatible_providers`.
-    The drift guard here is the transcription half: a listed provider is picked up
-    by the OpenAI transcription branch instead of raising as unmapped.
-    The body assertions only pin the contract that an unknown kwarg reaches the
-    JSON body flat; they hold for listed providers too, so they do not detect
-    drift (the request body is identical either way)."""
+def test_unknown_clinepass_parameter_stays_flat():
     captured = {}
 
     def fake_post(self, url, *args, **kwargs):
@@ -342,14 +337,6 @@ def test_clinepass_is_not_in_openai_compatible_providers_via_behaviour():
 
     assert "extra_body" not in captured["body"]
     assert captured["body"].get("custom_vendor_flag") is True
-
-    # Audio transcription should outright fail as unmapped, confirming it
-    # isn't implicitly picked up by OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS
-    with pytest.raises(ValueError, match="Unmapped provider"):
-        litellm.transcription(
-            model="clinepass/deepseek-v4-flash",
-            file=b"fake audio data",
-        )
 
 
 def test_api_base_env_override(monkeypatch):

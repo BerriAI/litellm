@@ -4264,6 +4264,7 @@ class ManagedResponsesWebSocketHandler:
             and requested_model not in authorized_models
         ):
             await self._send_error(
+                400,
                 "Changing models requires a new authorized WebSocket connection",
                 error_type="invalid_request_error",
             )
