@@ -15,6 +15,8 @@ from pydantic import (
     field_validator,
 )
 
+from litellm._logging import verbose_proxy_logger
+
 _LABEL: Final = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _HTTPS_ORIGIN: Final = re.compile(r"https://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?/?")
 
@@ -53,17 +55,15 @@ class ArtifactDomains(BaseModel):
     def validate_data_origins(cls, values: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(dict.fromkeys(_data_origin(value) for value in values))
 
-    def with_saved_defaults(self, stored: Mapping[str, object]) -> "ArtifactDomains | None":
+    def with_saved_defaults(self, stored: Mapping[str, object]) -> "ArtifactDomains":
         """An explicit YAML list, including an empty one, takes precedence over the saved field."""
-        try:
-            return ArtifactDomains.model_validate(
-                {
-                    **{key: stored.get(f"artifact_{key}", ()) for key in ArtifactDomains.model_fields},
-                    **self.model_dump(exclude_unset=True),
-                }
-            )
-        except ValidationError:
-            return None
+        configured: Final = self.model_dump(exclude_unset=True)
+        return ArtifactDomains.model_validate(
+            {
+                key: configured[key] if key in configured else _saved_field(key, stored)
+                for key in ArtifactDomains.model_fields
+            }
+        )
 
     @field_validator("allowed_link_domains", "allowed_image_domains")
     @classmethod
@@ -74,6 +74,19 @@ class ArtifactDomains(BaseModel):
         if not all(_valid_domain(value) for value in normalized):
             raise ValueError("Enter a domain or *.example.org. Only links can use * by itself.")
         return normalized
+
+
+def _saved_field(key: str, stored: Mapping[str, object]) -> object:
+    saved: Final = stored.get(f"artifact_{key}", ())
+    try:
+        ArtifactDomains.model_validate({key: saved})
+    except ValidationError:
+        verbose_proxy_logger.warning(
+            "Ignoring invalid stored artifact viewer setting %s; defaulting to empty",
+            f"artifact_{key}",
+        )
+        return ()
+    return saved
 
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
