@@ -5324,6 +5324,54 @@ class TestMCPApprovalWorkflow:
         assert "stdio" in str(exc_info.value.detail).lower()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("ssl_verify", "status_code", "detail"),
+        (
+            (
+                False,
+                400,
+                {
+                    "error": (
+                        "mcp_info.ssl_verify: false cannot be submitted via the user registration workflow. "
+                        "Ask a proxy admin to turn off certificate verification for this server via "
+                        "POST or PUT /v1/mcp/server or in config.yaml."
+                    )
+                },
+            ),
+            (True, 500, {"error": "Database not connected. Connect a database to your proxy"}),
+        ),
+        ids=("false_is_refused", "true_reaches_the_database_step"),
+    )
+    async def test_register_mcp_server_refuses_only_turning_certificate_verification_off(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        ssl_verify: bool,
+        status_code: int,
+        detail: dict[str, str],
+    ) -> None:
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import (
+            register_mcp_server,
+        )
+
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+        payload: Final = NewMCPServerRequest(
+            alias="self-signed",
+            url="https://internal.example.com/mcp",
+            transport=MCPTransport.http,
+            mcp_info={"ssl_verify": ssl_verify},
+        )
+        user_auth: Final = generate_mock_user_api_key_auth(
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            team_id="team-123",
+            user_id="user-abc",
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await register_mcp_server(payload=payload, user_api_key_dict=user_auth)
+
+        assert (exc_info.value.status_code, exc_info.value.detail) == (status_code, detail)
+
+    @pytest.mark.asyncio
     async def test_register_mcp_server_sets_pending_review(self):
         from litellm.proxy._types import MCPApprovalStatus
         from litellm.proxy.management_endpoints.mcp_management_endpoints import (
