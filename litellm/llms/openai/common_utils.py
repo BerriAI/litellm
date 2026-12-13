@@ -124,20 +124,13 @@ _GATEWAY_TIMEOUT: Final = 504
 _LONGEST_CAUSE_CHAIN: Final = 10
 
 
-class CreatedButUnreadable(Exception):
-    def __init__(self, failure: Exception) -> None:
-        super().__init__(f"The provider accepted the create, but its answer could not be read: {failure}")
+class CreatedButUnreadable(BaseLLMException):
+    pass
 
 
 _WIRE_FAILURES: Final = (httpx.TransportError, httpx.HTTPStatusError, openai.APIStatusError)
 _LITELLM_WRAPPERS: Final = (openai.APIError, BaseLLMException)
-_ERRORS_LITELLM_WRAPS_IMPLICITLY: Final = (
-    BaseLLMException,
-    Timeout,
-    httpx.TransportError,
-    httpx.HTTPStatusError,
-    CreatedButUnreadable,
-)
+_ERRORS_LITELLM_WRAPS_IMPLICITLY: Final = (BaseLLMException, Timeout, httpx.TransportError, httpx.HTTPStatusError)
 
 
 def _cannot_have_created(error: openai.APIError) -> bool:
@@ -244,7 +237,9 @@ def read_create_answer(read: Callable[[], _CreatedT]) -> _CreatedT:
     except (BaseLLMException, openai.APIError):
         raise
     except Exception as failure:
-        raise CreatedButUnreadable(failure) from failure
+        raise CreatedButUnreadable(
+            status_code=502, message=f"The provider accepted the create, but its answer could not be read: {failure}"
+        ) from failure
 
 
 def create_may_already_exist(error: BaseException) -> bool:
