@@ -53,6 +53,18 @@ const buildSettingsResponse = (overrides?: Partial<Record<string, unknown>>) => 
 });
 
 describe("UISettings", () => {
+  it("lets a proxy admin enable Lens self-service", () => {
+    mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
+    const mutate = vi.fn();
+    mockUseUpdateUISettings.mockReturnValue({ mutate, isPending: false, error: null });
+    render(<UISettings />);
+
+    const toggle = screen.getByRole("switch", { name: "Allow users to opt out of Lens collection" });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(mutate).toHaveBeenCalledWith({ allow_lens_self_opt_out: true }, expect.any(Object));
+  });
+
   it.each([
     ["No access", "none"],
     ["Own and team usage", "own_and_team_usage"],
@@ -339,5 +351,63 @@ describe("UISettings", () => {
       }),
     );
     expect(toast.success).toHaveBeenCalledWith("UI settings updated successfully");
+  });
+
+  it("should turn on UI Theme image uploads through the UI settings update", () => {
+    const mutateMock = vi.fn();
+    mockUseUpdateUISettings.mockReturnValue({ mutate: mutateMock, isPending: false, error: null });
+
+    render(<UISettings />);
+
+    act(() => {
+      fireEvent.click(screen.getByRole("switch", { name: "Allow UI Theme image uploads" }));
+    });
+
+    expect(mutateMock).toHaveBeenCalledWith({ enable_ui_theme_image_uploads: true }, expect.any(Object));
+  });
+
+  it.each([
+    { enabled: true, available: false, warns: true },
+    { enabled: true, available: true, warns: false },
+    { enabled: false, available: false, warns: false },
+  ])(
+    "should warn that uploads need S3 logging only when enabled=$enabled and available=$available",
+    ({ enabled, available, warns }) => {
+      const settings = buildSettingsResponse();
+      mockUseUISettings.mockReturnValue({
+        ...settings,
+        data: {
+          ...settings.data,
+          values: { ...settings.data.values, enable_ui_theme_image_uploads: enabled },
+          ui_theme_image_uploads_available: available,
+        },
+      });
+
+      render(<UISettings />);
+
+      const warning = screen.queryByText("S3 logging is not configured, so uploads are not available yet.");
+      expect(warning !== null).toBe(warns);
+    },
+  );
+
+  it("should lock the UI Theme image uploads switch when the config file owns the setting", () => {
+    const settings = buildSettingsResponse();
+    mockUseUISettings.mockReturnValue({
+      ...settings,
+      data: {
+        ...settings.data,
+        values: { ...settings.data.values, enable_ui_theme_image_uploads: true },
+        source: { enable_ui_theme_image_uploads: "config" },
+        ui_theme_image_uploads_available: true,
+      },
+    });
+
+    render(<UISettings />);
+
+    expect(screen.getByRole("switch", { name: "Allow UI Theme image uploads" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByText("Managed by the deployment configuration.")).toBeInTheDocument();
   });
 });

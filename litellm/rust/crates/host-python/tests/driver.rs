@@ -916,3 +916,113 @@ fn cancellation_ends_the_call_without_terminal_dispatch(
         );
     });
 }
+
+#[cfg(unix)]
+#[rstest]
+#[case::aclose_cancelled(false, false, &["started", "begin", "opened", "delivered", "delivered", "adapter.close"])]
+#[case::second_cancel_during_drain(true, true, &["started", "begin", "opened", "delivered", "adapter.close"])]
+fn cancelling_a_piped_stream_while_awaiting_the_pump_aborts_the_pump(
+    #[from(interpreter)] _python: Interpreter,
+    #[case] drain: bool,
+    #[case] cancel_drain: bool,
+    #[case] logged: &[&str],
+) {
+    use std::sync::mpsc;
+    struct DropSignal(mpsc::SyncSender<()>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(());
+        }
+    }
+
+    Python::attach(|py| {
+        let log = Log::default();
+        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
+        let opened = handed(
+            py,
+            run_call(
+                py,
+                move |_, _, ()| {
+                    let guard = DropSignal(dropped_tx);
+                    let stalled = futures_util::stream::once(async move {
+                        let _guard = guard;
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        Ok("late")
+                    });
+                    let initial: Vec<Result<&'static str, support::Error>> = if cancel_drain {
+                        vec![Ok("first")]
+                    } else {
+                        vec![Ok("first"), Ok("second")]
+                    };
+                    Ok(litellm_host::call::hosted_call(
+                        (),
+                        None,
+                        move |(), _, _, _| async move {
+                            Ok(litellm_host::call::CallOutput::Stream {
+                                head: support::streaming_head(drain),
+                                chunks: Box::pin(futures_util::StreamExt::chain(
+                                    futures_util::stream::iter(initial),
+                                    stalled,
+                                )),
+                            })
+                        },
+                    ))
+                },
+                support::PipedStreamingBinding,
+                hooks(&log, HookScript::Plain),
+                PyDict::new(py).unbind(),
+                call_options(true),
+            ),
+            true,
+        )
+        .unwrap();
+        let locals = PyDict::new(py);
+        locals.set_item("opened", opened).unwrap();
+        locals.set_item("cancel_drain", cancel_drain).unwrap();
+        py.run(
+            c"
+import asyncio
+
+async def exercise():
+    stream = await opened
+    assert await stream.__anext__() == 'first'
+    if cancel_drain:
+        task = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        task.cancel()
+    else:
+        assert await stream.__anext__() == b'second'
+        task = asyncio.ensure_future(stream.aclose())
+        await asyncio.sleep(0.05)
+        task.cancel()
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+    except asyncio.CancelledError:
+        return 'cancelled'
+    except TimeoutError:
+        return 'timeout'
+    return 'finished'
+
+outcome = asyncio.run(exercise())
+",
+            Some(&locals),
+            Some(&locals),
+        )
+        .unwrap();
+        let outcome: String = locals
+            .get_item("outcome")
+            .unwrap()
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(outcome, "cancelled");
+        assert!(
+            dropped_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .is_ok()
+        );
+        assert_eq!(log.entries(), logged);
+    });
+}

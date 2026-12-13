@@ -44,7 +44,7 @@ class TestGPTImageCostCalculator:
 
     def test_gpt_image_1_cost_no_usage(self):
         """Test that cost returns 0 when no usage data is available"""
-        from litellm.llms.openai.image_generation.cost_calculator import cost_calculator
+        from litellm.cost.image.providers.openai import cost_calculator
 
         image_response = ImageResponse(
             created=1234567890,
@@ -74,7 +74,7 @@ class TestGPTImageCostCalculator:
     def test_gpt_image_1_bills_deployment_output_cost_per_image_without_usage_tokens(
         self, usage: ImageUsage | None
     ) -> None:
-        from litellm.llms.openai.image_generation.cost_calculator import cost_calculator
+        from litellm.cost.image.providers.openai import cost_calculator
 
         image_response = ImageResponse(
             created=1234567890,

@@ -374,7 +374,7 @@ def test_each_provider_gets_its_own_path_key_and_body_and_is_billed(gateway: Gat
         model: Final = _deployment(scenario, handle, provider)
         response: Final = _decide(gateway, model)
         assert response.status_code == 200, response.text
-        assert response.json() == {"model": provider.body_model, "answers": _ANSWERS, "usage": _usage(provider)}
+        assert response.json() == {"model": model, "answers": _ANSWERS, "usage": _usage(provider)}
         assert response.headers["x-litellm-model-group"] == model
         assert math.isclose(float(response.headers.get("x-litellm-response-cost", "0")), expected_spend, rel_tol=1e-9)
         (call,) = _upstream_calls(gateway, handle)
@@ -424,11 +424,6 @@ def test_local_decisions_routes_preserve_wire_auth_usage_and_spend(
         if route == "/v1/systemone"
         else {"input": _LOCAL_STATE, "questions": list(_LOCAL_OPENAI_QUESTIONS)}
     )
-    expected_reply: Final = (
-        native_reply
-        if route == "/v1/systemone"
-        else {"model": provider.body_model, "answers": list(_LOCAL_OPENAI_ANSWERS), "usage": dict(_LOCAL_OPENAI_USAGE)}
-    )
     with gateway.scenario() as scenario:
         handle: Final = _register(scenario, dict(native_reply))
         model: Final = scenario.model(
@@ -436,7 +431,11 @@ def test_local_decisions_routes_preserve_wire_auth_usage_and_spend(
         )
         response: Final = gateway.request("POST", route, {"model": model, **request_body})
         assert response.status_code == 200, response.text
-        assert response.json() == expected_reply
+        assert response.json() == (
+            {**native_reply, "model": model}
+            if route == "/v1/systemone"
+            else {"model": model, "answers": list(_LOCAL_OPENAI_ANSWERS), "usage": dict(_LOCAL_OPENAI_USAGE)}
+        )
         assert response.headers["x-litellm-model-group"] == model
         assert float(response.headers.get("x-litellm-response-cost", "0")) == 0.0
         (call,) = _upstream_calls(gateway, handle)

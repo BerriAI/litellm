@@ -22,6 +22,8 @@ class VertexGeminiTranscriptionContent(TypedDict):
 
 class VertexGeminiTranscriptionAudioConfig(TypedDict, total=False):
     languageCodes: ReadOnly[tuple[str, ...]]
+    wordTimestamp: ReadOnly[bool]
+    diarization: ReadOnly[bool]
 
 
 class VertexGeminiTranscriptionGenerationConfig(TypedDict):
@@ -33,10 +35,26 @@ class VertexGeminiTranscriptionRequest(TypedDict):
     generationConfig: ReadOnly[VertexGeminiTranscriptionGenerationConfig]
 
 
+class VertexGeminiTranscriptionWord(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    word: str | None = None
+    startOffset: str | None = None
+    endOffset: str | None = None
+
+
+class VertexGeminiAudioTranscription(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    speakerLabel: str | None = None
+    words: tuple[VertexGeminiTranscriptionWord, ...] = ()
+
+
 class VertexGeminiTranscriptionResponsePart(LiteLLMBaseModel):
     model_config = ConfigDict(extra="ignore")
 
     text: str | None = None
+    audioTranscription: VertexGeminiAudioTranscription | None = None
 
 
 class VertexGeminiTranscriptionResponseContent(LiteLLMBaseModel):

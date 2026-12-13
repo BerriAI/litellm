@@ -22,6 +22,7 @@ from litellm.constants import (
     PROMPT_INJECTION_HEURISTICS_MAX_THREADS,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.lens.policy import lens_calls_owned_by
 from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_injection_detection_default_pt,
 )
@@ -180,8 +181,14 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             is_prompt_attack = False
 
             if self.prompt_injection_params is not None:
+                run_default_heuristics: Final = (
+                    self.prompt_injection_params.fail_closed
+                    and "heuristics_check" not in self.prompt_injection_params.model_fields_set
+                    and not self.prompt_injection_params.vector_db_check
+                    and not self.prompt_injection_params.llm_api_check
+                )
                 # 1. check if heuristics check turned on
-                if self.prompt_injection_params.heuristics_check is True:
+                if self.prompt_injection_params.heuristics_check is True or run_default_heuristics:
                     is_prompt_attack = await self.check_user_input_similarity_off_loop(formatted_prompt)
                     if is_prompt_attack is True:
                         raise HTTPException(
@@ -216,6 +223,11 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             verbose_proxy_logger.exception(
                 "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
             )
+            if self.prompt_injection_params is not None and self.prompt_injection_params.fail_closed:
+                raise HTTPException(
+                    status_code=500,
+                    detail={"error": "Prompt injection detection failed."},
+                ) from e
 
     async def async_moderation_hook(
         self,
@@ -253,16 +265,17 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             and self.llm_router is not None
         ):
             # make a call to the llm api
-            response: Final = await self.llm_router.acompletion(
-                model=self.prompt_injection_params.llm_api_name,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": prompt_injection_system_prompt,
-                    },
-                    {"role": "user", "content": formatted_prompt},
-                ],
-            )
+            with lens_calls_owned_by(user_api_key_dict):
+                response: Final = await self.llm_router.acompletion(
+                    model=self.prompt_injection_params.llm_api_name,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": prompt_injection_system_prompt,
+                        },
+                        {"role": "user", "content": formatted_prompt},
+                    ],
+                )
 
             self.print_verbose(f"Received LLM Moderation response: {response}")
             self.print_verbose(f"llm_api_fail_call_string: {self.prompt_injection_params.llm_api_fail_call_string}")

@@ -13,6 +13,7 @@ from typing import Final
 
 import pytest
 
+from litellm.constants import REDACTED_BY_LITELLM
 from litellm.integrations.otel import GenAIOperation
 from litellm.integrations.otel.mappers import (
     GenAIMapper,
@@ -692,6 +693,33 @@ def test_langfuse_mapper_sends_release_and_version_on_root_and_generation():
     assert all(generation[key] == value for key, value in root.items())
     assert root.keys() <= LangfuseMapper.LLM_CALL_ATTRIBUTES
     assert root.keys().isdisjoint(LangfuseMapper().map(_llm_call(trace=TraceControls(release="", version=None))))
+
+
+@pytest.mark.parametrize(
+    ("controls", "masked"),
+    [
+        (TraceControls(mask_input=True), (True, False)),
+        (TraceControls(mask_output=True), (False, True)),
+        (TraceControls(mask_input=True, mask_output=True), (True, True)),
+    ],
+)
+def test_langfuse_mapper_masks_the_generation_content_the_caller_asked_to_mask(
+    controls: TraceControls, masked: tuple[bool, bool]
+) -> None:
+    keys: Final = ("langfuse.observation.input", "langfuse.observation.output")
+    plain: Final = LangfuseMapper().map(_llm_call())
+    attrs: Final = LangfuseMapper().map(_llm_call(trace=controls))
+    assert tuple(attrs[key] for key in keys) == tuple(
+        REDACTED_BY_LITELLM if mask else plain[key] for key, mask in zip(keys, masked)
+    )
+    assert "Sunny." in str(plain["langfuse.observation.output"])
+
+
+def test_langfuse_mapper_masks_nothing_when_the_call_carries_no_content():
+    controls: Final = TraceControls(mask_input=True, mask_output=True)
+    attrs: Final = LangfuseMapper().map(_llm_call(messages_in=(), choices_out=(), trace=controls))
+    assert "langfuse.observation.input" not in attrs
+    assert "langfuse.observation.output" not in attrs
 
 
 def test_langfuse_mapper_skips_when_no_messages():

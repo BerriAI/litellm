@@ -1,9 +1,9 @@
 from typing import Final
 
-import litellm
 import pytest
 
-from litellm.cost_calculator import completion_cost
+import litellm
+from litellm.cost.entry import completion_cost
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 
 
