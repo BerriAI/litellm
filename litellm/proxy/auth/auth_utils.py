@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import re
 import sys
@@ -890,6 +891,32 @@ def _banned_param_error(param: str) -> ValueError:
     )
 
 
+def _is_credential_document(api_key: object) -> bool:
+    """Recognize objects, including the two JSON layers accepted by SAP service keys."""
+    if isinstance(api_key, str) and not api_key.lstrip().startswith(("{", '"')):
+        return False
+    if not isinstance(api_key, (str, bytes, bytearray)):
+        return isinstance(api_key, Mapping)
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(json.loads(api_key))
+        return isinstance(decoded, dict) or (isinstance(decoded, str) and isinstance(json.loads(decoded), dict))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    except (RecursionError, ValueError):
+        # Fail closed when the JSON decoder hits its nesting or integer limit.
+        return True
+
+
+def reject_unopted_credential_document(api_key: object, general_settings: Mapping[str, object]) -> None:
+    """A fallback may use a different provider, so a model group's permission cannot authorize a document."""
+    if general_settings.get("allow_client_side_credentials") is not True and _is_credential_document(api_key):
+        raise ValueError(
+            "Rejected Request: api_key is not allowed in request body or forwarded x-api-key headers as a JSON object. "
+            "Set `general_settings.allow_client_side_credentials: true` in config.yaml to allow credential documents. "
+            "This proxy-wide setting also permits other credential and endpoint overrides."
+        )
+
+
 def _check_banned_params(
     body: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -920,6 +947,8 @@ def _check_banned_params(
         reject_federated_credential_reference(body)
         if rejects_secret_references:
             _reject_secret_references(body)
+    if "api_key" in body:
+        reject_unopted_credential_document(body["api_key"], general_settings)
     for param in banned_params:
         if param not in body:
             continue
