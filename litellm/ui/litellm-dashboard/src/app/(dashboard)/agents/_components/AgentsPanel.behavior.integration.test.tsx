@@ -274,6 +274,27 @@ describe("AgentsPanel", () => {
     expect(screen.getByText("refund-bot")).toBeInTheDocument();
   });
 
+  it("shows a late full list after health filtering is disabled", async () => {
+    const initial = Promise.withResolvers<{ agents: Agent[] }>();
+    const other = { ...refundBot, agent_id: "agent-2", agent_name: "other-bot" };
+    vi.mocked(networking.getAgentsList)
+      .mockReturnValueOnce(initial.promise)
+      .mockRejectedValueOnce(new Error("Unavailable"))
+      .mockResolvedValueOnce({ agents: [refundBot] })
+      .mockRejectedValueOnce(new Error("Unavailable"));
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+
+    const healthCheck = screen.getByRole("switch");
+    await user.click(healthCheck);
+    await waitFor(() => expect(healthCheck).toBeChecked());
+    await user.click(healthCheck);
+    await waitFor(() => expect(healthCheck).not.toBeChecked());
+    await act(async () => initial.resolve({ agents: [refundBot, other] }));
+
+    expect(await screen.findByText("other-bot")).toBeInTheDocument();
+  });
+
   it("should delete an agent through the ⋯ menu and confirm modal, then refetch", async () => {
     const user = userEvent.setup();
     vi.mocked(networking.getAgentsList).mockResolvedValue({

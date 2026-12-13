@@ -440,7 +440,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
         />
       ) : (
         <AgentsTable
-          agents={healthyAgents ?? agentsList ?? []}
+          agents={healthCheckEnabled ? healthyAgents ?? agentsList ?? [] : agentsList ?? healthyAgents ?? []}
           isLoading={isLoading}
           isAdmin={isAdmin}
           healthCheckEnabled={healthCheckEnabled}
