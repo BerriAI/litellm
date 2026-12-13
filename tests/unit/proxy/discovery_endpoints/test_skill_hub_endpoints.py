@@ -2616,29 +2616,30 @@ async def test_scheduled_refresh_continues_after_one_skill_cannot_be_read(schedu
 
 
 @pytest.mark.asyncio
-async def test_scheduled_refresh_that_outlasts_its_interval_keeps_the_result_of_the_later_run(
-    scheduled_hub: HubClient,
+async def test_scheduled_refresh_that_finishes_after_a_later_run_does_not_replace_the_later_result(
+    scheduled_hub: HubClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from litellm.proxy.common_utils.periodic_reload_schedule import record_reload_run
-    from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import run_scheduled_skill_refresh
+    from litellm.proxy.discovery_endpoints import skill_hub_auto_refresh
 
     hub: Final = scheduled_hub
     prisma: Final = proxy_server.prisma_client
     await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
-    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
-    await _make_refresh_overdue(hub)
-    later_run: Final = REFRESH_NOW + timedelta(hours=6)
+    later_runs: Final[list[SkillHubRefreshResult | None]] = []
 
-    async def another_worker_claims_the_next_interval_during_the_download(_request: httpx.Request) -> httpx.Response:
-        await record_reload_run(prisma, "skill_hub_refresh_config", later_run)
-        return httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+    async def a_later_run_starts_and_finishes_during_the_first_download(_request: httpx.Request) -> httpx.Response:
+        hub.upstream.side_effect = None
+        hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
+        monkeypatch.setattr(skill_hub_auto_refresh, "utc_now", lambda: REFRESH_NOW + timedelta(hours=6))
+        later_runs.append(await skill_hub_auto_refresh.run_scheduled_skill_refresh(prisma))
+        return httpx.Response(503)
 
-    hub.upstream.side_effect = another_worker_claims_the_next_interval_during_the_download
-    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
+    hub.upstream.side_effect = a_later_run_starts_and_finishes_during_the_first_download
+    first_run: Final = await skill_hub_auto_refresh.run_scheduled_skill_refresh(prisma)
 
+    assert later_runs == [SkillHubRefreshResult(refreshed=(NAME,))]
+    assert first_run is not None and [skip.name for skip in first_run.skipped] == [NAME], first_run
     status: Final = (await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))).json()
-    assert datetime.fromisoformat(status["last_run"]) == later_run
-    assert status["last_result"] == {"refreshed": [], "unchanged": [NAME], "skipped": []}, status
+    assert status["last_result"] == {"refreshed": [NAME], "unchanged": [], "skipped": []}, status
 
 
 @pytest.mark.asyncio

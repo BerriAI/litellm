@@ -1,10 +1,11 @@
 from collections.abc import Callable
+from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Annotated, Final
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import ValidationError
+from pydantic import ConfigDict, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.plugin_upload import (
@@ -29,6 +30,7 @@ from litellm.proxy.common_utils.periodic_reload_schedule import (
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.database import DatabaseDep
 from litellm.repositories.config_repository import ConfigRepository
+from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.skill_hub import (
     SkillHubRefreshResult,
     SkillHubRefreshSchedule,
@@ -142,10 +144,7 @@ async def _run_when_due(prisma_client: "PrismaClient") -> SkillHubRefreshResult 
         len(summary.unchanged),
         len(summary.skipped),
     )
-    latest: Final = await read_reload_schedule(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME)
-    superseded: Final = latest is not None and latest.last_run_at is not None and latest.last_run_at > current_time
-    if not superseded:
-        await ConfigRepository(prisma_client).set_param(SKILL_HUB_REFRESH_RESULT_PARAM_NAME, summary.model_dump())
+    await _store_result_unless_a_later_run_finished_first(prisma_client, summary, current_time)
     return summary
 
 
@@ -159,22 +158,42 @@ async def run_scheduled_skill_refresh(prisma_client: "PrismaClient") -> SkillHub
         return None
 
 
-async def _last_result(prisma_client: "PrismaClient") -> SkillHubRefreshResult | None:
+class _FinishedRun(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    claimed_at: datetime
+    result: SkillHubRefreshResult
+
+
+async def _last_finished_run(prisma_client: "PrismaClient") -> _FinishedRun | None:
     stored: Final = await ConfigRepository(prisma_client).get_param(SKILL_HUB_REFRESH_RESULT_PARAM_NAME)
     try:
-        return SkillHubRefreshResult.model_validate(stored.param_value) if stored is not None else None
+        return _FinishedRun.model_validate(stored.param_value) if stored is not None else None
     except ValidationError:
         return None
 
 
+async def _store_result_unless_a_later_run_finished_first(
+    prisma_client: "PrismaClient", result: SkillHubRefreshResult, claimed_at: datetime
+) -> None:
+    stored: Final = await _last_finished_run(prisma_client)
+    if stored is not None and stored.claimed_at > claimed_at:
+        return
+    await ConfigRepository(prisma_client).set_param(
+        SKILL_HUB_REFRESH_RESULT_PARAM_NAME,
+        _FinishedRun(claimed_at=claimed_at, result=result).model_dump(mode="json"),
+    )
+
+
 async def _schedule_response(prisma_client: "PrismaClient") -> SkillHubRefreshSchedule:
     schedule: Final = await read_reload_schedule(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME)
+    finished: Final = await _last_finished_run(prisma_client)
     return SkillHubRefreshSchedule(
         scheduled=schedule is not None and schedule.interval_hours is not None,
         interval_hours=schedule.interval_hours if schedule is not None else None,
         last_run=schedule.last_run_at if schedule is not None else None,
         next_run=next_run_at(schedule) if schedule is not None else None,
-        last_result=await _last_result(prisma_client),
+        last_result=finished.result if finished is not None else None,
     )
 
 
