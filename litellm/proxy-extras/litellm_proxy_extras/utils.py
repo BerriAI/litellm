@@ -20,6 +20,7 @@ from litellm_proxy_extras._redaction import _redact_credentials
 from litellm_proxy_extras.migration_dry_run import dry_run
 from litellm_proxy_extras.migration_dry_run import report as dry_run_report
 from litellm_proxy_extras.migration_lock import held_migration_lock
+from litellm_proxy_extras.migration_recovery import RESOURCE_VERSION_MIGRATION
 from litellm_proxy_extras.prisma_toolchain import (
     PRISMA_COMMAND_TIMEOUT_ENV_VAR,
     PRISMA_MIGRATE_DEPLOY_TIMEOUT_ENV_VAR,
@@ -1486,6 +1487,164 @@ class ProxyExtrasDBManager:
             schema_path=schema_path,
             prisma_command=prisma_command,
             prisma_env=prisma_env,
+        )
+
+    @staticmethod
+    def _resource_version_drift(connection: "psycopg.Connection[tuple[object, ...]]", schema: str) -> str | None:
+        """Check existing objects before adoption and require the full schema after migration."""
+        import psycopg
+        from psycopg import sql
+
+        migration: Final = RESOURCE_VERSION_MIGRATION.parent.name
+        catalog: Final = sql.SQL(
+            """WITH storage AS (
+                   SELECT to_regclass(%s) AS agents, to_regclass(%s) AS history,
+                          to_regclass(%s) AS guard, %s AS applied, has_schema_privilege(oid, 'CREATE') AS can_create
+                   FROM pg_namespace WHERE nspname = %s
+               ), history_columns(name, data_type, required, default_expr) AS (
+                   VALUES ('id', 'pg_catalog.text', TRUE, NULL),
+                          ('resource_type', 'pg_catalog.text', TRUE, NULL),
+                          ('resource_id', 'pg_catalog.text', TRUE, NULL),
+                          ('config', 'pg_catalog.jsonb', FALSE, NULL),
+                          ('made_from', 'pg_catalog.int4', FALSE, NULL),
+                          ('from_proposal', 'pg_catalog.bool', TRUE, 'false'),
+                          ('schema_version', 'pg_catalog.int4', TRUE, '1'),
+                          ('restored_from', 'pg_catalog.int4', FALSE, NULL),
+                          ('version', 'pg_catalog.int4', FALSE, NULL),
+                          ('status', 'pg_catalog.text', TRUE, NULL),
+                          ('team_id', 'pg_catalog.text', FALSE, NULL),
+                          ('review_team_id', 'pg_catalog.text', FALSE, NULL),
+                          ('created_by', 'pg_catalog.text', TRUE, NULL),
+                          ('decided_by', 'pg_catalog.text', FALSE, NULL),
+                          ('note', 'pg_catalog.text', FALSE, NULL),
+                          ('created_at', 'pg_catalog.timestamp', TRUE, 'CURRENT_TIMESTAMP'),
+                          ('decided_at', 'pg_catalog.timestamp', FALSE, NULL)
+               ), expected_checks(name, expression) AS (
+                   -- Match pg_get_expr's identifier quoting and type visibility in this session.
+                   VALUES ('LiteLLM_ResourceVersion_deployed_has_version',
+                           format($$((%%I = 'deployed'::%%s) = (%%I IS NOT NULL))$$,
+                                  'status', 'pg_catalog.text'::regtype, 'version')),
+                          ('LiteLLM_ResourceVersion_proposed_is_undecided',
+                           format($$(((%%I = 'proposed'::%%s) = (%%I IS NULL)) AND ((%%I = 'proposed'::%%s) = (%%I IS NULL)))$$,
+                                  'status', 'pg_catalog.text'::regtype, 'decided_by',
+                                  'status', 'pg_catalog.text'::regtype, 'decided_at'))
+               ), expected_indexes(name, key_columns, is_unique, is_primary) AS (
+                   VALUES ('LiteLLM_ResourceVersion_pkey', ARRAY['id'], TRUE, TRUE),
+                          ('LiteLLM_ResourceVersion_resource_type_resource_id_version_key',
+                           ARRAY['resource_type', 'resource_id', 'version'], TRUE, FALSE),
+                          ('LiteLLM_ResourceVersion_status_created_at_id_idx',
+                           ARRAY['status', 'created_at', 'id'], FALSE, FALSE),
+                          ('LiteLLM_ResourceVersion_review_team_id_idx', ARRAY['review_team_id'], FALSE, FALSE),
+                          ('LiteLLM_ResourceVersion_created_by_created_at_idx',
+                           ARRAY['created_by', 'created_at'], FALSE, FALSE)
+               ), history_indexes AS (
+                   SELECT relname, indisvalid, indisready, indpred IS NULL AS unconditional, indisunique, indisprimary,
+                          (to_jsonb(i)->>'indnullsnotdistinct')::boolean IS TRUE AS nulls_equal, indnatts,
+                          ARRAY(
+                              SELECT attname::pg_catalog.text FROM unnest(indkey) WITH ORDINALITY AS key(attnum, position)
+                              JOIN pg_attribute a ON a.attrelid = indrelid AND a.attnum = key.attnum
+                              -- indclass excludes INCLUDE columns, including on servers without indnkeyatts.
+                              WHERE NOT a.attisdropped AND key.position <= cardinality(indclass) ORDER BY key.position
+                          ) AS keys
+                   FROM storage JOIN pg_index i ON indrelid = history JOIN pg_class ON oid = indexrelid
+               ), missing(name) AS (
+                   SELECT 'LiteLLM_AgentsTable.version' FROM storage WHERE (applied OR EXISTS (
+                       SELECT FROM pg_attribute WHERE attrelid = agents AND attname = 'version' AND NOT attisdropped
+                   )) AND NOT EXISTS (
+                       SELECT FROM pg_attribute JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
+                       WHERE attrelid = agents AND atttypid = 'pg_catalog.int4'::regtype
+                       AND attname = 'version' AND NOT attisdropped
+                       AND attnotnull AND pg_get_expr(adbin, adrelid) = '0'
+                   )
+                   UNION ALL
+                   SELECT 'LiteLLM_ResourceVersion' FROM storage WHERE applied AND history IS NULL
+                   UNION ALL
+                   SELECT 'LiteLLM_ResourceVersion.' || name FROM history_columns CROSS JOIN storage
+                   WHERE history IS NOT NULL AND NOT EXISTS (
+                       SELECT FROM pg_attribute LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
+                       WHERE attrelid = history AND attname = history_columns.name AND NOT attisdropped
+                       AND atttypid = data_type::regtype AND attnotnull = required
+                       AND pg_get_expr(adbin, adrelid) IS NOT DISTINCT FROM default_expr
+                   )
+                   UNION ALL
+                   SELECT 'LiteLLM_ResourceVersion.' || a.attname FROM storage
+                   JOIN pg_attribute a ON a.attrelid = history
+                   WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attnotnull AND NOT a.atthasdef
+                   AND a.attidentity = '' AND NOT EXISTS (SELECT FROM history_columns WHERE name = a.attname)
+                   UNION ALL
+                   -- An extra unique key must allow multiple pending proposals per resource.
+                   SELECT relname FROM history_indexes WHERE indisunique
+                   AND NOT EXISTS (SELECT FROM expected_indexes WHERE name = relname)
+                   AND NOT ('id' = ANY(keys) OR
+                            (NOT nulls_equal AND keys @> ARRAY['resource_type', 'resource_id', 'version']))
+                   UNION ALL
+                   SELECT name FROM expected_checks CROSS JOIN storage
+                   LEFT JOIN pg_constraint c ON c.conrelid = history AND c.conname = expected_checks.name
+                   WHERE history IS NOT NULL AND (
+                       (applied AND (c.oid IS NULL OR NOT c.convalidated))
+                       OR (c.oid IS NOT NULL AND (c.contype <> 'c'
+                           OR pg_get_expr(c.conbin, c.conrelid) IS DISTINCT FROM expected_checks.expression))
+                   )
+                   UNION ALL
+                   SELECT 'LiteLLM_ResourceVersion_review_team_id_fkey' FROM storage
+                   WHERE history IS NOT NULL AND NOT EXISTS (
+                       SELECT FROM pg_constraint c
+                       JOIN pg_attribute a ON a.attrelid = history AND a.attname = 'review_team_id'
+                       JOIN pg_class t ON t.oid = c.confrelid AND t.relname = 'LiteLLM_TeamTable'
+                       JOIN pg_attribute k ON k.attrelid = t.oid AND k.attname = 'team_id'
+                       WHERE c.conrelid = history AND c.contype = 'f' AND c.convalidated
+                         AND c.conkey = ARRAY[a.attnum] AND c.confkey = ARRAY[k.attnum]
+                         AND c.confdeltype = 'n' AND c.confupdtype = 'n'
+                         AND t.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = history)
+                   )
+                   UNION ALL
+                   SELECT 'LiteLLM_ResourceVersion_storage_guard' FROM storage
+                   WHERE (guard IS NOT NULL OR (applied AND can_create)
+                          OR (NOT can_create AND EXISTS (
+                              SELECT FROM pg_class WHERE oid IN (agents, history) AND pg_has_role(relowner, 'USAGE')
+                          )))
+                   AND 2 <> (
+                       SELECT count(DISTINCT d.refobjid)
+                       FROM pg_rewrite r JOIN pg_depend d ON d.objid = r.oid AND d.classid = 'pg_rewrite'::regclass
+                       JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+                       WHERE r.ev_class = guard AND r.rulename = '_RETURN' AND d.refclassid = 'pg_class'::regclass
+                       AND d.refobjid IN (agents, history) AND a.attname = 'version' AND NOT a.attisdropped
+                   )
+                   UNION ALL
+                   SELECT name FROM expected_indexes CROSS JOIN storage
+                   -- The migration builds absent secondary indexes, but skips existing names.
+                   WHERE (applied OR (is_primary AND history IS NOT NULL)
+                          OR to_regclass(format('%%I.%%I', %s::text, name)) IS NOT NULL) AND NOT EXISTS (
+                       SELECT FROM history_indexes WHERE relname = expected_indexes.name
+                       AND indisvalid AND indisready AND unconditional
+                       AND indisunique = is_unique AND indisprimary = is_primary
+                       AND NOT nulls_equal AND indnatts = cardinality(key_columns) AND keys = key_columns
+                   )
+               )
+               SELECT name FROM missing ORDER BY name"""
+        )
+        tables: Final = (
+            sql.Identifier(schema, "LiteLLM_AgentsTable").as_string(),
+            sql.Identifier(schema, "LiteLLM_ResourceVersion").as_string(),
+            sql.Identifier(schema, "LiteLLM_ResourceVersion_storage_guard").as_string(),
+        )
+        applied: Final = sql.SQL(
+            """SELECT FROM {} WHERE migration_name = %s AND finished_at IS NOT NULL
+               AND rolled_back_at IS NULL LIMIT 1"""
+        ).format(sql.Identifier(schema, "_prisma_migrations"))
+        try:
+            recorded = connection.execute(applied, (migration,)).fetchone() is not None
+        except psycopg.errors.UndefinedTable:
+            recorded = False
+        except psycopg.errors.InsufficientPrivilege:
+            recorded = True
+        rows: Final = connection.execute(catalog, (*tables, recorded, schema, schema)).fetchall()
+        if not rows:
+            return None
+        missing: Final = ", ".join(str(name) for (name,) in rows)
+        return (
+            f"Migration {migration} has missing or incompatible storage: {missing}. "
+            "Stop old schema updates and verify a backup before recovery. Recreating storage cannot restore lost data."
         )
 
     @staticmethod
