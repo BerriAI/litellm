@@ -2697,6 +2697,11 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         strict=True,
         description="Resolve os.environ/ references in the api_key and api_base of team-submitted guardrails, as config guardrails do. When false, those values stay as submitted.",
     )
+    team_guardrails_apply_to_all_teams: bool = Field(
+        False,
+        strict=True,
+        description="Run a team-submitted guardrail on every team's requests. When false, it runs only on requests whose key belongs to the submitting team. A change applies to loaded guardrails at their next sync from the database.",
+    )
     max_in_flight_requests_per_worker: int | None = Field(
         None, gt=0, description="maximum concurrent requests handled by each worker"
     )
