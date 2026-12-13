@@ -2185,16 +2185,29 @@ async def _show_no_redis_warning() -> bool:
     return await no_redis_on_multiple_workers()
 
 
-def env_credential_login_enabled() -> bool:
-    from litellm.proxy.auth.login_utils import is_env_credential_login_enabled
+def _proxy_general_settings() -> Mapping[str, object]:
     from litellm.proxy.proxy_server import general_settings
 
-    return is_env_credential_login_enabled(general_settings)
+    return general_settings  # pyright: ignore[reportUnknownVariableType]  # proxy_server.general_settings is untyped dict
+
+
+def env_credential_login_enabled() -> bool:
+    from litellm.proxy.auth.login_utils import is_env_credential_login_enabled
+
+    return is_env_credential_login_enabled(_proxy_general_settings(), allow_secret_manager=False)
+
+
+async def async_env_credential_login_enabled() -> bool:
+    from litellm.proxy.auth.login_utils import async_is_env_credential_login_enabled
+
+    return await async_is_env_credential_login_enabled(_proxy_general_settings())
 
 
 async def _get_health_readiness_details(
     database: Database | None,
     response: Response | None = None,
+    *,
+    allow_secret_manager: bool = True,
 ) -> dict[str, object]:
     """
     Detailed health payload for authenticated diagnostics.
@@ -2234,7 +2247,11 @@ async def _get_health_readiness_details(
         log_level_name: Final = logging.getLevelName(verbose_logger.getEffectiveLevel())
         is_detailed_debug: Final = verbose_logger.isEnabledFor(logging.DEBUG)
         show_no_redis_warning: Final = await _show_no_redis_warning()
-        show_env_credential_login_warning: Final = env_credential_login_enabled()
+        # The public probe keeps its environment-based warning so a remote
+        # Microsoft secret lookup cannot delay its readiness response.
+        show_env_credential_login_warning: Final = (
+            await async_env_credential_login_enabled() if allow_secret_manager else env_credential_login_enabled()
+        )
 
         # check DB
         if database is not None:
@@ -2374,7 +2391,7 @@ async def health_readiness(response: Response, database: DatabaseDep):
         return {"status": "shutting_down"}
 
     if _allow_public_health_readiness_details():
-        return await _get_health_readiness_details(database, response=response)
+        return await _get_health_readiness_details(database, response=response, allow_secret_manager=False)
 
     db_status: Final = await _resolve_public_readiness_db(database, response=response)
     return {"status": "healthy", "db": db_status}
