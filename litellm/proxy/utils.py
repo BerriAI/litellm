@@ -11726,6 +11726,7 @@ async def get_available_models_for_user(
         personal_key_team_visible_models,
     )
     from litellm.proxy.auth.model_checks import (
+        expand_model_access_group_names,
         get_complete_model_list,
         get_key_models,
         get_team_models,
@@ -11774,7 +11775,7 @@ async def get_available_models_for_user(
 
     effective_team_id: Final = team_id or user_api_key_dict.team_id
 
-    access_group_models: Final = (
+    fetched_access_group_models: Final = (
         await _get_access_group_models(
             user_api_key_dict=user_api_key_dict,
             team_object=requested_team_object
@@ -11790,6 +11791,24 @@ async def get_available_models_for_user(
         )
         if key_models or team_models
         else _AccessGroupModels()
+    )
+    access_group_models: Final = _AccessGroupModels(
+        team=tuple(
+            expand_model_access_group_names(
+                names=fetched_access_group_models.team,
+                model_access_groups=model_access_groups,
+                include_model_access_groups=include_model_access_groups or only_model_access_groups,
+                proxy_model_list=proxy_model_list,
+            )
+        ),
+        key=tuple(
+            expand_model_access_group_names(
+                names=fetched_access_group_models.key,
+                model_access_groups=model_access_groups,
+                include_model_access_groups=include_model_access_groups or only_model_access_groups,
+                proxy_model_list=proxy_model_list,
+            )
+        ),
     )
 
     key_model_names: Final = cast("list[str]", user_api_key_dict.models)  # cast-ok: key models are a string array
