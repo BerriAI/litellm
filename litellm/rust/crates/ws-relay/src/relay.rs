@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     notice,
     peer::{ClientSocket, Close, FrameGate, Gated, Provider, ProviderSocket, Received},
-    protocol::{Connect, ErrorKind, Observed, Protocol, Relayed},
+    protocol::{Connect, ErrorKind, Observed, OpenFailure, Protocol, Relayed},
 };
 
 /// Why relaying stopped before the session ended on its own
@@ -56,10 +56,10 @@ where
     let started = Instant::now();
     let opened = match open(&protocol, provider, gate).await {
         Ok(opened) => opened,
-        Err(failed) => {
+        Err((cause, failed)) => {
             fail(&protocol, client, &failed).await;
             tracing::Span::current().record("outcome", "not_connected");
-            return protocol.not_connected();
+            return protocol.not_connected(cause);
         }
     };
     let mut meter = R::Meter::default();
@@ -122,22 +122,24 @@ async fn fail<R: Protocol, C: ClientSocket>(protocol: &R, client: &C, failed: &F
 }
 
 /// Gates the start frame, connects to the provider and sends it
-async fn open<R, P, G>(protocol: &R, provider: &P, gate: &G) -> Result<P::Socket, Failed>
+async fn open<R, P, G>(
+    protocol: &R,
+    provider: &P,
+    gate: &G,
+) -> Result<P::Socket, (OpenFailure, Failed)>
 where
     R: Protocol,
     P: Provider<Target = R::Target>,
     G: FrameGate,
 {
-    let Connect { target, start } = protocol.connect().map_err(|error| relay_failure(&error))?;
+    let Connect { target, start } = protocol
+        .connect()
+        .map_err(|error| open_failure(OpenFailure::Preparation, &error))?;
     let start = match start {
         Some(frame) => match gate.gate(frame).await {
             Ok(Gated::Relay(frame)) => Some(frame),
-            Ok(Gated::Deny(_)) => return Err(Failed::NotAllowed),
-            Err(error) => {
-                return Err(Failed::Relay(notice::scrubbed(
-                    &Report::new(&error).to_string(),
-                )));
-            }
+            Ok(Gated::Deny(_)) => return Err((OpenFailure::GateDenied, Failed::NotAllowed)),
+            Err(error) => return Err(open_failure(OpenFailure::GateError, &error)),
         },
         None => None,
     };
@@ -146,20 +148,29 @@ where
             .connect(&target)
             .await
             .map_err(|error| match error.upstream_response() {
-                Some((status, _)) => Failed::Refused(status),
-                None => relay_failure(&error),
+                Some((status, _)) => (OpenFailure::Refused { status }, Failed::Refused(status)),
+                None if error.timeout().is_some() => {
+                    open_failure(OpenFailure::ConnectTimeout, &error)
+                }
+                None => open_failure(OpenFailure::Connect, &error),
             })?;
     if let Some(start) = start {
         socket
             .send(start)
             .await
-            .map_err(|error| relay_failure(&error))?;
+            .map_err(|error| open_failure(OpenFailure::StartWrite, &error))?;
     }
     Ok(socket)
 }
 
-fn relay_failure(error: &Error) -> Failed {
-    Failed::Relay(notice::scrubbed(&Report::new(error).to_string()))
+fn open_failure(
+    cause: OpenFailure,
+    error: &(impl std::error::Error + 'static),
+) -> (OpenFailure, Failed) {
+    (
+        cause,
+        Failed::Relay(notice::scrubbed(&Report::new(error).to_string())),
+    )
 }
 
 async fn forward<R, S, C, G>(

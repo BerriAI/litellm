@@ -11,8 +11,8 @@ use std::{
 
 use litellm_inference::Error;
 use litellm_ws_relay::{
-    ClientSocket, Close, Connect, ErrorKind, FrameGate, Gated, Observed, Protocol, Provider,
-    ProviderSocket, Received, Relayed, Ungated, relay,
+    ClientSocket, Close, Connect, ErrorKind, FrameGate, Gated, Observed, OpenFailure, Protocol,
+    Provider, ProviderSocket, Received, Relayed, Ungated, relay,
 };
 use parking_lot::Mutex;
 use rstest::rstest;
@@ -38,7 +38,7 @@ impl TestProtocol {
     }
 }
 
-type Outcome = Option<(Vec<String>, Relayed)>;
+type Outcome = Result<(Vec<String>, Relayed), OpenFailure>;
 
 impl Protocol for TestProtocol {
     type Target = &'static str;
@@ -76,12 +76,12 @@ impl Protocol for TestProtocol {
         format!("{kind:?}: {message}")
     }
 
-    fn not_connected(self) -> Outcome {
-        None
+    fn not_connected(self, cause: OpenFailure) -> Outcome {
+        Err(cause)
     }
 
     fn connected(self, meter: Vec<String>, relayed: Relayed) -> Outcome {
-        Some((meter, relayed))
+        Ok((meter, relayed))
     }
 }
 
@@ -126,7 +126,9 @@ struct FakeSocket {
 
 impl ProviderSocket for FakeSocket {
     async fn send(&self, frame: String) -> Result<(), Error> {
-        self.sent.send(frame).unwrap();
+        self.sent
+            .send(frame)
+            .map_err(|_| litellm_http::Error::websocket_closed())?;
         Ok(())
     }
 
@@ -143,7 +145,7 @@ impl ProviderSocket for FakeSocket {
 }
 
 struct FakeProvider {
-    refuse: Option<u16>,
+    connect_error: Option<Error>,
     socket: Mutex<Option<FakeSocket>>,
     contacted: Arc<AtomicBool>,
 }
@@ -155,14 +157,14 @@ impl Provider for FakeProvider {
     async fn connect(&self, target: &&'static str) -> Result<FakeSocket, Error> {
         assert_eq!(*target, "target");
         self.contacted.store(true, Ordering::Relaxed);
-        if let Some(status) = self.refuse {
-            return Err(litellm_http::Error::upstream(status, "refused".to_owned()).into());
+        if let Some(error) = &self.connect_error {
+            return Err(error.clone());
         }
         Ok(self.socket.lock().take().expect("one connection"))
     }
 }
 
-fn provider(refuse: Option<u16>) -> (FakeProvider, Upstream) {
+fn provider(connect_error: Option<Error>) -> (FakeProvider, Upstream) {
     let (sent_tx, sent) = mpsc::unbounded_channel();
     let (script, script_rx) = mpsc::unbounded_channel();
     let closed = Arc::new(AtomicBool::new(false));
@@ -173,7 +175,7 @@ fn provider(refuse: Option<u16>) -> (FakeProvider, Upstream) {
         closed: closed.clone(),
     };
     let provider = FakeProvider {
-        refuse,
+        connect_error,
         socket: Mutex::new(Some(socket)),
         contacted: contacted.clone(),
     };
@@ -386,7 +388,7 @@ async fn a_client_that_ended_the_session_itself_is_not_closed_for_again() {
     let (provider, mut upstream) = provider(None);
     let client = Client::with(vec![Step::Frame("bye"), Step::Disconnect]);
 
-    run(TestProtocol::starting(), &provider, &client, &Ungated).await;
+    connected(run(TestProtocol::starting(), &provider, &client, &Ungated).await);
 
     assert_eq!(upstream.drained(), vec!["start", "bye"]);
 }
@@ -398,12 +400,13 @@ async fn a_client_that_ended_the_session_itself_is_not_closed_for_again() {
 #[case::server_error(500, 1011)]
 #[tokio::test(start_paused = true)]
 async fn a_refused_handshake_tells_the_client_the_status(#[case] status: u16, #[case] code: u16) {
-    let (provider, _upstream) = provider(Some(status));
+    let refusal = litellm_http::Error::upstream(status, "refused".to_owned());
+    let (provider, _upstream) = provider(Some(refusal.into()));
     let client = Client::with(vec![]);
 
     let outcome = run(TestProtocol::starting(), &provider, &client, &Ungated).await;
 
-    assert_eq!(outcome, None);
+    assert_eq!(outcome, Err(OpenFailure::Refused { status }));
     let message = format!("Upstream realtime handshake rejected with HTTP {status}");
     assert_eq!(client.received(), vec![format!("Server: {message}")]);
     assert_eq!(
@@ -427,7 +430,7 @@ async fn a_session_the_protocol_cannot_open_fails_before_the_provider_is_contact
 
     let outcome = run(protocol, &provider, &client, &Ungated).await;
 
-    assert_eq!(outcome, None);
+    assert_eq!(outcome, Err(OpenFailure::Preparation));
     assert!(!upstream.contacted.load(Ordering::Relaxed));
     assert_eq!(
         client.received(),
@@ -450,7 +453,7 @@ async fn a_start_the_gate_denies_never_reaches_the_provider() {
 
     let outcome = run(TestProtocol::starting(), &provider, &client, &DenyAll).await;
 
-    assert_eq!(outcome, None);
+    assert_eq!(outcome, Err(OpenFailure::GateDenied));
     assert!(!upstream.contacted.load(Ordering::Relaxed));
     assert_eq!(client.received(), Vec::<String>::new());
     assert_eq!(
@@ -460,6 +463,65 @@ async fn a_start_the_gate_denies_never_reaches_the_provider() {
             reason: "Session not allowed".to_owned()
         })
     );
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_gate_error_is_a_server_failure_before_connecting() {
+    struct BrokenGate;
+
+    impl FrameGate for BrokenGate {
+        type Error = std::io::Error;
+
+        async fn gate(&self, _: String) -> Result<Gated, Self::Error> {
+            Err(std::io::Error::other("gate unavailable"))
+        }
+    }
+
+    let (provider, upstream) = provider(None);
+    let client = Client::default();
+
+    let outcome = run(TestProtocol::starting(), &provider, &client, &BrokenGate).await;
+
+    assert_eq!(outcome, Err(OpenFailure::GateError));
+    assert!(!upstream.contacted.load(Ordering::Relaxed));
+    assert_eq!(client.received(), vec!["Server: gate unavailable"]);
+    assert_eq!(client.closed().map(|close| close.code), Some(1011));
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn a_timeout_while_opening_is_distinct_from_an_http_refusal() {
+    let elapsed = tokio::time::timeout(Duration::from_secs(1), std::future::pending::<()>())
+        .await
+        .unwrap_err();
+    let (provider, _upstream) = provider(Some(litellm_http::Error::read_timeout(elapsed).into()));
+    let client = Client::default();
+
+    let outcome = run(TestProtocol::starting(), &provider, &client, &Ungated).await;
+
+    assert_eq!(outcome, Err(OpenFailure::ConnectTimeout));
+    assert_eq!(client.closed().map(|close| close.code), Some(1011));
+}
+
+#[rstest]
+#[case::before_start(true, OpenFailure::Connect)]
+#[case::during_start(false, OpenFailure::StartWrite)]
+#[tokio::test(start_paused = true)]
+async fn a_broken_socket_reports_whether_the_relay_attempted_the_start(
+    #[case] broken_on_connect: bool,
+    #[case] expected: OpenFailure,
+) {
+    let connect_error = broken_on_connect.then(|| litellm_http::Error::websocket_closed().into());
+    let (provider, mut upstream) = provider(connect_error);
+    upstream.sent.close();
+    let client = Client::default();
+
+    let outcome = run(TestProtocol::starting(), &provider, &client, &Ungated).await;
+
+    assert_eq!(outcome, Err(expected));
+    assert_eq!(client.received().len(), 1);
+    assert_eq!(client.closed().map(|close| close.code), Some(1011));
 }
 
 #[rstest]
@@ -494,7 +556,7 @@ async fn the_gate_rewrites_relayed_frames_and_answers_denied_ones() {
         upstream.closes(1000);
     });
 
-    run(TestProtocol::starting(), &provider, &client, &Gate).await;
+    connected(run(TestProtocol::starting(), &provider, &client, &Gate).await);
 
     script.await.unwrap();
     assert_eq!(

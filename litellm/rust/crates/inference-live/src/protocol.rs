@@ -5,8 +5,8 @@ use litellm_inference::Error;
 use litellm_llms::{ErrorDetail, base_llm::live::LiveUpstream};
 use litellm_llms_types::formats::live::{MeteredEvent, is_session_close};
 use litellm_ws_relay::{
-    ClientSocket, Connect, ErrorKind, FrameGate, Observed, Protocol, Provider, Relayed,
-    WebSocketTarget,
+    ClientSocket, Connect, ErrorKind, FrameGate, Observed, OpenFailure, Protocol, Provider,
+    Relayed, WebSocketTarget,
 };
 
 use crate::{
@@ -79,8 +79,8 @@ impl Protocol for Live {
         notice::error_event(message, kind)
     }
 
-    fn not_connected(self) -> LiveEnd {
-        LiveEnd::NotConnected
+    fn not_connected(self, cause: OpenFailure) -> LiveEnd {
+        LiveEnd::NotConnected(cause)
     }
 
     fn connected(self, retention: Retention, relayed: Relayed) -> LiveEnd {

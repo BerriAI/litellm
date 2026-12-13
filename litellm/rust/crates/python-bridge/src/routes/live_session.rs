@@ -193,7 +193,7 @@ pub(crate) fn relay_live_session<'py>(
             None => relay(&provider, session, &client, &Ungated).await,
         };
         match end {
-            LiveEnd::NotConnected => Ok(None),
+            LiveEnd::NotConnected(_) => Ok(None),
             LiveEnd::Connected(outcome) => {
                 Python::attach(|py| LiveOutcome::new(py, &outcome)).map(Some)
             }

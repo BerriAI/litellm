@@ -3,7 +3,7 @@ use std::{ops::Deref, sync::Arc};
 use axum::{
     extract::{FromRequestParts, Request, State},
     http::{
-        header::{AUTHORIZATION, AsHeaderName},
+        header::{AUTHORIZATION, AsHeaderName, SEC_WEBSOCKET_PROTOCOL},
         request::Parts,
     },
     middleware::Next,
@@ -55,6 +55,38 @@ impl CredentialExtractor for BearerOrXApiKey {
 
 const API_KEY: &str = "api-key";
 const X_API_KEY: &str = "x-api-key";
+
+/// The standard WebSocket upgrade profile. Hosts with a configured identity header
+/// must handle that header and its origin policy before using this profile.
+pub struct WebSocketKey;
+
+impl CredentialExtractor for WebSocketKey {
+    fn extract(&self, parts: &Parts) -> Result<Credential, Error> {
+        if !blank(parts, AUTHORIZATION) {
+            return Bearer.extract(parts);
+        }
+        if !blank(parts, API_KEY) {
+            return BearerOrXApiKey.extract(parts);
+        }
+        let protocols = single(parts, SEC_WEBSOCKET_PROTOCOL).ok_or(Error::InvalidToken(None))?;
+        let mut offered = protocols
+            .split(',')
+            .filter_map(|item| item.trim().strip_prefix("openai-insecure-api-key."));
+        match (offered.next(), offered.next()) {
+            (Some(value), None) => token(value)
+                .map(Credential::Token)
+                .ok_or(Error::InvalidToken(None)),
+            _ => Err(Error::InvalidToken(None)),
+        }
+    }
+
+    fn reject(&self, parts: &Parts, error: Error) -> Error {
+        if blank(parts, API_KEY) {
+            return error;
+        }
+        BearerOrXApiKey.reject(parts, error)
+    }
+}
 
 fn key_header(parts: &Parts) -> Option<&'static str> {
     if !blank(parts, AUTHORIZATION) {
@@ -200,6 +232,42 @@ mod tests {
             .unwrap()
             .into_parts()
             .0
+    }
+
+    #[rstest]
+    #[case::browser(&[("sec-websocket-protocol", "realtime, openai-insecure-api-key.browser, other")], Some("browser"))]
+    #[case::api_key(&[("api-key", "api"), ("sec-websocket-protocol", "openai-insecure-api-key.browser")], Some("api"))]
+    #[case::authorization(&[("authorization", &*["Bearer", "caller"].join(" ")), ("api-key", "api")], Some("caller"))]
+    #[case::empty_headers(&[("authorization", ""), ("api-key", ""), ("sec-websocket-protocol", "openai-insecure-api-key.browser")], Some("browser"))]
+    #[case::bad_authorization(&[("authorization", "invalid"), ("api-key", "api")], None)]
+    #[case::bad_api_key(&[("api-key", "a b"), ("sec-websocket-protocol", "openai-insecure-api-key.browser")], None)]
+    #[case::http_only(&[("x-api-key", "key")], None)]
+    #[case::missing(&[("sec-websocket-protocol", "realtime")], None)]
+    #[case::empty_key(&[("sec-websocket-protocol", "openai-insecure-api-key.")], None)]
+    #[case::duplicate_keys(&[("sec-websocket-protocol", "openai-insecure-api-key.a, openai-insecure-api-key.b")], None)]
+    #[case::duplicate_header(&[("api-key", "first"), ("api-key", "second")], None)]
+    fn websocket_credential_follows_upgrade_precedence(
+        #[case] headers: &[(&str, &str)],
+        #[case] expected: Option<&str>,
+    ) {
+        let credential = WebSocketKey.extract(&parts(headers));
+        match (credential, expected) {
+            (Ok(Credential::Token(token)), Some(key)) => assert_eq!(token.expose(), key),
+            (Err(Error::InvalidToken(_) | Error::InvalidApiKey(_)), None) => {}
+            _ => panic!("unexpected WebSocket credential selection"),
+        }
+    }
+
+    #[rstest]
+    #[case::api_key(&[("api-key", "key")], true)]
+    #[case::authorization(&[("authorization", &*["Bearer", "caller"].join(" ")), ("api-key", "key")], false)]
+    #[case::browser(&[("x-api-key", "ignored"), ("sec-websocket-protocol", "openai-insecure-api-key.browser")], false)]
+    fn websocket_rejection_names_only_the_header_that_supplied_the_key(
+        #[case] headers: &[(&str, &str)],
+        #[case] api_key: bool,
+    ) {
+        let error = WebSocketKey.reject(&parts(headers), Error::InvalidToken(None));
+        assert_eq!(matches!(error, Error::InvalidApiKey(_)), api_key);
     }
 
     #[rstest]

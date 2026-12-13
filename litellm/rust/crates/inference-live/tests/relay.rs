@@ -5,11 +5,15 @@ use litellm_http::{
     ClientVariant, HttpClientPool, HttpSettings, Resolution, media::PublicDnsResolver,
     websocket::MessageLimit,
 };
-use litellm_inference_live::{Attach, LiveEnd, LiveOutcome, LiveSession, Opening, relay};
-use litellm_llms::base_llm::live::LiveUpstream;
+use litellm_inference_live::{
+    Attach, ClientStart, LiveEnd, LiveOutcome, LiveSession, Opening, read_start, relay,
+};
+use litellm_llms::base_llm::live::{LiveUpstream, start_for_deployment};
 use litellm_llms_types::formats::live::{MeteredEvent, SessionStart};
 use litellm_secret_value::SecretValue;
-use litellm_ws_relay::{ClientSocket, Close, Ungated, WebSocketProvider};
+use litellm_ws_relay::{
+    ClientSocket, Close, OpenFailure, Ungated, WebSocketClient, WebSocketProvider,
+};
 use parking_lot::Mutex;
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -19,7 +23,7 @@ use tokio_tungstenite::{
     tungstenite::{
         Message,
         handshake::server::{ErrorResponse, Request, Response},
-        protocol::{CloseFrame, frame::coding::CloseCode},
+        protocol::{CloseFrame, Role, frame::coding::CloseCode},
     },
 };
 
@@ -179,7 +183,7 @@ fn session(address: SocketAddr, opening: Opening) -> LiveSession {
     }
 }
 
-async fn run(address: SocketAddr, opening: Opening, client: &Client) -> LiveEnd {
+async fn run(address: SocketAddr, opening: Opening, client: &impl ClientSocket) -> LiveEnd {
     let http = HttpClientPool::new(Arc::new(PublicDnsResolver))
         .client(
             &Resolution::from(&HttpSettings::default()).config,
@@ -201,7 +205,7 @@ fn metered(frame: Value) -> MeteredEvent {
 fn outcome(end: LiveEnd) -> LiveOutcome {
     match end {
         LiveEnd::Connected(outcome) => outcome,
-        LiveEnd::NotConnected => panic!("the session should have connected"),
+        LiveEnd::NotConnected(cause) => panic!("the session failed to connect: {cause:?}"),
     }
 }
 
@@ -323,7 +327,7 @@ async fn a_refused_handshake_tells_the_client_the_status_as_a_live_error_event()
 
     let end = run(address, Opening::Start(start()), &client).await;
 
-    assert_eq!(end, LiveEnd::NotConnected);
+    assert_eq!(end, LiveEnd::NotConnected(OpenFailure::Refused { status }));
     let message = format!("Upstream realtime handshake rejected with HTTP {status}");
     assert_eq!(
         client.received(),
@@ -391,4 +395,62 @@ async fn a_join_attaches_without_a_start_frame_and_bills_only_when_it_meters(
     );
     assert_eq!(outcome.billed, Duration::from_secs(billed_seconds));
     assert_eq!(outcome.events, vec![self::metered(closed)]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_rust_client_socket_relays_the_selected_model_and_retains_final_usage() {
+    let (address, _) = provider(None, |mut socket| async move {
+        assert_eq!(
+            text(&mut socket).await,
+            json!({"type":"session.start","session":{"model":"deployment","voice":"test"}})
+        );
+        send(&mut socket, json!({"type":"session.started"})).await;
+        assert_eq!(text(&mut socket).await, json!({"type":"session.close"}));
+        send(
+            &mut socket,
+            json!({"type":"session.closed","usage":{"seconds":7}}),
+        )
+        .await;
+        close(&mut socket, 1000).await;
+    })
+    .await;
+    let (server, peer) = tokio::io::duplex(4096);
+    let client =
+        WebSocketClient::new(WebSocketStream::from_raw_socket(server, Role::Server, None).await);
+    let mut peer = WebSocketStream::from_raw_socket(peer, Role::Client, None).await;
+    let host = async {
+        let ClientStart::Requested(start) = read_start(&client).await.unwrap() else {
+            panic!("expected a Live session request");
+        };
+        assert_eq!(start.session.model, "alias");
+        let opening = Opening::Start(start_for_deployment(start, "deployment"));
+        outcome(run(address, opening, &client).await)
+    };
+    let caller = async {
+        let start = json!({"type":"session.start","session":{"model":"alias","voice":"test"}});
+        peer.send(Message::Text(start.to_string())).await.unwrap();
+        assert_eq!(
+            peer.next().await.unwrap().unwrap(),
+            Message::Text(json!({"type":"session.started"}).to_string())
+        );
+        peer.send(Message::Text(r#"{"type":"session.close"}"#.into()))
+            .await
+            .unwrap();
+        let closed = peer.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&closed).unwrap()["usage"]["seconds"],
+            7
+        );
+        let Message::Close(Some(close)) = peer.next().await.unwrap().unwrap() else {
+            panic!("expected a server close");
+        };
+        assert_eq!(close.code, CloseCode::Normal);
+    };
+    let (outcome, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(host, caller) })
+            .await
+            .expect("the relay should finish without the client disconnecting");
+    assert_eq!(outcome.billed, Duration::from_secs(7));
+    assert!(!outcome.ended_abnormally);
 }

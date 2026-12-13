@@ -7,4 +7,6 @@ mod session;
 
 pub use litellm_inference::Error;
 pub use protocol::relay;
-pub use session::{Attach, CLOSE_DEADLINE, LiveEnd, LiveOutcome, LiveSession, Opening};
+pub use session::{
+    Attach, CLOSE_DEADLINE, ClientStart, LiveEnd, LiveOutcome, LiveSession, Opening, read_start,
+};
