@@ -133,6 +133,10 @@ def is_loopback_host(host: str) -> bool:
     return effective.is_loopback or effective.is_unspecified
 
 
+class BlockedAddressError(SSRFError):
+    """Raised when a URL resolves to an address outbound requests may not reach."""
+
+
 def encode_url_path_segment(value: object, *, field_name: str = "path parameter") -> str:
     """Percent-encode one user-controlled URL path segment.
 
@@ -353,10 +357,10 @@ def _resolve_host(hostname: str, port: int) -> Sequence[tuple[int, int, int, str
     return addrinfo
 
 
-def _checked_ip(sockaddr: _SockAddr, *, invalid_host: type[SSRFError]) -> str:
+def _checked_ip(sockaddr: _SockAddr, *, invalid_host: type[SSRFError], blocked_ip: type[SSRFError] = SSRFError) -> str:
     ip: Final = _sockaddr_host(sockaddr, invalid_host=invalid_host)
     if _is_blocked_ip(ip):
-        raise SSRFError(
+        raise blocked_ip(
             f"URL targets a blocked address ({ip}). "
             "If this is a legitimate internal service, add the host "
             "to `user_url_allowed_hosts` in general_settings."
@@ -400,7 +404,11 @@ def validate_url(url: str) -> tuple[str, str]:
     port: Final = parsed.port
     default_port: Final = _default_port_for_scheme(parsed.scheme)
     effective_port: Final = port if port is not None else default_port
-    host_header: Final = _format_host_header(hostname, effective_port, default_port)
+    try:
+        ascii_hostname = hostname.encode("idna").decode("ascii")  # rebind-ok: an internationalized name as punycode
+    except UnicodeError:
+        ascii_hostname = hostname  # rebind-ok: getaddrinfo reports a name idna cannot encode
+    host_header: Final = _format_host_header(ascii_hostname, effective_port, default_port)
 
     is_allowlisted: Final = _is_host_allowlisted(hostname, effective_port)
 
@@ -415,7 +423,7 @@ def validate_url(url: str) -> tuple[str, str]:
 
     if not is_allowlisted:
         for entry in addrinfo:
-            _checked_ip(entry[4], invalid_host=OutboundDNSResolutionError)
+            _checked_ip(entry[4], invalid_host=OutboundDNSResolutionError, blocked_ip=BlockedAddressError)
 
     # For HTTPS with SSL verification enabled, TLS certificate validation
     # binds the connection to the hostname — DNS rebinding can't redirect
@@ -434,8 +442,14 @@ def validate_url(url: str) -> tuple[str, str]:
 
     # For HTTP, rewrite URL to connect to the validated IP directly
     # to prevent DNS rebinding (no TLS to bind the connection).
-    validated_ip: Final = _sockaddr_host(addrinfo[0][4])
-    is_ipv6: Final = addrinfo[0][0] == socket.AF_INET6
+    # With force_ipv4 the proxy connects over IPv4 only, so pin an IPv4 address when the name has one
+    pinned: Final = (
+        next((entry for entry in addrinfo if entry[0] != socket.AF_INET6), addrinfo[0])
+        if getattr(litellm, "force_ipv4", False)
+        else addrinfo[0]
+    )
+    validated_ip: Final = _sockaddr_host(pinned[4])
+    is_ipv6: Final = pinned[0] == socket.AF_INET6
     ip_host: Final = f"[{validated_ip}]" if is_ipv6 else validated_ip
 
     if port is not None:
