@@ -184,7 +184,7 @@ _DROP_INDEX_NAME: Final = re.compile(
 )
 _QUOTED_IDENTIFIER: Final = re.compile(r'"(?P<name>\w+)"')
 _QUOTED_TEXT: Final = re.compile(r"""'[^']*'|"[^"]*\"""")
-_LEADING_NAME: Final = re.compile(r'\s*"?(?P<name>\w+)"?')
+_LEADING_NAME: Final = re.compile(r'\s*(?:"(?P<quoted>[^"]+)"|(?P<name>\w+))')
 _BARE_WORD: Final = re.compile(r"\b(?P<name>[A-Za-z_]\w*)\b")
 _ADDED_COLUMN_NAME: Final = re.compile(r'\bADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?"?(?P<column>\w+)"?', re.IGNORECASE)
 _INDEX_NAME: Final = re.compile(
@@ -537,7 +537,7 @@ def _index_columns(statement: str) -> tuple[str, ...]:
     leading: Final = (
         _LEADING_NAME.match(element) for element in _index_elements(statement) if not _is_expression(element)
     )
-    return tuple(dict.fromkeys(name.group("name") for name in leading if name is not None))
+    return tuple(dict.fromkeys(name.group("quoted") or name.group("name") for name in leading if name is not None))
 
 
 def _alias_map(body: str) -> tuple[Mapping[str, str], tuple[str, ...]]:

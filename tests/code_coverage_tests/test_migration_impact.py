@@ -1026,3 +1026,6 @@ def test_unique_index_key_list_ignores_parentheses_and_commas_inside_quotes() ->
 def test_unique_index_on_a_quoted_column_name_with_a_parenthesis_is_not_an_expression() -> None:
     finding = _classify('CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"("fresh(v2)")', schema=_base_schema())
     assert finding.severity != impact.WRITE_REJECT
+    truncated_to_a_known_name = 'CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"("key_name(v2)" DESC)'
+    assert impact._index_columns(truncated_to_a_known_name) == ("key_name(v2)",)
+    assert _classify(truncated_to_a_known_name, schema=_base_schema()).severity != impact.WRITE_REJECT
