@@ -8,7 +8,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Any, Dict, Final, cast
 
 import httpx
-import orjson
+import meteorjson
 import pytest
 import respx
 from fastapi import FastAPI, HTTPException
@@ -97,7 +97,7 @@ async def test_image_generation_prompt_rerouting(monkeypatch):
         "path": "/v1/images/generations",
         "headers": [],
     }
-    body = orjson.dumps({"prompt": "original prompt"})
+    body = meteorjson.dumps({"prompt": "original prompt"})
 
     async def receive():
         return {"type": "http.request", "body": body, "more_body": False}
@@ -309,7 +309,7 @@ async def test_a_model_the_router_cannot_serve_answers_an_openai_typed_error(mon
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
     monkeypatch.setattr("litellm.proxy.image_endpoints.endpoints.route_request", failing_route_request)
 
-    body = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
+    body = meteorjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -352,7 +352,7 @@ async def test_a_guardrails_retry_after_reaches_the_client_under_the_proxys_head
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
 
-    body: Final = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
+    body: Final = meteorjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -419,7 +419,7 @@ async def test_failure_log_carries_the_callers_litellm_call_id(
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
     monkeypatch.setattr("litellm.proxy.image_endpoints.endpoints.route_request", failing_route_request)
 
-    body = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
+    body = meteorjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk"})
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -472,7 +472,7 @@ async def test_failure_before_the_provider_call_bills_the_callers_litellm_call_i
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
 
-    body = orjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk", "litellm_call_id": "from-the-body"})
+    body = meteorjson.dumps({"model": "dall-e-3", "prompt": "a lighthouse at dusk", "litellm_call_id": "from-the-body"})
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": body, "more_body": False}
@@ -1040,7 +1040,7 @@ def test_image_edit_json_body_with_image_references_reaches_openai_as_json(monke
         response.text,
         [call.request.content for call in upstream.calls],
     )
-    assert orjson.loads(upstream.calls.last.request.content) == {
+    assert meteorjson.loads(upstream.calls.last.request.content) == {
         "model": "gpt-image-1",
         "prompt": "add a hat",
         "images": images,
@@ -1070,7 +1070,7 @@ def _image_event(event_type: str, **fields: object) -> bytes:
         "output_format": "png",
         **fields,
     }
-    return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n".encode()
+    return f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n".encode()
 
 
 def _streaming_image_client(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, kind: str) -> TestClient:
@@ -1133,7 +1133,7 @@ def _streamed_image_request(client: TestClient, kind: str) -> httpx.Response:
 
 def _sse_events(body: str) -> list[tuple[str, dict[str, object]]]:
     frames: Final = [frame.split("\n") for frame in body.split("\n\n") if frame]
-    return [(lines[0].removeprefix("event: "), orjson.loads(lines[1].removeprefix("data: "))) for lines in frames]
+    return [(lines[0].removeprefix("event: "), meteorjson.loads(lines[1].removeprefix("data: "))) for lines in frames]
 
 
 class _ImageOutputGuardrail(CustomGuardrail):

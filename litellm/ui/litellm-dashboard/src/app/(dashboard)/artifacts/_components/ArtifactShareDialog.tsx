@@ -19,7 +19,7 @@ import {
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
-import { selectableVisibilities } from "../utils";
+import { allowsNewInvites, selectableVisibilities } from "../utils";
 
 interface ArtifactShareDialogProps {
   scope: string;
@@ -52,26 +52,32 @@ export function ArtifactShareDialog({
   const [visibility, setVisibility] = useState<ArtifactVisibility>(artifact?.visibility ?? "private");
   const [recipients, setRecipients] = useState<ArtifactRecipient[]>(artifact?.shared_with ?? []);
   const [search, setSearch] = useState("");
+  const invitesOpen = allowsNewInvites(artifact?.max_audience);
   const userSearch = {
     queryKey: [INVITABLE_USERS_KEY, scope, search],
     queryFn: () => searchInvitableUsers(search),
-    enabled: !!artifact,
+    enabled: !!artifact && invitesOpen,
     retry: false,
   };
   const users = useQuery(userSearch);
 
-  const visibilityItems = useMemo(
-    () =>
-      selectableVisibilities(
-        { publicLinks: allowPublicLinks, everyone: allowSharingWithEveryone, team: !!artifact?.team_id },
-        artifact?.visibility ?? "private",
-      ).map((value) => ({ value, label: t(`artifacts.visibility.${value}`) })),
-    [allowPublicLinks, allowSharingWithEveryone, artifact, t],
-  );
-  const known = useMemo(
-    () => new Map([...(users.data ?? []), ...recipients].map((user) => [user.user_id, user])),
-    [users.data, recipients],
-  );
+  const visibilityItems = useMemo(() => {
+    const allowed = {
+      publicLinks: allowPublicLinks,
+      everyone: allowSharingWithEveryone,
+      team: !!artifact?.team_id,
+      org: !!artifact?.organization_id,
+      maxAudience: artifact?.max_audience,
+    };
+    return selectableVisibilities(allowed, artifact?.visibility ?? "private").map((value) => ({
+      value,
+      label: t(`artifacts.visibility.${value}`),
+    }));
+  }, [allowPublicLinks, allowSharingWithEveryone, artifact, t]);
+  const known = useMemo(() => {
+    const offered = invitesOpen ? users.data ?? [] : artifact?.shared_with ?? [];
+    return new Map([...offered, ...recipients].map((user) => [user.user_id, user]));
+  }, [users.data, recipients, invitesOpen, artifact]);
   const options = useMemo(() => Array.from(known.values(), toOption), [known]);
   const searchError = users.isError ? users.error.message : undefined;
 
@@ -132,7 +138,9 @@ export function ArtifactShareDialog({
                 {searchError}
               </p>
             )}
-            <p className="text-xs text-muted-foreground">{t("artifacts.shareDialog.inviteHelp")}</p>
+            <p className="text-xs text-muted-foreground">
+              {t(invitesOpen ? "artifacts.shareDialog.inviteHelp" : "artifacts.shareDialog.inviteOff")}
+            </p>
           </div>
         </div>
         <DialogFooter>

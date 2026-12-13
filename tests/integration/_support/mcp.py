@@ -15,6 +15,7 @@ import httpx
 from integration._support.asgi import asgi_server
 from integration._support.client import Gateway, Scenario
 from integration._support.database import read_rows
+from integration._support.mcp_e2e_upstream_server import add, multiply
 from integration._support.wire import Reply, Request, wire_server
 from mcp import ClientSession
 from mcp.client.sse import sse_client
@@ -23,7 +24,6 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import UrlElicitationRequiredError
 from mcp.types import ElicitRequestURLParams, SamplingMessage, TextContent
-from integration._support.mcp_e2e_upstream_server import add, multiply
 from pydantic import BaseModel, JsonValue
 from sse_starlette.sse import AppStatus
 from starlette.requests import Request as StarletteRequest
@@ -32,6 +32,16 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 Transport = Literal["http", "sse", "stdio"]
 STDIO_PEER: Final = Path(__file__).with_name("mcp_stdio_peer.py")
+ARTIFACTS_SERVER_ID: Final = "a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c"
+ARTIFACT_TOOL_NAMES: Final = frozenset(
+    {
+        "litellm_publish_artifact",
+        "litellm_list_artifacts",
+        "litellm_delete_artifact",
+        "litellm_find_artifacts",
+        "litellm_share_artifact",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)

@@ -1463,6 +1463,82 @@ def test_litellm_proxy_discovery_cache_is_scoped_to_the_upstream_key_and_gateway
     assert (first.call_count, second.call_count, other_gateway.call_count) == (1, 1, 1)
 
 
+@pytest.mark.parametrize(
+    "endpoint_fields",
+    [
+        {"base_url": "http://header-relay.test"},
+        {"api_base": "", "base_url": "http://header-relay.test"},
+    ],
+)
+@pytest.mark.usefixtures("fresh_available_models_cache")
+@respx.mock
+def test_provider_endpoint_wildcard_behind_a_relay_that_needs_a_header_keeps_listing_models(
+    monkeypatch: pytest.MonkeyPatch, endpoint_fields: Mapping[str, str]
+) -> None:
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    for env_var in ("ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL"):
+        monkeypatch.delenv(env_var, raising=False)
+    catalog: Final = {"data": [{"id": "relay-reachable-model-r"}], "has_more": False}
+    respx.get("http://header-relay.test/v1/models").mock(
+        side_effect=lambda request: httpx.Response(200, json=catalog)
+        if request.headers.get("x-relay-auth") == "relay-secret"
+        else httpx.Response(401)
+    )
+    respx.get("https://api.anthropic.com/v1/models").mock(return_value=httpx.Response(200, json=catalog))
+
+    listed: Final = get_known_models_from_wildcard(
+        "anthropic/*",
+        LiteLLM_Params(
+            model="anthropic/*",
+            api_key="provider-key",
+            extra_headers={"X-Relay-Auth": "relay-secret"},
+            **endpoint_fields,
+        ),
+    )
+
+    assert listed == ["anthropic/relay-reachable-model-r"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "versioned_base", "models_url", "listing"),
+    [
+        ("xai", "https://api.x.ai/v1", "https://api.x.ai/v1/models", {"data": [{"id": "provider-model-v"}]}),
+        (
+            "gemini",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            {"models": [{"name": "models/provider-model-v"}]},
+        ),
+    ],
+)
+@pytest.mark.usefixtures("fresh_available_models_cache")
+@respx.mock
+def test_wildcard_at_the_versioned_api_base_chat_calls_discovers_the_provider_models(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    versioned_base: str,
+    models_url: str,
+    listing: Mapping[str, object],
+) -> None:
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    for env_var in ("XAI_API_BASE", "GEMINI_API_BASE"):
+        monkeypatch.delenv(env_var, raising=False)
+    catalog: Final = respx.get(models_url).mock(return_value=httpx.Response(200, json=listing))
+
+    listed: Final = get_known_models_from_wildcard(
+        f"{provider}/*", LiteLLM_Params(model=f"{provider}/*", api_key="provider-key", api_base=versioned_base)
+    )
+
+    assert listed == [f"{provider}/provider-model-v"]
+    assert catalog.call_count == 1
+
+
 @pytest.mark.usefixtures("fresh_available_models_cache")
 @respx.mock
 def test_undeployed_litellm_proxy_wildcard_does_not_list_the_environment_gateway(
@@ -2031,16 +2107,25 @@ def test_wildcard_over_an_org_the_catalog_lacks_lists_no_catalog_id(provider: st
     assert listed_under_unknown_org == []
 
 
+@pytest.mark.parametrize(
+    "endpoint_fields",
+    [
+        {"api_base": "https://gateway.example.test/v1"},
+        {"base_url": "https://gateway.example.test/v1"},
+        {"api_base": "", "base_url": "https://gateway.example.test/v1"},
+    ],
+)
 @pytest.mark.parametrize("provider", ["openai", "anthropic", "gemini", "fireworks_ai", "deepseek"])
-def test_wildcard_over_a_namespace_behind_a_custom_api_base_lists_the_bare_wildcard_ids(provider: str) -> None:
+def test_wildcard_over_a_namespace_behind_a_custom_api_base_lists_the_bare_wildcard_ids(
+    provider: str, endpoint_fields: Mapping[str, str]
+) -> None:
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
     from litellm.types.router import LiteLLM_Params
 
     with _registered_chat_models({f"{provider}/gateway-namespace-model-g": provider}):
         bare_listing: Final = get_known_models_from_wildcard(f"{provider}/*", LiteLLM_Params(model=f"{provider}/*"))
         behind_a_gateway: Final = get_known_models_from_wildcard(
-            f"{provider}/*",
-            LiteLLM_Params(model=f"{provider}/gateway-namespace/*", api_base="https://gateway.example.test/v1"),
+            f"{provider}/*", LiteLLM_Params(model=f"{provider}/gateway-namespace/*", **endpoint_fields)
         )
         straight_to_the_provider: Final = get_known_models_from_wildcard(
             f"{provider}/*", LiteLLM_Params(model=f"{provider}/gateway-namespace/*")
