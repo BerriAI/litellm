@@ -256,7 +256,6 @@ def load_artifact_settings(general_settings: Mapping[str, object]) -> ArtifactSe
     if ARTIFACT_SETTINGS_KEY not in general_settings:
         return ArtifactSettings()
     try:
-        # Keep the viewer lists flat alongside the other artifact settings.
         raw: Final = _SETTINGS_MAPPING.validate_python(general_settings[ARTIFACT_SETTINGS_KEY])
         if "viewer_domains" in raw:
             verbose_proxy_logger.error(
