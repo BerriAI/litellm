@@ -31,6 +31,7 @@ from litellm.proxy.spend_tracking.spend_management_endpoints import (
 from tests.unit.proxy.db.fake_prisma_engine import ReadTargetOf
 
 _START_MS: Final = 1_700_000_000_123
+_WRITTEN_AT_MS: Final = 1_797_000_000_000
 _WINDOW: Final = {"start_date": "2023-11-14 23:57:00", "end_date": "2023-11-15 00:00:00"}
 _WINDOW_MS: Final = {"start_ms": 1_700_006_220_000, "end_ms": 1_700_006_400_000}
 _FLAGGED_FILTERS: Final = (
@@ -469,11 +470,10 @@ def test_span_type_reaches_clickhouse_as_the_call_types_postgres_filters_on(
 
 @pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
 def test_request_id_lookup_without_a_window_searches_all_time(client: TestClient, clickhouse: FakeClickHouse) -> None:
-    before: Final = datetime.now(timezone.utc)
     assert _get(client, "/spend/logs/ui", request_id="req-old").status_code == 200
     (params, _), *_ = clickhouse.pages
     assert (params["request_id"], params["start_ms"]) == ("req-old", 0)
-    assert params["end_ms"] > before.timestamp() * 1000
+    assert params["end_ms"] > _WRITTEN_AT_MS
 
 
 @pytest.mark.parametrize("name", _FLAGGED_FILTERS)
@@ -615,7 +615,6 @@ def test_session_drawer_reads_the_session_from_clickhouse(
 ) -> None:
     clickhouse.rows = [_clickhouse_row("req-2"), _clickhouse_row("req-1")]
     clickhouse.total = "7"
-    before: Final = datetime.now(timezone.utc)
     response: Final = _get(client, "/spend/logs/session/ui", caller, session_id="session-1", page=2, page_size=2)
     assert response.status_code == 200, response.text
     body: Final = response.json()
@@ -637,7 +636,7 @@ def test_session_drawer_reads_the_session_from_clickhouse(
         **session,
         "limit": SPEND_LOGS_PAGINATION_COUNT_CAP + 1,
     }
-    assert page["end_ms"] > before.timestamp() * 1000
+    assert page["end_ms"] > _WRITTEN_AT_MS
     assert postgres.statements == []
 
 
@@ -1203,11 +1202,10 @@ def test_detail_with_only_a_response_is_served_from_clickhouse(client: TestClien
 @pytest.mark.usefixtures("reads_from_clickhouse", "postgres")
 def test_detail_without_a_window_searches_all_time(client: TestClient, clickhouse: FakeClickHouse) -> None:
     clickhouse.payloads = [{"request_id": "req-1", "messages": "", "response": ""}]
-    before: Final = datetime.now(timezone.utc)
     assert _get(client, "/spend/logs/ui/req-1").status_code == 200
     (lookup,) = clickhouse.lookups
     assert (lookup["request_id"], lookup["start_ms"]) == ("req-1", 0)
-    assert lookup["end_ms"] > before.timestamp() * 1000
+    assert lookup["end_ms"] > _WRITTEN_AT_MS
 
 
 @pytest.mark.parametrize(

@@ -415,10 +415,10 @@ fn total(body: &str) -> u64 {
 #[case::blank_key_alias_is_not_rows_without_an_alias(|filter: &mut SpendLogFilter| filter.has_key_alias = 1, &[])]
 #[case::key_alias_also_names_an_api_key(|filter: &mut SpendLogFilter| { filter.has_key_alias = 1; filter.key_alias = "key-health".into() }, &["req-c"])]
 #[case::min_spend(|filter: &mut SpendLogFilter| { filter.has_min_spend = 1; filter.min_spend = 1.0 }, &["req-b"])]
-#[case::max_spend(|filter: &mut SpendLogFilter| { filter.has_max_spend = 1; filter.max_spend = 1.0 }, &["req-d", "req-a"])]
-#[case::zero_min_spend_drops_unknown_cost(
+#[case::max_spend(|filter: &mut SpendLogFilter| { filter.has_max_spend = 1; filter.max_spend = 1.0 }, &["req-d", "req-c", "req-a"])]
+#[case::zero_min_spend_keeps_unknown_cost_which_the_page_shows_as_zero(
     |filter: &mut SpendLogFilter| filter.has_min_spend = 1,
-    &["req-d", "req-b", "req-a"]
+    &["req-d", "req-b", "req-c", "req-a"]
 )]
 #[case::excluded_keys(
     |filter: &mut SpendLogFilter| filter.excluded_api_keys = vec!["key-health".into(), "other".into()],

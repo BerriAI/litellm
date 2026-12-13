@@ -193,8 +193,8 @@ macro_rules! filter {
                   OR ({cache_hit:String} = 'miss' AND NOT cache_hit)) \
              AND ({has_error_message:UInt8} = 0 \
                   OR (error_str != '' AND position(error_str, {error_message:String}) > 0)) \
-             AND ({has_min_spend:UInt8} = 0 OR spend >= {min_spend:Float64}) \
-             AND ({has_max_spend:UInt8} = 0 OR spend <= {max_spend:Float64}) \
+             AND ({has_min_spend:UInt8} = 0 OR ifNull(spend, 0) >= {min_spend:Float64}) \
+             AND ({has_max_spend:UInt8} = 0 OR ifNull(spend, 0) <= {max_spend:Float64}) \
              AND NOT has({excluded_api_keys:Array(String)}, api_key) \
              AND (empty({span_call_types:Array(String)}) \
                   OR has({span_call_types:Array(String)}, call_type) != {span_excluded:UInt8}) \
