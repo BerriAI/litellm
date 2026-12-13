@@ -2,7 +2,7 @@ import importlib.util
 import os
 import re
 import sys
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from functools import lru_cache
 from itertools import accumulate, chain, repeat
@@ -51,6 +51,46 @@ from litellm.types.router import (
 from litellm.types.router import reject_server_owned_wif_params as _reject_server_owned_wif_params
 from litellm.types.utils import CustomPricingLiteLLMParams, oauth_token_exchange_litellm_params
 from litellm.types.videos.main import DecodedVideoId
+
+_PASS_THROUGH_AUTH_FLAG: Final = TypeAdapter(bool)
+
+
+# interface-ok: registration and request checks must agree on explicit auth values
+def pass_through_auth_enabled(endpoint: Mapping[str, object], *, default: bool) -> bool:
+    try:
+        return _PASS_THROUGH_AUTH_FLAG.validate_python(endpoint.get("auth", default))
+    except ValidationError:
+        # Legacy raw YAML treats unrecognized values as public.
+        return False
+
+
+def pass_through_entry_serves(endpoint: Mapping[str, object], route: str, request: Request) -> bool:
+    if endpoint.get("path", "") != route:
+        return False
+    methods: Final = endpoint.get("methods")
+    if not isinstance(methods, (list, tuple)) or not methods:
+        return True
+    method: Final = request.scope.get("method")
+    return isinstance(method, str) and method.upper() in (str(m).upper() for m in methods)
+
+
+def pass_through_serving_entries(
+    endpoints: Sequence[object], route: str, request: Request
+) -> tuple[Mapping[str, object], ...]:
+    """The proxy falls back to GET when no route handles HEAD directly."""
+    entries: Final = tuple(endpoint for endpoint in endpoints if isinstance(endpoint, dict))
+    serving: Final = tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, request))
+    if serving or str(request.scope.get("method", "")).upper() != "HEAD":
+        return serving
+    as_get: Final = Request(scope={**request.scope, "method": "GET"})
+    return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
+
+
+def pass_through_request_is_open(
+    endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
+) -> bool:
+    serving: Final = pass_through_serving_entries(endpoints, route, request)
+    return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)
 
 
 def is_invalid_virtual_key_error(exception: BaseException | None) -> bool:
