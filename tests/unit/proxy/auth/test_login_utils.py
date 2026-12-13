@@ -1747,6 +1747,12 @@ def _patch_sso_configured(stack: ExitStack, *, configured: bool) -> None:
             "litellm.proxy.auth.login_utils.is_sso_provider_fully_configured", return_value=configured
         )
     )
+    stack.enter_context(
+        patch(  # test-quality-ok: no HTTP boundary here; async counterpart of is_sso_provider_fully_configured
+            "litellm.proxy.auth.login_utils.async_is_sso_provider_fully_configured",
+            new=AsyncMock(return_value=configured),
+        )
+    )
 
 
 def _patch_successful_admin_login_deps(stack: ExitStack) -> None:
@@ -1782,6 +1788,60 @@ class TestDisablePasswordLoginWhenSSOEnabled:
     admin fallback) once SSO is configured, so SSO becomes the only way to
     reach the Admin UI. It must not affect logins when SSO is unconfigured,
     so admins can never lock themselves out with no SSO to fall back to."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("managed_secret", "rejected_status"), [("configured", "403"), (None, "401")])
+    async def test_login_throttle_limits_microsoft_secret_reads(
+        self, monkeypatch: pytest.MonkeyPatch, managed_secret: str | None, rejected_status: str
+    ) -> None:
+        import litellm
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+        reads: Final[list[str]] = []  # mutable-ok: records each call across all sign-in attempts
+
+        class RecordingSecretManager(CustomSecretManager):
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
+                raise AssertionError("Sign-in must use the async secret manager")
+
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | httpx.Timeout | None = None,
+            ) -> str | None:
+                reads.append(secret_name)
+                return managed_secret
+
+        monkeypatch.setattr(litellm, "secret_manager_client", RecordingSecretManager())
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(
+            litellm,
+            "_key_management_settings",
+            KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+        )
+        _set_throttle_clock(monkeypatch, now=100)
+        throttle: Final = _throttle(source_limit=1, user_limit=10)
+
+        with patch.dict(os.environ, {"MICROSOFT_CLIENT_ID": "ms-client", "MICROSOFT_TENANT": "ms-tenant"}, clear=True):
+            for username, expected_status in (("first", rejected_status), ("second", rejected_status), ("third", "429")):
+                with pytest.raises(ProxyException) as rejected:
+                    await authenticate_user(
+                        username=username,
+                        password="wrong",
+                        master_key=MASTER_KEY,
+                        prisma_client=None,
+                        throttle=throttle,
+                        general_settings={"disable_password_login_when_sso_enabled": True},
+                    )
+                assert rejected.value.code == expected_status
+
+        assert reads == ["MICROSOFT_CLIENT_SECRET"] * 2
 
     @pytest.mark.asyncio
     async def test_rejects_correct_admin_credentials_when_sso_configured(self):
