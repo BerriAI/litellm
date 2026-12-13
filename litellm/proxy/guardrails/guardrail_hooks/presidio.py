@@ -1635,25 +1635,38 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         """
         Replace PII tokens in *text* with their original values.
 
-        Includes a fallback for tokens that were truncated by ``max_tokens``:
-        if the *end* of ``text`` matches the *beginning* of a token and the
-        overlap is long enough, the truncated suffix is replaced with the
-        original value.  The minimum overlap length is
-        ``min(20, len(token) // 2)`` to reduce the risk of false positives
-        when multiple tokens share a common prefix.
+        Three replacement strategies, tried in order per token:
+
+        1. Exact match (``<PERSON_3>``).
+        2. Bare-token match: the token without its angle brackets
+           (``PERSON_3``), on word boundaries and not adjacent to ``<``
+           or ``>``, so models that strip or wrap the brackets in
+           Markdown are still unmasked.
+        3. Truncated-token match: the *end* of ``text`` matches the
+           *beginning* of a token and the overlap is at least
+           ``min(20, len(token) // 2)`` characters.
         """
         for token, original_text in pii_tokens.items():
             if token in text:
                 text = text.replace(token, original_text)
-            else:
-                # FALLBACK: Handle truncated tokens (token cut off by max_tokens)
-                # Only check at the very end of the text.
-                min_overlap = min(20, len(token) // 2)
-                for i in range(max(0, len(text) - len(token)), len(text)):
-                    sub = text[i:]
-                    if token.startswith(sub) and len(sub) >= min_overlap:
-                        text = text[:i] + original_text
-                        break
+                continue
+
+            if len(token) > 2 and token.startswith("<") and token.endswith(">"):
+                bare: Final[str] = token[1:-1]
+                bare_pattern: Final[re.Pattern[str]] = re.compile(
+                    r"(?<![<\w])" + re.escape(bare) + r"(?![\w>])"
+                )
+                replaced: Final[str] = bare_pattern.sub(original_text, text)
+                if replaced != text:
+                    text = replaced
+                    continue
+
+            min_overlap: Final[int] = min(20, len(token) // 2)
+            for i in range(max(0, len(text) - len(token)), len(text)):
+                sub: Final[str] = text[i:]
+                if token.startswith(sub) and len(sub) >= min_overlap:
+                    text = text[:i] + original_text
+                    break
         return text
 
     @staticmethod

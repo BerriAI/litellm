@@ -2016,6 +2016,60 @@ def test_unmask_graceful_degradation():
     assert result == text
 
 
+def test_unmask_bare_token_without_angle_brackets():
+    """
+    Models sometimes write a PII token without its angle brackets, e.g.
+    PERSON_1 instead of <PERSON_1>. The bare form should still be restored
+    to the original value. Regression test for GH-58368.
+    """
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import (
+        OPTIONAL_PresidioPIIMasking,
+    )
+
+    pii_tokens = {
+        "<PERSON_1>": "Ion Popescu",
+        "<PERSON_2>": "Maria Ionescu",
+    }
+    text = "Contract between PERSON_1 and <PERSON_2>."
+    result = OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, pii_tokens)
+    assert result == "Contract between Ion Popescu and Maria Ionescu."
+
+
+def test_unmask_bare_token_in_markdown():
+    """
+    Models sometimes wrap PII tokens in Markdown formatting, dropping the
+    angle brackets. The bare form inside **bold** or other formatting should
+    still be unmasked. Regression test for GH-58368.
+    """
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import (
+        OPTIONAL_PresidioPIIMasking,
+    )
+
+    pii_tokens = {
+        "<IBAN_CODE_1>": "RO49AAAA1B31007593840000",
+    }
+    text = "Your IBAN is **IBAN_CODE_1**."
+    result = OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, pii_tokens)
+    assert result == "Your IBAN is **RO49AAAA1B31007593840000**."
+
+
+def test_unmask_bare_token_does_not_match_inside_word():
+    """
+    The bare-token fallback must not match a substring inside a longer word
+    or inside intact angle-bracketed tokens.
+    """
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import (
+        OPTIONAL_PresidioPIIMasking,
+    )
+
+    pii_tokens = {
+        "<PERSON_1>": "John",
+    }
+    text = "xPERSON_1y should stay, so should PERSON_12."
+    result = OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, pii_tokens)
+    assert result == text, "bare-token match must not fire inside a larger word"
+
+
 # ---------------------------------------------------------------------------
 # Fix 1: Position bug — reverse sort + original text coordinates
 # ---------------------------------------------------------------------------
