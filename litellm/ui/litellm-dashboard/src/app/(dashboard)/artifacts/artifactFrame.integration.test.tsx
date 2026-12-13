@@ -1,18 +1,21 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { artifactFrameDocument } from "./utils";
 
 describe("artifactFrameDocument", () => {
   const framed = (html: string) => new DOMParser().parseFromString(artifactFrameDocument(html), "text/html");
 
-  it("hands the page to the inner frame exactly as published, whatever markup it holds", () => {
-    const page = `<!doctype html><p title="a&b">"quoted" & <b>bold</b></p><script>if (1 < 2 && "x" > "") alert('&amp;')</script>`;
+  it("hands the page to the inner frame with its markup intact, whatever markup it holds", () => {
+    const body = `<p title="a&b">"quoted" & <b>bold</b></p><script>if (1 < 2 && "x" > "") alert('&amp;')</script>`;
+    const page = `<!doctype html>${body}`;
 
     const frames = framed(page).querySelectorAll("iframe");
     const handedOver = frames[0].getAttribute("srcdoc");
 
     expect(frames).toHaveLength(1);
-    expect(handedOver).toBe(page);
+    expect(handedOver).toMatch(/^<!doctype html><script>/);
+    expect(handedOver?.endsWith(body)).toBe(true);
+    expect(handedOver).not.toContain("artifact-link");
   });
 
   it("cannot be closed early by a page that tries to end the attribute or the frame", () => {
@@ -58,7 +61,8 @@ describe("artifactFrameDocument", () => {
     expect(policy).toContain("img-src data: blob:;");
     expect(policy).toContain("frame-src 'none'");
     expect(policy).not.toContain("*");
-    expect(doc.querySelector("iframe")?.srcdoc).toBe(html);
+    expect(doc.querySelector("iframe")?.srcdoc).toContain(html);
+    expect(doc.querySelector("iframe")?.srcdoc).not.toContain("artifact-link");
     expect(artifactFrameDocument(html)).not.toContain("connect-src");
   });
 
@@ -86,13 +90,21 @@ describe("artifactFrameDocument", () => {
     expect(frame?.srcdoc).toMatch(/^<!doctype html><script>/);
   });
 
-  it("lets hash and javascript links run normally while intercepting external links", () => {
+  it("scrolls to hash targets in-frame without navigating while leaving javascript links alone and intercepting external links", () => {
     const outer = new DOMParser().parseFromString(
       artifactFrameDocument(
-        '<!doctype html><a id="hash" href="#top">Top</a>' +
+        '<!doctype html><a id="jump" href="#section">Jump</a>' +
+          '<a id="jump-encoded" href="#my%20section">Encoded</a>' +
+          '<a id="jump-named" href="#named-target">Named</a>' +
+          '<a id="jump-top" href="#top">Top</a>' +
+          '<a id="jump-missing" href="#missing">Missing</a>' +
+          '<a id="jump-custom" href="#section">Custom</a>' +
           '<a id="js" href="javascript:void(0)">Toggle</a>' +
           '<a id="js-upper" href="  JAVASCRIPT:toggle()">Toggle</a>' +
-          '<a id="ext" href="https://tickets.example.org/1">Ticket</a>',
+          '<a id="ext" href="https://tickets.example.org/1">Ticket</a>' +
+          '<h2 id="section">Section</h2>' +
+          '<div id="my section">Encoded Section</div>' +
+          '<a name="named-target">Named Section</a>',
         {
           allowed_link_domains: ["tickets.example.org"],
           allowed_image_domains: [],
@@ -105,8 +117,25 @@ describe("artifactFrameDocument", () => {
       outer.querySelector("iframe")?.getAttribute("srcdoc") ?? "",
       "text/html",
     );
+    const scrollTo = vi.fn();
+    const postMessage = vi.fn();
+    const sectionScroll = vi.fn();
+    const encodedScroll = vi.fn();
+    const namedScroll = vi.fn();
+
+    const section = inner.getElementById("section");
+    const encoded = inner.getElementById("my section");
+    const named = inner.getElementsByName("named-target")[0];
+    if (section) section.scrollIntoView = sectionScroll;
+    if (encoded) encoded.scrollIntoView = encodedScroll;
+    if (named) named.scrollIntoView = namedScroll;
+
+    inner.getElementById("jump-custom")?.addEventListener("click", (event) => {
+      event.preventDefault();
+    });
+
     const script = inner.querySelector("script")?.textContent ?? "";
-    new Function("document", "parent", script)(inner, { parent: { postMessage: () => undefined } });
+    new Function("document", "window", "parent", script)(inner, { scrollTo }, { parent: { postMessage } });
 
     const click = (id: string) => {
       const event = new MouseEvent("click", { bubbles: true, cancelable: true });
@@ -114,9 +143,26 @@ describe("artifactFrameDocument", () => {
       return event.defaultPrevented;
     };
 
-    expect(click("hash")).toBe(false);
+    expect(click("jump")).toBe(true);
+    expect(sectionScroll).toHaveBeenCalledTimes(1);
+
+    expect(click("jump-encoded")).toBe(true);
+    expect(encodedScroll).toHaveBeenCalledTimes(1);
+
+    expect(click("jump-named")).toBe(true);
+    expect(namedScroll).toHaveBeenCalledTimes(1);
+
+    expect(click("jump-top")).toBe(true);
+    expect(scrollTo).toHaveBeenCalledWith(0, 0);
+
+    expect(click("jump-missing")).toBe(true);
+
+    expect(click("jump-custom")).toBe(true);
+    expect(sectionScroll).toHaveBeenCalledTimes(1);
+
     expect(click("js")).toBe(false);
     expect(click("js-upper")).toBe(false);
     expect(click("ext")).toBe(true);
+    expect(postMessage).not.toHaveBeenCalled();
   });
 });
