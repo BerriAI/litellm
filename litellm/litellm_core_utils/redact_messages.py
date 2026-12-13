@@ -151,7 +151,11 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
 
 
 def fully_redacted_response_obj_for_custom_logger(response_obj: object, custom_logger: CustomLogger) -> object:
-    return perform_redaction({}, response_obj) if _opted_out_of_message_logging(custom_logger) else response_obj
+    if not _opted_out_of_message_logging(custom_logger):
+        return response_obj
+    if response_obj is None or _is_redactable_response(response_obj):
+        return perform_redaction({}, response_obj)
+    return redacted_typed_result(response_obj)
 
 
 _ANSWER_RESPONSE_TYPES: Final = (DecisionsResponse, OpenAIDecisionResponse, ExtractionResponse)
@@ -1181,7 +1185,7 @@ def perform_redaction(
             return {"text": REDACTED_BY_LITELLM}
 
         if not _is_redactable_response(result):
-            return redacted_typed_result(result)
+            return {"text": REDACTED_BY_LITELLM}
 
         _result: Final = copy.deepcopy(result)
         if isinstance(_result, (litellm.ModelResponse, litellm.TextCompletionResponse)):

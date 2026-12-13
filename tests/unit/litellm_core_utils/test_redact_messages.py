@@ -367,6 +367,10 @@ def test_an_opted_out_callback_gets_neither_the_prompt_nor_the_answer_of_a_strea
     assert chunk.model_dump(include=set(prompt_fields)) == prompt_fields, "the caller's own chunk is not redacted"
 
 
+def test_an_opted_out_callback_gets_no_result_when_there_is_none() -> None:
+    assert fully_redacted_response_obj_for_custom_logger(None, CustomLogger(message_logging=False)) is None
+
+
 @pytest.mark.parametrize("shape", ["object", "dict_message", "dict_delta"])
 def test_redaction_redacts_a_chat_refusal(shape: str) -> None:
     response: Final = ModelResponse(
@@ -2676,31 +2680,6 @@ async def test_an_opted_out_callback_gets_the_result_type_with_usage_and_cost_ke
 @pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
-@pytest.mark.parametrize(("call_type", "build_served", "metadata"), _TYPED_RESULTS)
-async def test_turning_off_message_logging_keeps_the_result_type_usage_and_cost_and_removes_its_content(
-    call_type: str,
-    build_served: Callable[[], object],
-    metadata: Callable[[object], object],
-    sync: bool,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    logged_in_full: Final = _SuccessRecorder()
-    await _deliver_success(call_type, build_served(), [logged_in_full], sync=sync)
-    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
-    logged_redacted: Final = _SuccessRecorder()
-
-    await _deliver_success(call_type, build_served(), [logged_redacted], sync=sync)
-
-    (as_served,) = logged_in_full.delivered
-    (redacted,) = logged_redacted.delivered
-    assert type(redacted) is type(as_served)
-    assert metadata(redacted) == metadata(as_served)
-    assert SECRET not in repr(redacted)
-
-
-@pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
-@pytest.mark.asyncio
-@pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
 async def test_an_opted_out_callback_gets_its_own_copy_of_a_video_job_with_its_usage(sync: bool) -> None:
     opted_out: Final = _SuccessRecorder(message_logging=False)
     next_logger: Final = _SuccessRecorder()
@@ -2765,8 +2744,8 @@ async def test_an_opted_out_callback_gets_a_result_without_dict_access_fully_red
 @pytest.mark.usefixtures("drain_logging_worker", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync", [pytest.param(True, id="sync"), pytest.param(False, id="async")])
-@pytest.mark.parametrize(("call_type", "build_served"), _RESULTS_WITHOUT_DICT_ACCESS)
-async def test_turning_off_message_logging_fully_redacts_a_result_without_dict_access(
+@pytest.mark.parametrize(("call_type", "build_served"), _EVERY_RESULT)
+async def test_turning_off_message_logging_gives_every_callback_only_the_redacted_text_for_a_typed_result(
     call_type: str, build_served: Callable[[], object], sync: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "turn_off_message_logging", True)
