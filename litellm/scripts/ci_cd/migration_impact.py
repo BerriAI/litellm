@@ -154,7 +154,7 @@ _TRUNCATE_LIST: Final = re.compile(
     r"(?:\s+(?:RESTART|CONTINUE)\s+IDENTITY)?(?:\s+(?:CASCADE|RESTRICT))?\s*;?\s*$",
     re.IGNORECASE | re.DOTALL,
 )
-_ONLY: Final = re.compile(r"\bONLY\b", re.IGNORECASE)
+_ONLY: Final = re.compile(r'(?<!")\bONLY\b(?!")', re.IGNORECASE)
 _SCHEMA_PREFIX: Final = re.compile(r'"?\w+"?\.')
 _DELETE: Final = re.compile(r'\bDELETE\s+FROM\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?(?P<table>\w+)"?', re.IGNORECASE)
 _DROP_VIEW: Final = re.compile(r"\bDROP\s+(?:MATERIALIZED\s+)?VIEW\b", re.IGNORECASE)
@@ -888,9 +888,9 @@ def _rule_delete(site: _Site) -> Finding | None:
     if truncated is not None:
         listed: Final = _ONLY.sub("", _SCHEMA_PREFIX.sub("", truncated.group("tables")))
         targets: Final = frozenset(_identifiers(listed))
-        if targets <= site.context.fresh_tables:
+        if targets and targets <= site.context.fresh_tables:
             return site.rate(INFO, "Empties tables created by this same upgrade, so no old pod reads or writes them.")
-        if not any(site.context.knows_table(table) for table in targets):
+        if targets and not any(site.context.knows_table(table) for table in targets):
             return site.rate(INFO, "Empties tables the previous version's schema does not declare.")
         return site.rate(
             LOCK,

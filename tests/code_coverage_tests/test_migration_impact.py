@@ -1132,3 +1132,8 @@ def test_a_function_body_is_not_split_into_statements_but_a_do_block_is() -> Non
     block = 'DO $$ BEGIN DELETE FROM "T"; END $$;'
     assert [s for s in impact.split_statements(function) if "DELETE" in s] == []
     assert [s for s in impact.split_statements(block) if "DELETE" in s] == ['BEGIN DELETE FROM "T"']
+
+
+def test_truncating_a_known_table_named_only_is_not_informational() -> None:
+    schema = impact.parse_prisma_schema("model ONLY {\n    id String @id\n}\n")
+    assert _classify('TRUNCATE "ONLY"', schema=schema).severity == impact.LOCK
