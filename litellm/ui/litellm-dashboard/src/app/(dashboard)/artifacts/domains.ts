@@ -5,7 +5,7 @@ export function isDomain(pattern: string): boolean {
   const host = pattern.replace(/^\*\./, "");
   const labels = host.split(".");
   if (host.length > 253 || labels.length < 2) return false;
-  return !/^\d+$/.test(labels.at(-1) ?? "") && labels.every((part) => label.test(part));
+  return !/^(?:\d+|0x[0-9a-f]*)$/.test(labels.at(-1) ?? "") && labels.every((part) => label.test(part));
 }
 
 /** Require the whole input to be an origin. Dropping a path would silently broaden the permission. */

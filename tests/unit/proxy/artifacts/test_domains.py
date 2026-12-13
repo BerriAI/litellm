@@ -23,6 +23,8 @@ from litellm.proxy.artifacts.service import load_artifact_settings
         "-example.org",
         "example-.org",
         "example.123",
+        "example.0xff",
+        "*.example.0X",
         "example.org.",
         "a" * 64 + ".org",
     ],

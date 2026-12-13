@@ -67,7 +67,13 @@ describe("artifactFrameDocument", () => {
       artifactFrameDocument("<!doctype html><h1>Report</h1>", {
         allowed_link_domains: ["*"],
         allowed_data_origins: [],
-        allowed_image_domains: ["example.org", "*.images.example.org", "*", "evil.example.org; connect-src *"],
+        allowed_image_domains: [
+          "example.org",
+          "*.images.example.org",
+          "*",
+          "example.0xff",
+          "evil.example.org; connect-src *",
+        ],
       }),
       "text/html",
     );

@@ -25,7 +25,7 @@ def _valid_domain(pattern: str) -> bool:
     return (
         len(host) <= 253
         and len(labels) >= 2
-        and not labels[-1].isdigit()
+        and not re.fullmatch(r"[0-9]+|0x[0-9a-f]*", labels[-1])
         and all(_LABEL.fullmatch(label) for label in labels)
     )
 
@@ -33,7 +33,7 @@ def _valid_domain(pattern: str) -> bool:
 def _data_origin(value: str) -> str:
     """Only a literal HTTPS origin can enter connect-src. Never expand a path to its whole host."""
     match: Final = _HTTPS_ORIGIN.fullmatch(value.strip().lower())
-    if not match or not _valid_domain(match[1]) or re.fullmatch(r"0x[0-9a-f]*", match[1].split(".")[-1]):
+    if not match or not _valid_domain(match[1]):
         raise ValueError("Enter an exact HTTPS origin without a path or wildcard.")
     port: Final = match[2]
     if port and int(port) > 65535:

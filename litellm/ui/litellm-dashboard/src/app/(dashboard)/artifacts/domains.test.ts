@@ -62,6 +62,8 @@ describe("artifact destinations", () => {
     "example.*",
     "-example.org",
     "example.123",
+    "example.0xff",
+    "*.example.0x",
     "example.org:443",
   ])("rejects %s in the specific domains input and image policy", (pattern) => {
     expect(isDomain(pattern)).toBe(false);
