@@ -1241,3 +1241,56 @@ def test_drop_index_names_every_index_it_lists_with_or_without_a_schema() -> Non
         _context(schema=_base_schema()), base_unique_tables=impact.unique_index_tables(history)
     )
     assert impact.classify("m", 'DROP INDEX "first_key", public."second_key"', context).severity == impact.WRITE_REJECT
+
+
+def test_a_renamed_unique_index_is_tracked_under_its_new_name() -> None:
+    history = (
+        'CREATE UNIQUE INDEX "old_key" ON "LiteLLM_VerificationToken"("key_name")',
+        'ALTER INDEX "old_key" RENAME TO "new_key"',
+    )
+    assert dict(impact.unique_index_tables(history)) == {"new_key": "LiteLLM_VerificationToken"}
+
+
+def test_an_unquoted_drop_removes_an_index_whatever_its_case() -> None:
+    history = ('CREATE UNIQUE INDEX old_key ON "LiteLLM_VerificationToken"("key_name")', "DROP INDEX IF EXISTS OLD_KEY")
+    assert dict(impact.unique_index_tables(history)) == {}
+
+
+def test_statements_in_a_do_block_keep_their_place_in_the_migration() -> None:
+    sql = (
+        'CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"("key_name");\n'
+        'DO $$ BEGIN DROP INDEX "k"; END $$;\n'
+        'CREATE UNIQUE INDEX "k" ON "LiteLLM_VerificationToken"("key_name");\n'
+    )
+    assert dict(impact.unique_index_tables(impact.split_statements(sql))) == {"k": "LiteLLM_VerificationToken"}
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        'ALTER TABLE "LiteLLM_VerificationToken" ADD COLUMN "note" TEXT, DROP CONSTRAINT "LiteLLM_VerificationToken_pkey"',
+        'ALTER TABLE "LiteLLM_VerificationToken" ALTER COLUMN "spend" SET DEFAULT 0, ENABLE ROW LEVEL SECURITY',
+        'ALTER TABLE "LiteLLM_VerificationToken" SET SCHEMA archive',
+    ],
+)
+def test_an_alter_table_clause_no_rule_covers_is_not_hidden_by_a_rated_clause(statement: str) -> None:
+    rated = _classify(statement, schema=_base_schema())
+    assert rated.severity == impact.UNRATED, rated
+
+
+def test_an_alter_table_whose_clauses_are_all_rated_is_not_unrated() -> None:
+    statement = (
+        'ALTER TABLE "LiteLLM_VerificationToken" ADD COLUMN "price" NUMERIC(10,2) DEFAULT 0, '
+        "ADD COLUMN \"tags\" TEXT[] DEFAULT ARRAY['a', 'b']::TEXT[], ALTER COLUMN \"spend\" DROP DEFAULT"
+    )
+    assert _classify(statement, schema=_base_schema()).severity != impact.UNRATED
+
+
+def test_report_row_shows_a_guarded_trigger_from_its_start(tmp_path: Path) -> None:
+    repo = _two_version_repo(tmp_path)
+    body = 'IF TRUE THEN CREATE TRIGGER "audit" AFTER INSERT OR UPDATE ON "LiteLLM_TeamTable" EXECUTE PROCEDURE audit(); END IF;'
+    _write_migration(repo, "20250301000000_trigger", f"DO $$ BEGIN {body} END $$;\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "trigger")
+    rendered = impact.render_markdown(impact.build_report(repo, "v1.1.0", "HEAD"))
+    assert '| `CREATE TRIGGER "audit" AFTER INSERT OR UPDATE' in rendered

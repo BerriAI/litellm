@@ -42,6 +42,7 @@ import subprocess
 import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import reduce
 from itertools import accumulate, chain, pairwise
 from pathlib import Path
 from types import MappingProxyType
@@ -208,6 +209,10 @@ _DROP_TABLE_LIST: Final = re.compile(
 )
 _DROP_INDEX_LIST: Final = re.compile(
     r"\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(?P<indexes>.*)", re.IGNORECASE
+)
+_RENAME_INDEX: Final = re.compile(
+    r'\bALTER\s+INDEX\s+(?:IF\s+EXISTS\s+)?(?:"?\w+"?\.)?"?(?P<old>\w+)"?\s+RENAME\s+TO\s+"?(?P<new>\w+)"?',
+    re.IGNORECASE,
 )
 _INDEX_REFERENCE: Final = re.compile(r'(?:"?\w+"?\.)?"?(?P<index>\w+)"?')
 _QUOTED_IDENTIFIER: Final = re.compile(r'"(?P<name>\w+)"')
@@ -403,18 +408,21 @@ def split_statements(sql: str) -> tuple[str, ...]:
         for start, end in zip(ends, ends[1:])
     )
     # A function's body runs when the function is called, not when the migration is applied.
-    executed: Final = chain.from_iterable(
-        tokens[start : end - 1]
+    # Each block's statements follow the statement that holds the block, so the result is in execution order.
+    in_order: Final = chain.from_iterable(
+        (statement, *(() if _CREATE_ROUTINE.match(statement) else _block_statements(tokens[start : end - 1])))
         for start, end, statement in zip(ends, ends[1:], top_level)
-        if _CREATE_ROUTINE.match(statement) is None
     )
+    return tuple(statement for statement in in_order if statement)
+
+
+def _block_statements(tokens: Sequence[tuple[str, str]]) -> tuple[str, ...]:
     bodies: Final = (
         match.group("body")
-        for kind, text in executed
+        for kind, text in tokens
         if kind == "dollar" and (match := _DOLLAR_QUOTED.fullmatch(text)) is not None
     )
-    nested: Final = tuple(chain.from_iterable(split_statements(body) for body in bodies))
-    return tuple(statement for statement in top_level + nested if statement)
+    return tuple(chain.from_iterable(split_statements(body) for body in bodies))
 
 
 def statement_table(statement: str) -> str:
@@ -547,17 +555,24 @@ def _index_statements(repo: Path, ref: str) -> tuple[str, ...]:
 
 def unique_index_tables(statements: Sequence[str]) -> Mapping[str, str]:
     """The table of every unique index the base migrations created and did not drop afterwards, by index name."""
-    events: Final = chain.from_iterable(
-        (
-            ((created.group("index"), statement_table(statement) if _UNIQUE_INDEX.search(statement) else None),)
-            if (created := _INDEX_NAME.search(statement)) is not None
-            else tuple((name, None) for name in dropped_index_names(statement))
-        )
-        for statement in statements
-    )
-    # Statements come in migration order, so the last one to name an index decides whether it still exists.
-    latest: Final = dict(events)
-    return MappingProxyType({name: table for name, table in latest.items() if table is not None})
+    # Statements come in migration order, so each one changes the set the ones before it left.
+    return MappingProxyType(reduce(_after_index_statement, statements, {}))
+
+
+def _after_index_statement(live: Mapping[str, str], statement: str) -> Mapping[str, str]:
+    """The live unique indexes once `statement` has run. Names are lowercased, as Postgres folds a bare name."""
+    created: Final = _INDEX_NAME.search(statement)
+    renamed: Final = _RENAME_INDEX.search(statement)
+    if created is not None:
+        name: Final = created.group("index").lower()
+        rest: Final = {index: table for index, table in live.items() if index != name}
+        return {**rest, name: statement_table(statement)} if _UNIQUE_INDEX.search(statement) else rest
+    if renamed is not None:
+        old: Final = renamed.group("old").lower()
+        kept: Final = {index: table for index, table in live.items() if index != old}
+        return {**kept, renamed.group("new").lower(): live[old]} if old in live else kept
+    gone: Final = frozenset(index.lower() for index in dropped_index_names(statement))
+    return {index: table for index, table in live.items() if index not in gone} if gone else live
 
 
 def unique_indexes(statements: Sequence[str]) -> Mapping[str, tuple[str, tuple[str, ...]]]:
@@ -948,8 +963,7 @@ _HARMLESS: Final = re.compile(
     |CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE|(?:MATERIALIZED\s+)?VIEW)\b
     |(?:DROP|ALTER)\s+INDEX\b
     |ALTER\s+TYPE\s+\S+\s+ADD\s+VALUE\b
-    |ALTER\s+TABLE\b.*\b(?:ADD\s+(?:COLUMN|CONSTRAINT)|DROP\s+COLUMN|RENAME\s+CONSTRAINT)\b
-    |ALTER\s+TABLE\b.*\bALTER\s+COLUMN\s+\S+\s+(?:SET\s+DEFAULT|DROP\s+DEFAULT|DROP\s+NOT\s+NULL)\b)""",
+    |ALTER\s+TABLE\b)""",
     re.IGNORECASE | re.VERBOSE | re.DOTALL,
 )
 _BLOCK_OPENER: Final = re.compile(r"\s*(?:BEGIN|IF|ELSIF|ELSE|FOR|WHILE|LOOP)\b", re.IGNORECASE)
@@ -965,8 +979,41 @@ def _innermost(statement: str) -> str:
     return statement[last:]
 
 
+_ALTER_TABLE_HEAD: Final = re.compile(
+    r'\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:"[^"]*"|\w+)(?:\.(?:"[^"]*"|\w+))?\s*', re.IGNORECASE
+)
+_INNER_PARENS: Final = re.compile(r"\([^()]*\)|\[[^\[\]]*\]")
+# The ALTER TABLE clauses the rules above rate; any other clause is one nobody has looked at.
+_RATED_CLAUSE: Final = re.compile(
+    r"""\s*(?:ADD\b(?!\s+GENERATED\b)
+    |DROP\s+(?!CONSTRAINT\b|EXPRESSION\b|IDENTITY\b)
+    |RENAME\b
+    |ALTER\s+(?:COLUMN\s+)?\S+\s+(?:SET\s+DEFAULT|DROP\s+DEFAULT|SET\s+NOT\s+NULL|DROP\s+NOT\s+NULL|TYPE|SET\s+DATA\s+TYPE)\b)""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _strip_parens(text: str) -> str:
+    stripped: Final = _INNER_PARENS.sub("", text)
+    return stripped if stripped == text else _strip_parens(stripped)
+
+
+def _rule_unrated_clause(site: _Site) -> Finding | None:
+    """One ALTER TABLE can carry many clauses, so a clause no rule covers must not hide behind one that is rated."""
+    statement: Final = _innermost(site.statement)
+    head: Final = _ALTER_TABLE_HEAD.match(statement)
+    if head is None:
+        return None
+    flat: Final = _strip_parens(_QUOTED_TEXT.sub("_", statement[head.end() :]))
+    if all(_RATED_CLAUSE.match(clause) is not None for clause in flat.split(",")):
+        return None
+    return site.rate(
+        UNRATED, "Has an `ALTER TABLE` clause no rule covers, so it is not rated. Read it before a rolling upgrade."
+    )
+
+
 def _rule_unique_key_drop(site: _Site) -> Finding | None:
-    tables: Final = (site.context.base_unique_tables.get(name) for name in dropped_index_names(site.statement))
+    tables: Final = (site.context.base_unique_tables.get(name.lower()) for name in dropped_index_names(site.statement))
     table: Final = next((table for table in tables if table is not None and site.context.knows_table(table)), None)
     if table is None:
         return None
@@ -998,6 +1045,7 @@ RULES: Final = (
     _rule_other_objects,
     _rule_delete,
     _rule_unique_key_drop,
+    _rule_unrated_clause,
 )
 
 
@@ -1195,7 +1243,7 @@ def render_markdown(report: Report) -> str:
 
 
 _DDL_START: Final = re.compile(
-    r"\b(?:ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|CREATE\s+TABLE|DROP\s+TABLE|DROP\s+INDEX|UPDATE|INSERT\s+INTO)\b",
+    r"\b(?:ALTER\s+TABLE|(?:CREATE|DROP)\s+TRIGGER|CREATE\s+(?:UNIQUE\s+)?INDEX|CREATE\s+TABLE|DROP\s+TABLE|DROP\s+INDEX|UPDATE|INSERT\s+INTO)\b",
     re.IGNORECASE,
 )
 MAX_ROWS: Final = 20
