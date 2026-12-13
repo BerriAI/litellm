@@ -187,23 +187,26 @@ def test_composed_lifespan_propagates_lifecycle_failures(
     assert events == (["startup"] if phase == "startup" else ["startup", "serving", "shutdown"])
 
 
-def test_backend_serves_the_signed_in_artifact_list(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_backend_serves_the_signed_in_artifact_list_and_uploads(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.artifacts.endpoints import router
     from tests.unit.proxy.artifacts.fakes import fake_prisma
 
     monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
     monkeypatch.setattr(proxy_server, "prisma_client", fake_prisma())
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
     application: Final = FastAPI()
     application.include_router(router)
     application.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="owner")
     application.router.lifespan_context = partial(_backend_lifespan, lifespan=application.router.lifespan_context)
 
     with TestClient(application) as client:
-        response: Final = client.get("/artifact/list")
+        response: Final = client.get("/artifact/list", params={"scope": "library"})
+        upload: Final = client.post("/public/artifact/upload", params={"upload_id": "0" * 32})
 
     assert response.status_code == 200, response.text
     assert response.json()["artifacts"] == []
+    assert upload.status_code == 503 and "Redis" in upload.json()["detail"]
 
 
 def test_backend_serves_wrapped_summary_with_its_admin_check() -> None:
