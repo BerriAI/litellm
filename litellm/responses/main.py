@@ -1681,7 +1681,6 @@ def _responses_try_dispatch_mcp_gateway(
         "background": background,
         "stream": stream,
         "temperature": temperature,
-        "text": text,
         "tools": tools,
         "top_p": top_p,
         "truncation": truncation,
@@ -1698,6 +1697,7 @@ def _responses_try_dispatch_mcp_gateway(
             reasoning=reasoning,
             timeout=timeout,
             tool_choice=tool_choice,
+            text=text,
             **mcp_call_kwargs,
         )
     return run_async_function(
@@ -1706,6 +1706,7 @@ def _responses_try_dispatch_mcp_gateway(
         reasoning=reasoning,
         timeout=timeout,
         tool_choice=tool_choice,
+        text=text,
         **mcp_call_kwargs,
     )
 
