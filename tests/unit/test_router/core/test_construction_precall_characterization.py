@@ -23,9 +23,9 @@ import litellm
 from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cache import RedisCache
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router import Router, router_arguments
 from litellm.router_api import ChangeSet, router_init_args
-from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_core import RouterCore
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import PromptCachingDeploymentCheck
@@ -329,16 +329,14 @@ def test_default_fallbacks_given_as_a_string_raise_type_error(make_core: MakeCor
         _one(make_core, default_fallbacks="b")
 
 
-def test_default_fallbacks_are_appended_to_the_process_fallbacks_list_itself(
+def test_default_fallbacks_extend_the_router_chain_without_mutating_process_settings(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    """Oddity: with no ``fallbacks`` argument the router adopts the process list object and appends the
-    star entry to it, so the process setting is changed too."""
     process_fallbacks: Final[list[object]] = [{"g": ["e"]}]
     host.set_dynamic(fallbacks=process_fallbacks)
     core: Final = _one(make_core, default_fallbacks=["c"])
     assert core.settings().fallbacks == [{"g": ["e"]}, {"*": ["c"]}]
-    assert process_fallbacks == [{"g": ["e"]}, {"*": ["c"]}]
+    assert process_fallbacks == [{"g": ["e"]}]
 
 
 # --- validation --------------------------------------------------------------------------------

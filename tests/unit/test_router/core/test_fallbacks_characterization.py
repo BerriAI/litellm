@@ -4,6 +4,8 @@ client-side fallback lists, per-fallback params, validation, mock-testing flags,
 default fallbacks and wildcard lookup. Complements ``test_fallbacks.py``.
 """
 
+from typing import Final
+
 import pytest
 
 import litellm
@@ -249,9 +251,7 @@ async def test_the_request_fallbacks_kwarg_is_not_forwarded_to_the_provider(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value", ["true", 1, False], ids=["string", "integer", "false"])
-async def test_disable_fallbacks_requires_literal_true(
-    make_core: MakeCore, host: ScriptedHost, value: object
-) -> None:
+async def test_disable_fallbacks_requires_literal_true(make_core: MakeCore, host: ScriptedHost, value: object) -> None:
     core = build(make_core, fallbacks=[{"a": ["b"]}])
     host.answer("openai/a", rate_limit())
 
@@ -371,16 +371,19 @@ async def test_order_tiers_run_before_a_plain_list_or_the_default_chain(
 # --- default fallbacks ---------------------------------------------------------------------------
 
 
-def test_default_fallbacks_are_appended_to_the_process_fallbacks_list_in_place(
+@pytest.mark.asyncio
+async def test_a_later_router_does_not_retry_on_another_routers_default(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    process_fallbacks: list[object] = [{"a": ["b"]}]
-    host.set_dynamic(fallbacks=process_fallbacks)
+    host.set_dynamic(fallbacks=[{"b": ["c"]}])
+    build(make_core, default_fallbacks=["c"])
+    later: Final = build(make_core)
+    host.answer("openai/a", rate_limit())
 
-    core = build(make_core, default_fallbacks=["c"])
+    with pytest.raises(litellm.RateLimitError):
+        await complete(later)
 
-    assert core.settings().fallbacks == [{"a": ["b"]}, {"*": ["c"]}]
-    assert process_fallbacks == [{"a": ["b"]}, {"*": ["c"]}]
+    assert host.deployments_called("acompletion") == ["a"]
 
 
 def test_default_fallbacks_leave_the_constructor_fallbacks_list_unchanged(make_core: MakeCore) -> None:

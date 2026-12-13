@@ -801,21 +801,15 @@ class Resolved:
     @classmethod
     def of(cls, config: RouterConfig, dynamic: RouterDynamicConfig) -> "Resolved":
         get: Final = config.get
-        # The process list is the router's own, as in the Python router: default_fallbacks are
-        # appended to it in place.
-        configured: Final[list[object] | None] = (  # mutable-ok: the router's live list, as Python keeps it
-            list(_as_list(get("fallbacks"))) or (dynamic.fallbacks if dynamic.fallbacks else None)  # pyright: ignore[reportAssignmentType]  # the process list as given
-        )
+        configured: Final = _as_list(get("fallbacks")) or dynamic.fallbacks or ()
         refuse_malformed_fallbacks(configured)
         default_fallbacks: Final = get("default_fallbacks") or dynamic.default_fallbacks
         if isinstance(default_fallbacks, str):
             raise TypeError(
                 f"default_fallbacks must be a list of model names, got '{default_fallbacks}'. Use ['{default_fallbacks}']"
             )
-        if default_fallbacks is not None and configured is not None:
-            configured.append({"*": default_fallbacks})
-        fallbacks: Final[list[object] | None] = (  # mutable-ok: see above
-            [{"*": default_fallbacks}] if default_fallbacks is not None and configured is None else configured
+        fallbacks: Final[list[object] | None] = (  # mutable-ok: Resolved stores a router-owned list
+            [*configured, {"*": default_fallbacks}] if default_fallbacks is not None else list(configured) or None
         )
         content_policy: Final = list(_as_list(get("content_policy_fallbacks"))) or (
             list(dynamic.content_policy_fallbacks) if dynamic.content_policy_fallbacks else None
