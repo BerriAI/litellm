@@ -1246,14 +1246,6 @@ def test_async_client_cleanup_preserves_user_clients_and_recreates_aiohttp_trans
     }
 
 
-@pytest.mark.skip(
-    reason=(
-        "main finding: litellm.close_litellm_async_clients() closes the cached AsyncOpenAI "
-        "httpx client without evicting it, so a subsequent litellm.acompletion(model='gpt-4o-mini') "
-        "fails with RuntimeError('Cannot send a request, as the client has been closed.') "
-        "wrapped as litellm.InternalServerError"
-    )
-)
 def test_openai_acompletion_recovers_after_close_litellm_async_clients() -> None:
     script: Final = (
         _LOOPBACK_SERVER_PRELUDE
