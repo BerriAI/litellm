@@ -922,6 +922,30 @@ class TestDiscoverModels:
         assert models_route.calls.last.request.headers["Authorization"] == "Bearer discovery-bearer"
 
     @respx.mock
+    def test_discovery_sends_the_exchanged_token_over_a_static_authorization_and_the_key_headers_chat_sends(
+        self, deployment_wif: dict[str, str]
+    ) -> None:
+        mock_token_exchange("discovery-bearer")
+        models_route: Final = self.mock_models()
+        completion_route: Final = mock_chat_completions()
+        deployment: Final = {
+            **deployment_wif,
+            "headers": {"Authorization": "Bearer static-gateway-token", "X-Tenant": "t1"},
+            "extra_headers": {"api-key": "static-api-key"},
+        }
+
+        OpenAIGPTConfig().discover_models(deployment)
+        litellm.completion(model="openai/gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], **deployment)
+
+        sent_by_discovery, sent_by_chat = (
+            route.calls.last.request.headers for route in (models_route, completion_route)
+        )
+        assert sent_by_discovery.get_list("authorization") == ["Bearer discovery-bearer"]
+        assert {name: sent_by_discovery.get(name) for name in ("api-key", "x-tenant")} == {
+            name: sent_by_chat.get(name) for name in ("api-key", "x-tenant")
+        }
+
+    @respx.mock
     def test_discovers_with_env_wif_when_params_carry_no_key(self, wif_env: OpenAIWorkloadIdentityConfig) -> None:
         mock_token_exchange("env-discovery-bearer")
         models_route: Final = self.mock_models()

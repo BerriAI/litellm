@@ -9,7 +9,7 @@ from litellm.exceptions import APIError
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.rust_bridge import bindings, configuration, runtime
-from litellm.rust_bridge._native import RustBridgeDeclined, RustUpstreamError
+from litellm.rust_bridge._rust import RustBridgeDeclined, RustUpstreamError
 from litellm.rust_bridge.catalog import Route, RouteContext, RouteRule
 from litellm.rust_bridge.configuration import Rollout
 from litellm.rust_bridge.execution import AsyncStream, Complete, StreamChunk, SyncStream
