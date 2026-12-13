@@ -13841,3 +13841,12 @@ def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_
     sent_id: Final = signed_id if keeps_signature else "call_1"
     sent_body: Final = _sent_body(openai_api)
     assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
+
+
+def test_a_null_cache_control_on_a_sync_call_is_read_as_absent() -> None:
+    response: Final = litellm.completion(
+        model="gpt-4o", messages=[{"role": "user", "content": "hi"}], mock_response="hello", cache=None
+    )
+
+    assert isinstance(response, litellm.ModelResponse)
+    assert response.choices[0].message.content == "hello"

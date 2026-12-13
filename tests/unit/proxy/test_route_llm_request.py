@@ -1925,6 +1925,9 @@ def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
         ("acompletion", {"tool_choice": {"type": "auto"}}),
         ("acompletion", {"stream": True, "stream_options": {"include_usage": True}}),
         ("acompletion", {"stream_options": None}),
+        ("call_mcp_tool", {"cache": "no-cache", "extra_body": "x", "user_config": "x"}),
+        ("asend_message", {"cache": True, "extra_body": "x"}),
+        ("apply_guardrail", {"cache": "no-cache"}),
     ],
 )
 def test_well_typed_or_unchecked_body_passes_the_type_check(route_type: str, data: dict[str, object]) -> None:
