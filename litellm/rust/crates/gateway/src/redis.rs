@@ -8,17 +8,13 @@ use litellm_config::{CacheMode, CacheSettings, Config, Environment, RedisSetting
 use litellm_env::Lookup;
 use litellm_gateway_inference::{ResponseCaching, RoutingCache};
 use litellm_http::ClientVariant;
-use litellm_python_compat::{
-    flags::{lower_is_true, str_to_bool_or_truthy},
-    number::seconds,
-};
+use litellm_python_compat::{flags::lower_is_true, number::seconds};
 use litellm_redis_client::{RedisClient, RedisEvents};
 use litellm_redis_connect::{HostServices, RedisHosts, TracingEvents};
 use litellm_redis_resolve::{Expected, Surface};
 use litellm_redis_store::{Remote, RouterTiers};
 use litellm_redis_types::Resolution;
 use litellm_secrets::SecretResolver;
-use serde::Deserialize;
 
 use crate::{Error, Resources, services::RedisCalls};
 
@@ -74,7 +70,10 @@ pub(crate) async fn plan(config: &Config, secrets: &SecretResolver) -> Result<Pl
             (None, false) => optional_environment(secrets).await.map(Target::Environment),
         },
     };
-    let transaction_buffer_fallback = match (&coordination, use_transaction_buffer(config)) {
+    let transaction_buffer_fallback = match (
+        &coordination,
+        config.general_settings.use_redis_transaction_buffer == Some(true),
+    ) {
         (Some(Target::Configured(_)), _) | (_, false) => None,
         (Some(Target::Environment(_)) | None, true) => {
             resolve(Surface::Environment, secrets).await?
@@ -233,15 +232,6 @@ async fn optional_environment(secrets: &SecretResolver) -> Option<Params> {
     }
 }
 
-fn use_transaction_buffer(config: &Config) -> bool {
-    config
-        .general_settings
-        .additional_fields
-        .get("use_redis_transaction_buffer")
-        .and_then(|value| litellm_python_compat::Value::deserialize(value).ok())
-        .is_some_and(|value| str_to_bool_or_truthy(&value))
-}
-
 async fn reachable(client: RedisClient) -> Option<RedisClient> {
     match tokio::time::timeout(ENVIRONMENT_PING_TIMEOUT, client.ping()).await {
         Ok(Ok(())) => Some(client),
@@ -326,7 +316,7 @@ mod tests {
     use litellm_router_core::{RouterCache, health::CooldownValue};
     use rstest::rstest;
 
-    use super::{Params, Plan, Target, plan, use_transaction_buffer};
+    use super::{Params, Plan, Target, plan};
     use crate::{Error, Resources};
 
     fn resources(config: &Config, environment: &[(&str, &str)]) -> Resources {
@@ -429,30 +419,6 @@ mod tests {
         #[case] expected: Plan,
     ) {
         assert_eq!(resolved(yaml, environment).await.unwrap(), expected);
-    }
-
-    /// Expected values from `str_to_bool(value) if isinstance(value, str) else value` read as a condition,
-    /// how `get_transaction_buffer_redis_cache` and `should_commit_spend_updates_to_redis` read the setting.
-    #[rstest]
-    #[case::text_true("\"true\"", true)]
-    #[case::padded_text("\" True \"", true)]
-    #[case::text_false("\"false\"", false)]
-    #[case::yes_is_not_true("\"yes\"", false)]
-    #[case::on_is_not_true("\"on\"", false)]
-    #[case::text_one_is_not_true("\"1\"", false)]
-    #[case::number_one("1", true)]
-    #[case::number_zero("0", false)]
-    #[case::boolean("true", true)]
-    #[case::null("null", false)]
-    fn the_transaction_buffer_flag_reads_like_str_to_bool(
-        #[case] value: &str,
-        #[case] expected: bool,
-    ) {
-        let config = Config::from_yaml(&format!(
-            "general_settings:\n  use_redis_transaction_buffer: {value}"
-        ))
-        .unwrap();
-        assert_eq!(use_transaction_buffer(&config), expected);
     }
 
     #[rstest]

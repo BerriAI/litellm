@@ -19,6 +19,7 @@ import pytest
 import time_machine
 
 import litellm
+from litellm_enterprise.proxy.management_endpoints import project_endpoints
 from litellm_enterprise.proxy.management_endpoints.project_endpoints import (
     new_project,
     update_project,
@@ -958,6 +959,45 @@ def _written_project_data(mock_prisma: mock.MagicMock) -> dict:
     return mock_prisma.db.litellm_projecttable.update.await_args.kwargs["data"]
 
 
+_UNUSABLE_BUDGET_DURATIONS: Final = ("2mo", "1y", "abc", "0d", "9999999d")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_duration", _UNUSABLE_BUDGET_DURATIONS)
+async def test_new_project_rejects_an_unusable_budget_duration_before_writing(
+    monkeypatch: pytest.MonkeyPatch, budget_duration: str
+) -> None:
+    _enforced_new_project_mocks(monkeypatch, team_models=[], llm_router=None, quota_setting=False)
+
+    with pytest.raises(ProxyException) as error:
+        await _run_new_project(NewProjectRequest(team_id="test-team", max_budget=5, budget_duration=budget_duration))
+
+    assert error.value.code == "400"
+    assert budget_duration in error.value.message
+    assert litellm.proxy.proxy_server.prisma_client.db.litellm_budgettable.create.mock_calls == []
+    assert litellm.proxy.proxy_server.prisma_client.db.litellm_projecttable.create.mock_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_duration", _UNUSABLE_BUDGET_DURATIONS)
+async def test_update_project_rejects_an_unusable_budget_duration_before_writing(
+    monkeypatch: pytest.MonkeyPatch, budget_duration: str
+) -> None:
+    mock_prisma: Final = _project_update_mocks(monkeypatch, {})
+    mock_prisma.db.litellm_projecttable.find_unique.return_value.budget_id = "budget-project"
+    budget_table: Final = mock.MagicMock()
+    budget_table.update = mock.AsyncMock()
+    mock_prisma.db.litellm_budgettable = budget_table
+
+    with pytest.raises(ProxyException) as error:
+        await _run_project_update("project-bad-duration", budget_duration=budget_duration)
+
+    assert error.value.code == "400"
+    assert budget_duration in error.value.message
+    assert budget_table.mock_calls == []
+    mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_update_project_object_permission_validation_precedes_budget_write(
     monkeypatch: pytest.MonkeyPatch,
@@ -1321,18 +1361,12 @@ _UPDATED_AT: Final = datetime(2026, 1, 15, 12, tzinfo=timezone.utc)
         ("30d", None, "30d", True),
         ("7d", _STORED_RESET_AT, "30d", True),
         ("30d", _STORED_RESET_AT, "30d", False),
-        (None, None, "2mo", False),
-        (None, None, "abc", False),
-        (None, None, "0d", False),
     ],
     ids=[
         "duration added",
         "same duration, no reset date yet",
         "duration changed",
         "same duration keeps its reset date",
-        "2mo stored undated as before",
-        "abc stored undated as before",
-        "0d stored undated as before",
     ],
 )
 async def test_update_project_sets_reset_time_when_the_budget_duration_starts_a_new_window(
@@ -2111,7 +2145,10 @@ class _FakeUserTable:
 @pytest.fixture
 def project_access_db(monkeypatch):
     db = mock.MagicMock(
-        litellm_teamtable=_FakeTeamTable(), litellm_projecttable=_FakeProjectTable(), litellm_usertable=_FakeUserTable()
+        litellm_teamtable=_FakeTeamTable(),
+        litellm_projecttable=_FakeProjectTable(),
+        litellm_usertable=_FakeUserTable(),
+        query_raw=mock.AsyncMock(return_value=[]),
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", mock.MagicMock(db=db))
 
@@ -2176,6 +2213,49 @@ async def test_project_info_allows_team_members_and_org_admins_of_the_team_org(p
     )
 
     assert project.project_id == project_id
+
+
+async def _never_answers(*_: object) -> list[dict[str, object]]:
+    await asyncio.sleep(3600)
+    return []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "breakdown_query",
+    [mock.AsyncMock(side_effect=RuntimeError("database unavailable")), _never_answers],
+    ids=["query fails", "query runs past the time limit"],
+)
+async def test_project_info_loads_without_the_breakdown_when_its_query_fails_or_stalls(
+    project_access_db, monkeypatch, breakdown_query
+):
+    monkeypatch.setattr(litellm.proxy.proxy_server.prisma_client.db, "query_raw", breakdown_query)
+    monkeypatch.setattr(project_endpoints, "_MODEL_SPEND_TIMEOUT_SECONDS", 0.05)
+
+    project = await project_info(
+        project_id="p-a1",
+        user_api_key_dict=_caller("member"),
+        team_access=await _team_access_over_cached_users(),
+    )
+
+    assert (project.project_id, project.model_spend) == ("p-a1", None)
+
+
+@pytest.mark.asyncio
+async def test_project_info_reports_the_breakdown_the_query_returns(project_access_db, monkeypatch):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server.prisma_client.db,
+        "query_raw",
+        mock.AsyncMock(return_value=[{"model": "model-a", "spend": 1.5}]),
+    )
+
+    project = await project_info(
+        project_id="p-a1",
+        user_api_key_dict=_caller("member"),
+        team_access=await _team_access_over_cached_users(),
+    )
+
+    assert project.model_spend == {"model-a": 1.5}
 
 
 @pytest.mark.asyncio

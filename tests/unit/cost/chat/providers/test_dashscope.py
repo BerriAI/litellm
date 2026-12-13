@@ -16,7 +16,7 @@ import pytest
 
 # Add the project root to Python path
 import litellm
-from litellm.cost.shared.utils import (
+from litellm.cost.shared.token_cost import (
     calculate_prompt_caching_savings,
     generic_cost_per_token,
     get_billed_token_rates,
