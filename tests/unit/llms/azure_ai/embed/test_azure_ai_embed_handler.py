@@ -5,7 +5,8 @@ import httpx
 import pytest
 import respx
 
-from litellm import embedding
+import litellm
+from litellm import aembedding, embedding
 from litellm.llms.azure_ai.embed.handler import _embedding_api_base
 
 EMBEDDING_PAYLOAD = {
@@ -66,20 +67,22 @@ def test_embedding_api_base(api_base, expected):
     assert _embedding_api_base(api_base) == expected
 
 
+@pytest.mark.parametrize("text_input", [["hello world"], "hello world"], ids=["list", "bare-string"])
 @respx.mock
-def test_azure_ai_embedding_calls_foundry_models_route():
+def test_azure_ai_embedding_calls_foundry_models_route(text_input: str | list[str]) -> None:
     route = respx.post("https://my-foundry.services.ai.azure.com/models/embeddings").mock(
         return_value=httpx.Response(200, json=EMBEDDING_PAYLOAD)
     )
 
     response = embedding(
         model="azure_ai/text-embedding-3-small",
-        input=["hello world"],
+        input=text_input,
         api_base="https://my-foundry.services.ai.azure.com",
         api_key="fake-key",
     )
 
     assert route.call_count == 1
+    assert json.loads(route.calls.last.request.content)["input"] == text_input
     assert [item["embedding"] for item in response.data] == [[0.1, 0.2]]
 
 
@@ -143,3 +146,38 @@ def test_azure_ai_cohere_image_embedding_calls_image_route(image_input: str | li
     assert set(dict(response).keys()) == {"object", "data", "model", "usage"}
     assert response.data[0]["embedding"] == [0.1, 0.2]
     assert (response.usage.prompt_tokens, response.usage.total_tokens) == (2, 2)
+
+
+@pytest.mark.parametrize(
+    ("bare_input", "route_path", "expected_body_input"),
+    [
+        ("hello world", "/models/embeddings", "hello world"),
+        (
+            "data:image/png;base64,aGVsbG8=",
+            "/models/images/embeddings",
+            [{"image": "data:image/png;base64,aGVsbG8="}],
+        ),
+    ],
+    ids=["text", "image"],
+)
+@pytest.mark.asyncio
+@respx.mock
+async def test_azure_ai_aembedding_bare_string_goes_to_its_route_as_sent(
+    bare_input: str, route_path: str, expected_body_input: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    route: Final = respx.post(f"https://my-foundry.services.ai.azure.com{route_path}").mock(
+        return_value=httpx.Response(200, json=EMBEDDING_PAYLOAD)
+    )
+
+    response: Final = await aembedding(
+        model="azure_ai/Cohere-embed-v3-multilingual",
+        input=bare_input,
+        api_base="https://my-foundry.services.ai.azure.com",
+        api_key="fake-key",
+    )
+
+    assert route.call_count == 1
+    assert json.loads(route.calls.last.request.content)["input"] == expected_body_input
+    assert [item["embedding"] for item in response.data] == [[0.1, 0.2]]

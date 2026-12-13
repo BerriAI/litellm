@@ -8549,7 +8549,7 @@ def embedding(
             ## EMBEDDING CALL
             response = azure_ai_embedding.embedding(
                 model=model,
-                input=[input] if isinstance(input, str) else input,
+                input=input,
                 api_base=api_base,
                 api_key=api_key,
                 logging_obj=logging,

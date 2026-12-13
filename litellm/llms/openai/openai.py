@@ -1501,7 +1501,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
     def embedding(
         self,
         model: str,
-        input: list,
+        input: str | list,
         timeout: float,
         logging_obj: LiteLLMLoggingObj,
         model_response: EmbeddingResponse,

@@ -169,7 +169,7 @@ class AzureAIEmbedding(OpenAIChatCompletion):
     async def async_embedding(
         self,
         model: str,
-        input: list[str],
+        input: str | list[str],
         timeout: float,
         logging_obj: object,
         model_response: EmbeddingResponse,
@@ -178,11 +178,12 @@ class AzureAIEmbedding(OpenAIChatCompletion):
         api_base: str | None = None,
         client=None,
     ) -> EmbeddingResponse:
+        inputs: Final = [input] if isinstance(input, str) else input
         (
             image_embeddings_request,
             v1_embeddings_request,
             image_embeddings_idx,
-        ) = AzureAICohereConfig().transform_request(input=input, optional_params=optional_params, model=model)
+        ) = AzureAICohereConfig().transform_request(input=inputs, optional_params=optional_params, model=model)
 
         image_embedding_responses: list[object] | None = None
         text_embedding_responses: list[object] | None = None
@@ -226,13 +227,13 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             text_embedding_responses=text_embedding_responses,
             image_embeddings_idx=image_embeddings_idx,
             model_response=model_response,
-            input=input,
+            input=inputs,
         )
 
     def embedding(
         self,
         model: str,
-        input: list[str],
+        input: str | list[str],
         timeout: float,
         logging_obj: object,
         model_response: EmbeddingResponse,
@@ -265,11 +266,12 @@ class AzureAIEmbedding(OpenAIChatCompletion):
                 client,
             )
 
+        inputs: Final = [input] if isinstance(input, str) else input
         (
             image_embeddings_request,
             v1_embeddings_request,
             image_embeddings_idx,
-        ) = AzureAICohereConfig().transform_request(input=input, optional_params=optional_params, model=model)
+        ) = AzureAICohereConfig().transform_request(input=inputs, optional_params=optional_params, model=model)
 
         image_embedding_responses: list[object] | None = None
         text_embedding_responses: list[object] | None = None
@@ -315,5 +317,5 @@ class AzureAIEmbedding(OpenAIChatCompletion):
             text_embedding_responses=text_embedding_responses,
             image_embeddings_idx=image_embeddings_idx,
             model_response=model_response,
-            input=input,
+            input=inputs,
         )
