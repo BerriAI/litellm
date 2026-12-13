@@ -608,6 +608,7 @@
 {"path": "/public/agent_hub", "methods": ["GET"], "category": "public"},
 {"path": "/public/agents/fields", "methods": ["GET"], "category": "management"},
 {"path": "/public/artifact", "methods": ["GET"], "category": "public"},
+{"path": "/public/artifact/upload", "methods": ["POST"], "category": "public"},
 {"path": "/public/autorouter_presets", "methods": ["GET"], "category": "management"},
 {"path": "/public/complexity_router/fuse_presets", "methods": ["GET"], "category": "public"},
 {"path": "/public/complexity_router/scorer_defaults", "methods": ["GET"], "category": "management"},
