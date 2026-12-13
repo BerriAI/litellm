@@ -22,7 +22,7 @@ from prisma.errors import (
 
 import litellm
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_never_sent
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_never_sent, db_write_refused
 
 
 # Test is_database_connection_error method
@@ -1128,6 +1128,30 @@ def test_db_write_never_sent_only_for_failures_before_any_statement_ran(error: E
 def test_other_failures_are_not_postgres_lifecycle_errors(error: Exception) -> None:
     assert PrismaDBExceptionHandler.is_database_lifecycle_error(error) is False
     assert db_write_never_sent(error) is False
+
+
+@pytest.mark.parametrize(
+    ("error", "refused"),
+    [
+        (DataError(data={"user_facing_error": {"message": READ_ONLY_CONNECTOR_ERROR}}), True),
+        (_batched_postgres_error("23514", "new row violates check constraint"), True),
+        (_localized_error("22021"), True),
+        (_localized_error("23505"), True),
+        (_localized_error("42501"), True),
+        (_localized_error("53100"), True),
+        (_localized_error("54000"), True),
+        (_localized_error("55P03"), True),
+        (_localized_error("40003"), False),
+        (_localized_error("57014"), False),
+        (_localized_error("57P01"), False),
+        (_localized_error("08006"), False),
+        (DataError(data={"user_facing_error": {"message": "invalid byte sequence for encoding UTF8: 0x00"}}), False),
+        (httpx.ReadTimeout("read timed out"), False),
+        (ClientNotConnectedError(), False),
+    ],
+)
+def test_db_write_refused_only_when_postgres_rolled_the_statement_back(error: Exception, refused: bool) -> None:
+    assert db_write_refused(error) is refused
 
 
 def test_lifecycle_error_is_seen_through_a_wrapping_exception() -> None:

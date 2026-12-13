@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, cast
 
@@ -8596,11 +8597,20 @@ def test_a_continued_chain_stores_the_replayed_turns_as_its_path_to_the_root(
 
 
 @pytest.mark.asyncio
-async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chunks():
+@pytest.mark.parametrize(("disable_counting", "buffered_usage"), ((False, None), (True, None), (True, 7)))
+async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chunks(
+    monkeypatch: pytest.MonkeyPatch, disable_counting: bool, buffered_usage: int | None
+) -> None:
+    from unittest.mock import MagicMock
+
+    from litellm.responses.litellm_completion_transformation import streaming_iterator as bridge_module
     from litellm.responses.litellm_completion_transformation.streaming_iterator import (
         LiteLLMCompletionStreamingIterator,
     )
+    from litellm.types.utils import ModelResponseStream, Usage
 
+    monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
+    monkeypatch.setattr(litellm, "cost_margin_config", {"global": {"fixed_amount": 0.001}})
     chat_stream: Final = await litellm.acompletion(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": "tell me a story"}],
@@ -8621,17 +8631,30 @@ async def test_bridge_partial_response_on_disconnect_bills_the_relayed_chat_chun
         getattr(event, "delta", "") for event in events if event.type == "response.output_text.delta"
     )
     assert relayed_text, "the bridge should have relayed some text by now"
+    if buffered_usage is not None:
+        iterator.litellm_custom_stream_wrapper.chunks.append(
+            ModelResponseStream(
+                choices=[],
+                usage=Usage(prompt_tokens=0, completion_tokens=buffered_usage, total_tokens=buffered_usage),
+            )
+        )
+
+    builder_spy: Final = MagicMock(wraps=bridge_module.stream_chunk_builder)
+    monkeypatch.setattr(bridge_module, "stream_chunk_builder", builder_spy)
 
     incomplete_event: Final = iterator.partial_response_on_disconnect()
 
     assert incomplete_event is not None
     assert incomplete_event.type == "response.incomplete"
     assert incomplete_event.response.status == "incomplete"
-    assert incomplete_event.response.usage is not None
-    assert incomplete_event.response.usage.output_tokens == litellm.token_counter(
-        model="gpt-4o-mini", text=relayed_text
+    assert builder_spy.call_count == (1 if disable_counting and buffered_usage is None else 2)
+    expected: Final = (
+        buffered_usage if disable_counting else litellm.token_counter(model="gpt-4o-mini", text=relayed_text)
     )
-    assert incomplete_event.response.usage.input_tokens > 0
+    usage: Final = incomplete_event.response.usage
+    assert usage is not None
+    assert (usage.output_tokens, bool(incomplete_event.response.output)) == (expected or 0, True)
+    assert usage.cost is not None and usage.cost >= 0.001
 
 
 async def _input_tokens_billed_on_disconnect(request_input: ResponseInputParam) -> int:
@@ -9283,6 +9306,296 @@ def test_a_resumed_turn_that_repeats_a_shortened_call_from_history_gets_the_orig
         TOOL_CALLS_CACHE.delete_cache(key="call_again")
     calls: Final = [item for item in response.output if item.type == "function_call"]
     assert [(call.name, call.namespace) for call in calls] == [(_RESUMED_TOOL, _RESUMED_NAMESPACE)]
+
+
+_SLICED_RESPONSES_INPUT: Final = cast(
+    ResponseInputParam,
+    [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_file",
+                    "file_data": "data:application/pdf;base64,JVBERg==",
+                    "document_metadata": {"start_page": 2, "end_page": 3},
+                    "video_metadata": {"start_offset": "1s"},
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "data:audio/wav;base64,c291bmQ=",
+                    "audio_metadata": {"start_offset": "60s", "end_offset": "90s"},
+                },
+                {
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": "c291bmQ=",
+                        "format": "wav",
+                        "audio_metadata": {"start_offset": "60s", "end_offset": "90s"},
+                    },
+                    "audio_metadata": {"start_offset": "10s", "end_offset": "20s"},
+                },
+            ],
+        }
+    ],
+)
+
+
+_VERTEX_GEMINI_ENDPOINTS: Final = (
+    pytest.param("1234567890123", "vertex_ai", {"base_model": "vertex_ai/gemini-4-argon"}, True, id="endpoint"),
+    pytest.param(
+        "1234567890123",
+        "vertex_ai",
+        {"model_info": {"base_model": "vertex_ai/gemini-4-argon"}},
+        True,
+        id="endpoint_model_info",
+    ),
+    pytest.param("1234567890", "vertex_ai", {"api_base": "http://10.96.32.8"}, True, id="private_service_connect"),
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "route_params", "keeps_slices"),
+    [
+        ("gemini-4-argon", "gemini", {}, True),
+        ("gemini-4-argon", "vertex_ai", {}, True),
+        *_VERTEX_GEMINI_ENDPOINTS,
+        ("my-gemini", "litellm_proxy", {}, True),
+        ("mistral-large-latest", "mistral", {}, False),
+        ("llama-3.3-70b-versatile", "groq", {}, False),
+        ("claude-sonnet-5-5", "vertex_ai", {}, False),
+    ],
+)
+def test_responses_bridge_sends_gemini_slice_fields_only_to_gemini_models(
+    model: str, custom_llm_provider: str, route_params: dict[str, object], keeps_slices: bool
+) -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=_SLICED_RESPONSES_INPUT,
+        responses_api_request={},
+        custom_llm_provider=custom_llm_provider,
+        **route_params,
+    )
+    file_part, image_part, audio_part = request["messages"][0]["content"]
+    assert file_part["file"]["file_data"] == "data:application/pdf;base64,JVBERg=="
+    assert image_part["image_url"]["url"] == "data:audio/wav;base64,c291bmQ="
+    assert audio_part["input_audio"]["data"] == "c291bmQ="
+    assert (
+        "document_metadata" in file_part["file"],
+        "video_metadata" in file_part["file"],
+        "audio_metadata" in image_part["image_url"],
+        "audio_metadata" in audio_part["input_audio"],
+        "audio_metadata" in audio_part,
+    ) == (keeps_slices,) * 5
+
+
+_MALFORMED_SLICE_ITEMS: Final = (
+    pytest.param(
+        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg==", "document_metadata": "2-3"},
+        id="input_file",
+    ),
+    pytest.param(
+        {"type": "input_image", "image_url": "data:audio/wav;base64,c291bmQ=", "audio_metadata": ["60s"]},
+        id="input_image",
+    ),
+    pytest.param(
+        {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": "60s"}},
+        id="inside-input_audio",
+    ),
+    pytest.param(
+        {"type": "input_audio", "input_audio": {"data": "c291bmQ=", "format": "wav"}, "audio_metadata": "60s"},
+        id="beside-input_audio",
+    ),
+    pytest.param(
+        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg==", "document_metadata": []},
+        id="empty-list-beside-input_file",
+    ),
+    pytest.param(
+        {"type": "input_image", "image_url": {"url": "data:audio/wav;base64,c291bmQ=", "audio_metadata": []}},
+        id="empty-list-inside-input_image",
+    ),
+)
+_SLICE_KEYS: Final = frozenset({"video_metadata", "document_metadata", "spreadsheet_metadata", "audio_metadata"})
+
+
+def _slice_keys_in(part: Mapping[str, object]) -> frozenset[str]:
+    nested: Final = [value for value in part.values() if isinstance(value, Mapping)]
+    return _SLICE_KEYS.intersection(frozenset(part).union(*nested))
+
+
+@pytest.mark.parametrize("drop_params", [None, True])
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"), [("claude-sonnet-5-5", "anthropic"), ("mistral-small-latest", "mistral")]
+)
+@pytest.mark.parametrize("media_item", _MALFORMED_SLICE_ITEMS)
+def test_responses_bridge_drops_a_malformed_slice_sent_to_a_model_that_ignores_slices(
+    model: str, custom_llm_provider: str, media_item: dict[str, object], drop_params: bool | None
+) -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=cast(ResponseInputParam, [{"role": "user", "content": [media_item]}]),
+        responses_api_request={},
+        custom_llm_provider=custom_llm_provider,
+        drop_params=drop_params,
+    )
+
+    assert _slice_keys_in(request["messages"][0]["content"][0]) == frozenset()
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@respx.mock
+@pytest.mark.parametrize("media_item", _MALFORMED_SLICE_ITEMS)
+def test_responses_gemini_refuses_a_malformed_slice_unless_drop_params(
+    monkeypatch: pytest.MonkeyPatch, media_item: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    gemini: Final = respx.post(url__regex=r"https://generativelanguage\.googleapis\.com/.*:generateContent.*").respond(
+        json={
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 1, "totalTokenCount": 10},
+        }
+    )
+    sliced_input: Final = cast(ResponseInputParam, [{"role": "user", "content": [media_item]}])
+
+    with pytest.raises(litellm.BadRequestError, match="must be an object"):
+        litellm.responses(model="gemini/gemini-4-argon", input=sliced_input, api_key="gemini-test-key")
+    litellm.responses(model="gemini/gemini-4-argon", input=sliced_input, api_key="gemini-test-key", drop_params=True)
+
+    sent_part: Final = json.loads(gemini.calls.last.request.content)["contents"][0]["parts"][0]
+    assert ("inline_data" in sent_part, _slice_keys_in(sent_part)) == (True, frozenset())
+
+
+def test_responses_bridge_media_input_for_github_copilot_starts_no_device_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    device_login: Final = respx_mock.post("https://github.com/login/device/code").respond(500)
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="gpt-5.5",
+        input=_SLICED_RESPONSES_INPUT,
+        responses_api_request={},
+        custom_llm_provider="github_copilot",
+    )
+
+    assert not device_login.called
+    assert request["messages"][0]["content"][0]["file"] == {"file_data": "data:application/pdf;base64,JVBERg=="}
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "route_params", "keeps_slices"),
+    [
+        ("gemini-4-argon", "gemini", {}, True),
+        *_VERTEX_GEMINI_ENDPOINTS,
+        ("my-gemini", "litellm_proxy", {}, True),
+        ("mistral-small-latest", "mistral", {}, False),
+        ("gpt-6-luna", "openai", {}, False),
+    ],
+)
+def test_responses_bridge_replays_stored_slices_only_to_gemini_models(
+    model: str, custom_llm_provider: str, route_params: dict[str, object], keeps_slices: bool
+) -> None:
+    stored_media: Final = [
+        {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,cG5n", "audio_metadata": {"start_offset": "60s"}},
+        },
+        {"type": "file", "file": {"file_id": "file-abc", "document_metadata": {"start_page": 2, "end_page": 3}}},
+        {
+            "type": "input_audio",
+            "input_audio": {"data": "c291bmQ=", "format": "wav", "audio_metadata": {"start_offset": "60s"}},
+        },
+    ]
+
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[{"role": "user", "content": stored_media}, {"role": "assistant", "content": "Red."}],
+            litellm_session_id=None,
+        )
+
+    request_input: Final = cast(ResponseInputParam, [{"role": "user", "content": "Say it in capitals."}])
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=request_input,
+        responses_api_request={"previous_response_id": "resp_stored"},
+        custom_llm_provider=custom_llm_provider,
+        **route_params,
+    )
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=request_input,
+            request_kwargs=route_params,
+        )
+    )
+
+    image_part, file_part, audio_part = request["messages"][0]["content"]
+    assert (image_part["image_url"]["url"], file_part["file"]["file_id"], audio_part["input_audio"]["data"]) == (
+        "data:image/png;base64,cG5n",
+        "file-abc",
+        "c291bmQ=",
+    )
+    assert (
+        "audio_metadata" in image_part["image_url"],
+        "document_metadata" in file_part["file"],
+        "audio_metadata" in audio_part["input_audio"],
+    ) == (keeps_slices,) * 3
+
+
+def test_responses_bridge_input_file_slices_beside_the_file_data_win_over_the_nested_ones() -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="gemini-4-argon",
+        input=cast(
+            ResponseInputParam,
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_file",
+                            "file": {
+                                "file_data": "data:audio/wav;base64,c291bmQ=",
+                                "audio_metadata": {"start_offset": "60s"},
+                                "video_metadata": {"start_offset": "1s"},
+                            },
+                            "audio_metadata": {"start_offset": "10s"},
+                            "video_metadata": {"start_offset": "2s"},
+                        }
+                    ],
+                }
+            ],
+        ),
+        responses_api_request={},
+        custom_llm_provider="gemini",
+    )
+    file: Final = request["messages"][0]["content"][0]["file"]
+    assert (file["audio_metadata"], file["video_metadata"]) == ({"start_offset": "10s"}, {"start_offset": "2s"})
+
+
+@pytest.mark.parametrize("key", ("video_metadata", "audio_metadata"))
+def test_responses_bridge_input_image_empty_nested_slice_keeps_the_slice_beside_it(key: str) -> None:
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="gemini-4-argon",
+        input=cast(
+            ResponseInputParam,
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_image",
+                            "image_url": {"url": "data:video/mp4;base64,dmlkZW8=", key: {}},
+                            key: {"start_offset": "35s"},
+                        }
+                    ],
+                }
+            ],
+        ),
+        responses_api_request={},
+        custom_llm_provider="gemini",
+    )
+    assert request["messages"][0]["content"][0]["image_url"][key] == {"start_offset": "35s"}
 
 
 @pytest.mark.parametrize(

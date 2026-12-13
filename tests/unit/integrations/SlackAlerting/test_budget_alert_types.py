@@ -1,9 +1,12 @@
+from typing import Final
+
 import pytest
 
 from litellm.integrations.SlackAlerting.budget_alert_types import (
     ProjectBudgetAlert,
     SoftBudgetAlert,
     TokenBudgetAlert,
+    get_budget_entity_id,
 )
 from litellm.proxy._types import CallInfo, Litellm_EntityType
 
@@ -107,3 +110,22 @@ class TestTokenBudgetAlert:
 
         assert alert.get_id(user_info) == "hashed_key"
         assert alert.get_event_message() == "Key Budget: "
+
+
+@pytest.mark.parametrize(
+    "group,field,expected",
+    [
+        (Litellm_EntityType.PROXY, "token", "default_id"),
+        (Litellm_EntityType.USER, "user_id", "budget-owner"),
+        (Litellm_EntityType.TEAM, "team_id", "budget-owner"),
+        (Litellm_EntityType.ORGANIZATION, "organization_id", "budget-owner"),
+        (Litellm_EntityType.PROJECT, "project_id", "project:budget-owner"),
+        (Litellm_EntityType.TAG, "tag", "tag:budget-owner"),
+        (Litellm_EntityType.MODEL_ACCESS_GROUP, "model_access_group", "model_access_group:budget-owner"),
+        (Litellm_EntityType.KEY, "token", "budget-owner"),
+        (Litellm_EntityType.TEAM_MEMBER, "team_id", "team_member:member:budget-owner"),
+    ],
+)
+def test_budget_delivery_identity_uses_the_entity_policy(group: Litellm_EntityType, field: str, expected: str) -> None:
+    caller: Final = CallInfo(spend=2, token="calling-key", user_id="member", team_id="calling-team", event_group=group)
+    assert get_budget_entity_id(caller.model_copy(update={field: "budget-owner"})) == expected

@@ -1,4 +1,5 @@
 import datetime
+from typing import Final
 
 import httpx
 import pytest
@@ -7,6 +8,7 @@ from pydantic import ValidationError
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.voyage.embedding.transformation import VoyageEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
+from litellm.utils import get_optional_params_embeddings
 
 EMBEDDING_ROW = {"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}
 
@@ -106,3 +108,25 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
         )
         == "https://gateway.example.com/voyage/v1/embeddings"
     )
+
+
+@pytest.mark.parametrize("model", ["voyage-3.5", "voyage-context-3"])
+@pytest.mark.parametrize(
+    ("openai_params", "expected"),
+    [
+        ({"encoding_format": "float"}, {}),
+        ({"encoding_format": "float", "dimensions": 512}, {"output_dimension": 512}),
+        ({"encoding_format": "base64"}, {"encoding_format": "base64"}),
+        ({}, {}),
+    ],
+)
+def test_voyage_embedding_request_only_carries_encoding_formats_voyage_accepts(
+    model: str, openai_params: dict[str, object], expected: dict[str, object]
+):
+    """
+    Voyage rejects OpenAI's "float" and returns floats when encoding_format is left out.
+    https://docs.voyageai.com/reference/embeddings-api (read 2026-12-07)
+    """
+    optional_params: Final = get_optional_params_embeddings(model=model, custom_llm_provider="voyage", **openai_params)
+
+    assert optional_params == expected

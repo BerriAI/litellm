@@ -280,7 +280,7 @@ fn drop_incoherent_prefix_hashes(clean: &mut Dict, prompt_tokens: i64) {
     let Some(hashes) = get(spend, "prefix_block_hashes") else {
         return;
     };
-    if prefix_hashes_match(hashes, prompt_tokens) {
+    if proxy_tokenized(hashes) || prefix_hashes_match(hashes, prompt_tokens) {
         return;
     }
     let mut retained = Dict::from_entries(entries);
@@ -289,6 +289,11 @@ fn drop_incoherent_prefix_hashes(clean: &mut Dict, prompt_tokens: i64) {
         retained.set("prefix_block_hashes_status", text("token_count_mismatch"));
     }
     clean.set("spend_logs_metadata", retained.into_value());
+}
+
+fn proxy_tokenized(hashes: &Value) -> bool {
+    matches!(hashes, Value::Dict(_))
+        && get(hashes, "tokenizer_source").and_then(as_str) != Some("model")
 }
 
 fn positive_block_size(value: &Value) -> Option<i64> {
@@ -505,6 +510,13 @@ pub(crate) fn build(
             clean.set(field, get_or_none(&persisted_metadata, field).clone());
         }
     }
+    clean.set(
+        "agent_actor_chain",
+        match get_or_none(&persisted_metadata, "agent_actor_chain") {
+            Value::Str(chain) => Value::Str(chain.clone()),
+            _ => Value::None,
+        },
+    );
     for field in CUSTOMER_IDENTITY_FIELDS {
         if let Some(content) = non_blank_str(get_or_none(&persisted_metadata, field)) {
             clean.set(field, text(content));
@@ -873,44 +885,60 @@ mod tests {
     #[rstest]
     #[case::partial(
         511,
-        r#"{"block_size": 512, "hash_ids": ["a"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"], "status": "ready"}"#,
         true
     )]
     #[case::exact(
         512,
-        r#"{"block_size": 512, "hash_ids": ["a"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"], "status": "ready"}"#,
         true
     )]
     #[case::next_block(
         513,
-        r#"{"block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
         true
     )]
     #[case::thousand_matched(
         1000,
-        r#"{"block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
         true
     )]
-    #[case::thousand_excess(1000, r#"{"block_size": 512, "hash_ids": ["a", "b", "c"]}"#, false)]
-    #[case::thousand_deficit(1000, r#"{"block_size": 512, "hash_ids": ["a"]}"#, false)]
+    #[case::thousand_excess(
+        1000,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a", "b", "c"]}"#,
+        false
+    )]
+    #[case::thousand_deficit(
+        1000,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"]}"#,
+        false
+    )]
     #[case::five_sixteen_matched(
         516,
-        r#"{"block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a", "b"], "status": "ready"}"#,
         true
     )]
-    #[case::five_sixteen_deficit(516, r#"{"block_size": 512, "hash_ids": ["a"]}"#, false)]
+    #[case::five_sixteen_deficit(
+        516,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"]}"#,
+        false
+    )]
     #[case::custom_block(
         1000,
-        r#"{"block_size": 256, "hash_ids": ["a", "b", "c", "d"], "status": "ready"}"#,
+        r#"{"tokenizer_source": "model", "block_size": 256, "hash_ids": ["a", "b", "c", "d"], "status": "ready"}"#,
         true
     )]
     #[case::largest_block(
         1000,
-        r#"{"block_size": 9223372036854775807, "hash_ids": ["a"]}"#,
+        r#"{"tokenizer_source": "model", "block_size": 9223372036854775807, "hash_ids": ["a"]}"#,
         true
     )]
     #[case::malformed(512, r#""nope""#, false)]
-    #[case::unavailable_usage(0, r#"{"block_size": 512, "hash_ids": []}"#, false)]
+    #[case::unavailable_usage(
+        0,
+        r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": []}"#,
+        false
+    )]
     fn prefix_hashes_follow_the_stored_prompt_tokens(
         row_builder: SpendLogRowBuilder,
         #[case] prompt_tokens: i64,
@@ -946,10 +974,38 @@ mod tests {
     }
 
     #[rstest]
+    #[case::default_excess(1000, r#"{"block_size": 512, "hash_ids": ["a", "b", "c"]}"#)]
+    #[case::default_deficit(2400, r#"{"block_size": 512, "hash_ids": ["a", "b", "c", "d"]}"#)]
+    #[case::proxy_fallback_deficit(
+        516,
+        r#"{"block_size": 512, "hash_ids": ["a"], "tokenizer_source": "proxy"}"#
+    )]
+    fn proxy_tokenized_prefix_hashes_survive_a_different_provider_block_count(
+        row_builder: SpendLogRowBuilder,
+        #[case] prompt_tokens: i64,
+        #[case] hashes: &str,
+    ) {
+        let row = native_row(
+            &row_builder,
+            &format!(r#""prompt_tokens": {prompt_tokens}, "completion_tokens": 17"#),
+            hashes,
+            9999,
+        );
+        let metadata = json::loads(&row.metadata).expect("metadata");
+        let spend = get(&metadata, "spend_logs_metadata").expect("spend metadata");
+        assert_eq!(
+            get(spend, "prefix_block_hashes"),
+            Some(&json::loads(hashes).expect("hashes"))
+        );
+        assert_eq!(get(spend, "prefix_block_hashes_status"), None);
+        assert_eq!(row.prompt_tokens, prompt_tokens);
+    }
+
+    #[rstest]
     fn prefix_hashes_use_response_usage_ahead_of_the_logging_fallback(
         row_builder: SpendLogRowBuilder,
     ) {
-        let hashes = r#"{"block_size": 512, "hash_ids": ["a"], "status": "ready"}"#;
+        let hashes = r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"], "status": "ready"}"#;
         let row = native_row(
             &row_builder,
             r#""prompt_tokens": 512, "completion_tokens": 1"#,
@@ -979,7 +1035,7 @@ mod tests {
         let row = native_row(
             &row_builder,
             &format!(r#""prompt_tokens": {prompt_usage}, "completion_tokens": 1"#),
-            r#"{"block_size": 512, "hash_ids": ["a"]}"#,
+            r#"{"tokenizer_source": "model", "block_size": 512, "hash_ids": ["a"]}"#,
             512,
         );
         let metadata = json::loads(&row.metadata).expect("metadata");
@@ -1061,6 +1117,49 @@ mod tests {
         assert_eq!(
             (row.model_group.as_str(), row.model_id.as_str()),
             (model_group, model_id)
+        );
+    }
+
+    #[rstest]
+    #[case::string(serde_json::json!({"agent_actor_chain": "wlp1agent -> 0oa1service"}), Some("wlp1agent -> 0oa1service"))]
+    #[case::missing(serde_json::json!({}), None)]
+    #[case::non_string(serde_json::json!({"agent_actor_chain": ["wlp1agent"]}), None)]
+    fn spend_row_stores_string_agent_actor_chain_and_clears_others(
+        #[case] metadata: serde_json::Value,
+        #[case] expected: Option<&str>,
+    ) {
+        let builder = SpendLogRowBuilder::new(
+            RowConfig::default(),
+            Arc::new(TokenRedactor::new(16, Vec::new())),
+        );
+        let raw = litellm_python_compat::json::loads(
+            &serde_json::json!({
+                "request_id": "actor-chain-test",
+                "call_type": "acompletion",
+                "metadata": metadata,
+                "start_time": {"utc": "2026-11-02T00:00:00+00:00", "raw": "2026-11-02T00:00:00+00:00"},
+                "end_time": {"utc": "2026-11-02T00:00:00+00:00", "raw": "2026-11-02T00:00:00+00:00"},
+                "now": 1_762_041_600.0,
+                "fallback_session_id": "session-1",
+                "kwargs": {
+                    "model": "gpt-4o-mini",
+                    "custom_llm_provider": "openai",
+                    "litellm_params": {"metadata": metadata},
+                },
+            })
+            .to_string(),
+        )
+        .expect("json parses");
+        let input = RowInput::from_value(&raw).expect("input parses");
+
+        let row = builder.build_row(&input).expect("row builds");
+        let stored: serde_json::Value =
+            serde_json::from_str(&row.metadata).expect("metadata parses");
+        assert_eq!(
+            stored
+                .get("agent_actor_chain")
+                .and_then(serde_json::Value::as_str),
+            expected
         );
     }
 }

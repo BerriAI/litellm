@@ -1,6 +1,7 @@
 # The proxy signs in to its database with a token the gateway cannot mint yet, so the proxy reads
 # a database the gateway opens no pool on. The end user a body names may hold a budget or a model
-# list there, so a request that names one goes to Python.
+# list there, so a request that names one goes to Python. Only the proxy can tell whether that
+# database defines customer apps, so a request that names no end user goes to Python too.
 config:
   model_list:
     - model_name: claude
@@ -23,4 +24,6 @@ requests:
   - name: the master key naming nobody
     headers: {authorization: Bearer gateway-key}
     body: {model: claude, max_tokens: 16, messages: []}
-    expect: rust
+    expect: python
+    reason: settings
+    over: customer_app_definition

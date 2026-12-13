@@ -43,9 +43,11 @@ from opentelemetry.util.types import Attributes, AttributeValue
 from litellm._logging import verbose_logger
 from litellm._version import version as litellm_version
 from litellm.constants import REDACTED_BY_LITELLM
+from litellm.integrations._types.open_inference import SpanAttributes as OpenInferenceSpanAttributes
 from litellm.integrations.otel.mappers.langfuse import (
     LANGFUSE_OBSERVATION_INPUT,
     LANGFUSE_OBSERVATION_OUTPUT,
+    LANGFUSE_OBSERVATION_TYPE,
     LANGFUSE_REQUEST_METADATA_ATTRIBUTES,
     LANGFUSE_TRACE_NAME,
     LangfuseMapper,
@@ -74,6 +76,8 @@ from litellm.integrations.otel.model.semconv import (
 )
 from litellm.integrations.otel.model.spans import LiteLLMSpanKind
 from litellm.integrations.otel.plumbing.context import (
+    claimed_server_span,
+    ending_datastore_for,
     ending_span_masked_observations,
     request_destinations,
     request_metadata,
@@ -486,7 +490,7 @@ def without_message_content(span: ReadableSpan) -> ReadableSpan:
     if not any(_is_message_content(key) for key in attributes):
         return span
     kept: Final = MappingProxyType({key: value for key, value in attributes.items() if not _is_message_content(key)})
-    return _SpanView(span, span.resource, kept, span.events, span.status, parent=span.parent)
+    return _CountedSpanView(span, kept)
 
 
 class _CountedSpanView(_SpanView):
@@ -533,8 +537,8 @@ class _CountedSpanView(_SpanView):
 
 
 def in_named_trace(span: ReadableSpan) -> ReadableSpan:
-    """``span`` as a Langfuse exporter receives it: a span whose caller named its trace goes out in that trace, with
-    no mark naming it, and linked to the same span in the trace every other exporter gets."""
+    """``span`` in the trace its caller named, with no mark naming it, and linked to the same span in the trace every
+    other exporter gets."""
     named: Final = named_trace_id_of(span)
     context: Final = span.context
     if named is None or context is None:
@@ -604,8 +608,49 @@ def with_masked_observations(span: ReadableSpan, observations: frozenset[str]) -
     return _CountedSpanView(span, MappingProxyType({**attributes, **dict.fromkeys(shed, REDACTED_BY_LITELLM)}))
 
 
-def as_exported_to(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
+_LANGFUSE_TYPED_BY: Final = frozenset(
+    (LANGFUSE_OBSERVATION_TYPE, GenAI.OPERATION_NAME, OpenInferenceSpanAttributes.OPENINFERENCE_SPAN_KIND)
+)
+
+
+def _litellm_wrote(ended: ReadableSpan) -> bool:
+    scope: Final = ended.instrumentation_scope
+    claimed: Final = claimed_server_span()
+    return (scope is not None and scope.name == LITELLM_TRACER_NAME) or (
+        claimed is not None and ended.context == claimed.get_span_context()
+    )
+
+
+def _langfuse_observation_type(ended: ReadableSpan) -> str | None:
+    """``guardrail`` or ``span`` for a span LiteLLM wrote that nothing else types, since Langfuse calls any span
+    carrying a model (which baggage puts on every span of a request) a generation. Application and third-party spans,
+    an application's own FastAPI request spans included, and a span whose count limit dropped attributes that may have
+    typed it, keep whatever type Langfuse gives them."""
+    if ended.dropped_attributes or not _litellm_wrote(ended):
+        return None
+    attributes: Final = ended.attributes or _NO_ATTRIBUTES
+    if not attributes.keys().isdisjoint(_LANGFUSE_TYPED_BY):
+        return None
+    return "guardrail" if LiteLLM.GUARDRAIL_NAME in attributes else "span"
+
+
+def _typed_for_langfuse(ended: ReadableSpan, exported: ReadableSpan) -> ReadableSpan:
+    """``exported`` carrying the Langfuse type of ``ended``, added last so it never takes the room of an attribute the
+    destination asked for."""
+    observation_type: Final = _langfuse_observation_type(ended)
+    if observation_type is None:
+        return exported
+    attributes: Final = exported.attributes or _NO_ATTRIBUTES
+    return _CountedSpanView(exported, MappingProxyType({**attributes, LANGFUSE_OBSERVATION_TYPE: observation_type}))
+
+
+def _in_exported_trace(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
     return in_named_trace(without_masked_content(span)) if langfuse else without_named_trace_marks(span)
+
+
+def as_exported_to(span: ReadableSpan, langfuse: bool) -> ReadableSpan:
+    exported: Final = _in_exported_trace(span, langfuse)
+    return _typed_for_langfuse(span, exported) if langfuse else exported
 
 
 class _NamedTraceFilter(SpanProcessor):
@@ -972,8 +1017,11 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         pending_drains: int = _MAX_PENDING_DRAINS,
         drain_pool: _DrainPool | None = None,
         langfuse_mapped: bool = True,
+        *,
+        operator_datastore_sinks: "Mapping[str, Mapping[_SinkKey, OtelSpanScope]]" = MappingProxyType({}),
     ) -> None:
         self._operator_sinks: Final = operator_sinks
+        self._operator_datastore_sinks: Final = operator_datastore_sinks
         self._langfuse_mapped: Final = langfuse_mapped
         self._excluded_db_systems: Final = excluded_db_systems
         self._default_capture: Final = default_capture
@@ -1080,16 +1128,20 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         if processor is None:
             return
         try:
-            exported: Final = _scoped(
-                _for_destination(
-                    as_exported_to(span, destination.callback_name == ExporterOwner.LANGFUSE_OTEL),
-                    destination,
-                    self._default_capture_for(destination),
-                    self._langfuse_mapped,
+            langfuse: Final = destination.callback_name == ExporterOwner.LANGFUSE_OTEL
+            exported: Final = with_pending_metadata(
+                span,
+                _scoped(
+                    _for_destination(
+                        _in_exported_trace(span, langfuse),
+                        destination,
+                        self._default_capture_for(destination),
+                        self._langfuse_mapped,
+                    ),
+                    destination.span_scope,
                 ),
-                destination.span_scope,
             )
-            processor.on_end(with_pending_metadata(span, exported))
+            processor.on_end(_typed_for_langfuse(span, exported) if langfuse else exported)
         except Exception as exc:  # noqa: BLE001  # one destination's failure must not cost the others their span
             verbose_logger.debug("OTel V2 fan-out: forwarding to %s failed: %s", destination.endpoint, exc)
         finally:
@@ -1183,7 +1235,11 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         sink: Final = _sink_key(destination.endpoint, destination.headers)
         if destination.callback_name in suppressed or sink is None:
             return False
-        operator_scope: Final = self._operator_sinks.get(sink)
+        system: Final = ending_datastore_for(span.context) if self._operator_datastore_sinks else None
+        sinks: Final = (
+            self._operator_datastore_sinks.get(system, self._operator_sinks) if system else self._operator_sinks
+        )
+        operator_scope: Final = sinks.get(sink)
         return operator_scope is not None and _in_scope(span, operator_scope)
 
     def shutdown(self) -> None:
@@ -1383,6 +1439,10 @@ def _shutdown_quietly(processor: SpanProcessor) -> None:
         verbose_logger.debug("OTel V2 fan-out: discarding processor failed: %s", exc)
 
 
+def _operator_excludes_datastore(span: ReadableSpan, systems: frozenset[str]) -> bool:
+    return bool(systems) and ending_datastore_for(span.context) in systems
+
+
 class _OverriddenBackendFilter(SpanProcessor):
     """Hold a span back from ``owner``'s operator-level exporter when the request
     pointed ``owner`` at a tenant's own account.
@@ -1409,6 +1469,8 @@ class _OverriddenBackendFilter(SpanProcessor):
         sink: _SinkKey | None = None,
         global_captures: bool = True,
         filter_content: bool = True,
+        *,
+        excluded_db_systems: frozenset[str] = frozenset(),
     ) -> None:
         self._inner: Final = inner
         self._owner: Final = owner
@@ -1416,12 +1478,17 @@ class _OverriddenBackendFilter(SpanProcessor):
         self._sink: Final = sink
         self._global_captures: Final = global_captures
         self._filter_content: Final = filter_content
+        self._excluded_db_systems: Final = excluded_db_systems
 
     def on_start(self, span: SDKSpan, parent_context: Context | None = None) -> None:
         self._inner.on_start(span, parent_context)
 
     def on_end(self, span: ReadableSpan) -> None:
-        if self._owner in suppressed_backends() or not _in_scope(span, self._scope):
+        if (
+            self._owner in suppressed_backends()
+            or not _in_scope(span, self._scope)
+            or _operator_excludes_datastore(span, self._excluded_db_systems)
+        ):
             return
         scoped: Final = _scoped(span, self._account_scope())
         self._inner.on_end(
@@ -1850,6 +1917,12 @@ class _RequestExclusionSampler(Sampler):
         return f"RequestExclusion({self.delegate.get_description()})"
 
 
+class _OperatorTracerProvider(TracerProvider):
+    def __init__(self, config: OpenTelemetryV2Config, excluded_db_systems: frozenset[str]) -> None:
+        super().__init__(resource=build_resource(config))
+        self.excluded_db_systems: Final = excluded_db_systems
+
+
 def build_tracer_provider(
     config: OpenTelemetryV2Config,
     exporter: SpanExporter | None = None,
@@ -1887,7 +1960,16 @@ def build_tracer_provider(
     prints only under ``console_default``, which the ``otel`` callback passes: a
     vendor preset or the proxy's background global logger was never asked to print.
     """
-    provider: Final = TracerProvider(resource=build_resource(config))
+    excluded_db_systems: Final[frozenset[str]] = (
+        config.excluded_services
+        if tenant_overrides and exporter is None and config.excluded_services_scope in ("operator", "all")
+        else frozenset()
+    )
+    provider: Final = (
+        _OperatorTracerProvider(config, excluded_db_systems)
+        if tenant_overrides and exporter is None
+        else TracerProvider(resource=build_resource(config))
+    )
     provider.sampler = _RequestExclusionSampler(provider.sampler)
     if baggage_processor is None:
         baggage_processor = LiteLLMBaggageSpanProcessor(allowed_keys=config.baggage_promoted_keys)
@@ -1924,10 +2006,12 @@ def build_tracer_provider(
                 sink,
                 config.capture_span_content,
                 tenant_overrides,
+                excluded_db_systems=excluded_db_systems,
             )
             if owner is not None
             or scope != "full"
             or sink is not None
+            or excluded_db_systems
             or (tenant_overrides and not config.capture_span_content)
             else processor
         )
@@ -1938,30 +2022,42 @@ _FAN_OUT_ATTACH_LOCK: Final = threading.Lock()
 
 
 def attach_tenant_fan_out(
-    provider: TracerProvider, *configs: OpenTelemetryV2Config, excluded_db_systems: frozenset[str] = frozenset()
+    provider: TracerProvider,
+    *configs: OpenTelemetryV2Config,
+    excluded_db_systems: frozenset[str] = frozenset(),
+    other_operators: Sequence[tuple[TracerProvider, OpenTelemetryV2Config]] = (),
 ) -> None:
     """Give ``provider`` the fan-out that delivers spans to key/team destinations.
 
     Called on the one provider published as the OTel global, and idempotent so a
     second publish (a test, a re-initialized proxy) cannot double-export. Concurrent
     first calls (requests racing to anchor before any publish) serialize on one lock
-    so exactly one fan-out lands. ``configs`` name the operator's own exporters, one
-    config per v2 logger since each keeps its own provider and still writes its
-    account, so an additive destination pointing at any of them is delivered once
-    rather than twice. The first is the config of the logger that owns ``provider``,
-    whose model calls the fan-out carries. ``excluded_db_systems`` only filters what
-    the fan-out delivers, never the operator's own exporters.
+    so exactly one fan-out lands. ``configs`` name the exporters on ``provider``;
+    ``other_operators`` pair each sibling logger's provider and config. Dedup uses
+    each provider's effective policy even if the environment has since changed.
+    ``excluded_db_systems`` filters tenant delivery, never operator exporters.
     """
     with _FAN_OUT_ATTACH_LOCK:
         if any(isinstance(processor, TenantFanOutSpanProcessor) for processor in _attached_processors(provider)):
             return
+        operators: Final = (*((provider, config) for config in configs), *other_operators)
+        operator_configs: Final = tuple(config for _, config in operators)
+        policies: Final[tuple[tuple[OpenTelemetryV2Config, frozenset[str]], ...]] = tuple(
+            (config, source.excluded_db_systems if isinstance(source, _OperatorTracerProvider) else frozenset())
+            for source, config in operators
+        )
+        systems: Final = frozenset[str]().union(*(policy for _, policy in policies))
         provider.add_span_processor(
             TenantFanOutSpanProcessor(
-                operator_sinks=operator_sink_scopes(*configs),
+                operator_sinks=operator_sink_scopes(*operator_configs),
+                operator_datastore_sinks={
+                    system: operator_sink_scopes(*(config for config, policy in policies if system not in policy))
+                    for system in systems
+                },
                 excluded_db_systems=excluded_db_systems,
-                default_capture=_operator_capture_mode(configs),
-                default_capture_by_backend=MappingProxyType(dict(_owned_capture_modes(configs))),
-                langfuse_mapped=any(_maps_langfuse(config) for config in configs[:1]),
+                default_capture=_operator_capture_mode(operator_configs),
+                default_capture_by_backend=MappingProxyType(dict(_owned_capture_modes(operator_configs))),
+                langfuse_mapped=any(_maps_langfuse(config) for config in operator_configs[:1]),
             )
         )
 

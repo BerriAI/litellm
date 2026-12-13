@@ -19,7 +19,7 @@ import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, cast, overload
+from typing import Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
 import fastapi
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -35,16 +35,15 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
-    delete_cache_key_objects,
     escape_ilike,
     evict_budget_windows_absent_marker,
     forget_missing_user,
-    get_jwt_key_mapping_cache_keys_for_tokens,
     get_team_object,
     get_user_object,
 )
 from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
+    enforce_budget_throttle_metadata_is_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.password_policy import (
@@ -54,12 +53,12 @@ from litellm.proxy.auth.password_policy import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
+from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception, proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time, keeps_budget_reset
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
-from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.model_max_budget_limiter import build_model_max_budget_usage
 from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
 from litellm.proxy.management.teams.authz import is_team_admin
@@ -72,6 +71,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     ROLLOVER_BUDGET_FIELDS,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    check_opted_out_global_guardrails_caller_permission,
     require_caller_user_id_for_non_admin,
     semantic_cache_metadata_changed,
     user_api_key_has_admin_view,
@@ -86,13 +86,16 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     customer_key_actor,
     generate_key_helper_fn,
     prepare_metadata_fields,
+    raise_on_key_config_model_list_change,
+    raise_on_lens_switch_change,
     raise_on_logging_credential_change,
     require_model_max_budget_license,
+    resolve_key_allowed_ips,
     validated_customer_key_metadata,
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
-from litellm.proxy.management_helpers.bulk_user_deletion import delete_users_from_current_teams
+from litellm.proxy.management_helpers.bulk_user_deletion import delete_scope_error, delete_users_from_current_teams
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     handle_update_object_permission_common,
@@ -136,6 +139,7 @@ from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
     UserSearchWhere,
     UserUpdateResult,
 )
+from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest
 from litellm.types.proxy.management_endpoints.scim_v2 import (
     SCIM_DIRECTORY_METADATA_KEYS,
 )
@@ -148,6 +152,10 @@ if TYPE_CHECKING:
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.proxy_server import PrismaClient
     from litellm.proxy.utils import ProxyLogging
+
+_KeyRow: TypeAlias = "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken"
+_TeamRow: TypeAlias = "LiteLLM_TeamTable | prisma_models.LiteLLM_TeamTable"
+_UserInfoTeamRow: TypeAlias = "TeamListResponseObject | prisma_models.LiteLLM_TeamTable"
 
 router: Final = APIRouter()
 _USER_MODEL_BUDGET_ADAPTER: Final = TypeAdapter(dict[str, float | BudgetConfig])
@@ -201,10 +209,6 @@ def _verification_token_table(
         prisma_client
     ).table
     return token_table
-
-
-class _UserIdInFilter(TypedDict):
-    user_id: ReadOnly[Mapping[str, Sequence[str]]]
 
 
 def _organization_membership_table(
@@ -682,8 +686,15 @@ async def new_user(
 
         if data.auto_create_key and isinstance(user_api_key_dict, UserAPIKeyAuth):
             enforce_batch_limits_are_admin_only(data, None, user_api_key_dict, "key")
+            check_opted_out_global_guardrails_caller_permission(
+                data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
+                user_api_key_dict,
+            )
+            enforce_budget_throttle_metadata_is_admin_only(data, None, user_api_key_dict)
             enforce_vector_store_index_grants_are_admin_only(data, None, None, user_api_key_dict, "key")
+            raise_on_key_config_model_list_change(data.config, None, user_api_key_dict)
             raise_on_logging_credential_change(data.metadata, None, user_api_key_dict)
+            raise_on_lens_switch_change(data.metadata, None, user_api_key_dict)
             await validate_guardrail_names(
                 data.guardrails,
                 data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
@@ -700,6 +711,10 @@ async def new_user(
         data_json = data.json()
         data_json = _update_internal_new_user_params(data_json, data)
         _validate_new_user_rollover(data_json, data.rollover_max_budget)
+        allowed_ips: Final = GenerateKeyRequest.validate_allowed_ips(data_json.get("allowed_ips"))
+        effective_allowed_ips: Final = (
+            None if data_json.get("table_name") == "user" else resolve_key_allowed_ips(allowed_ips, actor)
+        )
         # Persist the requested grants as their own row and link it, mirroring key/team creation.
         # generate_key_helper_fn only forwards object_permission_id, so without this the entitlement
         # the caller sent would be dropped on the floor.
@@ -714,9 +729,11 @@ async def new_user(
             teams = check_if_default_team_set()
         organization_ids: Final = cast(list[str] | None, data_json.pop("organizations", None))
 
+        key_params: Final = {name: value for name, value in data_json.items() if name != "allowed_ips"}
         response: Final = await generate_key_helper_fn(
             request_type="user",
-            **data_json,
+            **key_params,
+            allowed_ips=effective_allowed_ips,
             llm_router=None,
             actor=actor,
             key_writer=None,
@@ -830,9 +847,9 @@ async def ui_get_available_role(
 
 
 def get_team_from_list(
-    team_list: list[LiteLLM_TeamTable] | list[TeamListResponseObject] | None,
+    team_list: Sequence[_TeamRow] | None,
     team_id: str,
-) -> LiteLLM_TeamTable | LiteLLM_TeamMembership | None:
+) -> "_TeamRow | LiteLLM_TeamMembership | None":
     if team_list is None:
         return None
 
@@ -923,7 +940,7 @@ class _UserInfoDataClient(Protocol):
         user_id: str | None,
         table_name: Literal["key"],
         query_type: Literal["find_all"],
-    ) -> "Sequence[LiteLLM_VerificationToken] | None": ...
+    ) -> "Sequence[_KeyRow] | None": ...
 
     @overload
     async def get_data(
@@ -932,7 +949,7 @@ class _UserInfoDataClient(Protocol):
         team_id_list: list[str],
         table_name: Literal["team"],
         query_type: Literal["find_all"],
-    ) -> "Sequence[TeamListResponseObject] | None": ...
+    ) -> "Sequence[prisma_models.LiteLLM_TeamTable] | None": ...
 
 
 async def _get_user_info_row(
@@ -945,7 +962,7 @@ async def _get_user_info_row(
 async def _get_user_info_keys(
     prisma_client: "_UserInfoDataClient",
     user_id: str | None,
-) -> "Sequence[LiteLLM_VerificationToken] | None":
+) -> "Sequence[_KeyRow] | None":
     return await prisma_client.get_data(
         user_id=user_id,
         table_name="key",
@@ -958,12 +975,9 @@ async def _get_user_info_teams(
     user_id: str | None,
     user_info: "prisma_models.LiteLLM_UserTable",
     user_api_key_dict: UserAPIKeyAuth,
-) -> tuple[list[TeamListResponseObject], list[TeamListResponseObject] | None]:
+) -> tuple[list[_UserInfoTeamRow], Sequence[_UserInfoTeamRow] | None]:
     """Fetch and merge teams from membership + user.teams field."""
     from litellm.proxy.management_endpoints.team_endpoints import list_team
-
-    team_list: list[TeamListResponseObject] = []
-    team_id_list: list[str] = []
 
     teams_1: Final = await list_team(
         http_request=Request(
@@ -972,12 +986,11 @@ async def _get_user_info_teams(
         user_id=user_id,
         user_api_key_dict=user_api_key_dict,
     )
+    listed_teams: Final = teams_1 if teams_1 is not None and isinstance(teams_1, list) else None
+    team_list: Final[list[_UserInfoTeamRow]] = list(listed_teams) if listed_teams is not None else []
+    team_id_list: Final = [team.team_id for team in team_list]
 
-    if teams_1 is not None and isinstance(teams_1, list):
-        team_list = teams_1
-        team_id_list = [team.team_id for team in teams_1]
-
-    teams_2: Sequence[TeamListResponseObject] | None = None
+    teams_2: Sequence[prisma_models.LiteLLM_TeamTable] | None = None
     target_team_ids: Final = getattr(user_info, "teams", None)
 
     if target_team_ids and isinstance(target_team_ids, list):
@@ -1002,7 +1015,7 @@ async def _get_user_info_teams(
                 team_list.append(team)
                 team_id_list.append(team.team_id)
 
-    return team_list, teams_1
+    return team_list, (team_list if listed_teams is not None else teams_1)
 
 
 _SCIM_DIRECTORY_METADATA_KEYS: Final = SCIM_DIRECTORY_METADATA_KEYS
@@ -1032,12 +1045,22 @@ async def _user_budget_limits_usage(
     )
 
 
+_TeamRowT = TypeVar("_TeamRowT", bound=BaseModel)
+
+
+def _sanitize_user_info_team(team: _TeamRowT) -> _TeamRowT:
+    metadata: Final = as_str_mapping(attribute_or_none(team, "metadata"))
+    if not isinstance(metadata, dict):
+        return team
+    return team.model_copy(update={"metadata": strip_callback_config(metadata)})
+
+
 def _build_user_info_response(
     user_id: str | None,
     user_info: object,
-    keys: Sequence[LiteLLM_VerificationToken] | None,
-    team_list: list[TeamListResponseObject],
-    teams_1: list[TeamListResponseObject] | None,
+    keys: Sequence[_KeyRow] | None,
+    team_list: list[_UserInfoTeamRow],
+    teams_1: Sequence[_UserInfoTeamRow] | None,
     model_max_budget_usage: dict[str, dict[str, object]] | None = None,
     budget_limits_usage: Mapping[str, Mapping[str, object]] | None = None,
 ) -> UserInfoResponse:
@@ -1047,7 +1070,10 @@ def _build_user_info_response(
         user_info = {"spend": spend}
 
     returned_keys: Final = _process_keys_for_user_info(keys=keys, all_teams=teams_1)
-    team_list.sort(key=lambda x: getattr(x, "team_alias", "") or "")
+    sanitized_team_list: Final = sorted(
+        (_sanitize_user_info_team(team) for team in team_list),
+        key=lambda x: getattr(x, "team_alias", "") or "",
+    )
 
     _user_info: Final = user_info.model_dump() if isinstance(user_info, BaseModel) else user_info
     info_fields: Final = as_str_mapping(_user_info)
@@ -1067,7 +1093,7 @@ def _build_user_info_response(
             info_fields["budget_limits_usage"] = budget_limits_usage
 
     return UserInfoResponse.model_validate(
-        {"user_id": user_id, "user_info": _user_info, "keys": returned_keys, "teams": team_list}
+        {"user_id": user_id, "user_info": _user_info, "keys": returned_keys, "teams": sanitized_team_list}
     )
 
 
@@ -1193,7 +1219,7 @@ async def _check_user_info_v2_access(
     Access rules:
     1. Proxy admins / proxy admin viewers can access any user
     2. User can access their own info
-    3. Team admins can access info of users in their teams
+    3. Team admins can access info of users in their teams, listing only the teams the caller also belongs to
     4. Org admins can access info of users in their organizations
 
     Raises on unexpected DB errors so they surface as 500s, not silent 404s.
@@ -1235,7 +1261,15 @@ async def _check_user_info_v2_access(
                 if is_team_admin(user_api_key_dict=user_api_key_dict, team_obj=team_obj):
                     # Check if target user is in this team
                     if team.team_id in (target_user.teams or []):
-                        return target_user
+                        if await _target_in_caller_admin_org(
+                            prisma_client=prisma_client,
+                            caller_user_id=user_api_key_dict.user_id,
+                            target_user_id=target_user_id,
+                        ):
+                            return target_user
+                        return target_user.model_copy(
+                            update={"teams": [team_id for team_id in target_user.teams if team_id in caller_user.teams]}
+                        )
 
     if user_api_key_dict.user_id is not None and await _target_in_caller_admin_org(
         prisma_client=prisma_client,
@@ -1404,7 +1438,7 @@ async def _get_admin_user_row(
     row: Final = await prisma_client.get_data(user_id=admin_user_id)
     if row is None:
         return None
-    fields: Final = _ADMIN_USER_ROW_ADAPTER.validate_python(row.model_dump() if isinstance(row, BaseModel) else row)
+    fields: Final = _ADMIN_USER_ROW_ADAPTER.validate_python(row.model_dump())
     budget_limits: Final = _ADMIN_BUDGET_LIMITS_ADAPTER.validate_python(fields.get("budget_limits"))
     usage: Final = await _user_budget_limits_usage(admin_user_id, budget_limits)
     return {
@@ -1461,13 +1495,13 @@ async def _get_user_info_for_proxy_admin(user_api_key_dict: UserAPIKeyAuth):
         user_id=user_api_key_dict.user_id,
         user_info=await _get_admin_user_row(prisma_client, user_api_key_dict.user_id),
         keys=returned_keys,
-        teams=_teams_in_db,
+        teams=[_sanitize_user_info_team(team) for team in _teams_in_db],
     )
 
 
 def _process_keys_for_user_info(
-    keys: Sequence[LiteLLM_VerificationToken] | None,
-    all_teams: list[LiteLLM_TeamTable] | list[TeamListResponseObject] | None,
+    keys: Sequence[_KeyRow] | None,
+    all_teams: Sequence[_TeamRow] | None,
 ):
     from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
     from litellm.proxy.proxy_server import general_settings, litellm_master_key_hash
@@ -1535,7 +1569,15 @@ def _update_internal_user_params(
     fields_set: Final = data.fields_set() if hasattr(data, "fields_set") else set()
 
     for k, v in data_json.items():
-        if k in ("max_budget", "budget_duration", "tpm_limit", "rpm_limit", "budget_limits", "rollover_max_budget"):
+        if k in (
+            "max_budget",
+            "budget_duration",
+            "tpm_limit",
+            "rpm_limit",
+            "max_parallel_requests",
+            "budget_limits",
+            "rollover_max_budget",
+        ):
             if k in fields_set:
                 non_default_values[k] = v
         elif k == "model_max_budget":
@@ -2341,11 +2383,10 @@ async def bulk_user_update(
                 if shared_values:
                     _ = await user_tx_db(transaction).update_many(
                         where={},
-                        data=(
-                            {**shared_values, "model_max_budget": json.dumps(shared_values["model_max_budget"])}
-                            if "model_max_budget" in shared_values
-                            else dict(shared_values)
-                        ),
+                        data={
+                            key: json.dumps(value) if key in ("metadata", "model_max_budget") else value
+                            for key, value in shared_values.items()
+                        },
                     )
                 if role_defaults:
                     _ = await update_many_in(
@@ -2931,7 +2972,7 @@ async def delete_user(
                 continue
             target_org_ids_by_user.setdefault(m.user_id, set()).add(m.organization_id)
 
-    # check that all teams passed exist
+    user_rows: Final[list[prisma_models.LiteLLM_UserTable]] = []  # mutable-ok: filled while validating each target
     for user_id in data.user_ids:
         user_row = await UserRepository(prisma_client).table.find_unique(where={"user_id": user_id})
 
@@ -2942,27 +2983,27 @@ async def delete_user(
             )
 
         if not caller_is_proxy_admin:
-            target_org_ids = target_org_ids_by_user.get(user_id, set())
-            # Org-admin may only delete users whose entire org membership is
-            # within their admin scope. A target with ANY org outside the
-            # caller's scope (or no org at all) requires PROXY_ADMIN.
-            if not target_org_ids or not target_org_ids.issubset(caller_admin_org_ids):
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "error": (
-                            f"User {user_id} is not within your admin scope. "
-                            "Only PROXY_ADMIN may delete users outside your "
-                            "administered organizations."
-                        )
-                    },
-                )
+            scope_error = delete_scope_error(
+                user_id, user_row.user_role, target_org_ids_by_user.get(user_id, set()), caller_admin_org_ids
+            )
+            if scope_error:
+                raise HTTPException(status_code=403, detail={"error": scope_error})
+        user_rows.append(user_row)
 
-        # we do this after the first for loop, since first for loop is for validation. we only want this inserted after validation passes
-        if is_audit_logging_enabled():
-            # make an audit log for each team deleted
-            _user_row = user_row.model_dump_json(exclude_none=True)
+    deleted_users: Final = await delete_users_from_current_teams(
+        prisma_client=prisma_client,
+        user_ids=data.user_ids,
+        user_api_key_dict=user_api_key_dict,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+        litellm_changed_by=litellm_changed_by,
+        user_keys="delete",
+    )
+    if isinstance(deleted_users, str):
+        raise HTTPException(status_code=500, detail={"error": deleted_users})
 
+    if is_audit_logging_enabled():
+        for user_row in user_rows:
             asyncio.create_task(
                 create_audit_log_for_update(
                     request_data=with_audit_actor(
@@ -2976,50 +3017,15 @@ async def delete_user(
                             ),
                             changed_by_api_key=user_api_key_dict.api_key,
                             table_name=LitellmTableNames.USER_TABLE_NAME,
-                            object_id=user_id,
+                            object_id=user_row.user_id,
                             action="deleted",
                             updated_values="{}",
-                            before_value=_user_row,
+                            before_value=user_row.model_dump_json(exclude_none=True),
                         ),
                         user_api_key_dict,
                     )
                 )
             )
-
-    # End of Audit logging
-
-    ## DELETE ASSOCIATED KEYS
-    key_filter: Final[_UserIdInFilter] = {"user_id": {"in": data.user_ids}}
-    keys_to_delete: Final = await _verification_token_table(prisma_client).find_many(where=key_filter)
-    hashed_tokens_to_delete: Final = tuple(key.token for key in keys_to_delete)
-    jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
-        hashed_tokens=hashed_tokens_to_delete,
-        prisma_client=prisma_client,
-    )
-    await _verification_token_table(prisma_client).delete_many(where=key_filter)
-    if keys_to_delete:
-        KeyManagementEventHooks.create_key_deleted_audit_logs(
-            keys_being_deleted=keys_to_delete,
-            user_api_key_dict=user_api_key_dict,
-            litellm_changed_by=litellm_changed_by,
-        )
-    await delete_cache_key_objects(
-        hashed_tokens=hashed_tokens_to_delete,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-    )
-    await evict_and_broadcast(cache_keys=jwt_mapping_cache_keys, user_api_key_cache=user_api_key_cache)
-
-    deleted_users: Final = await delete_users_from_current_teams(
-        prisma_client=prisma_client,
-        user_ids=data.user_ids,
-        user_api_key_dict=user_api_key_dict,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-        litellm_changed_by=litellm_changed_by,
-    )
-    if isinstance(deleted_users, str):
-        raise HTTPException(status_code=500, detail={"error": deleted_users})
     return deleted_users
 
 

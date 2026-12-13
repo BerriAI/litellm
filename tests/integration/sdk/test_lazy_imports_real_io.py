@@ -77,6 +77,14 @@ def test_import_litellm_does_not_load_fastapi_or_bpe_table():
             "[] True ['m']",
             id="router",
         ),
+        pytest.param(
+            "import sys, litellm\n"
+            "loaded_at_import = sorted(name for name in sys.modules if name.startswith('openai.resources'))\n"
+            "from litellm.llms.openai.completion.utils import as_create_arguments\n"
+            "print(loaded_at_import, as_create_arguments({'model': 'm', 'prompt': 'p', 'top_k': 5}))\n",
+            "[] {'model': 'm', 'prompt': 'p', 'extra_body': {'top_k': 5}}",
+            id="openai_text_completion_keywords",
+        ),
     ],
 )
 def test_lazy_names_load_their_modules_on_first_access(script: str, expected: str):

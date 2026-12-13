@@ -803,6 +803,8 @@ class ProxyInitializationHelpers:
         max_requests_before_restart_jitter: int | None = None,
         max_request_header_size: int | None = None,
         private_listener: PrivateListener | None = None,
+        reset_pipelined_requests: bool = False,
+        log_pipelined_requests: bool = False,
     ):
         """
         Run litellm with `gunicorn`
@@ -879,7 +881,11 @@ class ProxyInitializationHelpers:
             "bind": f"{host}:{port}",
             "workers": num_workers,  # default is 1
             "worker_class": build_graceful_shutdown_uvicorn_worker(
-                graceful_shutdown_timeout, max_request_header_size, recycle_workers=bool(max_requests_before_restart)
+                graceful_shutdown_timeout,
+                max_request_header_size,
+                recycle_workers=bool(max_requests_before_restart),
+                reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
             ),
             "graceful_timeout": math.ceil(graceful_shutdown_timeout) + GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
             "preload": True,  # Add the preload flag,
@@ -1414,6 +1420,31 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     envvar="LIMIT_CONCURRENCY",
 )
 @click.option(
+    "--reset_pipelined_requests",
+    is_flag=True,
+    default=False,
+    help=(
+        "Reset the connection when a new request arrives on it before the previous response has finished. "
+        "A load balancer that reuses a connection after giving up on a request would otherwise receive the "
+        "previous request's response and hand it to the wrong client. With this on, that client gets a "
+        "connection error to retry instead. Applies to uvicorn and --run_gunicorn "
+        "(ignored under --run_hypercorn / --run_granian)."
+    ),
+    envvar="RESET_PIPELINED_REQUESTS",
+)
+@click.option(
+    "--log_pipelined_requests",
+    is_flag=True,
+    default=False,
+    help=(
+        "Log a warning, without resetting the connection, when a new request arrives on it before the previous "
+        "response has finished. Use it to confirm the warnings line up with the load balancer's errors before "
+        "turning on --reset_pipelined_requests, which takes priority when both are set. Applies to uvicorn and "
+        "--run_gunicorn (ignored under --run_hypercorn / --run_granian)."
+    ),
+    envvar="LOG_PIPELINED_REQUESTS",
+)
+@click.option(
     "--enforce_prisma_migration_check",
     is_flag=True,
     default=False,
@@ -1527,6 +1558,8 @@ def run_server(
     max_requests_before_restart: int | None,
     max_requests_before_restart_jitter: int | None,
     limit_concurrency: int | None,
+    reset_pipelined_requests: bool,
+    log_pipelined_requests: bool,
     enforce_prisma_migration_check: bool,
     use_v2_migration_resolver: bool,
     use_legacy_migration_resolver: bool,
@@ -2121,6 +2154,16 @@ def run_server(
                 f"(pid {metrics_process.pid})\033[0m"
             )
 
+        from litellm.proxy.pipelined_request_guard import http_protocol, unsupported_server_warning
+
+        pipelined_requests_warning: Final = unsupported_server_warning(
+            reset_pipelined_requests=reset_pipelined_requests,
+            log_pipelined_requests=log_pipelined_requests,
+            run_hypercorn=run_hypercorn is True,
+            run_granian=run_granian is True,
+        )
+        if pipelined_requests_warning is not None:
+            print_startup_warning(f"\033[1;33m{pipelined_requests_warning}\033[0m\n")
         running_uvicorn: Final = run_gunicorn is False and run_hypercorn is False
         uvicorn_args: Final = ProxyInitializationHelpers.get_default_unvicorn_init_args(
             host=host,
@@ -2144,10 +2187,13 @@ def run_server(
             if single_worker_warning is not None:
                 print_startup_warning(f"\033[1;33m{single_worker_warning}\033[0m\n")
         if run_gunicorn is False and run_hypercorn is False and run_granian is False:
-            if max_requests_before_restart is not None:
-                from litellm.proxy.shutdown.recycling_http_protocol import RecyclingHTTPProtocol
-
-                uvicorn_args["http"] = RecyclingHTTPProtocol
+            protocol: Final = http_protocol(
+                recycle_workers=max_requests_before_restart is not None,
+                reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
+            )
+            if protocol is not None:
+                uvicorn_args["http"] = protocol
             if limit_concurrency is not None:
                 uvicorn_args["limit_concurrency"] = limit_concurrency
             if max_requests_before_restart_jitter is not None:
@@ -2220,6 +2266,8 @@ def run_server(
                 max_requests_before_restart_jitter=max_requests_before_restart_jitter,
                 max_request_header_size=max_request_header_size,
                 private_listener=private_listener(forward_mode),
+                reset_pipelined_requests=reset_pipelined_requests,
+                log_pipelined_requests=log_pipelined_requests,
             )
         elif run_hypercorn is True:
             ProxyInitializationHelpers.init_hypercorn_server(

@@ -20,6 +20,7 @@ import { Label } from "@/components/ui/label";
 import PageVisibilitySettings from "./PageVisibilitySettings";
 import BackgroundChatSettings from "./BackgroundChatSettings";
 import { productNames } from "@/i18n/untranslated/productNames";
+import { isProxyAdminRole } from "@/utils/roles";
 
 const ariaAccessValues = ["none", "own_usage", "own_and_team_usage"] as const;
 
@@ -66,7 +67,7 @@ function moyaiStatusLabel(t: TFunction, isEnabled: boolean, url: string | null):
 export default function UISettings() {
   const { t } = useTranslation();
   const term = useTerminology();
-  const { accessToken } = useAuthorized();
+  const { accessToken, userRole, isViewOnly } = useAuthorized();
   const { data, isLoading, isError, error } = useUISettings();
   const { mutate: updateSettings, isPending: isUpdating, error: updateError } = useUpdateUISettings(accessToken);
 
@@ -77,6 +78,7 @@ export default function UISettings() {
   const forwardClientHeadersProperty = schema?.properties?.forward_client_headers_to_llm_api;
   const forwardLLMProviderAuthHeadersProperty = schema?.properties?.forward_llm_provider_auth_headers;
   const enableChatUIProperty = schema?.properties?.enable_chat_ui;
+  const enableNewChatUIProperty = schema?.properties?.enable_new_chat_ui;
   const enableMoyaiUIProperty = schema?.properties?.enable_moyai_ui;
   const enabledPagesProperty = schema?.properties?.enabled_ui_pages_internal_users;
   const disableAgentsProperty = schema?.properties?.disable_agents_for_internal_users;
@@ -85,6 +87,8 @@ export default function UISettings() {
   const allowVectorStoresTeamAdminsProperty = schema?.properties?.allow_vector_stores_for_team_admins;
   const scopeUserSearchProperty = schema?.properties?.scope_user_search_to_org;
   const disableCustomApiKeysProperty = schema?.properties?.disable_custom_api_keys;
+  const uiThemeImageUploadsProperty = schema?.properties?.enable_ui_theme_image_uploads;
+  const uiThemeImageUploadsConfigOwned = data?.source?.enable_ui_theme_image_uploads === "config";
   const values = data?.values ?? {};
   const usageRange = getUsageTimeRangeOption(values.usage_default_time_range).settingValue;
   const usageRangeConfigOwned = data?.source?.usage_default_time_range === "config";
@@ -173,6 +177,20 @@ export default function UISettings() {
         onSuccess: () => {
           toast.success(t("adminPanel.uiSettings.toasts.updatedRefreshing"));
           setTimeout(() => window.location.reload(), 1000);
+        },
+        onError: (error) => {
+          toast.fromError(error);
+        },
+      },
+    );
+  };
+
+  const handleToggleEnableNewChatUI = (checked: boolean) => {
+    updateSettings(
+      { enable_new_chat_ui: checked },
+      {
+        onSuccess: () => {
+          toast.success(t("adminPanel.uiSettings.toasts.updated"));
         },
         onError: (error) => {
           toast.fromError(error);
@@ -293,6 +311,20 @@ export default function UISettings() {
     );
   };
 
+  const handleToggleUiThemeImageUploads = (checked: boolean) => {
+    updateSettings(
+      { enable_ui_theme_image_uploads: checked },
+      {
+        onSuccess: () => {
+          toast.success(t("adminPanel.uiSettings.toasts.updated"));
+        },
+        onError: (error) => {
+          toast.fromError(error);
+        },
+      },
+    );
+  };
+
   const handleToggleDisableCustomApiKeys = (checked: boolean) => {
     updateSettings(
       { disable_custom_api_keys: checked },
@@ -334,6 +366,25 @@ export default function UISettings() {
                 <AlertTitle>{t("adminPanel.uiSettings.errors.updateFailed")}</AlertTitle>
                 {updateError instanceof Error && <AlertDescription>{updateError.message}</AlertDescription>}
               </Alert>
+            )}
+
+            {isProxyAdminRole(userRole) && !isViewOnly && (
+              <SettingRow
+                ariaLabel={t("lensPrivacy.allowSelfOptOut")}
+                label={t("lensPrivacy.allowSelfOptOut")}
+                description={t("lensPrivacy.allowSelfOptOutDescription")}
+                checked={values.allow_lens_self_opt_out === true}
+                disabled={isUpdating}
+                onCheckedChange={(checked) =>
+                  updateSettings(
+                    { allow_lens_self_opt_out: checked },
+                    {
+                      onSuccess: () => toast.success(t("adminPanel.uiSettings.toasts.updated")),
+                      onError: (error) => toast.fromError(error),
+                    },
+                  )
+                }
+              />
             )}
 
             <div className="space-y-2">
@@ -509,6 +560,16 @@ export default function UISettings() {
                 enableChatUIProperty?.description ?? t("adminPanel.uiSettings.settings.enableChat.description")
               }
             />
+            <SettingRow
+              checked={Boolean(values.enable_new_chat_ui)}
+              disabled={isUpdating || !values.enable_chat_ui}
+              onCheckedChange={handleToggleEnableNewChatUI}
+              ariaLabel={t("adminPanel.uiSettings.settings.enableNewChat.ariaLabel")}
+              label={t("adminPanel.uiSettings.settings.enableNewChat.label")}
+              description={
+                enableNewChatUIProperty?.description ?? t("adminPanel.uiSettings.settings.enableNewChat.description")
+              }
+            />
             <div className="space-y-1">
               <SettingRow
                 checked={isMoyaiEnabled}
@@ -625,6 +686,29 @@ export default function UISettings() {
                 t("adminPanel.uiSettings.settings.disableCustomApiKeys.description")
               }
             />
+
+            <Separator />
+            <SettingRow
+              checked={Boolean(values.enable_ui_theme_image_uploads)}
+              disabled={isUpdating || uiThemeImageUploadsConfigOwned}
+              onCheckedChange={handleToggleUiThemeImageUploads}
+              ariaLabel={t("adminPanel.uiSettings.settings.uiThemeImageUploads.label")}
+              label={t("adminPanel.uiSettings.settings.uiThemeImageUploads.label")}
+              description={
+                uiThemeImageUploadsProperty?.description ??
+                t("adminPanel.uiSettings.settings.uiThemeImageUploads.description")
+              }
+            />
+            {uiThemeImageUploadsConfigOwned && (
+              <p className="ml-8 text-sm text-muted-foreground">
+                {t("adminPanel.uiSettings.settings.uiThemeImageUploads.managedByConfig")}
+              </p>
+            )}
+            {Boolean(values.enable_ui_theme_image_uploads) && data?.ui_theme_image_uploads_available === false && (
+              <p className="ml-8 text-sm text-muted-foreground">
+                {t("adminPanel.uiSettings.settings.uiThemeImageUploads.unavailable")}
+              </p>
+            )}
 
             <Separator />
             <PageVisibilitySettings

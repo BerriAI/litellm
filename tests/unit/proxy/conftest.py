@@ -26,6 +26,7 @@ import litellm.proxy.auth.user_api_key_auth
 import litellm.proxy.proxy_server
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.common_utils.fips import enforce_fips_mode
+from litellm.rust_bridge import _rust
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     InitPassThroughEndpointHelpers,
     _registered_pass_through_routes,
@@ -104,9 +105,7 @@ def setup_and_teardown():
 
 def pytest_collection_modifyitems(config, items):
     # Separate tests in 'test_amazing_proxy_custom_logger.py' and other tests
-    custom_logger_tests = [
-        item for item in items if "custom_logger" in item.parent.name
-    ]
+    custom_logger_tests = [item for item in items if "custom_logger" in item.parent.name]
     other_tests = [item for item in items if "custom_logger" not in item.parent.name]
 
     # Sort tests based on their names
@@ -131,9 +130,7 @@ def pytest_runtest_setup(item):
     from litellm.proxy import proxy_server
 
     item.stash[_proxy_module_globals_snapshot] = {
-        name: vars(proxy_server)[name]
-        for name in _PROXY_MODULE_GLOBALS_TO_ISOLATE
-        if name in vars(proxy_server)
+        name: vars(proxy_server)[name] for name in _PROXY_MODULE_GLOBALS_TO_ISOLATE if name in vars(proxy_server)
     }
     yield
 
@@ -247,9 +244,7 @@ def build_cache_config(enable_cache: bool = True) -> Optional[Dict]:
     return {"cache": True, "cache_params": cache_params}
 
 
-def build_minimal_proxy_config(
-    database_url: Optional[str] = None, **init_options
-) -> Dict:
+def build_minimal_proxy_config(database_url: Optional[str] = None, **init_options) -> Dict:
     """
     Build a minimal proxy configuration YAML.
 
@@ -278,9 +273,7 @@ def build_minimal_proxy_config(
         config["litellm_settings"].update(cache_config)
 
     if init_options.get("success_callback") is not None:
-        config["litellm_settings"]["success_callback"] = init_options[
-            "success_callback"
-        ]
+        config["litellm_settings"]["success_callback"] = init_options["success_callback"]
 
     excluded_keys = {
         "master_key",
@@ -296,9 +289,7 @@ def build_minimal_proxy_config(
     return config
 
 
-def set_proxy_environment_variables(
-    monkeypatch, database_url: Optional[str] = None
-) -> None:
+def set_proxy_environment_variables(monkeypatch, database_url: Optional[str] = None) -> None:
     """
     Set environment variables for database and Redis.
 
@@ -319,9 +310,7 @@ def set_proxy_environment_variables(
             monkeypatch.setenv("REDIS_PASSWORD", redis_password)
 
 
-def create_proxy_test_client(
-    monkeypatch, database_url: Optional[str] = None, **init_options
-) -> TestClient:
+def create_proxy_test_client(monkeypatch, database_url: Optional[str] = None, **init_options) -> TestClient:
     """
     Create a proxy TestClient with optional database and Redis cache configuration.
 
@@ -347,18 +336,14 @@ def create_proxy_test_client(
     monkeypatch.setattr(app.router, "lifespan_context", _PROXY_APP_LIFESPAN)
 
     filepath = os.path.dirname(os.path.abspath(__file__))
-    default_config_fp = os.path.join(
-        filepath, "test_configs", "test_config_hosted_vllm_embedding.yaml"
-    )
+    default_config_fp = os.path.join(filepath, "test_configs", "test_config_hosted_vllm_embedding.yaml")
 
     enable_cache = init_options.get("enable_cache", True)
     needs_redis = enable_cache and os.getenv("REDIS_HOST") is not None
     needs_db = (database_url or os.getenv("DATABASE_URL")) is not None
 
     if not os.path.exists(default_config_fp) or needs_redis or needs_db:
-        minimal_config = build_minimal_proxy_config(
-            database_url=database_url, **init_options
-        )
+        minimal_config = build_minimal_proxy_config(database_url=database_url, **init_options)
 
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
             yaml.dump(minimal_config, f)
@@ -510,8 +495,16 @@ def postgres_span_names() -> Iterator[Callable[[], Awaitable[tuple[str, ...]]]]:
 @pytest.fixture
 def fips_openssl(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_hashlib, "get_fips_mode", lambda: 1)
-    monkeypatch.setattr(_hashlib, "scrypt", MagicMock(side_effect=ValueError("[digital envelope routines] unsupported")))
+    monkeypatch.setattr(
+        _hashlib, "scrypt", MagicMock(side_effect=ValueError("[digital envelope routines] unsupported"))
+    )
     monkeypatch.setattr("litellm.proxy.common_utils.encrypt_decrypt_utils._FIPS_PROPERTIES", None)
+
+
+def start_as_fips_build(monkeypatch: pytest.MonkeyPatch, fips_build: bool) -> None:
+    """Runs the startup fips_mode gate as a FIPS build when fips_build is true, and as a standard build otherwise."""
+    monkeypatch.setattr(_rust, "fips_build", lambda: fips_build)
+    enforce_fips_mode()
 
 
 @pytest.fixture
@@ -519,9 +512,9 @@ def fips_mode(fips_openssl: None, monkeypatch: pytest.MonkeyPatch) -> Iterator[N
     monkeypatch.setattr("litellm.proxy.common_utils.fips.cryptography_enforces_fips", lambda: True)
     with monkeypatch.context() as boot:
         boot.setenv("LITELLM_SALT_KEY", "sk-" + bytes(range(32)).hex())
-        enforce_fips_mode({"fips_mode": True})
+        start_as_fips_build(monkeypatch, True)
     yield
-    enforce_fips_mode({})
+    start_as_fips_build(monkeypatch, False)
 
 
 @pytest.fixture
