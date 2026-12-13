@@ -4,6 +4,12 @@ import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { availableRoleDisplayLabel, all_admin_roles, isProxyAdminRole } from "@/utils/roles";
 import BudgetDurationDropdown from "@/components/common_components/budget_duration_dropdown";
+import { BudgetWindowEntry, BudgetWindowsEditor } from "@/components/key_team_helpers/BudgetWindowsEditor";
+import {
+  budgetLimitsToEntries,
+  budgetLimitsUpdate,
+  hasIncompleteBudgetLimits,
+} from "@/components/key_team_helpers/budgetLimitsPayload";
 import { ModelMaxBudget, ModelMaxBudgetField } from "@/components/key_team_helpers/ModelMaxBudgetEditor";
 import { modelMaxBudgetUpdate } from "@/components/key_team_helpers/modelMaxBudgetPayload";
 import { useSeededState } from "@/components/key_team_helpers/useSeededState";
@@ -13,7 +19,7 @@ import MCPToolPermissions from "@/components/mcp_server_management/MCPToolPermis
 import type { ObjectPermission } from "@/components/object_permission_types";
 import SkillSelector from "@/components/skills/SkillSelector";
 import { MultiSelect } from "@/components/shared/MultiSelect";
-import { FieldGroup } from "@/components/ui/field";
+import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { FormField } from "@/components/shared/form/FormField";
 import { SemanticCacheJsonControls } from "@/components/shared/SemanticCacheControls";
 import { Button } from "@/components/ui/button";
@@ -156,6 +162,31 @@ const labelWithHint = (label: string, hint: string): React.ReactNode => (
   </>
 );
 
+function UserBudgetWindowsField({
+  value,
+  error,
+  onChange,
+  t,
+}: {
+  value: BudgetWindowEntry[];
+  error: string | null;
+  onChange: (entries: BudgetWindowEntry[]) => void;
+  t: TFunction;
+}) {
+  return (
+    <Field>
+      <FieldLabel>
+        {labelWithHint(
+          t("keyDetail.keyEditView.fields.budgetWindows"),
+          t("keyDetail.keyEditView.fields.budgetWindowsHint"),
+        )}
+      </FieldLabel>
+      <BudgetWindowsEditor value={value} onChange={onChange} />
+      {error && <FieldError>{error}</FieldError>}
+    </Field>
+  );
+}
+
 export function UserEditView({
   userData,
   onCancel,
@@ -173,6 +204,10 @@ export function UserEditView({
   const { t } = useTranslation();
   const canEditPermissions = !isBulkEdit && isProxyAdminRole(userRole || "");
   const [unlimitedBudget, setUnlimitedBudget] = useState(false);
+  const [budgetLimits, setBudgetLimits] = useSeededState<BudgetWindowEntry[]>(userData.user_id, () =>
+    budgetLimitsToEntries(userData.user_info?.budget_limits),
+  );
+  const [budgetLimitsError, setBudgetLimitsError] = useState<string | null>(null);
   const [modelMaxBudget, setModelMaxBudget] = useSeededState<ModelMaxBudget>(
     userData.user_id,
     () => userData.user_info?.model_max_budget ?? {},
@@ -201,14 +236,22 @@ export function UserEditView({
       return;
     }
 
+    if (!isBulkEdit && hasIncompleteBudgetLimits(budgetLimits)) {
+      setBudgetLimitsError(t("keyTeamHelpers.budgetWindowsEditor.incompleteError"));
+      return;
+    }
+    setBudgetLimitsError(null);
+
     const { tpm_limit: tpmLimitInput, rpm_limit: rpmLimitInput, rollover_max_budget, ...formValues } = values;
     const rolloverCap = isBlank(rollover_max_budget) ? null : Number(rollover_max_budget);
+    const budgetLimitsPayload = budgetLimitsUpdate(budgetLimits, userData.user_info?.budget_limits);
     const modelBudgets = modelMaxBudgetUpdate(modelMaxBudget, userData.user_info?.model_max_budget);
     const tpmLimit = changedLimit(tpmLimitInput, userData.user_info?.tpm_limit);
     const rpmLimit = changedLimit(rpmLimitInput, userData.user_info?.rpm_limit);
     const payload = {
       ...formValues,
       ...("metadata" in values ? { metadata: metadata.value } : {}),
+      ...(budgetLimitsPayload !== undefined && { budget_limits: budgetLimitsPayload }),
       ...(modelBudgets !== undefined && { model_max_budget: modelBudgets }),
       ...(tpmLimit !== undefined && { tpm_limit: tpmLimit }),
       ...(rpmLimit !== undefined && { rpm_limit: rpmLimit }),
@@ -405,15 +448,28 @@ export function UserEditView({
           {/* Bulk edit forwards a fixed field list and has no single stored budget to
               diff against, so the editor would silently discard whatever was typed. */}
           {!isBulkEdit && (
-            <ModelMaxBudgetField
-              key={userData.user_id}
-              premiumUser={premiumUser}
-              value={modelMaxBudget}
-              onChange={setModelMaxBudget}
-              availableModels={userModels}
-              usage={userData.user_info?.model_max_budget_usage}
-              hint={t("users.editView.fields.modelMaxBudgetHint")}
-            />
+            <>
+              <UserBudgetWindowsField
+                value={budgetLimits}
+                error={budgetLimitsError}
+                onChange={(entries) => {
+                  setBudgetLimits(entries);
+                  if (budgetLimitsError) {
+                    setBudgetLimitsError(null);
+                  }
+                }}
+                t={t}
+              />
+              <ModelMaxBudgetField
+                key={userData.user_id}
+                premiumUser={premiumUser}
+                value={modelMaxBudget}
+                onChange={setModelMaxBudget}
+                availableModels={userModels}
+                usage={userData.user_info?.model_max_budget_usage}
+                hint={t("users.editView.fields.modelMaxBudgetHint")}
+              />
+            </>
           )}
 
           <FormField control={form.control} name="metadata" label={t("users.editView.fields.metadata")}>

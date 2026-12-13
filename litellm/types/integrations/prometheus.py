@@ -310,6 +310,7 @@ DEFINED_PROMETHEUS_METRICS = Literal[
     "litellm_guardrail_latency_seconds",
     "litellm_guardrail_errors_total",
     "litellm_guardrail_requests_total",
+    "litellm_guardrail_actions_total",
     "litellm_zero_cost_requests_total",
     "litellm_spend_capture_rate",
     # Cache metrics
@@ -503,11 +504,12 @@ class PrometheusMetricLabels:
         UserAPIKeyLabelNames.API_PROVIDER.value,
     ]
 
-    # Guardrail metrics - these use custom labels (guardrail_name, status, error_type, hook_type)
+    # Guardrail metrics - these use custom labels (guardrail_name, status, error_type, hook_type, action, pattern_name)
     # which are not part of UserAPIKeyLabelNames
     litellm_guardrail_latency_seconds: list[str] = []
     litellm_guardrail_errors_total: list[str] = []
     litellm_guardrail_requests_total: list[str] = []
+    litellm_guardrail_actions_total: ClassVar[tuple[str, ...]] = ()
 
     litellm_proxy_total_requests_metric = [
         UserAPIKeyLabelNames.END_USER.value,

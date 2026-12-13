@@ -3,6 +3,7 @@ import React, { useState, useEffect } from "react";
 import { useWatch } from "react-hook-form";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
+import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { Logo } from "@/components/molecules/logo/Logo";
 import { Bot, Check, CircleCheck, Key, LayoutGrid } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
@@ -310,6 +311,10 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
       return;
     }
 
+    const isSameSession = captureProxySession();
+    const requireSameSession = () => {
+      if (!isSameSession()) throw new Error(t("controlPlane.dataplaneChanged"));
+    };
     setIsSubmitting(true);
     try {
       const isValid = await form.trigger();
@@ -340,12 +345,14 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
       }
       const { agentData, selectedTeamId } = mapped;
 
+      requireSameSession();
       const agentResponse = await createAgentCall(accessToken, agentData);
       const agentId: string = agentResponse.agent_id;
       const agentName: string = agentResponse.agent_name || values.agent_name || agentId;
       setCreatedAgentName(agentName);
 
       if (keyAssignOption === "create_new" && newKeyName) {
+        requireSameSession();
         const keyResponse = await keyCreateForAgentCall(
           accessToken,
           agentId,
@@ -356,6 +363,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
         );
         setCreatedKeyValue(keyResponse.key || null);
       } else if (keyAssignOption === "existing_key" && selectedExistingKey) {
+        requireSameSession();
         await keyUpdateCall(accessToken, {
           key: selectedExistingKey,
           agent_id: agentId,
