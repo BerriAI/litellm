@@ -206,9 +206,10 @@ _DROP_TABLE_LIST: Final = re.compile(
     r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<tables>.*?)(?:\s+(?:CASCADE|RESTRICT))?\s*;?\s*$",
     re.IGNORECASE | re.DOTALL,
 )
-_DROP_INDEX_NAME: Final = re.compile(
-    r'\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?"?(?P<index>\w+)"?', re.IGNORECASE
+_DROP_INDEX_LIST: Final = re.compile(
+    r"\bDROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(?P<indexes>.*)", re.IGNORECASE
 )
+_INDEX_REFERENCE: Final = re.compile(r'(?:"?\w+"?\.)?"?(?P<index>\w+)"?')
 _QUOTED_IDENTIFIER: Final = re.compile(r'"(?P<name>\w+)"')
 _QUOTED_TEXT: Final = re.compile(r"""'[^']*'|"[^"]*\"""")
 _LEADING_NAME: Final = re.compile(r'\s*(?:"(?P<quoted>[^"]+)"|(?P<name>\w+))')
@@ -497,6 +498,15 @@ def load_base_schema(repo: Path, ref: str) -> Schema | None:
     return next((parsed for text in texts if text is not None and (parsed := parse_prisma_schema(text))), None)
 
 
+def dropped_index_names(statement: str) -> tuple[str, ...]:
+    """Every index a `DROP INDEX` names: it can list several, each with a schema in front."""
+    listed: Final = _DROP_INDEX_LIST.search(statement)
+    if listed is None:
+        return ()
+    references: Final = (_INDEX_REFERENCE.match(entry.strip()) for entry in listed.group("indexes").split(","))
+    return tuple(reference.group("index") for reference in references if reference is not None)
+
+
 def _identifiers(fragment: str) -> tuple[str, ...]:
     """Every name in the fragment, quoted or bare. Bare words include keywords and literals, so callers keep
     only the ones that are columns of the table at hand."""
@@ -537,10 +547,13 @@ def _index_statements(repo: Path, ref: str) -> tuple[str, ...]:
 
 def unique_index_tables(statements: Sequence[str]) -> Mapping[str, str]:
     """The table of every unique index the base migrations created and did not drop afterwards, by index name."""
-    events: Final = (
-        (named.group("index"), statement_table(statement) if _UNIQUE_INDEX.search(statement) is not None else None)
+    events: Final = chain.from_iterable(
+        (
+            ((created.group("index"), statement_table(statement) if _UNIQUE_INDEX.search(statement) else None),)
+            if (created := _INDEX_NAME.search(statement)) is not None
+            else tuple((name, None) for name in dropped_index_names(statement))
+        )
         for statement in statements
-        if (named := _INDEX_NAME.search(statement) or _DROP_INDEX_NAME.search(statement)) is not None
     )
     # Statements come in migration order, so the last one to name an index decides whether it still exists.
     latest: Final = dict(events)
@@ -953,9 +966,9 @@ def _innermost(statement: str) -> str:
 
 
 def _rule_unique_key_drop(site: _Site) -> Finding | None:
-    dropped: Final = _DROP_INDEX_NAME.search(site.statement)
-    table: Final = None if dropped is None else site.context.base_unique_tables.get(dropped.group("index"))
-    if table is None or not site.context.knows_table(table):
+    tables: Final = (site.context.base_unique_tables.get(name) for name in dropped_index_names(site.statement))
+    table: Final = next((table for table in tables if table is not None and site.context.knows_table(table)), None)
+    if table is None:
         return None
     return site.rate(
         WRITE_REJECT,
@@ -1018,9 +1031,7 @@ def _context_for(
     base_enums: frozenset[str] | None = None,
     base_unique_tables: Mapping[str, str] = MappingProxyType({}),
 ) -> UpgradeContext:
-    dropped: Final = frozenset(
-        match.group("index") for statement in statements if (match := _DROP_INDEX_NAME.search(statement))
-    )
+    dropped: Final = frozenset(chain.from_iterable(dropped_index_names(statement) for statement in statements))
     return UpgradeContext(
         fresh_tables, star_reads, schema, dropped, defaulted, base_unique, base_enums, base_unique_tables
     )

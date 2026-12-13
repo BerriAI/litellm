@@ -1226,3 +1226,18 @@ def test_a_unique_index_the_base_history_already_dropped_is_not_a_live_key() -> 
         _context(schema=_base_schema()), base_unique_tables=impact.unique_index_tables(history)
     )
     assert impact.classify("m", 'DROP INDEX IF EXISTS "gone_key"', context).severity == impact.INFO
+
+
+def test_drop_index_names_every_index_it_lists_with_or_without_a_schema() -> None:
+    statement = 'DROP INDEX CONCURRENTLY IF EXISTS public."first_key", "second_key", third_key CASCADE'
+    assert impact.dropped_index_names(statement) == ("first_key", "second_key", "third_key")
+    history = (
+        'CREATE UNIQUE INDEX "first_key" ON "LiteLLM_VerificationToken"("key_name")',
+        'CREATE UNIQUE INDEX "second_key" ON "LiteLLM_VerificationToken"("spend")',
+        'DROP INDEX public."first_key"',
+    )
+    assert dict(impact.unique_index_tables(history)) == {"second_key": "LiteLLM_VerificationToken"}
+    context = dataclasses.replace(
+        _context(schema=_base_schema()), base_unique_tables=impact.unique_index_tables(history)
+    )
+    assert impact.classify("m", 'DROP INDEX "first_key", public."second_key"', context).severity == impact.WRITE_REJECT
