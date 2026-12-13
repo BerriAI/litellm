@@ -3460,6 +3460,39 @@ async def test_add_access_group_models_no_eligible_teams():
 
 
 @pytest.mark.asyncio
+async def test_add_access_group_models_expands_model_access_group_tags() -> None:
+    from litellm.proxy._types import LiteLLM_TeamTable
+    from litellm.proxy.proxy_server import _add_access_group_models_to_team_models
+
+    team: Final = MagicMock(spec=LiteLLM_TeamTable)
+    team.team_id = "team1"
+    team.models = ["no-default-models"]
+    team.access_group_ids = ["ag-tag"]
+
+    mock_router: Final = route_entry_points_to_stubs(MagicMock())
+    mock_router.get_model_names.return_value = ["tagged-model", "other-model"]
+    mock_router.get_model_access_groups.return_value = {"my-tag": ["tagged-model"]}
+    mock_router.get_model_list.side_effect = lambda model_name, team_id=None: (
+        [{"model_info": {"id": "tagged-model-id"}}] if model_name == "tagged-model" else None
+    )
+
+    mock_ag_row: Final = MagicMock()
+    mock_ag_row.access_group_id = "ag-tag"
+    mock_ag_row.access_model_names = ["my-tag"]
+
+    mock_prisma_client: Final = MagicMock()
+    mock_prisma_client.db.litellm_accessgrouptable.find_many = AsyncMock(return_value=[mock_ag_row])
+
+    result: Final = await _add_access_group_models_to_team_models(
+        team_db_objects_typed=[team],
+        llm_router=mock_router,
+        prisma_client=mock_prisma_client,
+        team_models={},
+    )
+    assert result == {"tagged-model-id": {"team1"}}
+
+
+@pytest.mark.asyncio
 async def test_get_all_team_models_with_access_groups():
     """
     End-to-end test: get_all_team_models includes models from access groups.

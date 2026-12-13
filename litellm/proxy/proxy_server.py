@@ -17494,14 +17494,24 @@ async def _add_access_group_models_to_team_models(
         row.access_group_id: row.access_model_names or [] for row in access_group_rows
     }
 
-    # Second pass: resolve deployments for each eligible team
-    for team_object in eligible_teams:
-        model_names: set[str] = set()
-        for ag_id in team_object.access_group_ids or []:
-            model_names.update(ag_model_map.get(ag_id, []))
+    registry: Final = llm_router.registry()
+    proxy_model_list: Final = registry.names()
+    model_access_groups: Final = registry.access_groups()
 
-        for model_name in model_names:
-            deployments = llm_router.registry().deployments(model_name=model_name, team_id=team_object.team_id)
+    for team_object in eligible_teams:
+        raw_model_names = list(
+            dict.fromkeys(
+                chain.from_iterable(ag_model_map.get(ag_id, ()) for ag_id in (team_object.access_group_ids or ()))
+            )
+        )
+        resolved_model_names = get_team_models(
+            team_models=raw_model_names,
+            proxy_model_list=proxy_model_list,
+            model_access_groups=model_access_groups,
+        )
+
+        for model_name in resolved_model_names:
+            deployments = registry.deployments(model_name=model_name, team_id=team_object.team_id)
             if deployments is not None:
                 for deployment in deployments:
                     model_id = deployment.get("model_info", {}).get("id", None)

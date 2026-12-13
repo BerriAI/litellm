@@ -11792,19 +11792,40 @@ async def get_available_models_for_user(
         else _AccessGroupModels()
     )
 
+    expanded_team_group_models: Final = (
+        get_team_models(
+            team_models=list(access_group_models.team),
+            proxy_model_list=proxy_model_list,
+            model_access_groups=model_access_groups,
+            include_model_access_groups=include_model_access_groups,
+        )
+        if access_group_models.team
+        else ()
+    )
+    expanded_key_group_models: Final = (
+        get_team_models(
+            team_models=list(access_group_models.key),
+            proxy_model_list=proxy_model_list,
+            model_access_groups=model_access_groups,
+            include_model_access_groups=include_model_access_groups,
+        )
+        if access_group_models.key
+        else ()
+    )
+
     key_model_names: Final = cast("list[str]", user_api_key_dict.models)  # cast-ok: key models are a string array
     key_model_check_skipped: Final = SpecialModelNames.all_team_models.value in key_model_names
     granted_key_models: Final = (
         (
             *key_models,
-            *access_group_models.key,
-            *(access_group_models.team if key_model_check_skipped else ()),
+            *expanded_key_group_models,
+            *(expanded_team_group_models if key_model_check_skipped else ()),
         )
         if key_models
         else key_models
     )
     granted_team_models: Final = (
-        (*team_models, *access_group_models.team, *access_group_models.key) if team_models else team_models
+        (*team_models, *expanded_team_group_models, *expanded_key_group_models) if team_models else team_models
     )
 
     # Get complete model list
