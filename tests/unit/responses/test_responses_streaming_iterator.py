@@ -1020,7 +1020,7 @@ async def test_a_stream_cut_before_any_output_bills_the_usage_the_provider_repor
 
 
 @pytest.mark.asyncio
-async def test_a_stream_still_draining_when_shutdown_cuts_it_closes_the_provider_connection_unbilled(
+async def test_a_stream_still_draining_when_shutdown_cuts_it_closes_the_provider_and_leaves_the_prompt_to_bill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     upstream: Final = _UpstreamThatReasonsUntilReleased()
@@ -1037,12 +1037,17 @@ async def test_a_stream_still_draining_when_shutdown_cuts_it_closes_the_provider
 
     cut: Final = await asyncio.wait_for(cut_at_shutdown(), timeout=5)
     drained: Final = await asyncio.wait_for(draining, timeout=5)
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
 
     assert cut == 1
     assert drained is False
     assert upstream.closed is True
     assert recorder.success_payloads == ()
     assert responses_streaming_iterator_module.stop_reading_on_after_consumer_left() == 0
+    assert incomplete_event is not None, "nothing was relayed, but the provider billed the prompt while it reasoned"
+    billed: Final = incomplete_event.response.usage
+    assert billed.input_tokens > 0
+    assert billed.output_tokens == 0
 
 
 @pytest.mark.asyncio

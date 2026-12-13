@@ -14426,6 +14426,77 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert provider.read_after_the_cut is False
         assert provider.closed is True
 
+    @pytest.mark.asyncio
+    async def test_a_responses_stream_cut_during_shutdown_before_any_output_bills_the_counted_prompt(self) -> None:
+        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+        from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+        from litellm.responses.streaming_iterator import (
+            ResponsesAPIStreamingIterator,
+            keep_responses_stream_open_for_disconnect_drain,
+        )
+
+        provider: Final = _ProviderStreamThatPausesAfterItsFirstWord(
+            deployment=MappingProxyType({}),
+            url_pattern="",
+            events=_SentAroundThePause(
+                before=({"type": "response.created", "sequence_number": 0, "response": dict(_LATE_RESPONSE)},),
+                after=(),
+            ),
+        )
+        recorder: Final = _RecordingSuccessLogger()
+        logging_obj: Final = LiteLLMLoggingObj(
+            model="gpt-5.4-nano",
+            messages=[{"role": "user", "content": "tell me a long story"}],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.datetime.now(datetime.timezone.utc),
+            litellm_call_id="responses-cut-at-shutdown",
+            function_id="responses-cut-at-shutdown",
+            dynamic_async_success_callbacks=[recorder],
+        )
+        logging_obj.update_environment_variables(
+            model="gpt-5.4-nano", optional_params={"stream": True}, litellm_params={"custom_llm_provider": "openai"}
+        )
+        stream: Final = ResponsesAPIStreamingIterator(
+            response=httpx.Response(200, stream=provider),
+            model="gpt-5.4-nano",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            request_data={"model": "gpt-5.4-nano", "input": "tell me a long story"},
+            custom_llm_provider="openai",
+        )
+        keep_responses_stream_open_for_disconnect_drain(stream)
+        assert (await stream.__anext__()).type == "response.created"
+        waiting_on_the_provider: Final = asyncio.ensure_future(stream.__anext__())
+        await asyncio.wait_for(provider.paused.wait(), timeout=5)
+        _ = waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await stream.aclose()
+
+        GracefulShutdownManager.start_shutdown()
+        try:
+            await asyncio.wait_for(
+                ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+                    request=None,
+                    request_data={"litellm_logging_obj": logging_obj},
+                    response=stream,
+                    stream_completed=False,
+                    client_disconnected=True,
+                ),
+                timeout=10,
+            )
+            await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+        finally:
+            GracefulShutdownManager.reset()
+
+        assert len(recorder.success_events) == 1, recorder.success_events
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert logged["prompt_tokens"] > 0
+        assert logged["completion_tokens"] == 0
+        assert provider.read_after_the_cut is False
+        assert provider.closed is True
+
 
 @dataclass(frozen=True, slots=True)
 class _SentAroundThePause:

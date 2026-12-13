@@ -1261,9 +1261,10 @@ class BaseResponsesAPIStreamingIterator:
         the same shape the success handler assembles for a natural end of stream.
         Its response is the response.created payload (it carries the served
         service_tier) plus the text and tool arguments relayed so far, with counted
-        usage since the provider never sent any. None when nothing was relayed yet,
-        the stream already reached its terminal event and billed itself, or its failure
-        log already billed the relayed output. A response the provider failed while the
+        usage since the provider never sent any. A read-on cut short, at shutdown or by its time limit,
+        bills the counted prompt even when nothing was relayed. None when nothing was relayed
+        and the stream was not read on, the stream already reached its terminal event and billed itself,
+        or its failure log already billed the relayed output. A response the provider failed while the
         stream was read on has no failure log, so it is billed here, with the usage the
         provider reported on that event when it reported one.
         """
@@ -1271,7 +1272,7 @@ class BaseResponsesAPIStreamingIterator:
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not self._relayed_billable_output:
+        if reported is None and not (self._relayed_billable_output or self._reading_on_after_consumer_left):
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
@@ -1477,7 +1478,7 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         )
         with anyio.move_on_after(time_limit) as deadline, _cut_short_at_shutdown(deadline):
             try:
-                while self.completed_response is None:
+                while self.completed_response is None and not deadline.cancel_called:
                     await self.__anext__()
             except (StopAsyncIteration, Exception) as e:  # noqa: BLE001  # the cleanup bills what was relayed, as for any cut stream
                 verbose_logger.debug("Responses API stream ended while draining after a client disconnect: %r", e)

@@ -6130,7 +6130,9 @@ class ProxyBaseLLMRequestProcessing:
             request_logging_obj: Final = request_data.get("litellm_logging_obj")
             logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
             drained_to_provider_usage: Final = await settle_responses_stream_after_consumer_left(
-                response, drain=recorded_client_disconnect and not GracefulShutdownManager.is_shutting_down()
+                response,
+                drain=recorded_client_disconnect,
+                drain_timeout_seconds=0 if GracefulShutdownManager.is_shutting_down() else None,
             )
             if recorded_client_disconnect:
                 await _bill_in_flight_round_on_disconnect(_REQUEST_FIELDS.validate_python(request_data))
