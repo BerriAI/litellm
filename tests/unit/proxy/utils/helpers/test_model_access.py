@@ -584,6 +584,65 @@ async def test_get_available_models_for_user_resolves_key_access_group_models(
     assert result == ["model-b"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_access_group_ids", "key_models", "key_access_group_ids"),
+    [
+        pytest.param(["ag-1"], [], [], id="team_access_group"),
+        pytest.param(["ag-1"], ["all-team-models"], [], id="team_access_group_all_team_models_key"),
+        pytest.param([], ["no-default-models"], ["ag-1"], id="key_access_group"),
+    ],
+)
+async def test_get_available_models_for_user_lists_the_models_of_a_tag_inside_an_access_group(
+    monkeypatch,
+    team_access_group_ids,
+    key_models,
+    key_access_group_ids,
+):
+    from litellm.models.access_group import LiteLLM_AccessGroupTable
+    from litellm.models.team import LiteLLM_TeamTableCachedObj
+
+    async def _get_team_object(**_kwargs):
+        return LiteLLM_TeamTableCachedObj(
+            team_id="team-1", models=["no-default-models"], access_group_ids=team_access_group_ids
+        )
+
+    async def _get_access_object(**_kwargs):
+        return LiteLLM_AccessGroupTable(
+            access_group_id="ag-1",
+            access_group_name="tag-group",
+            access_model_names=["my-tag"],
+            assigned_team_ids=["team-1"] if team_access_group_ids else [],
+            assigned_key_ids=[hash_token("sk-test-key")] if key_access_group_ids else [],
+        )
+
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_object", _get_team_object)
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_access_object", _get_access_object)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", MagicMock())
+
+    router = _router_with_models(["tagged-model", "other-model"])
+    router.registry.return_value.access_groups.return_value = {"my-tag": ["tagged-model"]}
+
+    result = await get_available_models_for_user(
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="sk-test-key",
+            user_id="user-1",
+            team_id="team-1",
+            models=key_models,
+            team_models=["no-default-models"],
+            access_group_ids=key_access_group_ids,
+        ),
+        llm_router=router,
+        general_settings={},
+        user_model=None,
+        prisma_client=MagicMock(),
+        proxy_logging_obj=MagicMock(),
+        user_api_key_cache=MagicMock(),
+    )
+    assert result == ["tagged-model"]
+
+
 def _agent_ceiling(models: frozenset[str] | None):
     from litellm.proxy.agent_endpoints.auth.agent_access_groups import AgentAccessGroupCeiling
 
