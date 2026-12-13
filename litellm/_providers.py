@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         validated_object_mapping,
     )
     from litellm.llms.anthropic.messages.native.utils import anthropic_stop_reason, openai_chat_refusal_text
+    from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp
     from litellm.llms.azure.audio_transcriptions import AzureAudioTranscription
     from litellm.llms.azure.azure import AzureChatCompletion, check_dynamic_azure_params
     from litellm.llms.azure.chat.o_series_handler import AzureOpenAIO1ChatCompletion
@@ -160,6 +161,7 @@ if TYPE_CHECKING:
         VertexGeminiConfig,
         VertexLLM,
     )
+    from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
     from litellm.llms.vertex_ai.gemini_embeddings.batch_embed_content_handler import (
         GoogleBatchEmbeddings,
     )
@@ -375,6 +377,10 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
         "chat_usage_with_copilot_cache": ("litellm.llms.github_copilot.usage", "chat_usage_with_copilot_cache"),
         "check_dynamic_azure_params": ("litellm.llms.azure.azure", "check_dynamic_azure_params"),
         "cohere_embed": ("litellm.llms.cohere.embed", "handler"),
+        "current_messages_key_hash_stamp": (
+            "litellm.llms.anthropic.messages.utils",
+            "current_messages_key_hash_stamp",
+        ),
         "default_azure_api_version": ("litellm.llms.azure.common_utils", "default_azure_api_version"),
         "deployment_model_info": ("litellm.llms.bedrock.common_utils", "deployment_model_info"),
         "for_bedrock_json_tool_retry": ("litellm.llms.bedrock.common_utils", "for_bedrock_json_tool_retry"),
@@ -401,6 +407,7 @@ PROVIDER_ATTRIBUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
             "litellm.llms.vertex_ai.batches.transformation",
             "is_native_vertex_batch_output_row",
         ),
+        "is_gemini_web_search_call": ("litellm.llms.vertex_ai.gemini.web_search_calls", "is_gemini_web_search_call"),
         "is_opencode_api_base": ("litellm.llms.opencode.common_utils", "is_opencode_api_base"),
         "is_snowflake_claude_model": ("litellm.llms.snowflake.chat.transformation", "is_snowflake_claude_model"),
         "is_vertex_labels_header": ("litellm.llms.vertex_ai.request_labels", "is_vertex_labels_header"),
@@ -654,6 +661,7 @@ __all__ = [
     "chat_usage_with_copilot_cache",
     "check_dynamic_azure_params",
     "cohere_embed",
+    "current_messages_key_hash_stamp",
     "default_azure_api_version",
     "deployment_model_info",
     "for_bedrock_json_tool_retry",
@@ -669,6 +677,7 @@ __all__ = [
     "is_claude_code_one_shot_subagent_request",
     "is_claude_tool_target",
     "is_foundry_project_agent",
+    "is_gemini_web_search_call",
     "is_native_vertex_batch_output_row",
     "is_opencode_api_base",
     "is_snowflake_claude_model",

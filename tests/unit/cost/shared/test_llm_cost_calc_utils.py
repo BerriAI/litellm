@@ -8,15 +8,15 @@ import pytest
 import litellm
 from litellm._internal_context import pinned_billing_time
 from litellm.cost.image.dispatch import CostCalculatorUtils
-from litellm.cost.shared.utils import (
+from litellm.cost.shared.image_token_cost import calculate_image_response_cost_from_usage
+from litellm.cost.shared.token_cost import (
     BilledTokenRates,
     calculate_cache_writing_cost,
-    calculate_image_response_cost_from_usage,
     generic_cost_per_token,
     get_billed_token_rates,
-    get_regional_uplift_multiplier,
     get_token_type_cost_breakdown,
 )
+from litellm.cost.shared.uplifts import get_regional_uplift_multiplier
 from litellm.cost.image.providers.gemini import (
     cost_calculator as gemini_image_generation_cost_calculator,
 )
@@ -720,7 +720,7 @@ def test_image_tokens_with_custom_pricing():
     )
 
     with patch(
-        "litellm.cost.shared.utils.get_model_info",
+        "litellm.cost.shared.token_cost.get_model_info",
         return_value=mock_model_info,
     ):
         prompt_cost, completion_cost = generic_cost_per_token(
@@ -766,7 +766,7 @@ def test_image_tokens_fallback_to_base_cost():
     )
 
     with patch(
-        "litellm.cost.shared.utils.get_model_info",
+        "litellm.cost.shared.token_cost.get_model_info",
         return_value=mock_model_info,
     ):
         prompt_cost, completion_cost = generic_cost_per_token(
@@ -829,7 +829,7 @@ def test_video_tokens_fallback_to_base_cost():
     )
 
     with patch(
-        "litellm.cost.shared.utils.get_model_info",
+        "litellm.cost.shared.token_cost.get_model_info",
         return_value=mock_model_info,
     ):
         prompt_cost, completion_cost = generic_cost_per_token(
@@ -860,7 +860,7 @@ def test_prompt_audio_and_video_tokens_without_modality_rates_bill_at_tiered_inp
     )
 
     with patch(
-        "litellm.cost.shared.utils.get_model_info",
+        "litellm.cost.shared.token_cost.get_model_info",
         return_value=mock_model_info,
     ):
         prompt_cost, completion_cost = generic_cost_per_token(
@@ -892,7 +892,7 @@ def test_prompt_modality_rates_still_win_over_tiered_input_rate():
     )
 
     with patch(
-        "litellm.cost.shared.utils.get_model_info",
+        "litellm.cost.shared.token_cost.get_model_info",
         return_value=mock_model_info,
     ):
         prompt_cost, _ = generic_cost_per_token(model="test-model", usage=usage, custom_llm_provider="vertex_ai")
@@ -1979,7 +1979,7 @@ def test_string_cost_values():
 
     # Mock get_model_info to return our mock model info
     with patch(
-        "litellm.cost.shared.utils.get_model_info",
+        "litellm.cost.shared.token_cost.get_model_info",
         return_value=mock_model_info,
     ):
         prompt_cost, completion_cost = generic_cost_per_token(
@@ -2094,7 +2094,7 @@ def test_string_cost_values_edge_cases():
     )
 
     with patch(
-        "litellm.cost.shared.utils.get_model_info",
+        "litellm.cost.shared.token_cost.get_model_info",
         return_value=mock_model_info,
     ):
         prompt_cost, completion_cost = generic_cost_per_token(
@@ -2131,7 +2131,7 @@ def test_string_cost_values_with_threshold():
     )
 
     with patch(
-        "litellm.cost.shared.utils.get_model_info",
+        "litellm.cost.shared.token_cost.get_model_info",
         return_value=mock_model_info,
     ):
         prompt_cost, completion_cost = generic_cost_per_token(
@@ -2825,9 +2825,7 @@ def test_vertex_global_or_absent_location_no_uplift(vertex_location, _local_mode
 
 def test_vertex_uplift_invalid_multiplier_defaults_to_one():
     """A malformed multiplier in the cost map degrades to base pricing, never raises."""
-    from litellm.cost.shared.utils import (
-        get_vertex_regional_endpoint_uplift,
-    )
+    from litellm.cost.shared.uplifts import get_vertex_regional_endpoint_uplift
 
     assert (
         get_vertex_regional_endpoint_uplift({"regional_endpoint_uplift_multiplier": "not-a-number"}, "us-east5") == 1.0
@@ -2845,7 +2843,7 @@ def test_vertex_uplift_invalid_multiplier_defaults_to_one():
 )
 def test_fedramp_uplift_defaults_to_one(model_info: ModelInfo, data_residency: str | None):
     """A malformed or missing FedRAMP multiplier, or a non-FedRAMP host, bills base pricing and never raises."""
-    from litellm.cost.shared.utils import get_fedramp_uplift_multiplier
+    from litellm.cost.shared.uplifts import get_fedramp_uplift_multiplier
 
     assert get_fedramp_uplift_multiplier(model_info, data_residency) == 1.0
 
@@ -2890,7 +2888,7 @@ def test_regional_uplift_defaults_to_one(model_info: ModelInfo, data_residency: 
 
 
 def test_service_tier_suffixes_constant_in_sync_with_enum():
-    from litellm.cost.shared.utils import _SERVICE_TIER_SUFFIXES
+    from litellm.cost.shared.rate_keys import _SERVICE_TIER_SUFFIXES
     from litellm.types.utils import ServiceTier
 
     assert set(_SERVICE_TIER_SUFFIXES) == {f"_{st.value}" for st in ServiceTier}
@@ -2899,7 +2897,7 @@ def test_service_tier_suffixes_constant_in_sync_with_enum():
 
 
 def test_get_cost_per_unit_falls_back_from_service_tier_key_to_base():
-    from litellm.cost.shared.utils import get_cost_per_unit
+    from litellm.cost.shared.rate_keys import get_cost_per_unit
 
     model_info = {"input_cost_per_token": 2e-6}
     # service-tier key is absent -> falls back to the base key
@@ -3630,9 +3628,7 @@ def test_image_response_input_image_tokens_priced_at_image_rate(details_as_dict)
     """
     from unittest.mock import patch
 
-    from litellm.cost.shared.utils import (
-        calculate_image_response_cost_from_usage,
-    )
+    from litellm.cost.shared.image_token_cost import calculate_image_response_cost_from_usage
     from litellm.types.utils import Usage
 
     mock_model_info = {
@@ -3656,7 +3652,7 @@ def test_image_response_input_image_tokens_priced_at_image_rate(details_as_dict)
     )
 
     with patch(
-        "litellm.cost.shared.utils.get_model_info",
+        "litellm.cost.shared.image_token_cost.get_model_info",
         return_value=mock_model_info,
     ):
         cost = calculate_image_response_cost_from_usage(
@@ -4252,7 +4248,7 @@ def _batch_rates_model_info(**rates: object) -> ModelInfo:
 
 
 def test_get_batch_cost_rates_parses_string_rates():
-    from litellm.cost.shared.utils import get_batch_cost_rates
+    from litellm.cost.shared.rate_keys import get_batch_cost_rates
 
     rates = get_batch_cost_rates(
         _batch_rates_model_info(
@@ -4271,7 +4267,7 @@ def test_get_batch_cost_rates_parses_string_rates():
 
 
 def test_get_batch_cost_rates_reads_the_batch_cached_image_rate_for_the_crossed_tier():
-    from litellm.cost.shared.utils import get_batch_cost_rates
+    from litellm.cost.shared.rate_keys import get_batch_cost_rates
 
     rates = get_batch_cost_rates(
         _batch_rates_model_info(
@@ -4288,7 +4284,7 @@ def test_get_batch_cost_rates_reads_the_batch_cached_image_rate_for_the_crossed_
 
 
 def test_get_batch_cost_rates_falls_back_to_the_flat_rates_when_tier_rates_are_unparsable():
-    from litellm.cost.shared.utils import get_batch_cost_rates
+    from litellm.cost.shared.rate_keys import get_batch_cost_rates
 
     rates = get_batch_cost_rates(
         _batch_rates_model_info(
@@ -4309,7 +4305,7 @@ def test_get_batch_cost_rates_falls_back_to_the_flat_rates_when_tier_rates_are_u
 
 
 def test_get_batch_cost_rates_has_no_cached_rate_without_a_cached_batch_key():
-    from litellm.cost.shared.utils import get_batch_cost_rates
+    from litellm.cost.shared.rate_keys import get_batch_cost_rates
 
     rates = get_batch_cost_rates(
         _batch_rates_model_info(
@@ -4327,7 +4323,7 @@ def test_get_batch_cost_rates_has_no_cached_rate_without_a_cached_batch_key():
 
 @pytest.mark.parametrize(("prompt_tokens", "expected"), [(1_000, 1.25e-7), (272_000, 1.25e-7), (300_000, 2.5e-7)])
 def test_get_batch_cost_rates_reads_the_batch_cache_write_rate_for_the_crossed_tier(prompt_tokens, expected):
-    from litellm.cost.shared.utils import get_batch_cost_rates
+    from litellm.cost.shared.rate_keys import get_batch_cost_rates
 
     rates = get_batch_cost_rates(
         _batch_rates_model_info(
@@ -4352,7 +4348,7 @@ def test_get_batch_cost_rates_reads_the_batch_cache_write_rate_for_the_crossed_t
     ],
 )
 def test_get_batch_cost_rates_crosses_a_tier_declared_without_an_input_tier_key(tier_key, attribute):
-    from litellm.cost.shared.utils import get_batch_cost_rates
+    from litellm.cost.shared.rate_keys import get_batch_cost_rates
 
     rates = get_batch_cost_rates(
         _batch_rates_model_info(
@@ -4375,7 +4371,7 @@ def test_get_batch_cost_rates_crosses_a_tier_declared_without_an_input_tier_key(
     [(200_000, 1e-6, 4e-6), (250_000, 1e-6, 5e-6), (300_000, 2e-6, 5e-6)],
 )
 def test_get_batch_cost_rates_crosses_each_components_own_tier(prompt_tokens, expected_input, expected_output):
-    from litellm.cost.shared.utils import get_batch_cost_rates
+    from litellm.cost.shared.rate_keys import get_batch_cost_rates
 
     rates = get_batch_cost_rates(
         _batch_rates_model_info(
@@ -4392,7 +4388,7 @@ def test_get_batch_cost_rates_crosses_each_components_own_tier(prompt_tokens, ex
 
 
 def test_get_batch_cost_rates_has_no_cache_write_rate_without_a_cache_write_batch_key():
-    from litellm.cost.shared.utils import get_batch_cost_rates
+    from litellm.cost.shared.rate_keys import get_batch_cost_rates
 
     rates = get_batch_cost_rates(
         _batch_rates_model_info(
@@ -4412,7 +4408,7 @@ def test_get_batch_cost_rates_has_no_cache_write_rate_without_a_cache_write_batc
 def test_get_batch_cost_rates_reads_the_12h_batch_cache_write_rate_for_the_crossed_tier(
     prompt_tokens: int, expected: float
 ) -> None:
-    from litellm.cost.shared.utils import get_batch_cost_rates
+    from litellm.cost.shared.rate_keys import get_batch_cost_rates
 
     rates: Final = get_batch_cost_rates(
         _batch_rates_model_info(
@@ -4430,7 +4426,7 @@ def test_get_batch_cost_rates_reads_the_12h_batch_cache_write_rate_for_the_cross
 
 
 def test_get_batch_cost_rates_has_no_12h_cache_write_rate_without_a_12h_batch_key() -> None:
-    from litellm.cost.shared.utils import get_batch_cost_rates
+    from litellm.cost.shared.rate_keys import get_batch_cost_rates
 
     rates: Final = get_batch_cost_rates(
         _batch_rates_model_info(
@@ -4645,7 +4641,7 @@ def test_get_batch_cost_rates_claude_haiku_5_5_prompt_length_tiers(
     expected: tuple[float, float, float, float],
 ) -> None:
     """Cache write and cache read batch rates are 50% of the standard rates; Anthropic's batch table omits them."""
-    from litellm.cost.shared.utils import get_batch_cost_rates
+    from litellm.cost.shared.rate_keys import get_batch_cost_rates
 
     rates: Final = get_batch_cost_rates(
         litellm.get_model_info(model="claude-haiku-5-5", custom_llm_provider="anthropic"),

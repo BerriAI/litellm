@@ -85,6 +85,8 @@ def _bedrock_mantle(model: str) -> Deployment:
 
 
 DEPLOYMENTS: Final = (
+    _openai("gpt-6.3-astra"),
+    _openai("gpt-6.3-astra", responses_api=True),
     _openai("gpt-6.2-sol"),
     _openai("gpt-6.2-sol", responses_api=True),
     _azure("gpt-6.2-sol", AZURE_EAST_US),
