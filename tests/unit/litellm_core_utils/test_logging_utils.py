@@ -304,6 +304,26 @@ class TestTruncateBase64InMessages:
 
         assert truncate_base64_in_messages(messages)[0]["content"][1]["input_audio"]["data"] == clip
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "https://files.example.com/clips/" + "segment/" * 20 + "meeting.wav",
+            "the caller said hello and then asked about the weather " * 4,
+            "é" * 200,
+        ],
+    )
+    def test_long_input_audio_data_that_is_not_base64_is_kept(self, value: str):
+        messages: Final = _input_audio_messages(value)
+
+        assert truncate_base64_in_messages(messages)[0]["content"][1]["input_audio"]["data"] == value
+
+    def test_line_wrapped_and_url_safe_input_audio_data_is_replaced(self):
+        clip: Final = ("Zm9v-_Jh" * 9 + "\r\n") * 40
+
+        assert truncate_base64_in_messages(_input_audio_messages(clip))[0]["content"][1]["input_audio"]["data"] == (
+            f"[base64_data truncated: {format_base64_size(len(clip))}]"
+        )
+
     def test_data_uri_only_truncation_keeps_input_audio_data_whole(self):
         messages: Final = _input_audio_messages("U" * 4_000)
 

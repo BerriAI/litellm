@@ -48,6 +48,8 @@ Helper utils used for logging callbacks
 # Regex matching data-URI base64 content: "data:<mime>;base64,<payload>"
 # Captures: group(1)=mime_type, group(2)=base64_payload
 _DATA_URI_RE: Final = re.compile(r"data:([^;,\s]{1,255});base64,([A-Za-z0-9+/=]+)")
+_RAW_BASE64_RE: Final = re.compile(r"[A-Za-z0-9+/=_\-\r\n]*")
+_RAW_BASE64_PROBE_CHARS: Final = 256
 _DATA_URI_PREFIX: Final = "data:"
 _DATA_URI_BASE64_MARKER: Final = ";base64,"
 
@@ -76,6 +78,10 @@ def _keep_text(text: str) -> str:
     return text
 
 
+def _starts_like_raw_base64(value: str) -> bool:
+    return _RAW_BASE64_RE.fullmatch(value, 0, _RAW_BASE64_PROBE_CHARS) is not None
+
+
 def _truncate_dict_string(
     container: Mapping[str, object],
     container_key: str | None,
@@ -86,7 +92,7 @@ def _truncate_dict_string(
 ) -> str:
     if key == "data" and container.get("type") == "base64":
         return truncate_source_data(value)
-    if key == "data" and container_key == "input_audio" and not _may_contain_base64_data_uri(value):
+    if key == "data" and container_key == "input_audio" and _starts_like_raw_base64(value):
         return truncate_source_data(value)
     return truncate_data_uris(value)
 
