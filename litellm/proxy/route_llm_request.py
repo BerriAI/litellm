@@ -421,7 +421,12 @@ _BODY_PARAM_ERROR_ROUTES: Final = MappingProxyType({**ROUTE_ENDPOINT_MAPPING, "a
 BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
     {
         "acompletion": MappingProxyType(
-            {"messages": _CHAT_MESSAGES, "tools": _CHAT_TOOLS, "tool_choice": _CHAT_TOOL_CHOICE}
+            {
+                "messages": _CHAT_MESSAGES,
+                "tools": _CHAT_TOOLS,
+                "tool_choice": _CHAT_TOOL_CHOICE,
+                "stream_options": _OBJECT,
+            }
         ),
         "anthropic_messages": MappingProxyType({"messages": _ANTHROPIC_MESSAGES, "tools": _TOOLS}),
         "aresponses": MappingProxyType({"input": _RESPONSES_INPUT, "tools": _TOOLS}),

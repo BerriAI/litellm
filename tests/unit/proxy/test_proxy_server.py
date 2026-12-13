@@ -810,6 +810,50 @@ def test_server_side_error_hides_the_traceback_when_secret_redaction_is_off(
     assert "Traceback" not in response.text, response.text
 
 
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [
+        pytest.param("/v1/chat/completions", {"messages": list(_USER_HI)}, id="chat"),
+        pytest.param("/v1/chat/completions", {"messages": list(_USER_HI), "stream": True}, id="chat-stream"),
+        pytest.param("/v1/responses", {"input": "hi"}, id="responses"),
+    ],
+)
+def test_server_side_attribute_error_tells_sdks_not_to_retry(
+    operator_misconfigured_client: TestClient, route: str, body: Mapping[str, object]
+) -> None:
+    response: Final = operator_misconfigured_client.post(route, json={"model": "misconfigured-gemini", **body})
+
+    assert response.status_code == 500, response.text
+    assert response.headers.get("x-should-retry") == "false", response.headers
+
+
+def test_unreachable_provider_500_leaves_sdk_retries_on(
+    client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "unreachable",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "fake-openai-key",
+                    "api_base": "http://127.0.0.1:9/v1",
+                    "max_retries": 0,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+
+    response: Final = client_no_auth.post(
+        "/v1/chat/completions", json={"model": "unreachable", "messages": list(_USER_HI)}
+    )
+
+    assert response.status_code == 500, response.text
+    assert "x-should-retry" not in response.headers, response.headers
+
+
 @pytest.fixture
 def bedrock_rerank_client(client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     router: Final = litellm.Router(

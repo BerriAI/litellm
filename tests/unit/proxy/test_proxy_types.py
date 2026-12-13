@@ -155,7 +155,8 @@ _FALLBACK_TRACEBACK_NOTE = format_fallback_outcome_message(
             + _EMBEDDED_TRACEBACK
             + "litellm.RateLimitError: No healthy deployment available for model=gpt-4o",
             500,
-            "litellm.APIConnectionError: router call failed",
+            "litellm.APIConnectionError: router call failed"
+            " litellm.RateLimitError: No healthy deployment available for model=gpt-4o",
             "429",
             id="status-read-from-the-whole-text",
         ),
@@ -177,10 +178,12 @@ _FALLBACK_TRACEBACK_NOTE = format_fallback_outcome_message(
             500,
             "litellm.APIConnectionError: 'list' object has no attribute 'get'"
             + format_fallback_outcome_message(
-                "gemini-bad-extra-body", ["gpt-mini"], "litellm.APIConnectionError: fallback failed"
+                "gemini-bad-extra-body",
+                ["gpt-mini"],
+                "litellm.APIConnectionError: fallback failed AttributeError: 'str' object has no attribute 'get'",
             ),
             "500",
-            id="fallback-failure-traceback-dropped-too",
+            id="fallback-failure-traceback-dropped-reason-kept",
         ),
     ],
 )

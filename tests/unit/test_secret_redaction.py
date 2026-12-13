@@ -216,6 +216,58 @@ def test_diagnostic_redaction_policy_matches_across_backends(monkeypatch: pytest
 
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        pytest.param(
+            "image https://example.com/home/cat.png returned 404",
+            "image https://example.com/home/cat.png returned 404",
+            id="url_path_kept",
+        ),
+        pytest.param("failed at /home/app/keys.json", "failed at REDACTED", id="server_path_redacted"),
+    ],
+)
+def test_client_redaction_keeps_url_paths_and_scrubs_server_paths(
+    monkeypatch: pytest.MonkeyPatch, native: bool, message: str, expected: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact_internal_details(message) == expected
+
+
+_UPSTREAM_TRACEBACK: Final = """OpenAIException - Traceback (most recent call last):
+  File "/srv/model/server.py", line 88, in generate
+    output = model(**batch)
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"""
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        pytest.param(
+            _UPSTREAM_TRACEBACK,
+            "OpenAIException - torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB",
+            id="upstream_reason_kept",
+        ),
+        pytest.param(
+            "litellm.APIConnectionError: 'str' object has no attribute 'get'\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "AttributeError: 'str' object has no attribute 'get'",
+            "litellm.APIConnectionError: 'str' object has no attribute 'get'",
+            id="reason_already_in_the_message",
+        ),
+    ],
+)
+def test_client_redaction_drops_a_traceback_but_keeps_its_reason(
+    monkeypatch: pytest.MonkeyPatch, native: bool, message: str, expected: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact_internal_details(message) == expected
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 def test_an_mcp_authorization_token_is_redacted_by_its_key_name(monkeypatch: pytest.MonkeyPatch, native: bool) -> None:
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     body: Final = '{"mcp_servers": [{"name": "docs", "authorization_token": "opaque-mcp-credential"}]}'

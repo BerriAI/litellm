@@ -439,7 +439,7 @@ impl SecretRedactor {
     pub fn new(minimum_custom_key_length: usize) -> Self {
         let patterns = Patterns::new(secret_patterns(minimum_custom_key_length));
         let internal_pattern = Regex::new(concat!(
-            r#"(?i)/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+|"#,
+            r#"(?i)(?<![\w.-])/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+|"#,
             r#"[A-Za-z]:\\[^\s'"\)\]}>,]+|"#,
             r"\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|",
             r"192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b|",
@@ -561,6 +561,22 @@ mod tests {
     fn redacts_the_same_spans_as_the_python_patterns(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(
             SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH).redact(input),
+            expected
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::server_path("error at /etc/secrets/config", "error at REDACTED")]
+    #[case::quoted_server_path(r#"File "/srv/app/main.py", line 3"#, r#"File "REDACTED", line 3"#)]
+    #[case::url_path_is_kept(
+        "image https://example.com/home/cat.png returned 404",
+        "image https://example.com/home/cat.png returned 404"
+    )]
+    fn redacts_server_paths_but_keeps_url_paths(#[case] input: &str, #[case] expected: &str) {
+        assert_eq!(
+            SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH)
+                .try_redact_internal(input)
+                .unwrap(),
             expected
         );
     }

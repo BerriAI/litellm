@@ -1793,6 +1793,12 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
             "tools[0].function",
             "/chat/completions: Invalid type for 'tools[0].function': expected an object, but got a string instead.",
         ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}], "stream": True, "stream_options": "x"},
+            "stream_options",
+            "/chat/completions: Invalid type for 'stream_options': expected an object, but got a string instead.",
+        ),
     ],
 )
 def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
@@ -1844,6 +1850,8 @@ def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
         ("acompletion", {"tool_choice": None}),
         ("acompletion", {"tool_choice": {"type": "function", "function": {"name": "f"}}}),
         ("acompletion", {"tool_choice": {"type": "auto"}}),
+        ("acompletion", {"stream": True, "stream_options": {"include_usage": True}}),
+        ("acompletion", {"stream_options": None}),
     ],
 )
 def test_well_typed_or_unchecked_body_passes_the_type_check(route_type: str, data: dict[str, object]) -> None:

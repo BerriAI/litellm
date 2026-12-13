@@ -156,6 +156,49 @@ def test_o3_reasoning_effort_is_sent_in_chat_request(respx_mock: respx.MockRoute
     assert response.choices[0].message.content == "Hello"
 
 
+_OPENAI_INVALID_CONTENT_PART: Final = {
+    "error": {
+        "message": "Invalid type for 'messages[0].content[0]': expected an object, but got a string instead.",
+        "type": "invalid_request_error",
+        "param": "messages[0].content[0]",
+        "code": "invalid_type",
+    }
+}
+
+
+_BARE_STRING_PART_MESSAGES: Final = [{"role": "user", "content": ["Say hi", {"type": "text", "text": "and bye"}]}]
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_a_bare_string_content_part_reaches_openai_unchanged(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=Response(400, json=_OPENAI_INVALID_CONTENT_PART)
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model="gpt-4o-mini",
+            messages=copy.deepcopy(_BARE_STRING_PART_MESSAGES),
+            api_key="sk-openai-test",
+            max_retries=0,
+        )
+
+    assert json.loads(route.calls[0].request.content)["messages"] == _BARE_STRING_PART_MESSAGES
+
+
+@pytest.mark.asyncio
+async def test_async_transform_request_passes_a_bare_string_content_part_through() -> None:
+    request: Final = await OpenAIGPTConfig().async_transform_request(
+        model="gpt-4o-mini",
+        messages=copy.deepcopy(_BARE_STRING_PART_MESSAGES),
+        optional_params={},
+        litellm_params={"custom_llm_provider": "openai"},
+        headers={},
+    )
+
+    assert request["messages"] == _BARE_STRING_PART_MESSAGES
+
+
 class TestGetOptionalParamsIntegration:
     """Integration tests using litellm.get_optional_params()"""
 
@@ -1576,7 +1619,6 @@ async def test_streamed_completion_downloads_its_pdf_url_with_the_async_client(r
         pytest.param(
             {"type": "file", "file": {"file_id": 123}}, "has no attribute 'startswith'", id="file_id_not_a_string"
         ),
-        pytest.param("Summarize the report.", "has no attribute 'get'", id="part_that_is_not_an_object"),
     ],
 )
 async def test_async_transform_request_rejects_an_unreadable_part_like_the_sync_transform_before_a_later_pdf_url(

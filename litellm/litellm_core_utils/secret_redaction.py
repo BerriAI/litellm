@@ -174,7 +174,7 @@ def redact_tokens(value: str, replacement: str = REDACTED) -> str:
     return value if redacted is None else redacted
 
 
-_UNIX_SYSTEM_PATH: Final = r"/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'\"\)\]}>,]+"
+_UNIX_SYSTEM_PATH: Final = r"(?<![\w.-])/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'\"\)\]}>,]+"
 _WINDOWS_DRIVE_PATH: Final = r"[A-Za-z]:\\[^\s'\"\)\]}>,]+"
 _PRIVATE_OR_LOOPBACK_IPV4: Final = (
     r"\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b"
@@ -187,9 +187,22 @@ _INTERNAL_DETAIL_RE: Final = re.compile(
 _TRACEBACK_MARKER: Final = "Traceback (most recent call last):"
 
 
+def _traceback_reason(traceback_text: str) -> str | None:
+    rest_of_marker_line, _, frames = traceback_text.partition("\n")
+    if rest_of_marker_line.strip():
+        return None
+    return next((line.strip() for line in frames.split("\n") if line.strip() and not line[0].isspace()), None)
+
+
 def _without_traceback(segment: str) -> str:
-    marker_index: Final = segment.find(_TRACEBACK_MARKER)
-    return segment[:marker_index].rstrip() if marker_index != -1 else segment
+    head, marker, traceback_text = segment.partition(_TRACEBACK_MARKER)
+    if not marker:
+        return segment
+    kept: Final = head.rstrip()
+    reason: Final = _traceback_reason(traceback_text)
+    if reason is None or (reason.partition(": ")[2] or reason) in kept:
+        return kept
+    return f"{kept} {reason}".lstrip()
 
 
 def strip_embedded_traceback(value: str) -> str:
@@ -199,12 +212,16 @@ def strip_embedded_traceback(value: str) -> str:
 def _python_redact_internal_details(value: str) -> str:
     """Drop an embedded traceback and scrub filesystem paths and internal hostnames,
     on top of redact_string(). For client-facing messages only: server logs keep this detail."""
-    return _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(strip_embedded_traceback(value)))
+    marker_index: Final = value.find(_TRACEBACK_MARKER)
+    without_traceback: Final = value[:marker_index].rstrip() if marker_index != -1 else value
+    return _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(without_traceback))
 
 
 def _redact_internal_segment(segment: str) -> str:
+    without_traceback: Final = _without_traceback(segment)
     return diagnostics.run(
-        lambda native: native.redact_client_message(segment), lambda: _python_redact_internal_details(segment)
+        lambda native: native.redact_client_message(without_traceback),
+        lambda: _python_redact_internal_details(without_traceback),
     )
 
 

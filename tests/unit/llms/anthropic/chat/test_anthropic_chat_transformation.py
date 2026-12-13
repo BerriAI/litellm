@@ -12092,6 +12092,37 @@ def test_chat_transform_request_answers_400_naming_a_non_string_role_or_tool_cal
     )
 
 
+@pytest.mark.parametrize(
+    ("messages", "field_path"),
+    [
+        pytest.param(
+            [{"role": "system", "content": ["Be brief."]}, _ASK], "messages[0].content[0]", id="system_message"
+        ),
+        pytest.param([{"role": "user", "content": ["Say hi"]}], "messages[0].content[0]", id="user_message"),
+        pytest.param(
+            [
+                _ASK,
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [{"type": "text", "text": "a"}, "b"]},
+            ],
+            "messages[2].content[1]",
+            id="after_a_text_part",
+        ),
+    ],
+)
+@pytest.mark.parametrize("model", [UNFLAGGED_CLAUDE, FLAGGED_CLAUDE])
+def test_chat_transform_request_answers_400_naming_a_bare_string_content_part(
+    local_model_cost_map, messages: list[dict[str, object]], field_path: str, model: str
+):
+    with pytest.raises(AnthropicError) as raised:
+        _chat_request(AnthropicConfig(), model, copy.deepcopy(messages))
+
+    assert (raised.value.status_code, raised.value.message) == (
+        400,
+        f"Invalid type for '{field_path}': expected an object, got str",
+    )
+
+
 @pytest.mark.parametrize(("role", "type_name"), [(["user"], "list"), ({"name": "user"}, "dict"), ([], "list")])
 def test_chat_transform_request_names_a_non_string_role_on_a_cache_marked_message_under_drop_params(
     local_model_cost_map, role: object, type_name: str
@@ -12840,7 +12871,7 @@ def test_chat_transform_request_leaves_the_callers_messages_alone_when_dropping_
     [
         pytest.param(
             [{"role": "user", "content": ["hi", "there"]}],
-            "'str' object has no attribute 'get'",
+            "Invalid type for 'messages[3].content[0]': expected an object, got str",
             id="string_content_parts",
         ),
         pytest.param(
@@ -12904,7 +12935,7 @@ def test_chat_transform_request_never_blames_a_numeric_assistant_tool_call_id_fo
         )
 
     assert raised.value.status_code == 400
-    assert raised.value.message.startswith("'str' object has no attribute 'get'")
+    assert raised.value.message.startswith("Invalid type for 'messages[0].content[0]': expected an object, got str")
 
 
 @pytest.mark.parametrize("empty_role", [0, False])

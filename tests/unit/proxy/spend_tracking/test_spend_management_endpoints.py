@@ -4,6 +4,7 @@ import contextlib
 import datetime
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -22,6 +23,7 @@ from pydantic import TypeAdapter
 
 import litellm
 import litellm.proxy.proxy_server as ps
+from litellm._logging import verbose_proxy_logger
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy.auth.authorization import OwnedRows
 from litellm.proxy.auth.authorization_dependencies import get_log_team_lookup, load_permitted_log_team_ids
@@ -4779,6 +4781,29 @@ async def test_view_spend_tags_no_database(client, monkeypatch):
         assert "Database not connected" in data["error"]["message"]
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.parametrize("route", ["/global/spend/tags", "/global/spend"])
+def test_spend_route_failure_keeps_its_traceback_in_the_proxy_log_only(
+    client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, route: str
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"
+    )
+    caplog.set_level(logging.ERROR, logger=verbose_proxy_logger.name)
+
+    try:
+        response: Final = client.get(route, headers={"Authorization": "Bearer sk-test"})
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+    assert response.status_code == 500
+    assert "Traceback (most recent call last)" not in response.text
+    assert any(
+        record.getMessage().startswith(f"{route} Error") and "Traceback (most recent call last)" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio

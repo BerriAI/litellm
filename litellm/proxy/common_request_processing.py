@@ -193,6 +193,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     ProxyHeadersHTTPException,
     attribute_of,
     error_status_code,
+    no_retry_headers_for_attribute_errors,
     openai_error_param,
     openai_error_type,
     redacted_provider_specific_fields,
@@ -6018,7 +6019,7 @@ class ProxyBaseLLMRequestProcessing:
             openai_code=getattr(failure, "code", None),
             code=_code,
             provider_specific_fields=provider_specific_fields,
-            headers=safe_headers,
+            headers={**safe_headers, **no_retry_headers_for_attribute_errors(failure)},
         )
 
     _handle_llm_api_exception = handle_llm_api_exception

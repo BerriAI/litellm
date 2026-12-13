@@ -386,6 +386,12 @@ def with_notice_when_the_create_may_exist(
     )
 
 
+def no_retry_headers_for_attribute_errors(exc: BaseException) -> Mapping[str, str]:
+    if any(isinstance(link, AttributeError) for link in exception_chain(exc)):
+        return MappingProxyType({SHOULD_RETRY_HEADER: "false"})
+    return MappingProxyType({})
+
+
 def headers_with_litellm_call_id(headers: Mapping[str, str] | None, litellm_call_id: str) -> Mapping[str, str]:
     """``headers`` plus ``x-litellm-call-id``, keeping the value they already carry under that name."""
     if headers is None:
