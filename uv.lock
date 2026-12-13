@@ -4605,7 +4605,7 @@ wheels = [
 
 [[package]]
 name = "litellm"
-version = "1.108.30"
+version = "1.108.31"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
