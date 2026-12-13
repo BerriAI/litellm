@@ -6,7 +6,11 @@ from typing import Final
 import pytest
 
 from litellm.proxy._types import MCPTransport
-from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server
+from litellm.proxy.mcp_server.auth_profile_selection import (
+    MissingProfile,
+    resolve_effective_server,
+    resolve_usable_server,
+)
 from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
 
 
@@ -30,18 +34,48 @@ class TestConfigAuthProfiles:
         }
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {},
+            {
+                "auth_type": "oauth2",
+                "oauth2_flow": "client_credentials",
+                "delegate_auth_to_upstream": True,
+                "client_id": "bot",
+                "client_secret": "fixture",
+                "token_url": "https://issuer.example/token",
+            },
+        ],
+        ids=["plain", "machine-with-legacy-flag"],
+    )
     async def test_declared_profiles_are_loaded_with_their_secrets_for_selection(
-        self, config_only_mcp_manager_factory: Callable[[], MCPServerManager]
+        self, config_only_mcp_manager_factory: Callable[[], MCPServerManager], overrides: Mapping[str, object]
     ) -> None:
         manager: Final = config_only_mcp_manager_factory()
 
-        await manager.load_servers_from_config(self._config())
+        await manager.load_servers_from_config(self._config(overrides))
 
         server: Final = manager.config_mcp_servers["tickets-prod"]
         (bots,) = server.additional_auth or ()
         assert bots.id == "bots" and bots.authentication_token.get_secret_value() == self._SECRET
         selected: Final = await resolve_usable_server(server, None, lambda _caller: _grants({"tickets-prod": "BOTS"}))
         assert selected.authentication_token == self._SECRET
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("clear", [True, False], ids=["empty", "omitted"])
+    async def test_removing_the_last_profile_never_changes_a_named_grant_to_default(
+        self, config_only_mcp_manager_factory: Callable[[], MCPServerManager], clear: bool
+    ) -> None:
+        manager: Final = config_only_mcp_manager_factory()
+        await manager.load_servers_from_config(self._config())
+        plain: Final = {name: value for name, value in self._config()["tickets"].items() if name != "additional_auth"}
+        await manager.load_servers_from_config({"tickets": {**plain, "additional_auth": []} if clear else plain})
+
+        server: Final = manager.config_mcp_servers["tickets-prod"]
+        result: Final = await resolve_effective_server(server, None, lambda _caller: _grants({"tickets-prod": "bots"}))
+        assert result == MissingProfile("tickets-prod", "bots")
+        assert await resolve_usable_server(server, None, lambda _caller: _grants({})) is server
 
     @pytest.mark.asyncio
     async def test_an_empty_declaration_leaves_the_server_without_profiles(
@@ -75,6 +109,7 @@ class TestConfigAuthProfiles:
             ({"transport": MCPTransport.stdio, "command": "run"}, "stdio, BYOK or OpenAPI"),
             ({"spec_path": "/spec.json"}, "stdio, BYOK or OpenAPI"),
             ({"auth_type": "true_passthrough"}, "client-managed"),
+            ({"auth_type": "none", "oauth_passthrough": True, "extra_headers": ["authorization"]}, "client-managed"),
             ({"auth_type": "oauth_delegate"}, "client-managed"),
             ({"auth_type": "oauth2", "delegate_auth_to_upstream": True}, "client-managed"),
         ],
@@ -87,6 +122,7 @@ class TestConfigAuthProfiles:
             "stdio",
             "openapi",
             "passthrough",
+            "legacy-passthrough",
             "delegated",
             "legacy-delegated",
         ],

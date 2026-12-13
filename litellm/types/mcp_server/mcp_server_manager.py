@@ -1,6 +1,6 @@
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
@@ -115,6 +115,14 @@ class MCPOAuthMetadata(LiteLLMBaseModel):
     """True when the metadata came from guessing the resource origin as its authorization
     server rather than from an RFC 9728/8414-advertised document. Guessed endpoints are
     usable in memory but must never be persisted as configuration."""
+
+
+def forwards_client_oauth(auth_type: MCPAuthType | None, enabled: bool, headers: Sequence[str] | None) -> bool:
+    return (
+        enabled is True
+        and auth_type in (None, MCPAuth.none)
+        and any(h.lower() == "authorization" for h in headers or ())
+    )
 
 
 def resolve_configured_oauth2_flow(
@@ -588,10 +596,4 @@ class MCPServer(LiteLLMBaseModel):
         Those are static credentials, not OAuth bearer tokens, so they
         must not trigger upstream OAuth discovery or 401 propagation.
         """
-        if self.auth_type not in (None, MCPAuth.none):
-            return False
-        if not self.extra_headers:
-            return False
-        if self.oauth_passthrough is not True:
-            return False
-        return any(h.lower() == "authorization" for h in self.extra_headers)
+        return forwards_client_oauth(self.auth_type, self.oauth_passthrough, self.extra_headers)

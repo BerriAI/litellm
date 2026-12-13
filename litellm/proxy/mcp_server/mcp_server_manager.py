@@ -274,6 +274,7 @@ from litellm.types.mcp_server.mcp_server_manager import (
     MCPOAuthMetadata,
     MCPServer,
     MCPServerEventsConfig,
+    forwards_client_oauth,
     parse_pinned_tools,
     resolve_configured_oauth2_flow,
 )
@@ -739,13 +740,22 @@ def _config_profile_refusal(
             "additional_auth requires a pinned server_id, because grants name the server by id "
             "and an unpinned id changes when the server is edited."
         )
+    auth_type: Final = server_config.get("auth_type")
+    delegated: Final = (
+        auth_type == MCPAuth.oauth2
+        and server_config.get("delegate_auth_to_upstream", False)
+        and server_config.get("oauth2_flow") != "client_credentials"
+    )
     return profile_host_error(
         server_name,
         transport=server_config.get("transport"),
         is_byok=False,
         spec_path=server_config.get("spec_path"),
-        auth_type=server_config.get("auth_type"),
-        delegated=server_config.get("delegate_auth_to_upstream", False),
+        auth_type=auth_type,
+        delegated=delegated
+        or forwards_client_oauth(
+            auth_type, server_config.get("oauth_passthrough", False), server_config.get("extra_headers")
+        ),
     ) or profile_credentials_error(server_name, profiles)
 
 

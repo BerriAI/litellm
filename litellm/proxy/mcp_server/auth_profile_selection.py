@@ -140,20 +140,20 @@ def _has_credential(server_id: str, profile: MCPAuthProfile) -> bool:
     return profile_credentials_error(server_id, (profile,)) is None
 
 
-def has_auth_profiles(server: MCPServer) -> bool:
-    return server.additional_auth is not None or server.auth_profiles_unreadable
-
-
 def select_auth_profile(server: MCPServer, carriers: Sequence[ProfileGrants]) -> MCPAuthProfile | ProfileRefusal | None:
     granted: Final = next((carrier[server.server_id] for carrier in carriers if server.server_id in carrier), None)
     if granted is None or profile_id_key(granted) == RESERVED_PROFILE_ID:
         return None
+    from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # the manager imports this module
+        is_legacy_upstream_delegate,
+    )
+
     if not takes_profiles(
         transport=server.transport,
         is_byok=server.is_byok,
         spec_path=server.spec_path,
         auth_type=server.auth_type,
-        delegated=server.delegate_auth_to_upstream,
+        delegated=server.is_oauth_passthrough or is_legacy_upstream_delegate(server),
     ):
         return UnsupportedProfileHost(server.server_id, granted)
     if server.auth_profiles_unreadable:
@@ -345,9 +345,15 @@ async def resolve_effective_server(
     *,
     preflight_token: bool = True,
 ) -> MCPServer | UnusableProfile:
-    if server.uses_auth_profile or not has_auth_profiles(server):
+    if server.uses_auth_profile:
         return server
     carriers: Final = await _read_grants(caller, source)
+    return await _resolve_with_grants(server, caller, carriers, preflight_token=preflight_token)
+
+
+async def _resolve_with_grants(
+    server: MCPServer, caller: UserAPIKeyAuth | None, carriers: GrantOutcome, *, preflight_token: bool
+) -> MCPServer | UnusableProfile:
     if isinstance(carriers, UnreadableGrants):
         return carriers
     selection: Final = select_auth_profile(server, carriers)
@@ -383,6 +389,9 @@ async def resolve_usable_server(
     return resolved
 
 
+_MAX_CONCURRENT_PREFLIGHTS: Final = 16
+
+
 async def resolve_effective_servers(
     servers: Sequence[MCPServer],
     caller: UserAPIKeyAuth | None,
@@ -390,13 +399,26 @@ async def resolve_effective_servers(
     *,
     preflight_token: bool = True,
 ) -> ServerResolutions:
-    with shared_grant_memo():
-        outcomes: Final = await asyncio.gather(
-            *(resolve_effective_server(server, caller, source, preflight_token=preflight_token) for server in servers)
-        )
-    resolutions: Final = ServerResolutions(
-        tuple(Resolution(server, outcome) for server, outcome in zip(servers, outcomes, strict=True))
-    )
+    pending: Final = tuple(i for i, server in enumerate(servers) if not server.uses_auth_profile)
+    carriers: Final = await _read_grants(caller, source) if pending else ()
+    if not isinstance(carriers, UnreadableGrants) and not any(carriers):
+        return ServerResolutions(tuple(Resolution(server, server) for server in servers))
+
+    outcomes: Final = [Resolution(server, server) for server in servers]
+    indices: Final = iter(pending)
+
+    async def resolve_pending() -> None:
+        for index in indices:
+            outcomes[index] = Resolution(
+                servers[index],
+                await _resolve_with_grants(servers[index], caller, carriers, preflight_token=preflight_token),
+            )
+
+    if len(pending) == 1 or not preflight_token or isinstance(carriers, UnreadableGrants):
+        await resolve_pending()
+    else:
+        await asyncio.gather(*(resolve_pending() for _ in range(min(len(pending), _MAX_CONCURRENT_PREFLIGHTS))))
+    resolutions: Final = ServerResolutions(tuple(outcomes))
     left_out: Final = resolutions.left_out
     if left_out:
         verbose_proxy_logger.warning(

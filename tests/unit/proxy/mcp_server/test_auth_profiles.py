@@ -171,6 +171,26 @@ def test_the_first_incomplete_profile_is_the_one_named() -> None:
     )
 
 
+def test_a_blank_profile_token_url_is_missing() -> None:
+    profiles: Final = parse_auth_profiles(
+        "tickets",
+        [
+            {
+                "id": "build",
+                "auth_type": "oauth2",
+                "oauth2_flow": "client_credentials",
+                "client_id": "id",
+                "client_secret": "secret",
+                "token_url": "   ",
+            }
+        ],
+    )
+    assert isinstance(profiles, tuple)
+    assert profile_credentials_error("tickets", profiles) == InvalidAuthProfiles(
+        "Profile 'build' of MCP server 'tickets' requires token_url"
+    )
+
+
 @pytest.mark.parametrize("field", ["client_id", "client_secret", "token_url"])
 @pytest.mark.parametrize("supply_empty", [False, True], ids=["omitted", "empty"])
 def test_oauth_profile_needs_all_three_credentials_before_use(field: str, supply_empty: bool) -> None:
