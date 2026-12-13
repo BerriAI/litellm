@@ -2021,8 +2021,12 @@ def test_unmask_graceful_degradation():
     [
         ("Contract between PERSON_1 and <PERSON_2>.", "Contract between Ion Popescu and Maria Ionescu."),
         ("PERSON_1, PERSON_10, and PERSON_1.", "Ion Popescu, Ana Pop, and Ion Popescu."),
-        ("Keep MY_PERSON_1, xPERSON_1, PERSON_1x, PERSON_11, and PERSON_3.",) * 2,
+        ("Keep MY_PERSON_1, xPERSON_1, PERSON_1x, PERSON_11, and PERSON_4.",) * 2,
         ("Signed by <PERSON_1", "Signed by Ion Popescu"),
+        ("PERSON_2 and <PERSON_1", "Maria Ionescu and Ion Popescu"),
+        ("Signed by PERSON_2", "Signed by Maria Ionescu"),
+        ("A stream chunk can end at PERSON_1",) * 2,
+        ("<PERSON_3> wrote to PERSON_2.", "PERSON_2 Fan Club wrote to Maria Ionescu."),
     ],
 )
 def test_unmask_tokens_without_angle_brackets(text: str, expected: str):
@@ -2034,6 +2038,7 @@ def test_unmask_tokens_without_angle_brackets(text: str, expected: str):
         "<PERSON_1>": "Ion Popescu",
         "<PERSON_2>": "Maria Ionescu",
         "<PERSON_10>": "Ana Pop",
+        "<PERSON_3>": "PERSON_2 Fan Club",
     }
     assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, pii_tokens) == expected
 

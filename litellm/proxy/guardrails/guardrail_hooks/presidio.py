@@ -21,6 +21,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -1636,6 +1637,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         Replace PII tokens in *text* with their original values, also when the
         model echoed a token without its angle brackets (``PERSON_1``).
 
+        A bare token is only restored as a whole word, and not at the very end
+        of *text* while a longer token (``PERSON_10``) could still be arriving
+        in the next stream chunk.
+
         Includes a fallback for tokens that were truncated by ``max_tokens``:
         if the *end* of ``text`` matches the *beginning* of a token and the
         overlap is long enough, the truncated suffix is replaced with the
@@ -1643,26 +1648,51 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         ``min(20, len(token) // 2)`` to reduce the risk of false positives
         when multiple tokens share a common prefix.
         """
-        for token, original_text in pii_tokens.items():
-            unmasked = text.replace(token, original_text)
-            if token.startswith("<") and token.endswith(">"):
-                unmasked = re.sub(
-                    rf"(?<![\w<]){re.escape(token[1:-1])}(?![\w>])",
-                    lambda _, original_text=original_text: original_text,
-                    unmasked,
-                )
-            if unmasked != text:
-                text = unmasked
-            else:
-                # FALLBACK: Handle truncated tokens (token cut off by max_tokens)
-                # Only check at the very end of the text.
-                min_overlap = min(20, len(token) // 2)
-                for i in range(max(0, len(text) - len(token)), len(text)):
-                    sub = text[i:]
-                    if token.startswith(sub) and len(sub) >= min_overlap:
-                        text = text[:i] + original_text
-                        break
-        return text
+        if not pii_tokens:
+            return text
+
+        def truncated_start(token: str) -> int | None:
+            return next(
+                (
+                    start
+                    for start in range(max(0, len(text) - len(token) + 1), len(text))
+                    if token.startswith(text[start:]) and len(text) - start >= min(20, len(token) // 2)
+                ),
+                None,
+            )
+
+        truncated: Final = next(
+            (
+                (start, original_text)
+                for token, original_text in pii_tokens.items()
+                if (start := truncated_start(token)) is not None
+            ),
+            None,
+        )
+        head: Final = text if truncated is None else text[: truncated[0]]
+        tail: Final = "" if truncated is None else truncated[1]
+        bare_tokens: Final = {
+            token[1:-1]: original_text
+            for token, original_text in pii_tokens.items()
+            if token.startswith("<") and token.endswith(">")
+        }
+
+        def alternation(tokens: Iterable[str]) -> str:
+            return "|".join(re.escape(token) for token in sorted(tokens, key=len, reverse=True))
+
+        def restored(match: re.Match[str]) -> str:
+            found: Final = match.group()
+            if found in pii_tokens:
+                return pii_tokens[found]
+            may_continue: Final = (
+                truncated is None
+                and match.end() == len(head)
+                and any(other != found and other.startswith(found) for other in bare_tokens)
+            )
+            return found if may_continue else bare_tokens[found]
+
+        bare_pattern: Final = rf"|(?<![\w<])(?:{alternation(bare_tokens)})(?![\w>])" if bare_tokens else ""
+        return re.sub(alternation(pii_tokens) + bare_pattern, restored, head) + tail
 
     @staticmethod
     def _is_anthropic_message_response(
