@@ -30,6 +30,7 @@ _BOOL: Final = TypeAdapter(bool)
 _ANY: Final = TypeAdapter(object)
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _PARTS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+_DROPPABLE_PART_METADATA: Final = frozenset(("cache_control", "detail"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,8 +239,12 @@ def _adds_to(accepted: object, posted: JsonValue) -> bool:
     return accepted is not None and posted is not None and not json_contained_in(_as_json(accepted), posted)
 
 
-def _only_drops_keys_of(returned: object, sent: object) -> bool:
-    return json_contained_in(_as_json(returned), _as_json(sent))
+def _only_drops_metadata_of(returned: object, sent: object) -> bool:
+    returned_json: Final = _as_json(returned)
+    sent_json: Final = _as_json(sent)
+    return json_contained_in(returned_json, sent_json) and json_contained_in(
+        sent_json, returned_json, ignoring=_DROPPABLE_PART_METADATA
+    )
 
 
 def raise_if_intervention_was_refused(
@@ -276,7 +281,7 @@ def _omitted_image_count(content: object) -> int:
 
 
 def _restored_part(returned: object, caller: object, sent: object) -> object:
-    if _only_drops_keys_of(returned, sent):
+    if _only_drops_metadata_of(returned, sent):
         return caller
     return (
         GENERIC_GUARDRAIL_UNAPPLIABLE_REWRITE if _holds_placeholder(sent) or _holds_placeholder(returned) else returned

@@ -471,6 +471,32 @@ async def test_a_placeholder_copied_to_a_row_without_media_blocks_the_request(me
         )
 
 
+def _with_media_part(part: dict) -> Callable[[int, dict], dict]:
+    return lambda i, row: {**row, "content": [_TEXT_PART, part, *row["content"][2:]]} if i == 0 else row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("media_message", "emptied_part"),
+    [
+        (_image_message, {"type": "image_url", "image_url": {}}),
+        (_image_message, {"type": "image_url", "image_url": {"detail": "low"}}),
+        (_file_message, {"type": "file", "file": {"filename": "a.pdf"}}),
+    ],
+    ids=["image_emptied", "image_left_with_only_detail", "file_left_with_only_filename"],
+)
+async def test_a_rewrite_that_strips_the_payload_of_a_withheld_media_part_blocks_the_request(
+    media_message, emptied_part
+):
+    endpoint: Final = _GuardrailEndpoint(_rewrite_rows(_with_media_part(emptied_part)))
+
+    with pytest.raises(UnappliableRequestRewrite):
+        await _apply(
+            _guardrail(endpoint, send_images=False),
+            {"texts": _texts(), "structured_messages": [media_message(), _text_message()]},
+        )
+
+
 def _row_with_a_part_the_request_model_cannot_validate() -> dict:
     return {
         "role": "user",
@@ -1127,21 +1153,28 @@ async def test_rows_echoed_without_a_key_do_not_stand_in_for_a_refused_text_mask
         await AnthropicMessagesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
 
 
+def _without_cache_control_or_detail(part: dict) -> dict:
+    trimmed: Final = {key: value for key, value in part.items() if key != "cache_control"}
+    image_url: Final = trimmed.get("image_url")
+    if not isinstance(image_url, dict):
+        return trimmed
+    return {**trimmed, "image_url": {key: value for key, value in image_url.items() if key != "detail"}}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("forward_messages_as_sent", [False, True], ids=["validated_rows", "rows_as_sent"])
 async def test_a_masking_rewrite_that_drops_a_key_from_a_withheld_image_part_keeps_the_callers_part(
     forward_messages_as_sent: bool,
 ):
-    image_part: Final = {"type": "image_url", "image_url": {"url": IMAGE_URL}, "cache_control": {"type": "ephemeral"}}
+    image_part: Final = {
+        "type": "image_url",
+        "image_url": {"url": IMAGE_URL, "detail": "low"},
+        "cache_control": {"type": "ephemeral"},
+    }
 
     def respond(payload: dict) -> dict:
         rows: Final = [
-            {
-                **row,
-                "content": [
-                    _masked_part({k: v for k, v in part.items() if k != "cache_control"}) for part in row["content"]
-                ],
-            }
+            {**row, "content": [_masked_part(_without_cache_control_or_detail(part)) for part in row["content"]]}
             for row in payload["structured_messages"]
         ]
         return {"action": "GUARDRAIL_INTERVENED", "structured_messages": rows}
@@ -1155,3 +1188,54 @@ async def test_a_masking_rewrite_that_drops_a_key_from_a_withheld_image_part_kee
     )
 
     assert messages == [{"role": "user", "content": [{"type": "text", "text": "my ssn is [SSN]"}, image_part]}]
+
+
+def _document_part() -> dict:
+    return {
+        "type": "document",
+        "source": {"type": "text", "media_type": "text/plain", "data": f"note {SSN}"},
+        "title": f"note {SSN}",
+        "context": f"note {SSN}",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content_part", "stripped_part"),
+    [
+        ({"type": "refusal", "refusal": f"my ssn is {SSN}"}, {"type": "refusal"}),
+        (_document_part(), {"type": "document"}),
+        (_document_part(), {"type": "document", "source": {"type": "text", "media_type": "text/plain"}}),
+    ],
+    ids=["refusal_deleted", "document_emptied", "document_source_data_deleted"],
+)
+async def test_a_rewrite_that_deletes_the_content_of_a_part_next_to_a_withheld_image_is_not_undone(
+    content_part: dict, stripped_part: dict
+):
+    def respond(payload: dict) -> dict:
+        rows: Final = [
+            {
+                **row,
+                "content": [stripped_part if part["type"] == content_part["type"] else part for part in row["content"]],
+            }
+            for row in payload["structured_messages"]
+        ]
+        return {"action": "GUARDRAIL_INTERVENED", "structured_messages": rows}
+
+    guardrail: Final = _guardrail(_GuardrailEndpoint(respond), send_images=False, forward_messages_as_sent=True)
+
+    messages: Final = await _chat_messages_reaching_the_llm(
+        guardrail,
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "summarize"},
+                    copy.deepcopy(content_part),
+                    {"type": "image_url", "image_url": {"url": IMAGE_URL}},
+                ],
+            }
+        ],
+    )
+
+    assert SSN not in json.dumps(messages)

@@ -380,14 +380,23 @@ def iter_message_text(data: Mapping[str, object]) -> Iterator[str]:
         yield from _iter_text_parts_in_content(message.get("content"))
 
 
-def json_contained_in(part: JsonValue, whole: JsonValue) -> bool:
+def _paired_values(
+    part: Mapping[str, JsonValue], whole: Mapping[str, JsonValue], ignoring: frozenset[str]
+) -> tuple[tuple[JsonValue, JsonValue], ...] | None:
+    compared: Final = tuple((key, value) for key, value in part.items() if key not in ignoring)
+    if any(value is not None and key not in whole for key, value in compared):
+        return None
+    return tuple((value, whole.get(key)) for key, value in compared)
+
+
+def json_contained_in(part: JsonValue, whole: JsonValue, ignoring: frozenset[str] = frozenset()) -> bool:
     pending: Final[list[tuple[JsonValue, JsonValue]]] = [(part, whole)]  # mutable-ok: worklist, recursion is banned
     while pending:
         match pending.pop():
             case dict() as part_dict, dict() as whole_dict:
-                if any(value is not None and key not in whole_dict for key, value in part_dict.items()):
+                if (pairs := _paired_values(part_dict, whole_dict, ignoring)) is None:
                     return False
-                pending.extend((value, whole_dict.get(key)) for key, value in part_dict.items())
+                pending.extend(pairs)
             case list() as part_list, list() as whole_list:
                 if len(part_list) != len(whole_list):
                     return False
