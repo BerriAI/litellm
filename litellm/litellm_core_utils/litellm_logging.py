@@ -1051,6 +1051,14 @@ async def _deliver_attempt_ended(
 class _LogHookRun:
     details: dict[str, object]  # mutable-ok: legacy logging hooks take and return the live call details
     result: object
+    guardrail_turns: tuple[CustomGuardrail, ...] = ()
+
+    def took_turn(self, guardrail: CustomGuardrail) -> bool:
+        return any(guardrail is ran for ran in self.guardrail_turns)
+
+    def take_turn(self, guardrail: CustomGuardrail) -> CustomGuardrail:
+        self.guardrail_turns = (*self.guardrail_turns, guardrail)
+        return guardrail
 
 
 @dataclass(slots=True, eq=False)
@@ -5129,29 +5137,36 @@ class Logging(LiteLLMLoggingBaseClass):
                 e,
             )
 
-    def _runs_logging_only_copy(self, callback: CustomGuardrail, details: Mapping[str, object]) -> bool:
+    def _logging_only_copy(
+        self, callback: CustomGuardrail, prepared: _LogHookRun, details: Mapping[str, object]
+    ) -> CustomGuardrail | None:
         from litellm.types.guardrails import GuardrailEventHooks
 
         def logs(member: CustomGuardrail) -> bool:
-            return member.should_run_guardrail(data=details, event_type=GuardrailEventHooks.logging_only) is True
-
-        return logs(callback) and any(
-            member is callback
-            for member in proxy_load_balanced_callbacks(
-                (callback,), logs, self._logging_only_guardrail_picks, eligible_only=True
+            return (
+                not prepared.took_turn(member)
+                and member.should_run_guardrail(data=details, event_type=GuardrailEventHooks.logging_only) is True
             )
+
+        balanced: Final = proxy_load_balanced_callbacks(
+            (callback,), logs, self._logging_only_guardrail_picks, eligible_only=True
         )
+        chosen: Final = next(
+            (member for member in balanced if isinstance(member, CustomGuardrail) and logs(member)), None
+        )
+        return None if chosen is None else prepared.take_turn(chosen)
 
     def _sync_logging_hook(
         self, prepared: _LogHookRun, for_async_request: bool, callback: object, _kwargs: object
     ) -> Patch | None:
         before: Final = prepared.details
         if isinstance(callback, CustomGuardrail):
-            if not self._runs_logging_only_copy(callback, before):
+            chosen: Final = self._logging_only_copy(callback, prepared, before)
+            if chosen is None:
                 return None
 
-            with self._logging_guardrail_run(callback, before, prepared.result, "logging_hook") as run:
-                run.details, run.result = callback.logging_hook(
+            with self._logging_guardrail_run(chosen, before, prepared.result, "logging_hook") as run:
+                run.details, run.result = chosen.logging_hook(
                     kwargs=before, result=prepared.result, call_type=self.call_type
                 )
             prepared.details, prepared.result = run.details, run.result
@@ -5809,11 +5824,12 @@ class Logging(LiteLLMLoggingBaseClass):
         before: Final = self.model_call_details
         try:
             if isinstance(callback, CustomGuardrail):
-                if not self._runs_logging_only_copy(callback, self.model_call_details):
+                chosen: Final = self._logging_only_copy(callback, prepared, self.model_call_details)
+                if chosen is None:
                     return None
 
-                with self._logging_guardrail_run(callback, before, prepared.result, "async_logging_hook") as run:
-                    run.details, run.result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook accepts legacy kwargs
+                with self._logging_guardrail_run(chosen, before, prepared.result, "async_logging_hook") as run:
+                    run.details, run.result = await chosen.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook accepts legacy kwargs
                         kwargs=before, result=prepared.result, call_type=self.call_type
                     )
                 self.model_call_details, prepared.result = run.details, run.result

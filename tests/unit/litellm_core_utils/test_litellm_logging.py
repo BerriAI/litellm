@@ -4841,8 +4841,11 @@ def test_success_handler_skips_guardrail_logging_hook_when_disabled(logging_obj)
     assert logging_obj.shadow_eval_request_snapshot is snapshot
 
 
-def test_a_balanced_pool_of_logging_only_guardrails_runs_one_copy_per_logged_request(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listed_count", (2, 1))
+@pytest.mark.parametrize("handler", ("sync", "async"))
+async def test_a_balanced_pool_of_logging_only_guardrails_runs_one_copy_per_logged_request(
+    handler: str, listed_count: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.types.guardrails import GuardrailEventHooks
@@ -4850,12 +4853,23 @@ def test_a_balanced_pool_of_logging_only_guardrails_runs_one_copy_per_logged_req
     class CountingGuardrail(CustomGuardrail):
         def __init__(self) -> None:
             super().__init__(guardrail_name="mask-pool", event_hook=GuardrailEventHooks.logging_only, default_on=True)
-            self.calls = 0
+            self.sync_calls = 0
+            self.async_calls = 0
+
+        @property
+        def calls(self) -> int:
+            return self.async_calls if handler == "async" else self.sync_calls
 
         def logging_hook(
             self, kwargs: dict[str, object], result: object, call_type: str
         ) -> tuple[dict[str, object], object]:
-            self.calls += 1
+            self.sync_calls += 1
+            return kwargs, result
+
+        async def async_logging_hook(
+            self, kwargs: dict[str, object], result: object, call_type: str
+        ) -> tuple[dict[str, object], object]:
+            self.async_calls += 1
             return kwargs, result
 
     copies: Final = (CountingGuardrail(), CountingGuardrail())
@@ -4880,13 +4894,16 @@ def test_a_balanced_pool_of_logging_only_guardrails_runs_one_copy_per_logged_req
             litellm_call_id=f"pool-{index}",
             function_id="pool",
         )
-        with patch.object(request_logging, "get_combined_callback_list", return_value=list(copies)):
-            request_logging.success_handler(
-                result=ModelResponse(choices=[{"message": {"role": "assistant", "content": "hello"}}]),
-                start_time=datetime.datetime.now(),
-                end_time=datetime.datetime.now(),
-                cache_hit=False,
-            )
+        logged: Final = ModelResponse(choices=[{"message": {"role": "assistant", "content": "hello"}}])
+        with patch.object(request_logging, "get_combined_callback_list", return_value=list(copies[:listed_count])):
+            if handler == "async":
+                await request_logging.async_success_handler(
+                    result=logged, start_time=datetime.datetime.now(), end_time=datetime.datetime.now(), cache_hit=False
+                )
+            else:
+                request_logging.success_handler(
+                    result=logged, start_time=datetime.datetime.now(), end_time=datetime.datetime.now(), cache_hit=False
+                )
         assert sorted(member.calls - calls for member, calls in zip(copies, before)) == [0, 1]
     assert all(member.calls > 0 for member in copies)
 
