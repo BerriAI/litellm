@@ -2827,6 +2827,34 @@ async def test_a_guardrail_vendors_rejection_is_labelled_the_way_chat_labels_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "runs"),
+    [
+        (UserAPIKeyAuth(team_id="team-a"), True),
+        (UserAPIKeyAuth(team_id="team-b"), False),
+        (UserAPIKeyAuth(), False),
+        (MOCK_ADMIN_USER, True),
+    ],
+    ids=["own-team", "other-team", "no-team", "proxy-admin"],
+)
+async def test_apply_guardrail_runs_a_team_guardrail_only_for_its_team_or_an_admin(mocker, caller, runs):
+    from litellm.proxy._types import ProxyException
+
+    mock_guardrail = _patch_apply_guardrail_env(mocker, {"texts": ["ok"]})
+    mock_guardrail.team_id = "team-a"
+    mock_guardrail.team_scope_allows = types.MethodType(CustomGuardrail.team_scope_allows, mock_guardrail)
+    request: Final = ApplyGuardrailRequest(guardrail_name="test-guardrail", text="hello")
+
+    try:
+        await apply_guardrail(fastapi_request=mocker.Mock(), request=request, user_api_key_dict=caller)
+        status = 200
+    except ProxyException as e:
+        status = int(e.code)
+
+    assert (status, mock_guardrail.apply_guardrail.await_count) == ((200, 1) if runs else (404, 0))
+
+
+@pytest.mark.asyncio
 async def test_apply_guardrail_forwards_metadata_to_guardrail(mocker):
     """Client-supplied metadata must reach apply_guardrail via request_data so
     parameterized custom guardrails can read per-request configuration."""
@@ -4640,6 +4668,164 @@ async def test_apply_guardrail_keeps_the_image_out_of_the_spend_log_when_message
 
     assert call.response.status_code == 400
     assert _PNG_BASE64[:64] not in stored_request
+
+
+def _request_data(team_id: str | None, *, requested: bool) -> dict[str, object]:
+    return {
+        "metadata": {} if team_id is None else {"user_api_key_team_id": team_id},
+        **({"guardrails": ["g-1"]} if requested else {}),
+    }
+
+
+def _scoped_guardrail(team_id: str | None, *, default_on: bool) -> Guardrail:
+    params: Final = {"guardrail": "generic_guardrail_api", "mode": "pre_call", "api_base": _ENV_BASE}
+    row: Final = {
+        "guardrail_id": "g-1",
+        "guardrail_name": "g-1",
+        "litellm_params": {**params, "default_on": default_on},
+        "guardrail_info": {},
+    }
+    return cast(Guardrail, row | ({} if team_id is None else {"team_id": team_id}))
+
+
+@pytest.mark.parametrize(
+    ("source", "owner", "default_on", "request_team", "settings", "runs"),
+    [
+        ("db", "team-a", True, "team-a", {}, True),
+        ("db", "team-a", True, "team-b", {}, False),
+        ("db", "team-a", True, None, {}, False),
+        ("db", "team-a", False, "team-a", {}, True),
+        ("db", "team-a", False, "team-b", {}, False),
+        ("db", "team-a", False, None, {}, False),
+        ("db", None, True, "team-b", {}, True),
+        ("db", None, False, "team-b", {}, True),
+        ("db", "", True, "team-b", {}, True),
+        ("config", None, True, "team-b", {}, True),
+        ("config", "team-a", True, "team-b", {}, True),
+        ("db", "team-a", True, "team-b", {"team_guardrails_apply_to_all_teams": True}, True),
+        ("db", "team-a", False, "team-b", {"team_guardrails_apply_to_all_teams": True}, True),
+        ("db", "team-a", True, None, {"team_guardrails_apply_to_all_teams": True}, True),
+        ("db", "team-a", True, "team-b", {"team_guardrails_apply_to_all_teams": "true"}, False),
+    ],
+    ids=[
+        "default-on-own-team",
+        "default-on-other-team",
+        "default-on-key-without-team",
+        "requested-own-team",
+        "requested-other-team",
+        "requested-key-without-team",
+        "admin-default-on",
+        "admin-requested",
+        "empty-team-id-default-on",
+        "config-default-on",
+        "config-with-team-id-key",
+        "setting-true-default-on",
+        "setting-true-requested",
+        "setting-true-key-without-team",
+        "setting-string",
+    ],
+)
+def test_team_guardrail_runs_only_for_the_submitting_team_unless_the_setting_is_true(
+    mocker: MockerFixture,
+    source: str,
+    owner: str | None,
+    default_on: bool,
+    request_team: str | None,
+    settings: dict[str, object],
+    runs: bool,
+) -> None:
+    mocker.patch("litellm.proxy.proxy_server.general_settings", settings)
+    handler: Final = InMemoryGuardrailHandler()
+
+    handler.initialize_guardrail(guardrail=_scoped_guardrail(owner, default_on=default_on), source=source)
+
+    callback: Final = handler.guardrail_id_to_custom_guardrail["g-1"]
+    data: Final = _request_data(request_team, requested=not default_on)
+    assert callback.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call) is runs
+
+
+@pytest.mark.parametrize(
+    ("data_for", "event"),
+    [
+        (lambda team: {"metadata": {"user_api_key_team_id": team}}, GuardrailEventHooks.pre_call),
+        (
+            lambda team: {"metadata": {"user_api_key_team_id": team}, "litellm_metadata": {}},
+            GuardrailEventHooks.pre_call,
+        ),
+        (lambda team: {"litellm_metadata": {"user_api_key_team_id": team}}, GuardrailEventHooks.pre_call),
+        (
+            lambda team: {"litellm_params": {"metadata": {"user_api_key_team_id": team}}},
+            GuardrailEventHooks.logging_only,
+        ),
+        (
+            lambda team: {"litellm_params": {"litellm_metadata": {"user_api_key_team_id": team}}},
+            GuardrailEventHooks.logging_only,
+        ),
+    ],
+    ids=[
+        "metadata",
+        "metadata-with-empty-litellm-metadata",
+        "litellm-metadata",
+        "params-metadata",
+        "params-litellm-metadata",
+    ],
+)
+def test_team_guardrail_finds_the_key_team_wherever_the_call_site_stamped_it(
+    mocker: MockerFixture,
+    data_for: Callable[[str], dict[str, object]],
+    event: GuardrailEventHooks,
+) -> None:
+    mocker.patch("litellm.proxy.proxy_server.general_settings", {})
+    handler: Final = InMemoryGuardrailHandler()
+    row: Final = _scoped_guardrail("team-a", default_on=True)
+    cast(dict[str, dict[str, object]], row)["litellm_params"]["mode"] = [event.value]
+    handler.initialize_guardrail(guardrail=row, source="db")
+
+    callback: Final = handler.guardrail_id_to_custom_guardrail["g-1"]
+
+    assert callback.should_run_guardrail(data=data_for("team-a"), event_type=event) is True
+    assert callback.should_run_guardrail(data=data_for("team-b"), event_type=event) is False
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "other_team_runs"),
+    [(True, False, False), (False, True, True)],
+    ids=["setting-turned-off", "setting-turned-on"],
+)
+def test_sync_rescopes_a_loaded_team_guardrail_when_the_setting_changes(
+    mocker: MockerFixture, before: bool, after: bool, other_team_runs: bool
+) -> None:
+    handler: Final = InMemoryGuardrailHandler()
+    row: Final = _scoped_guardrail("team-a", default_on=True)
+    mocker.patch("litellm.proxy.proxy_server.general_settings", {"team_guardrails_apply_to_all_teams": before})
+    handler.initialize_guardrail(guardrail=row, source="db")
+    callback: Final = handler.guardrail_id_to_custom_guardrail["g-1"]
+    event: Final = GuardrailEventHooks.pre_call
+
+    mocker.patch("litellm.proxy.proxy_server.general_settings", {"team_guardrails_apply_to_all_teams": after})
+    handler.sync_guardrail_from_db(guardrail=guardrail_from_db_row(row.items()))
+
+    assert callback.should_run_guardrail(data=_request_data("team-b", requested=False), event_type=event) is (
+        other_team_runs
+    )
+    assert callback.should_run_guardrail(data=_request_data("team-a", requested=False), event_type=event) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flow", [_approve, _sync, _restore], ids=["approve", "sync-from-db-row", "failed-update-restore"]
+)
+async def test_a_team_guardrail_keeps_its_team_through_every_load_path(mocker: MockerFixture, flow: _Flow) -> None:
+    mocker.patch("litellm.proxy.proxy_server.general_settings", {})
+    handler: Final = InMemoryGuardrailHandler()
+    mocker.patch("litellm.proxy.guardrails.guardrail_registry.IN_MEMORY_GUARDRAIL_HANDLER", handler)
+
+    await flow(mocker, handler)
+
+    callback: Final = handler.guardrail_id_to_custom_guardrail["g-1"]
+    event: Final = GuardrailEventHooks.pre_call
+    assert callback.should_run_guardrail(data=_request_data("team-a", requested=True), event_type=event) is True
+    assert callback.should_run_guardrail(data=_request_data("team-b", requested=True), event_type=event) is False
 
 
 @pytest.mark.parametrize(
