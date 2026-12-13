@@ -1825,14 +1825,17 @@ class _UnstartedRelayCleanup:
     """Abandons the in-flight upstream call when the client left before the relay ever ran.
 
     aclose() on a never-started generator skips its body, so the relay cannot do this itself.
+    Setting relay_started here makes a second aclose() a no-op, so the disconnect is audited once.
     """
 
     relay_started: asyncio.Event
     abandon_producer: Callable[[], Awaitable[None]]
 
     async def aclose(self) -> None:
-        if not self.relay_started.is_set():
-            await self.abandon_producer()
+        if self.relay_started.is_set():
+            return
+        self.relay_started.set()
+        await self.abandon_producer()
 
 
 class _ClientDisconnectedBeforeFirstChunk(Exception):

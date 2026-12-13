@@ -86,6 +86,7 @@ from litellm.proxy.common_request_processing import (
     _parse_event_data_for_error,
     _sse_error_frames,
     _UpstreamClosingStreamingResponse,
+    aclose_streaming_response,
     attach_guardrail_information,
     await_llm_call_cancelling_on_disconnect,
     create_response,
@@ -15846,6 +15847,34 @@ async def test_ttft_keepalive_cancels_the_in_flight_call_when_the_client_disconn
         never_answers(), ping_interval_seconds=0.05, on_late_failure=record
     )
     await asyncio.wait_for(response({"type": "http"}, receive, send), timeout=5)
+
+    assert upstream_cancelled.is_set()
+    assert [getattr(exc, "status_code", None) for exc in audited] == [LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED]
+
+
+@pytest.mark.asyncio
+async def test_ttft_keepalive_audits_an_unstarted_relay_once_when_closed_twice() -> None:
+    """aclose_streaming_response may run from both the relay's teardown and the outer one,
+    so closing a never-started keepalive response twice must abandon and audit it once."""
+    upstream_cancelled: Final = asyncio.Event()
+    audited: Final[list[Exception]] = []
+
+    async def never_answers() -> Never:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            upstream_cancelled.set()
+            raise
+        raise AssertionError("an upstream that never answers returned")
+
+    async def record(exc: Exception) -> None:
+        audited.append(exc)
+
+    response: Final = await open_sse_before_first_byte(
+        never_answers(), ping_interval_seconds=0.05, on_late_failure=record
+    )
+    await aclose_streaming_response(response)
+    await aclose_streaming_response(response)
 
     assert upstream_cancelled.is_set()
     assert [getattr(exc, "status_code", None) for exc in audited] == [LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED]
