@@ -4079,6 +4079,15 @@ def test_image_estimate_walks_jpeg_metadata_without_decoding_it() -> None:
     assert sum(len(call.args[0]) for call in decode.call_args_list) < 4_096
 
 
+@pytest.mark.parametrize("model", ["voyage/voyage-multimodal-3.5", "gpt-6-astra", "claude-haiku-5-5"])
+@pytest.mark.parametrize("length", [3, 21], ids=["after_start_marker", "after_second_marker"])
+def test_image_estimate_treats_a_jpeg_cut_off_at_a_marker_as_unreadable(model: str, length: int) -> None:
+    output: Final = io.BytesIO()
+    Image.new("RGB", (1024, 768)).save(output, format="JPEG")
+    truncated: Final = "data:image/jpeg;base64," + base64.b64encode(output.getvalue()[:length]).decode()
+    assert estimate_image_tokens(model, truncated) == estimate_image_tokens(model, "data:image/png;base64,AAAA")
+
+
 def test_image_estimate_holds_the_maximum_for_a_jpeg_with_endless_metadata_segments() -> None:
     data: Final = _jpeg_data_url_behind_metadata(1024, 768, segments=5_000, segment_bytes=4)
     assert estimate_image_tokens("voyage/voyage-multimodal-3.5", data) == 3572

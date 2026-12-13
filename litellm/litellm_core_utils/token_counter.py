@@ -458,7 +458,7 @@ def _jpeg_dimensions(
     data: str, start: int, offset: int = 2, segments_left: int = _JPEG_SEGMENT_LIMIT
 ) -> tuple[int, int] | None:
     segment: Final = _base64_span(data, start, offset, 9)
-    if segments_left == 0 or segment[:1] != b"\xff":
+    if segments_left == 0 or len(segment) < 9 or segment[:1] != b"\xff":
         return None
     if segment[1:2] == b"\xff":
         return _jpeg_dimensions(data, start, offset + 1, segments_left - 1)
