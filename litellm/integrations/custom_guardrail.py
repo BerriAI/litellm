@@ -468,6 +468,7 @@ class CustomGuardrail(CustomLogger):
     scan_tool_descriptions_as_text: bool | None = None
     scan_tool_calls_as_text: bool | None = None
     team_id: str | None = None
+    team_submitted: bool = False
 
     stream_scope_default: GuardrailStreamScope = DEFAULT_GUARDRAIL_STREAM_SCOPE
     stream_scope_by_hook: tuple[tuple[str, GuardrailStreamScope], ...] = ()
