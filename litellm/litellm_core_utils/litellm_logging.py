@@ -116,7 +116,6 @@ from litellm.exceptions import (
     validate_rate_limit_category,
     validate_rate_limit_type,
 )
-from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2 import derivations as v2_derive
 from litellm.integrations.custom_logger_v2.call import CallFacts, CallIds, CallKind, CallTarget, CallTiming
@@ -196,7 +195,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     is_unbilled_non_inference_call,
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
-from litellm.litellm_core_utils.loaded_types import is_custom_guardrail
+from litellm.litellm_core_utils.loaded_types import is_custom_guardrail, loaded_class
 from litellm.litellm_core_utils.logging_utils import (
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
@@ -319,6 +318,7 @@ from .specialty_caches.service_trace_id_cache import in_memory_trace_id_cache
 
 if TYPE_CHECKING:
     import litellm.litellm_core_utils.litellm_logging as _lazy
+    from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.types.containers.main import ContainerObject as ContainerObject
     from litellm.types.interactions import InteractionsAPIResponse as InteractionsAPIResponse
     from litellm.types.interactions import InteractionsAPIStreamingResponse as InteractionsAPIStreamingResponse
@@ -2902,7 +2902,7 @@ class Logging(LiteLLMLoggingBaseClass):
     @contextmanager
     def _logging_guardrail_run(
         self,
-        callback: CustomGuardrail,
+        callback: "CustomGuardrail",
         details: dict[str, object],  # mutable-ok: legacy logging hooks take and return the live call details
         result: object,
         hook_name: str,
@@ -2915,7 +2915,11 @@ class Logging(LiteLLMLoggingBaseClass):
             slo_before: Final = len(_standard_logging_guardrail_entries(details))
             snapshot: Final = (
                 self._guardrail_logging_content_snapshot(details, result)
-                if subclass_overrides_hook(type(callback), hook_name, CustomGuardrail)
+                if subclass_overrides_hook(
+                    type(callback),
+                    hook_name,
+                    loaded_class("litellm.integrations.custom_guardrail", "CustomGuardrail") or CustomLogger,
+                )
                 else None
             )
 
@@ -2959,7 +2963,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
     @staticmethod
     def _emit_guardrail_action_metrics(
-        callback: CustomGuardrail,
+        callback: "CustomGuardrail",
         hook_type: str,
         request_data: object,
         recorded_before: int,
@@ -3002,7 +3006,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return len(Logging._recorded_guardrail_entries(request_data))
 
     def _post_mcp_guardrail_ran(
-        self, callback: CustomGuardrail, request_data: Mapping[str, object], recorded_before: int
+        self, callback: "CustomGuardrail", request_data: Mapping[str, object], recorded_before: int
     ) -> bool:
         from litellm.types.guardrails import GuardrailEventHooks
 
@@ -3022,7 +3026,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         guardrail: Final = (
             callback
-            if isinstance(callback, CustomGuardrail)
+            if is_custom_guardrail(callback)
             and _guardrail_action_metrics_enabled()
             and subclass_overrides_hook(type(callback), "async_post_mcp_tool_call_hook")
             else None

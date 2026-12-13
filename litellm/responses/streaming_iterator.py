@@ -88,7 +88,6 @@ from litellm.litellm_core_utils.socket_logging import (
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
-from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.integrations.custom_logger import converted_stream_requested
@@ -3018,7 +3017,7 @@ def _ws_event_error(event: Mapping[str, object]) -> object:
 
 
 def _replayable_input_items(items: Sequence[object], model: str, custom_llm_provider: str | None) -> object:
-    sendable_items: Final = [item for item in items if not is_gemini_web_search_call(item)]
+    sendable_items: Final = [item for item in items if not _providers.is_gemini_web_search_call(item)]
     return replayable_responses_input(
         responses_input_without_foreign_thought_signatures(
             ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(sendable_items)),
