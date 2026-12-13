@@ -74,7 +74,7 @@ from litellm.proxy._types import (
     TeamCallbackMetadata,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.auth_utils import get_request_route, reject_unopted_credential_document
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.callback_utils import (
     decrypt_callback_vars,
@@ -2192,6 +2192,15 @@ def refresh_proxy_server_request_body_snapshot(
         )
 
 
+def _reject_unopted_credential_document(api_key: str, general_settings: Mapping[str, object] | None) -> None:
+    try:
+        reject_unopted_credential_document(api_key, general_settings or {})
+    except ValueError as e:
+        raise ProxyException(
+            message=f"Authentication Error, {e}", type=ProxyErrorTypes.auth_error, param="None", code=401
+        )
+
+
 async def add_litellm_data_to_request(
     data: dict,
     request: Request,
@@ -2286,6 +2295,7 @@ async def add_litellm_data_to_request(
     verbose_proxy_logger.debug("Raw Headers: %s", _raw_headers)
 
     if forward_llm_auth and "x-api-key" in _headers:
+        _reject_unopted_credential_document(_headers["x-api-key"], general_settings)
         data["api_key"] = _headers["x-api-key"]
         verbose_proxy_logger.debug(
             "Setting client-provided x-api-key as api_key parameter (will override deployment key)"
