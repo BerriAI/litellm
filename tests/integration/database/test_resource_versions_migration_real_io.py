@@ -14,6 +14,7 @@ import pytest
 from litellm_proxy_extras import utils
 from psycopg.rows import DictRow, dict_row
 
+from litellm.proxy.db.db_url_settings import add_missing_query_params
 from litellm.proxy.db.prisma_client import PrismaManager
 from tests.integration._support.database import read_rows, scratch_database, write_rows
 
@@ -142,7 +143,7 @@ def test_first_start_creates_version_storage_in_a_missing_schema(
     monkeypatch: pytest.MonkeyPatch, migrate: bool, v2: bool
 ) -> None:
     with scratch_database("history_tenant") as database_url:
-        _use_database(monkeypatch, f"{database_url}?schema=tenant")
+        _use_database(monkeypatch, add_missing_query_params(database_url, {"schema": "tenant"}))
         assert PrismaManager.setup_database(use_migrate=migrate, use_v2_resolver=v2)
         with psycopg.connect(database_url) as connection:
             assert (
