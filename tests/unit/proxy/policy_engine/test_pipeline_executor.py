@@ -8,10 +8,12 @@ import copy
 import json
 import logging
 import pickle
+from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from prometheus_client import REGISTRY
