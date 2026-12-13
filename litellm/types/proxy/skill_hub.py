@@ -205,6 +205,21 @@ class SkillHubRefreshScheduleRequest(LiteLLMBaseModel):
     interval_hours: int = Field(ge=1, le=168, description="Hours between refreshes of the cached skills")
 
 
+class SkillHubRefreshSkip(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    reason: str = Field(description="Why the skill was not refreshed")
+
+
+class SkillHubRefreshResult(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    refreshed: tuple[str, ...] = Field(default=(), description="Skills that got a new version")
+    unchanged: tuple[str, ...] = Field(default=(), description="Skills whose source had not changed")
+    skipped: tuple[SkillHubRefreshSkip, ...] = Field(default=(), description="Skills that could not be refreshed")
+
+
 class SkillHubRefreshSchedule(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -212,6 +227,9 @@ class SkillHubRefreshSchedule(LiteLLMBaseModel):
     interval_hours: int | None = Field(description="Hours between refreshes, or null when no refresh is scheduled")
     last_run: datetime | None = Field(description="When the most recent scheduled refresh started")
     next_run: datetime | None = Field(description="When the next scheduled refresh is due")
+    last_result: SkillHubRefreshResult | None = Field(
+        description="What the most recent finished scheduled refresh did with each cached skill"
+    )
 
 
 class SkillHubAgentSkill(LiteLLMBaseModel):

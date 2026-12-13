@@ -2501,6 +2501,7 @@
       "cancel": "Turn off",
       "notScheduled": "Automatic refresh is off",
       "scheduledEvery": "Refreshing every {{hours}}h. Last run: {{lastRun}}. Next run: {{nextRun}}",
+      "lastResult": "Last result: {{refreshed}} refreshed, {{unchanged}} unchanged, {{skipped}} not refreshed",
       "never": "Never",
       "soon": "Within the next few minutes",
       "loadFailed": "Could not load the automatic refresh schedule",

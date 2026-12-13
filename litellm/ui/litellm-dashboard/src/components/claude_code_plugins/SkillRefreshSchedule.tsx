@@ -71,6 +71,24 @@ export function SkillRefreshSchedule({ accessToken }: { accessToken: string }) {
                 : t("skills.autoRefresh.notScheduled")}
             </p>
           )}
+          {current?.last_result && (
+            <div className="mt-2 text-sm text-muted-foreground">
+              <p>
+                {t("skills.autoRefresh.lastResult", {
+                  refreshed: current.last_result.refreshed.length,
+                  unchanged: current.last_result.unchanged.length,
+                  skipped: current.last_result.skipped.length,
+                })}
+              </p>
+              <ul className="mt-1 list-disc pl-5">
+                {current.last_result.skipped.map((skip) => (
+                  <li key={skip.name}>
+                    {skip.name}: {skip.reason}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
         <div className="flex items-end gap-2">
           <div>

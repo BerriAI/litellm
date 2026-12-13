@@ -63690,6 +63690,39 @@
           "title": "SkillHubPublication",
           "type": "object"
         },
+        "SkillHubRefreshResult": {
+          "properties": {
+            "refreshed": {
+              "default": [],
+              "description": "Skills that got a new version",
+              "items": {
+                "type": "string"
+              },
+              "title": "Refreshed",
+              "type": "array"
+            },
+            "skipped": {
+              "default": [],
+              "description": "Skills that could not be refreshed",
+              "items": {
+                "$ref": "#/components/schemas/SkillHubRefreshSkip"
+              },
+              "title": "Skipped",
+              "type": "array"
+            },
+            "unchanged": {
+              "default": [],
+              "description": "Skills whose source had not changed",
+              "items": {
+                "type": "string"
+              },
+              "title": "Unchanged",
+              "type": "array"
+            }
+          },
+          "title": "SkillHubRefreshResult",
+          "type": "object"
+        },
         "SkillHubRefreshSchedule": {
           "properties": {
             "interval_hours": {
@@ -63703,6 +63736,17 @@
               ],
               "description": "Hours between refreshes, or null when no refresh is scheduled",
               "title": "Interval Hours"
+            },
+            "last_result": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/SkillHubRefreshResult"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the most recent finished scheduled refresh did with each cached skill"
             },
             "last_run": {
               "anyOf": [
@@ -63740,7 +63784,8 @@
             "scheduled",
             "interval_hours",
             "last_run",
-            "next_run"
+            "next_run",
+            "last_result"
           ],
           "title": "SkillHubRefreshSchedule",
           "type": "object"
@@ -63760,6 +63805,25 @@
             "interval_hours"
           ],
           "title": "SkillHubRefreshScheduleRequest",
+          "type": "object"
+        },
+        "SkillHubRefreshSkip": {
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why the skill was not refreshed",
+              "title": "Reason",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "reason"
+          ],
+          "title": "SkillHubRefreshSkip",
           "type": "object"
         },
         "SkillHubRegistration": {

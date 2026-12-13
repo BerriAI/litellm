@@ -22,6 +22,7 @@ from prisma.errors import ForeignKeyViolationError, UniqueViolationError
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.types.proxy.skill_hub import SkillHubRefreshResult, SkillHubRefreshSkip
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.proxy.proxy_server import UserApiKeyCache
@@ -2442,11 +2443,23 @@ async def test_refresh_schedule_is_admin_only_and_bounded(scheduled_hub: HubClie
             await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": hours})
         ).status_code == 422
     unscheduled: Final = await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))
-    assert unscheduled.json() == {"scheduled": False, "interval_hours": None, "last_run": None, "next_run": None}
+    assert unscheduled.json() == {
+        "scheduled": False,
+        "interval_hours": None,
+        "last_run": None,
+        "next_run": None,
+        "last_result": None,
+    }
 
     scheduled: Final = await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
     assert scheduled.status_code == 200, scheduled.text
-    assert scheduled.json() == {"scheduled": True, "interval_hours": 6, "last_run": None, "next_run": None}
+    assert scheduled.json() == {
+        "scheduled": True,
+        "interval_hours": 6,
+        "last_run": None,
+        "next_run": None,
+        "last_result": None,
+    }
     assert (await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))).json() == scheduled.json()
 
 
@@ -2456,7 +2469,6 @@ async def test_scheduled_refresh_publishes_changed_sources_once_per_interval_wit
 ) -> None:
     from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
         AUTO_REFRESH_PUBLISHER,
-        SkillRefreshSummary,
         run_scheduled_skill_refresh,
     )
 
@@ -2466,7 +2478,7 @@ async def test_scheduled_refresh_publishes_changed_sources_once_per_interval_wit
     hub.upstream.assert_not_called()
 
     await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
-    assert await run_scheduled_skill_refresh(prisma) == SkillRefreshSummary(unchanged=(NAME,))
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(unchanged=(NAME,))
     hub.plugins.update.assert_not_awaited()
     sent: Final = hub.upstream.call_args.args[0]
     assert "authorization" not in sent.headers
@@ -2478,7 +2490,7 @@ async def test_scheduled_refresh_publishes_changed_sources_once_per_interval_wit
 
     await _make_refresh_overdue(hub)
     previous_source: Final = json.loads(hub.plugins.find_unique.return_value.manifest_json)["source"]
-    assert await run_scheduled_skill_refresh(prisma) == SkillRefreshSummary(refreshed=(NAME,))
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(refreshed=(NAME,))
     published: Final = hub.plugins.update.await_args.kwargs["data"]
     manifest: Final = json.loads(published["manifest_json"])
     assert published["version"] == "1.0.1"
@@ -2499,7 +2511,6 @@ async def test_scheduled_refresh_leaves_unreadable_uploaded_and_cancelled_skills
     scheduled_hub: HubClient,
 ) -> None:
     from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
-        SkillRefreshSummary,
         run_scheduled_skill_refresh,
     )
 
@@ -2507,7 +2518,14 @@ async def test_scheduled_refresh_leaves_unreadable_uploaded_and_cancelled_skills
     prisma: Final = proxy_server.prisma_client
     await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
     hub.upstream.return_value = httpx.Response(401)
-    assert await run_scheduled_skill_refresh(prisma) == SkillRefreshSummary(failed=(NAME,))
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult(
+        skipped=(
+            SkillHubRefreshSkip(
+                name=NAME,
+                reason="Unable to download the repository at the requested ref. If it is private, provide a read-only access token.",
+            ),
+        )
+    )
 
     imported_record: Final = hub.plugins.find_unique.return_value
     manifest: Final = json.loads(imported_record.manifest_json)
@@ -2518,7 +2536,7 @@ async def test_scheduled_refresh_leaves_unreadable_uploaded_and_cancelled_skills
     hub.plugins.find_many.return_value = [uploaded_record]
     hub.upstream.reset_mock()
     await _make_refresh_overdue(hub)
-    assert await run_scheduled_skill_refresh(prisma) == SkillRefreshSummary()
+    assert await run_scheduled_skill_refresh(prisma) == SkillHubRefreshResult()
     hub.upstream.assert_not_called()
 
     hub.plugins.find_unique.return_value = imported_record
@@ -2537,7 +2555,6 @@ async def test_scheduled_refresh_does_not_publish_changes_to_a_skill_approved_fr
     scheduled_hub: HubClient,
 ) -> None:
     from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
-        SkillRefreshSummary,
         run_scheduled_skill_refresh,
     )
 
@@ -2552,7 +2569,14 @@ async def test_scheduled_refresh_does_not_publish_changes_to_a_skill_approved_fr
     hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
     await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
 
-    assert await run_scheduled_skill_refresh(proxy_server.prisma_client) == SkillRefreshSummary(failed=(NAME,))
+    assert await run_scheduled_skill_refresh(proxy_server.prisma_client) == SkillHubRefreshResult(
+        skipped=(
+            SkillHubRefreshSkip(
+                name=NAME,
+                reason="it was approved from a submission, so a change to its source needs an admin review",
+            ),
+        )
+    )
     hub.upstream.assert_not_called()
     hub.plugins.update.assert_not_awaited()
 
@@ -2560,7 +2584,6 @@ async def test_scheduled_refresh_does_not_publish_changes_to_a_skill_approved_fr
 @pytest.mark.asyncio
 async def test_scheduled_refresh_continues_after_one_skill_cannot_be_read(scheduled_hub: HubClient) -> None:
     from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
-        SkillRefreshSummary,
         run_scheduled_skill_refresh,
     )
 
@@ -2578,16 +2601,23 @@ async def test_scheduled_refresh_continues_after_one_skill_cannot_be_read(schedu
     await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
     hub.plugins.find_unique.side_effect = find_plugin
 
-    assert await run_scheduled_skill_refresh(proxy_server.prisma_client) == SkillRefreshSummary(
-        refreshed=(NAME,), failed=(unreadable.name,)
+    assert await run_scheduled_skill_refresh(proxy_server.prisma_client) == SkillHubRefreshResult(
+        refreshed=(NAME,),
+        skipped=(SkillHubRefreshSkip(name=unreadable.name, reason="RuntimeError: database unavailable"),),
     )
     assert hub.plugins.update.await_args.kwargs["data"]["version"] == "1.0.1"
+    hub.plugins.find_unique.side_effect = None
+    status: Final = await hub.client.get(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY))
+    assert status.json()["last_result"] == {
+        "refreshed": [NAME],
+        "unchanged": [],
+        "skipped": [{"name": unreadable.name, "reason": "RuntimeError: database unavailable"}],
+    }
 
 
 @pytest.mark.asyncio
 async def test_scheduled_refresh_updates_a_private_skill_and_keeps_it_private(scheduled_hub: HubClient) -> None:
     from litellm.proxy.discovery_endpoints.skill_hub_auto_refresh import (
-        SkillRefreshSummary,
         run_scheduled_skill_refresh,
     )
 
@@ -2598,7 +2628,7 @@ async def test_scheduled_refresh_updates_a_private_skill_and_keeps_it_private(sc
     hub.upstream.return_value = httpx.Response(200, content=_zip(_skill_files("Second"), "repository/"))
     await hub.client.post(REFRESH_SCHEDULE, headers=_headers(MASTER_KEY), json={"interval_hours": 6})
 
-    assert await run_scheduled_skill_refresh(proxy_server.prisma_client) == SkillRefreshSummary(refreshed=(NAME,))
+    assert await run_scheduled_skill_refresh(proxy_server.prisma_client) == SkillHubRefreshResult(refreshed=(NAME,))
     published: Final = hub.plugins.update.await_args.kwargs["data"]
     assert published["version"] == "1.0.1"
     assert "enabled" not in published

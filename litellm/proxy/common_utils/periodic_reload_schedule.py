@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
 MODEL_COST_MAP_RELOAD_PARAM_NAME = "model_cost_map_reload_config"
 SKILL_HUB_REFRESH_PARAM_NAME: Final = "skill_hub_refresh_config"
+SKILL_HUB_REFRESH_RESULT_PARAM_NAME: Final = "skill_hub_refresh_last_result"
 
 
 class _RevisionIncrement(TypedDict):

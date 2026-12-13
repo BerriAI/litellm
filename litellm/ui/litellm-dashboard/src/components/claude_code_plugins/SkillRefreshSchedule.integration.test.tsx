@@ -9,8 +9,8 @@ vi.mock("@/components/networking", () => ({
   apiClient: { get: vi.fn(), post: vi.fn(), delete: vi.fn() },
 }));
 
-const unscheduled = { scheduled: false, interval_hours: null, last_run: null, next_run: null };
-const scheduled = { scheduled: true, interval_hours: 12, last_run: null, next_run: null };
+const unscheduled = { scheduled: false, interval_hours: null, last_run: null, next_run: null, last_result: null };
+const scheduled = { scheduled: true, interval_hours: 12, last_run: null, next_run: null, last_result: null };
 
 const renderSchedule = () =>
   render(
@@ -72,5 +72,20 @@ describe("SkillRefreshSchedule", () => {
     fireEvent.change(screen.getByLabelText("Refresh every (hours)"), { target: { value: "200" } });
 
     expect(screen.getByRole("button", { name: "Schedule" })).toBeDisabled();
+  });
+
+  it("lists the skills the last run could not refresh, with the reason for each", async () => {
+    vi.mocked(apiClient.get).mockResolvedValue({
+      ...scheduled,
+      last_result: {
+        refreshed: ["alpha"],
+        unchanged: ["beta", "gamma"],
+        skipped: [{ name: "secret-ops", reason: "Unable to download the repository" }],
+      },
+    });
+    renderSchedule();
+
+    expect(await screen.findByText("Last result: 1 refreshed, 2 unchanged, 1 not refreshed")).toBeInTheDocument();
+    expect(screen.getByText("secret-ops: Unable to download the repository")).toBeInTheDocument();
   });
 });

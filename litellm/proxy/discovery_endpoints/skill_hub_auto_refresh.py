@@ -1,10 +1,10 @@
 from collections.abc import Callable
-from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Annotated, Final
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.plugin_upload import (
@@ -17,7 +17,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.periodic_reload_schedule import (
     SKILL_HUB_REFRESH_PARAM_NAME,
-    ReloadSchedule,
+    SKILL_HUB_REFRESH_RESULT_PARAM_NAME,
     claim_shared_run,
     clear_reload_interval,
     next_run_at,
@@ -28,7 +28,13 @@ from litellm.proxy.common_utils.periodic_reload_schedule import (
 )
 from litellm.proxy.common_utils.resource_ownership import is_proxy_admin
 from litellm.proxy.deps.database import DatabaseDep
-from litellm.types.proxy.skill_hub import SkillHubRefreshSchedule, SkillHubRefreshScheduleRequest
+from litellm.repositories.config_repository import ConfigRepository
+from litellm.types.proxy.skill_hub import (
+    SkillHubRefreshResult,
+    SkillHubRefreshSchedule,
+    SkillHubRefreshScheduleRequest,
+    SkillHubRefreshSkip,
+)
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -42,13 +48,6 @@ class _Outcome(Enum):
     REFRESHED = "refreshed"
     UNCHANGED = "unchanged"
     NOT_REMOTE = "not_remote"
-
-
-@dataclass(frozen=True, slots=True)
-class SkillRefreshSummary:
-    refreshed: tuple[str, ...] = ()
-    unchanged: tuple[str, ...] = ()
-    failed: tuple[str, ...] = ()
 
 
 def _stored_archive_url(existing: PluginSnapshot) -> Callable[[str, str], str] | None:
@@ -104,7 +103,7 @@ async def _refresh_skill_or_reason(name: str, store: PluginUploadStore, client: 
         return f"{type(e).__name__}: {e}"
 
 
-async def refresh_cached_skills(store: PluginUploadStore, client: httpx.AsyncClient) -> SkillRefreshSummary:
+async def refresh_cached_skills(store: PluginUploadStore, client: httpx.AsyncClient) -> SkillHubRefreshResult:
     """Re-fetch every public or private skill that was imported from a remote Git source, without credentials,
     and publish a new version of each one whose source changed"""
     names: Final = [metadata.name async for metadata in store.all_metadata() if metadata.has_agent_skill_metadata]
@@ -112,14 +111,16 @@ async def refresh_cached_skills(store: PluginUploadStore, client: httpx.AsyncCli
     for name, outcome in outcomes:
         if isinstance(outcome, str):
             verbose_proxy_logger.warning("Skills Hub auto refresh skipped %s: %s", name, outcome)
-    return SkillRefreshSummary(
+    return SkillHubRefreshResult(
         refreshed=tuple(name for name, outcome in outcomes if outcome is _Outcome.REFRESHED),
         unchanged=tuple(name for name, outcome in outcomes if outcome is _Outcome.UNCHANGED),
-        failed=tuple(name for name, outcome in outcomes if isinstance(outcome, str)),
+        skipped=tuple(
+            SkillHubRefreshSkip(name=name, reason=outcome) for name, outcome in outcomes if isinstance(outcome, str)
+        ),
     )
 
 
-async def _run_when_due(prisma_client: "PrismaClient") -> SkillRefreshSummary | None:
+async def _run_when_due(prisma_client: "PrismaClient") -> SkillHubRefreshResult | None:
     schedule: Final = await read_reload_schedule(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME)
     current_time: Final = utc_now()
     if schedule is None or not shared_run_is_due(schedule, current_time):
@@ -136,15 +137,16 @@ async def _run_when_due(prisma_client: "PrismaClient") -> SkillRefreshSummary | 
 
     summary: Final = await refresh_cached_skills(PluginUploadRepository(prisma_client), import_http_client())
     verbose_proxy_logger.info(
-        "Skills Hub auto refresh finished. Refreshed: %s, unchanged: %s, failed: %s",
+        "Skills Hub auto refresh finished. Refreshed: %s, unchanged: %s, skipped: %s",
         len(summary.refreshed),
         len(summary.unchanged),
-        len(summary.failed),
+        len(summary.skipped),
     )
+    await ConfigRepository(prisma_client).set_param(SKILL_HUB_REFRESH_RESULT_PARAM_NAME, summary.model_dump())
     return summary
 
 
-async def run_scheduled_skill_refresh(prisma_client: "PrismaClient") -> SkillRefreshSummary | None:
+async def run_scheduled_skill_refresh(prisma_client: "PrismaClient") -> SkillHubRefreshResult | None:
     """Runs the admin-configured refresh when its interval has elapsed. The skills live in the database, so
     one pod claims each interval and the others skip it"""
     try:
@@ -154,12 +156,22 @@ async def run_scheduled_skill_refresh(prisma_client: "PrismaClient") -> SkillRef
         return None
 
 
-def _schedule_response(schedule: ReloadSchedule | None) -> SkillHubRefreshSchedule:
+async def _last_result(prisma_client: "PrismaClient") -> SkillHubRefreshResult | None:
+    stored: Final = await ConfigRepository(prisma_client).get_param(SKILL_HUB_REFRESH_RESULT_PARAM_NAME)
+    try:
+        return SkillHubRefreshResult.model_validate(stored.param_value) if stored is not None else None
+    except ValidationError:
+        return None
+
+
+async def _schedule_response(prisma_client: "PrismaClient") -> SkillHubRefreshSchedule:
+    schedule: Final = await read_reload_schedule(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME)
     return SkillHubRefreshSchedule(
         scheduled=schedule is not None and schedule.interval_hours is not None,
         interval_hours=schedule.interval_hours if schedule is not None else None,
         last_run=schedule.last_run_at if schedule is not None else None,
         next_run=next_run_at(schedule) if schedule is not None else None,
+        last_result=await _last_result(prisma_client),
     )
 
 
@@ -178,7 +190,7 @@ async def get_refresh_schedule(
     prisma_client: Annotated["PrismaClient", Depends(_admin_database)],
 ) -> SkillHubRefreshSchedule:
     """Read the schedule that refreshes cached skills from their remote Git sources."""
-    return _schedule_response(await read_reload_schedule(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME))
+    return await _schedule_response(prisma_client)
 
 
 @router.post("", response_model=SkillHubRefreshSchedule)
@@ -194,7 +206,7 @@ async def set_refresh_schedule(
     content changed.
     """
     await write_reload_interval(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME, schedule.interval_hours)
-    return _schedule_response(await read_reload_schedule(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME))
+    return await _schedule_response(prisma_client)
 
 
 @router.delete("", response_model=SkillHubRefreshSchedule)
@@ -203,4 +215,4 @@ async def cancel_refresh_schedule(
 ) -> SkillHubRefreshSchedule:
     """Stop refreshing cached skills on an interval."""
     await clear_reload_interval(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME)
-    return _schedule_response(await read_reload_schedule(prisma_client, SKILL_HUB_REFRESH_PARAM_NAME))
+    return await _schedule_response(prisma_client)

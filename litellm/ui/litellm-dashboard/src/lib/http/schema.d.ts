@@ -52053,6 +52053,27 @@ export interface components {
         };
         /** SkillHubPublication */
         SkillHubPublication: Record<string, never>;
+        /** SkillHubRefreshResult */
+        SkillHubRefreshResult: {
+            /**
+             * Refreshed
+             * @description Skills that got a new version
+             * @default []
+             */
+            refreshed: string[];
+            /**
+             * Skipped
+             * @description Skills that could not be refreshed
+             * @default []
+             */
+            skipped: components["schemas"]["SkillHubRefreshSkip"][];
+            /**
+             * Unchanged
+             * @description Skills whose source had not changed
+             * @default []
+             */
+            unchanged: string[];
+        };
         /** SkillHubRefreshSchedule */
         SkillHubRefreshSchedule: {
             /**
@@ -52060,6 +52081,8 @@ export interface components {
              * @description Hours between refreshes, or null when no refresh is scheduled
              */
             interval_hours: number | null;
+            /** @description What the most recent finished scheduled refresh did with each cached skill */
+            last_result: components["schemas"]["SkillHubRefreshResult"] | null;
             /**
              * Last Run
              * @description When the most recent scheduled refresh started
@@ -52083,6 +52106,16 @@ export interface components {
              * @description Hours between refreshes of the cached skills
              */
             interval_hours: number;
+        };
+        /** SkillHubRefreshSkip */
+        SkillHubRefreshSkip: {
+            /** Name */
+            name: string;
+            /**
+             * Reason
+             * @description Why the skill was not refreshed
+             */
+            reason: string;
         };
         /** SkillHubRegistration */
         SkillHubRegistration: {
