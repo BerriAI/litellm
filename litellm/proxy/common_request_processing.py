@@ -60,6 +60,7 @@ from litellm.constants import (
     CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS,
     DD_TRACER_STREAMING_CHUNK_YIELD_RESOURCE,
     DEFAULT_MAX_RECURSE_DEPTH,
+    DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS,
     IMAGE_CALL_TYPES,
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_DETAILED_TIMING,
@@ -889,15 +890,19 @@ def stop_reading_on_at_sigterm(loop: asyncio.AbstractEventLoop) -> Callable[[], 
     return partial(loop.call_soon_threadsafe, _stop_reading_on_before_the_shutdown_window_ends)
 
 
-async def bill_detached_stream_drains_on_shutdown(timeout: float) -> None:
-    """Stop the drains still running at shutdown, so each bills the chunks it has read before the spend flush."""
+async def bill_detached_stream_drains_on_shutdown() -> None:
+    """Let the drains still running at shutdown read on until just before the shutdown window ends, then stop the
+    rest, so each bills the provider's usage or the chunks it has read before the spend flush."""
     drains: Final = tuple(_DETACHED_STREAM_DRAINS)
     if not drains:
         return
-    await asyncio.sleep(0)  # a drain cancelled before its first step would never bill
-    for drain in drains:
+    still_reading: Final = (await asyncio.wait(drains, timeout=GracefulShutdownManager.read_on_seconds_left()))[1]
+    if not still_reading:
+        return
+    for drain in still_reading:
         drain.cancel()
-    unfinished: Final = (await asyncio.wait(drains, timeout=timeout))[1]
+    timeout: Final = max(DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS, GracefulShutdownManager.remaining(5.0))
+    unfinished: Final = (await asyncio.wait(still_reading, timeout=timeout))[1]
     if unfinished:
         verbose_proxy_logger.warning(
             "%d detached stream drains did not bill within %.3fs of shutdown; their spend may be lost",

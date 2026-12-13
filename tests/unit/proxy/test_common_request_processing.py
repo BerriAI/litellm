@@ -14115,32 +14115,45 @@ class TestStreamingDisconnectDrainsProviderUsage:
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("graceful_shutdown_timeout", "provider_finishes"),
+        [("30", True), ("1", False)],
+        ids=["provider-finishes-in-the-shutdown-window", "shutdown-window-spent"],
+    )
     @pytest.mark.parametrize("use_router", [False, True])
-    async def test_drain_stopped_at_shutdown_bills_what_was_read_and_closes_the_provider(
-        self, monkeypatch: pytest.MonkeyPatch, use_router: bool
+    async def test_drain_running_at_shutdown_reads_on_only_within_the_shutdown_window(
+        self, monkeypatch: pytest.MonkeyPatch, use_router: bool, graceful_shutdown_timeout: str, provider_finishes: bool
     ) -> None:
         from litellm.proxy import common_request_processing
+        from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
+        monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", graceful_shutdown_timeout)
         monkeypatch.setattr(common_request_processing, "_DETACHED_STREAM_DRAINS", set())
         provider: Final = _ProviderWithLateUsage()
         recorder: Final = _RecordingSuccessLogger()
 
-        router: Final = await self._disconnect_mid_read(
-            monkeypatch,
-            provider,
-            recorder,
-            use_router=use_router,
-            release_tail=False,
-            settle=partial(common_request_processing.bill_detached_stream_drains_on_shutdown, 5.0),
-        )
+        async def shut_down() -> None:
+            GracefulShutdownManager.start_shutdown()
+            _ = asyncio.get_running_loop().call_later(0.2, provider.tail.set)
+            await common_request_processing.bill_detached_stream_drains_on_shutdown()
+
+        try:
+            router: Final = await self._disconnect_mid_read(
+                monkeypatch, provider, recorder, use_router=use_router, release_tail=False, settle=shut_down
+            )
+        finally:
+            GracefulShutdownManager.reset()
 
         assert len(recorder.success_events) == 1
         logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
-        assert 0 < logged["completion_tokens"] < 2000
+        if provider_finishes:
+            assert logged["total_tokens"] == 2050
+        else:
+            assert 0 < logged["completion_tokens"] < 2000
+            assert provider.stream_closed is True
         if router is not None:
             assert await _usage_counted_within_the_last_minute(monkeypatch, router) == (logged["total_tokens"], 1)
-        assert provider.tail_streamed is False
-        assert provider.stream_closed is True
+        assert provider.tail_streamed is provider_finishes
         assert common_request_processing._DETACHED_STREAM_DRAINS == set()
 
     @pytest.mark.asyncio
