@@ -44,18 +44,18 @@ class _ClaimExpired(Exception):
 
 class Inventory(Store):
     def claim(self) -> Claim | None:
-        return self._claim_excluding(())
+        return self._claim_excluding((), 10)
 
-    def _claim_excluding(self, skipped: tuple[str, ...]) -> Claim | None:
-        if len(skipped) >= 10:
+    def _claim_excluding(self, skipped: tuple[str, ...], remaining: int) -> Claim | None:
+        if remaining == 0:
             return None
         result: Final = self._claim_one(skipped)
-        if isinstance(result, str):
-            return self._claim_excluding((*skipped, result))
+        if isinstance(result, tuple):
+            return self._claim_excluding(skipped + result, remaining - 1)
         return result
 
-    def _claim_one(self, skipped: Sequence[str]) -> Claim | None | str:
-        """Return the next claim, a scope to skip for this pass, or None if idle."""
+    def _claim_one(self, skipped: Sequence[str]) -> Claim | None | tuple[str, ...]:
+        """Return a claim, the scopes to exclude on retry, or None if idle."""
         with self.connection() as conn:
             # The scope recheck needs a new snapshot even if the database defaults to repeatable read.
             conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -72,9 +72,12 @@ class Inventory(Store):
             ).fetchone()
             if not row:
                 return None
+            scope: Final = row["scope"]
+            if not isinstance(scope, str):
+                raise TypeError("unexpected database scope")
             # A shared lock lets unrelated sources progress during a slow cooldown insert.
             guard: Final = conn.execute(
-                "SELECT pg_try_advisory_xact_lock_shared(hashtextextended(%s, 0)) AS ready", (row["scope"],)
+                "SELECT pg_try_advisory_xact_lock_shared(hashtextextended(%s, 0)) AS ready", (scope,)
             ).fetchone()
             # A writer might have committed since selection. Read a fresh snapshot under the lock.
             if (
@@ -82,10 +85,10 @@ class Inventory(Store):
                 or not guard["ready"]
                 or conn.execute(
                     "SELECT 1 FROM discovery.cooldown WHERE scope = %s::jsonb AND deadline > clock_timestamp()",
-                    (row["scope"],),
+                    (scope,),
                 ).fetchone()
             ):
-                return str(row["scope"])
+                return (scope,)
             scan: Final = row["scan"] or uuid4()
             if not row["scan"]:
                 conn.execute("INSERT INTO discovery.run (id, source) VALUES (%s, %s)", (scan, row["name"]))
@@ -101,10 +104,15 @@ class Inventory(Store):
             )
             if failures >= 5:
                 self._finish(conn, claim, "lease_expired", row["pages"])
-                return str(row["scope"])
+                return ()
+            if expired:
+                # Updating needs_refresh rotates resource cursors, even when the value is unchanged.
+                conn.execute(
+                    "UPDATE discovery.source SET needs_refresh = true WHERE name = %s AND NOT needs_refresh",
+                    (claim.name,),
+                )
             conn.execute(
                 """UPDATE discovery.source SET epoch = epoch + 1, scan = %s, failures = %s, retry_until = NULL,
-                   needs_refresh = needs_refresh OR lease_until IS NOT NULL,
                    due = now() + interval '30 seconds', lease_until = now() + interval '30 seconds'
                    WHERE name = %s""",
                 (scan, failures, row["name"]),
