@@ -190,6 +190,7 @@ def projected(
         {
             **_federated_environment(entra, certificate[0], "projected_token"),
             "AZURE_FEDERATED_TOKEN_FILE": str(projected_token_file),
+            "ENABLE_SSO_DEBUG": "true",
         },
         config=_config(directory),
         remove_environment=REMOVED,
@@ -227,9 +228,9 @@ def _new_identity(entra: Entra, gateway: Gateway) -> str:
     return entra.profile_id
 
 
-def _sign_in(proxy: Gateway, entra: Entra) -> httpx.Response:
+def _sign_in(proxy: Gateway, entra: Entra, entry: str = "/sso/key/generate") -> httpx.Response:
     with httpx.Client(follow_redirects=False, trust_env=False, timeout=30, verify=False) as browser:
-        login: Final = browser.get(f"{str(proxy.client.base_url).rstrip('/')}/sso/key/generate")
+        login: Final = browser.get(f"{str(proxy.client.base_url).rstrip('/')}{entry}")
         assert login.is_redirect, f"{login.status_code} {login.text}"
         authorize: Final = login.headers["location"]
         assert authorize.startswith(f"{entra.wire.url}/authorize?"), authorize
@@ -249,6 +250,12 @@ def _readiness(proxy: Gateway) -> httpx.Response:
 
 def _password_login(proxy: Gateway) -> httpx.Response:
     return proxy.client.post("/v2/login", json={"username": "admin", "password": proxy.key})
+
+
+def _env_credential_login_warning(proxy: Gateway) -> object:
+    details: Final = proxy.request("GET", "/health/readiness/details")
+    assert details.status_code == 200, details.text
+    return JSON_OBJECT.validate_json(details.content)["show_env_credential_login_warning"]
 
 
 def _stored_user(profile_id: str) -> list[dict[str, object]]:
@@ -294,6 +301,22 @@ def test_projected_token_signs_in_with_the_current_file_as_client_assertion(
 def test_projected_token_disables_password_login(projected: OwnedProxy) -> None:
     response: Final = _password_login(projected.gateway)
     assert response.status_code == 403, f"{response.status_code} {response.text}"
+    assert _env_credential_login_warning(projected.gateway) is False
+
+
+def test_sso_debug_callback_exchanges_the_projected_token(
+    projected: OwnedProxy, entra: Entra, projected_token_file: Path
+) -> None:
+    profile_id: Final = _new_identity(entra, projected.gateway)
+    assertion: Final = f"projected-debug-{uuid.uuid4().hex}"
+    projected_token_file.write_text(assertion)
+    entra.accepted_assertions.add(assertion)
+    callback: Final = _sign_in(projected.gateway, entra, "/sso/debug/login")
+    assert callback.status_code == 200, f"{callback.status_code} {callback.text}"
+    assert _profile_email(profile_id) in callback.text
+    assert assertion not in callback.text
+    assert _token_form(entra.token_requests[-1])["client_assertion"] == [assertion]
+    assert "debug/callback" in _token_form(entra.token_requests[-1])["redirect_uri"][0]
 
 
 def test_rejected_assertion_returns_a_generic_401_and_logs_only_the_entra_codes(
@@ -328,6 +351,7 @@ def test_unusable_projected_token_file_reports_unready_and_keeps_password_login(
         assert isinstance(detail, Mapping), readiness.text
         assert detail["missing_environment_variables"] == ["AZURE_FEDERATED_TOKEN_FILE"], readiness.text
         assert _password_login(projected.gateway).status_code == 200
+        assert _env_credential_login_warning(projected.gateway) is True
         before: Final = len(entra.token_requests)
         callback: Final = _sign_in(projected.gateway, entra)
         assert callback.status_code == 401, f"{callback.status_code} {callback.text}"
