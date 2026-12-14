@@ -13,7 +13,7 @@ _STARTUP: Final = _StartupSetting()
 
 
 def _enabled_in(settings: Mapping[str, object]) -> bool:
-    return settings.get("use_spend_logs_ledger", True) is not False
+    return settings.get("use_spend_logs_ledger", False) is True
 
 
 def capture_spend_logs_ledger_setting(settings: Mapping[str, object]) -> Callable[[], None]:
