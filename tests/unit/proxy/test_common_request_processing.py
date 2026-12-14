@@ -28,6 +28,8 @@ import respx
 from fastapi import HTTPException, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.requests import ClientDisconnect
+from starlette.types import Message, Scope
 
 import litellm
 from litellm._uuid import uuid
@@ -15764,6 +15766,83 @@ async def test_ttft_keepalive_closes_the_upstream_stream_it_relayed():
     await _drain(response)
 
     assert upstream_closed.is_set()
+
+
+async def _disconnect_during_sse_send(
+    response: StreamingResponse, spec: str, disconnect_at: str, answer: asyncio.Event
+) -> None:
+    disconnected: Final = asyncio.Event()
+
+    async def receive() -> Message:
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            if disconnect_at != "start":
+                return
+        elif message["body"] == TTFT_PING and disconnect_at == "relay":
+            answer.set()
+            return
+        if spec == "2.4":
+            raise OSError("client disconnected")
+        disconnected.set()
+        await asyncio.Event().wait()
+
+    scope: Final[Scope] = {"type": "http", "asgi": {"spec_version": spec}}
+    if spec == "2.4":
+        with pytest.raises(ClientDisconnect):
+            await response(scope, receive, send)
+    else:
+        await response(scope, receive, send)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spec", ["2.3", "2.4"])
+@pytest.mark.parametrize("disconnect_at", ["start", "ping", "relay"])
+async def test_keepalive_disconnect_releases_the_pending_call_or_relayed_stream(spec: str, disconnect_at: str) -> None:
+    answer: Final = asyncio.Event()
+    body_closed: Final = asyncio.Event()
+    upstream_closed: Final = asyncio.Event()
+    failures: Final = asyncio.Queue[Exception]()
+
+    async def audit(exc: Exception) -> None:
+        failures.put_nowait(exc)
+
+    async def upstream() -> AsyncGenerator[bytes, None]:
+        try:
+            yield b"data: hello\n\n"
+        finally:
+            upstream_closed.set()
+
+    async def produce() -> StreamingResponse:
+        await answer.wait()
+        stream: Final = upstream()
+        first: Final = await anext(stream)
+
+        async def body() -> AsyncGenerator[bytes, None]:
+            try:
+                yield first
+            finally:
+                body_closed.set()
+
+        return _UpstreamClosingStreamingResponse(body(), upstream_generator=stream)
+
+    producer: Final = asyncio.create_task(produce())
+    response: Final = await open_sse_before_first_byte(producer, ping_interval_seconds=0.01, on_late_failure=audit)
+    try:
+        await _disconnect_during_sse_send(response, spec, disconnect_at, answer)
+        if disconnect_at == "relay":
+            assert body_closed.is_set() and upstream_closed.is_set()
+            assert failures.empty()
+        else:
+            assert producer.cancelled()
+            assert failures.qsize() == 1
+            failure: Final = failures.get_nowait()
+            assert isinstance(failure, HTTPException) and failure.status_code == 499
+    finally:
+        producer.cancel()
+        await asyncio.gather(producer, return_exceptions=True)
 
 
 @pytest.mark.asyncio
