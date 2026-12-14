@@ -3026,6 +3026,8 @@
         "budgetResetEvery": "Every {{duration}}, next ",
         "budgetFallbacks": "Budget Fallbacks",
         "routerSettings": "Router Settings",
+        "modelAliases": "Model Aliases",
+        "noModelAliases": "No model aliases configured",
         "tags": "Tags",
         "noTags": "No tags specified",
         "prompts": "Prompts",
@@ -3099,6 +3101,8 @@
       "fields": {
         "keyAlias": "Key Alias",
         "models": "Models",
+        "modelAliases": "Model Aliases",
+        "modelAliasesHint": "Map a custom model name to an underlying model. Requests made with this key can call the alias instead of the real model name.",
         "modelsDisabled": "Models field is disabled for this key type",
         "modelsPlaceholder": "Select models",
         "keyType": "Key Type",
