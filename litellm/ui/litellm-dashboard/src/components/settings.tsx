@@ -454,10 +454,11 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
         const slack = data.alerts?.find((alert: { name: string }) => alert.name === SLACK_SERVICE);
         setCallbacks(data.callbacks);
         setAllCallbacks(data.available_callbacks);
+        setAlerts(data.alerts ?? []);
+        if (slack && !Array.isArray(slack.active_alerts)) return setCallbacksLoadFailed(true);
         setSlackValue("activeAlerts", slack?.active_alerts ?? []);
         setCatchAllWebhookURL(slack?.variables?.SLACK_WEBHOOK_URL ?? "");
         setAlertToWebhooks(slack ? slack.alerts_to_webhook ?? {} : undefined);
-        setAlerts(data.alerts ?? []);
       } catch (error) {
         if (controller.signal.aborted) return;
         setCallbacksLoadFailed(true);
