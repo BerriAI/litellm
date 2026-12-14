@@ -360,6 +360,27 @@ class TestContentFilterGuardrail:
         assert overlap.get("texts") == ["Order [STREET_ADDRESS_REDACTED], suite A"]
 
     @pytest.mark.asyncio
+    async def test_custom_mask_preserves_non_overlapping_matches(self) -> None:
+        from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.patterns import get_compiled_pattern
+
+        pattern: Final = get_compiled_pattern("street_address")
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="custom-mask",
+            patterns=[
+                ContentFilterPattern(
+                    pattern_type="regex",
+                    pattern=pattern.pattern,
+                    name="street_address",
+                    action=ContentFilterAction.MASK,
+                )
+            ],
+        )
+        text: Final = "Order 42 " + "word " * 31 + "123 St Louis Avenue, suite A"
+        result: Final = await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+
+        assert result.get("texts") == [pattern.sub("[STREET_ADDRESS_REDACTED]", text)]
+
+    @pytest.mark.asyncio
     async def test_apply_guardrail_street_address_block_on_ordinary_address(self) -> None:
         guardrail: Final = ContentFilterGuardrail(
             guardrail_name="test-street-block",

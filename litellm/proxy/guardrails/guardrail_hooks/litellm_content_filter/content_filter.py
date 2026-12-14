@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Final, Literal, Optional, TypedDict, TypeVar, 
 import yaml
 from fastapi import HTTPException
 from pydantic import TypeAdapter
+from typing_extensions import NotRequired, ReadOnly
 
 from litellm import Router
 from litellm._logging import verbose_proxy_logger
@@ -131,6 +132,7 @@ class ConditionalCategoryConfig(TypedDict):
 
 class CompiledPatternEntry(TypedDict):
     regex: Pattern[str]
+    mask_overlaps: NotRequired[ReadOnly[bool]]
     pattern_name: str
     action: ContentFilterAction
     keyword_regex: Pattern[str] | None
@@ -925,6 +927,11 @@ class ContentFilterGuardrail(CustomGuardrail):
             self.compiled_patterns.append(
                 {
                     "regex": compiled,
+                    "mask_overlaps": (
+                        pattern_config.pattern_type == "prebuilt"
+                        and pattern_name == "street_address"
+                        and pattern_config.action == ContentFilterAction.MASK
+                    ),
                     "pattern_name": pattern_name,
                     "action": pattern_config.action,
                     "keyword_regex": keyword_regex,
@@ -987,7 +994,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         """Return all match spans for a pattern, applying contextual rules if required."""
 
         regex: Final[Pattern[str]] = pattern_entry["regex"]
-        if regex == _STREET_ADDRESS and pattern_entry["action"] == ContentFilterAction.MASK:
+        if pattern_entry.get("mask_overlaps"):
             # A preceding number's window can end at "St" inside "St Louis Avenue".
             return [match.span(1) for match in _STREET_ADDRESS_MASK.finditer(text)]
 
