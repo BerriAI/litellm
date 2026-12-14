@@ -97,6 +97,11 @@ from litellm.proxy.spend_tracking.savings import (
 )
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
+    charged_customer_hierarchy,
+    request_uses_spend_logs_ledger,
+    spend_logs_ledger_drains,
+)
 from litellm.repositories.prisma_protocols import BatchTable
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.proxy.auth.customer_hierarchy import (
@@ -818,9 +823,10 @@ class DBSpendUpdateWriter:
         proxy_settings: Final = cast(  # cast-ok: proxy settings use string keys
             Mapping[str, object], general_settings
         )
-        use_ledger: Final = proxy_settings.get("use_spend_logs_ledger", True) is not False
         request_fields: Final = _SPEND_METADATA_ADAPTER.validate_python(kwargs or {})
         customer_hierarchy: Final = customer_hierarchy_ids_from_request(request_fields)
+        charged_customers: Final = charged_customer_hierarchy(request_fields, customer_hierarchy)
+        use_ledger: Final = request_uses_spend_logs_ledger(proxy_settings, charged_customers)
         if kwargs is not None:
             kwargs[ACCOUNTING_LEDGER_KWARG] = use_ledger  # rebind-ok: spend counters leave ledger windows to the worker
         try:
@@ -950,7 +956,7 @@ class DBSpendUpdateWriter:
                         litellm_proxy_budget_name=litellm_proxy_budget_name,
                         payload=payload,
                         request_model_access_groups=get_request_model_access_groups(request_fields),
-                        customer_hierarchy=customer_hierarchy,
+                        customer_hierarchy=charged_customers,
                     ),
                     task_name="spend rollups",
                 )
@@ -1905,12 +1911,15 @@ class DBSpendUpdateWriter:
         else:
             - Regular flow of this method
         """
-        from litellm.accounting.worker import flush_accounting_deliveries
+        from litellm.proxy.proxy_server import general_settings_view
 
-        try:
-            await flush_accounting_deliveries(self, prisma_client, proxy_logging_obj)
-        except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
-            verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
+        if spend_logs_ledger_drains(general_settings_view()):
+            from litellm.accounting.worker import flush_accounting_deliveries
+
+            try:
+                await flush_accounting_deliveries(self, prisma_client, proxy_logging_obj)
+            except Exception:  # noqa: BLE001  # pending deliveries survive outages while legacy queues must still drain
+                verbose_proxy_logger.exception("Accounting delivery flush failed; pending work will retry")
 
         if RedisUpdateBuffer.should_commit_spend_updates_to_redis():
             await self._commit_spend_updates_to_db_with_redis(
