@@ -22,6 +22,7 @@ from typing import Final, TypeVar
 
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
+from litellm.integrations.otel.model.spans import CHANGE_REQUEST_RELATIONS
 from litellm.proxy.db.log_db_metrics import (  # noqa: F401  # legacy module exports
     _is_exception_related_to_db,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     claim_db_io,
@@ -52,7 +53,7 @@ async def _emit_failure(
     call_type: str,
     event_metadata: Mapping[str, str],
     start_time: datetime,
-    error: Exception,
+    error: Exception | str,
 ) -> None:
     end_time: Final = datetime.now()
     try:
@@ -83,7 +84,11 @@ async def db_span(call_type: str, table: str | None, operation: str | None = Non
             yield
         except Exception as e:
             if service_logging is not None and is_exception_related_to_db(e):
-                await _emit_failure(service_logging, call_type, event_metadata, start_time, e)
+                # PostgreSQL constraint errors can contain full workflow rows.
+                reported_error: Final = (
+                    "change request database operation failed" if table in CHANGE_REQUEST_RELATIONS else e
+                )
+                await _emit_failure(service_logging, call_type, event_metadata, start_time, reported_error)
             raise
     if service_logging is None or not witness.touched:
         return
