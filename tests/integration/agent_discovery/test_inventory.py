@@ -633,3 +633,68 @@ def test_expiry_during_rejection_preserves_claim_for_recovery(store, failure):
     retry = store.claim()
     assert retry.scan == claim.scan and retry.cursor == "next"
     assert store.commit(retry, page(prefix + "2"))
+
+
+def test_provider_cooldown_survives_expiry_during_a_slow_write(store):
+    store.put("blue", SOURCE)
+    assert store.commit(store.claim(), page("prior"))
+    store.sync("blue")
+    claim = store.claim()
+    with store.connection() as conn:
+        conn.execute("CREATE SEQUENCE discovery.cooldown_started")
+        conn.execute("""
+            CREATE FUNCTION discovery.slow_cooldown() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('discovery.cooldown_started');
+                PERFORM pg_sleep(1.5);
+                RETURN NEW;
+            END $$
+        """)
+        conn.execute("""
+            CREATE TRIGGER delay_cooldown BEFORE INSERT ON discovery.cooldown
+            FOR EACH ROW EXECUTE FUNCTION discovery.slow_cooldown()
+        """)
+        conn.execute("SET LOCAL statement_timeout = '40s'")
+        conn.execute("SELECT pg_sleep_until(lease_until - interval '1 second') FROM discovery.source")
+    try:
+        assert not store.fail(claim, "throttled", 300)
+        with store.connection() as conn:
+            assert conn.execute("SELECT is_called FROM discovery.cooldown_started").fetchone()["is_called"]
+            row = conn.execute("""
+                SELECT epoch, scan, lease_until < clock_timestamp() AS expired
+                FROM discovery.source WHERE name = 'blue'
+            """).fetchone()
+            assert row == {"epoch": claim.epoch, "scan": claim.scan, "expired": True}
+    finally:
+        with store.connection() as conn:
+            conn.execute("DROP TRIGGER delay_cooldown ON discovery.cooldown")
+            conn.execute("DROP FUNCTION discovery.slow_cooldown()")
+            conn.execute("DROP SEQUENCE discovery.cooldown_started")
+    store.put("alias", SOURCE)
+    assert store.claim() is None
+    assert names(store) == ["prior"]
+    with store.connection() as conn:
+        assert conn.execute("""
+            SELECT deadline > clock_timestamp() + interval '290 seconds' AS cooling FROM discovery.cooldown
+        """).fetchone()["cooling"]
+        conn.execute("UPDATE discovery.cooldown SET deadline = clock_timestamp()")
+    assert store.claim().name in {"blue", "alias"}
+
+
+def test_expired_foreign_and_replayed_claims_cannot_add_cooldown(store, monkeypatch):
+    store.put("blue", SOURCE)
+    claim = store.claim()
+    monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
+    other = Inventory.from_env()
+    try:
+        assert not other.fail(claim, "throttled", 600)
+    finally:
+        other.close()
+    expire(store)
+    assert not store.fail(claim, "throttled", 600)
+    current = store.claim()
+    assert not store.fail(claim, "throttled", 600)
+    assert store.commit(current, page("one"))
+    assert not store.fail(current, "throttled", 600)
+    with store.connection() as conn:
+        assert not conn.execute("SELECT * FROM discovery.cooldown").fetchall()

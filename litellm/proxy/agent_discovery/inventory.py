@@ -130,19 +130,27 @@ class Inventory(Store):
         except _ClaimExpired:
             return
 
+    def _record_cooldown(self, claim: Claim, seconds: int) -> bool:
+        # A provider deadline belongs to the cloud scope. It must survive a late scan rollback.
+        with self.connection() as conn:
+            conn.execute("SELECT name FROM discovery.source WHERE name = %s FOR UPDATE", (claim.name,))
+            saved: Final = conn.execute(
+                """INSERT INTO discovery.cooldown AS c (scope, deadline)
+                   SELECT discovery.scope_key(definition), clock_timestamp() + make_interval(secs => %s)
+                   FROM discovery.source WHERE name = %s AND scan = %s AND epoch = %s
+                     AND installation IS NOT DISTINCT FROM %s AND lease_until > clock_timestamp()
+                   ON CONFLICT (scope) DO UPDATE SET deadline = greatest(c.deadline, excluded.deadline)""",
+                (seconds, claim.name, claim.scan, claim.epoch, self._installation),
+            )
+            return saved.rowcount == 1
+
     def fail(self, claim: Claim, error: str, retry_seconds: int | None = None) -> bool:
+        if retry_seconds and not self._record_cooldown(claim, retry_seconds):
+            return False
         try:
             with self._claim_transaction(claim) as (conn, state):
                 if not state:
                     return False
-                if retry_seconds:
-                    conn.execute(
-                        """INSERT INTO discovery.cooldown AS c (scope, deadline)
-                           SELECT discovery.scope_key(definition), clock_timestamp() + make_interval(secs => %s)
-                           FROM discovery.source WHERE name = %s
-                           ON CONFLICT (scope) DO UPDATE SET deadline = greatest(c.deadline, excluded.deadline)""",
-                        (retry_seconds, claim.name),
-                    )
                 if retry_seconds is None or claim.failures >= 4:
                     self._finish(conn, claim, error, state["pages"], retry_seconds or 0)
                 else:
