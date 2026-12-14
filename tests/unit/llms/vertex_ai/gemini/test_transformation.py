@@ -1554,16 +1554,42 @@ def test_a_tool_result_that_names_no_call_keeps_its_place_among_reordered_result
 
 
 @pytest.mark.parametrize(
-    ("call_ids", "result_ids"),
+    ("call_ids", "result_ids", "sent"),
     [
-        pytest.param(("call_a", "call_b", "call_a"), ("call_a", "call_b", "call_a"), id="two calls share an id"),
-        pytest.param(("call_a", "call_a", "call_a"), ("call_a", "call_a", "call_a"), id="every call shares an id"),
-        pytest.param(("call_a", "call_b", "call_c"), ("call_a", "call_a", "call_c"), id="one call answered twice"),
-        pytest.param(("call_a", "call_b", "call_a"), ("unknown", "call_b", "call_a"), id="shared and unknown ids"),
+        pytest.param(
+            ("call_a", "call_b", "call_a"),
+            ("call_a", "call_b", "call_a"),
+            ("18C", "24C", "2C"),
+            id="two calls share an id",
+        ),
+        pytest.param(
+            ("call_a", "call_a", "call_a"),
+            ("call_a", "call_a", "call_a"),
+            ("18C", "24C", "2C"),
+            id="every call shares an id",
+        ),
+        pytest.param(
+            ("call_a", "call_b", "call_c"),
+            ("call_a", "call_a", "call_c"),
+            ("18C", "24C", "2C"),
+            id="one call answered twice",
+        ),
+        pytest.param(
+            ("call_a", "call_b", "call_a"),
+            ("unknown", "call_b", "call_a"),
+            ("18C", "24C", "2C"),
+            id="shared and unknown ids",
+        ),
+        pytest.param(
+            ("call_a", "call_a", "call_b"),
+            ("call_b", "call_a", "call_a"),
+            ("24C", "2C", "18C"),
+            id="shared ids arrive late",
+        ),
     ],
 )
-def test_tool_results_whose_ids_repeat_keep_their_arrival_order(
-    call_ids: Sequence[str], result_ids: Sequence[str]
+def test_tool_results_whose_ids_repeat_answer_the_calls_sharing_that_id_in_order(
+    call_ids: Sequence[str], result_ids: Sequence[str], sent: Sequence[str]
 ) -> None:
     cities: Final = ("Paris", "Rome", "Oslo")
     messages: Final = [
@@ -1581,11 +1607,7 @@ def test_tool_results_whose_ids_repeat_keep_their_arrival_order(
 
     contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
 
-    assert [part["function_response"]["response"] for part in contents[2]["parts"]] == [
-        {"content": "18C"},
-        {"content": "24C"},
-        {"content": "2C"},
-    ]
+    assert [part["function_response"]["response"]["content"] for part in contents[2]["parts"]] == list(sent)
 
 
 def test_tool_results_for_different_tools_that_share_an_id_each_carry_the_name_of_their_call() -> None:

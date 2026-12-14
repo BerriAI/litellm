@@ -6,10 +6,10 @@ Why separate file? Make it easy to see how transformation works
 
 import os
 import re
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
-from itertools import chain
+from functools import partial, reduce
+from itertools import chain, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.parse import quote
@@ -1249,22 +1249,27 @@ def _gemini_blank_last_user_turn(
     return ContentType(role="user", parts=[PartType(text=" ")])
 
 
-def _answered_call_index(
-    tool_result: Mapping[str, object],
-    calling_message: Mapping[str, object] | None,
-    answered: Collection[int | None],
-    arrival_slot: int,
-) -> int | None:
-    """When several calls share the result's id, the one in the slot the result arrived in wins."""
+def _answered_call_indexes(
+    tool_results: Iterable[Mapping[str, object]], calling_message: Mapping[str, object] | None
+) -> Sequence[int | None]:
+    """Results whose id several calls share answer those calls in order.
+
+    A call sitting in the arrival slot of a result that names no call is left for the last of them.
+    """
     tool_calls: Final = cast(  # cast-ok: the caller builds this list from typed tool calls
         Sequence[Mapping[str, object]], (calling_message or {}).get("tool_calls") or ()
     )
-    unanswered: Final = tuple(
-        index
-        for index in answered_tool_call_indexes(tool_result.get("tool_call_id"), tool_calls)
-        if index not in answered
+    candidates: Final = tuple(
+        answered_tool_call_indexes(result.get("tool_call_id"), tool_calls) for result in tool_results
     )
-    return arrival_slot if arrival_slot in unanswered else next(iter(unanswered), None)
+    unmatched_slots: Final = frozenset(slot for slot, indexes in enumerate(candidates) if not indexes)
+
+    def answer(answered: Sequence[int | None], indexes: Sequence[int]) -> Sequence[int | None]:
+        unanswered: Final = tuple(index for index in indexes if index not in answered)
+        preferred: Final = tuple(index for index in unanswered if index not in unmatched_slots)
+        return (*answered, next(iter(preferred or unanswered), None))
+
+    return reduce(answer, candidates, ())
 
 
 def _in_tool_call_order(results: Sequence[tuple[int | None, Sequence[PartType]]]) -> Sequence[PartType]:
@@ -1305,6 +1310,7 @@ def gemini_convert_messages_with_history(
 
     msg_i = 0
     tool_call_responses: Final[list[tuple[int | None, Sequence[PartType]]]] = []
+    run_call_indexes: Sequence[int | None] = ()
     vertex_credentials = None
     request_settings: Final = cast(Mapping[str, object], litellm_params or {})  # cast-ok: untyped shared signature
     drop_params: Final = drops_unsupported_params(request_settings.get("drop_params"))
@@ -1500,12 +1506,12 @@ def gemini_convert_messages_with_history(
             ## APPEND TOOL CALL MESSAGES ##
             tool_call_message_roles = ["tool", "function"]
             if msg_i < len(messages) and messages[msg_i]["role"] in tool_call_message_roles:
-                answered_call_index = _answered_call_index(
-                    messages[msg_i],
-                    last_message_with_tool_calls,
-                    {index for index, _ in tool_call_responses},
-                    len(tool_call_responses),
-                )
+                if not tool_call_responses:
+                    run_call_indexes = _answered_call_indexes(
+                        takewhile(lambda message: message["role"] in tool_call_message_roles, messages[msg_i:]),
+                        last_message_with_tool_calls,
+                    )
+                answered_call_index = run_call_indexes[len(tool_call_responses)]
                 _part = convert_to_gemini_tool_call_result(
                     messages[msg_i],
                     last_message_with_tool_calls,
