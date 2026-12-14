@@ -281,8 +281,12 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("organization_id", GetStringValue(teamResp.OrganizationID, d.Get("organization_id").(string)))
 
 	metadata, tags, alertEmails := splitTeamMetadata(teamResp.Metadata)
-	if _, declared := d.Get("metadata").(map[string]interface{})["logging"]; !declared {
+	declaredMeta := d.Get("metadata").(map[string]interface{})
+	if _, declared := declaredMeta["logging"]; !declared {
 		delete(metadata, "logging")
+	}
+	if _, declared := declaredMeta["team_member_key_duration"]; !declared {
+		delete(metadata, "team_member_key_duration")
 	}
 	d.Set("metadata", metadata)
 	if err := readLoggingCallbacks(d, teamResp.Metadata); err != nil {
@@ -825,7 +829,7 @@ func splitTeamMetadata(raw map[string]interface{}) (map[string]string, []string,
 			tags = toStringSlice(v)
 		case "soft_budget_alerting_emails":
 			alertEmails = toStringSlice(v)
-		case "team_member_budget_id", "team_member_key_duration":
+		case "team_member_budget_id":
 		default:
 			if s, ok := v.(string); ok {
 				metadata[k] = s

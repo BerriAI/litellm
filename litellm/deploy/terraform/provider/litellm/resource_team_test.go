@@ -1484,6 +1484,19 @@ func TestTeamReadMapsMemberLimitsFromBudgetTableAndMetadata(t *testing.T) {
 	if meta["department"] != "platform" {
 		t.Errorf("metadata department = %v, want platform", meta["department"])
 	}
+
+	dDeclared := newTeamResourceData(t, map[string]interface{}{
+		"team_alias": "eng",
+		"metadata":   map[string]interface{}{"department": "platform", "team_member_key_duration": "14d"},
+	})
+	dDeclared.SetId("team-1")
+	if err := resourceLiteLLMTeamRead(dDeclared, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read with declared metadata failed: %v", err)
+	}
+	declaredMeta := dDeclared.Get("metadata").(map[string]interface{})
+	if declaredMeta["team_member_key_duration"] != "14d" {
+		t.Errorf("declared metadata team_member_key_duration = %v, want 14d", declaredMeta["team_member_key_duration"])
+	}
 }
 
 func TestTeamUpdateMetadataPreservesOmittedModelLimitsAndKeyDuration(t *testing.T) {
