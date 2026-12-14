@@ -2,7 +2,9 @@
 Unit tests for Prometheus user and team count metrics
 """
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -33,34 +35,37 @@ def cleanup_prometheus_registry():
             pass
 
 
-def _sql_matches(where, row):
+type _Row = Mapping[str, str | float | None]
+
+
+def _condition_matches(field: str, condition: object, row: _Row) -> bool:
+    if field == "OR" and isinstance(condition, list):
+        return any(_sql_matches(branch, row) for branch in condition)
+    if field == "AND" and isinstance(condition, list):
+        return all(_sql_matches(branch, row) for branch in condition)
+    if isinstance(condition, dict):
+        assert list(condition) == ["not"], f"unsupported operator {condition} on {field}"
+        return row[field] is not None and row[field] != condition["not"]
+    return row[field] == condition
+
+
+def _sql_matches(where: Mapping[str, object], row: _Row) -> bool:
     """Evaluate a Prisma `where` the way PostgreSQL does, where `team_id <> 'x'` is not true for a NULL team_id.
 
     Prisma documents that `not` leaves out NULL rows unless NULL is matched separately
     (https://www.prisma.io/docs/orm/reference/prisma-client-reference#not, read 2026-12-14).
     """
-    results = []
-    for field, condition in where.items():
-        if field == "OR":
-            results.append(any(_sql_matches(branch, row) for branch in condition))
-        elif field == "AND":
-            results.append(all(_sql_matches(branch, row) for branch in condition))
-        elif isinstance(condition, dict):
-            assert list(condition) == ["not"], f"unsupported operator in {where}"
-            results.append(row[field] is not None and row[field] != condition["not"])
-        else:
-            results.append(row[field] == condition)
-    return all(results)
+    return all(_condition_matches(field, condition, row) for field, condition in where.items())
 
 
 class _KeyTable:
-    def __init__(self, rows):
-        self._rows = rows
+    def __init__(self, rows: Sequence[_Row]) -> None:
+        self._rows: Final = rows
 
-    async def find_many(self, where, **_):
+    async def find_many(self, where: Mapping[str, object], **_: object) -> list[UserAPIKeyAuth]:
         return [UserAPIKeyAuth(**row) for row in self._rows if _sql_matches(where, row)]
 
-    async def count(self, where):
+    async def count(self, where: Mapping[str, object]) -> int:
         return len(await self.find_many(where))
 
 
@@ -207,7 +212,7 @@ class TestPrometheusUserTeamCountMetrics:
     async def test_initialize_api_key_budget_metrics_emits_keys_without_a_team(self, prometheus_logger):
         from litellm.proxy import proxy_server
 
-        rows = [
+        rows: Final[tuple[_Row, ...]] = (
             {"token": "hash-no-team", "key_alias": "no-team", "team_id": None, "spend": 25.0, "max_budget": 100.0},
             {"token": "hash-team", "key_alias": "team", "team_id": "team-a", "spend": 10.0, "max_budget": 50.0},
             {
@@ -217,14 +222,14 @@ class TestPrometheusUserTeamCountMetrics:
                 "spend": 0.0,
                 "max_budget": 5.0,
             },
-        ]
-        prisma = MagicMock()
+        )
+        prisma: Final = MagicMock()
         prisma.db.litellm_verificationtoken = _KeyTable(rows)
 
         with patch.object(proxy_server, "prisma_client", prisma):
             await prometheus_logger._initialize_api_key_budget_metrics()
 
-        remaining_budget_by_alias = {
+        remaining_budget_by_alias: Final = {
             row["key_alias"]: REGISTRY.get_sample_value(
                 "litellm_remaining_api_key_budget_metric",
                 {"hashed_api_key": row["token"], "api_key_alias": row["key_alias"]},
