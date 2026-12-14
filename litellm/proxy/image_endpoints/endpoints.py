@@ -51,6 +51,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
     openai_error_type,
     relayable_headers,
     relayed_provider_specific_fields,
+    under_caller_headers,
 )
 from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
 from litellm.proxy.route_llm_request import route_request
@@ -355,7 +356,7 @@ async def image_generation(
             litellm_call_id, failure_row_response_cost(_REQUEST_FIELDS.validate_python(data))
         )
         if isinstance(failure, ProxyException):
-            failure.headers = {**relayable_headers(failure.headers or {}), **failure_headers}
+            failure.headers = under_caller_headers(relayable_headers(failure.headers or {}), failure_headers)
             raise failure
         if isinstance(failure, HTTPException):
             raise proxy_exception_from_http_exception(failure, failure_headers)

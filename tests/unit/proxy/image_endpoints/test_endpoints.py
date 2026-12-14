@@ -1413,19 +1413,23 @@ def test_image_generation_preserves_raised_proxy_exception_fields(monkeypatch: p
         param="prompt",
         code=422,
         provider_specific_fields={"moderation_stage": "input"},
-        headers={"Retry-After": "9"},
+        headers={"Retry-After": "9", "X-LiteLLM-Call-ID": "other-call"},
     )
     monkeypatch.setattr(litellm, "callbacks", [_PreCallProxyException(raised_error)])
     client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
     try:
         with client:
-            response: Final = _send_generation(client)
+            response: Final = client.post(
+                "/v1/images/generations",
+                json={"model": "A", "prompt": "a dog"},
+                headers={"x-litellm-call-id": "current-call"},
+            )
     finally:
         ProxyLogging._callback_capabilities_cache.clear()
 
     assert response.status_code == 422, response.text
     assert response.headers.get("retry-after") == "9"
-    assert "x-litellm-call-id" in response.headers
+    assert response.headers.get_list("x-litellm-call-id") == ["current-call"]
     error: Final = response.json()["error"]
     assert error["message"] == "proxy rewritten"
     assert error["provider_specific_fields"] == {"moderation_stage": "input"}
