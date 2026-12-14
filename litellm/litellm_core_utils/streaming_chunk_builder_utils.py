@@ -761,10 +761,10 @@ class ChunkProcessor:
         def add_name_piece(
             key: tuple[_ToolCallKey, Literal["name", "custom_name"]], piece: str, *, starts_another_call: bool
         ) -> None:
-            if starts_another_call or key not in name_pieces:
-                name_pieces[key] = [piece]
-            else:
-                name_pieces[key].append(piece)
+            if starts_another_call:
+                name_pieces.pop((key[0], "name"), None)
+                name_pieces.pop((key[0], "custom_name"), None)
+            name_pieces.setdefault(key, []).append(piece)
 
         for chunk in tool_call_chunks:
             choices = chunk["choices"]

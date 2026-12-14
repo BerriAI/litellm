@@ -1875,6 +1875,28 @@ def test_get_combined_tool_content_keeps_the_name_when_a_later_delta_changes_the
     assert [(tool_call.id, tool_call.function.name) for tool_call in combined] == [("call_final", "get_weather")] * 2
 
 
+def test_get_combined_tool_content_returns_the_later_kind_of_call_when_an_upstream_reuses_an_index() -> None:
+    processor = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {"index": 0, "id": "call_custom", "custom": {"name": "run_script", "input": ""}},
+            {"index": 0, "id": "call_function", "function": {"name": "get_weather", "arguments": "{}"}},
+            {"index": 1, "id": "call_function", "function": {"name": "get_weather", "arguments": "{}"}},
+            {"index": 1, "id": "call_custom", "custom": {"name": "run_script", "input": ""}},
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.type) for tool_call in combined] == [
+        ("call_function", "function"),
+        ("call_custom", "custom"),
+    ]
+    assert isinstance(combined[0], ChatCompletionMessageToolCall)
+    assert combined[0].function.name == "get_weather"
+
+
 def test_stream_chunk_builder_joins_a_tool_name_split_across_deltas() -> None:
     chunks: Final = (
         _legacy_stream_chunk(
