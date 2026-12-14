@@ -416,5 +416,19 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "humain": {
+    "base_url": "https://api.node.humain.com/v1",
+    "api_key_env": "HUMAIN_NODE_API_KEY",
+    "api_base_env": "HUMAIN_NODE_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    },
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/responses",
+      "/v1/messages",
+      "/v1/embeddings"
+    ]
   }
 }
