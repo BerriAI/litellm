@@ -61,7 +61,7 @@ def takes_profiles(
         and not is_byok
         and not spec_path
         and auth_type not in (MCPAuth.true_passthrough, MCPAuth.oauth_delegate)
-        and not (auth_type == MCPAuth.oauth2 and delegated)
+        and not delegated
     )
 
 
@@ -91,7 +91,7 @@ def _missing_credentials(profile: MCPAuthProfile) -> tuple[str, ...]:
             fields: Final = (
                 ("client_id", profile.client_id),
                 ("client_secret", profile.client_secret),
-                ("token_url", profile.token_url),
+                ("token_url", (profile.token_url or "").strip()),
             )
             return tuple(name for name, value in fields if not value)
         case _:  # pragma: no cover - exhaustiveness guard, unreachable while the union holds

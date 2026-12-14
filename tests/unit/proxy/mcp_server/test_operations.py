@@ -51,6 +51,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
 from litellm.proxy.mcp_server import operations, rest_endpoints
 from litellm.proxy.mcp_server.auth_profile_selection import (
     MissingProfile,
+    ProfileUnavailable,
     unusable_profile_detail,
 )
 from litellm.proxy.mcp_server.faults.list_outcomes import ServerListFault
@@ -3094,19 +3095,18 @@ async def test_an_unusable_profile_is_refused_before_the_tool_is_checked(
 
 
 @pytest.mark.asyncio
-async def test_a_server_without_profiles_serves_default_when_grants_are_unreadable(
+async def test_a_server_without_profiles_refuses_unreadable_grants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     upstream: Final = ProfileUpstream()
     server: Final = tickets_server(profiles=())
     install_profile_manager(monkeypatch, profile_manager(server, upstream))
 
-    result: Final = await call_tickets_add(
-        server, UserAPIKeyAuth(api_key="hashed-key", object_permission_id="unreadable-row")
-    )
+    with pytest.raises(HTTPException) as refused:
+        await call_tickets_add(server, UserAPIKeyAuth(api_key="hashed-key", object_permission_id="unreadable-row"))
 
-    assert not result.is_error
-    assert upstream.authorizations("tools/call") == ("Bearer default-credential",)
+    assert refused.value.status_code == 503
+    assert upstream.request_count() == 0
 
 
 @pytest.mark.asyncio
@@ -3431,18 +3431,17 @@ async def test_a_profile_token_failure_keeps_the_default_credentials_status_with
         ),
     ],
 )
-async def test_get_prompt_reports_a_profile_refusal_as_an_invalid_request(
+async def test_get_prompt_preserves_non_token_profile_refusals(
     monkeypatch: pytest.MonkeyPatch, granted: str, refusal: str
 ) -> None:
     upstream: Final = ProfileUpstream()
     install_profile_manager(monkeypatch, profile_manager(tickets_server(), upstream))
     request: Final = GetPromptRequest(params=GetPromptRequestParams(name="tickets-anything"))
 
-    with pytest.raises(MCPError) as failure:
+    with pytest.raises(ProfileUnavailable) as failure:
         await GatewayOperations().execute(request, prepare_context(caller_granted(granted)))
 
-    assert failure.value.error.code == INVALID_REQUEST
-    assert failure.value.error.message == refusal
+    assert failure.value.detail == refusal
     assert upstream.request_count() == 0
 
 

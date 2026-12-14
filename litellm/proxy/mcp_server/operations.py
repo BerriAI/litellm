@@ -79,6 +79,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
 )
 from litellm.proxy.mcp_server.auth_profile_selection import (
     ProfileUnavailable,
+    RejectedToken,
     UnusableProfile,
     raise_unusable_profile,
     resolve_effective_servers,
@@ -4264,7 +4265,9 @@ async def _execute_get_prompt(
             request_state=params.request_state,
             allow_input_required=context.wire_compat is WireCompat.MODERN,
         )
-    except ProfileUnavailable as error:  # other HTTPExceptions keep main's wire error
+    except ProfileUnavailable as error:
+        if not isinstance(error.reason, RejectedToken):
+            raise
         raise MCPError(code=INVALID_REQUEST, message=_http_detail_message(error.detail)) from error
 
 

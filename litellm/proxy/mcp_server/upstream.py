@@ -357,7 +357,11 @@ async def resolve_upstream_auth(
             return None, extra_headers
         case Error(err):
             record_auth_resolution(server.server_id, AuthResolution.failed)
-            if isinstance(spec.config, ClientCredentialsConfig) and spec.config.profile_id is not None:
+            if (
+                isinstance(spec.config, ClientCredentialsConfig)
+                and spec.config.profile_id is not None
+                and err.tag in ("misconfigured", "upstream_unavailable")
+            ):
                 raise_unusable_profile(RejectedToken.from_tag(server.server_id, spec.config.profile_id, err.tag))
             if err.tag == "unauthorized" and isinstance(spec.config, AuthorizationCodeConfig):
                 # authorization_code's missing per-user token -> the per-server browser-OAuth
