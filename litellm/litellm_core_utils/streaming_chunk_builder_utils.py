@@ -324,6 +324,13 @@ class _ToolCallAccumulator:
     provider_specific_fields: Mapping[str, object] | None = None
 
 
+def _append_name_fragment(accumulated: str | None, fragment: str) -> str:
+    """Join a name split across deltas, keeping a single copy when a relay repeats the whole name on every delta."""
+    if accumulated == fragment:
+        return fragment
+    return (accumulated or "") + fragment
+
+
 class _ToolCallChunk(TypedDict):
     choices: ReadOnly[Sequence[_ToolCallChoice]]
 
@@ -795,31 +802,51 @@ class ChunkProcessor:
                         function = tool_call.get("function", {})
                         if isinstance(function, dict):
                             if fragment_name := function.get("name"):
-                                tool_call_map[index] = replace(tool_call_map[index], name=fragment_name)
+                                tool_call_map[index] = replace(
+                                    tool_call_map[index],
+                                    name=_append_name_fragment(tool_call_map[index].name, fragment_name),
+                                )
                         else:
                             # function is an object
-                            if function_name := getattr(function, "name", None):
-                                tool_call_map[index] = replace(tool_call_map[index], name=function_name)
+                            function_name: object = getattr(function, "name", None)
+                            if function_name and isinstance(function_name, str):
+                                tool_call_map[index] = replace(
+                                    tool_call_map[index],
+                                    name=_append_name_fragment(tool_call_map[index].name, function_name),
+                                )
 
                         custom = tool_call.get("custom")
                         if isinstance(custom, dict):
                             if custom_name := custom.get("name"):
-                                tool_call_map[index] = replace(tool_call_map[index], custom_name=custom_name)
+                                tool_call_map[index] = replace(
+                                    tool_call_map[index],
+                                    custom_name=_append_name_fragment(tool_call_map[index].custom_name, custom_name),
+                                )
                     else:
                         # tool_call is an object
                         if hasattr(tool_call, "id") and tool_call.id:
                             tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
-                        if object_function_name := getattr(getattr(tool_call, "function", None), "name", None):
-                            tool_call_map[index] = replace(tool_call_map[index], name=object_function_name)
+                        object_function_name: object = getattr(getattr(tool_call, "function", None), "name", None)
+                        if object_function_name and isinstance(object_function_name, str):
+                            tool_call_map[index] = replace(
+                                tool_call_map[index],
+                                name=_append_name_fragment(tool_call_map[index].name, object_function_name),
+                            )
 
                         object_custom: ChatCompletionDeltaCustomToolCallPayload | None = getattr(
                             tool_call, "custom", None
                         )
                         if object_custom is not None:
-                            if getattr(object_custom, "name", None):
-                                tool_call_map[index] = replace(tool_call_map[index], custom_name=object_custom.name)
+                            object_custom_name: object = getattr(object_custom, "name", None)
+                            if object_custom_name and isinstance(object_custom_name, str):
+                                tool_call_map[index] = replace(
+                                    tool_call_map[index],
+                                    custom_name=_append_name_fragment(
+                                        tool_call_map[index].custom_name, object_custom_name
+                                    ),
+                                )
 
                     # Preserve provider_specific_fields from streaming chunks
                     provider_fields: object = None
