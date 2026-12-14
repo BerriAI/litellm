@@ -145,7 +145,7 @@ _BACKLOG: Final = """SELECT COUNT(*) FILTER (WHERE state = 'pending') AS pending
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state IN ('pending', 'parked')"""
 _STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery"
-        WHERE is_batch AND right(request_id, char_length($1::text)) <> $1::text) AS batch_count,
+        WHERE is_batch AND right(delivery_id, char_length($1::text)) <> $1::text) AS batch_count,
     pg_total_relation_size('"LiteLLM_SpendLogDelivery"') AS table_bytes"""
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
 SET state = 'parked', attempts = attempts + 1, last_error = 'UndecodablePayload'

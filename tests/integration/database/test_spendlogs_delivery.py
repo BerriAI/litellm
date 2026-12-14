@@ -1048,6 +1048,7 @@ def test_a_fresh_claim_reads_only_fresh_rows_behind_a_large_due_retry_backlog(
 def test_the_storage_report_counts_batch_rows_without_reading_a_large_non_batch_table(
     delivery_database: psycopg.Connection[tuple[object, ...]], batch_rows: int
 ) -> None:
+    from litellm.litellm_core_utils.internal_call_metadata import BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
     from litellm.repositories.accounting_delivery_repository import _STORAGE
 
     delivery_database.execute(
@@ -1064,9 +1065,11 @@ def test_the_storage_report_counts_batch_rows_without_reading_a_large_non_batch_
     ).fetchone()
     assert table_pages is not None and table_pages[0] > 1000
 
-    counted: Final = delivery_database.execute(_STORAGE).fetchone()
+    storage: Final = _STORAGE.replace("$1", "%(suffix)s")
+    suffix: Final = {"suffix": BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX}
+    counted: Final = delivery_database.execute(storage, suffix).fetchone()
     assert counted is not None and counted[0] == batch_rows
-    explained: Final = delivery_database.execute(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {_STORAGE}").fetchone()
+    explained: Final = delivery_database.execute(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {storage}", suffix).fetchone()
     assert explained is not None
     plan: Final = explained[0][0]["Plan"]
     assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < table_pages[0] / 20, plan
