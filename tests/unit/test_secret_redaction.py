@@ -268,6 +268,22 @@ torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"""
             id="reason_already_in_the_message",
         ),
         pytest.param(
+            "litellm.APIConnectionError: upstream said no\nsecond line of the reason\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "RuntimeError: upstream said no\nsecond line of the reason",
+            "litellm.APIConnectionError: upstream said no\nsecond line of the reason",
+            id="multi_line_reason_already_in_the_message",
+        ),
+        pytest.param(
+            "OpenAIException - ValueError: unknown adapter, check the adapter field\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "ValueError: unknown adapter",
+            "OpenAIException - ValueError: unknown adapter, check the adapter field",
+            id="reason_already_named_before_the_traceback",
+        ),
+        pytest.param(
             "lookup failed\nTraceback (most recent call last):\n"
             '  File "/srv/app/main.py", line 3, in handler\n'
             "KeyError: 'deployment'\n\n"
