@@ -44,7 +44,7 @@ createdb "$PGDATABASE"
 psql -1 -v ON_ERROR_STOP=1 -q -f "$root/litellm/proxy-extras/litellm_proxy_extras/migrations/20261105000000_scheduled_job_runs/migration.sql"
 cd "$temp"
 if [[ "${1:-}" == --suite ]]; then
-    python -m pytest --noconftest -q "$root/tests/unit/proxy/agent_discovery/test_contracts.py" "$here"
+    python -m pytest --noconftest -q "$root/tests/unit/proxy/agent_endpoints/test_discovery_contracts.py" "$here"
     exit
 fi
 cat > "$CONFIG_FILE_PATH" <<'YAML'
