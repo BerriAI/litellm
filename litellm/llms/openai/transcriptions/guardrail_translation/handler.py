@@ -711,6 +711,8 @@ def _fits(
 ) -> bool:
     if not all(map(_copies, sent, window)):
         return False
+    if len(sent) > 1 and extra == sent:
+        return True
     uncopied: Final = sum((Counter(text) - Counter(copy) for text, copy in zip(sent, window)), Counter[str]())
     return not any(_resembles(piece, uncopied) for piece in extra)
 
