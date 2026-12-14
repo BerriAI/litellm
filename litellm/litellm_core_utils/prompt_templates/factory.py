@@ -1346,6 +1346,13 @@ def _called_tool_name(tool_call_id: str, tool_calls: Sequence[Mapping[str, objec
     return name if isinstance(name, str) else None
 
 
+def tool_call_position(tool_call_id: object, tool_calls: Sequence[Mapping[str, object]]) -> int:
+    """Where ``tool_call_id`` sits among ``tool_calls``, or after all of them when none matches."""
+    call_ids: Final = tuple(_tool_call_id_prefix(call.get("id")) for call in tool_calls)
+    prefix: Final = _tool_call_id_prefix(tool_call_id)
+    return call_ids.index(prefix) if prefix and prefix in call_ids else len(call_ids)
+
+
 def _is_strict_base64(value: str) -> bool:
     try:
         base64.b64decode(value, validate=True)

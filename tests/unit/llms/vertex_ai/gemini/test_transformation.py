@@ -1588,9 +1588,10 @@ def test_gemini_conversion_sends_speech_metadata_to_a_tts_model_missing_from_the
 
 
 def test_gemini_conversion_drops_speech_metadata_for_a_tts_model_missing_from_the_cost_map_with_drop_params() -> None:
-    assert _convert_speech_text(
-        {"style": "Whisper"}, model="gemini-speech-style-unlisted-tts", drop_params=True
-    ) == _text_part()
+    assert (
+        _convert_speech_text({"style": "Whisper"}, model="gemini-speech-style-unlisted-tts", drop_params=True)
+        == _text_part()
+    )
 
 
 def test_gemini_conversion_reads_the_speech_metadata_flag_of_the_calling_provider(
@@ -1665,3 +1666,36 @@ def test_gemini_conversion_rejects_speech_metadata_on_an_assistant_message_unles
         messages=messages, model=SPEECH_TTS_MODEL, custom_llm_provider="vertex_ai", litellm_params={"drop_params": True}
     )
     assert dropped[1] == {"role": "model", "parts": [{"text": TTS_TEXT}]}
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-3.8-flash"])
+def test_parallel_tool_results_sent_out_of_order_answer_the_calls_they_belong_to(model: str) -> None:
+    cities: Final = ("Paris", "Rome", "Oslo")
+    calls: Final = [
+        {
+            "id": f"call_{city}",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+        }
+        for city in cities
+    ]
+    body: Final = transformation.transform_request_body(
+        messages=[
+            {"role": "user", "content": "Weather in Paris, Rome, and Oslo?"},
+            {"role": "assistant", "content": None, "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "call_Oslo", "content": "Oslo is 2C"},
+            {"role": "tool", "tool_call_id": "call_Paris", "content": "Paris is 18C"},
+            {"role": "tool", "tool_call_id": "call_Rome", "content": "Rome is 24C"},
+            {"role": "user", "content": "Which is warmest?"},
+        ],
+        model=model,
+        optional_params={},
+        custom_llm_provider="vertex_ai",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    contents: Final = body["contents"]
+    called_cities: Final = [part["function_call"]["args"]["city"] for part in contents[1]["parts"]]
+    answers: Final = [part["function_response"]["response"]["content"] for part in contents[2]["parts"]]
+    assert [answer.split(" ")[0] for answer in answers] == called_cities

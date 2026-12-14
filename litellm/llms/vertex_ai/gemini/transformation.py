@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     require_well_formed_slices,
     response_schema_prompt,
     skip_unfetched_media,
+    tool_call_position,
 )
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     get_image_mime_type_from_url,
@@ -1247,6 +1248,21 @@ def _gemini_blank_last_user_turn(
     return ContentType(role="user", parts=[PartType(text=" ")])
 
 
+def _in_tool_call_order(responses: Sequence[tuple[int, PartType]]) -> tuple[PartType, ...]:
+    """Gemini pairs a functionResponse with its functionCall by position when the parts carry no id."""
+    return tuple(part for _, part in sorted(responses, key=lambda response: response[0]))
+
+
+def _answered_tool_calls(message_with_tool_calls: object) -> Sequence[Mapping[str, object]]:
+    fields: Final = as_str_mapping(message_with_tool_calls)
+    tool_calls: Final = fields.get("tool_calls") if fields is not None else None
+    if not isinstance(tool_calls, list):
+        return ()
+    return tuple(
+        call for item in _MESSAGE_PARTS.validate_python(tool_calls) if (call := as_str_mapping(item)) is not None
+    )
+
+
 def _thought_signature_model(model: str | None, base_model: object) -> str | None:
     if model is None or not model.split("/")[-1].isdigit() or not isinstance(base_model, str):
         return model
@@ -1273,7 +1289,7 @@ def gemini_convert_messages_with_history(
     last_message_with_tool_calls = None
 
     msg_i = 0
-    tool_call_responses: list[PartType] = []
+    tool_call_responses: list[tuple[int, PartType]] = []
     vertex_credentials = None
     request_settings: Final = cast(Mapping[str, object], litellm_params or {})  # cast-ok: untyped shared signature
     drop_params: Final = drops_unsupported_params(request_settings.get("drop_params"))
@@ -1469,6 +1485,10 @@ def gemini_convert_messages_with_history(
             ## APPEND TOOL CALL MESSAGES ##
             tool_call_message_roles = ["tool", "function"]
             if msg_i < len(messages) and messages[msg_i]["role"] in tool_call_message_roles:
+                call_position = tool_call_position(
+                    (as_str_mapping(messages[msg_i]) or {}).get("tool_call_id"),
+                    _answered_tool_calls(last_message_with_tool_calls),
+                )
                 _part = convert_to_gemini_tool_call_result(
                     messages[msg_i],
                     last_message_with_tool_calls,
@@ -1482,13 +1502,12 @@ def gemini_convert_messages_with_history(
                 )
                 msg_i += 1
                 # Handle both single part and list of parts (for Computer Use with images)
-                if isinstance(_part, list):
-                    tool_call_responses.extend(_part)
-                else:
-                    tool_call_responses.append(_part)
+                tool_call_responses.extend(
+                    (call_position, part) for part in (_part if isinstance(_part, list) else (_part,))
+                )
             if msg_i < len(messages) and (messages[msg_i]["role"] not in tool_call_message_roles):
                 if len(tool_call_responses) > 0:
-                    contents.append(ContentType(role="user", parts=tool_call_responses))
+                    contents.append(ContentType(role="user", parts=list(_in_tool_call_order(tool_call_responses))))
                     tool_call_responses = []
 
             if msg_i == init_msg_i:  # prevent infinite loops
@@ -1496,7 +1515,7 @@ def gemini_convert_messages_with_history(
                     f"Invalid Message passed in - {messages[msg_i]}. File an issue https://github.com/BerriAI/litellm/issues"
                 )
         if len(tool_call_responses) > 0:
-            contents.append(ContentType(role="user", parts=tool_call_responses))
+            contents.append(ContentType(role="user", parts=list(_in_tool_call_order(tool_call_responses))))
 
         if len(contents) == 0:
             verbose_logger.warning("""
