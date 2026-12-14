@@ -206,12 +206,12 @@ def test_readiness_requires_a_recent_completed_batch(client: TestClient) -> None
     db = Inventory.from_env()
     try:
         with db.connection() as conn:
-            conn.execute("TRUNCATE discovery.progress")
+            conn.execute("TRUNCATE discovery.worker_progress")
         assert client.get("/ready").status_code == 503
         db.collect()
         assert client.get("/ready").status_code == 200
         with db.connection() as conn:
-            conn.execute("UPDATE discovery.progress SET completed_at = now() - interval '61 seconds'")
+            conn.execute("UPDATE discovery.worker_progress SET completed_at = now() - interval '61 seconds'")
         assert client.get("/ready").status_code == 503
     finally:
         db.close()
@@ -236,3 +236,42 @@ def test_resource_traversal_restarts_on_publication_or_deletion(client: TestClie
         assert client.get(continuation).status_code == 409
     finally:
         db.close()
+
+
+def test_revision_and_failed_refresh_restart_traversal(client: TestClient) -> None:
+    from litellm.proxy.agent_discovery.contracts import Page, Source
+
+    client.headers["Authorization"] = "Bearer " + TOKEN
+    db = Inventory.from_env()
+    try:
+        owner = uuid4()
+        desired = {"managed": Source.model_validate(BODY)}
+        db.reconcile(desired, owner, 1)
+        sources = ROOT + "/sources"
+        revision = client.get(sources).json()["generation"]
+        db.reconcile(desired, owner, 2)
+        assert client.get(sources + "?offset=1&generation=" + revision).status_code == 409
+
+        db.put("local", Source.model_validate(BODY))
+        assert db.commit(db.claim(), Page(agents=()))
+        db.sync("local")
+        claim = db.claim()
+        path = ROOT + "/resources"
+        fresh = client.get(path).json()["generation"]
+        assert db.fail(claim, "invalid_page")
+        assert client.get(path + "?offset=1&generation=" + fresh).status_code == 409
+    finally:
+        db.close()
+
+
+def test_manual_revisions_fence_stale_put_and_recreation(client: TestClient) -> None:
+    client.headers["Authorization"] = "Bearer " + TOKEN
+    path = ROOT + "/sources/blue"
+    revision = client.put(path, json=BODY).json()["revision"]
+    conditional = f"{path}?expected_revision={revision}"
+    update = {**BODY, "interval_seconds": 120}
+    assert client.put(conditional, json=update).status_code == 200
+    assert client.put(conditional, json=BODY).status_code == 409
+    assert client.delete(path).status_code == 200
+    assert client.put(path, json=BODY).is_success
+    assert client.put(conditional, json=update).status_code == 409
