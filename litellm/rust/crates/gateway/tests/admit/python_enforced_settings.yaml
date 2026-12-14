@@ -1,0 +1,31 @@
+# The spend log cleanup settings are enforced by the Python proxy's cleanup jobs and the audit logs by its
+# management endpoints, which run beside the gateway in front of it, so a request stays native.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    store_audit_logs: true
+  general_settings:
+    master_key: gateway-key
+    maximum_spend_logs_retention_period: 30d
+    maximum_spend_logs_retention_interval: 1d
+    maximum_autorouter_session_retention_period: 7d
+    maximum_health_check_retention_period: 7d
+    maximum_daily_tag_spend_retention_period: 90d
+    maximum_spend_logs_size: 10GB
+    maximum_spend_logs_cleanup_cron: 0 3 * * *
+    maximum_spend_logs_cleanup_target_size: 5GB
+    maximum_spend_logs_size_check_interval: 1h
+    maximum_spend_logs_cleanup_batch_size: 1000
+    maximum_spend_logs_cleanup_batch_timeout: 30
+    maximum_spend_logs_cleanup_max_batches: 10
+    maximum_spend_logs_cleanup_run_budget: 600
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Any, Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.secret_managers.main import get_secret_str
@@ -32,7 +34,7 @@ class ClarifaiConfig(OpenAIGPTConfig):
     Since Clarifai is OpenAI-compatible, we extend OpenAIGPTConfig.
     """
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get the supported OpenAI params for the given model
         """
@@ -84,7 +86,7 @@ class ClarifaiConfig(OpenAIGPTConfig):
     ) -> tuple[str | None, str | None]:
         return self._get_openai_compatible_provider_info(api_base, api_key)
 
-    def transform_request(self, model, messages, optional_params, litellm_params, headers):
+    def transform_request(self, model: str, messages: list[AllMessageValues], optional_params, litellm_params, headers):
         model = self.get_base_model(model) or model
         return super().transform_request(model, messages, optional_params, litellm_params, headers)
 
@@ -94,10 +96,10 @@ class ClarifaiConfig(OpenAIGPTConfig):
         raw_response: httpx.Response,
         model_response: ModelResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: Mapping[str, object],
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -127,6 +129,7 @@ class ClarifaiConfig(OpenAIGPTConfig):
 
         if response.model is not None:
             response.model = "clarifai/" + model
+            set_hidden_param(response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "clarifai/")
 
         return response
 

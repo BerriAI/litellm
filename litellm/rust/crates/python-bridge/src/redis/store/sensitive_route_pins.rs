@@ -4,15 +4,15 @@ use litellm_redis_store::sensitive_route_pins::SensitiveRoutePins;
 use pyo3::prelude::*;
 
 use super::{duration, kind_error, redis_async, remote};
-use crate::redis::client::NativeRedisClient;
+use crate::redis::client::PyRedisClient;
 
-#[pyclass(frozen, name = "NativeSensitiveRoutePins")]
-pub(crate) struct NativeSensitiveRoutePins(Arc<SensitiveRoutePins>);
+#[pyclass(frozen, name = "SensitiveRoutePins")]
+pub(crate) struct PySensitiveRoutePins(Arc<SensitiveRoutePins>);
 
 #[pymethods]
-impl NativeSensitiveRoutePins {
+impl PySensitiveRoutePins {
     #[new]
-    fn new(client: Option<PyRef<'_, NativeRedisClient>>) -> Self {
+    fn new(client: Option<PyRef<'_, PyRedisClient>>) -> Self {
         Self(Arc::new(SensitiveRoutePins::new(
             client.map(|client| remote(&client)),
         )))
@@ -45,5 +45,9 @@ impl NativeSensitiveRoutePins {
         redis_async(py, "async_set_cache", kind_error, async move {
             store.set(&tenant, &session_id, &model, ttl).await
         })
+    }
+
+    fn flush_local(&self) -> PyResult<()> {
+        self.0.flush_local().map_err(kind_error)
     }
 }

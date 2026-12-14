@@ -18,6 +18,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 import litellm
 from litellm.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.model_cost_table import write
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_TeamTableCachedObj, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import cache_key_object, cache_team_object
@@ -32,6 +33,7 @@ from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.router import Router
 from litellm.types.utils import CallTypesLiteral
+from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.spend_tracking.native_budgets_golden.golden import NATIVE_BUDGETS_PROXY_PATH, Golden
 
 API_KEY: Final = "sk-native-path"
@@ -43,10 +45,6 @@ BODY: Final = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}
 RequestData: TypeAlias = dict[str, object]
 
 
-class _NoDatabase:
-    pass
-
-
 @dataclass(frozen=True, slots=True)
 class Proxy:
     store: SpendCounterStore
@@ -56,12 +54,25 @@ class Proxy:
 
 @pytest.fixture
 def proxy(monkeypatch: pytest.MonkeyPatch) -> Iterator[Proxy]:
+    write(
+        litellm.model_cost,
+        {
+            "gemini/gemini-2.5-pro": {
+                "litellm_provider": "gemini",
+                "mode": "chat",
+                "max_input_tokens": 1048576,
+                "max_output_tokens": 65536,
+                "input_cost_per_token": 0.00000125,
+                "output_cost_per_token": 0.00001,
+            }
+        },
+    )
     store: Final = SpendCounterStore(connect(None).spend_counters())
     cache: Final = UserApiKeyCache()
     logging: Final = ProxyLogging(user_api_key_cache=cache)
     monkeypatch.setattr(proxy_server, "spend_counter_store", store)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
-    monkeypatch.setattr(proxy_server, "prisma_client", _NoDatabase())
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_with_empty_config())
     monkeypatch.setattr(proxy_server, "master_key", "sk-master")
     monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", logging)

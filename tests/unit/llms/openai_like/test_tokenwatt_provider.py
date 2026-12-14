@@ -11,7 +11,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
 _DEFAULT_API_BASE: Final = "https://api.tokenwatt.io/v1"
 _CHAT_COMPLETIONS_URL: Final = f"{_DEFAULT_API_BASE}/chat/completions"
-_UPSTREAM_MODEL: Final = "qwen/qwen3-coder-30b-a3b-instruct"
+_UPSTREAM_MODEL: Final = "qwen/qwen3.8-27b"
 _MODEL: Final = f"tokenwatt/{_UPSTREAM_MODEL}"
 _CHAT_COMPLETION: Final = {
     "id": "chatcmpl_tokenwatt",
