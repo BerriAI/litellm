@@ -19425,15 +19425,30 @@ async def test_update_key_non_admin_resending_stored_permissions_succeeds(monkey
 
 
 @pytest.mark.asyncio
+async def test_prepare_key_update_data_does_not_rewrite_resent_stored_permissions():
+    existing_key_row = _make_personal_key_row_for_alice()
+    existing_key_row.permissions = {"allow_pii_controls": True}
+
+    prepared = await prepare_key_update_data(
+        data=UpdateKeyRequest(key="sk-alice-personal", tpm_limit=42, permissions={"allow_pii_controls": True}),
+        existing_key_row=existing_key_row,
+    )
+
+    assert prepared["tpm_limit"] == 42
+    assert "permissions" not in prepared
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stored", "sent"),
     [
         ({"allow_pii_controls": True}, {"allow_pii_controls": False}),
+        ({"allow_pii_controls": True}, {"allow_pii_controls": 1}),
         ({"allow_pii_controls": True}, {}),
         ({}, {"allow_pii_controls": True}),
         ({}, None),
     ],
-    ids=["value_changed", "cleared", "added", "null"],
+    ids=["value_changed", "int_for_bool", "cleared", "added", "null"],
 )
 async def test_update_key_non_admin_changing_stored_permissions_rejected(monkeypatch, stored, sent):
     mock_prisma_client = AsyncMock()

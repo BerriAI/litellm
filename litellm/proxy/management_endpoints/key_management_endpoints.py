@@ -1429,11 +1429,22 @@ def check_permissions_caller_permission(
 _check_permissions_caller_permission: Final = check_permissions_caller_permission
 
 
-def _resends_stored_permissions(data: UpdateKeyRequest, existing_key_row: LiteLLM_VerificationToken) -> bool:
+def _is_same_json(sent: object, stored: object) -> bool:
+    # `==` alone treats 1 as True, and only an identical JSON encoding keeps the value's type
+    return sent == stored and json.dumps(sent, sort_keys=True) == json.dumps(stored, sort_keys=True)
+
+
+def _resends_stored_permissions(
+    data: UpdateKeyRequest | RegenerateKeyRequest,
+    existing_key_row: LiteLLM_VerificationToken,
+) -> bool:
     return (
         "permissions" in data.model_fields_set
         and data.permissions is not None
-        and data.permissions == (existing_key_row.permissions or {})  # pyright: ignore[reportUnknownMemberType]  # request models declare `permissions` as bare dict
+        and _is_same_json(
+            data.permissions,  # pyright: ignore[reportUnknownMemberType]  # request models declare `permissions` as bare dict
+            existing_key_row.permissions or {},  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # the key row declares `permissions` as bare Dict
+        )
     )
 
 
@@ -3664,6 +3675,8 @@ async def prepare_key_update_data(
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
     if _resends_stored_routes(data, existing_key_row):
         data_json.pop("allowed_routes", None)
+    if _resends_stored_permissions(data, existing_key_row):
+        data_json.pop("permissions", None)
     if (
         data.metadata is not None
         and data.metadata.get("service_account_id") is not None
