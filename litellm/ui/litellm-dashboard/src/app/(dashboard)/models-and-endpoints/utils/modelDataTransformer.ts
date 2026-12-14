@@ -46,9 +46,16 @@ const transformModel = (rawModel: RawModel, getProviderFromModel: (model: string
   const model: RawModel = JSON.parse(JSON.stringify(rawModel));
   const litellmParams = model.litellm_params;
   const modelInfo = model.model_info;
+  const auditInfo = modelInfo?.db_model
+    ? {
+        ...(!modelInfo.created_by && typeof model.created_by === "string" ? { created_by: model.created_by } : {}),
+        ...(!modelInfo.created_at && typeof model.created_at === "string" ? { created_at: model.created_at } : {}),
+      }
+    : {};
 
   return {
     ...model,
+    model_info: modelInfo ? { ...modelInfo, ...auditInfo } : modelInfo,
     provider: resolveProvider(litellmParams.model, litellmParams.custom_llm_provider, getProviderFromModel),
     input_cost: costPerMillionTokens(modelInfo?.input_cost_per_token),
     output_cost: costPerMillionTokens(modelInfo?.output_cost_per_token),
