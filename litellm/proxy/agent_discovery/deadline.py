@@ -11,7 +11,7 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
-from .cloud import Throttled, read_page
+from .cloud import Retryable, Throttled, read_page
 from .contracts import Page, Source
 
 PAGE_SECONDS: Final = 8
@@ -73,8 +73,9 @@ def _receive(child: subprocess.Popen[bytes], payload: bytes, deadline: float) ->
         raise PermissionError
     if child.returncode == 3:
         raise ValueError("invalid provider page")
-    if child.returncode == 4:
-        raise Throttled(output.decode("ascii"))
+    if child.returncode in (4, 5):
+        failure: Final = Throttled if child.returncode == 4 else Retryable
+        raise failure(output.decode("ascii"))
     if child.returncode:
         raise OSError("discovery reader failed")
     return Page.model_validate_json(output)
@@ -88,9 +89,9 @@ def read_input() -> int:
         return 2
     except ValueError:
         return 3
-    except Throttled as error:
+    except Retryable as error:
         sys.stdout.write(str(error.retry_after))
-        return 4
+        return 4 if isinstance(error, Throttled) else 5
     except OSError:
         return 1
     sys.stdout.buffer.write(page.model_dump_json().encode("utf-8"))

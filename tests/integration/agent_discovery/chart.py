@@ -1,5 +1,6 @@
 import json
 import subprocess
+from tempfile import NamedTemporaryFile
 
 import yaml
 
@@ -44,15 +45,17 @@ for mode in ("true", "false"):
     before = render(mode, False)
     assert render(mode, False, "--set", "discovery.registry=legacy") == before
     assert render(mode, False, "--set", "discovery=legacy") == before
+    assert render(mode, False, "--set-string", "discovery.enabled=false") == before
     after = render(mode, True)
     extra = after.keys() - before.keys()
     assert sorted(kind for kind, _ in extra) == ["Deployment", "Service", "ServiceAccount"]
     pod = next(after[key]["spec"]["template"] for key in extra if key[0] == "Deployment")
     assert pod["spec"]["automountServiceAccountToken"] is False
-    for revision in (41, 42):
-        custom = render(
-            mode, True, "--set", f"discovery.revision={revision},discovery.automountServiceAccountToken=true"
-        )
+    for revision in (41, 42, 20261214, 9007199254740991):
+        with NamedTemporaryFile("w", suffix=".yaml") as values:
+            yaml.safe_dump({"discovery": {"revision": revision, "automountServiceAccountToken": True}}, values)
+            values.flush()
+            custom = render(mode, True, "-f", values.name)
         custom_spec = next(custom[key]["spec"]["template"]["spec"] for key in extra if key[0] == "Deployment")
         assert custom_spec["automountServiceAccountToken"] is True
         custom_env = custom_spec["containers"][0]["env"]
@@ -118,7 +121,8 @@ for invalid in (
     "sources=[]",
     'sources=""',
     "sources=0",
-    'enabled="false"',
+    'enabled="true"',
+    "revision=9007199254740992",
     'resources={"limits":{"memory":"1Gi"}}',
     'resources={"limits":{"cpu":null,"memory":null}}',
     'resources={"limits":{"cpu":"0m","memory":"1Gi"}}',

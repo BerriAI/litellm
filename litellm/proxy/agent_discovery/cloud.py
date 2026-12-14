@@ -14,14 +14,19 @@ from .contracts import Page, Source, parse
 LIMIT: Final = 2 * 1024 * 1024
 
 
-class Throttled(OSError):
+class Retryable(OSError):
     def __init__(self, delay: str) -> None:
         self.retry_after = _retry_seconds(delay.strip())
 
 
+class Throttled(Retryable):
+    pass
+
+
 def _retry_seconds(delay: str) -> int:
     if delay.isascii() and delay.isdigit():
-        return min(int(delay), 2**31 - 1) if len(delay) <= 10 else 2**31 - 1
+        digits: Final = delay.lstrip("0") or "0"
+        return min(int(digits), 2**31 - 1) if len(digits) <= 10 else 2**31 - 1
     try:
         return max(0, math.ceil(parsedate_to_datetime(delay).timestamp() - time.time()))
     except (ValueError, TypeError, OverflowError, OSError):
@@ -46,8 +51,8 @@ def _get(url: str, params: Mapping[str, str], token: str) -> object:
                 raise PermissionError
             if response.status_code == 429:
                 raise Throttled(response.headers.get("Retry-After", "60"))
-            if response.status_code >= 500:
-                raise OSError
+            if response.status_code == 408 or response.status_code >= 500:
+                raise Retryable(response.headers.get("Retry-After", "0"))
             if response.status_code != 200:
                 raise ValueError("unexpected listing response")
             payload: Final = bytearray()
@@ -122,7 +127,7 @@ def _agentcore(source: Source, cursor: str | None) -> object:
             raise Throttled(metadata.get("HTTPHeaders", {}).get("retry-after", "")) from None
         if status and 400 <= status < 500 and status != 408:
             raise ValueError("invalid AgentCore request") from None
-        raise OSError from None
+        raise Retryable(metadata.get("HTTPHeaders", {}).get("retry-after", "0")) from None
 
 
 class _AgentCore(Protocol):
