@@ -18,7 +18,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import fastapi
 import httpx
 import jwt
-import orjson
+import meteorjson
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from starlette.routing import Route
@@ -3900,27 +3900,27 @@ async def test_centralized_common_checks_routes_header_tags_to_litellm_metadata(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("rust_auth_stores")
-async def test_centralized_common_checks_drops_caller_sent_system_tags_before_budget_checks():
+async def test_centralized_common_checks_drops_caller_sent_system_tags_before_budget_checks() -> None:
     from fastapi import Request
     from starlette.datastructures import URL
 
     import litellm.proxy.proxy_server as _proxy_server_mod
 
-    route = "/v1/chat/completions"
-    request = Request(scope={"type": "http", "method": "POST", "headers": [], "query_string": b""})
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(scope={"type": "http", "method": "POST", "headers": [], "query_string": b""})
     request._url = URL(url=route)
-    request_data: dict = {
+    request_data: Final[dict[str, object]] = {
         "model": "gpt-5",
-        "tags": ["litellm:ai-tool:claude-code", "tenant:acme"],
+        "tags": ["litellm:ai-tool:claude-code", "LITELLM_AI_TOOL:cursor:team:t", "tenant:acme"],
         "metadata": {"tags": ["litellm:ai-tool:cursor", "app:a"]},
     }
-    seen_by_common_checks: dict = {}
+    seen_by_common_checks: Final[dict[str, object]] = {}
 
-    async def record_request_body(*_args, **kwargs):
+    async def record_request_body(*_args: object, **kwargs: dict[str, object]) -> None:
         seen_by_common_checks.update(copy.deepcopy(kwargs["request_body"]))
 
-    attrs = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
-    originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
+    attrs: Final = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
+    originals: Final = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
     try:
         for k, v in attrs.items():
             setattr(_proxy_server_mod, k, v)
@@ -3941,8 +3941,7 @@ async def test_centralized_common_checks_drops_caller_sent_system_tags_before_bu
         for k, v in originals.items():
             setattr(_proxy_server_mod, k, v)
 
-    assert seen_by_common_checks["tags"] == ["tenant:acme"]
-    assert seen_by_common_checks["metadata"]["tags"] == ["app:a"]
+    assert (seen_by_common_checks["tags"], seen_by_common_checks["metadata"]) == (["tenant:acme"], {"tags": ["app:a"]})
 
 
 @pytest.mark.asyncio
@@ -8814,7 +8813,7 @@ class TestCheckTeamMemberModelBudgetWithFallback:
         assert request_data["model"] == "gpt-4o-mini"
         expected_body: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hello"}]}
         assert request._json == expected_body
-        assert orjson.loads(request._body) == expected_body
+        assert meteorjson.loads(request._body) == expected_body
         assert request.scope["parsed_body"][1] == expected_body
         assert "auth_injected_metadata" not in request._json
         assert request.scope["path_params"]["model"] == "gpt-4o-mini"
@@ -12859,6 +12858,73 @@ async def test_blocked_cached_key_is_refused_before_the_body_is_read() -> None:
 
     assert refusal.code == "401", refusal.message
     assert "Key is blocked" in refusal.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked, expected_code", ((True, "401"), (False, "429")), ids=("blocked", "rate-limited"))
+async def test_cached_key_refused_before_the_body_keeps_its_status_when_team_callback_settings_are_malformed(
+    blocked: bool, expected_code: str
+) -> None:
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "legacy-team-callbacks-key"
+    cached_key: Final = UserAPIKeyAuth(
+        token=hash_token(api_key),
+        blocked=blocked,
+        rpm_limit=1,
+        models=["gpt-5.6"],
+        team_metadata={
+            "callback_settings": {"success_callback": ["langfuse"], "callback_vars": {"not_a_real_callback_var": "x"}}
+        },
+    )
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+
+    refusal: Final = await _refusal_before_body(cached_key, api_key, limiter)
+
+    assert refusal.code == expected_code, refusal.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked, expected_code", ((True, "401"), (False, "429")), ids=("blocked", "rate-limited"))
+@pytest.mark.parametrize(
+    "team_entry",
+    (
+        pytest.param({"team_id": "team-config", "success_callback": "langfuse"}, id="lone-callback-name"),
+        pytest.param({"team_id": "team-config", "success_callback": ["langfuse"], "langfuse_hosst": "x"}, id="unknown-var"),
+        pytest.param({"team_id": "team-config", "callback_vars": "x"}, id="callback-vars-not-an-object"),
+        pytest.param({"success_callback": ["langfuse"]}, id="entry-without-team-id"),
+    ),
+)
+async def test_cached_key_refused_before_the_body_keeps_its_status_when_config_team_settings_are_malformed(
+    team_entry: dict[str, object], blocked: bool, expected_code: str
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "config-team-callbacks-key"
+    cached_key: Final = UserAPIKeyAuth(
+        token=hash_token(api_key), blocked=blocked, rpm_limit=1, models=["gpt-5.6"], team_id="team-config"
+    )
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+    proxy_config: Final = ProxyConfig()
+    proxy_config.config = {"litellm_settings": {"default_team_settings": [team_entry]}}
+
+    with patch("litellm.proxy.proxy_server.proxy_config", proxy_config):
+        refusal: Final = await _refusal_before_body(cached_key, api_key, limiter)
+
+    assert refusal.code == expected_code, refusal.message
 
 
 @pytest.mark.asyncio

@@ -11501,6 +11501,29 @@ async def _drive_passthrough_request_and_capture_logging(
 
 
 @pytest.mark.asyncio
+async def test_pass_through_request_honors_a_team_redaction_flag_beside_malformed_callback_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="test-key",
+        team_id="test-team",
+        team_metadata={
+            "callback_settings": {"callback_vars": {"turn_off_message_logging": True, "bogus_var": "x"}},
+        },
+    )
+
+    status_code, logging_obj = await _drive_passthrough_request_and_capture_logging(user_api_key_dict)
+
+    assert status_code == 200
+    assert logging_obj is not None
+    assert should_redact_message_logging(logging_obj.model_call_details) is True
+
+
+@pytest.mark.asyncio
 async def test_pass_through_request_wires_team_callbacks():
     """LIT-5152 regression: pass_through_request must resolve team-level logging
     callbacks from key/team metadata and wire them into the Logging object, the
@@ -13722,6 +13745,37 @@ def test_update_metadata_with_tags_in_header_with_tags(mock_request):
     result = _update_metadata_with_tags_in_header(request=request, metadata=metadata)
 
     assert result == {"existing": "value", "tags": ["tag1", "tag2", "tag3"]}
+
+
+def test_pass_through_metadata_drops_reserved_tags_and_keeps_the_verified_ai_tool_tags(mock_request):
+    request = mock_request(headers={"x-litellm-tags": "LITELLM_AI_TOOL:cursor:team:other, mine"})
+    request.state.litellm_ai_tool_budget_tags = ("LITELLM_AI_TOOL:claude-code:team:platform",)
+
+    result = _update_metadata_with_tags_in_header(
+        request=request,
+        metadata={"tags": ["LITELLM_AI_TOOL:claude-code:team:other", "LITELLM_REGION_EU"]},
+    )
+
+    assert result == {"tags": ["LITELLM_REGION_EU", "mine", "LITELLM_AI_TOOL:claude-code:team:platform"]}
+
+
+@pytest.mark.parametrize("tags", ["env:prod", {"env": "prod"}])
+def test_pass_through_metadata_leaves_a_client_tags_value_that_is_not_a_list_as_sent(mock_request, tags):
+    result = _update_metadata_with_tags_in_header(request=mock_request(headers={}), metadata={"tags": tags})
+
+    assert result == {"tags": tags}
+
+
+@pytest.mark.parametrize("tags", ["env:prod", {"env": "prod"}])
+def test_pass_through_metadata_still_charges_the_ai_tool_tag_when_the_client_tags_value_is_not_a_list(
+    mock_request, tags
+):
+    request = mock_request(headers={})
+    request.state.litellm_ai_tool_budget_tags = ("LITELLM_AI_TOOL:claude-code:team:platform",)
+
+    result = _update_metadata_with_tags_in_header(request=request, metadata={"tags": tags})
+
+    assert result == {"tags": ["LITELLM_AI_TOOL:claude-code:team:platform"]}
 
 
 def test_get_response_headers_filters_excluded_custom_headers():
