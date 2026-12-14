@@ -277,8 +277,14 @@ class AgentResource:
         if agent is None:
             return {}
         shown: Final = redact_sensitive_agent_fields((agent,), is_admin=is_admin, request_base_url=request_base_url)[0]
+        redacted: Final = shown.model_dump(mode="json", include=config.keys() & (PROPOSABLE_FIELDS | ADMIN_ONLY_FIELDS))
+        card: Final = redacted.get("agent_card_params")
+        # An empty destination identifies a custom agent. A proxy URL would prompt the author to replace it.
         return {
-            **shown.model_dump(mode="json", include=config.keys() & (PROPOSABLE_FIELDS | ADMIN_ONLY_FIELDS)),
+            **redacted,
+            **(
+                {"agent_card_params": {**card, "url": ""}} if isinstance(card, dict) and _card_url(config) == "" else {}
+            ),
             "static_headers": None,
             "identity": config.get("identity") if is_admin else None,
             **(

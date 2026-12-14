@@ -198,3 +198,26 @@ async def test_an_impersonated_member_can_name_only_a_team_they_belong_to(monkey
         assert (outside.status_code, absent.status_code, unnamed.status_code) == (403, 403, 403)
         assert outside.json() == absent.json()
         assert (_proposals_for(own), _proposals_for(other)) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_custom_create_keeps_its_empty_destination_in_the_author_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with routed_world(monkeypatch) as world:
+        team: Final = await world.team([MEMBER])
+        author: Final = UserAPIKeyAuth(user_id="ana", team_id=UI_TEAM_ID, user_role=LitellmUserRoles.INTERNAL_USER)
+        reviewer: Final = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_ADMIN)
+        card: Final = {"name": "Custom", "protocolVersion": "1.0", "url": "", "description": "Invoices"}
+        change: Final = {**new_agent(), "agent_card_params": card}
+        async with world.signed_in(author) as client:
+            submitted: Final = await client.post("/v1/change_requests", json=_propose(change, team))
+            assert submitted.status_code == 200, submitted.text
+            path: Final = f"/v1/change_requests/{submitted.json()['id']}"
+        async with world.signed_in(reviewer) as client:
+            rejected: Final = await client.post(f"{path}/decide", json={"deploy": False})
+            assert rejected.status_code == 200
+        async with world.signed_in(author) as client:
+            item: Final = await client.get(path)
+            assert item.json()["status"] == "rejected"
+            assert item.json()["config"]["agent_card_params"]["url"] == ""
