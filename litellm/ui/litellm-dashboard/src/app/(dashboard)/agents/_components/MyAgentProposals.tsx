@@ -125,9 +125,9 @@ const RetryDeletion = ({ agent, expectedVersion, team, accessToken, onChanged }:
       await proposeAgentChangeCall(accessToken, deletion);
       toast.success(t("agents.info.toasts.proposed"));
     } catch (error) {
+      setSubmitting(false);
       toast.error(t("agents.info.toasts.proposeFailed"), { description: extractProxyErrorMessage(error) });
     } finally {
-      setSubmitting(false);
       onChanged();
     }
   };
@@ -170,10 +170,16 @@ const MyAgentProposals: React.FC<MyAgentProposalsProps> = ({
   const { t, i18n } = useTranslation();
   const liveById = useMemo(() => new Map((agents ?? []).map((agent) => [agent.agent_id, agent])), [agents]);
 
+  const pendingDeletions = new Set(
+    proposals
+      .filter((item) => item.config === null && item.status === "proposed" && !item.out_of_date)
+      .map((item) => item.resource_id),
+  );
+
   const retryAction = (proposal: ChangeRequest, live: RetryTarget | undefined) => {
     if (!agents || !accessToken || !isRetryable(proposal)) return null;
     if (proposal.config === null) {
-      if (!live || proposal.is_create) return null;
+      if (!live || proposal.is_create || pendingDeletions.has(proposal.resource_id)) return null;
       const team = teams?.find((item) => item.team_id === proposal.team_id);
       if (!team) return null;
       return (

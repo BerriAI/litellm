@@ -168,6 +168,25 @@ describe("MyAgentProposals", () => {
     expect(screen.queryByText("Update")).not.toBeInTheDocument();
   });
 
+  it("prevents a second deletion retry while refreshing and while its replacement is pending", async () => {
+    const user = userEvent.setup();
+    const previous = proposal({ status: "rejected", config: null });
+    const pending = proposal({ id: "cr-2", config: null });
+    vi.mocked(proposeAgentChangeCall).mockResolvedValue(pending);
+    const props = { agents: [liveAgent], accessToken: "test-token", teams: [team], onChanged: vi.fn() };
+    const { rerender } = render(<MyAgentProposals {...props} proposals={[previous]} />);
+
+    await user.click(screen.getByRole("button", { name: /again/ }));
+    await user.click(await screen.findByRole("button", { name: "Propose deletion" }));
+    expect(props.onChanged).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: /again/ })).toBeDisabled();
+    rerender(<MyAgentProposals {...props} proposals={[pending, previous]} />);
+    expect(screen.queryByRole("button", { name: /again/ })).not.toBeInTheDocument();
+    rerender(<MyAgentProposals {...props} proposals={[previous]} />);
+    expect(screen.getByRole("button", { name: /again/ })).toBeEnabled();
+    expect(proposeAgentChangeCall).toHaveBeenCalledTimes(1);
+  });
+
   it("reloads a withdrawn deletion after the proxy refuses the retry", async () => {
     const user = userEvent.setup();
     const onChanged = vi.fn();
