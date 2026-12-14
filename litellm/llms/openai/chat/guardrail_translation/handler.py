@@ -30,6 +30,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     replayed_tool_search_tool_names,
 )
+from litellm.constants import JSON_MODE_PREAMBLE_TEXT_KEY
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -78,6 +80,8 @@ from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageToolCall,
+    ChatCompletionTokenLogprob,
+    ChoiceLogprobs,
     Choices,
     Delta,
     GenericGuardrailAPIInputs,
@@ -97,6 +101,7 @@ if TYPE_CHECKING:
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 _REFUSAL_CONTENT_POSITION: Final = -1
+_JSON_MODE_PREAMBLE_TEXT_POSITION: Final = -2
 _REFUSAL_FIELD: Final = "refusal"
 
 
@@ -604,6 +609,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     task_mappings=tuple(mapping for mapping, _ in server_tool_call_tasks),
                 )
 
+            for choice in response.choices:
+                if getattr(choice, "logprobs", None) is not None:
+                    choice.logprobs = _without_alternative_tokens(choice.logprobs)
+
         verbose_proxy_logger.debug("OpenAI Chat Completions: Processed output response: %s", response)
 
         return response
@@ -1008,6 +1017,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     refusal_key: tuple[int, int | None] = (choice.index, _REFUSAL_CONTENT_POSITION)
                     combined_texts[refusal_key] = combined_texts.get(refusal_key, "") + refusal
 
+                if (preamble := _choice_json_mode_preamble_text(choice)) is not None:
+                    preamble_key: tuple[int, int | None] = (choice.index, _JSON_MODE_PREAMBLE_TEXT_POSITION)
+                    combined_texts[preamble_key] = combined_texts.get(preamble_key, "") + preamble
+
                 if content is None:
                     continue
 
@@ -1105,6 +1118,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             texts_to_check.append(refusal)
             text_task_mappings.append((choice_idx, _REFUSAL_CONTENT_POSITION))
 
+        preamble: Final = _choice_json_mode_preamble_text(choice)
+        if preamble is not None:
+            texts_to_check.append(preamble)
+            text_task_mappings.append((choice_idx, _JSON_MODE_PREAMBLE_TEXT_POSITION))
+
         # Process tool calls if they exist
         if tool_calls is not None and isinstance(tool_calls, list):
             for tool_call_idx, tool_call in enumerate(tool_calls):
@@ -1154,8 +1172,18 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
             choice = cast(Choices, response.choices[choice_idx])
 
+            if (
+                getattr(choice, "logprobs", None) is not None
+                and _mapped_text(choice, content_idx_optional) != guardrail_response
+            ):
+                choice.logprobs = None
+
             if content_idx_optional == _REFUSAL_CONTENT_POSITION:
                 _write_choice_refusal(choice, guardrail_response)
+                continue
+
+            if content_idx_optional == _JSON_MODE_PREAMBLE_TEXT_POSITION:
+                _write_choice_json_mode_preamble_text(choice, guardrail_response)
                 continue
 
             # Handle content
@@ -1383,8 +1411,11 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         # Iterate through all responses and update content, matching each chunk's
         # choice by its index field: on n>1 streams a chunk usually carries one
         # choice at list position 0 whose index names the logical choice.
+        rewritten_choice_indices: Final = frozenset(choice_idx for choice_idx, _ in guardrail_map)
         for response in responses:
             for choice in response.choices:
+                if choice.index in rewritten_choice_indices and getattr(choice, "logprobs", None) is not None:
+                    choice.logprobs = None
                 if isinstance(choice, litellm.StreamingChoices):
                     content = choice.delta.content
                 elif isinstance(choice, litellm.Choices):
@@ -1396,6 +1427,13 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 if refusal_key in guardrail_map and choice_refusal(choice) is not None:
                     _write_choice_refusal(choice, "" if refusal_key in already_set else guardrail_map[refusal_key])
                     already_set[refusal_key] = True
+
+                preamble_key: tuple[int, int | None] = (choice.index, _JSON_MODE_PREAMBLE_TEXT_POSITION)
+                if preamble_key in guardrail_map and _choice_json_mode_preamble_text(choice) is not None:
+                    _write_choice_json_mode_preamble_text(
+                        choice, "" if preamble_key in already_set else guardrail_map[preamble_key]
+                    )
+                    already_set[preamble_key] = True
 
                 if content is None:
                     continue
@@ -1541,14 +1579,58 @@ def _choice_has_content_to_scan(choice: Choices | StreamingChoices) -> bool:
     body: Final = choice.message if isinstance(choice, Choices) else choice.delta
     return (
         choice_refusal(choice) is not None
+        or _choice_json_mode_preamble_text(choice) is not None
         or (isinstance(body.content, str) and bool(body.content))
         or (isinstance(body.tool_calls, list) and len(body.tool_calls) > 0)
         or bool(anthropic_server_tool_call_params(body))
     )
 
 
+def _mapped_text(choice: Choices, content_idx: int | None) -> object:
+    if content_idx == _REFUSAL_CONTENT_POSITION:
+        return choice_refusal(choice)
+    if content_idx == _JSON_MODE_PREAMBLE_TEXT_POSITION:
+        return _choice_json_mode_preamble_text(choice)
+    content: Final = choice.message.content
+    if isinstance(content, list) and content_idx is not None:
+        item: Final[object] = content[content_idx]
+        return stream_item_field(item, "text")
+    return content
+
+
+def _without_alternative_tokens(logprobs: object) -> ChoiceLogprobs | None:
+    if not isinstance(logprobs, ChoiceLogprobs) or (logprobs.content is None and logprobs.refusal is None):
+        return None
+    return ChoiceLogprobs.model_validate(
+        {
+            "content": _selected_tokens_only(logprobs.content),
+            "refusal": _selected_tokens_only(logprobs.refusal),
+        }
+    )
+
+
+def _selected_tokens_only(
+    tokens: Sequence[ChatCompletionTokenLogprob] | None,
+) -> tuple[ChatCompletionTokenLogprob, ...] | None:
+    if tokens is None:
+        return None
+    return tuple(token.model_copy(update={"top_logprobs": []}) for token in tokens)
+
+
 def _write_choice_refusal(choice: Choices | StreamingChoices, refusal: str) -> None:
     setattr(choice_payload(choice), _REFUSAL_FIELD, refusal)
+
+
+def _choice_json_mode_preamble_text(choice: object) -> str | None:
+    fields: Final = as_str_mapping(stream_item_field(choice_payload(choice), "provider_specific_fields"))
+    preamble: Final = fields.get(JSON_MODE_PREAMBLE_TEXT_KEY) if fields is not None else None
+    return preamble if isinstance(preamble, str) and preamble else None
+
+
+def _write_choice_json_mode_preamble_text(choice: Choices | StreamingChoices, preamble: str) -> None:
+    payload: Final = choice.message if isinstance(choice, Choices) else choice.delta
+    existing: Final = as_str_mapping(payload.provider_specific_fields) or {}
+    payload.provider_specific_fields = {**existing, JSON_MODE_PREAMBLE_TEXT_KEY: preamble}
 
 
 def _choice_rewritable_texts(choice: Choices | StreamingChoices) -> Iterator[tuple[tuple[int, int | None], str]]:
@@ -1558,6 +1640,10 @@ def _choice_rewritable_texts(choice: Choices | StreamingChoices) -> Iterator[tup
     refusal: Final = stream_item_field(choice_payload(choice), _REFUSAL_FIELD)
     if isinstance(refusal, str):
         yield (choice.index, _REFUSAL_CONTENT_POSITION), refusal
+    fields: Final = as_str_mapping(stream_item_field(choice_payload(choice), "provider_specific_fields"))
+    preamble: Final = fields.get(JSON_MODE_PREAMBLE_TEXT_KEY) if fields is not None else None
+    if isinstance(preamble, str):
+        yield (choice.index, _JSON_MODE_PREAMBLE_TEXT_POSITION), preamble
 
 
 def _stream_chunk_choices(item: object) -> Sequence[object]:

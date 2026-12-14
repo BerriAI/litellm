@@ -2815,6 +2815,76 @@ async def test_handle_logging_proxy_only_error_syncs_normalized_call_type(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "callback_vars, redacted",
+    [
+        pytest.param({"langfuse_secret_key": "os.environ/LANGFUSE_SECRET_KEY"}, False, id="env-reference-var"),
+        pytest.param({"turn_off_message_logging": "os.environ/REDACT"}, True, id="env-reference-redaction-flag"),
+    ],
+)
+async def test_handle_logging_proxy_only_error_logs_a_refused_key_whose_team_vars_reference_env(
+    callback_vars: dict[str, str], redacted: bool
+) -> None:
+    from litellm.proxy._types import ProxyErrorTypes
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging
+
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "messages": [{"role": "user", "content": "hi"}]}
+    with (
+        patch.object(Logging, "async_failure_handler", new=AsyncMock(return_value=None)),
+        patch.object(Logging, "failure_handler", return_value=None),
+        patch("litellm.proxy.utils.threading"),
+    ):
+        await ProxyLogging(user_api_key_cache=UserApiKeyCache())._handle_logging_proxy_only_error(
+            request_data=request_data,
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key="test_key",
+                team_id="team-legacy",
+                team_metadata={"callback_settings": {"success_callback": ["langfuse"], "callback_vars": callback_vars}},
+            ),
+            route="/chat/completions",
+            original_exception=HTTPException(status_code=401, detail="Key is blocked"),
+            error_type=ProxyErrorTypes.auth_error,
+        )
+
+    logging_obj: Final = request_data["litellm_logging_obj"]
+    assert isinstance(logging_obj, Logging)
+    assert "langfuse_secret_key" not in logging_obj.standard_callback_dynamic_params
+    assert bool(logging_obj.standard_callback_dynamic_params.get("turn_off_message_logging")) is redacted
+
+
+@pytest.mark.asyncio
+async def test_handle_logging_proxy_only_error_logs_a_refused_key_redacted_when_its_logging_settings_fail_to_load() -> (
+    None
+):
+    from litellm.proxy._types import ProxyErrorTypes
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import ProxyLogging
+
+    proxy_config: Final = ProxyConfig()
+    proxy_config.config = {"litellm_settings": {"default_team_settings": [{"success_callback": ["langfuse"]}]}}
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "messages": [{"role": "user", "content": "hi"}]}
+    with (
+        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
+        patch.object(Logging, "async_failure_handler", new=AsyncMock(return_value=None)),
+        patch.object(Logging, "failure_handler", return_value=None),
+        patch("litellm.proxy.utils.threading"),
+    ):
+        await ProxyLogging(user_api_key_cache=UserApiKeyCache())._handle_logging_proxy_only_error(
+            request_data=request_data,
+            user_api_key_dict=UserAPIKeyAuth(api_key="test_key", team_id="team-config"),
+            route="/chat/completions",
+            original_exception=HTTPException(status_code=401, detail="Key is blocked"),
+            error_type=ProxyErrorTypes.auth_error,
+        )
+
+    logging_obj: Final = request_data["litellm_logging_obj"]
+    assert isinstance(logging_obj, Logging)
+    assert str(logging_obj.standard_callback_dynamic_params.get("turn_off_message_logging")).lower() == "true"
+
+
+@pytest.mark.asyncio
 async def test_during_call_hook_parallel_execution():
     """
     Test that multiple guardrails in during_call_hook are executed in parallel.
@@ -3614,7 +3684,7 @@ def _anthropic_thinking_sse(deltas: int) -> list[bytes]:
 @pytest.mark.asyncio
 async def test_record_served_stream_output_lets_the_event_loop_run_while_assembling_the_stream():
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.proxy.utils import ProxyLogging
 
     logging_obj: Final = Logging(
@@ -3642,7 +3712,7 @@ async def test_record_served_stream_output_lets_the_event_loop_run_while_assembl
     done.set()
     await counter
 
-    assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == ("final answer",)
+    assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == (ServedChoiceText("final answer"),)
     assert turns_during > 0
 
 
@@ -3739,7 +3809,7 @@ async def test_stream_ends_without_waiting_for_served_output_and_logging_still_s
     from litellm.caching.caching import DualCache
     from litellm.integrations.custom_logger import CustomLogger
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.litellm_core_utils.token_counter import _count_offload_limiter_for_this_loop
     from litellm.proxy.utils import ProxyLogging
 
@@ -3791,7 +3861,7 @@ async def test_stream_ends_without_waiting_for_served_output_and_logging_still_s
         offload_limiter.release_on_behalf_of(holder)
 
     assert served == events
-    assert await asyncio.wait_for(served_texts_seen_by_logging, timeout=5) == ("final answer",)
+    assert await asyncio.wait_for(served_texts_seen_by_logging, timeout=5) == (ServedChoiceText("final answer"),)
 
 
 @pytest.mark.asyncio
@@ -3799,7 +3869,7 @@ async def test_streams_wait_for_their_served_output_once_background_rebuilds_hit
     from litellm.caching.caching import DualCache
     from litellm.integrations.custom_logger import CustomLogger
     from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
     from litellm.litellm_core_utils.token_counter import _count_offload_limiter_for_this_loop
     from litellm.proxy.utils import _MAX_BACKGROUND_SERVED_OUTPUT_REBUILDS, ProxyLogging
 
