@@ -73,5 +73,6 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 flate2 = "1.1.10"
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+url.workspace = true
 wiremock.workspace = true
 zstd = "0.14.4"
