@@ -1289,13 +1289,14 @@ class BaseResponsesAPIStreamingIterator:
 
     @property
     def relayed_no_billable_output(self) -> bool:
-        """Whether a consumer leaving now leaves nothing to bill: no text, tool arguments, or reasoning were relayed, and
-        no terminal event or failure log billed the stream."""
+        """Whether a consumer leaving now leaves nothing to bill: no text, tool arguments, reasoning, or web searches were
+        relayed, and no terminal event or failure log billed the stream."""
         return not (
             self._replays_stored_stream
             or self._billed_without_disconnect()
             or self._usage_of_the_response_failed_while_read_on() is not None
             or self._relayed_billable_output
+            or self._relayed_web_search_calls
         )
 
     def _billed_without_disconnect(self) -> bool:

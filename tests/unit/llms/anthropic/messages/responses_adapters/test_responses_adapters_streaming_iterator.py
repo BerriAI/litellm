@@ -1545,7 +1545,7 @@ class _SearchesThenHangingProviderStream(httpx.AsyncByteStream):
 
 
 @pytest.mark.parametrize("model_has_router_fallbacks", [False, True])
-def test_a_disconnect_right_after_the_search_blocks_keeps_each_search_in_the_partial_response(
+def test_a_disconnect_right_after_the_search_blocks_bills_each_search_as_provider_output(
     model_has_router_fallbacks: bool,
 ) -> None:
     searches: Final = tuple(
@@ -1558,7 +1558,7 @@ def test_a_disconnect_right_after_the_search_blocks_keeps_each_search_in_the_par
         for call_id, query in (("ws_0abc", "latest Python release"), ("ws_0def", "Python 3.15 release date"))
     )
 
-    async def _disconnect_after_the_search_blocks() -> tuple[str, ...] | None:
+    async def _disconnect_after_the_search_blocks() -> tuple[tuple[str, ...] | None, bool]:
         provider_stream: Final = ResponsesAPIStreamingIterator(
             response=httpx.Response(200, stream=_SearchesThenHangingProviderStream(searches)),
             model="gpt-5.4-nano",
@@ -1579,12 +1579,19 @@ def test_a_disconnect_right_after_the_search_blocks_keeps_each_search_in_the_par
         ).async_anthropic_sse_wrapper()
         await _read_until_blocks_close(sse, 2 * len(searches))
         partial: Final = sse.partial_response_on_disconnect()
+        left_before_provider_output: Final = sse.relayed_no_provider_output
         await sse.aclose()
         if partial is None:
-            return None
-        return tuple(item.id for item in partial.response.output if isinstance(item, ResponseFunctionWebSearch))
+            return None, left_before_provider_output
+        return (
+            tuple(item.id for item in partial.response.output if isinstance(item, ResponseFunctionWebSearch)),
+            left_before_provider_output,
+        )
 
-    assert asyncio.run(_disconnect_after_the_search_blocks()) == ("ws_0abc", "ws_0def")
+    billed_searches, left_before_provider_output = asyncio.run(_disconnect_after_the_search_blocks())
+
+    assert billed_searches == ("ws_0abc", "ws_0def")
+    assert left_before_provider_output is False, "relayed searches are provider output the proxy must settle"
 
 
 class _ChatCompletionChunks:
