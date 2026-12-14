@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"sort"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/go-cty/cty"
@@ -216,6 +217,31 @@ func ResourceLiteLLMTeam() *schema.Resource {
 				ForceNew:    true,
 				Description: "One of 'guaranteed_throughput' or 'best_effort_throughput'; only settable at creation",
 			},
+			"router_settings_fallbacks": {
+				Type:        schema.TypeList,
+				Optional:    true,
+				Description: "Team-scoped model fallback rules stored under router_settings.fallbacks without modifying other router_settings keys",
+				Elem: &schema.Resource{
+					Schema: map[string]*schema.Schema{
+						"model": {
+							Type:         schema.TypeString,
+							Required:     true,
+							ValidateFunc: validation.StringIsNotEmpty,
+							Description:  "The primary model name to configure fallbacks for",
+						},
+						"fallback_models": {
+							Type:        schema.TypeList,
+							Required:    true,
+							MinItems:    1,
+							Description: "Ordered list of fallback model names",
+							Elem: &schema.Schema{
+								Type:         schema.TypeString,
+								ValidateFunc: validation.StringIsNotEmpty,
+							},
+						},
+					},
+				},
+			},
 		},
 	}
 }
@@ -242,6 +268,12 @@ func resourceLiteLLMTeamCreate(d *schema.ResourceData, m interface{}) error {
 			return err
 		}
 		teamData["metadata"] = metadata
+	}
+
+	if fallbacks := buildTeamRouterSettingsFallbacks(d); len(fallbacks) > 0 {
+		teamData["router_settings"] = map[string]interface{}{
+			"fallbacks": fallbacks,
+		}
 	}
 
 	resp, err := MakeRequest(client, "POST", endpointTeamNew, teamData)
@@ -402,6 +434,9 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	if teamResp.AllowedPassthroughRoutes != nil {
 		d.Set("allowed_passthrough_routes", teamResp.AllowedPassthroughRoutes)
 	}
+	if err := readTeamRouterSettingsFallbacks(d, teamResp.RouterSettings); err != nil {
+		return err
+	}
 	var memberModelMaxBudget map[string]interface{}
 	if teamResp.TeamMemberBudgetTable != nil {
 		memberModelMaxBudget = teamResp.TeamMemberBudgetTable.ModelMaxBudget
@@ -434,7 +469,8 @@ func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 	teamData := buildTeamData(d, d.Id())
 	declared, hasMetadata := teamData["metadata"].(map[string]interface{})
 	callbacksChanged := d.HasChange(loggingCallbackAttr)
-	if hasMetadata || callbacksChanged {
+	fallbacksChanged := d.HasChange("router_settings_fallbacks")
+	if hasMetadata || callbacksChanged || fallbacksChanged {
 		current, err := getTeamInfo(client, d.Id())
 		if err != nil {
 			return err
@@ -442,28 +478,36 @@ func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 		if current == nil {
 			return fmt.Errorf("team %s not found", d.Id())
 		}
-		var metadata map[string]interface{}
-		if callbacksChanged && !d.HasChange("metadata") && !d.HasChange("soft_budget_alerting_emails") {
-			metadata = make(map[string]interface{}, len(current.Metadata))
-			maps.Copy(metadata, current.Metadata)
-		} else {
-			oldDeclared, _ := d.GetChange("metadata")
-			metadata = mergeTeamMetadata(current.Metadata, oldDeclared.(map[string]interface{}), declared, teamData)
-		}
-		if callbacksChanged {
-			for _, field := range []string{
-				"guardrails", "tags", "prompts", "team_member_key_duration", "allowed_passthrough_routes",
-				"model_rpm_limit", "model_tpm_limit",
-			} {
-				if _, sending := teamData[field]; sending || d.HasChange(field) {
-					delete(metadata, field)
+		if hasMetadata || callbacksChanged {
+			var metadata map[string]interface{}
+			if callbacksChanged && !d.HasChange("metadata") && !d.HasChange("soft_budget_alerting_emails") {
+				metadata = make(map[string]interface{}, len(current.Metadata))
+				maps.Copy(metadata, current.Metadata)
+			} else {
+				oldDeclared, _ := d.GetChange("metadata")
+				metadata = mergeTeamMetadata(current.Metadata, oldDeclared.(map[string]interface{}), declared, teamData)
+			}
+			if callbacksChanged {
+				for _, field := range []string{
+					"guardrails", "tags", "prompts", "team_member_key_duration", "allowed_passthrough_routes",
+					"model_rpm_limit", "model_tpm_limit",
+				} {
+					if _, sending := teamData[field]; sending || d.HasChange(field) {
+						delete(metadata, field)
+					}
+				}
+				if err := writeLoggingCallbackMetadata(d, metadata); err != nil {
+					return err
 				}
 			}
-			if err := writeLoggingCallbackMetadata(d, metadata); err != nil {
-				return err
-			}
+			teamData["metadata"] = metadata
 		}
-		teamData["metadata"] = metadata
+		if fallbacksChanged {
+			teamData["router_settings"] = mergeTeamRouterSettingsFallbacks(
+				current.RouterSettings,
+				buildTeamRouterSettingsFallbacks(d),
+			)
+		}
 	}
 
 	resp, err := MakeRequest(client, "POST", endpointTeamUpdate, teamData)
@@ -667,6 +711,9 @@ func customizeTeamDiff(ctx context.Context, d *schema.ResourceDiff, meta interfa
 	if err := validateLoggingCallbackDiff(ctx, d, meta); err != nil {
 		return err
 	}
+	if err := validateTeamRouterSettingsFallbacks(d); err != nil {
+		return err
+	}
 	clearSet, ok := d.Get("clear_fields").(*schema.Set)
 	if !ok || clearSet == nil || clearSet.Len() == 0 {
 		return nil
@@ -771,6 +818,97 @@ func teamClearableFieldMap() map[string]bool {
 		m[field] = true
 	}
 	return m
+}
+
+func validateTeamRouterSettingsFallbacks(d interface{ Get(string) interface{} }) error {
+	raw, _ := d.Get("router_settings_fallbacks").([]interface{})
+	seen := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		block, _ := item.(map[string]interface{})
+		model, _ := block["model"].(string)
+		if model == "" {
+			continue
+		}
+		if seen[model] {
+			return fmt.Errorf("router_settings_fallbacks has duplicate model %q", model)
+		}
+		seen[model] = true
+		targets, _ := block["fallback_models"].([]interface{})
+		for _, target := range targets {
+			if s, _ := target.(string); s == model {
+				return fmt.Errorf("router_settings_fallbacks: model %q cannot list itself in fallback_models", model)
+			}
+		}
+	}
+	return nil
+}
+
+func buildTeamRouterSettingsFallbacks(d *schema.ResourceData) []map[string]interface{} {
+	raw, _ := d.Get("router_settings_fallbacks").([]interface{})
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]map[string]interface{}, 0, len(raw))
+	for _, item := range raw {
+		block, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		model, _ := block["model"].(string)
+		targets := toStringSlice(block["fallback_models"])
+		out = append(out, map[string]interface{}{
+			model: targets,
+		})
+	}
+	return out
+}
+
+func mergeTeamRouterSettingsFallbacks(server map[string]interface{}, fallbacks []map[string]interface{}) map[string]interface{} {
+	merged := make(map[string]interface{}, len(server)+1)
+	maps.Copy(merged, server)
+	if len(fallbacks) > 0 {
+		merged["fallbacks"] = fallbacks
+	} else {
+		delete(merged, "fallbacks")
+	}
+	return merged
+}
+
+func readTeamRouterSettingsFallbacks(d *schema.ResourceData, routerSettings map[string]interface{}) error {
+	prior, _ := d.Get("router_settings_fallbacks").([]interface{})
+	if len(prior) == 0 {
+		return nil
+	}
+	return d.Set("router_settings_fallbacks", parseTeamRouterSettingsFallbacks(routerSettings))
+}
+
+func parseTeamRouterSettingsFallbacks(routerSettings map[string]interface{}) []map[string]interface{} {
+	if routerSettings == nil {
+		return []map[string]interface{}{}
+	}
+	entries, ok := routerSettings["fallbacks"].([]interface{})
+	if !ok || len(entries) == 0 {
+		return []map[string]interface{}{}
+	}
+	out := make([]map[string]interface{}, 0, len(entries))
+	for _, item := range entries {
+		entry, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		models := make([]string, 0, len(entry))
+		for model := range entry {
+			models = append(models, model)
+		}
+		sort.Strings(models)
+		for _, model := range models {
+			out = append(out, map[string]interface{}{
+				"model":           model,
+				"fallback_models": toStringSlice(entry[model]),
+			})
+		}
+	}
+	return out
 }
 
 func mergeTeamMetadata(server, oldDeclared, newDeclared, teamData map[string]interface{}) map[string]interface{} {

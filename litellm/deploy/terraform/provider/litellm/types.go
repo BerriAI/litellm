@@ -76,6 +76,7 @@ type TeamResponse struct {
 	ModelRPMLimit            map[string]interface{} `json:"model_rpm_limit,omitempty"`
 	ModelTPMLimit            map[string]interface{} `json:"model_tpm_limit,omitempty"`
 	AllowedPassthroughRoutes []string               `json:"allowed_passthrough_routes,omitempty"`
+	RouterSettings           map[string]interface{} `json:"router_settings,omitempty"`
 	TeamMemberBudgetTable    *TeamMemberBudgetTable `json:"team_member_budget_table,omitempty"`
 }
 
