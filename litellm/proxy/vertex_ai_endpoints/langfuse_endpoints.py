@@ -159,6 +159,14 @@ def _build_langfuse_proxy_target(
     return str(updated_url), custom_headers
 
 
+def _secret_key_from_basic_auth(authorization: str) -> str:
+    try:
+        decoded: Final = base64.b64decode(authorization.removeprefix("Basic ")).decode("utf-8")
+    except ValueError:
+        return ""
+    return decoded.partition(":")[2]
+
+
 @router.api_route(
     "/langfuse/{endpoint:path}",
     methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -177,14 +185,7 @@ async def langfuse_proxy_route(
     from litellm.proxy.proxy_server import proxy_config
 
     ## CHECK FOR LITELLM API KEY IN THE QUERY PARAMS - ?..key=LITELLM_API_KEY
-    api_key = request.headers.get("Authorization") or ""
-
-    ## decrypt base64 hash
-    api_key = api_key.replace("Basic ", "")
-
-    decoded_bytes: Final = base64.b64decode(api_key)
-    decoded_str: Final = decoded_bytes.decode("utf-8")
-    api_key = decoded_str.split(":")[1]  # assume api key is passed in as secret key
+    api_key: Final = _secret_key_from_basic_auth(request.headers.get("Authorization") or "")
 
     user_api_key_dict: Final = await user_api_key_auth(request=request, api_key=f"Bearer {api_key}")
 
