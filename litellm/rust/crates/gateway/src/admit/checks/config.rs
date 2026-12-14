@@ -31,10 +31,12 @@ const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that the Rust app honors.
 /// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
 /// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts.
-const HONORED_GENERAL_SETTINGS: [&str; 10] = [
+/// `skill_hub_publish_rpm` only limits Skills Hub routes, which `admit` never admits.
+const HONORED_GENERAL_SETTINGS: [&str; 11] = [
     "supported_db_objects",
     "encryption_algorithm",
     "require_key_mcp_access_defined",
+    "skill_hub_publish_rpm",
     "maximum_spend_logs_cleanup_cron",
     "maximum_spend_logs_cleanup_target_size",
     "maximum_spend_logs_size_check_interval",

@@ -42,6 +42,7 @@ config:
     store_model_in_db: false
     supported_db_objects: [models]
     require_key_mcp_access_defined: false
+    skill_hub_publish_rpm: 45
     token_rate_limit_type: output
     disable_budget_reservation: true
   environment_variables:
