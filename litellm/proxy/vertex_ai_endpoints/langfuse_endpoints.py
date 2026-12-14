@@ -159,13 +159,23 @@ def _build_langfuse_proxy_target(
     return str(updated_url), custom_headers
 
 
-def _secret_key_from_basic_auth(authorization: str) -> str:
+def _basic_auth_fields(authorization: str) -> tuple[str, ...]:
     try:
-        decoded: Final = base64.b64decode(authorization.replace("Basic ", "")).decode("utf-8")
+        return tuple(base64.b64decode(authorization.replace("Basic ", "")).decode("utf-8").split(":"))
     except ValueError:
-        return ""
-    parts: Final = decoded.split(":")
-    return parts[1] if len(parts) > 1 else ""
+        return ()
+
+
+def _secret_key_from_basic_auth(authorization: str) -> str:
+    fields: Final = _basic_auth_fields(authorization)
+    if len(fields) < 2:
+        raise ProxyException(
+            message="Authentication Error, expected Basic credentials of base64(langfuse_public_key:litellm_api_key)",
+            type=ProxyErrorTypes.auth_error,
+            param=None,
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
+    return fields[1]
 
 
 @router.api_route(

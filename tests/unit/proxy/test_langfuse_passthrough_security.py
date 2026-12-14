@@ -299,9 +299,9 @@ def _request_with_authorization(authorization: str | None) -> Request:
         pytest.param("Bearer proxy-virtual-key", id="bearer-scheme"),
     ],
 )
-async def test_langfuse_route_rejects_unusable_basic_credentials_as_unauthenticated(monkeypatch, authorization):
-    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "proxy-master-key")
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+async def test_langfuse_route_rejects_unusable_basic_credentials_before_authenticating(monkeypatch, authorization):
+    authenticate: Final = AsyncMock(return_value=UserAPIKeyAuth())
+    monkeypatch.setattr(langfuse_endpoints, "user_api_key_auth", authenticate)
 
     with pytest.raises(ProxyException) as exc:
         await langfuse_proxy_route(
@@ -311,6 +311,7 @@ async def test_langfuse_route_rejects_unusable_basic_credentials_as_unauthentica
         )
 
     assert str(exc.value.code) == "401", exc.value.message
+    authenticate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
