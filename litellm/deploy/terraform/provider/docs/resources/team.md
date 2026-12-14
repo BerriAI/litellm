@@ -114,6 +114,20 @@ resource "litellm_team" "budget_windows" {
 
 The team has a lifetime cap of $1,000 and separate daily and monthly caps.
 
+### Team with Scoped Router Fallbacks
+
+```hcl
+resource "litellm_team" "engineering" {
+  team_alias = "engineering"
+  models     = ["gpt-4", "gpt-4o", "claude-3-5-sonnet"]
+
+  router_settings_fallbacks {
+    model           = "gpt-4"
+    fallback_models = ["gpt-4o", "claude-3-5-sonnet"]
+  }
+}
+```
+
 ### Team with Per-Member Model Budgets
 
 ```hcl
@@ -129,6 +143,20 @@ resource "litellm_team" "engineering" {
   team_member_model_max_budget = jsonencode({
     "claude-opus" = { budget_limit = 400, time_period = "1d" }
   })
+}
+```
+
+### Clearing Limits vs. Preserving UI-Managed Values
+
+Budget, limit, and model attributes on `litellm_team` are optional and computed. Omitting an attribute leaves whatever value the proxy currently holds untouched, with no diff on future plans. Setting a numeric limit to `0` sends `0` to the proxy. To explicitly clear a limit or budget on the proxy, list the attribute name in `clear_fields` (or set collection attributes to `[]` or `{}`):
+
+```hcl
+resource "litellm_team" "engineering" {
+  team_alias = "engineering"
+
+  # Explicitly clear these limits on the proxy while leaving other omitted fields
+  # (such as models managed in the Admin UI) untouched.
+  clear_fields = ["tpm_limit", "rpm_limit", "max_budget", "budget_duration"]
 }
 ```
 
@@ -167,7 +195,7 @@ The following arguments are supported:
   * `monthly`
   * `yearly`
 
-* `budget_limits` - (Optional) List of concurrent team budget windows. Each entry requires a `budget_duration` (for example `1d` or `1mo`) and a `max_budget` in USD. The proxy manages each window's reset time. Remove the argument or set it to `[]` to clear the windows.
+* `budget_limits` - (Optional) List of concurrent team budget windows. Each entry requires a `budget_duration` (for example `1d` or `1mo`) and a `max_budget` in USD. The proxy manages each window's reset time. Set it to `[]` or include `"budget_limits"` in `clear_fields` to clear the windows. Omitting it leaves the proxy value unchanged.
 
 * `team_member_permissions` - (Optional) List of permissions granted to team members. This controls what actions team members can perform within the team context.
 
@@ -187,11 +215,13 @@ The following arguments are supported:
 
 * `team_member_key_duration` - (Optional) Lifetime for keys created by team members (e.g. `1d`, `1w`).
 
-* `team_member_model_max_budget` - (Optional) JSON string of per-model budgets applied to each individual team member, e.g. `jsonencode({"claude-opus" = {budget_limit = 400, time_period = "1d"}})`. Each model maps to an object with `budget_limit` (or `max_budget`) and `time_period` (or `budget_duration`). The proxy rejects `tpm_limit` and `rpm_limit` on team budgets, so the provider rejects them at plan time. A member who reaches a model's cap is blocked on that model only and can keep calling the team's other models until `team_member_budget` runs out. The key is matched against the model name on the request, so for a router alias the cap applies to the alias, not the model the router picks. Remove the attribute to clear every per-model member budget. Requires a LiteLLM Enterprise license on the proxy, and a proxy that includes [#43887](https://github.com/BerriAI/litellm/pull/43887). Older proxies, including v1.105.0 and v1.106.0-rc.1, accept the field but silently drop it, so every plan shows a diff.
+* `team_member_model_max_budget` - (Optional) JSON string of per-model budgets applied to each individual team member, e.g. `jsonencode({"claude-opus" = {budget_limit = 400, time_period = "1d"}})`. Each model maps to an object with `budget_limit` (or `max_budget`) and `time_period` (or `budget_duration`). The proxy rejects `tpm_limit` and `rpm_limit` on team budgets, so the provider rejects them at plan time. A member who reaches a model's cap is blocked on that model only and can keep calling the team's other models until `team_member_budget` runs out. The key is matched against the model name on the request, so for a router alias the cap applies to the alias, not the model the router picks. Set it to `"{}"` or include `"team_member_model_max_budget"` in `clear_fields` to clear every per-model member budget. Requires a LiteLLM Enterprise license on the proxy, and a proxy that includes [#43887](https://github.com/BerriAI/litellm/pull/43887). Older proxies, including v1.105.0 and v1.106.0-rc.1, accept the field but silently drop it, so every plan shows a diff.
 
 * `model_rpm_limit` - (Optional) Map of model name to requests per minute limit for that model.
 
 * `model_tpm_limit` - (Optional) Map of model name to tokens per minute limit for that model.
+
+* `clear_fields` - (Optional) Set of team budget, limit, or model attribute names to explicitly clear on the proxy (`tpm_limit`, `rpm_limit`, `max_budget`, `soft_budget`, `budget_duration`, `budget_limits`, `models`, `team_member_budget`, `team_member_budget_duration`, `team_member_rpm_limit`, `team_member_tpm_limit`, `team_member_key_duration`, `team_member_model_max_budget`, `model_rpm_limit`, or `model_tpm_limit`). An attribute listed here cannot also be configured in the same resource block. Omitting an attribute without listing it in `clear_fields` preserves the value managed outside Terraform.
 
 * `allowed_passthrough_routes` - (Optional) List of pass-through routes this team is allowed to call.
 
@@ -203,6 +233,9 @@ The following arguments are supported:
 * `mcp_tool_search_embedding_model` - (Optional) Embedding model used for MCP tool-search ranking.
 * `model_batch_enqueued_token_limit` - (Optional) Map of model names to positive integer batch enqueued-token allocations. Omit to preserve the current allocations, or set `{}` to clear them.
 
+* `router_settings_fallbacks` - (Optional, repeatable) Team-scoped model fallback rules stored under `router_settings.fallbacks`. Updating or removing this block merges against the team's current `router_settings` from `/team/info` so other keys in `router_settings` are preserved. Each block supports:
+  * `model` - (Required) Primary model name to configure fallbacks for.
+  * `fallback_models` - (Required) Ordered list of at least one fallback model name.
 ## Logging callbacks
 
 ```hcl
