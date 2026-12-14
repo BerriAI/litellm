@@ -52,7 +52,7 @@ class Batch:
         for _ in range(MAX_PAGES_PER_TICK):
             if time.monotonic() >= deadline:
                 break
-            claim: Final = self._store.claim()
+            claim = self._store.claim()
             if not claim:
                 break
             if time.monotonic() >= deadline:
