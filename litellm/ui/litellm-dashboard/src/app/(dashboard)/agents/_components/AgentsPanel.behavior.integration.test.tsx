@@ -16,6 +16,7 @@ vi.mock("@/components/networking", async (importOriginal) => ({
   getAgentInfo: vi.fn(),
   getAgentCreateMetadata: vi.fn().mockResolvedValue([]),
   getAgentsList: vi.fn().mockResolvedValue({ agents: [] }),
+  patchAgentCall: vi.fn(),
   deleteAgentCall: vi.fn().mockResolvedValue({}),
   listChangeRequestsCall: vi.fn().mockResolvedValue(null),
   proposeAgentChangeCall: vi.fn(),
@@ -54,6 +55,7 @@ describe("AgentsPanel", () => {
   beforeEach(() => {
     // mockReset (not mockClear) so an unconsumed *Once queue cannot leak into the next test
     vi.mocked(networking.getAgentsList).mockReset().mockResolvedValue({ agents: [] });
+    vi.mocked(networking.patchAgentCall).mockReset();
     vi.mocked(networking.deleteAgentCall).mockReset().mockResolvedValue({});
     vi.mocked(networking.listChangeRequestsCall).mockReset().mockResolvedValue(null);
   });
@@ -175,6 +177,24 @@ describe("AgentsPanel", () => {
     await user.click(screen.getByRole("switch"));
     expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, health]) => health)).toEqual([false, true, false]);
     expect(networking.listChangeRequestsCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps loaded agents visible while the first health result is pending", async () => {
+    const health = Promise.withResolvers<{ agents: Agent[] }>();
+    vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
+    vi.mocked(networking.getAgentsList)
+      .mockResolvedValueOnce({ agents: [refundBot] })
+      .mockResolvedValueOnce({ agents: [refundBot] })
+      .mockReturnValueOnce(health.promise);
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+    expect(await screen.findByText("refund-bot")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("switch"));
+    await waitFor(() => expect(networking.getAgentsList).toHaveBeenLastCalledWith("test-token", true));
+    expect(screen.getByText("refund-bot")).toBeInTheDocument();
+
+    await act(async () => health.resolve({ agents: [refundBot] }));
   });
 
   it("shows the full list after health check is disabled even when its refresh fails", async () => {
@@ -1062,6 +1082,36 @@ describe("AgentsPanel", () => {
         await advance();
         expect(screen.getByRole("cell", { name: "newer-bot" })).toBeInTheDocument();
         expect(list).toHaveBeenCalledTimes(5);
+      });
+
+      it("keeps rows from a successful save refresh when its next retry fails", async () => {
+        vi.stubGlobal("fetch", async () => jsonResponse([]));
+        try {
+          vi.mocked(networking.getAgentInfo).mockResolvedValue(refundBot);
+          const saved = { ...refundBot, agent_name: "saved-bot" };
+          const other = { ...refundBot, agent_id: "other", agent_name: "other-bot" };
+          vi.mocked(networking.patchAgentCall).mockResolvedValue(saved);
+          vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [refundBot] });
+          const { list, decide, user } = await openCreates(1);
+          list
+            .mockResolvedValueOnce({ agents: [refundBot] })
+            .mockResolvedValueOnce({ agents: [saved, other] })
+            .mockRejectedValueOnce(new Error("list unavailable"));
+          await decide(0);
+
+          await user.click(screen.getByRole("button", { name: "agent-1" }));
+          await user.click(await screen.findByRole("tab", { name: "Settings" }));
+          await user.click(await screen.findByRole("button", { name: "Edit Settings" }));
+          fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "saved-bot" } });
+          await user.click(screen.getByRole("button", { name: "Save Changes" }));
+          await user.click(await screen.findByRole("button", { name: "Back to Agents" }));
+          expect(await screen.findByText("other-bot")).toBeInTheDocument();
+
+          await advance(600);
+          expect(screen.getByText("other-bot")).toBeInTheDocument();
+        } finally {
+          vi.unstubAllGlobals();
+        }
       });
 
       it.each(["update", "already visible", "failed create", "rejection"])("reads just once for %s", async (kind) => {

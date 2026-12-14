@@ -57,6 +57,11 @@ interface AgentsResponse {
   agents: Agent[];
 }
 
+interface RefreshOptions {
+  retrying?: boolean;
+  waitForHealth?: boolean;
+}
+
 // The agent list overwrites is_public, so it cannot confirm the stored value.
 const forListComparison = (config: Record<string, unknown>) => {
   const params = config.litellm_params;
@@ -244,7 +249,12 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
     };
   }, [accessToken]);
 
-  const refetchAgents = async (healthCheck: boolean, deployed?: ChangeRequest, saved?: Agent) => {
+  const refetchAgents = async (
+    healthCheck: boolean,
+    deployed?: ChangeRequest,
+    saved?: Agent,
+    options: RefreshOptions = {},
+  ) => {
     if (!accessToken || !activeRefresh.current) return;
     window.clearTimeout(activeRefresh.current.timer);
     const { deployments } = activeRefresh.current;
@@ -270,13 +280,18 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
       if (activeRefresh.current !== refresh) return;
       const agents = live && reconcileDeployments(deployments, live.agents);
       const retryIn = nextDeploymentRetry(deployments);
-      const rows = reconcileSavedAgent(agents, agentsList, saved);
+      const rows = live === null && options.retrying ? null : reconcileSavedAgent(agents, agentsList, saved);
       if (rows) {
         setAgentsList(rows);
-        setHealthyAgents((current) => (healthCheck ? filterHealthyAgents(rows, current) : null));
+        setHealthyAgents((current) =>
+          healthCheck && !(options.waitForHealth && current === null) ? filterHealthyAgents(rows, current) : null,
+        );
       }
       if (Number.isFinite(retryIn)) {
-        refresh.timer = window.setTimeout(() => refetchAgents(healthCheck, undefined, saved), retryIn);
+        refresh.timer = window.setTimeout(
+          () => refetchAgents(healthCheck, undefined, saved, { ...options, retrying: true }),
+          retryIn,
+        );
         return;
       }
       if (healthCheck) await refreshHealth(rows ?? agentsList);
@@ -295,7 +310,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
     if (agentsList !== null) setHealthyAgents(null);
     setIsHealthCheckLoading(true);
     try {
-      await refetchAgents(checked);
+      await refetchAgents(checked, undefined, undefined, { waitForHealth: checked && agentsList !== null });
     } finally {
       setIsHealthCheckLoading(false);
     }
