@@ -4,7 +4,7 @@ from typing import Final
 
 import pytest
 
-from litellm import Router, token_counter
+from litellm import RateLimitError, Router, token_counter
 from litellm.redis.stores.router_usage import UsageCounter
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict, RouterErrors
@@ -14,6 +14,7 @@ from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, usage_s
 MODEL_GROUP: Final = "lowest-tpm-router"
 HIGH_USAGE_DEPLOYMENT_ID: Final = "highest-usage"
 LOW_USAGE_DEPLOYMENT_ID: Final = "lowest-usage"
+RPM_LIMIT: Final = 3
 
 
 def _deployment(deployment_id: str) -> DeploymentTypedDict:
@@ -113,6 +114,32 @@ async def test_v2_async_selection_uses_prefetched_counters_only_when_they_cover_
     assert handle.calls == [("get_many", counters)]
 
 
+async def _v2_pick_with_recorded_rpm(recorded: int) -> dict[str, object]:
+    deployments: Final = [{"model_name": "g", "litellm_params": {"model": "m", "rpm": RPM_LIMIT}, "model_info": {"id": "a"}}]
+    minute: Final = get_utc_datetime().strftime("%H-%M")
+    tpm_counter: Final = UsageCounter.for_deployment("a", "m", "tpm", minute)
+    rpm_counter: Final = UsageCounter.for_deployment("a", "m", "rpm", minute)
+    strategy: Final = LowestTPMLoggingHandler_v2(usage=usage_store(FakeUsageHandle()))
+    usage: Final = PrefetchedUsage(
+        counters=frozenset((tpm_counter, rpm_counter)), values={tpm_counter: 0, rpm_counter: recorded}
+    )
+    with PrefetchedUsage.scoped(usage):
+        return await strategy.async_get_available_deployments(model_group="g", healthy_deployments=deployments)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recorded", [1, RPM_LIMIT - 1])
+async def test_usage_based_routing_v2_picks_a_deployment_below_its_recorded_rpm_limit(recorded: int) -> None:
+    chosen: Final = await _v2_pick_with_recorded_rpm(recorded)
+    assert chosen["model_info"] == {"id": "a"}, f"{recorded} of {RPM_LIMIT} requests used leaves room for one more"
+
+
+@pytest.mark.asyncio
+async def test_usage_based_routing_v2_refuses_a_deployment_that_reached_its_recorded_rpm_limit() -> None:
+    with pytest.raises(RateLimitError, match=RouterErrors.no_deployments_available.value):
+        await _v2_pick_with_recorded_rpm(RPM_LIMIT)
+
+
 @pytest.mark.asyncio
 async def test_v2_subclass_overriding_async_get_available_deployments_with_the_old_signature_still_routes() -> None:
     class OldSignatureV2(LowestTPMLoggingHandler_v2):
@@ -174,8 +201,6 @@ async def test_usage_based_routing_v1_serves_async_calls_within_rpm_and_tpm() ->
     assert [response.choices[0].message.content for response in responses] == [f"from {LOW_USAGE_DEPLOYMENT_ID}"] * 2
 
 
-RPM_LIMIT: Final = 3
-
 
 def _router_with_recorded_rpm(recorded: int, enable_pre_call_checks: bool) -> Router:
     router: Final = Router(
@@ -195,8 +220,11 @@ def _router_with_recorded_rpm(recorded: int, enable_pre_call_checks: bool) -> Ro
 
 
 @pytest.mark.parametrize("enable_pre_call_checks", [True, False])
-def test_usage_based_routing_v1_serves_a_deployment_below_its_recorded_rpm_limit(enable_pre_call_checks: bool) -> None:
-    router: Final = _router_with_recorded_rpm(recorded=1, enable_pre_call_checks=enable_pre_call_checks)
+@pytest.mark.parametrize("recorded", [1, RPM_LIMIT - 1])
+def test_usage_based_routing_v1_serves_a_deployment_below_its_recorded_rpm_limit(
+    recorded: int, enable_pre_call_checks: bool
+) -> None:
+    router: Final = _router_with_recorded_rpm(recorded=recorded, enable_pre_call_checks=enable_pre_call_checks)
     response: Final = router.completion(model=MODEL_GROUP, messages=[{"role": "user", "content": "hello"}])
     assert response.choices[0].message.content == f"from {LOW_USAGE_DEPLOYMENT_ID}"
 
