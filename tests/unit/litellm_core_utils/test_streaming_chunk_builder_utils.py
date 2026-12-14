@@ -1799,6 +1799,7 @@ def test_get_combined_tool_content_joins_many_custom_tool_input_fragments_in_ord
 def test_get_combined_tool_content_joins_a_tool_name_split_across_deltas_and_keeps_a_repeated_name_once(
     name_deltas: tuple[str, ...], expected_name: str
 ) -> None:
+    from itertools import chain
     from types import SimpleNamespace
 
     processor = ChunkProcessor.__new__(ChunkProcessor)
@@ -1814,11 +1815,10 @@ def test_get_combined_tool_content_joins_a_tool_name_split_across_deltas_and_kee
             SimpleNamespace(index=4, **header[4], custom=SimpleNamespace(name=name, input="")),
         ]
 
-    chunks: Final = [
-        _tool_call_delta_chunk(tool_call)
-        for position, name in enumerate(name_deltas)
-        for tool_call in tool_calls_for(name, first=position == 0)
-    ]
+    tool_calls: Final = chain.from_iterable(
+        tool_calls_for(name, first=position == 0) for position, name in enumerate(name_deltas)
+    )
+    chunks: Final = [_tool_call_delta_chunk(tool_call) for tool_call in tool_calls]
 
     combined: Final = processor.get_combined_tool_content(chunks)
 

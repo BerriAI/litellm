@@ -808,8 +808,7 @@ class ChunkProcessor:
                                 )
                         else:
                             # function is an object
-                            function_name: object = getattr(function, "name", None)
-                            if function_name and isinstance(function_name, str):
+                            if isinstance(function_name := getattr(function, "name", None), str) and function_name:
                                 tool_call_map[index] = replace(
                                     tool_call_map[index],
                                     name=_append_name_fragment(tool_call_map[index].name, function_name),
@@ -828,8 +827,12 @@ class ChunkProcessor:
                             tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
-                        object_function_name: object = getattr(getattr(tool_call, "function", None), "name", None)
-                        if object_function_name and isinstance(object_function_name, str):
+                        if (
+                            isinstance(
+                                object_function_name := getattr(getattr(tool_call, "function", None), "name", None), str
+                            )
+                            and object_function_name
+                        ):
                             tool_call_map[index] = replace(
                                 tool_call_map[index],
                                 name=_append_name_fragment(tool_call_map[index].name, object_function_name),
@@ -839,8 +842,10 @@ class ChunkProcessor:
                             tool_call, "custom", None
                         )
                         if object_custom is not None:
-                            object_custom_name: object = getattr(object_custom, "name", None)
-                            if object_custom_name and isinstance(object_custom_name, str):
+                            if (
+                                isinstance(object_custom_name := getattr(object_custom, "name", None), str)
+                                and object_custom_name
+                            ):
                                 tool_call_map[index] = replace(
                                     tool_call_map[index],
                                     custom_name=_append_name_fragment(
