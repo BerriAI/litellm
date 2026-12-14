@@ -301,6 +301,50 @@ class TestNomaV2Configuration:
 
         assert payload["request_data"]["litellm_logging_obj"] is None
 
+    def test_build_scan_payload_tolerates_model_call_details_mutating_during_iteration(
+        self, noma_v2_guardrail
+    ):
+        """A concurrent insert into `model_call_details` must not raise
+        'dictionary changed size during iteration' (issue #34969)."""
+
+        class _MutatingDetails(dict):
+            def __init__(self) -> None:
+                super().__init__(
+                    model="gpt-4.1-mini",
+                    messages=[{"role": "user", "content": "hello"}],
+                    metadata={"attempt": 1},
+                )
+                self._mutated = False
+
+            def items(self):
+                for item in super().items():
+                    yield item
+                    if not self._mutated:
+                        self._mutated = True
+                        self["late_key"] = "written-by-logging-thread"
+
+        class _LoggingObj:
+            def __init__(self) -> None:
+                self.model_call_details = _MutatingDetails()
+
+        logging_obj = _LoggingObj()
+        payload = noma_v2_guardrail._build_scan_payload(
+            inputs={"texts": ["hello"]},
+            request_data={"litellm_call_id": "call-id-1"},
+            input_type="request",
+            logging_obj=logging_obj,
+            application_id="test-app",
+        )
+
+        logged = payload["request_data"]["litellm_logging_obj"]
+        assert logged["model"] == "gpt-4.1-mini"
+        assert "messages" not in logged
+
+        logging_obj.model_call_details["metadata"]["attempt"] = 2
+        logging_obj.model_call_details["another_late_key"] = True
+        assert logged["metadata"] == {"attempt": 1}
+        assert "another_late_key" not in logged
+
     @pytest.mark.asyncio
     async def test_call_noma_scan_sanitizes_response_model_dump_object(
         self, noma_v2_guardrail

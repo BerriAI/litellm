@@ -191,11 +191,13 @@ class NomaV2Guardrail(CustomGuardrail):
         if logging_obj is not None:
             model_call_details: Final = getattr(logging_obj, "model_call_details", None)
             payload_request_data["litellm_logging_obj"] = (
-                {
-                    key: value
-                    for key, value in model_call_details.items()
-                    if key not in _LOGGING_KEYS_DUPLICATING_SCAN_INPUTS
-                }
+                self._sanitize_payload_for_transport(
+                    {
+                        key: value
+                        for key, value in self._snapshot_items(model_call_details)
+                        if key not in _LOGGING_KEYS_DUPLICATING_SCAN_INPUTS
+                    }
+                )
                 if isinstance(model_call_details, dict)
                 else model_call_details
             )
@@ -213,6 +215,13 @@ class NomaV2Guardrail(CustomGuardrail):
         return payload
 
     @staticmethod
+    def _snapshot_items(details: dict[str, object]) -> tuple[tuple[str, object], ...]:
+        try:
+            return tuple(details.items())
+        except RuntimeError:
+            return tuple(details.items())
+
+    @staticmethod
     def _sanitize_payload_for_transport(payload: Mapping[str, object]) -> dict[str, object]:
         def _default(obj: object) -> object:
             model_dump: Final[Callable[[], Mapping[str, object]] | None] = getattr(obj, "model_dump", None)
@@ -225,8 +234,16 @@ class NomaV2Guardrail(CustomGuardrail):
 
         try:
             json_str = json.dumps(payload, default=_default)
+        except RuntimeError:
+            try:
+                json_str = json.dumps(payload, default=_default)
+            except (ValueError, TypeError, RuntimeError):
+                json_str = "{}"
         except (ValueError, TypeError):
-            json_str = safe_dumps(payload)
+            try:
+                json_str = safe_dumps(payload)
+            except RuntimeError:
+                json_str = "{}"
 
         safe_payload: Final = _DECODED_JSON.validate_python(safe_json_loads(json_str, default={}))
         if safe_payload == {} and payload:
