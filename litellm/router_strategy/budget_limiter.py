@@ -175,6 +175,7 @@ class RouterBudgetLimiting(CustomLogger):
         self._detached_increment_operations: tuple[RedisPipelineIncrementOperation, ...] | None = None
         self._sync_task: asyncio.Task[None] = asyncio.create_task(self.periodic_sync_in_memory_spend_with_redis())
         self._retired = False
+        self._provider_windows_to_reopen: dict[str, tuple[str, GenericBudgetInfo]] = {}
         self._flush_after_retire: asyncio.Task[None] | None = None
         self.provider_budget_config: GenericBudgetConfigType | None = provider_budget_config
         self.deployment_budget_config: Mapping[object, GenericBudgetInfo] | None = None
@@ -677,6 +678,7 @@ class RouterBudgetLimiting(CustomLogger):
                 )
             return
 
+        await self._reopen_provider_budget(start_time_key)
         budget_start: Final = await self._get_or_set_budget_start_time(
             start_time_key=start_time_key,
             current_time=current_time,
@@ -991,25 +993,31 @@ class RouterBudgetLimiting(CustomLogger):
     def reopen_provider_budgets_from_shared_cache(self) -> None:
         """
         Called once Redis is attached to `dual_cache`. A window opened in memory before then would hide the
-        one the other workers share, so drop it and read or open the shared one.
+        one the other workers share, so drop it and read or open the shared one. A provider whose window
+        cannot be read yet is tried again before its next charge.
         """
+        for provider, config in (self.provider_budget_config or {}).items():
+            self._provider_windows_to_reopen[f"provider_budget_start_time:{provider}"] = (provider, config)
         try:
             loop: Final = asyncio.get_running_loop()
         except RuntimeError:
             return
-        for provider, config in (self.provider_budget_config or {}).items():
-            loop.create_task(self._reopen_provider_budget(provider=provider, budget_config=config))
+        for start_time_key in tuple(self._provider_windows_to_reopen):
+            loop.create_task(self._reopen_provider_budget(start_time_key))
 
-    async def _reopen_provider_budget(self, provider: str, budget_config: GenericBudgetInfo) -> None:
+    async def _reopen_provider_budget(self, start_time_key: str) -> None:
+        pending: Final = self._provider_windows_to_reopen.get(start_time_key)
         redis_cache: Final = self.dual_cache.redis_cache
-        if redis_cache is None:
+        if pending is None or redis_cache is None:
             return
-        start_time_key: Final = f"provider_budget_start_time:{provider}"
+        provider, budget_config = pending
         try:
             await redis_cache.async_get_cache(start_time_key, raise_on_error=True)
         except Exception as e:
             # An unreadable Redis is not an empty one: keep the local window rather than open a new shared one.
             verbose_router_logger.warning("Provider budget window for %s not read from Redis: %s", provider, e)
+            return
+        if self._provider_windows_to_reopen.pop(start_time_key, None) is None:
             return
         self.dual_cache.in_memory_cache.delete_cache(start_time_key)
         self.dual_cache.in_memory_cache.delete_cache(f"provider_spend:{provider}:{budget_config.budget_duration}")
