@@ -40,7 +40,7 @@ SENT: Final[dict[str, dict[str, JsonValue]]] = {
 }
 LOGGED: Final[dict[str, dict[str, JsonValue]]] = {
     "file": {"type": "file", "file": {"filename": "scan.pdf", "file_data": LOGGED_PDF_URI}},
-    "audio": AUDIO,
+    "audio": {"type": "input_audio", "input_audio": {"data": TRUNCATED, "format": "wav"}},
     "pdf_url": image_part(LOGGED_PDF_URI),
 }
 
