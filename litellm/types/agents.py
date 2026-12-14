@@ -270,6 +270,10 @@ class AgentConfig(TypedDict, total=False):
     kill_switch: ReadOnly[AgentKillSwitchConfig | None]
 
 
+class UpdateAgentRequest(AgentConfig, total=False):
+    version: ReadOnly[int]
+
+
 class PatchAgentRequest(TypedDict, total=False):
     identity: ReadOnly[AgentIdentityConfig | None]
     enabled: ReadOnly[bool]
@@ -286,6 +290,7 @@ class PatchAgentRequest(TypedDict, total=False):
     extra_headers: list[str] | None
     access_group_ids: ReadOnly[Sequence[str] | None]
     kill_switch: ReadOnly[AgentKillSwitchConfig | None]
+    version: ReadOnly[int]
 
 
 AGENT_CALLER_USER_ID_HEADER: Final = "x-litellm-user-id"
@@ -323,6 +328,7 @@ class AgentResponse(LiteLLMBaseModel):
     agent_card_params: dict[str, Any]
     object_permission: dict[str, object] | None = None
     spend: float | None = None
+    version: int | None = None
     tpm_limit: int | None = None
     rpm_limit: int | None = None
     session_tpm_limit: int | None = None

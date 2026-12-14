@@ -177,6 +177,9 @@ if TYPE_CHECKING:
         def litellm_proxymodeltable(self) -> TableActions[prisma_models.LiteLLM_ProxyModelTable]: ...
 
         @property
+        def litellm_resourceversion(self) -> TableActions[prisma_models.LiteLLM_ResourceVersion]: ...
+
+        @property
         def litellm_teamtable(self) -> TableActions[prisma_models.LiteLLM_TeamTable]: ...
 
         @property

@@ -29,6 +29,7 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import DatabaseClient
 from litellm.repositories.table_repositories import MCPServerRepository
+from litellm.repositories.table_repositories import ObjectPermissionRepository as ObjectPermissionTable
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -91,6 +92,8 @@ async def prepare_object_permission_upsert(
     existing_object_permission_id: str | None,
     prisma_client: PrismaClient,
     can_grant_apps: bool = False,
+    *,
+    use_writer: bool = False,
 ) -> ObjectPermissionUpsert:
     """
     Read-and-merge half of an object permission upsert; performs no writes.
@@ -108,7 +111,9 @@ async def prepare_object_permission_upsert(
     update cannot leave permission changes live.
     """
     object_permission_id: Final = existing_object_permission_id or str(uuid.uuid4())
-    existing_object_permission: Final = await ObjectPermissionRepository(prisma_client).table.find_unique(
+    existing_object_permission: Final = await ObjectPermissionTable(
+        prisma_client, use_writer=use_writer
+    ).table.find_unique(
         where={"object_permission_id": object_permission_id},
     )
     existing_fields: Final[dict[str, object]] = (

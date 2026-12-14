@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -20,6 +21,12 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+from litellm.proxy.agent_endpoints.agent_versions import (
+    SNAPSHOT_INCLUDE,
+    ResourceVersionTable,
+    record_snapshots,
+    write_snapshots,
+)
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _cache_access_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _cache_key_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -51,6 +58,7 @@ from litellm.types.access_group import (
     AccessGroupResponse,
     AccessGroupUpdateRequest,
 )
+from litellm.types.agents import AgentResponse
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -140,11 +148,20 @@ class _AgentRecord(Protocol):
     @property
     def access_group_ids(self) -> Sequence[str] | None: ...
 
+    @property
+    def version(self) -> int: ...
+
+    def model_dump(self) -> Mapping[str, object]: ...
+
 
 class _AgentTable(Protocol):
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_AgentRecord]: ...
+    async def find_many(
+        self, *, where: Mapping[str, object], include: Mapping[str, object]
+    ) -> Sequence[_AgentRecord]: ...
 
-    async def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> object: ...
+    async def update(
+        self, *, where: Mapping[str, object], data: Mapping[str, object], include: Mapping[str, object]
+    ) -> _AgentRecord | None: ...
 
 
 class _HasSomeFilter(TypedDict):
@@ -163,6 +180,14 @@ class _AgentAccessGroupsData(TypedDict):
     access_group_ids: ReadOnly[Sequence[str]]
 
 
+class _IncrementBy(TypedDict):
+    increment: ReadOnly[int]
+
+
+class _AgentDetachData(_AgentAccessGroupsData):
+    version: ReadOnly[_IncrementBy]
+
+
 class _AccessGroupTx(AccessGroupSyncTx, Protocol):
     @property
     def litellm_accessgrouptable(self) -> _AccessGroupTable: ...
@@ -175,6 +200,9 @@ class _AccessGroupTx(AccessGroupSyncTx, Protocol):
 
     @property
     def litellm_agentstable(self) -> _AgentTable: ...
+
+    @property
+    def litellm_resourceversion(self) -> ResourceVersionTable: ...
 
 
 class _AccessGroupTransaction(Protocol):
@@ -507,35 +535,35 @@ def _without_access_group(access_group_ids: Sequence[str] | None, access_group_i
     return tuple(ag for ag in (access_group_ids or ()) if ag != access_group_id)
 
 
-async def _detach_access_group_from_agents(tx: _AccessGroupTx, access_group_id: str) -> tuple[str, ...]:
+async def _detach_access_group_from_agents(
+    tx: _AccessGroupTx, access_group_id: str, detached_by: str
+) -> tuple[_AgentRecord, ...]:
     agents_with_group: Final = await tx.litellm_agentstable.find_many(
-        where=_AgentAccessGroupsWhere(access_group_ids=_HasSomeFilter(hasSome=(access_group_id,)))
+        where=_AgentAccessGroupsWhere(access_group_ids=_HasSomeFilter(hasSome=(access_group_id,))),
+        include=dict(SNAPSHOT_INCLUDE),
     )
-    for agent in agents_with_group:
+    written: Final = [
         await tx.litellm_agentstable.update(
             where=_AgentIdWhere(agent_id=agent.agent_id),
-            data=_AgentAccessGroupsData(
-                access_group_ids=_without_access_group(agent.access_group_ids, access_group_id)
+            data=_AgentDetachData(
+                access_group_ids=_without_access_group(agent.access_group_ids, access_group_id),
+                version=_IncrementBy(increment=1),
             ),
+            include=dict(SNAPSHOT_INCLUDE),
         )
-    return tuple(agent.agent_id for agent in agents_with_group)
-
-
-def _detach_access_group_from_agent_registry(agent_ids: Sequence[str], access_group_id: str) -> None:
-    registered: Final = tuple(
-        agent
-        for agent in (global_agent_registry.get_agent_by_id(agent_id) for agent_id in agent_ids)
-        if agent is not None
+        for agent in agents_with_group
+    ]
+    detached: Final = tuple((read, row) for read, row in zip(agents_with_group, written) if row is not None)
+    await record_snapshots(
+        tx.litellm_resourceversion,
+        tuple(chain.from_iterable(write_snapshots(read, row, detached_by) for read, row in detached)),
     )
-    for agent in registered:
-        global_agent_registry.deregister_agent(agent_name=agent.agent_name)
-        global_agent_registry.register_agent(
-            agent_config=agent.model_copy(
-                update=_AgentAccessGroupsData(
-                    access_group_ids=_without_access_group(agent.access_group_ids, access_group_id)
-                )
-            )
-        )
+    return tuple(row for _, row in detached)
+
+
+def _detach_access_group_from_agent_registry(written: Sequence[_AgentRecord]) -> None:
+    for row in written:
+        global_agent_registry.register_if_newer(AgentResponse.model_validate(row.model_dump()))
 
 
 # ---------------------------------------------------------------------------
@@ -881,14 +909,16 @@ async def delete_access_group(
             await _sync_access_group_on_teams(tx, (), tuple(attached), access_group_id)
             await _sync_access_group_on_keys(tx, (), affected_key_tokens, access_group_id)
 
-            detached_agent_ids: Final = await _detach_access_group_from_agents(tx, access_group_id)
+            detached_agents: Final = await _detach_access_group_from_agents(
+                tx, access_group_id, user_api_key_dict.user_id or "unknown"
+            )
 
             await tx.litellm_accessgrouptable.delete(where={"access_group_id": access_group_id})
 
         from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
 
         await invalidate_access_group_cache(access_group_id)
-        _detach_access_group_from_agent_registry(detached_agent_ids, access_group_id)
+        _detach_access_group_from_agent_registry(detached_agents)
         await _patch_team_caches_remove_access_group(
             affected_team_ids, access_group_id, user_api_key_cache, proxy_logging_obj
         )

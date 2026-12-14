@@ -82,6 +82,7 @@ from litellm.types.agents import (
     AgentResponse,
     MakeAgentsPublicRequest,
     PatchAgentRequest,
+    UpdateAgentRequest,
 )
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.proxy.agent_identity import (
@@ -862,7 +863,7 @@ async def get_agent_by_id(
 )
 async def update_agent(
     agent_id: str,
-    request: AgentConfig,
+    request: UpdateAgentRequest,
     http_request: Request,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
@@ -927,7 +928,7 @@ async def update_agent(
         # ``agent_card_params`` skip the merge so we don't synthesise an A2A
         # card for them.
         upstream_card: Final = request.get("agent_card_params")
-        agent_to_update: AgentConfig = request
+        agent_to_update: UpdateAgentRequest = request
         if upstream_card is not None:
             merged_card: Final = _build_merged_agent_card(
                 upstream_card,
@@ -1122,7 +1123,9 @@ async def delete_agent(
         if existing_agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found in DB.")
 
-        await AGENT_REGISTRY.delete_agent_from_db(agent_id=agent_id, prisma_client=prisma_client)
+        await AGENT_REGISTRY.delete_agent_from_db(
+            agent_id=agent_id, prisma_client=prisma_client, deleted_by=user_api_key_dict.user_id or "unknown"
+        )
 
         AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
 
