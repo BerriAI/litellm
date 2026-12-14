@@ -438,8 +438,16 @@ def _card_url(config: Mapping[str, JsonValue]) -> str | None:
 
 
 def _call_changed(live: SnapshotConfig, config: SnapshotConfig) -> bool:
+    def call_field(snapshot: SnapshotConfig, field: str) -> JsonValue:
+        value: Final = snapshot.get(field)
+        if field != "litellm_params" or not isinstance(value, dict):
+            return value
+        # Billing overrides do not affect which upstream receives the stored credentials.
+        prices: Final = {"cost_per_query", "input_cost_per_token", "output_cost_per_token"}
+        return {key: item for key, item in value.items() if key not in prices} or None
+
     return _card_url(live) != _card_url(config) or any(
-        not same_json(live.get(field), config.get(field)) for field in _CALL_FIELDS
+        not same_json(call_field(live, field), call_field(config, field)) for field in _CALL_FIELDS
     )
 
 

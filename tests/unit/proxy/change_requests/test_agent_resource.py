@@ -685,3 +685,15 @@ async def test_card_patch_cannot_create_a_partial_agent_card() -> None:
     edit: Final[SnapshotConfig] = {"agent_card_patch": {"description": "Updated"}}
     result: Final = await RESOURCE.validate("agent-1", live, edit, BASE_URL)
     assert result == Refusal(status_code=400, detail="agent_card_patch requires an existing agent card")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["cost_per_query", "input_cost_per_token", "output_cost_per_token"])
+@pytest.mark.parametrize("price", [0, 0.125, None])
+async def test_price_edits_preserve_the_destination_and_stored_credentials(field: str, price: float | None) -> None:
+    params: Final = LIVE.config["litellm_params"]
+    assert isinstance(params, dict)
+    live: Final = LIVE._replace(config={**LIVE.config, "litellm_params": {**params, field: 1}})
+    edited: Final = await RESOURCE.validate("agent-1", live, {"litellm_params_patch": {field: price}}, BASE_URL)
+    expected: Final = params if price is None else {**params, field: price}
+    assert edited == {**LIVE.config, "litellm_params": expected}
