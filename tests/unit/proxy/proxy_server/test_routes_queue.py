@@ -513,6 +513,19 @@ def test_a_queued_call_the_provider_rejects_carries_the_call_id_in_its_header_an
 
 
 
+def test_a_queued_call_with_an_unreadable_body_logs_its_failure_under_the_call_id_it_answers(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions", content=b"{not json", headers={"x-litellm-call-id": "queue-call-3"}
+        )
+    logged: Final = proxy_server.proxy_logging_obj.post_call_failure_hook.await_args.kwargs["request_data"]
+    assert (response.headers["x-litellm-call-id"], logged["litellm_call_id"]) == ("queue-call-3", "queue-call-3")
+
+
 @pytest.mark.parametrize("stream", [True, False])
 def test_a_queued_call_answers_only_its_own_call_id_when_the_raised_error_carries_one(
     client: TestClient,

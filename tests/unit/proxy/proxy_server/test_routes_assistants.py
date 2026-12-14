@@ -216,3 +216,63 @@ def test_assistants_routes_keep_the_mapped_provider_status(
         "param": None,
         "code": "404",
     }
+
+
+FAILING_ASSISTANTS_CALLS: Final = (
+    ("GET", "/v1/assistants", "aget_assistants"),
+    ("POST", "/v1/assistants", "acreate_assistants"),
+    ("DELETE", "/v1/assistants/asst_1", "adelete_assistant"),
+)
+
+
+@pytest.mark.parametrize(("method", "path", "router_method"), FAILING_ASSISTANTS_CALLS)
+def test_failed_assistants_call_answers_and_logs_under_the_callers_call_id(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_assistants: MagicMock,
+    failure_spend_rows: Callable[[], tuple[tuple[str, str], ...]],
+    method: str,
+    path: str,
+    router_method: str,
+) -> None:
+    getattr(patched_assistants, router_method).side_effect = litellm.NotFoundError(
+        message="NotFoundError: OpenAIException - Error code: 404", model="gpt-5.4-mini", llm_provider="openai"
+    )
+    with auth_as():
+        response: Final = client.request(
+            method,
+            path,
+            json={"model": "gpt-5.4-mini"} if method == "POST" else None,
+            headers={"x-litellm-call-id": "caller-call-id"},
+        )
+    assert (response.status_code, response.headers["x-litellm-call-id"], failure_spend_rows()) == (
+        404,
+        "caller-call-id",
+        (("caller-call-id", router_method),),
+    )
+
+
+@pytest.mark.parametrize(("method", "path", "router_method"), FAILING_ASSISTANTS_CALLS)
+def test_failed_assistants_calls_without_a_call_id_each_answer_and_log_under_their_own_id(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_assistants: MagicMock,
+    failure_spend_rows: Callable[[], tuple[tuple[str, str], ...]],
+    method: str,
+    path: str,
+    router_method: str,
+) -> None:
+    getattr(patched_assistants, router_method).side_effect = litellm.NotFoundError(
+        message="NotFoundError: OpenAIException - Error code: 404", model="gpt-5.4-mini", llm_provider="openai"
+    )
+    with auth_as():
+        answered_ids: Final = tuple(
+            client.request(method, path, json={"model": "gpt-5.4-mini"} if method == "POST" else None).headers[
+                "x-litellm-call-id"
+            ]
+            for _ in range(2)
+        )
+    assert (failure_spend_rows(), len(set(answered_ids))) == (
+        tuple((call_id, router_method) for call_id in answered_ids),
+        2,
+    )
