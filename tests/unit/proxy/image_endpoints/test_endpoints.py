@@ -1348,3 +1348,115 @@ def test_image_generation_streamed_through_extra_body_is_answered_and_checked_as
     assert [name for name, _ in events] == ["image_generation.partial_image", "image_generation.completed"]
     assert events[-1][1]["b64_json"] == _STREAMED_IMAGE
     assert recorder.stream_flags.get_nowait() is True
+
+
+class _FailureHookReplacement(CustomLogger):
+    def __init__(self, replacement: Exception) -> None:
+        super().__init__()
+        self._replacement: Final = replacement
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> Exception:
+        return self._replacement
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_image_request_honours_post_call_failure_hook_http_exception(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
+    replacement: Final = HTTPException(
+        status_code=418,
+        detail={"error": {"message": "rewritten by failure hook", "type": "policy_error", "code": "custom_blocked"}},
+        headers={"X-Hook-Rewritten": "1"},
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_FailureHookReplacement(replacement)])
+    client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
+    try:
+        with client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 418, response.text
+    assert response.headers.get("x-hook-rewritten") == "1"
+    assert "x-litellm-call-id" in response.headers
+    assert "rewritten by failure hook" in response.text
+
+
+class _PreCallProxyException(CustomLogger):
+    def __init__(self, error: ProxyException) -> None:
+        super().__init__()
+        self._error: Final = error
+
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: object,
+    ) -> dict[str, object]:
+        raise self._error
+
+
+def test_image_generation_preserves_raised_proxy_exception_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    raised_error: Final = ProxyException(
+        message="proxy rewritten",
+        type="policy_error",
+        param="prompt",
+        code=422,
+        provider_specific_fields={"moderation_stage": "input"},
+        headers={"Retry-After": "9"},
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_PreCallProxyException(raised_error)])
+    client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
+    try:
+        with client:
+            response: Final = _send_generation(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 422, response.text
+    assert response.headers.get("retry-after") == "9"
+    assert "x-litellm-call-id" in response.headers
+    error: Final = response.json()["error"]
+    assert error["message"] == "proxy rewritten"
+    assert error["provider_specific_fields"] == {"moderation_stage": "input"}
+
+
+@pytest.mark.parametrize(
+    "send",
+    (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
+)
+def test_content_policy_violation_relays_provider_specific_fields_on_image_endpoints(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+) -> None:
+    details: Final = {
+        "code": "moderation_blocked",
+        "moderation_stage": "input",
+        "moderation_categories": {"violence": True},
+    }
+    monkeypatch.setattr(litellm, "callbacks", [])
+    client, handler = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
+    err: Final = litellm.ContentPolicyViolationError(
+        message="Your request was rejected by the safety system.",
+        model="image-regression/failing",
+        llm_provider="openai",
+    )
+    err.provider_specific_fields = details
+    handler.refusal = err
+    try:
+        with client:
+            response: Final = send(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["provider_specific_fields"] == details
