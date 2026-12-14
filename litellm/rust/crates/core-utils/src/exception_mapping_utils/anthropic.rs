@@ -56,7 +56,7 @@ fn may_narrow_to_a_bad_request(mapping: &Mapping) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::rules::first_match;
-    use super::super::testing::mapping;
+    use super::super::testing::{mapped_answer, mapping};
     use super::*;
 
     fn classified(status: Option<u16>, text: &str) -> Option<PublicError> {
@@ -123,26 +123,47 @@ mod tests {
     #[rstest::rstest]
     #[case::beta_overloaded(
         400,
-        "Unexpected value(s) `Overloaded` for the `anthropic-beta` header."
+        "Unexpected value(s) `Overloaded` for the `anthropic-beta` header.",
+        PublicError::BadRequest,
+        400
     )]
     #[case::beta_overloaded_error(
         400,
-        "Unexpected value(s) `overloaded_error` for the `anthropic-beta` header."
+        "Unexpected value(s) `overloaded_error` for the `anthropic-beta` header.",
+        PublicError::BadRequest,
+        400
     )]
     #[case::beta_invalid_key(
         400,
-        "Unexpected value(s) `Invalid API Key` for the `anthropic-beta` header."
+        "Unexpected value(s) `Invalid API Key` for the `anthropic-beta` header.",
+        PublicError::BadRequest,
+        400
     )]
-    #[case::model_overloaded(404, "model: claude-Overloaded")]
-    #[case::model_invalid_key(404, "model: claude-Invalid API Key")]
-    #[case::model_httpx_400(404, "model: claude-Client error '400 Bad Request'")]
-    #[case::rate_limit_prompt_too_long(429, "prompt is too long")]
-    #[case::authentication_content_filter(401, "content filtering policy")]
+    #[case::model_overloaded(404, "model: claude-Overloaded", PublicError::NotFound, 404)]
+    #[case::model_invalid_key(404, "model: claude-Invalid API Key", PublicError::NotFound, 404)]
+    #[case::model_httpx_400(
+        404,
+        "model: claude-Client error '400 Bad Request'",
+        PublicError::NotFound,
+        404
+    )]
+    #[case::rate_limit_prompt_too_long(429, "prompt is too long", PublicError::RateLimit, 429)]
+    #[case::authentication_content_filter(
+        401,
+        "content filtering policy",
+        PublicError::Authentication,
+        401
+    )]
+    #[case::payment_required_overloaded(402, "Overloaded", PublicError::BadRequest, 400)]
+    #[case::client_closed_overloaded(499, "model: claude-Overloaded", PublicError::BadRequest, 400)]
     fn a_client_error_keeps_its_status_whatever_text_it_repeats(
         #[case] status: u16,
         #[case] text: &str,
+        #[case] expected: PublicError,
+        #[case] expected_status: u16,
     ) {
-        assert_eq!(classified(Some(status), text), None);
+        let error = mapped_answer("anthropic", status, text);
+        assert_eq!((error, error.status_code()), (expected, expected_status));
     }
 
     #[rstest::rstest]

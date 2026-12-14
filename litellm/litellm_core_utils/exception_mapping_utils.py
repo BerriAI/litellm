@@ -803,13 +803,13 @@ def _map_anthropic_exception(
     extra_information: str,
 ) -> None:
     client_error_status: Final = _client_error_status(original_exception)
-    may_narrow_to_bad_request: Final = client_error_status in (None, 400, 413)
+    may_narrow_to_a_bad_request: Final = client_error_status in (None, 400, 413)
     names_the_context_window: Final = (
         "prompt is too long" in error_str
         or "prompt: length" in error_str
         or ExceptionCheckers.is_error_str_context_window_exceeded(error_str)
     )
-    if may_narrow_to_bad_request and names_the_context_window:
+    if may_narrow_to_a_bad_request and names_the_context_window:
         raise ContextWindowExceededError(
             message=f"AnthropicError - {error_str}",
             model=model,
@@ -828,13 +828,13 @@ def _map_anthropic_exception(
             model=model,
             llm_provider="anthropic",
         )
-    if may_narrow_to_bad_request and "content filtering policy" in error_str:
+    if may_narrow_to_a_bad_request and "content filtering policy" in error_str:
         raise ContentPolicyViolationError(
             message=f"AnthropicError - {error_str}",
             model=model,
             llm_provider="anthropic",
         )
-    if may_narrow_to_bad_request and "Client error '400 Bad Request'" in error_str:
+    if may_narrow_to_a_bad_request and "Client error '400 Bad Request'" in error_str:
         raise BadRequestError(
             message=f"AnthropicError - {error_str}",
             model=model,

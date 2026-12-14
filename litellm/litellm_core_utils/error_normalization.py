@@ -138,6 +138,11 @@ _STATUS_CODE_MAP: Final[Mapping[str, str]] = MappingProxyType(
 
 _OVERLOADED_STATUS_CODE: Final = "529"
 
+# A 4xx other than 408 and 429 can repeat what the request carried (a tool or model name), so its text must not
+# file it under a bucket that blames the provider.
+_REJECTED_REQUEST_STATUSES: Final = frozenset(str(status) for status in range(400, 500) if status not in (408, 429))
+_PROVIDER_FAILURES: Final = frozenset((PROVIDER_OVERLOADED, PROVIDER_CONNECTION_ERROR, UPSTREAM_TIMEOUT))
+
 _INTERNAL_STATE_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
     TypeError,
     KeyError,
@@ -205,7 +210,10 @@ def normalize_error(exc: Exception | None, status_code: str, message: str) -> st
     by_message: Final = (
         BUDGET_EXCEEDED if _exceeded_before_budget(message) else _classify_by_message(message, _MESSAGE_PATTERNS)
     )
-    if by_message is not None:
+    blames_the_provider_for_a_rejected_request: Final = (
+        by_message in _PROVIDER_FAILURES and status_code in _REJECTED_REQUEST_STATUSES
+    )
+    if by_message is not None and not blames_the_provider_for_a_rejected_request:
         return by_message
     if status_code == _OVERLOADED_STATUS_CODE:
         return PROVIDER_OVERLOADED

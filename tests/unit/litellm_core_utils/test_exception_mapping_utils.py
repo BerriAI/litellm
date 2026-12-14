@@ -1810,6 +1810,8 @@ def _anthropic_beta_header_rejection(value: str) -> str:
         ),
         (429, _anthropic_error_body("rate_limit_error", "prompt is too long"), litellm.RateLimitError),
         (401, _anthropic_error_body("authentication_error", "content filtering policy"), litellm.AuthenticationError),
+        (402, _anthropic_error_body("billing_error", "model: claude-Overloaded"), litellm.PaymentRequiredError),
+        (499, _anthropic_error_body("invalid_request_error", "model: claude-Overloaded"), litellm.BadRequestError),
     ],
     ids=[
         "400-overloaded",
@@ -1821,6 +1823,8 @@ def _anthropic_beta_header_rejection(value: str) -> str:
         "404-httpx-400",
         "429-prompt-too-long",
         "401-content-filter",
+        "402-overloaded",
+        "499-overloaded",
     ],
 )
 def test_an_anthropic_4xx_keeps_its_status_whatever_text_it_repeats(
@@ -2160,12 +2164,15 @@ def test_a_client_error_quoting_a_timeout_keeps_its_status_class_for_every_provi
     assert (type(raised.value), raised.value.status_code) == (expected_class, expected_status)
 
 
+@pytest.mark.parametrize("status_code", [500, 503])
 @pytest.mark.parametrize("provider", PROVIDERS_WITH_A_HANDLER)
-def test_a_server_error_saying_its_request_timed_out_is_a_timeout_for_every_provider(provider, quiet_exception_mapping):
+def test_a_server_error_saying_its_request_timed_out_is_a_timeout_for_every_provider(
+    provider: str, status_code: int, quiet_exception_mapping: None
+) -> None:
     with pytest.raises(litellm.Timeout) as raised:
         exception_type(
             model="test-model",
-            original_exception=_UpstreamErrorWithMessage("Request Timeout Error", 503),
+            original_exception=_UpstreamErrorWithMessage("Request Timeout Error", status_code),
             custom_llm_provider=provider,
         )
 

@@ -14,6 +14,10 @@
 //!   `429`, Vertex's wrapped 429 behind a 5xx, Cohere's rules for failures with no status,
 //!   Anthropic's rules, which leave a 4xx to its status, and the timeout markers, which skip
 //!   a 4xx other than 408.
+//! - The status table answers a 4xx it does not name with a 400 `BadRequestError`. Python's
+//!   table raises a 402 as `PaymentRequiredError`, and its `BadRequestError` for another
+//!   unnamed 4xx (a 409, a 422) carries the provider's status, while its Anthropic 400 and 413
+//!   branch reports 400. Rust has no public kind for a payment failure.
 //! - A timeout text marker on an HTTP failure keeps the upstream response. Python's `Timeout`
 //!   carries none.
 //! - Every family matches and reports the redacted text. Python's OpenAI mapper builds the
@@ -241,13 +245,27 @@ fn extra_information(context: &ExceptionContext, api_base: Option<&str>) -> Stri
 
 #[cfg(test)]
 mod testing {
-    use super::Mapping;
+    use super::{ExceptionContext, Mapping, OriginalException, PublicError, exception_type};
 
     pub(super) fn mapping(status: Option<u16>, text: &str) -> Mapping {
         Mapping {
             status,
             error_str: text.into(),
         }
+    }
+
+    /// The class the whole mapper gives `provider`'s HTTP answer.
+    pub(super) fn mapped_answer(provider: &str, status: u16, body: &str) -> PublicError {
+        let context = ExceptionContext {
+            custom_llm_provider: provider.into(),
+            ..ExceptionContext::default()
+        };
+        let original = OriginalException::Http {
+            status,
+            body: body.into(),
+            headers: Vec::new(),
+        };
+        exception_type(&context, None, &original).error
     }
 }
 
@@ -346,10 +364,11 @@ mod tests {
     fn timeout_markers_win_over_every_family(
         #[case] marker: &str,
         #[values("mistral", "vertex_ai", "cohere", "anthropic", "reducto")] provider: &str,
+        #[values(408, 500, 503)] status: u16,
     ) {
         let body = format!("rate limit invalid api token Overloaded {marker}");
         assert_eq!(
-            mapped(provider, &http(503, &body)).error,
+            mapped(provider, &http(status, &body)).error,
             PublicError::Timeout { status: 408 }
         );
     }
