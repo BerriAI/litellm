@@ -55,6 +55,8 @@ class Inventory(Store):
     def _claim_one(self, skipped: Sequence[str]) -> Claim | None | str:
         """Return the next claim, a contended source name to skip, or None if idle."""
         with self.connection() as conn:
+            # The scope recheck needs a new snapshot even if the database defaults to repeatable read.
+            conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             row: Final = conn.execute(
                 """SELECT *, discovery.scope_key(definition)::text AS scope
                    FROM discovery.source WHERE name <> ALL(%s) AND NOT retired AND definition->>'enabled' = 'true'
@@ -157,6 +159,7 @@ class Inventory(Store):
     @contextmanager
     def _claim_transaction(self, claim: Claim) -> Generator[tuple[Connection, DictRow | None], None, None]:
         with self.connection() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             state: Final = self._consume(conn, claim)
             yield conn, state
             # Even a rejection can wait for locks. Recheck before committing any claim outcome.
@@ -174,12 +177,14 @@ class Inventory(Store):
     def _record_cooldown(self, claim: Claim, seconds: int) -> _Retry | None:
         # A provider deadline belongs to the cloud scope. It must survive a late scan rollback.
         with self.connection() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             source: Final = conn.execute(
                 "SELECT discovery.scope_key(definition)::text AS scope FROM discovery.source WHERE name = %s FOR UPDATE",
                 (claim.name,),
             ).fetchone()
             if not source:
                 return None
+            conn.execute("SET LOCAL lock_timeout = '2s'")
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (source["scope"],))
             saved: Final = conn.execute(
                 """INSERT INTO discovery.cooldown AS c (scope, deadline)
@@ -210,11 +215,11 @@ class Inventory(Store):
             with self._claim_transaction(claim) as (conn, state):
                 if not state:
                     return False
-                retry: Final = (
-                    self._local_deadline(conn, retry_seconds) if retry_seconds and not shared else provider_retry
-                )
+                retry = provider_retry
+                if retry_seconds is not None and retry is None:
+                    retry = self._local_deadline(conn, retry_seconds)
                 if retry is None or claim.failures >= 4:
-                    self._finish(conn, claim, error, state["pages"], retry)
+                    self._finish(conn, claim, error, state["pages"], retry if retry_seconds else None)
                 else:
                     conn.execute(
                         """UPDATE discovery.source SET failures = failures + 1, needs_refresh = true, last_error = %s,
