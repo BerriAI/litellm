@@ -468,8 +468,8 @@ class RouterBudgetLimiting(CustomLogger):
         - stores key: `provider_budget_start_time:{provider}`, value: current_time.
             This stores the start time of the new budget window
         """
-        await self.dual_cache.async_set_cache(key=spend_key, value=response_cost, ttl=ttl_seconds)
-        await self.dual_cache.async_set_cache(key=start_time_key, value=current_time, ttl=ttl_seconds)
+        await self.dual_cache.async_set_cache(key=spend_key, value=response_cost, ttl=ttl_seconds, replace_ttl=True)
+        await self.dual_cache.async_set_cache(key=start_time_key, value=current_time, ttl=ttl_seconds, replace_ttl=True)
         return current_time
 
     async def _increment_spend_in_current_window(self, spend_key: str, response_cost: float, ttl: int):
@@ -773,45 +773,67 @@ class RouterBudgetLimiting(CustomLogger):
         except Exception as e:
             log_redis_failure(verbose_router_logger, logging.ERROR, "Error syncing in-memory cache with Redis", e)
 
+    def _configured_spend_cache_keys(self) -> list[str]:
+        provider_keys: Final = (
+            f"provider_spend:{provider}:{config.budget_duration}"
+            for provider, config in (self.provider_budget_config or {}).items()
+            if config is not None
+        )
+        deployment_keys: Final = (
+            f"deployment_spend:{model_id}:{config.budget_duration}"
+            for model_id, config in (self.deployment_budget_config or {}).items()
+            if config is not None
+        )
+        tag_keys: Final = (
+            f"tag_spend:{tag}:{config.budget_duration}"
+            for tag, config in (self.tag_budget_config or {}).items()
+            if config is not None
+        )
+        return [*provider_keys, *deployment_keys, *tag_keys]
+
+    async def _sync_single_spend_key_from_redis(
+        self,
+        key: str,
+        redis_values: Mapping[str, object],
+        pending_spend_by_key: Mapping[str, float],
+    ) -> None:
+        if key not in redis_values:
+            return
+        redis_value: Final = redis_values[key]
+        updated_spend: Final[float | None] = (
+            float(redis_value) + pending_spend_by_key.get(key, 0.0)
+            if isinstance(redis_value, (int, float, str))
+            else pending_spend_by_key.get(key)
+        )
+        if updated_spend is not None:
+            await self.dual_cache.in_memory_cache.async_set_cache(key=key, value=updated_spend)
+            verbose_router_logger.debug("Updated in-memory cache for %s: %s", key, updated_spend)
+            return
+        self.dual_cache.in_memory_cache.delete_cache(key)
+        verbose_router_logger.debug("Evicted expired in-memory cache for %s", key)
+
     async def _flush_increments_then_copy_redis_spend(self) -> None:
         redis_cache: Final = self.dual_cache.redis_cache
         if redis_cache is None or not await self._flush_queued_increment_operations(redis_cache):
             return
 
-        cache_keys: Final[list[str]] = []
-
-        if self.provider_budget_config is not None:
-            for provider, config in self.provider_budget_config.items():
-                if config is None:
-                    continue
-                cache_keys.append(f"provider_spend:{provider}:{config.budget_duration}")
-
-        if self.deployment_budget_config is not None:
-            for model_id, config in self.deployment_budget_config.items():
-                if config is None:
-                    continue
-                cache_keys.append(f"deployment_spend:{model_id}:{config.budget_duration}")
-
-        if self.tag_budget_config is not None:
-            for tag, config in self.tag_budget_config.items():
-                if config is None:
-                    continue
-                cache_keys.append(f"tag_spend:{tag}:{config.budget_duration}")
+        cache_keys: Final = self._configured_spend_cache_keys()
+        if not cache_keys:
+            return
 
         redis_values: Final = await redis_cache.async_batch_get_cache(key_list=cache_keys)
 
         if not isinstance(redis_values, dict):
             return
+        typed_redis_values: Final = _CALLBACK_FIELDS.validate_python(redis_values)
         async with self._get_redis_increment_queue_lock():
             pending_spend_by_key: Final = _sum_increments_by_key(self.redis_increment_operation_queue)
-            updated_spend_by_key: Final = tuple(
-                (key, float(value) + pending_spend_by_key.get(key, 0.0))
-                for key, value in redis_values.items()
-                if value is not None
-            )
-            for key, updated_spend in updated_spend_by_key:
-                await self.dual_cache.in_memory_cache.async_set_cache(key=key, value=updated_spend)
-                verbose_router_logger.debug("Updated in-memory cache for %s: %s", key, updated_spend)
+            for key in cache_keys:
+                await self._sync_single_spend_key_from_redis(
+                    key=key,
+                    redis_values=typed_redis_values,
+                    pending_spend_by_key=pending_spend_by_key,
+                )
 
     def _get_budget_config_for_deployment(
         self,
