@@ -78,8 +78,10 @@ CREATE TABLE IF NOT EXISTS discovery.lifecycle (
     PRIMARY KEY (source, revision)
 );
 
-CREATE TABLE IF NOT EXISTS discovery.progress (
-    singleton boolean PRIMARY KEY CHECK (singleton),
+CREATE SEQUENCE IF NOT EXISTS discovery.manual_revision;
+
+CREATE TABLE IF NOT EXISTS discovery.worker_progress (
+    worker_group text PRIMARY KEY,
     completed_at timestamptz NOT NULL
 );
 

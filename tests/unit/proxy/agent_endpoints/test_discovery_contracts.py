@@ -205,3 +205,15 @@ def test_account_is_case_insensitive_but_project_spelling_is_preserved() -> None
     source = Source(provider="azure_foundry", account="Shared-AI", project="Prod.A")
     assert source.account == "shared-ai"
     assert source.project == "Prod.A"
+
+
+@pytest.mark.parametrize("provider", ["azure_foundry", "vertex_ai"])
+def test_provider_error_on_an_individual_row_is_not_inventory(provider: str) -> None:
+    if provider == "azure_foundry":
+        source = Source(provider="azure_foundry", account="example", project="support")
+        listing = {"data": [{"id": "a", "error": {"code": "unavailable"}}], "has_more": False}
+    else:
+        source = vertex()
+        listing = {"reasoningEngines": [{"name": "a", "error": {}}]}
+    with pytest.raises(ValueError, match="provider error"):
+        parse(source, None, listing)
