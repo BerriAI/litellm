@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeAlias
 from uuid import uuid4
 
 from fastapi import HTTPException, status
@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.object_permission import (
     LiteLLM_ObjectPermissionTable,
     StoredProfileGrantError,
+    decode_profile_grants,
 )
 from litellm.proxy._types import CommonProxyErrors
 from litellm.proxy.management_helpers.access_group_key_sync import attach_new_key_to_groups
@@ -49,6 +50,7 @@ from litellm.repositories.mcp_auth_profile_grant_repository import (
 from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest, UpdateKeyRequest
+from litellm.types.proxy.management_endpoints.request_base import MCP_AUTH_PROFILES_FIELD
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -284,6 +286,38 @@ def _tool_set(value: object) -> object:
         entries: Final[Sequence[object]] = value
         return frozenset(entries) or None
     return value or None
+
+
+KeyPermissions: TypeAlias = Mapping[str, Mapping[str, object]]
+# Keep the prepared statement's result type stable when a migration adds the grant column.
+_KEY_PERMISSIONS_SQL: Final = """
+SELECT to_jsonb(p) AS permission, p.mcp_tool_permissions::text AS encoded_tools
+FROM "LiteLLM_ObjectPermissionTable" p WHERE p.object_permission_id = ANY($1::text[])"""
+
+
+def _key_permission(row: Mapping[str, object]) -> tuple[str, Mapping[str, object]]:
+    from prisma.models import LiteLLM_ObjectPermissionTable as PermissionRow
+
+    fields: Final = as_str_mapping(row["permission"]) or {}
+    permission: Final = PermissionRow.model_validate({**fields, "mcp_tool_permissions": row["encoded_tools"]})
+    grants: Final = (
+        decode_profile_grants(fields[MCP_AUTH_PROFILES_FIELD])
+        if MCP_AUTH_PROFILES_FIELD in fields
+        else StoredProfileGrantError.UNREADABLE
+    )
+    return permission.object_permission_id, {
+        "object_permission": permission.model_dump(),
+        **({MCP_AUTH_PROFILES_FIELD: grants} if grants is not None else {}),
+    }
+
+
+async def key_permissions(database: RawQueries, object_permission_ids: Iterable[str | None]) -> KeyPermissions:
+    """Read grants and tool permissions from the same version of each row."""
+    ids: Final = sorted({pid for pid in object_permission_ids if pid})
+    if not ids:
+        return {}
+    rows: Final = await database.query_raw(_KEY_PERMISSIONS_SQL, ids)
+    return dict(_key_permission(row) for row in rows)
 
 
 class _LockContended(Exception):
