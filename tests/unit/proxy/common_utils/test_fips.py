@@ -18,6 +18,7 @@ from cryptography.exceptions import InternalError
 from cryptography.hazmat.bindings._rust import openssl as rust_openssl
 from cryptography.hazmat.primitives import hashes
 from jwt.algorithms import HMACAlgorithm
+from pydantic import SecretStr
 
 from litellm.proxy.auth.login_utils import encode_ui_session_jwt
 from litellm.proxy.common_utils.fips import (
@@ -350,6 +351,74 @@ def test_fips_mode_refuses_a_jwt_hmac_key_under_112_bits(fips_mode: None) -> Non
         jwt.encode({"sub": "u"}, _SHORT_HMAC_KEY, algorithm="HS256")
     with pytest.raises(jwt.InvalidKeyError, match="at least 112 bits"):
         jwt.decode(token, _SHORT_HMAC_KEY, algorithms=["HS256"])
+
+
+_SHORT_MASTER_KEYS: Final = ("sk-" + "1234", "sk-" + "short-key!", "é" * 6 + "x", "")
+_SHORT_MASTER_KEY_IDS: Final = ("7-ascii-bytes-default-key", "13-ascii-bytes", "13-utf8-bytes-in-7-characters", "empty")
+
+
+@pytest.mark.usefixtures("fips_openssl_on_both_sides", "fips_build")
+@pytest.mark.parametrize("master_key", _SHORT_MASTER_KEYS, ids=_SHORT_MASTER_KEY_IDS)
+def test_fips_mode_refuses_to_start_with_a_master_key_under_112_bits(
+    monkeypatch: pytest.MonkeyPatch, master_key: str
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _HEX_SALT_KEY)
+    with pytest.raises(FipsModeError) as refused:
+        enforce_fips_mode(master_key=SecretStr(master_key))
+    assert str(refused.value) == (
+        "The master key is too short for this FIPS build of LiteLLM. It signs dashboard sessions with HMAC, so it "
+        "must be at least 112 bits (14 bytes). Set a new master key such as sk-$(openssl rand -hex 32). Stored "
+        "secrets stay readable, since fips_mode encrypts them with LITELLM_SALT_KEY."
+    )
+    assert fips_mode_active() is False
+
+
+@pytest.mark.usefixtures("fips_openssl_on_both_sides", "fips_build")
+@pytest.mark.parametrize(
+    "master_key",
+    ["sk-" + "14-byte-key", "é" * 7, _HEX_SALT_KEY],
+    ids=["14-ascii-bytes", "14-utf8-bytes-in-7-characters", "openssl-rand-hex-32"],
+)
+def test_every_master_key_fips_mode_starts_with_signs_a_dashboard_session(
+    monkeypatch: pytest.MonkeyPatch, master_key: str
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _HEX_SALT_KEY)
+    enforce_fips_mode(master_key=SecretStr(master_key))
+
+    token: Final = encode_ui_session_jwt(_UI_TOKEN, master_key)
+
+    assert jwt.decode(token, master_key, algorithms=["HS256"])["user_id"] == "u"
+
+
+@pytest.mark.usefixtures("fips_openssl_on_both_sides", "fips_build")
+def test_fips_mode_leaves_an_unset_master_key_to_the_master_key_boot_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _HEX_SALT_KEY)
+    enforce_fips_mode()
+    assert fips_mode_active() is True
+
+
+@pytest.mark.usefixtures("fips_openssl_on_both_sides")
+@pytest.mark.parametrize("master_key", _SHORT_MASTER_KEYS, ids=_SHORT_MASTER_KEY_IDS)
+def test_a_standard_build_starts_whatever_the_master_key_looks_like(
+    monkeypatch: pytest.MonkeyPatch, master_key: str
+) -> None:
+    monkeypatch.setattr(_native, "fips_build", lambda: False)
+    enforce_fips_mode(master_key=SecretStr(master_key))
+    assert fips_mode_active() is False
+
+
+@pytest.mark.usefixtures("fips_openssl_on_both_sides", "fips_build")
+def test_a_master_key_refusal_neither_prints_the_key_nor_leaves_it_in_a_frame_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _HEX_SALT_KEY)
+    with pytest.raises(FipsModeError) as refused:
+        enforce_fips_mode(master_key=SecretStr(_FRAME_SECRET))
+    held_by: Final = tuple(
+        frame.f_code.co_name for frame, _ in walk_tb(refused.tb) if _FRAME_SECRET in repr(frame.f_locals)
+    )
+    assert _FRAME_SECRET not in str(refused.value)
+    assert held_by == ()
 
 
 def test_turning_fips_mode_off_gives_jwt_its_own_hmac_back(

@@ -1968,6 +1968,7 @@ async def test_a_standard_build_starts_in_standard_mode_with_fips_mode_left_in_t
 
 
 _HEX_KEY: Final = "sk-" + bytes(range(32)).hex()
+_SHORT_MASTER_KEY: Final = "sk-" + "short-key!"
 
 
 def _boot_in_fips_mode(
@@ -1988,10 +1989,22 @@ def _boot_in_fips_mode(
         (_HEX_KEY, {"LITELLM_SALT_KEY": "thirteen-byte"}, r"^LITELLM_SALT_KEY is too short for this FIPS build"),
         ("sk-a-safe-master-key", {}, r"^This FIPS build of LiteLLM needs LITELLM_SALT_KEY\."),
         (_HEX_KEY, {}, r"^This FIPS build of LiteLLM needs LITELLM_SALT_KEY\."),
+        (_SHORT_MASTER_KEY, {"LITELLM_SALT_KEY": _HEX_KEY}, r"^The master key is too short for this FIPS build"),
+        (
+            "os.environ/LITELLM_TEST_MASTER_KEY",
+            {"LITELLM_SALT_KEY": _HEX_KEY, "LITELLM_TEST_MASTER_KEY": _SHORT_MASTER_KEY},
+            r"^The master key is too short for this FIPS build",
+        ),
     ],
-    ids=["13-byte-salt-key-and-hex-master-key", "20-byte-master-key-and-no-salt-key", "hex-master-key-and-no-salt-key"],
+    ids=[
+        "13-byte-salt-key-and-hex-master-key",
+        "20-byte-master-key-and-no-salt-key",
+        "hex-master-key-and-no-salt-key",
+        "hex-salt-key-and-13-byte-master-key",
+        "hex-salt-key-and-13-byte-master-key-from-an-environment-reference",
+    ],
 )
-async def test_proxy_startup_refuses_fips_mode_without_a_salt_key_of_at_least_112_bits(
+async def test_proxy_startup_refuses_fips_mode_without_a_salt_key_and_master_key_of_at_least_112_bits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, master_key: str, environment: Mapping[str, str], refusal: str
 ) -> None:
     from litellm.proxy.common_utils.fips import FipsModeError, fips_mode_active
@@ -2009,12 +2022,12 @@ async def test_proxy_startup_refuses_fips_mode_without_a_salt_key_of_at_least_11
 @pytest.mark.parametrize(
     "master_key, environment",
     [
-        ("sk-short-key!", {"LITELLM_SALT_KEY": _HEX_KEY}),
+        ("sk-" + "14-byte-key", {"LITELLM_SALT_KEY": _HEX_KEY}),
         ("sk-a-safe-master-key", {"LITELLM_SALT_KEY": "fourteen-bytes"}),
     ],
-    ids=["hex-salt-key-and-13-byte-master-key", "14-byte-salt-key-and-20-byte-master-key"],
+    ids=["hex-salt-key-and-14-byte-master-key", "14-byte-salt-key-and-20-byte-master-key"],
 )
-async def test_proxy_startup_starts_fips_mode_with_a_salt_key_of_at_least_112_bits(
+async def test_proxy_startup_starts_fips_mode_with_a_salt_key_and_master_key_of_at_least_112_bits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, master_key: str, environment: Mapping[str, str]
 ) -> None:
     from litellm.proxy.common_utils.fips import fips_mode_active
