@@ -50,3 +50,12 @@ def test_concurrent_writers_receive_their_own_result(storage: Store) -> None:
     with ThreadPoolExecutor(max_workers=4) as pool:
         tuple(pool.map(write, range(4)))
     assert len(storage.sources()) == 1
+
+
+def test_change_of_publication_invalidates_a_resource_traversal(storage: Store) -> None:
+    storage.put("blue", Source(provider="vertex_ai", project="example-project", region="us-east1"))
+    generation, _ = storage.resource_page(1, 0, None)
+    with storage.connection() as conn:
+        conn.execute("UPDATE discovery.source SET published_at = clock_timestamp() WHERE name = 'blue'")
+    with pytest.raises(ValueError, match="inventory changed"):
+        storage.resource_page(1, 1, generation)
