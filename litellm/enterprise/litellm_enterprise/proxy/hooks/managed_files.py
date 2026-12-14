@@ -163,11 +163,11 @@ else:
 
 def _status_would_hide_batch_from_cost_poller(request_metadata: object, batch: LiteLLMBatch) -> bool:
     metadata: Final = as_str_mapping(request_metadata)
-    return (
-        metadata is not None
-        and metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is True
-        and batch.status in UNPOLLED_BATCH_STATUSES
-    )
+    if metadata is None or batch.status not in UNPOLLED_BATCH_STATUSES:
+        return False
+    if metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is True:
+        return True
+    return bool(_is_base64_encoded_unified_file_id(batch.id)) and metadata.get("batch_ignore_default_logging") is True
 
 
 def _sanitized_parse_error(e: Exception) -> str:

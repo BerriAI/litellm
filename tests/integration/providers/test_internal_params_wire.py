@@ -356,6 +356,7 @@ WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
         "rpd": 7,
         "tpd": 7,
         "daily_reset_time": "00:00",
+        "tpm_counts_cached_tokens": False,
         "kubernetes_pod_discovery": True,
         "check_provider_endpoint": True,
         "default_api_key_rpm_limit": 7,
@@ -525,6 +526,8 @@ BEDROCK_ROUTES: Final = MappingProxyType(
         "agent": _bedrock("agent/AGENTID/ALIASID"),
         "agentcore": _bedrock("agentcore/arn:aws:bedrock-agentcore:us-east-1:000000000000:runtime/wire"),
         **{f"invoke/{family}": _bedrock(f"invoke/{model}") for family, model in BEDROCK_INVOKE_MODELS.items()},
+        "invoke/qwen_openai_chat_body": _bedrock("invoke/qwen.qwen3-32b-v1:0"),
+        "invoke/mistral_openai_chat_body": _bedrock("invoke/mistral.mistral-large-3-675b-instruct"),
     }
 )
 BEDROCK_ROUTES_WITHOUT_CHAT: Final = MappingProxyType({"async_invoke": "starts an async job instead of a chat call"})

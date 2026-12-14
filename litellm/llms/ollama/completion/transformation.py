@@ -47,7 +47,7 @@ from litellm.types.utils import (
     generate_id,
 )
 
-from ..common_utils import OllamaError, OllamaModelInfo, convert_image, ollama_think
+from ..common_utils import OllamaError, OllamaModelInfo, convert_image, ollama_think, reject_input_audio
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -437,6 +437,7 @@ class OllamaConfig(BaseConfig):
         litellm_params: dict,
         headers: Mapping[str, object],
     ) -> dict:
+        reject_input_audio("ollama", messages, litellm_params)
         custom_prompt_dict: Final = litellm_params.get("custom_prompt_dict") or litellm.custom_prompt_dict
 
         text_completion_request: Final = litellm_params.get("text_completion")

@@ -1661,6 +1661,50 @@ def test_dummy_signature_not_added_for_gemini_2_5():
     assert "thoughtSignature" not in gemini_parts[0]
 
 
+@pytest.mark.parametrize(
+    ("model", "base_model", "expected_signature"),
+    [
+        (
+            "4944565362759827456",
+            "vertex_ai/gemini-3.8-flash",
+            base64.b64encode(b"skip_thought_signature_validator").decode(),
+        ),
+        ("4944565362759827456", "vertex_ai/gemini-2.5-flash", None),
+        ("4944565362759827456", "vertex_ai/meta/llama-3.3-70b-instruct-maas", None),
+        ("4944565362759827456", None, None),
+        ("gemini-2.5-flash", "vertex_ai/gemini-3.8-flash", None),
+    ],
+)
+def test_tuned_endpoint_unsigned_tool_call_follows_base_model(
+    model: str, base_model: str | None, expected_signature: str | None
+) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_abc123",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_abc123", "content": "18C and sunny"},
+    ]
+
+    contents: Final = gemini_convert_messages_with_history(
+        messages=messages,
+        model=model,
+        litellm_params={"base_model": base_model},
+        custom_llm_provider="vertex_ai",
+    )
+
+    parts: Final = tuple(chain.from_iterable(content["parts"] for content in contents))
+    assert tuple(part.get("thoughtSignature") for part in parts if "function_call" in part) == (expected_signature,)
+
+
 def test_dummy_signature_not_added_when_signature_exists():
     """Test that dummy signatures are NOT added when a real signature already exists."""
     from litellm.litellm_core_utils.prompt_templates.factory import (

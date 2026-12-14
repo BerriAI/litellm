@@ -11,9 +11,19 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import Annotated, Final, NamedTuple, Protocol, TypeAlias, TypedDict, TypeVar, cast, overload
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Final,
+    NamedTuple,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    TypeVar,
+    cast,
+    overload,
+)
 
-from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, ValidationError, model_validator
 from pydantic_core import ErrorDetails, PydanticCustomError
 
@@ -91,6 +101,9 @@ from .common_utils import (
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
+
+if TYPE_CHECKING:
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 
 def default_pt(messages):
@@ -474,7 +487,7 @@ def phind_codellama_pt(messages):
 
 
 def _render_chat_template(
-    env: ImmutableSandboxedEnvironment,
+    env: "ImmutableSandboxedEnvironment",
     chat_template: str,
     bos_token: str,
     eos_token: str,
@@ -665,6 +678,8 @@ def _fetch_and_extract_template(
 
 async def ahf_chat_template(model: str, messages: Sequence[Mapping[str, object]], chat_template: str | None = None):
     """HuggingFace chat template (async version)"""
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         aget_chat_template_file,
         aget_tokenizer_config,
@@ -692,6 +707,8 @@ async def ahf_chat_template(model: str, messages: Sequence[Mapping[str, object]]
 
 def hf_chat_template(model: str, messages: Sequence[Mapping[str, object]], chat_template: str | None = None):
     """HuggingFace chat template (sync version)"""
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
     from litellm.litellm_core_utils.prompt_templates.huggingface_template_handler import (
         get_chat_template_file,
         get_tokenizer_config,
@@ -1317,14 +1334,17 @@ def _tool_call_id_prefix(tool_call_id: object) -> str | None:
     return tool_call_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] if isinstance(tool_call_id, str) else None
 
 
-def _called_tool_name(tool_call_id: str, tool_calls: Sequence[Mapping[str, object]]) -> str | None:
-    exact_matches: Final = tuple(call for call in tool_calls if call.get("id") == tool_call_id)
+def answered_tool_call_indexes(tool_call_id: object, tool_calls: Sequence[Mapping[str, object]]) -> Sequence[int]:
+    exact_matches: Final = tuple(index for index, call in enumerate(tool_calls) if call.get("id") == tool_call_id)
     prefix: Final = _tool_call_id_prefix(tool_call_id)
     prefix_matches: Final = tuple(
-        call for call in tool_calls if prefix and _tool_call_id_prefix(call.get("id")) == prefix
+        index for index, call in enumerate(tool_calls) if prefix and _tool_call_id_prefix(call.get("id")) == prefix
     )
-    matches: Final = exact_matches or (prefix_matches if len(prefix_matches) == 1 else ())
-    function: Final = matches[0].get("function") if matches else None
+    return exact_matches or (prefix_matches if len(prefix_matches) == 1 else ())
+
+
+def _called_tool_name(index: int | None, tool_calls: Sequence[Mapping[str, object]]) -> str | None:
+    function: Final = tool_calls[index].get("function") if index is not None else None
     name: Final = function.get("name") if isinstance(function, Mapping) else None
     return name if isinstance(name, str) else None
 
@@ -1905,6 +1925,7 @@ def convert_to_gemini_tool_call_result(
     vertex_project: str | None = None,
     vertex_credentials: VERTEX_CREDENTIALS_TYPES | None = None,
     drop_params: bool = False,
+    answered_call_index: int | None = None,
 ) -> VertexPartType | list[VertexPartType]:
     """
     OpenAI message with a tool result looks like:
@@ -1973,10 +1994,16 @@ def convert_to_gemini_tool_call_result(
                     media_parts.append(media_part)
     # Recover name from last message with tool calls
     msg_tool_call_id: Final = message.get("tool_call_id", None)
-    called_tool_name: Final = (
-        _called_tool_name(msg_tool_call_id, last_message_with_tool_calls.get("tool_calls") or ())
-        if last_message_with_tool_calls and isinstance(msg_tool_call_id, str) and msg_tool_call_id
-        else None
+    tool_calls: Final = cast(  # cast-ok: an assistant message from the untyped shared signature
+        Sequence[Mapping[str, object]], (last_message_with_tool_calls or {}).get("tool_calls") or ()
+    )
+    called_tool_name: Final = _called_tool_name(
+        answered_call_index
+        if answered_call_index is not None
+        else next(iter(answered_tool_call_indexes(msg_tool_call_id, tool_calls)), None)
+        if isinstance(msg_tool_call_id, str) and msg_tool_call_id
+        else None,
+        tool_calls,
     )
     name: Final[str | None] = called_tool_name if called_tool_name is not None else message.get("name", "")
 
@@ -7067,6 +7094,16 @@ def _render_custom_prompt_template(template: Mapping[str, object], messages: Seq
     )
 
 
+def _custom_prompt_part_text(part: object) -> str:
+    match part:
+        case str() as text:
+            return text
+        case {"text": str() as text}:
+            return text
+        case _:
+            return ""
+
+
 def custom_prompt(
     role_dict: Mapping[str, Mapping[str, str]],
     messages: list,
@@ -7092,14 +7129,13 @@ def custom_prompt(
         post_message_str = (
             role_dict[role]["post_message"] if role in role_dict and "post_message" in role_dict[role] else ""
         )
-        if isinstance(message["content"], str):
-            prompt += pre_message_str + message["content"] + post_message_str
-        elif isinstance(message["content"], list):
-            text_str = ""
-            for content in message["content"]:
-                if content.get("text", None) is not None and isinstance(content["text"], str):
-                    text_str += content["text"]
-            prompt += pre_message_str + text_str + post_message_str
+        match message.get("content"):
+            case str() as text:
+                prompt += pre_message_str + text + post_message_str
+            case list() as parts:
+                prompt += pre_message_str + "".join(map(_custom_prompt_part_text, parts)) + post_message_str
+            case _:
+                pass
 
         if role == "assistant":
             prompt += eos_token
