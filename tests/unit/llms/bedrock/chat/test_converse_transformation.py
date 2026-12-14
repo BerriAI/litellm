@@ -1040,6 +1040,24 @@ def _properties_chain(depth: int) -> Mapping[str, object] | int:
     return 7 if depth == 0 else {"properties": _properties_chain(depth - 1)}
 
 
+def _properties_field_behind_a_ref_chain(length: int) -> Mapping[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "chain",
+            "schema": {
+                "type": "object",
+                "$defs": {
+                    **{f"Link{index}": {"$ref": f"#/$defs/Link{index + 1}"} for index in range(length)},
+                    f"Link{length}": _PALETTE_DEFINITION,
+                },
+                "properties": {"properties": {"$ref": "#/$defs/Link0"}},
+                "required": ["properties"],
+            },
+        },
+    }
+
+
 def _noted_palette_schema(required: Sequence[str]) -> Mapping[str, object]:
     return {
         "type": "json_schema",
@@ -1207,6 +1225,7 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
             _schema_with_a_defined_properties_field(_BRANCHING_TREE_DEFINITION, {"$ref": "#/$defs/Inner"}),
             {"properties": _properties_chain(7)},
         ),
+        (_properties_field_behind_a_ref_chain(1_200), {"properties": _PALETTE_ANSWER}),
     ],
     ids=[
         "properties_field",
@@ -1227,6 +1246,7 @@ def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_come
         "model_map_properties_field_holding_a_properties_key",
         "properties_field_whose_ref_points_at_itself",
         "properties_field_too_branching_to_check_in_full",
+        "properties_field_behind_a_ref_chain_deeper_than_the_stack",
     ],
 )
 def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_schema_declares(

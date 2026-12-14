@@ -21,7 +21,7 @@ from pydantic import BaseModel, JsonValue, PositiveFloat, TypeAdapter, Validatio
 from typing_extensions import TypeIs  # noqa: TID251  # narrows a message to its system member by the role literal
 
 from litellm._logging import verbose_logger
-from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
+from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX, DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -388,11 +388,12 @@ def _entry_fits(
     entry: tuple[str, JsonValue],
     levels: int,
     steps: Iterator[int],
+    depth: int,
 ) -> bool:
     key, value = entry
     if key in declared:
-        return _fits_schema(document, declared[key], value, levels, steps)
-    return undeclared is not None and _fits_schema(document, undeclared, value, levels, steps)
+        return _fits_schema(document, declared[key], value, levels, steps, depth)
+    return undeclared is not None and _fits_schema(document, undeclared, value, levels, steps, depth)
 
 
 def _object_fits(
@@ -401,11 +402,12 @@ def _object_fits(
     value: Mapping[str, JsonValue],
     levels: int,
     steps: Iterator[int],
+    depth: int,
 ) -> bool:
     declared: Final = _schema_object(schema.get("properties")) or {}
     undeclared: Final = _undeclared_entry_schema(schema, declared)
     return _names(schema.get("required", ())).issubset(value) and all(
-        _entry_fits(document, declared, undeclared, entry, levels, steps) for entry in value.items()
+        _entry_fits(document, declared, undeclared, entry, levels, steps, depth) for entry in value.items()
     )
 
 
@@ -415,22 +417,35 @@ def _fits_schema(
     value: JsonValue | Mapping[str, JsonValue],
     levels: int,
     steps: Iterator[int],
+    depth: int = 0,
     seen_references: frozenset[str] = frozenset(),
 ) -> bool:
-    if not isinstance(schema, Mapping) or next(steps) >= _SCHEMA_CHECK_STEPS:
+    if not isinstance(schema, Mapping) or depth >= DEFAULT_MAX_RECURSE_DEPTH or next(steps) >= _SCHEMA_CHECK_STEPS:
         return True
     reference: Final = schema.get("$ref")
     if isinstance(reference, str):
         return reference in seen_references or _fits_schema(
-            document, _local_definition(document, reference), value, levels, steps, seen_references | {reference}
+            document,
+            _local_definition(document, reference),
+            value,
+            levels,
+            steps,
+            depth + 1,
+            seen_references | {reference},
         )
     alternatives: Final = _alternatives(schema)
     if alternatives:
-        return any(_fits_schema(document, branch, value, levels, steps, seen_references) for branch in alternatives)
+        return any(
+            _fits_schema(document, branch, value, levels, steps, depth + 1, seen_references) for branch in alternatives
+        )
     types: Final = _schema_types(schema)
     if types and types.isdisjoint(_json_types(value)):
         return False
-    return levels <= 1 or not isinstance(value, Mapping) or _object_fits(document, schema, value, levels - 1, steps)
+    return (
+        levels <= 1
+        or not isinstance(value, Mapping)
+        or _object_fits(document, schema, value, levels - 1, steps, depth + 1)
+    )
 
 
 RESPONSE_FORMAT_ENVELOPE_NAME_KEYS: Final = frozenset({"name", "tool_name"})
