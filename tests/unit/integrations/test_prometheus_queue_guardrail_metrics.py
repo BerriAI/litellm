@@ -2,7 +2,8 @@
 Unit tests for prometheus queue time and guardrail metrics
 """
 
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
@@ -25,6 +26,15 @@ def cleanup_prometheus_registry():
     collectors = list(REGISTRY._collector_to_names.keys())
     for collector in collectors:
         REGISTRY.unregister(collector)
+
+
+@pytest.fixture
+def los_angeles_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
 
 
 class TestPrometheusQueueTimeMetric:
@@ -99,6 +109,7 @@ class TestPrometheusQueueTimeMetric:
         assert observed_value == queue_time_seconds
         assert observed_value >= 0
 
+    @pytest.mark.usefixtures("los_angeles_host")
     def test_total_latency_recorded_when_only_one_request_time_has_a_timezone(self):
         prometheus_logger = PrometheusLogger()
         started_at_epoch_seconds = 1_700_000_000
