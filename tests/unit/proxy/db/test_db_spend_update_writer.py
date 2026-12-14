@@ -5871,11 +5871,11 @@ async def test_spend_rows_carry_a_ledger_delivery_only_when_the_ledger_is_writte
 ):
     from litellm.proxy import proxy_server
 
-    prisma = _tool_usage_prisma()
+    prisma: Final = _tool_usage_prisma()
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server, "general_settings", dict(settings))
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
-    now = datetime(2026, 11, 2, tzinfo=timezone.utc)
+    now: Final = datetime(2026, 11, 2, tzinfo=timezone.utc)
     await DBSpendUpdateWriter().update_database(
         token="key",
         user_id="user",
@@ -5894,7 +5894,7 @@ async def test_spend_rows_carry_a_ledger_delivery_only_when_the_ledger_is_writte
         response_cost=0.5,
     )
     await drain_logging_tasks()
-    row = prisma.spend_log_transactions[0]
+    row: Final = prisma.spend_log_transactions[0]
     assert ("accounting_payload" in row, "accounting_delivery_id" in row) == (ledger_row, ledger_row), row
 
 
