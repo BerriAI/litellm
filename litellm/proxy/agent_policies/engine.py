@@ -67,20 +67,30 @@ def _concat_dedup(base: Sequence[JsonValue], override: Sequence[JsonValue]) -> S
     return [*base, *deduped_extra]
 
 
+def _iter_leaf_paths(value: JsonValue, root_path: str) -> tuple[str, ...]:
+    frontier: tuple[tuple[str, JsonValue], ...] = ((root_path, value),)  # rebind-ok: iterative BFS stack over JSON tree
+    leaves: tuple[str, ...] = ()  # rebind-ok: iterative BFS accumulation without recursion
+    while frontier:
+        next_frontier = tuple(
+            (f"{node_path}.{key}" if node_path else key, child)
+            for node_path, node_val in frontier
+            if isinstance(node_val, dict) and node_val
+            for key, child in node_val.items()
+        )  # comprehension-ok: flat BFS expansion of one JSON depth level
+        new_leaves = tuple(
+            node_path for node_path, node_val in frontier if not (isinstance(node_val, dict) and node_val) and node_path
+        )
+        leaves = (*leaves, *new_leaves)
+        frontier = next_frontier
+    return leaves
+
+
 def _record_leaf_provenance(
     value: JsonValue,
     path: str,
     layer_label: str,
 ) -> Mapping[str, KeyProvenance]:
-    if isinstance(value, dict) and value:
-        nested: Final = tuple(
-            _record_leaf_provenance(child, f"{path}.{key}" if path else key, layer_label).items()
-            for key, child in value.items()
-        )
-        return MappingProxyType(dict(itertools.chain.from_iterable(nested)))
-    if not path:
-        return MappingProxyType({})
-    return MappingProxyType({path: KeyProvenance(set_by=layer_label)})
+    return MappingProxyType({leaf: KeyProvenance(set_by=layer_label) for leaf in _iter_leaf_paths(value, path)})
 
 
 def _merge_value(
