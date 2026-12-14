@@ -10,6 +10,10 @@ A rejected proposal stays in history. Start a new revision and verify its destin
 
 A proxy admin can review all agent changes by other people. With team delegation enabled, a team admin can also decide creates for their own team. Edits, deletions, and restoration stay with proxy admins. An agent granted to a team remains subject to narrower key restrictions.
 
+With `agent_access_default_deny` enabled, deploying a create gives the receiving team its first agent grant if it has none. If existing keys already have individual agent or group grants, setting the first team limit could remove their access. Deployment then returns 409 and leaves the request pending. Configure the team to include the agents those keys need and retry. With default deny disabled, a team without agent restrictions remains unrestricted.
+
+Price edits keep the current upstream credentials. Changing the model can change the destination. If the agent has stored credentials or headers, resubmit them with the model change through the API.
+
 ## Use the API
 
 Use a direct proxy for single-proposal reads and restoration. Use a team-bound key for programmatic submissions. Dashboard sessions and users forwarded through control-plane service-token impersonation must name the receiving team in `team_id`. The proxy checks the user’s membership in that team before storing the proposal. A personal key without a team cannot select one.
