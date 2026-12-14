@@ -127,6 +127,8 @@ _ROWS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 
 
 def _agent(provider: Provider, item: Mapping[str, object]) -> Agent:
+    if "error" in item:
+        raise ValueError("provider error in agent row")
     _, identifier, label, version, _ = _FIELDS[provider]
     if identifier not in item:
         raise ValueError("missing agent identity")
