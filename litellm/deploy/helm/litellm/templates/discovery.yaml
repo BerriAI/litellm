@@ -1,0 +1,128 @@
+{{- $worker := .Values.discovery | default dict -}}
+{{- if $worker.enabled }}
+{{- $name := printf "%s-discovery" (include "litellm.fullname" . | trunc 53 | trimSuffix "-") }}
+{{- $secret := required "discovery.secretName must contain databaseUrl and adminToken" $worker.secretName }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  {{- with $worker.serviceAccountAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/component: discovery
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  ports:
+    - name: admin
+      port: 4874
+      targetPort: admin
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "litellm.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/component: discovery
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: discovery
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: discovery
+        app.kubernetes.io/instance: {{ .Release.Name | quote }}
+        {{- if $worker.azureWorkloadIdentity }}
+        azure.workload.identity/use: "true"
+        {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with $worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: discovery
+          image: {{ $worker.image | default (include "litellm.image" .) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-m", "litellm.proxy.agent_discovery"]
+          ports:
+            - name: admin
+              containerPort: 4874
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: admin
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- if $worker.resources }}
+            {{- toYaml $worker.resources | nindent 12 }}
+            {{- else }}
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+              memory: 1536Mi
+            {{- end }}
+          env:
+            - name: DISCOVERY_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: databaseUrl
+            - name: DISCOVERY_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: adminToken
+            {{- if $worker.viewerEnabled }}
+            - name: DISCOVERY_VIEW_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: viewToken
+            {{- end }}
+            {{- if or $worker.installation (hasKey $worker "sources") }}
+            - name: DISCOVERY_INSTALLATION
+              value: {{ required "discovery.installation UUID required" $worker.installation | quote }}
+            {{- end }}
+            {{- if hasKey $worker "sources" }}
+            - name: DISCOVERY_REVISION
+              value: {{ .Release.Revision | quote }}
+            - name: LITELLM_DISCOVERY_SOURCES
+              value: {{ $worker.sources | mustToJson | quote }}
+            {{- end }}
+            - name: LITELLM_LOCAL_MODEL_COST_MAP
+              value: "True"
+{{- end }}
