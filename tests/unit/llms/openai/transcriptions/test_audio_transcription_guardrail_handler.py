@@ -714,6 +714,159 @@ class TestPIIMaskingScenario:
         assert [word["word"] for word in result.words] == [word.replace("Dana", "[PERSON]") for word in spoken]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("note_first", [False, True])
+    async def test_a_note_made_of_words_the_transcript_also_says_lands_in_no_field(self, note_first: bool):
+        note = "The names in this meeting were masked by the team."
+
+        class NameMaskWithCommonWordNote(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                masked = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
+                return {"texts": [note, *masked] if note_first else [*masked, note]}
+
+        first = " Hi team, this is Dana with the notes from the meeting."
+        second = " The names in the budget were checked by finance. Thanks."
+        spoken = [word.strip(",.") for word in f"{first}{second}".split()]
+        response = TranscriptionResponse(
+            text=f"{first}{second}".strip(),
+            segments=[
+                {"id": 0, "start": 0.0, "end": 3.0, "text": first},
+                {"id": 1, "start": 3.0, "end": 6.0, "text": second},
+            ],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, NameMaskWithCommonWordNote(guardrail_name="name_mask_with_common_word_note")
+        )
+
+        assert result.text == f"{first}{second}".strip().replace("Dana", "[PERSON]")
+        assert [segment["text"] for segment in result.segments] == [first.replace("Dana", "[PERSON]"), second]
+        assert [word["word"] for word in result.words] == [word.replace("Dana", "[PERSON]") for word in spoken]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("note_first", [False, True])
+    async def test_a_bracketed_note_beside_every_masked_copy_lands_in_no_field(self, note_first: bool):
+        note = "[Reviewed by policy]"
+
+        class NameMaskWithBracketedNote(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                masked = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
+                return {"texts": [note, *masked] if note_first else [*masked, note]}
+
+        spoken = ["Hi", "this", "is", "Dana", "calling", "about", "my", "claim", "thanks"]
+        response = TranscriptionResponse(
+            text="Hi, this is Dana calling about my claim. Thanks.",
+            segments=[
+                {"id": 0, "start": 0.0, "end": 2.4, "text": " Hi, this is Dana calling about my claim."},
+                {"id": 1, "start": 2.4, "end": 3.0, "text": " Thanks."},
+            ],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, NameMaskWithBracketedNote(guardrail_name="name_mask_with_bracketed_note")
+        )
+
+        assert result.text == "Hi, this is [PERSON] calling about my claim. Thanks."
+        assert [segment["text"] for segment in result.segments] == [
+            " Hi, this is [PERSON] calling about my claim.",
+            " Thanks.",
+        ]
+        assert [word["word"] for word in result.words] == [word.replace("Dana", "[PERSON]") for word in spoken]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("note_first", [False, True])
+    async def test_a_note_beside_copies_the_guardrail_rewords_around_a_mask_lands_in_no_field(self, note_first: bool):
+        class RewordingNameMaskWithNote(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                masked = [text.replace("It's Dana", "This is [NAME]") for text in inputs["texts"]]
+                return {"texts": ["Reviewed by policy.", *masked] if note_first else [*masked, "Reviewed by policy."]}
+
+        response = TranscriptionResponse(
+            text="It's Dana.",
+            segments=[{"id": 0, "start": 0.0, "end": 1.0, "text": " It's Dana."}],
+            words=[{"word": "It's", "start": 0.0, "end": 0.5}, {"word": "Dana", "start": 0.5, "end": 1.0}],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, RewordingNameMaskWithNote(guardrail_name="rewording_name_mask_with_note")
+        )
+
+        assert result.text == "This is [NAME]."
+        assert [segment["text"] for segment in result.segments] == [" This is [NAME]."]
+        assert " ".join(filter(None, (word["word"] for word in result.words))) == "This is [NAME]"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("note_first", [False, True])
+    async def test_a_clip_that_only_says_a_name_keeps_the_masked_name_in_every_field_and_drops_the_note(
+        self, note_first: bool
+    ):
+        class NameMaskWithNote(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                masked = [text.replace("Dana Whitfield", "[PERSON]") for text in inputs["texts"]]
+                return {"texts": ["Reviewed by policy.", *masked] if note_first else [*masked, "Reviewed by policy."]}
+
+        response = TranscriptionResponse(
+            text="Dana Whitfield.",
+            segments=[{"id": 0, "start": 0.0, "end": 1.0, "text": " Dana Whitfield."}],
+            words=[{"word": "Dana", "start": 0.0, "end": 0.5}, {"word": "Whitfield", "start": 0.5, "end": 1.0}],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, NameMaskWithNote(guardrail_name="name_mask_with_note")
+        )
+
+        assert result.text == "[PERSON]."
+        assert [segment["text"] for segment in result.segments] == [" [PERSON]."]
+        assert [word["word"] for word in result.words] == ["[PERSON]", ""]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("masked_texts", ["every", "first", "last"])
+    async def test_a_long_transcript_that_repeats_one_passage_is_masked_in_every_field(self, masked_texts: str):
+        passage = (
+            " Thanks for calling. This is Dana Whitfield from the billing team, and I can help with your"
+            " invoice today. Please hold while I pull up the account details for you."
+        )
+        repeats = 8
+        spoken = [word.strip(",.") for word in passage.split()] * repeats
+
+        class NameMaskOnSomeTexts(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                texts = inputs["texts"]
+                chosen = {"every": texts, "first": texts[:1], "last": texts[-1:]}[masked_texts]
+                return {"texts": [text.replace("Dana Whitfield", "[PERSON]") for text in chosen]}
+
+        response = TranscriptionResponse(
+            text=(passage * repeats).strip(),
+            segments=[
+                {"id": index, "start": index * 9.0, "end": index * 9.0 + 9.0, "text": passage}
+                for index in range(repeats)
+            ],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, NameMaskOnSomeTexts(guardrail_name="name_mask_on_some_texts")
+        )
+
+        masked_passage = passage.replace("Dana Whitfield", "[PERSON]")
+        assert result.text == (masked_passage * repeats).strip()
+        assert [segment["text"] for segment in result.segments] == [masked_passage] * repeats
+        assert [word["word"] for word in result.words] == [
+            {"Dana": "[PERSON]", "Whitfield": ""}.get(word, word) for word in spoken
+        ]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("text", "returned"),
         [

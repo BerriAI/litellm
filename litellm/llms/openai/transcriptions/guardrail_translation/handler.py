@@ -12,7 +12,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from difflib import SequenceMatcher
-from itertools import accumulate, chain, groupby, islice, pairwise, product, starmap
+from itertools import accumulate, chain, groupby, islice, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -36,12 +36,14 @@ _ENTRY_TEXT_KEYS: Final = (("segments", "text", _LINE_SEPARATOR), ("words", "wor
 _SENTENCE_ENDS: Final = ".,;:!?"
 _UNSPACED_SCRIPTS: Final = "\u3001-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
 _ANCHOR_WIDTHS: Final = (1, 2, 4, 8, 16, 32)
+_PAIRED_ANCHOR_WIDTHS: Final = (32, 16, 8, 4)
 _TOKEN: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]|[^\\s{_UNSPACED_SCRIPTS}]+")
 _UNSPACED: Final = re.compile(f"[{_UNSPACED_SCRIPTS}]")
 _SPACE_BY_UNSPACED: Final = re.compile(f"(?<=\\S) +(?=[{_UNSPACED_SCRIPTS}])|(?<=[{_UNSPACED_SCRIPTS}]) +(?=\\S)")
 _ALNUM_RUN: Final = re.compile(r"[^\W_]+")
 _SHORTEST_INNER_MASK: Final = 3
 _SOURCE_AGREEMENT: Final = 0.75
+_MASK_TOKEN: Final = "\0"
 _BRACKET_PAIRS: Final = ("()", "[]", "{}", "<>", "（）", "［］", "｛｝", "〈〉", "《》", "「」", "『』", "【】", "〔〕")
 _INNERMOST_BRACKETED: Final = re.compile(
     "|".join(
@@ -314,7 +316,9 @@ def _paired_anchor(first: tuple[str, ...], second: tuple[str, ...], width: int) 
 
 
 def _long_anchor(first: tuple[str, ...], second: tuple[str, ...]) -> tuple[int, int, int] | None:
-    return _middle_anchor(first, second, _ANCHOR_WIDTHS) or _paired_anchor(first, second, _ANCHOR_WIDTHS[-1])
+    return _middle_anchor(first, second, _ANCHOR_WIDTHS) or next(
+        filter(None, (_paired_anchor(first, second, width) for width in _PAIRED_ANCHOR_WIDTHS)), None
+    )
 
 
 def _splits_a_bracket_pair(tokens: tuple[str, ...]) -> bool:
@@ -693,20 +697,31 @@ def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) 
     return best if _places_every_word(_tokens(sent_texts[best]), returned) else 0
 
 
-def _resembles(first: Mapping[str, int], second: Mapping[str, int]) -> bool:
+def _resembles(first: Mapping[str, int], second: Mapping[str, int], masks: int = 0) -> bool:
     shared: Final = sum(min(count, second.get(token, 0)) for token, count in first.items())
-    return 0 < 2 * shared >= min(sum(first.values()), sum(second.values()))
+    return 0 < 2 * (shared + masks) >= min(sum(first.values()), sum(second.values()))
+
+
+def _copies(text: Mapping[str, int], copy: Mapping[str, int]) -> bool:
+    return _resembles(text, copy, copy.get(_MASK_TOKEN, 0))
 
 
 def _fits(
     sent: tuple[Mapping[str, int], ...], window: tuple[Mapping[str, int], ...], extra: tuple[Mapping[str, int], ...]
 ) -> bool:
-    return all(map(_resembles, sent, window)) and not any(starmap(_resembles, product(sent, extra)))
+    if not all(map(_copies, sent, window)):
+        return False
+    uncopied: Final = sum((Counter(text) - Counter(copy) for text, copy in zip(sent, window)), Counter[str]())
+    return not any(_resembles(piece, uncopied) for piece in extra)
+
+
+def _masked_counts(text: str) -> Mapping[str, int]:
+    return Counter(_normalized(_tokens(_INNERMOST_BRACKETED.sub(_MASK_TOKEN, text))))
 
 
 def _windowed_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...] | None:
-    sent: Final = tuple(Counter(_normalized(_tokens(text))) for text in sent_texts)
-    returned: Final = tuple(Counter(_normalized(_tokens(text))) for text in returned_texts)
+    sent: Final = tuple(map(_masked_counts, sent_texts))
+    returned: Final = tuple(map(_masked_counts, returned_texts))
     size: Final = len(sent_texts)
     starts: Final = (0, len(returned_texts) - size)
     return next(
