@@ -129,19 +129,22 @@ def _usage_line(conversation: Conversation) -> str:
     return json.dumps({**usage, "cost": round(conversation.cost, 10)})
 
 
-def _fitted_body(
-    usage_line: str, lines: Sequence[str], max_bytes: int, truncated: bool = False
-) -> tuple[bytes, int, bool]:
+def _fitted_body(usage_line: str, lines: Sequence[str], max_bytes: int) -> tuple[bytes, int, bool]:
     """
     The gzipped NDJSON body, with the oldest middle turns dropped until it fits.
 
     The usage record goes first so Corveil reads it even from a long transcript, and the opening turn is kept.
+    Each pass keeps the opening turn and drops at least the oldest turn after it, so the loop ends once the body
+    fits or no more than _MIN_LINES_KEPT turns are left.
     """
-    body: Final = gzip.compress(("\n".join((usage_line, *lines)) + "\n").encode())
-    if len(body) <= max_bytes or len(lines) <= _MIN_LINES_KEPT:
-        return body, len(lines), truncated
-    shorter: Final = (*lines[:1], *lines[max(2, len(lines) // 4) :])
-    return _fitted_body(usage_line, shorter, max_bytes, truncated=True)
+    kept: Sequence[str] = lines
+    truncated = False
+    while True:
+        body = gzip.compress(("\n".join((usage_line, *kept)) + "\n").encode())
+        if len(body) <= max_bytes or len(kept) <= _MIN_LINES_KEPT:
+            return body, len(kept), truncated
+        kept = (*kept[:1], *kept[max(2, len(kept) // 4) :])
+        truncated = True
 
 
 def build_upload(conversation_id: str, conversation: Conversation, settings: CorveilSettings) -> CorveilUpload | None:
