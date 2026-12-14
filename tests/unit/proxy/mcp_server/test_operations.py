@@ -3495,6 +3495,45 @@ async def test_a_default_client_credentials_failure_keeps_its_own_message(
     assert upstream.request_count() == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("grants_database")
+async def test_token_refusal_after_preflight_keeps_other_servers_next_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp.types import PaginatedRequestParams
+
+    from litellm.proxy.mcp_server.outbound_credentials.client_credentials import TokenEndpointSuccess
+
+    class PagedUpstream(ProfileUpstream):
+        def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            response: Final = super().__call__(request)
+            if request.method == "POST" and json.loads(request.content)["method"] == "prompts/list":
+                page: Final = response.json()
+                if not json.loads(request.content).get("params", {}).get("cursor"):
+                    page["result"]["nextCursor"] = "page-two"
+                return httpx2.Response(200, json=page)
+            return response
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
+    uncached: Final = TokenEndpointSuccess(body={"access_token": MINTED_PROFILE_TOKEN, "expires_in": 0})
+    denied: Final = TokenEndpointDenied(status_code=401, detail="issuer refusal")
+    issuer: Final = AsyncMock(side_effect=[uncached, uncached, uncached, denied])
+    upstream: Final = PagedUpstream()
+    manager: Final = profile_manager(tickets_server(), upstream, issuer)
+    manager.config_mcp_servers = {**manager.config_mcp_servers, "plain": plain_server()}
+    install_profile_manager(monkeypatch, manager)
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    caller: Final = stored_caller_granted("ops")
+    gateway: Final = GatewayOperations()
+    first: Final = await gateway.execute(ListPromptsRequest(), prepare_context(caller))
+    assert len(first.prompts) == 2 and first.next_cursor
+    assert issuer.await_count == 2
+    second: Final = await gateway.execute(
+        ListPromptsRequest(params=PaginatedRequestParams(cursor=first.next_cursor)), prepare_context(caller)
+    )
+    assert [p.name for p in second.prompts] == ["plain-prompt_anonymous"]
+    assert issuer.await_count == 4
+    assert len(upstream.authorizations("prompts/list")) == 3
+
+
 _SURFACES: Final = pytest.mark.parametrize(
     "surface",
     [

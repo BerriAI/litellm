@@ -260,8 +260,14 @@ def unusable_profile_status(unusable: UnusableProfile) -> int:
 
 class ProfileUnavailable(HTTPException):
     def __init__(self, unusable: UnusableProfile) -> None:
-        self.reason: Final = unusable
         super().__init__(status_code=unusable_profile_status(unusable), detail=unusable_profile_detail(unusable))
+
+
+class ProfileTokenError(HTTPException):
+    """A token request failed while opening a client, after any catalog preflight."""
+
+    def __init__(self, failure: RejectedToken) -> None:
+        super().__init__(status_code=unusable_profile_status(failure), detail=unusable_profile_detail(failure))
 
 
 def raise_unusable_profile(unusable: UnusableProfile) -> NoReturn:
