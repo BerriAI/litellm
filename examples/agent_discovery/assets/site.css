@@ -1,0 +1,308 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: #f6f7f9;
+  color: #1a2236;
+  font:
+    15px/1.5 system-ui,
+    -apple-system,
+    sans-serif;
+}
+main,
+.head {
+  max-width: 1216px;
+  margin: auto;
+  padding: 0 32px;
+}
+header {
+  background: #fff;
+  border-bottom: 1px solid #e0e3eb;
+}
+.head,
+.heading,
+.row,
+#filter,
+.fields {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.head {
+  height: 68px;
+  color: #526175;
+}
+.head b {
+  font-size: 19px;
+  color: #181e31;
+  letter-spacing: -0.6px;
+}
+.slash {
+  color: #c6c9d3;
+}
+.logo {
+  border-radius: 9px;
+  background: #222953;
+  color: white;
+  font-size: 19px;
+  font-weight: 800;
+  width: 30px;
+  text-align: center;
+}
+.scope {
+  margin-left: auto;
+  font-size: 13px;
+}
+.heading,
+.row {
+  justify-content: space-between;
+}
+.heading {
+  margin-top: 38px;
+}
+small {
+  font-size: 11px;
+  color: #5757b5;
+  letter-spacing: 1.7px;
+  font-weight: 720;
+}
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+h1 {
+  font-size: 35px;
+  letter-spacing: -1.6px;
+}
+h2 {
+  font-size: 25px;
+  letter-spacing: -0.7px;
+  margin: 14px 0 5px;
+}
+button,
+input,
+select {
+  font: inherit;
+  border: 1px solid #d7dce7;
+  color: #26334a;
+  background: white;
+  padding: 9px 15px;
+  border-radius: 8px;
+}
+button {
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+button:hover:not(:disabled) {
+  border-color: #5f63ca;
+}
+button:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+button:focus-visible {
+  outline: 3px solid #7d87ea;
+}
+#status,
+footer,
+.note,
+#desc,
+#result p {
+  color: #5b6a7f;
+  font-size: 14px;
+}
+#status {
+  margin: 5px 0 24px;
+}
+#filter {
+  gap: 6px;
+  margin-bottom: 15px;
+}
+#filter button {
+  border: none;
+  background: none;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+#filter .on {
+  background: #e4e6fb;
+  color: #343c95;
+}
+.layout {
+  display: grid;
+  grid-template-columns: minmax(350px, 1fr) minmax(430px, 1.14fr);
+  gap: 28px;
+  align-items: start;
+}
+.panel,
+.card {
+  border: 1px solid #dfe3ea;
+  background: #fff;
+  border-radius: 15px;
+}
+.panel {
+  padding: 25px;
+  box-shadow: 0 6px 26px #26365007;
+}
+.card {
+  display: block;
+  width: 100%;
+  padding: 18px;
+  text-align: left;
+  margin-bottom: 12px;
+}
+.card.active {
+  border-color: #535ccb;
+  box-shadow: 0 0 0 1px #535ccb;
+}
+.card strong {
+  font-size: 16px;
+}
+.card p {
+  font-size: 14px;
+  font-weight: 400;
+  color: #485675;
+  margin: 8px 0;
+}
+.badge,
+#mode {
+  font-size: 12px;
+  font-weight: 600;
+  background: #f2f3f7;
+  border-radius: 20px;
+  padding: 3px 9px;
+}
+.Governed {
+  color: #04644b;
+  background: #dcf7eb;
+}
+.Ungoverned {
+  color: #945715;
+  background: #fff0d6;
+}
+code,
+pre {
+  font:
+    12px/1.6 ui-monospace,
+    monospace;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+code {
+  color: #616d82;
+  font-weight: 400;
+}
+#runtime {
+  display: block;
+  margin-top: 9px;
+}
+form {
+  margin: 20px 0 0;
+  border-top: 1px solid #e8e9ef;
+  padding-top: 17px;
+}
+label {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+}
+input,
+select {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+  font-size: 15px;
+  font-weight: 400;
+}
+.fields {
+  margin-top: 12px;
+}
+.fields label {
+  flex: 1;
+}
+#run {
+  margin: 20px 0 0;
+  background: #4246b9;
+  color: #fff;
+  width: 100%;
+  border: none;
+  padding: 12px;
+}
+#run:hover {
+  background: #31358e;
+}
+#result:not(:empty) {
+  padding-top: 20px;
+}
+#result h3 {
+  margin-bottom: 8px;
+}
+#result p {
+  margin: 6px 0;
+}
+#result details {
+  background: #f5f6fa;
+  border: 1px solid #e2e6ee;
+  padding: 10px 14px;
+  border-radius: 9px;
+  margin-top: 8px;
+}
+summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+.note {
+  font-size: 13px;
+  margin: 18px 0;
+}
+footer {
+  border-top: 1px solid #e0e3eb;
+  padding: 18px 0 32px;
+  margin-top: 24px;
+  font-size: 12px;
+}
+[hidden] {
+  display: none !important;
+}
+@media (max-width: 850px) {
+  .layout {
+    display: block;
+  }
+  .head,
+  main {
+    padding: 0 16px;
+  }
+  .scope {
+    display: none;
+  }
+  h1 {
+    font-size: 26px;
+  }
+  .heading {
+    margin-top: 20px;
+  }
+  .panel {
+    padding: 18px;
+  }
+  .card {
+    padding: 13px;
+  }
+  .card strong {
+    font-size: 14px;
+  }
+  .heading button {
+    font-size: 12px;
+    padding: 7px;
+  }
+  #filter {
+    gap: 0;
+  }
+  .badge {
+    font-size: 11px;
+  }
+}

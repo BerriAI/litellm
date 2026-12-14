@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta charset="utf-8" />
+    <title>Agent discovery · LiteLLM</title>
+    <link rel="stylesheet" href="/assets/site.css" />
+    <script defer src="/assets/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="head">
+        <span class="logo">L</span><b>LiteLLM</b
+        ><span class="slash">/</span> Retail operations
+        <span class="scope">Private demo · us-east-1</span>
+      </div>
+    </header>
+    <main>
+      <div class="heading">
+        <div>
+          <small>BEDROCK AGENTCORE</small>
+          <h1>Agent discovery</h1>
+        </div>
+        <button id="refresh">Refresh inventory</button>
+      </div>
+      <div id="status" role="status">Reading the latest scan…</div>
+      <div class="layout">
+        <section>
+          <div id="filter">
+            <button class="on">All</button><button>Governed</button
+            ><button>Ungoverned</button>
+          </div>
+          <div id="cards"></div>
+          <p class="note">
+            Governed agents have an exact runtime match in this LiteLLM gateway.
+            Ungoverned agents are absent here. Their direct run uses the demo
+            operator’s separate AWS permission.
+          </p>
+        </section>
+        <section class="panel">
+          <div id="intro">
+            Select an agent to inspect its route and run a task.
+          </div>
+          <div hidden id="details">
+            <div class="row">
+              <small>LIVE RUN</small><span id="mode"></span>
+            </div>
+            <h2 id="title"></h2>
+            <p id="desc"></p>
+            <code id="runtime"></code>
+            <form id="order">
+              <label>Product<select name="sku" id="sku"></select></label>
+              <div class="fields">
+                <label
+                  >Units<input
+                    name="quantity"
+                    required
+                    type="number"
+                    min="1"
+                    max="500"
+                    value="36"
+                /></label>
+                <label id="days"
+                  >Delivery days<input
+                    name="days"
+                    required
+                    type="number"
+                    min="1"
+                    max="7"
+                    value="3"
+                /></label>
+                <label id="discount"
+                  >Discount %<input
+                    name="discount"
+                    required
+                    type="number"
+                    min="0"
+                    max="50"
+                    value="15"
+                /></label>
+              </div>
+              <button id="run" disabled>Run agent</button>
+            </form>
+            <div id="result" aria-live="polite"></div>
+          </div>
+        </section>
+      </div>
+      <footer>
+        Sample retail data · Real MCP calls and Bedrock inference on each run ·
+        No orders are placed.
+      </footer>
+    </main>
+  </body>
+</html>
