@@ -2506,9 +2506,9 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     Documents all the fields supported by `general_settings` in config.yaml
     """
 
-    use_spend_logs_ledger: bool = Field(
-        True,
-        description="Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.",
+    use_spend_logs_ledger: bool | None = Field(
+        None,
+        description="Apply request accounting from stored SpendLogs deliveries. Unset or false, requests use the in-memory and Redis spend queues. Set to true to use deliveries for every request.",
     )
 
     request_tag_mappings: Sequence[RequestTagMapping] | None = Field(

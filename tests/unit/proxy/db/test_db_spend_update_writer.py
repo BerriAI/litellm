@@ -5,7 +5,7 @@ import itertools
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -5854,6 +5854,48 @@ async def test_completed_spend_survives_error_log_suppression(
     assert len(rows) == 1
     assert rows[0]["spend"] == pytest.approx(0.23)
     assert (rows[0]["prompt_tokens"], rows[0]["completion_tokens"]) == (10, 5)
+
+
+@pytest.mark.parametrize(
+    ("settings", "ledger_row"),
+    [
+        ({}, False),
+        ({"use_spend_logs_ledger": None}, False),
+        ({"use_spend_logs_ledger": False}, False),
+        ({"use_spend_logs_ledger": True}, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_spend_rows_carry_a_ledger_delivery_only_when_the_ledger_is_written_as_true(
+    monkeypatch: pytest.MonkeyPatch, settings: Mapping[str, bool | None], ledger_row: bool
+):
+    from litellm.proxy import proxy_server
+
+    prisma = _tool_usage_prisma()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", dict(settings))
+    monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
+    now = datetime(2026, 11, 2, tzinfo=timezone.utc)
+    await DBSpendUpdateWriter().update_database(
+        token="key",
+        user_id="user",
+        team_id=None,
+        org_id=None,
+        end_user_id=None,
+        kwargs={
+            "model": "ledger-test",
+            "call_type": "acompletion",
+            "litellm_call_id": "default-path-request",
+            "litellm_params": {"metadata": {"user_api_key": "key", "user_api_key_user_id": "user"}},
+        },
+        completion_response=None,
+        start_time=now,
+        end_time=now,
+        response_cost=0.5,
+    )
+    await drain_logging_tasks()
+    row = prisma.spend_log_transactions[0]
+    assert ("accounting_payload" in row, "accounting_delivery_id" in row) == (ledger_row, ledger_row), row
 
 
 @pytest.mark.parametrize("ledger_enabled", [False, True])
