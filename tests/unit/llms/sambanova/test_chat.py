@@ -109,6 +109,27 @@ class TestSambanovaContentListHandling:
         assert transformed_messages[2]["content"] == "I need your location."
         assert transformed_messages[3]["content"] == "I'm in San Francisco"
 
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_content_list_with_image_reaches_the_request_intact(self, is_async: bool):
+        image_content = [
+            {"type": "text", "text": "What is in this image?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
+        ]
+        messages = [
+            {"role": "system", "content": [{"type": "text", "text": "You describe images."}]},
+            {"role": "user", "content": image_content},
+        ]
+
+        transformed = SambanovaConfig().transform_messages(
+            messages=messages, model="sambanova/gemma-4-31B-it", is_async=is_async
+        )
+        transformed_messages = asyncio.run(transformed) if is_async else transformed
+
+        assert transformed_messages == [
+            {"role": "system", "content": "You describe images."},
+            {"role": "user", "content": image_content},
+        ]
+
 
 @pytest.fixture(autouse=True)
 def _vcr_outcome_gate(request, vcr):

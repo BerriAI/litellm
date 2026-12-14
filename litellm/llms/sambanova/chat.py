@@ -9,9 +9,18 @@ from typing import Final, Literal, overload
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
+    handle_messages_with_text_only_content_lists_as_str,
 )
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.openai import AllMessageValues
+
+
+def _has_content_list(message: Mapping[str, object]) -> bool:
+    return isinstance(message.get("content"), list)
+
+
+def _has_non_text_part(message: AllMessageValues) -> bool:
+    return _has_content_list(message) and handle_messages_with_text_only_content_lists_as_str((message,)) == (message,)
 
 
 class SambanovaConfig(OpenAIGPTConfig):
@@ -117,17 +126,16 @@ class SambanovaConfig(OpenAIGPTConfig):
     def _transform_messages(
         self, messages: list[AllMessageValues], model: str, is_async: bool = False
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
-        """
-        Transform messages to handle content list conversion.
-
-        SambaNova API doesn't support content as a list - only string content.
-        This converts content lists like [{"type": "text", "text": "..."}] to strings.
-        """
+        text_only_lists_as_str: Final = [
+            message if _has_non_text_part(message) else flattened
+            for message, flattened in zip(
+                messages, handle_messages_with_content_list_to_str_conversion(messages), strict=True
+            )
+        ]
 
         async def _async_transform():
-            return handle_messages_with_content_list_to_str_conversion(messages)
+            return text_only_lists_as_str
 
         if is_async:
             return _async_transform()
-        messages = handle_messages_with_content_list_to_str_conversion(messages)
-        return messages
+        return text_only_lists_as_str
