@@ -42,6 +42,8 @@ An example create request follows. Replace the example address with the upstream
 }
 ```
 
+With change requests enabled, `GET /v1/agents/{agent_id}` returns the database agent and its version from the same writer read. Preserve the `x-litellm-agent-version` response header through any intermediary. The dashboard uses it as `expected_version` when submitting edits. Without a known version, it refuses to replace the skills list. If a proposal returns 409, reload the agent and reapply the intended changes.
+
 Send the complete card when replacing card settings. For an edit, specify the agent ID and only the fields that changed. To bind an edit or deletion to the version you read, supply the optional `expected_version`. Zero is valid for an existing agent that predates versioning. Omit it for creation.
 
 ```json
