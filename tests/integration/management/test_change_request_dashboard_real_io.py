@@ -178,3 +178,23 @@ async def test_a_dashboard_session_uses_only_the_selected_team_for_managed_agent
         counts: Final = (_proposals_for(granted), _proposals_for(other))
     assert (allowed.status_code, refused.status_code, revoked.status_code) == (200, 403, 401)
     assert counts == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_an_impersonated_member_can_name_only_a_team_they_belong_to(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with routed_world(monkeypatch) as world:
+        own: Final = await world.team([MEMBER])
+        other: Final = await world.team([{"user_id": "ben", "role": "user"}])
+        subject: Final = UserAPIKeyAuth(user_id="ana", user_role=LitellmUserRoles.INTERNAL_USER).model_copy(
+            update={"impersonated_by": "control-plane"}
+        )
+        async with world.signed_in(subject) as client:
+            submitted: Final = await client.post("/v1/change_requests", json=_propose(new_agent(), own))
+            outside: Final = await client.post("/v1/change_requests", json=_propose(new_agent(), other))
+            absent: Final = await client.post("/v1/change_requests", json=_propose(new_agent(), "no-such-team"))
+            unnamed: Final = await client.post("/v1/change_requests", json=_propose(new_agent()))
+        assert submitted.status_code == 200
+        assert (submitted.json()["created_by"], submitted.json()["team_id"]) == ("ana", own)
+        assert (outside.status_code, absent.status_code, unnamed.status_code) == (403, 403, 403)
+        assert outside.json() == absent.json()
+        assert (_proposals_for(own), _proposals_for(other)) == (1, 0)
