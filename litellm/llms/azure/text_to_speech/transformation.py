@@ -95,15 +95,32 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
             api_base or litellm_params_dict.get("api_base") or litellm.api_base or get_secret_str("AZURE_API_BASE")
         )
 
-        # Resolve api_key from multiple sources (Azure-specific)
-        api_key = (
-            api_key
-            or litellm_params_dict.get("api_key")
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret_str("AZURE_OPENAI_API_KEY")
-            or get_secret_str("AZURE_API_KEY")
+        from litellm.litellm_core_utils.call_kwargs import optional_str
+        from litellm.llms.azure.common_utils import (
+            get_azure_ad_token,
+            has_explicit_azure_entra_credentials,
+            resolve_azure_api_key,
         )
+        from litellm.types.router import GenericLiteLLMParams
+
+        # Resolve api_key from multiple sources (Azure-specific)
+        api_key = resolve_azure_api_key(
+            api_key or optional_str(litellm_params_dict.get("api_key")),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # litellm_params_dict is untyped dict
+            litellm_params_dict,  # pyright: ignore[reportUnknownArgumentType]  # litellm_params_dict is untyped dict
+        )
+
+        effective_extra_headers = extra_headers
+        if api_key is None and has_explicit_azure_entra_credentials(litellm_params_dict):  # pyright: ignore[reportUnknownArgumentType]  # litellm_params_dict is untyped dict
+            has_caller_auth: Final = any(
+                key.lower() in ("authorization", "ocp-apim-subscription-key") for key in (extra_headers or {})
+            )
+            if not has_caller_auth:
+                entra_token: Final = get_azure_ad_token(GenericLiteLLMParams(**litellm_params_dict))  # pyright: ignore[reportUnknownArgumentType]  # litellm_params_dict is untyped dict
+                if entra_token:
+                    effective_extra_headers = {
+                        **(extra_headers or {}),
+                        "Authorization": f"Bearer {entra_token}",
+                    }
 
         # Convert voice to string if it's a dict (for Azure AVA, voice must be a string)
         voice_str: str | None = None
@@ -130,7 +147,7 @@ class AzureAVATextToSpeechConfig(BaseTextToSpeechConfig):
             litellm_params=litellm_params_dict,
             logging_obj=logging_obj,
             timeout=timeout,
-            extra_headers=extra_headers,
+            extra_headers=effective_extra_headers,
             client=None,
             _is_async=aspeech,
             stream=stream,

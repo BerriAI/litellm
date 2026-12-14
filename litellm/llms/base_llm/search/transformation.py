@@ -116,6 +116,34 @@ class BaseSearchConfig:
         """
         return False
 
+    def forwarded_litellm_params(self) -> frozenset[str]:
+        return frozenset()
+
+    def dashboard_configurable(self) -> bool:
+        return True
+
+    def domain_filter_params(self) -> frozenset[str]:
+        """
+        Request params through which this provider restricts results by domain:
+        the unified ``search_domain_filter`` plus any provider-native keys
+        (e.g. ``include_domains``) that reach the request through pass-through.
+
+        Integrations that add their own domain filter (e.g. websearch
+        interception) leave a request alone when any of these is already set,
+        so a filter configured on the search tool is never replaced.
+        """
+        return frozenset(("search_domain_filter",))
+
+    def max_search_domain_filter_entries(self) -> int | None:
+        """
+        How many ``search_domain_filter`` entries this provider's request
+        applies, or None when it takes the whole list.
+
+        Providers whose API takes a single domain return 1, so callers with
+        more domains than that know a forwarded filter would drop the rest.
+        """
+        return None
+
     def get_http_method(self) -> Literal["GET", "POST"]:
         """
         Get HTTP method for search requests.
@@ -157,7 +185,7 @@ class BaseSearchConfig:
         if _is_trusted_search_api_base(caller_api_base, default_api_base, base_env_var):
             return
         raise ValueError(
-            f"Refusing to send the server-configured {credential_name} to the "
+            f"Refusing to send {credential_name} from the environment to the "
             f"caller-supplied api_base '{caller_api_base}'. Pass an explicit api_key "
             f"when overriding api_base for this search provider."
         )
@@ -193,11 +221,11 @@ class BaseSearchConfig:
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
         **kwargs: object,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Validate environment and return headers.
         Override in provider-specific implementations.

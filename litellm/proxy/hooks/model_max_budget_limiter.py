@@ -20,7 +20,7 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
-from litellm.cost_calculator import live_delegated_model_costs
+from litellm.cost.realtime.calculator import live_delegated_model_costs
 from litellm.integrations.custom_logger import Span
 from litellm.litellm_core_utils.batch_utils import (
     ChargeOnceJob,
@@ -28,12 +28,14 @@ from litellm.litellm_core_utils.batch_utils import (
     job_charged_once_marker_key,
     job_to_charge_once,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, reconstruct_model_name, require_attributes
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.llms.bedrock.common_utils import get_bedrock_base_model, get_bedrock_cross_region_inference_regions
+from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
 from litellm.proxy.hooks.model_budget_shared_windows import (
     PROXY_SHARED_WINDOWS,
@@ -41,7 +43,11 @@ from litellm.proxy.hooks.model_budget_shared_windows import (
     SharedWindow,
     SharedWindows,
 )
-from litellm.router_strategy.budget_limiter import RouterBudgetLimiting, budget_window_seconds
+from litellm.router_strategy.budget_limiter import (
+    RouterBudgetLimiting,
+    budget_window_seconds,
+    cost_left_after_failed_attempts,
+)
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import BudgetConfig, LiteLLMRealtimeStreamLoggingObject, LlmProviders, StandardLoggingPayload
 
@@ -53,6 +59,9 @@ END_USER_SPEND_CACHE_KEY_PREFIX: Final = "end_user_model_spend"
 USER_SPEND_CACHE_KEY_PREFIX: Final = "user_model_spend"
 TEAM_SPEND_CACHE_KEY_PREFIX: Final = "team_model_spend"
 TEAM_MEMBER_SPEND_CACHE_KEY_PREFIX: Final = "team_member_model_spend"
+ORGANIZATION_SPEND_CACHE_KEY_PREFIX: Final = "organization_model_spend"
+PROJECT_SPEND_CACHE_KEY_PREFIX: Final = "project_model_spend"
+TAG_SPEND_CACHE_KEY_PREFIX: Final = "tag_model_spend"
 
 _SPEND_CACHE_KEY_PREFIXES: Final = MappingProxyType(
     {
@@ -61,7 +70,16 @@ _SPEND_CACHE_KEY_PREFIXES: Final = MappingProxyType(
         Litellm_EntityType.END_USER: END_USER_SPEND_CACHE_KEY_PREFIX,
         Litellm_EntityType.TEAM: TEAM_SPEND_CACHE_KEY_PREFIX,
         Litellm_EntityType.TEAM_MEMBER: TEAM_MEMBER_SPEND_CACHE_KEY_PREFIX,
+        Litellm_EntityType.ORGANIZATION: ORGANIZATION_SPEND_CACHE_KEY_PREFIX,
+        Litellm_EntityType.PROJECT: PROJECT_SPEND_CACHE_KEY_PREFIX,
+        Litellm_EntityType.TAG: TAG_SPEND_CACHE_KEY_PREFIX,
     }
+)
+
+_ID_KEYED_MODEL_BUDGET_METADATA: Final = (
+    (Litellm_EntityType.ORGANIZATION, "user_api_key_organization_model_max_budgets"),
+    (Litellm_EntityType.PROJECT, "user_api_key_project_model_max_budgets"),
+    (Litellm_EntityType.TAG, "user_api_key_tag_model_max_budgets"),
 )
 
 _LEGACY_REQUEST_MODEL_SCOPES: Final = frozenset({Litellm_EntityType.KEY, Litellm_EntityType.END_USER})
@@ -85,6 +103,9 @@ _BUDGET_START_TIME_KEY_PREFIXES: Final = MappingProxyType(
         Litellm_EntityType.END_USER: "end_user_budget_start_time",
         Litellm_EntityType.TEAM: "team_model_budget_start_time",
         Litellm_EntityType.TEAM_MEMBER: "team_member_model_budget_start_time",
+        Litellm_EntityType.ORGANIZATION: "organization_model_budget_start_time",
+        Litellm_EntityType.PROJECT: "project_model_budget_start_time",
+        Litellm_EntityType.TAG: "tag_model_budget_start_time",
     }
 )
 
@@ -893,6 +914,13 @@ def _entity_budgets_for(
     )
 
 
+def _id_keyed_entity_budgets(entity_type: Litellm_EntityType, budgets_by_id: object) -> _EntityBudgets:
+    return tuple(
+        (entity_type, entity_id, model_max_budget)
+        for entity_id, model_max_budget in (as_str_mapping(budgets_by_id) or {}).items()
+    )
+
+
 def _live_delegated_costs(kwargs: Mapping[str, object], response_obj: object) -> tuple[tuple[str, float], ...]:
     """What each model a GPT-Live session delegated to cost, which that model's budget pays, not the session's."""
     if not isinstance(response_obj, LiteLLMRealtimeStreamLoggingObject):
@@ -946,10 +974,14 @@ def budget_names_of(provider_model: str) -> tuple[str, ...]:
 
 
 def _requested_model_name(
-    metadata: Mapping[str, object], standard_logging_payload: StandardLoggingPayload
+    metadata: Mapping[str, object],
+    standard_logging_payload: StandardLoggingPayload,
+    kwargs: Mapping[str, object],
+    response_obj: object,
 ) -> str | None:
     """The model name the request was gated on: a team-scoped deployment's public name, since the router renames
-    its model group to a unique internal one, else the model group, else the deployment's model."""
+    its model group to a unique internal one, else the model group, else the deployment's model, which for a
+    FireRouter call is the model the call asked for, since the logged model is the one FireRouter served."""
     team_public_model_name: Final = _metadata_value(metadata.get("model_info"), "team_public_model_name")
     if (
         isinstance(team_public_model_name, str)
@@ -957,7 +989,23 @@ def _requested_model_name(
         and _GLOB_WILDCARD not in team_public_model_name
     ):
         return team_public_model_name
-    return standard_logging_payload.get("model_group") or standard_logging_payload.get("model")
+    called_model: Final = kwargs.get("model")
+    response_hidden_params: Final[object] = getattr(response_obj, HIDDEN_PARAMS_ATTR, None)
+    return (
+        standard_logging_payload.get("model_group")
+        or (
+            reconstruct_model_name(called_model, "fireworks_ai", metadata)
+            if isinstance(called_model, str)
+            and kwargs.get("custom_llm_provider") == "fireworks_ai"
+            and (
+                get_fireworks_served_model(response_hidden_params)
+                or get_fireworks_served_model(standard_logging_payload.get("hidden_params"))
+            )
+            is not None
+            else None
+        )
+        or standard_logging_payload.get("model")
+    )
 
 
 def _metadata_value(metadata: object, key: str) -> object | None:
@@ -1130,6 +1178,57 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             ),
         )
 
+    @with_service_target("model_budgets")
+    async def is_organization_within_model_budget(
+        self,
+        organization_id: str,
+        organization_model_max_budget: Mapping[str, object],
+        model: str,
+        team_id: str | None = None,
+    ) -> bool:
+        return await self._is_entity_within_model_budget(
+            entity_type=Litellm_EntityType.ORGANIZATION,
+            entity_id=organization_id,
+            team_id=team_id,
+            model_max_budget=organization_model_max_budget,
+            model=model,
+            exceeded_message=f"LiteLLM Organization: {organization_id}, exceeded budget for model={model}",
+        )
+
+    @with_service_target("model_budgets")
+    async def is_project_within_model_budget(
+        self,
+        project_id: str,
+        project_model_max_budget: Mapping[str, object],
+        model: str,
+        team_id: str | None = None,
+    ) -> bool:
+        return await self._is_entity_within_model_budget(
+            entity_type=Litellm_EntityType.PROJECT,
+            entity_id=project_id,
+            team_id=team_id,
+            model_max_budget=project_model_max_budget,
+            model=model,
+            exceeded_message=f"LiteLLM Project: {project_id}, exceeded budget for model={model}",
+        )
+
+    @with_service_target("model_budgets")
+    async def is_tag_within_model_budget(
+        self,
+        tag: str,
+        tag_model_max_budget: Mapping[str, object],
+        model: str,
+        team_id: str | None = None,
+    ) -> bool:
+        return await self._is_entity_within_model_budget(
+            entity_type=Litellm_EntityType.TAG,
+            entity_id=tag,
+            team_id=team_id,
+            model_max_budget=tag_model_max_budget,
+            model=model,
+            exceeded_message=f"LiteLLM Tag: {tag}, exceeded budget for model={model}",
+        )
+
     async def _is_entity_within_model_budget(
         self,
         entity_type: Litellm_EntityType,
@@ -1292,16 +1391,18 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         _metadata: Final[dict] = StandardLoggingPayloadSetup.merge_litellm_metadata(
             _litellm_params  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
         )
-        payload_metadata: Final = standard_logging_payload.get("metadata") or {}
+        payload_metadata: Final = standard_logging_payload.get("metadata") or _metadata
 
         model: Final = _requested_model_name(
             metadata=_metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
             standard_logging_payload=standard_logging_payload,
+            kwargs=kwargs,  # pyright: ignore[reportUnknownArgumentType]  # untyped callback kwargs
+            response_obj=response_obj,
         )
         if model is None:
             return
 
-        response_cost: Final[float] = standard_logging_payload.get("response_cost", 0)
+        response_cost: Final = cost_left_after_failed_attempts(kwargs, standard_logging_payload.get("response_cost", 0))
         key_model_max_budget: Final = _metadata.get("user_api_key_model_max_budget")
         team_member_user_id: Final = _metadata_string_value(
             payload_metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
@@ -1360,6 +1461,16 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
                     "user_api_key_team_member_model_max_budget",
                 ),
             ),
+            *itertools.chain.from_iterable(
+                _id_keyed_entity_budgets(
+                    entity_type,
+                    _metadata_value(
+                        _metadata,  # pyright: ignore[reportUnknownArgumentType]  # callback metadata is partially untyped
+                        metadata_key,
+                    ),
+                )
+                for entity_type, metadata_key in _ID_KEYED_MODEL_BUDGET_METADATA
+            ),
         )
 
         def _entity_budgets(budget_model: str) -> _EntityBudgets:
@@ -1402,15 +1513,24 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         if not budgeted_charges:
             verbose_proxy_logger.debug(
                 "Not running _PROXY_VirtualKeyModelMaxBudgetLimiter.async_log_success_event: "
-                "no key, team, user or end-user model_max_budget covers model=%s",
+                "no model_max_budget covers model=%s",
                 model,
             )
             return
 
         if defers_batch_cost(kwargs, response_obj):
             return
-
         job: Final = job_to_charge_once(kwargs=kwargs, response_obj=response_obj, response_cost=response_cost)
+        batch_cost_is_already_recorded: Final = (
+            job is not None
+            and job.kind == "batch"
+            and getattr(kwargs.get("litellm_logging_obj"), "recorded_batch_cost", None)  # pyright: ignore[reportUnknownMemberType]  # callback kwargs are untyped
+            is not None
+        )
+        if batch_cost_is_already_recorded:
+            verbose_proxy_logger.debug("Batch cost is already recorded, so this retrieve charges no model budget")
+            return
+
         for resolved_budgets, cost in budgeted_charges:
             for entity_type, entity_id, resolved in resolved_budgets:
                 await self._charge_entity(

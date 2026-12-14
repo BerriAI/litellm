@@ -10,7 +10,7 @@ import json
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, nullcontext
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, AsyncExitStack, nullcontext, suppress
 from functools import partial
 from importlib.metadata import version
 from types import MappingProxyType
@@ -27,6 +27,8 @@ from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._stream_protocols import ReadStream, WriteStream
+from mcp.shared.dispatcher import CallOptions
+from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
 from mcp.shared.message import SessionMessage
 from typing_extensions import ReadOnly, TypedDict, assert_never
 
@@ -35,6 +37,9 @@ _TransportStreams: TypeAlias = tuple[
     WriteStream[SessionMessage],
 ]
 _TransportContext: TypeAlias = AbstractAsyncContextManager[_TransportStreams]
+_DispatcherFactory: TypeAlias = Callable[
+    [ReadStream[SessionMessage | Exception], WriteStream[SessionMessage]], JSONRPCDispatcher
+]
 _SessionCallbackName: TypeAlias = Literal["sampling_callback", "elicitation_callback", "logging_callback"]
 
 
@@ -82,6 +87,7 @@ from mcp.types import (
     LoggingMessageNotificationParams,
     PaginatedRequestParams,
     Prompt,
+    RequestId,
     ResourceTemplate,
     SamplingCapability,
     ServerNotification,
@@ -291,6 +297,54 @@ class _MCPResponseStream(httpx2.AsyncByteStream):
             raise
 
 
+_ABANDONED_STDIO_SESSIONS: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: keeps teardown tasks referenced
+
+
+def _forget_abandoned_stdio_session(session: asyncio.Task[object]) -> None:
+    _ABANDONED_STDIO_SESSIONS.discard(session)
+    if not session.cancelled() and (error := session.exception()) is not None:
+        verbose_logger.warning("MCP stdio session failed while closing after its caller was cancelled: %s", error)
+
+
+async def _run_in_cancel_scope(scope: anyio.CancelScope, call: Awaitable[TSessionResult]) -> TSessionResult:
+    with scope:
+        return await call
+    raise asyncio.CancelledError
+
+
+async def _await_stdio_session(call: Awaitable[TSessionResult]) -> TSessionResult:
+    """Run a stdio session in its own task, so a cancelled caller cannot interrupt the session's teardown.
+
+    A caller awaited through asyncio.gather inside a cancelled AnyIO scope gets Task.cancel on every pass of
+    the event loop, which keeps breaking the stdio teardown's shield and spins the loop. The session is
+    cancelled once through its own scope instead. A caller cancelled once, like a timeout, still waits for the
+    server process to close, and one cancelled again leaves the session closing in the background."""
+    scope: Final = anyio.CancelScope()
+    session: Final = asyncio.create_task(_run_in_cancel_scope(scope, call))
+    try:
+        return await asyncio.shield(session)
+    except asyncio.CancelledError:
+        if session.cancelled():
+            return session.result()
+        scope.cancel()
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait((session,))
+        if not session.done():
+            _ABANDONED_STDIO_SESSIONS.add(session)
+        session.add_done_callback(_forget_abandoned_stdio_session)
+        raise
+
+
+def _operation_trace_scope(transport: MCPTransport, *, queued: bool) -> AbstractContextManager[None]:
+    if transport == MCPTransport.stdio:
+        return nullcontext()
+    try:
+        from litellm.integrations.otel.plumbing.context import mcp_operation_trace_scope
+    except ImportError:
+        return nullcontext()
+    return mcp_operation_trace_scope(queued=queued)
+
+
 class _MCPHTTPClient(httpx2.AsyncClient):
     cleanup_scope: anyio.CancelScope | None = None
     cleanup_errors: tuple[Exception, ...] = ()
@@ -308,6 +362,12 @@ class _MCPHTTPClient(httpx2.AsyncClient):
         auth: AuthTypes | UseClientDefault | None = httpx2.USE_CLIENT_DEFAULT,
         follow_redirects: bool | UseClientDefault = httpx2.USE_CLIENT_DEFAULT,
     ) -> httpx2.Response:
+        try:
+            from litellm.integrations.otel.plumbing.context import mcp_trace_headers
+        except ImportError:
+            pass
+        else:
+            request.headers.update(mcp_trace_headers(request.headers))
         if request.method == "DELETE" and self.cleanup_scope is not None:
 
             async def terminate() -> httpx2.Response:
@@ -477,6 +537,34 @@ def _notify_stream_error(
 def _notify_cleanup(callback: Callable[[], None] | None) -> None:
     if callback is not None:
         callback()
+
+
+class _OwnerDiscoveryDispatcher(JSONRPCDispatcher):
+    ttl_present: bool = False
+
+    async def send_raw_request(
+        self,
+        method: str,
+        params: Mapping[str, object] | None,
+        opts: CallOptions | None = None,
+        *,
+        _related_request_id: RequestId | None = None,
+    ) -> dict[str, object]:  # mutable-ok: the SDK dispatcher contract requires a dictionary result
+        raw: Final = await super().send_raw_request(method, params, opts, _related_request_id=_related_request_id)
+        if method == "resources/list":
+            self.ttl_present = "ttlMs" in raw
+        return raw
+
+
+class _OwnerDiscovery:
+    dispatcher: _OwnerDiscoveryDispatcher | None = None
+
+    def create_dispatcher(
+        self, read_stream: ReadStream[SessionMessage | Exception], write_stream: WriteStream[SessionMessage]
+    ) -> _OwnerDiscoveryDispatcher:
+        dispatcher: Final = _OwnerDiscoveryDispatcher(read_stream, write_stream)
+        self.dispatcher = dispatcher
+        return dispatcher
 
 
 class _UnvalidatedClientSession(ClientSession):
@@ -759,6 +847,7 @@ class MCPClient:
         on_stream_error: Callable[[asyncio.Future[Exception]], None] | None = None,
         on_cleanup: Callable[[], None] | None = None,
         on_notification: Callable[[ServerNotification], Awaitable[None]] | None = None,
+        dispatcher_factory: _DispatcherFactory | None = None,
     ) -> TSessionResult:
         """
         Execute an operation within a transport and session context.
@@ -791,9 +880,13 @@ class MCPClient:
                     session_type: Final = (
                         _UnvalidatedClientSession if self.skip_tool_output_validation else ClientSession
                     )
+                    discovery_dispatcher: Final = (
+                        dispatcher_factory(read_stream, write_stream) if dispatcher_factory is not None else None
+                    )
                     session_ctx: Final = session_type(
-                        read_stream,
-                        write_stream,
+                        read_stream if discovery_dispatcher is None else None,
+                        write_stream if discovery_dispatcher is None else None,
+                        dispatcher=discovery_dispatcher,
                         read_timeout_seconds=self.timeout,
                         message_handler=partial(
                             _receive_session_message, stream_error=stream_error, on_notification=on_notification
@@ -866,6 +959,7 @@ class MCPClient:
         on_stream_error: Callable[[asyncio.Future[Exception]], None] | None = None,
         on_cleanup: Callable[[], None] | None = None,
         on_notification: Callable[[ServerNotification], Awaitable[None]] | None = None,
+        dispatcher_factory: _DispatcherFactory | None = None,
     ) -> TSessionResult:
         """Open a session, run the provided coroutine, and clean up.
 
@@ -885,11 +979,20 @@ class MCPClient:
                     on_stream_error=on_stream_error,
                     on_cleanup=on_cleanup,
                     on_notification=on_notification,
+                    dispatcher_factory=dispatcher_factory,
                 )
-                if on_stream_error is not None or on_cleanup is not None or on_notification is not None
+                if (
+                    on_stream_error is not None
+                    or on_cleanup is not None
+                    or on_notification is not None
+                    or dispatcher_factory is not None
+                )
                 else self._execute_session_operation(transport_ctx, operation, http_client=http_client)
             )
-            result: Final = await execution
+            with _operation_trace_scope(self.transport_type, queued=False):
+                result: Final = await (
+                    _await_stdio_session(execution) if self.transport_type == MCPTransport.stdio else execution
+                )
         except Exception as e:
             read_timeout: Final = as_mcp_read_timeout(e)
             if read_timeout is not None:
@@ -1224,6 +1327,7 @@ class MCPClient:
                     request_state=state,
                     progress_callback=on_progress,
                     allow_input_required=True,
+                    meta=call_tool_request_params.meta or None,
                 )
 
             return await self._request_with_interaction(
@@ -1283,18 +1387,31 @@ class MCPClient:
             # Return a default error result instead of raising
             return self.error_tool_result(e)
 
-    async def _run_optional_discovery(self, operation: Callable[[ClientSession], Awaitable[_ListPage]]) -> _ListPage:
+    async def _run_optional_discovery(
+        self,
+        operation: Callable[[ClientSession], Awaitable[_ListPage]],
+        *,
+        dispatcher_factory: _DispatcherFactory | None = None,
+    ) -> _ListPage:
         async def timed_operation(session: ClientSession) -> tuple[_ListPage, float]:
             result: Final = await operation(session)
             return result, time.monotonic()
 
-        result, received = await self.run_with_session(timed_operation)
+        result, received = (
+            await self.run_with_session(timed_operation)
+            if dispatcher_factory is None
+            else await self.run_with_session(timed_operation, dispatcher_factory=dispatcher_factory)
+        )
+        if dispatcher_factory is not None and "ttl_ms" not in result.model_fields_set:
+            return result
         return age_freshness(result, time.monotonic() - received)
 
     async def _list_optional_pages(
         self,
         fetch_page: Callable[[PaginatedRequestParams | None], Awaitable[_ListPage]],
         items_of: Callable[[_ListPage], Sequence[_ListItem]],
+        *,
+        preserve_ttl_omission: bool = False,
     ) -> tuple[list[_ListItem], CacheableResult]:
         items: Final[list[_ListItem]] = []  # mutable-ok: bounded iterative page accumulation
         pages: Final[list[tuple[CacheableResult, float]]] = []  # mutable-ok: bounded pagination evidence
@@ -1311,15 +1428,20 @@ class MCPClient:
                 pages.append((page, time.monotonic()))
                 items.extend(items_of(page))
                 if not page.next_cursor:
-                    now: Final = time.monotonic()
-                    return items, aggregate_freshness(
-                        tuple(age_freshness(value, now - received) for value, received in pages)
-                    )
+                    break
                 if page.next_cursor in cursors:
                     raise RuntimeError("MCP list pagination repeated a cursor")
                 cursors.add(page.next_cursor)
                 cursor = page.next_cursor
-        raise RuntimeError(f"MCP list pagination exceeded {MCP_TOOL_LISTING_MAX_PAGES} pages")
+            else:
+                raise RuntimeError(f"MCP list pagination exceeded {MCP_TOOL_LISTING_MAX_PAGES} pages")
+            now: Final = time.monotonic()
+            freshness: Final = aggregate_freshness(
+                tuple(age_freshness(value, now - received) for value, received in pages)
+            )
+            if preserve_ttl_omission and all("ttl_ms" not in value.model_fields_set for value, _ in pages):
+                return items, CacheableResult(cache_scope=freshness.cache_scope)
+            return items, freshness
 
     async def list_prompts(self, *, raise_on_error: bool = False) -> list[Prompt]:
         return (await self.list_prompts_result(raise_on_error=raise_on_error)).prompts
@@ -1437,18 +1559,36 @@ class MCPClient:
     async def list_resources(self, *, raise_on_error: bool = False) -> list[Resource]:
         return (await self.list_resources_result(raise_on_error=raise_on_error)).resources
 
-    async def list_resources_result(self, *, raise_on_error: bool = False) -> ListResourcesResult:
+    async def list_resources_result(
+        self, *, raise_on_error: bool = False, for_owner_lookup: bool = False
+    ) -> ListResourcesResult:
         """List available resources from the server."""
         verbose_logger.debug("MCP client listing resources from %s", self.server_url or "stdio")
 
+        discovery: Final = _OwnerDiscovery() if for_owner_lookup else None
+
         async def _list_resources_operation(session: ClientSession) -> ListResourcesResult:
             capabilities: Final = session.server_capabilities
+            empty: Final = (
+                ListResourcesResult(resources=[], ttl_ms=0) if for_owner_lookup else ListResourcesResult(resources=[])
+            )
             if capabilities is not None and capabilities.resources is None:
-                return ListResourcesResult(resources=[])
+                return empty
+
+            async def fetch_page(params: PaginatedRequestParams | None) -> ListResourcesResult:
+                page: Final = await session.list_resources(params=params)
+                dispatcher: Final = discovery.dispatcher if discovery is not None else None
+                # Legacy sessions strip ttlMs before parsing. A stripped hint must not become a default TTL.
+                if dispatcher is not None and dispatcher.ttl_present and "ttl_ms" not in page.model_fields_set:
+                    return page.model_copy(update={"ttl_ms": 0})
+                return page
+
             try:
                 items, freshness = await self._list_optional_pages(
-                    lambda params: session.list_resources(params=params), lambda page: page.resources
+                    fetch_page, lambda page: page.resources, preserve_ttl_omission=for_owner_lookup
                 )
+                if "ttl_ms" not in freshness.model_fields_set:
+                    return ListResourcesResult(resources=items, cache_scope=freshness.cache_scope)
                 return ListResourcesResult(resources=items, ttl_ms=freshness.ttl_ms, cache_scope=freshness.cache_scope)
             except MCPError as error:
                 if error.error.code != METHOD_NOT_FOUND:
@@ -1456,10 +1596,12 @@ class MCPClient:
                 verbose_logger.debug(
                     "MCP client list_resources is unsupported by %s: %s", self.server_url or "stdio", error
                 )
-                return ListResourcesResult(resources=[])
+                return empty
 
         try:
-            result: Final = await self._run_optional_discovery(_list_resources_operation)
+            result: Final = await self._run_optional_discovery(
+                _list_resources_operation, dispatcher_factory=discovery.create_dispatcher if discovery else None
+            )
             resource_count: Final = len(result.resources)
             resource_names: Final = [resource.name for resource in result.resources]
             verbose_logger.info(
@@ -1551,7 +1693,7 @@ class MCPClient:
 
     async def read_resource(
         self,
-        url: AnyUrl,
+        url: AnyUrl | str,
         *,
         input_responses: InputResponses | None = None,
         request_state: str | None = None,
@@ -1851,7 +1993,13 @@ class PersistentMCPSession:
             await asyncio.shield(self._ready)
             raise UpstreamSessionClosedError()
         future: Final[asyncio.Future[object]] = asyncio.get_running_loop().create_future()
-        await self._queue.put((operation, future, callbacks))
+        scope: Final = _operation_trace_scope(self._client.transport_type, queued=True)
+
+        async def run_in_caller_trace(session: ClientSession) -> TSessionResult:
+            with scope:
+                return await operation(session)
+
+        await self._queue.put((run_in_caller_trace, future, callbacks))
         try:
             _ = await asyncio.wait((future, self._task), return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:

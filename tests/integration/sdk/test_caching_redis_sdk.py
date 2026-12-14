@@ -1,7 +1,11 @@
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 import uuid
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Final
 from urllib.parse import unquote
 
@@ -9,6 +13,9 @@ import httpx
 import pytest
 import redis
 import respx
+from integration._support.client import eventually
+from integration._support.ports import allocate_port
+from integration._support.process import stop_child
 from integration._support.upstream import _aws_event_frame
 from integration._support.wire import Reply, Request, wire_server
 
@@ -18,8 +25,11 @@ from litellm.caching.caching import Cache, LiteLLMCacheType
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.redis_cache import RedisCache
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.hooks.batch_redis_get import PROXY_BatchRedisRequests
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.sensitive_route_pins import SensitiveRoutePinStore
 
 
 async def _drain_cache_writes() -> None:
@@ -411,6 +421,77 @@ def test_redis_increment_pipeline(redis_response_cache: Cache) -> None:
 
     assert redis_backend.increment_cache(key, value=1) == 1
     assert redis_backend.increment_cache(key, value=2) == 3
+
+
+@pytest.fixture
+def redis_cluster_port(tmp_path: Path) -> Iterator[int]:
+    server: Final = shutil.which("redis-server")
+    if server is None:
+        pytest.skip("redis-server is required for a Redis Cluster")
+    port: Final = allocate_port()
+    process: Final = subprocess.Popen(
+        (
+            server,
+            *("--bind", "127.0.0.1", "--port", str(port), "--cluster-port", str(allocate_port())),
+            *("--cluster-enabled", "yes", "--cluster-config-file", str(tmp_path / "nodes.conf")),
+            *("--dir", str(tmp_path), "--save", "", "--appendonly", "no"),
+        ),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        with redis.Redis(host="127.0.0.1", port=port, socket_connect_timeout=1, socket_timeout=1) as admin:
+            eventually(lambda: _pings(admin), bool)
+            admin.execute_command("CLUSTER", "ADDSLOTS", *range(16384))
+            eventually(lambda: admin.cluster("INFO")["cluster_state"], lambda state: state == "ok")
+        yield port
+    finally:
+        stop_child(process, grace_seconds=5)
+
+
+def _pings(client: redis.Redis) -> bool:
+    try:
+        return bool(client.ping())
+    except redis.ConnectionError:
+        return False
+
+
+async def _native_pin_lands_under_the_namespace(cache: Cache, namespace: str, raw: redis.Redis) -> None:
+    assert isinstance(cache.cache, RedisCache)
+    session: Final = uuid.uuid4().hex
+    key: Final = f"{{sensitive_route:tenant:{session}}}:model"
+    pins: Final = SensitiveRoutePinStore(connect(cache.cache).sensitive_route_pins())
+
+    await pins.set("tenant", session, "gpt-4o-mini", 60.0)
+
+    assert raw.get(f"{namespace}:{key}") == b'"gpt-4o-mini"'
+    assert await cache.cache.async_get_cache(key) == "gpt-4o-mini"
+
+
+@pytest.mark.asyncio
+async def test_native_stores_write_under_the_cache_namespace() -> None:
+    namespace: Final = f"ns-{uuid.uuid4().hex}"
+    host: Final = os.environ["REDIS_HOST"]
+    port: Final = os.environ["REDIS_PORT"]
+    with redis.Redis(host=host, port=int(port)) as raw:
+        await _native_pin_lands_under_the_namespace(
+            Cache(type=LiteLLMCacheType.REDIS, host=host, port=port, namespace=namespace), namespace, raw
+        )
+
+
+@pytest.mark.asyncio
+async def test_native_stores_write_under_the_cluster_cache_namespace(redis_cluster_port: int) -> None:
+    namespace: Final = f"ns-{uuid.uuid4().hex}"
+    with redis.Redis(host="127.0.0.1", port=redis_cluster_port) as raw:
+        await _native_pin_lands_under_the_namespace(
+            Cache(
+                type=LiteLLMCacheType.REDIS,
+                redis_startup_nodes=[{"host": "127.0.0.1", "port": redis_cluster_port}],
+                namespace=namespace,
+            ),
+            namespace,
+            raw,
+        )
 
 
 @pytest.mark.asyncio

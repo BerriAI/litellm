@@ -16,7 +16,7 @@ from litellm.proxy.common_utils.timezone_utils import get_budget_window_reset_fi
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.proxy_server import app
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
 if TYPE_CHECKING:
@@ -365,7 +365,7 @@ async def test_update_budget_evicts_local_cache_when_redis_delete_fails(
 ) -> None:
     client, _, _ = client_and_mocks
     cache_key: Final = AuthObject.team_member_default_budget("budget_456")
-    cache, _ = shared_cache(FakeAuthCache(fail=NativeRedisStoreError("transport", "redis unavailable")))
+    cache, _ = shared_cache(FakeAuthCache(fail=RedisStoreError("transport", "redis unavailable")))
     cache.set_cache(cache_key, {"budget_id": "budget_456"}, local_only=True)
     monkeypatch.setattr(ps, "user_api_key_cache", cache)
 

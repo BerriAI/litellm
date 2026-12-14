@@ -10,6 +10,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import azure_api_versi
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     drop_tool_reference_parts_from_tool_messages,
+    fill_empty_content_on_reasoning_only_assistant_messages,
     hoist_images_from_tool_messages,
     system_messages_first,
 )
@@ -299,7 +300,7 @@ class AzureOpenAIConfig(BaseConfig):
         optional_params: dict[str, object],
         litellm_params: Mapping[str, object],
         headers: dict[str, object],
-    ) -> dict:
+    ) -> dict[str, object]:
         ordered_messages: Final = system_messages_first(messages) if litellm.openai_system_messages_first else messages
         wire_messages: Final = (
             self._with_wire_safe_prompt_cache_breakpoints(model, ordered_messages, litellm_params)
@@ -307,7 +308,8 @@ class AzureOpenAIConfig(BaseConfig):
             else ordered_messages
         )
         stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(wire_messages)
-        azure_messages: Final = convert_to_azure_openai_messages(hoist_images_from_tool_messages(stripped_messages))
+        filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
+        azure_messages: Final = convert_to_azure_openai_messages(hoist_images_from_tool_messages(filled_messages))
         request_params: Final = MappingProxyType(
             {
                 key: value

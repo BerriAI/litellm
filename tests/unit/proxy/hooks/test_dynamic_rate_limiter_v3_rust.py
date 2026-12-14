@@ -20,6 +20,7 @@ from litellm import DualCache, Router
 from litellm.caching.redis_cache import RedisCache
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm._internal_context import nested_tool_call_failure
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PROXY_MaxParallelRequestsHandler_v3,
     claim_request_stash_for_data,
@@ -30,7 +31,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
 from litellm.proxy.hooks.priority_class_share import pool_member
 from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.rate_limits import RateLimitScope
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import CallTypes
 from tests.unit.proxy.hooks.native_capacity_handler import NativeDynamicRateLimitHandler as DynamicRateLimitHandler
@@ -2419,6 +2420,26 @@ async def test_a_reservation_at_saturation_is_refunded_when_the_proxy_refuses_th
 
 
 @pytest.mark.asyncio
+async def test_a_failed_tool_call_inside_the_request_leaves_the_requests_reservation_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler: Final = _borrowing_handler(monkeypatch, borrows=True)
+    key: Final = _team_key()
+    await _check(handler, key, saturation=0.5, data=_prompt(words=30))
+    held: Final = await _team_tokens_remaining(handler)
+    assert held < 70
+    with nested_tool_call_failure():
+        await handler.async_post_call_failure_hook(
+            request_data={}, original_exception=Exception("tool failed"), user_api_key_dict=key
+        )
+    assert await _team_tokens_remaining(handler) == held
+    await handler.async_post_call_failure_hook(
+        request_data=_prompt(words=30), original_exception=Exception("request failed"), user_api_key_dict=key
+    )
+    assert await _team_tokens_remaining(handler) == 100
+
+
+@pytest.mark.asyncio
 async def test_a_fallback_target_is_refused_once_it_saturates_and_the_teams_share_on_it_is_used(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -2960,7 +2981,7 @@ class _UnavailableRegistry:
 
 class _UnavailableNativeRegistry:
     async def touch(self, model: str, team_id: str, priority: str, window: int) -> Mapping[str, str]:
-        raise NativeRedisStoreError("transport", "redis is down")
+        raise RedisStoreError("transport", "redis is down")
 
 
 @pytest.mark.asyncio
