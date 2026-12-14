@@ -59,11 +59,11 @@ from litellm.types.proxy.management_endpoints.customer_endpoints import (
 _RowT_co = TypeVar("_RowT_co", covariant=True)
 _STR_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
 _CLEARABLE_LIST_FIELDS: Final = frozenset({"models"})
-_LISTED_USER_IDS: Final = TypeAdapter(list[str])
+_LISTED_ENTRIES: Final = TypeAdapter(list[object])
 
 
-def _listed_user_ids() -> Sequence[str]:
-    return _LISTED_USER_IDS.validate_python(litellm.blocked_user_list or [])
+def _listed_entries() -> Sequence[object]:
+    return _LISTED_ENTRIES.validate_python(litellm.blocked_user_list or [])
 
 
 def _should_update_field(field: str, value: object, sent_fields: AbstractSet[str]) -> bool:
@@ -250,7 +250,6 @@ async def unblock_user(data: BlockUsers) -> UnblockUsersResponse:
             detail={"error": "Blocked user check was never set. This call has no effect."},
         )
 
-    _ = _listed_user_ids()
     if prisma_client is not None:
         _ = await update_many_in(
             EndUserRepository(prisma_client).table,
@@ -260,12 +259,10 @@ async def unblock_user(data: BlockUsers) -> UnblockUsersResponse:
             atomicity="per_chunk_ok",
         )
         await _evict_end_user_cache_keys(_end_user_cache_keys(data.user_ids))
-    unblocked: Final = frozenset(data.user_ids)
-    listed: Final = _listed_user_ids()
-    still_listed: Final = [user_id for user_id in listed if user_id not in unblocked]
+    still_listed: Final = [entry for entry in _listed_entries() if entry not in data.user_ids]
     if isinstance(litellm.blocked_user_list, list):
         litellm.blocked_user_list[:] = still_listed
-    return UnblockUsersResponse(blocked_users=still_listed)
+    return UnblockUsersResponse(blocked_users=[entry for entry in still_listed if isinstance(entry, str)])
 
 
 def new_budget_request(data: NewCustomerRequest) -> BudgetNewRequest | None:

@@ -329,21 +329,24 @@ def test_unblock_route_clears_the_stored_flag_and_the_listed_id_together(gateway
         assert _blocked_row(unlisted) == []
 
 
-def test_unblock_route_writes_nothing_when_the_configured_list_is_malformed(gateway: Gateway, tmp_path: Path) -> None:
+def test_unblock_route_still_works_when_the_configured_list_holds_a_non_text_id(
+    gateway: Gateway, tmp_path: Path
+) -> None:
     with ExitStack() as stack:
         end_user: Final = f"integration-end-user-{uuid.uuid4().hex}"
         config: Final = _callback_config(tmp_path)
         settings: Final = yaml.safe_load(config.read_text())
-        settings["litellm_settings"]["blocked_user_list"] = [12345]
+        settings["litellm_settings"]["blocked_user_list"] = [12345, end_user, "still-listed"]
         config.write_text(yaml.safe_dump(settings))
-        proxy: Final = stack.enter_context(owned_proxy(gateway, tmp_path / "malformed", {}, config=config))
+        proxy: Final = stack.enter_context(owned_proxy(gateway, tmp_path / "non-text", {}, config=config))
         created: Final = proxy.request("POST", "/customer/new", {"user_id": end_user, "blocked": True})
         assert created.status_code == 200, created.text
         stack.callback(proxy.request, "POST", "/customer/delete", {"user_ids": [end_user]})
 
-        rejected: Final = proxy.request("POST", "/customer/unblock", {"user_ids": [end_user]})
-        assert rejected.status_code == 500, rejected.text
-        assert _blocked_row(end_user) == [{"blocked": True}]
+        unblocked: Final = proxy.request("POST", "/customer/unblock", {"user_ids": [end_user]})
+        assert unblocked.status_code == 200, unblocked.text
+        assert unblocked.json() == {"blocked_users": ["still-listed"]}, unblocked.text
+        assert _blocked_row(end_user) == [{"blocked": False}]
 
 
 def test_block_route_returns_the_blocked_records(gateway: Gateway) -> None:
