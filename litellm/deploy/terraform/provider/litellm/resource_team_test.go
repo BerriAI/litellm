@@ -281,7 +281,9 @@ func TestTeamReadMapsTeamInfoEnvelope(t *testing.T) {
 	srv := newTeamTestServer(t, &captured, teamInfoWithSoftBudget)
 	defer srv.Close()
 
-	d := schema.TestResourceDataRaw(t, ResourceLiteLLMTeam().Schema, map[string]interface{}{})
+	d := schema.TestResourceDataRaw(t, ResourceLiteLLMTeam().Schema, map[string]interface{}{
+		"metadata": map[string]interface{}{"department": "customer-insights"},
+	})
 	d.SetId("team-1")
 
 	if err := resourceLiteLLMTeamRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
@@ -462,6 +464,7 @@ func TestTeamReadMapsPerModelLimitsFromMetadata(t *testing.T) {
 	d := newTeamResourceData(t, map[string]interface{}{
 		"team_alias":      "eng",
 		"model_rpm_limit": map[string]interface{}{"gpt-4o-mini": 100},
+		"metadata":        map[string]interface{}{"department": "eng"},
 	})
 	d.SetId("team-1")
 
@@ -1092,6 +1095,86 @@ func TestTeamReadExposesUndeclaredMetadataInServerMetadata(t *testing.T) {
 	if got := d.Get("server_metadata"); !reflect.DeepEqual(got, want) {
 		t.Errorf("server_metadata = %v, want %v", got, want)
 	}
+	wantDeclared := map[string]interface{}{"department": "eng"}
+	if got := d.Get("metadata"); !reflect.DeepEqual(got, wantDeclared) {
+		t.Errorf("metadata = %v, want only declared keys %v", got, wantDeclared)
+	}
+}
+
+func TestTeamRefreshAndUpdatePreservesUndeclaredStringMetadata(t *testing.T) {
+	storedMetadata := map[string]interface{}{
+		"department": "eng",
+		"ui_string":  "added-outside-terraform",
+	}
+	var patchPayload map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/team/team-1":
+			_ = json.NewDecoder(r.Body).Decode(&patchPayload)
+			if metaPatch, ok := patchPayload["metadata"].(map[string]interface{}); ok {
+				for k, v := range metaPatch {
+					if v == nil {
+						delete(storedMetadata, k)
+					} else {
+						storedMetadata[k] = v
+					}
+				}
+			}
+			w.Write([]byte(`{"team_id":"team-1"}`))
+		case r.URL.Path == endpointTeamInfo:
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"team_id": "team-1",
+				"team_info": map[string]interface{}{
+					"team_id":    "team-1",
+					"team_alias": "insights",
+					"metadata":   storedMetadata,
+				},
+			})
+		case r.URL.Path == endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+	res := ResourceLiteLLMTeam()
+	prior := &terraform.InstanceState{ID: "team-1", Attributes: map[string]string{
+		"team_alias":          "insights",
+		"metadata.%":          "1",
+		"metadata.department": "eng",
+	}}
+	refreshed, diags := res.RefreshWithoutUpgrade(context.Background(), prior, client)
+	if diags.HasError() {
+		t.Fatalf("refresh failed: %v", diags)
+	}
+	if refreshed.Attributes["metadata.ui_string"] != "" {
+		t.Fatalf("refresh copied undeclared string into metadata: %v", refreshed.Attributes)
+	}
+	if refreshed.Attributes["server_metadata.ui_string"] != "added-outside-terraform" {
+		t.Fatalf("server_metadata.ui_string = %q, want added-outside-terraform", refreshed.Attributes["server_metadata.ui_string"])
+	}
+
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+		"metadata":   map[string]interface{}{"department": "platform"},
+	})
+	diff, err := res.Diff(context.Background(), refreshed, config, client)
+	if err != nil || diff == nil {
+		t.Fatalf("expected diff, got %v, err %v", diff, err)
+	}
+	if _, diags := res.Apply(context.Background(), refreshed, diff, client); diags.HasError() {
+		t.Fatalf("apply failed: %v", diags)
+	}
+
+	if got := patchPayload["metadata"]; !reflect.DeepEqual(got, map[string]interface{}{"department": "platform"}) {
+		t.Errorf("PATCH metadata = %#v, want only declared department", got)
+	}
+	if storedMetadata["ui_string"] != "added-outside-terraform" {
+		t.Errorf("undeclared string metadata was deleted: %#v", storedMetadata)
+	}
 }
 
 func TestTeamReadOmitsServerCallbackVars(t *testing.T) {
@@ -1335,7 +1418,7 @@ func TestTeamUpdatePatchRemovesLastLoggingCallbackWithNull(t *testing.T) {
 }
 
 func TestTeamUpdateFallsBackToLegacyPostOn404And405(t *testing.T) {
-	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			var legacyPayload map[string]interface{}
 			patchCalled := false

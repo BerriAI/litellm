@@ -264,10 +264,7 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("organization_id", GetStringValue(teamResp.OrganizationID, d.Get("organization_id").(string)))
 
 	metadata, tags, alertEmails := splitTeamMetadata(teamResp.Metadata)
-	if _, declared := d.Get("metadata").(map[string]interface{})["logging"]; !declared {
-		delete(metadata, "logging")
-	}
-	d.Set("metadata", metadata)
+	d.Set("metadata", declaredTeamMetadata(metadata, d.Get("metadata").(map[string]interface{})))
 	d.Set("server_metadata", serverTeamMetadata(teamResp.Metadata))
 	if err := readLoggingCallbacks(d, teamResp.Metadata); err != nil {
 		return err
@@ -374,7 +371,7 @@ func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 		return fmt.Errorf("error updating team: %w", err)
 	}
 
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+	if shouldFallbackTeamPatch(resp.StatusCode) {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 		if err := legacyTeamUpdate(d, client); err != nil {
@@ -641,6 +638,25 @@ var teamFieldsStoredInMetadata = []string{
 	"tpm_limit_type",
 	"prompts",
 	"team_member_budget_id",
+}
+
+func shouldFallbackTeamPatch(statusCode int) bool {
+	switch statusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnauthorized, http.StatusForbidden:
+		return true
+	default:
+		return false
+	}
+}
+
+func declaredTeamMetadata(server map[string]string, declared map[string]interface{}) map[string]string {
+	result := make(map[string]string, len(declared))
+	for k := range declared {
+		if v, ok := server[k]; ok {
+			result[k] = v
+		}
+	}
+	return result
 }
 
 func serverTeamMetadata(server map[string]interface{}) map[string]string {
