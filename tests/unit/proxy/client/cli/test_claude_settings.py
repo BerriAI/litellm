@@ -54,6 +54,11 @@ def _owners(*backup_paths):
 
 CLAUDE_SETTINGS_MODULE = "litellm.proxy.client.cli.commands.claude_settings"
 
+requires_posix_mode = pytest.mark.skipif(os.name != "posix", reason="requires POSIX file modes")
+requires_posix_write_denial = pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="requires POSIX directory write permissions to deny access"
+)
+
 
 @pytest.fixture
 def paths(tmp_path):
@@ -122,6 +127,7 @@ class TestConfigureClaudeSettings:
         assert "ANTHROPIC_API_KEY" not in written["env"]
         assert written["env"]["ANTHROPIC_AUTH_TOKEN"] == "sk-virtual-key"
 
+    @requires_posix_mode
     def test_written_file_is_owner_only(self, paths):
         settings_path, backup_path = paths
         _static_configure("https://proxy.example.com", settings_path, _owners(backup_path))
@@ -163,6 +169,7 @@ class TestConfigureClaudeSettings:
         with pytest.raises(ClaudeSettingsError, match="Could not read"):
             _static_configure("https://proxy.example.com", settings_path, _owners(backup_path))
 
+    @requires_posix_write_denial
     def test_reports_an_actionable_error_when_the_file_cannot_be_written(self, paths):
         settings_path, backup_path = paths
         settings_path.parent.mkdir(parents=True)
@@ -800,15 +807,22 @@ class TestConfigureAndUnconfigure:
                 assert getattr(outcome, field) == want
         assert not {item.key for item in outcome.withheld} & set(outcome.kept)
 
-    def test_configure_writes_owner_only_and_the_receipt_never_holds_the_key(self, tmp_path):
+    def test_configure_receipt_never_holds_the_key(self, tmp_path):
         rig = _Rig(tmp_path, ORIGINAL)
         rig.configure(credential=StaticToken("sk-virtual-key-never-on-disk-twice"))
         configured = rig.read()
         assert configured["env"]["ANTHROPIC_AUTH_TOKEN"] == "sk-virtual-key-never-on-disk-twice"
         assert configured["env"]["ANTHROPIC_BASE_URL"] == PROXY and configured["model"] == "claude-auto"
         assert "ANTHROPIC_API_KEY" not in configured["env"] and "apiKeyHelper" not in configured
-        assert stat.S_IMODE(rig.settings.stat().st_mode) == 0o600 == stat.S_IMODE(rig.state.stat().st_mode)
         assert "sk-virtual-key-never-on-disk-twice" not in rig.state.read_text()
+
+    @requires_posix_mode
+    def test_configure_writes_owner_only_settings_and_receipt(self, tmp_path):
+        rig = _Rig(tmp_path, ORIGINAL)
+        rig.configure()
+
+        assert stat.S_IMODE(rig.settings.stat().st_mode) == 0o600
+        assert stat.S_IMODE(rig.state.stat().st_mode) == 0o600
 
     def test_withheld_credentials_come_back_once_the_url_points_at_their_server_again(self, tmp_path):
         # The kept receipt owns only the withheld slots: the second unconfigure restores exactly those.
@@ -889,6 +903,7 @@ class TestConfigureAndUnconfigure:
             rig.unconfigure()
             assert rig.read() == ORIGINAL
 
+    @requires_posix_write_denial
     def test_a_failed_repeat_configure_leaves_the_earlier_undo_intact(self, tmp_path):
         rig = _Rig(tmp_path, ORIGINAL)
         rig.configure()
@@ -904,6 +919,7 @@ class TestConfigureAndUnconfigure:
         rig.unconfigure()
         assert rig.read() == ORIGINAL
 
+    @requires_posix_write_denial
     def test_unconfigure_reports_a_receipt_it_cannot_remove_as_a_settings_error(self, tmp_path):
         rig = _Rig(tmp_path, ORIGINAL)
         rig.configure()
@@ -969,9 +985,8 @@ class TestStatusLine:
         merged = merge_claude_settings({}, PROXY, StaticToken("tok"), status_line=self.COMMAND)
         assert merged["statusLine"] == {"type": "command", "command": self.COMMAND}
 
-    def test_a_reinstall_replaces_the_script_in_one_step_and_a_refused_one_leaves_the_old_script_whole(self, tmp_path):
-        # Claude Code may be running the script at the moment `lite` reinstalls it; the file it has open
-        # must stay complete, and a reinstall that cannot land must not leave a truncated script behind.
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX replacement of an open file")
+    def test_a_reinstall_replaces_the_open_script_in_one_step(self, tmp_path):
         script = tmp_path / "lite" / "statusline.py"
         install_statusline_script(script)
         bundled = script.read_bytes()
@@ -980,14 +995,19 @@ class TestStatusLine:
             assert running.read() == bundled
         assert {child.name for child in script.parent.iterdir()} <= {"statusline.py", "statusline.py.lock"}
 
-        if os.geteuid() != 0:
-            script.parent.chmod(0o500)
-            try:
-                with pytest.raises(ClaudeSettingsError, match="Could not install the status line script"):
-                    install_statusline_script(script)
-            finally:
-                script.parent.chmod(0o700)
-            assert script.read_bytes() == bundled
+    @requires_posix_write_denial
+    def test_a_refused_reinstall_leaves_the_old_script_whole(self, tmp_path):
+        script = tmp_path / "lite" / "statusline.py"
+        install_statusline_script(script)
+        bundled = script.read_bytes()
+
+        script.parent.chmod(0o500)
+        try:
+            with pytest.raises(ClaudeSettingsError, match="Could not install the status line script"):
+                install_statusline_script(script)
+        finally:
+            script.parent.chmod(0o700)
+        assert script.read_bytes() == bundled
 
     @pytest.mark.parametrize(
         ("installed_version", "older_version"),
@@ -1169,7 +1189,7 @@ class TestStatusLine:
         assert "statusLine" not in outcome.restored
 
 
-@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs a directory its owner cannot write")
+@requires_posix_write_denial
 def test_a_key_file_that_cannot_be_removed_is_named_so_the_user_can_delete_it(tmp_path, capsys):
     config_dir = tmp_path / "cfg"
     config_dir.mkdir()
