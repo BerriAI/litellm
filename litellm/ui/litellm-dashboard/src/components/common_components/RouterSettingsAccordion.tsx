@@ -6,7 +6,12 @@ import { useDebouncedCallback } from "@tanstack/react-pacer/debouncer";
 import { getRouterSettingsCall } from "../networking";
 import RouterSettingsForm, { RouterSettingsFormValue } from "../router_settings/RouterSettingsForm";
 import { Fallbacks } from "../Settings/RouterSettings/Fallbacks/AddFallbacks";
-import { fallbackTargetModel, restoreFallbackOverrides } from "../Settings/RouterSettings/Fallbacks/mapper";
+import {
+  fallbackTargetsByGroupId,
+  fromFallbackGroups,
+  toFallbackGroups,
+  type FallbackTarget,
+} from "../Settings/RouterSettings/Fallbacks/mapper";
 import { FallbackSelectionForm } from "../Settings/RouterSettings/Fallbacks/FallbackSelectionForm";
 import { FallbackGroup } from "../Settings/RouterSettings/Fallbacks/FallbackGroupConfig";
 import { fetchAvailableModels, fetchAvailableModelsForTeam, ModelGroup } from "@/components/llm_calls/fetch_models";
@@ -78,6 +83,7 @@ const RouterSettingsAccordion = forwardRef<RouterSettingsAccordionRef, RouterSet
     const isInternalUpdateRef = useRef(false);
     const weightsTeamIdRef = useRef(teamId);
     const lastInitializedValueRef = useRef<string | null>(null);
+    const savedFallbackTargetsRef = useRef<Record<string, FallbackTarget[]>>({});
 
     // Convert fallbacks format to groups format
     const fallbacksToGroups = (fallbacks: Fallbacks): FallbackGroup[] => {
@@ -90,26 +96,7 @@ const RouterSettingsAccordion = forwardRef<RouterSettingsAccordionRef, RouterSet
           },
         ];
       }
-      return fallbacks.map((entry, index) => {
-        const [primaryModel, fallbackModels] = Object.entries(entry)[0];
-        return {
-          id: (index + 1).toString(),
-          primaryModel: primaryModel || null,
-          fallbackModels: (fallbackModels || []).map(fallbackTargetModel),
-        };
-      });
-    };
-
-    // Convert groups format to fallbacks format
-    const groupsToFallbacks = (groups: FallbackGroup[], previous: Fallbacks): Fallbacks => {
-      return groups
-        .filter((g) => g.primaryModel && g.fallbackModels.length > 0)
-        .map((g) => ({
-          [g.primaryModel!]: restoreFallbackOverrides(
-            g.fallbackModels,
-            previous.find((entry) => g.primaryModel! in entry)?.[g.primaryModel!],
-          ),
-        }));
+      return toFallbackGroups(fallbacks);
     };
 
     // Initialize from value prop if provided (only when value actually changes externally)
@@ -145,6 +132,7 @@ const RouterSettingsAccordion = forwardRef<RouterSettingsAccordionRef, RouterSet
         });
         const initialFallbacks = rs.fallbacks || [];
         setFallbacks(initialFallbacks);
+        savedFallbackTargetsRef.current = fallbackTargetsByGroupId(initialFallbacks);
         setFallbackGroups(fallbacksToGroups(initialFallbacks));
         setWeights(routerWeightsFrom(storedWeights));
       } else {
@@ -355,7 +343,7 @@ const RouterSettingsAccordion = forwardRef<RouterSettingsAccordionRef, RouterSet
 
     const handleFallbackGroupsChange = (newGroups: FallbackGroup[]): void => {
       setFallbackGroups(newGroups);
-      const newFallbacks = groupsToFallbacks(newGroups, fallbacks);
+      const newFallbacks = fromFallbackGroups(newGroups, savedFallbackTargetsRef.current);
       setFallbacks(newFallbacks);
     };
 
