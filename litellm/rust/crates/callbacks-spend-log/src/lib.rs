@@ -125,6 +125,15 @@ impl<S: LedgerStore + 'static> SpendLogCallback<S> {
         &self.writer
     }
 
+    /// The callback without its failed-call hook, for a host that logs no row for a failed call.
+    #[must_use]
+    pub fn skipping_failed_calls(mut self) -> Self {
+        self.manifest
+            .subscriptions
+            .retain(|subscription| subscription.hook != Hook::PostCallFailure);
+        self
+    }
+
     /// One hook run for a request whose Redis batches are `redis`: the counter step's increments
     /// ride its post-call batch, which tracks the request's own committed charge until it lands.
     /// `None` outside a request sends them at once.

@@ -13,7 +13,7 @@ use litellm_redis_client::{Declared, Feature, RedisBatch, RedisClient, commands}
 
 use crate::Error;
 pub use keys::Queue;
-pub use types::GatewayCount;
+pub use types::{GatewayCount, RequestErrorCount};
 
 pub const MAX_PARKED_ROWS: usize = 100_000;
 
@@ -163,6 +163,10 @@ impl TransactionBuffer {
 
     pub async fn gateway_counts(&self, rows: &[GatewayCount]) -> Result<(), Error> {
         self.snapshot(Queue::GatewayRequests, rows).await
+    }
+
+    pub async fn request_errors(&self, rows: &[RequestErrorCount]) -> Result<(), Error> {
+        self.snapshot(Queue::RequestErrors, rows).await
     }
 
     async fn snapshot<T: serde::Serialize>(&self, queue: Queue, rows: &[T]) -> Result<(), Error> {

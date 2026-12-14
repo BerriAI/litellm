@@ -333,9 +333,13 @@ fn cost(entries: &CallState) -> Option<Cost> {
     })
 }
 
-/// The spend log callback's input for a served call. A failed call has none yet.
-fn spend_log_input(entries: &CallState) -> Option<Value> {
+/// The spend log callback's input: a failed call's on the hook that tells of the failure, a
+/// served call's on every other.
+fn spend_log_input(entries: &CallState, hook: Hook) -> Option<Value> {
     let call_type = entries.call_type?;
+    if hook == Hook::PostCallFailure {
+        return spend_log_input::failure(entries, route(call_type));
+    }
     let provider = provider(entries);
     let deployment_tags = entries.deployment_tags();
     spend_log_input::success(&Served {
@@ -359,7 +363,7 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
     })
 }
 
-fn read(entries: &CallState, field: Field) -> Option<Value> {
+fn read(entries: &CallState, hook: Hook, field: Field) -> Option<Value> {
     match field {
         Field::Model => entries.model().map(Value::from),
         Field::RequestBody => entries.body().cloned().map(Value::Object),
@@ -375,7 +379,7 @@ fn read(entries: &CallState, field: Field) -> Option<Value> {
         Field::Deployment => record(served_deployment(entries)?),
         Field::AttemptTiming => record(timing(entries)),
         Field::SpendLogId => record(spend_log_id(entries)),
-        Field::SpendLogInput => spend_log_input(entries),
+        Field::SpendLogInput => spend_log_input(entries, hook),
         Field::Cost => record(cost(entries)?),
         Field::LoggedModelGroup => record(LoggedModelGroup {
             value: Some(Scalar::Text(entries.served_call()?.model_group.clone())),
@@ -449,7 +453,7 @@ pub fn input(
     let mut fields = reads
         .iter()
         .filter(|field| !field.by_reference())
-        .filter_map(|field| Some((field, read(entries, field)?)))
+        .filter_map(|field| Some((field, read(entries, hook, field)?)))
         .fold(FieldValues::new(reads), |fields, (field, value)| {
             fields.with(field, value)
         });
@@ -579,7 +583,7 @@ mod tests {
                 },
                 ..served(None)
             });
-            read(entries, Field::Cost)
+            read(entries, Hook::AttemptEnded, Field::Cost)
         });
         assert_eq!(
             read.as_ref()
@@ -599,7 +603,7 @@ mod tests {
                         litellm_gateway_inference::record::test_deployment("d1"),
                     )
                 });
-            read(entries, Field::Cost)
+            read(entries, Hook::AttemptEnded, Field::Cost)
         });
         assert_eq!(read, None);
     }
@@ -746,10 +750,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case::a_served_call(Some(served(Some("msg_1"))), Some("success"))]
-    #[case::a_failed_call(None, None)]
-    fn only_a_served_call_is_handed_a_spend_log_input(
+    #[case::a_served_call_as_its_attempt_ends(
+        Some(served(Some("msg_1"))),
+        Hook::AttemptEnded,
+        Some("success")
+    )]
+    #[case::a_failed_call_as_its_attempt_ends(None, Hook::AttemptEnded, None)]
+    #[case::a_failed_call_as_it_fails(None, Hook::PostCallFailure, Some("failure"))]
+    #[case::a_served_call_on_the_failure_hook(
+        Some(served(Some("msg_1"))),
+        Hook::PostCallFailure,
+        None
+    )]
+    fn a_call_is_handed_the_spend_log_input_of_how_it_ended_on_the_hook_that_tells_of_it(
         #[case] served: Option<ServedCall>,
+        #[case] hook: Hook,
         #[case] kind: Option<&str>,
     ) {
         let input = on_a_call(|entries| {
@@ -758,15 +773,79 @@ mod tests {
                 Some(served) => entries.serve(served),
                 None => entries.fail(CallFailure::ClientDisconnected, None),
             }
+            input(entries, hook, FieldSet::of(&[Field::SpendLogInput]), None)
+        });
+        let read = input.fields.raw(Field::SpendLogInput).unwrap();
+        assert_eq!(read.and_then(|input| input["kind"].as_str()), kind);
+    }
+
+    #[rstest]
+    fn the_spend_log_callback_reads_a_failed_calls_input_as_one_tracked_failure_row() {
+        let input = on_a_call(|entries| {
+            entries.release();
+            entries.call_id = Some("call-1".to_owned());
+            entries.user_agent = Some("curl/8".to_owned());
+            entries.charged = Charged {
+                key_hash: Some("hashed".to_owned()),
+                ..Charged::default()
+            };
+            let spec = serde_json::from_value(json!({
+                "model_name": "primary",
+                "litellm_params": {"model": "anthropic/test-model", "tags": ["production"]},
+                "model_info": {"id": "d1"},
+            }))
+            .unwrap();
+            let tagged =
+                std::sync::Arc::new(litellm_router_core::Deployment::from_spec(spec).unwrap());
+            entries.failed_attempts.push(AttemptRecord::on(tagged));
+            entries.fail(CallFailure::ClientDisconnected, None);
             input(
                 entries,
-                Hook::AttemptEnded,
+                Hook::PostCallFailure,
                 FieldSet::of(&[Field::SpendLogInput]),
                 None,
             )
         });
-        let read = input.fields.raw(Field::SpendLogInput).unwrap();
-        assert_eq!(read.and_then(|input| input["kind"].as_str()), kind);
+        let read = input.fields.raw(Field::SpendLogInput).unwrap().unwrap();
+        let parsed = serde_json::from_value(read.clone()).unwrap();
+        let litellm_callbacks_spend_log::SpendLogInput::Failure(failure) = parsed else {
+            panic!("a failed call is a failure")
+        };
+        let [logged] = failure.rows.as_slice() else {
+            panic!("one row, got {}", failure.rows.len());
+        };
+        let (row, metadata) = (&logged.row, &logged.row["metadata"]);
+        assert_eq!(
+            (
+                failure.identity.token.as_deref(),
+                failure.enrich,
+                failure.track,
+                &row["call_type"],
+                &row["kwargs"],
+                &row["litellm_params"]["litellm_call_id"],
+                &metadata["status"],
+                &metadata["error_information"],
+                &metadata["user_api_key_request_route"],
+                &metadata["model_group"],
+                &metadata["model_info"],
+                &metadata["tags"],
+            ),
+            (
+                Some("hashed"),
+                true,
+                true,
+                &json!("anthropic_messages"),
+                &json!({"model": "claude", "custom_llm_provider": "anthropic",
+                    "litellm_call_id": "call-1", "litellm_trace_id": row["fallback_session_id"]}),
+                &json!("call-1"),
+                &json!("failure"),
+                &json!({"error_code": "499"}),
+                &json!("/v1/messages"),
+                &json!("claude"),
+                &json!({"id": "d1"}),
+                &json!(["production", "User-Agent: curl", "User-Agent: curl/8"]),
+            )
+        );
     }
 
     #[rstest]
