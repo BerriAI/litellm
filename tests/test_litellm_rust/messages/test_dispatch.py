@@ -30,6 +30,7 @@ from litellm.rust_bridge.public_call import NativeCall
 from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
 from tests.test_litellm_rust.support.isolation import rebound
+from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec
 from tests.test_litellm_rust.support.routing import routed
 
 MESSAGES: Final = [{"role": "user", "content": "hi"}]
@@ -93,6 +94,37 @@ def test_python_route_forwards_original_call_shape() -> None:
     assert call_kwargs == kwargs
     assert call_kwargs["litellm_metadata"] is metadata
     assert kwargs == {"temperature": 0.1, "litellm_metadata": metadata}
+
+
+CHAT_COMPLETION: Final = {
+    "id": "chatcmpl-test",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-test",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.mark.asyncio
+async def test_a_positional_call_to_a_model_python_serves_reaches_the_provider(
+    recording_server: RecordingServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    recording_server.default_response = ResponseSpec(body=CHAT_COMPLETION)
+
+    with routed():
+        result: Final = await litellm.anthropic_messages(
+            16, MESSAGES, "openai/gpt-test", api_key="test-key", api_base=recording_server.base_url
+        )
+
+    assert [request.path for request in recording_server.requests] == ["/chat/completions"]
+    sent: Final = recording_server.requests[0].body
+    assert isinstance(sent, dict)
+    assert sent["model"] == "gpt-test"
+    assert sent["messages"] == MESSAGES
+    assert isinstance(result, dict)
+    assert result["content"] == [{"type": "text", "text": "hi"}]
 
 
 @pytest.mark.asyncio
@@ -298,6 +330,16 @@ def test_only_claude_bedrock_messages_routes_reach_the_messages_target(model: st
 
     assert dispatch.messages_target(model, None, None, None) is target
     assert result is (native_result if target is Target.MESSAGES else python_result)
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-6.2-sol", "azure/gpt-6.1-sol"])
+def test_count_tokens_routes_a_native_deferred_tools_deployment_the_way_its_messages_call_goes(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+
+    assert dispatch.messages_target(model, None, {"deferred_tools": "native"}, None) is Target.RESPONSES
+    assert dispatch.messages_target(model, None, None, None) is Target.CHAT_COMPLETIONS
 
 
 DANGEROUS_TOOL_USE: Final = [{"type": "dangerous_tool_use", "classifier_context": {"permission_mode": "auto"}}]

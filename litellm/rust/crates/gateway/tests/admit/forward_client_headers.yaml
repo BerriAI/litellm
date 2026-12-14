@@ -1,0 +1,44 @@
+# Forwarding client headers is served by Rust, which sends a provider the headers Python sends it.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    drop_params: true
+  general_settings:
+    master_key: gateway-key
+    forward_client_headers_to_llm_api: true
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: forwarded and dropped headers
+    headers:
+      authorization: Bearer gateway-key
+      x-api-key: sk-caller-key
+      x-goog-api-key: AIza-caller
+      x-stainless-os: Linux
+      x-app: cli
+      x-claude-code-session-id: abc
+      anthropic-beta: interleaved-thinking-2025-05-14
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a forwarded value python cannot encode
+    headers: {authorization: Bearer gateway-key, x-app: "café"}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: general_settings.forward_client_headers_to_llm_api
+
+  - name: the litellm key header python reads first
+    headers: {authorization: Bearer gateway-key, x-litellm-api-key: gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: headers
+    over: proxy_header

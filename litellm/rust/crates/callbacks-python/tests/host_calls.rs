@@ -70,7 +70,7 @@ impl Scripted {
         Self(Manifest {
             selection: Selection {
                 activation: Activation::Required,
-                ..Selection::named("rust_host_calls")
+                ..Selection::with_name("rust_host_calls")
             },
             subscriptions: vec![
                 Subscription {

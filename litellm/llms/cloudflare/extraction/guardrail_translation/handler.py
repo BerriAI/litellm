@@ -203,13 +203,14 @@ class ExtractionHandler(BaseTranslation):
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> Mapping[str, object]:
         if data.get("documents"):
+            model: Final = data.get("model")
             raise BadRequestError(
                 message=(
                     f"Guardrail '{guardrail_to_apply.guardrail_name or 'unknown'}' cannot inspect PDF documents, "
                     "so the request was rejected rather than sent uninspected. Send the document's text as "
                     "`state` or as images instead"
                 ),
-                model=data.get("model") if isinstance(data.get("model"), str) else None,
+                model=model if isinstance(model, str) else None,
                 llm_provider="cloudflare",
             )
         state: Final = data.get("state")

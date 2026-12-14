@@ -20,3 +20,4 @@ rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
 
 [env]
 SQLX_OFFLINE = "true"
+RUST_MIN_STACK = "8388608"

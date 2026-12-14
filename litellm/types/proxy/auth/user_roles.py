@@ -101,6 +101,7 @@ class KeyManagementRoutes(str, enum.Enum):
     KEY_UNBLOCK = "/key/unblock"
     KEY_BULK_UPDATE = "/key/bulk_update"
     TEAM_KEY_BULK_UPDATE = "/team/key/bulk_update"
+    TEAM_KEY_BULK_GENERATE = "/team/key/bulk_generate"
     KEY_RESET_SPEND = "/key/{key_id}/reset_spend"
 
     # Field-level opt-in permission (not a real HTTP route). When present in a
@@ -120,6 +121,10 @@ class KeyManagementRoutes(str, enum.Enum):
     # team usage routes
     TEAM_DAILY_ACTIVITY = "/team/daily/activity"
     TEAM_DAILY_ACTIVITY_AGGREGATED = "/team/daily/activity/aggregated"
+    TEAM_DAILY_ACTIVITY_AGGREGATED_KEYS = "/team/daily/activity/aggregated/keys"
+    TEAM_DAILY_ACTIVITY_AGGREGATED_SEARCH = "/team/daily/activity/aggregated/search"
+    TEAM_DAILY_ACTIVITY_AGGREGATED_MODEL_TOP_KEYS = "/team/daily/activity/aggregated/model_top_keys"
+    TEAM_DAILY_ACTIVITY_EXPORT = "/team/daily/activity/export"
 
     # team spend-log viewing
     SPEND_LOGS = "/spend/logs"
