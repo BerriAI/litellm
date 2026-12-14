@@ -110,8 +110,14 @@ class Inventory(Store):
 
     @staticmethod
     def _finish(
-        conn: Connection, claim: Claim, error: str | None, pages: int, retry_at: datetime | None = None
+        conn: Connection,
+        claim: Claim,
+        error: str | None,
+        pages: int,
+        retry_at: datetime | None = None,
+        retry_seconds: int = 0,
     ) -> None:
+        # Both deadlines start at the provider failure, even when saving it takes time.
         conn.execute(
             """UPDATE discovery.run SET status = %s, error = %s, finished_at = now(), pages = %s WHERE id = %s""",
             ("failed" if error else "complete", error, pages, claim.scan),
@@ -121,7 +127,7 @@ class Inventory(Store):
                published_at = CASE WHEN %s THEN published_at ELSE now() END, needs_refresh = %s,
                pages = 0, continuation = NULL, seen = '{}', failures = %s, last_error = %s,
                lease_until = NULL, scan = NULL, retry_until = COALESCE(%s, now()),
-               due = greatest(%s, now() + make_interval(secs => %s)) WHERE name = %s""",
+               due = COALESCE(%s::timestamptz, now()) + make_interval(secs => %s) WHERE name = %s""",
             (
                 None if error else claim.scan,
                 bool(error),
@@ -130,7 +136,7 @@ class Inventory(Store):
                 error,
                 retry_at,
                 retry_at,
-                claim.source.interval_seconds,
+                max(0, claim.source.interval_seconds - retry_seconds),
                 claim.name,
             ),
         )
@@ -194,7 +200,7 @@ class Inventory(Store):
                     self._local_deadline(conn, retry_seconds) if retry_seconds and not shared else deadline
                 )
                 if retry_at is None or claim.failures >= 4:
-                    self._finish(conn, claim, error, state["pages"], retry_at)
+                    self._finish(conn, claim, error, state["pages"], retry_at, retry_seconds or 0)
                 else:
                     conn.execute(
                         """UPDATE discovery.source SET failures = failures + 1, needs_refresh = true, last_error = %s,
