@@ -240,12 +240,20 @@ class TestTransformRequest:
             ("speech.mp4", "audio/mp4"),
             ("speech.mpeg", "audio/mpeg"),
             ("speech.mov", "audio/quicktime"),
+            ("speech.flv", "audio/x-flv"),
+            ("speech.wmv", "audio/wmv"),
+            ("speech.m4v", "audio/x-m4v"),
+            ("speech.mpg", "audio/mpg"),
+            ("speech.3gpp", "audio/3gpp"),
+            ("speech.mpegps", "audio/mpegps"),
             ("speech.wav", "audio/wav"),
             ("speech.ogg", "audio/ogg"),
         ],
     )
-    def test_audio_in_a_video_container_extension_is_sent_as_audio(self, config, filename, expected_mime_type):
-        request_data = config.transform_audio_transcription_request(
+    def test_audio_in_a_video_container_extension_is_sent_as_audio(
+        self, config: VertexGeminiAudioTranscriptionConfig, filename: str, expected_mime_type: str
+    ) -> None:
+        request_data: Final = config.transform_audio_transcription_request(
             model="gemini-3.5-transcribe-preview",
             audio_file=(filename, AUDIO_BYTES),
             optional_params={},
