@@ -1559,6 +1559,7 @@ def test_a_tool_result_that_names_no_call_keeps_its_place_among_reordered_result
         pytest.param(("call_a", "call_b", "call_a"), ("call_a", "call_b", "call_a"), id="two calls share an id"),
         pytest.param(("call_a", "call_a", "call_a"), ("call_a", "call_a", "call_a"), id="every call shares an id"),
         pytest.param(("call_a", "call_b", "call_c"), ("call_a", "call_a", "call_c"), id="one call answered twice"),
+        pytest.param(("call_a", "call_b", "call_a"), ("unknown", "call_b", "call_a"), id="shared and unknown ids"),
     ],
 )
 def test_tool_results_whose_ids_repeat_keep_their_arrival_order(
@@ -1573,7 +1574,7 @@ def test_tool_results_whose_ids_repeat_keep_their_arrival_order(
             "tool_calls": [{**_weather_call(city), "id": call_id} for city, call_id in zip(cities, call_ids)],
         },
         *(
-            {"role": "tool", "tool_call_id": result_id, "content": content}
+            {"role": "tool", "tool_call_id": result_id, "name": "get_weather", "content": content}
             for result_id, content in zip(result_ids, ("18C", "24C", "2C"))
         ),
     ]
@@ -1585,6 +1586,28 @@ def test_tool_results_whose_ids_repeat_keep_their_arrival_order(
         {"content": "24C"},
         {"content": "2C"},
     ]
+
+
+def test_tool_results_for_different_tools_that_share_an_id_each_carry_the_name_of_their_call() -> None:
+    messages: Final = [
+        {"role": "user", "content": "Weather and time in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {**_weather_call("Paris"), "id": "call_a"},
+                {"id": "call_a", "type": "function", "function": {"name": "get_time", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_a", "content": "18C"},
+        {"role": "tool", "tool_call_id": "call_a", "content": "noon"},
+    ]
+
+    contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
+
+    assert [
+        (part["function_response"]["name"], part["function_response"]["response"]) for part in contents[2]["parts"]
+    ] == [("get_weather", {"content": "18C"}), ("get_time", {"content": "noon"})]
 
 
 def test_tool_result_cannot_answer_a_call_from_an_earlier_assistant_turn() -> None:

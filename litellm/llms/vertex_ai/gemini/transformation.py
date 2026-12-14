@@ -1253,12 +1253,18 @@ def _answered_call_index(
     tool_result: Mapping[str, object],
     calling_message: Mapping[str, object] | None,
     answered: Collection[int | None],
+    arrival_slot: int,
 ) -> int | None:
+    """When several calls share the result's id, the one in the slot the result arrived in wins."""
     tool_calls: Final = cast(  # cast-ok: the caller builds this list from typed tool calls
         Sequence[Mapping[str, object]], (calling_message or {}).get("tool_calls") or ()
     )
-    indexes: Final = answered_tool_call_indexes(tool_result.get("tool_call_id"), tool_calls)
-    return next((index for index in indexes if index not in answered), None)
+    unanswered: Final = tuple(
+        index
+        for index in answered_tool_call_indexes(tool_result.get("tool_call_id"), tool_calls)
+        if index not in answered
+    )
+    return arrival_slot if arrival_slot in unanswered else next(iter(unanswered), None)
 
 
 def _in_tool_call_order(results: Sequence[tuple[int | None, Sequence[PartType]]]) -> Sequence[PartType]:
@@ -1494,6 +1500,12 @@ def gemini_convert_messages_with_history(
             ## APPEND TOOL CALL MESSAGES ##
             tool_call_message_roles = ["tool", "function"]
             if msg_i < len(messages) and messages[msg_i]["role"] in tool_call_message_roles:
+                answered_call_index = _answered_call_index(
+                    messages[msg_i],
+                    last_message_with_tool_calls,
+                    {index for index, _ in tool_call_responses},
+                    len(tool_call_responses),
+                )
                 _part = convert_to_gemini_tool_call_result(
                     messages[msg_i],
                     last_message_with_tool_calls,
@@ -1504,17 +1516,9 @@ def gemini_convert_messages_with_history(
                     vertex_project=vertex_project,
                     vertex_credentials=vertex_credentials,
                     drop_params=drop_params,
+                    answered_call_index=answered_call_index,
                 )
-                tool_call_responses.append(
-                    (
-                        _answered_call_index(
-                            messages[msg_i],
-                            last_message_with_tool_calls,
-                            {index for index, _ in tool_call_responses},
-                        ),
-                        _part if isinstance(_part, list) else (_part,),
-                    )
-                )
+                tool_call_responses.append((answered_call_index, _part if isinstance(_part, list) else (_part,)))
                 msg_i += 1
             if msg_i < len(messages) and (messages[msg_i]["role"] not in tool_call_message_roles):
                 if len(tool_call_responses) > 0:

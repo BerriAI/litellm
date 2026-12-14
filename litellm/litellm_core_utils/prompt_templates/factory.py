@@ -1343,9 +1343,8 @@ def answered_tool_call_indexes(tool_call_id: object, tool_calls: Sequence[Mappin
     return exact_matches or (prefix_matches if len(prefix_matches) == 1 else ())
 
 
-def _called_tool_name(tool_call_id: str, tool_calls: Sequence[Mapping[str, object]]) -> str | None:
-    indexes: Final = answered_tool_call_indexes(tool_call_id, tool_calls)
-    function: Final = tool_calls[indexes[0]].get("function") if indexes else None
+def _called_tool_name(index: int | None, tool_calls: Sequence[Mapping[str, object]]) -> str | None:
+    function: Final = tool_calls[index].get("function") if index is not None else None
     name: Final = function.get("name") if isinstance(function, Mapping) else None
     return name if isinstance(name, str) else None
 
@@ -1926,6 +1925,7 @@ def convert_to_gemini_tool_call_result(
     vertex_project: str | None = None,
     vertex_credentials: VERTEX_CREDENTIALS_TYPES | None = None,
     drop_params: bool = False,
+    answered_call_index: int | None = None,
 ) -> VertexPartType | list[VertexPartType]:
     """
     OpenAI message with a tool result looks like:
@@ -1994,10 +1994,16 @@ def convert_to_gemini_tool_call_result(
                     media_parts.append(media_part)
     # Recover name from last message with tool calls
     msg_tool_call_id: Final = message.get("tool_call_id", None)
-    called_tool_name: Final = (
-        _called_tool_name(msg_tool_call_id, last_message_with_tool_calls.get("tool_calls") or ())
-        if last_message_with_tool_calls and isinstance(msg_tool_call_id, str) and msg_tool_call_id
-        else None
+    tool_calls: Final = cast(  # cast-ok: an assistant message from the untyped shared signature
+        Sequence[Mapping[str, object]], (last_message_with_tool_calls or {}).get("tool_calls") or ()
+    )
+    called_tool_name: Final = _called_tool_name(
+        answered_call_index
+        if answered_call_index is not None
+        else next(iter(answered_tool_call_indexes(msg_tool_call_id, tool_calls)), None)
+        if isinstance(msg_tool_call_id, str) and msg_tool_call_id
+        else None,
+        tool_calls,
     )
     name: Final[str | None] = called_tool_name if called_tool_name is not None else message.get("name", "")
 
