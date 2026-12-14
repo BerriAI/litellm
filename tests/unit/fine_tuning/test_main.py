@@ -167,8 +167,15 @@ _AZURE_AUTH_CASES: Final = (
         _CLIENT_SECRET_CREDENTIALS,
         "entra-token-fine-tuning-tenant-fine-tuning-client-fine-tuning-secret",
         _ENV_API_KEY,
-        (False, "env-api-key"),
-        id="env-key-over-client-secret",
+        (True, None),
+        id="client-secret-over-env-key",
+    ),
+    pytest.param(
+        MappingProxyType({**_CLIENT_SECRET_CREDENTIALS, "api_key": "explicit-deployment-key"}),
+        "entra-token-fine-tuning-tenant-fine-tuning-client-fine-tuning-secret",
+        _ENV_API_KEY,
+        (False, "explicit-deployment-key"),
+        id="explicit-api-key-over-client-secret",
     ),
 )
 
@@ -218,7 +225,7 @@ async def _call_azure_job_api(operation: str, is_async: bool, call_kwargs: Mappi
 @pytest.mark.parametrize("credentials, bearer_token, env, expected_auth", _AZURE_AUTH_CASES)
 @pytest.mark.parametrize("operation, method, path, answer", _AZURE_JOB_CALLS)
 @pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
-async def test_azure_fine_tuning_jobs_use_entra_credentials_and_keep_an_env_key_over_a_client_secret(
+async def test_azure_fine_tuning_jobs_prefer_deployment_entra_credentials_over_env_key(
     is_async: bool,
     operation: str,
     method: str,
