@@ -1502,6 +1502,59 @@ func TestTeamUpdateDoesNotFallBackOn500(t *testing.T) {
 	}
 }
 
+func TestTeamPatchReplacingLoggingCallbacksWithLegacyMetadataLogging(t *testing.T) {
+	var patchPayload map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/team/team-1":
+			_ = json.NewDecoder(r.Body).Decode(&patchPayload)
+			w.Write([]byte(`{"team_id":"team-1"}`))
+		case r.URL.Path == endpointTeamInfo:
+			w.Write([]byte(`{"team_id":"team-1","team_info":{"team_id":"team-1","team_alias":"insights","metadata":{"logging":[{"callback_name":"langfuse","callback_type":"success"}]}}}`))
+		case r.URL.Path == endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"team_alias": "insights",
+		loggingCallbackAttr: []interface{}{
+			map[string]interface{}{
+				"callback_name": "langfuse",
+				"callback_type": "success",
+			},
+		},
+	})
+	priorData.SetId("team-1")
+	prior := priorData.State()
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+		"metadata":   map[string]interface{}{"logging": "[]"},
+	})
+	diff, err := res.Diff(context.Background(), prior, config, nil)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	d, err := schema.InternalMap(res.Schema).Data(prior, diff)
+	if err != nil {
+		t.Fatalf("data failed: %v", err)
+	}
+
+	if err := resourceLiteLLMTeamUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+
+	want := map[string]interface{}{"logging": "[]"}
+	if got := patchPayload["metadata"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("PATCH metadata = %#v, want %#v", got, want)
+	}
+}
+
 func teamRawConfigWithNulls(res *schema.Resource, overrides map[string]cty.Value) cty.Value {
 	attrTypes := res.CoreConfigSchema().ImpliedType().AttributeTypes()
 	vals := make(map[string]cty.Value, len(attrTypes))

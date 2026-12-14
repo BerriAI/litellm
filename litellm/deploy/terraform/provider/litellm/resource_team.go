@@ -915,6 +915,11 @@ func buildTeamPatchData(d *schema.ResourceData, client *Client) (map[string]inte
 
 	metadataPatch := buildTeamMetadataPatch(d)
 	callbacksChanged := d.HasChange(loggingCallbackAttr)
+	if callbacksChanged && len(d.Get(loggingCallbackAttr).([]interface{})) == 0 {
+		if _, legacy := d.Get("metadata").(map[string]interface{})["logging"]; legacy {
+			callbacksChanged = false
+		}
+	}
 	fallbacksChanged := d.HasChange("router_settings_fallbacks")
 	if callbacksChanged || fallbacksChanged {
 		current, err := getTeamInfo(client, d.Id())
