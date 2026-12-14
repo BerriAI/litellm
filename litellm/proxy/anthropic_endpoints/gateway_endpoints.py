@@ -43,6 +43,7 @@ from litellm.proxy._types import (
     CLI_SSO_DEFAULT_TEAM_ID,
     LiteLLM_UserTable,
     LitellmUserRoles,
+    UserAPIKeyAuth,
 )
 from litellm.proxy.anthropic_endpoints.endpoints import anthropic_response, count_tokens
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -512,11 +513,42 @@ async def oauth_revoke(request: Request) -> Response:
     )
 
 
-@router.get("/managed/settings", include_in_schema=False, dependencies=_AUTHENTICATED)
-async def managed_settings(request: Request) -> Response:
+async def _resolve_managed_settings(
+    user_api_key_dict: UserAPIKeyAuth | None,
+) -> Mapping[str, object] | None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_policies import service as agent_policy_service
+    from litellm.proxy.agent_policies.engine import extract_claude_code_settings
+
+    prisma_client: Final = proxy_server.prisma_client
+    if prisma_client is None:
+        return _managed_settings()
+    org_id: Final[str | None] = user_api_key_dict.org_id if user_api_key_dict is not None else None
+    team_id: Final[str | None] = user_api_key_dict.team_id if user_api_key_dict is not None else None
+    user_id: Final[str | None] = user_api_key_dict.user_id if user_api_key_dict is not None else None
+    merged: Final = await agent_policy_service.resolve_effective_policy(
+        prisma_client=prisma_client,
+        general_settings=_general_settings(),
+        org_id=org_id,
+        team_id=team_id,
+        user_id=user_id,
+    )
+    if merged is None:
+        return None
+    extracted: Final = extract_claude_code_settings(merged)
+    if extracted is None:
+        return None
+    return _MANAGED_SETTINGS_ADAPTER.validate_python(extracted)
+
+
+@router.get("/managed/settings", include_in_schema=False)
+async def managed_settings(
+    request: Request,
+    user_api_key_dict: Annotated[UserAPIKeyAuth | None, Depends(user_api_key_auth)],
+) -> Response:
     ensure_gateway_enabled()
 
-    settings: Final = _managed_settings()
+    settings: Final = await _resolve_managed_settings(user_api_key_dict)
     if settings is None:
         return Response(status_code=404)
 
@@ -526,7 +558,7 @@ async def managed_settings(request: Request) -> Response:
     headers: Final = MappingProxyType({"ETag": etag})
     if request.headers.get("If-None-Match") == etag:
         return Response(status_code=304, headers=headers)
-    body: Final = _ManagedSettingsBody(uuid=checksum, checksum=checksum, settings=settings)
+    body: Final = _ManagedSettingsBody(uuid=checksum, checksum=checksum, settings=dict(settings))
     return Response(content=body.model_dump_json(), media_type="application/json", headers=headers)
 
 
