@@ -48,7 +48,6 @@ from litellm.types.utils import (
     ChatCompletionAudioResponse,
     ChatCompletionCustomToolCallPayload,
     ChatCompletionDeltaCustomToolCall,
-    ChatCompletionDeltaCustomToolCallPayload,
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
@@ -323,6 +322,18 @@ class _ToolCallAccumulator:
 
 
 _NamePieces: TypeAlias = dict[tuple[_ToolCallKey, Literal["name", "custom_name"]], list[str]]
+
+
+def _iter_name_pieces(tool_call: object) -> Iterator[tuple[Literal["name", "custom_name"], str]]:
+    kinds: Final[tuple[tuple[str, Literal["name", "custom_name"]], ...]] = (
+        ("function", "name"),
+        ("custom", "custom_name"),
+    )
+    for field, name_kind in kinds:
+        payload = _field_of(tool_call, field)
+        name = _field_of(payload, "name")
+        if isinstance(name, str) and name:
+            yield name_kind, name
 
 
 def _join_name_pieces(pieces: Sequence[str]) -> str:
@@ -758,14 +769,6 @@ class ChunkProcessor:
         tool_call_map: Final[dict[_ToolCallKey, _ToolCallAccumulator]] = {}
         name_pieces: Final[_NamePieces] = {}
 
-        def add_name_piece(
-            key: tuple[_ToolCallKey, Literal["name", "custom_name"]], piece: str, *, starts_another_call: bool
-        ) -> None:
-            if starts_another_call:
-                name_pieces.pop((key[0], "name"), None)
-                name_pieces.pop((key[0], "custom_name"), None)
-            name_pieces.setdefault(key, []).append(piece)
-
         for chunk in tool_call_chunks:
             choices = chunk["choices"]
             for choice in choices:
@@ -800,66 +803,20 @@ class ChunkProcessor:
                     if index not in tool_call_map:
                         tool_call_map[index] = _ToolCallAccumulator()
 
-                    delta_id: object = (
-                        tool_call.get("id") if isinstance(tool_call, dict) else getattr(tool_call, "id", None)
-                    )
-                    starts_another_call = bool(delta_id) and tool_call_map[index].id not in (None, delta_id)
+                    delta_id = _field_of(tool_call, "id")
+                    delta_type = _field_of(tool_call, "type")
+                    delta_names = tuple(_iter_name_pieces(tool_call))
+                    if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
+                        name_pieces.pop((index, "name"), None)
+                        name_pieces.pop((index, "custom_name"), None)
+                        tool_call_map[index] = replace(tool_call_map[index], type=None)
+                    for name_kind, piece in delta_names:
+                        name_pieces.setdefault((index, name_kind), []).append(piece)
 
-                    # Extract id, type, and function data (handle both dict and object)
-                    if isinstance(tool_call, dict):
-                        if fragment_id := tool_call.get("id"):
-                            tool_call_map[index] = replace(tool_call_map[index], id=fragment_id)
-                        if fragment_type := tool_call.get("type"):
-                            tool_call_map[index] = replace(tool_call_map[index], type=fragment_type)
-
-                        function = tool_call.get("function", {})
-                        if isinstance(function, dict):
-                            if fragment_name := function.get("name"):
-                                add_name_piece((index, "name"), fragment_name, starts_another_call=starts_another_call)
-                        else:
-                            # function is an object
-                            if isinstance(function_name := getattr(function, "name", None), str) and function_name:
-                                add_name_piece((index, "name"), function_name, starts_another_call=starts_another_call)
-
-                        custom = tool_call.get("custom")
-                        if isinstance(custom, dict):
-                            if custom_name := custom.get("name"):
-                                add_name_piece(
-                                    (index, "custom_name"),
-                                    custom_name,
-                                    starts_another_call=starts_another_call,
-                                )
-                    else:
-                        # tool_call is an object
-                        if hasattr(tool_call, "id") and tool_call.id:
-                            tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
-                        if hasattr(tool_call, "type") and tool_call.type:
-                            tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
-                        if (
-                            isinstance(
-                                object_function_name := getattr(getattr(tool_call, "function", None), "name", None), str
-                            )
-                            and object_function_name
-                        ):
-                            add_name_piece(
-                                (index, "name"),
-                                object_function_name,
-                                starts_another_call=starts_another_call,
-                            )
-
-                        object_custom: ChatCompletionDeltaCustomToolCallPayload | None = getattr(
-                            tool_call, "custom", None
-                        )
-                        if object_custom is not None:
-                            if (
-                                isinstance(object_custom_name := getattr(object_custom, "name", None), str)
-                                and object_custom_name
-                            ):
-                                add_name_piece(
-                                    (index, "custom_name"),
-                                    object_custom_name,
-                                    starts_another_call=starts_another_call,
-                                )
+                    if isinstance(delta_id, str) and delta_id:
+                        tool_call_map[index] = replace(tool_call_map[index], id=delta_id)
+                    if isinstance(delta_type, str) and delta_type:
+                        tool_call_map[index] = replace(tool_call_map[index], type=delta_type)
 
                     # Preserve provider_specific_fields from streaming chunks
                     provider_fields: object = None
