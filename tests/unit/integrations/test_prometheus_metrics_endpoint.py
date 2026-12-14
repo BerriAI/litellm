@@ -293,6 +293,20 @@ def test_a_mounted_metrics_app_answers_both_spellings_without_a_redirect(path: s
     assert "mounted_metric 3.0\n" in response.text
 
 
+@pytest.mark.parametrize("method", ("HEAD", "POST", "PUT", "DELETE", "OPTIONS"))
+def test_the_bare_metrics_path_answers_each_method_as_the_mounted_path_does(method: str):
+    registry: Final = CollectorRegistry()
+    Gauge("mounted_metric", "mounted", registry=registry).set(3)
+    app: Final = Starlette()
+    mount_metrics_app(app, make_metrics_asgi_app(registry))
+    client: Final = TestClient(app, follow_redirects=False)
+
+    bare: Final = client.request(method, "/metrics")
+    mounted: Final = client.request(method, "/metrics/")
+
+    assert (bare.status_code, bare.text) == (mounted.status_code, mounted.text)
+
+
 @pytest.mark.parametrize("path", ("/metrics", "/metrics/", "/metrics%0A", "/metrics/%0A"))
 def test_no_spelling_of_the_metrics_path_serves_metrics_past_the_auth_middleware(
     path: str, monkeypatch: pytest.MonkeyPatch
