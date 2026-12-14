@@ -200,6 +200,7 @@ make help                       # Show all available commands
 make install-dev               # Install development dependencies
 make install-proxy-dev         # Install proxy development dependencies
 make install-test-deps         # Install the full local test environment
+make run-proxy                 # Start the local proxy with ./config.yaml and .env if present
 make format                    # Apply ruff format code formatting
 make format-check              # Check ruff format formatting (matches CI)
 make lint                      # Run all linting checks
@@ -294,8 +295,11 @@ To run the proxy server locally:
 # Install proxy dependencies
 make install-proxy-dev
 
-# Start the proxy server
-uv run litellm --config your_config.yaml
+# Start the proxy server with ./config.yaml (when it exists) and .env
+make run-proxy
+
+# Pass any other proxy flags through ARGS, a later --config wins over ./config.yaml
+make run-proxy ARGS="--config your_config.yaml --detailed_debug --reload"
 ```
 
 ### Docker Development
