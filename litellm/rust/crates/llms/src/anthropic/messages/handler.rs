@@ -351,6 +351,11 @@ mod tests {
         Some(json!({"type": "enabled", "display": "summarized"})),
     )]
     #[case::disabled_thinking(Some(json!({"type": "disabled"})), true, Some(json!({"type": "disabled"})))]
+    #[case::between_tools_thinking(
+        Some(json!({"type": "between_tools"})),
+        true,
+        Some(json!({"type": "between_tools"})),
+    )]
     #[case::flag_off(
         Some(json!({"type": "enabled", "budget_tokens": 10000})),
         false,

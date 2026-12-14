@@ -86,6 +86,11 @@ class TestReasoningAutoSummaryMessages:
         thinking = params.get("thinking", {})
         assert "display" not in thinking
 
+    def test_between_tools_thinking_no_display(self):
+        with patch.object(litellm, "reasoning_auto_summary", True):
+            params = _call_handler_and_capture_optional_params(thinking={"type": "between_tools"})
+        assert params.get("thinking") == {"type": "between_tools"}
+
     def test_no_injection_when_flag_false(self):
         """reasoning_auto_summary=False + active thinking -> display NOT set."""
         with patch.object(litellm, "reasoning_auto_summary", False):

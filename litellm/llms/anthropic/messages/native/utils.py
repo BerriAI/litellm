@@ -522,7 +522,7 @@ class AnthropicMessagesRequestUtils:
             if (
                 isinstance(thinking_param, dict)
                 and thinking_mapping is not None
-                and thinking_mapping.get("type") != "disabled"
+                and thinking_mapping.get("type") not in ("disabled", "between_tools")
             ):
                 return cast(
                     AnthropicMessagesRequestOptionalParams,
