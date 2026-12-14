@@ -1105,7 +1105,7 @@ class DBSpendUpdateWriter:
                         litellm_proxy_budget_name=litellm_proxy_budget_name,
                         payload=payload,
                         request_model_access_groups=get_request_model_access_groups(request_fields),
-                        customer_hierarchy=charged_customers,
+                        customer_hierarchy=customer_hierarchy,
                     ),
                     task_name="spend rollups",
                 )
