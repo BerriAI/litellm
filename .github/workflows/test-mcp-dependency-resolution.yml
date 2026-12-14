@@ -87,8 +87,8 @@ jobs:
         env:
           UV_PROJECT_ENVIRONMENT: .venv-wheel
         run: |
-          .github/scripts/uv_sync_with_retries.sh --frozen --no-install-project --python ${{ matrix.python-version }} --extra proxy --group e2e-dev
-          uv pip install --python .venv-wheel --no-deps dist/mcp-check/litellm-[0-9]*.whl
+          .github/scripts/uv_sync_with_retries.sh --frozen --no-install-project --no-install-package litellm-runtime --python ${{ matrix.python-version }} --extra proxy --group e2e-dev
+          uv pip install --python .venv-wheel --no-deps dist/mcp-check/litellm-[0-9]*.whl dist/mcp-check/litellm_runtime-*.whl
           INSTALLED_LITELLM="$PWD/.venv-wheel/bin/litellm" .venv-wheel/bin/python -I -m pytest --noconftest --import-mode=importlib \
             tests/integration/packaging/test_installed_wheel_serves_admin_ui.py
 

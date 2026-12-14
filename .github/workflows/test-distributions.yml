@@ -49,19 +49,17 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - uses: ./.github/actions/setup-uv-with-retries
         with:
-          version: "0.10.9"
+          version: "0.13.10"
       - uses: ./.github/actions/cache-cargo-build
       - name: Build the core wheel and source distribution
         run: >-
           uv run --no-project --with coverage==7.14.0 python -m coverage run --rcfile=/dev/null
           --branch --include="*/litellm/scripts/build_core_distribution.py"
           litellm/scripts/build_core_distribution.py --out-dir dist/core
-      - name: Build the standalone runtime wheel from its source distribution
-        if: matrix.python-version == '3.12'
-        working-directory: litellm/packaging/litellm-runtime
+      - name: Build the SDK and runtime wheels from their source distributions
         run: |
-          uv build --out-dir "$GITHUB_WORKSPACE/dist/runtime"
-          echo "RUNTIME_DISTRIBUTION_DIR=$GITHUB_WORKSPACE/dist/runtime" >> "$GITHUB_ENV"
+          uv build --out-dir dist/core
+          uv build --package litellm-runtime --out-dir dist/core
       - name: Verify metadata, resources, and independent source rebuild
         env:
           CORE_DISTRIBUTION_DIR: ${{ github.workspace }}/dist/core
@@ -75,7 +73,7 @@ jobs:
           wheel=$(realpath dist/core/litellm_core-*.whl)
           for resolution in highest lowest-direct; do
             uv venv --python ${{ matrix.python-version }} ".venv-core-$resolution"
-            uv pip install --python ".venv-core-$resolution" --resolution "$resolution" "$wheel"
+            uv pip install --python ".venv-core-$resolution" --resolution "$resolution" "$wheel" dist/core/litellm_runtime-*.whl
             uv pip check --python ".venv-core-$resolution"
             (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-core-$resolution/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_base_sdk_install.py" --profile core)
             (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-core-$resolution/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_sdk_http.py")
@@ -86,6 +84,29 @@ jobs:
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-core-highest/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_base_sdk_install.py" --profile dependencies)
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-core-highest/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_sdk_http.py")
           uv run --no-project --with coverage==7.14.0 python -m coverage xml --rcfile=/dev/null -o coverage-core.xml
+      - name: Upgrade both SDKs by name with stable and prerelease wheels available
+        if: matrix.python-version == '3.12'
+        run: |
+          wheels="$RUNNER_TEMP/prerelease"
+          mkdir -p "$wheels"
+          cp dist/core/*.whl "$wheels/"
+          version=$(uv version --short)
+          rc="${version}rc1"
+          for archive in dist/core/*.tar.gz; do
+            tar -xzf "$archive" -C "$wheels"
+            source="$wheels/$(basename "$archive" .tar.gz)"
+            sed -i.bak -e "s/^version = \"$version\"/version = \"$rc\"/" \
+              -e "s/litellm-runtime==$version\"/litellm-runtime==$rc\"/" "$source/pyproject.toml"
+            uv build --wheel "$source" --out-dir "$wheels"
+          done
+          for sdk in litellm litellm-core; do
+            env="$RUNNER_TEMP/$sdk"
+            uv venv "$env"
+            uv pip install --python "$env" dist/core/"${sdk//-/_}"-*.whl dist/core/litellm_runtime-*.whl
+            uv pip install --python "$env" --no-index --find-links "$wheels" "$sdk==$rc"
+            uv pip check --python "$env"
+            "$env/bin/python" -I -c 'from litellm.rust_bridge import _rust; from litellm_runtime import _rust as runtime; assert _rust is runtime'
+          done
       - name: Upload core packaging coverage
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
         with:

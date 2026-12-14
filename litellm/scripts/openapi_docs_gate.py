@@ -54,7 +54,13 @@ CHECKER: Final = REPO_ROOT / "litellm/scripts" / "check_openapi_docs.py"
 TARGET: Final = "litellm"
 TERMINATION_SIGNALS: Final = (signal.SIGTERM, signal.SIGHUP)
 NATIVE_MODULE: Final = Path("litellm/rust_bridge/_rust.abi3.so")
-NATIVE_BUILD_INPUTS: Final = ("litellm/rust", "pyproject.toml")
+RUNTIME_PROJECT: Final = Path("litellm/packaging/litellm-runtime")
+NATIVE_BUILD_INPUTS: Final = (
+    "litellm/rust",
+    str(RUNTIME_PROJECT),
+    "model_prices_and_context_window.json",
+    "pyproject.toml",
+)
 
 _LINE: Final = re.compile(r"^(?P<method>[A-Z]+) (?P<path>\S+) (?P<code>OA\d+)$")
 _ADDED_LINE: Final = re.compile(r"^\+(?!\+\+)(?P<text>.*)$", re.MULTILINE)
@@ -86,12 +92,17 @@ def parse_violations(out: str) -> tuple[Violation, ...]:
     )
 
 
-def _checker_run(root: Path, checker: Path) -> subprocess.CompletedProcess[str]:
+def _checker_run(root: Path, checker: Path, *, base: bool = False) -> subprocess.CompletedProcess[str]:
     resolved: Final = root.resolve()
     env: Final = {
         **os.environ,
         "PYTHONPATH": os.pathsep.join(
-            (str(resolved), str(resolved / "litellm" / "enterprise"), os.environ.get("PYTHONPATH", ""))
+            (
+                str(resolved),
+                str(resolved / "litellm" / "enterprise"),
+                *((str(resolved.parent / "native-install"),) if base else ()),
+                os.environ.get("PYTHONPATH", ""),
+            )
         ),
     }
     return subprocess.run([sys.executable, str(checker)], cwd=resolved, capture_output=True, text=True, env=env)
@@ -119,7 +130,7 @@ def _install_termination_handlers() -> None:
             signal.signal(termination, _exit_on_termination)
 
 
-def _install_base_native(worktree: Path, repo_root: Path) -> None:
+def _install_base_native(worktree: Path, repo_root: Path, *, standalone: bool = False) -> None:
     env: Final = {
         **os.environ,
         "CARGO_TARGET_DIR": str(
@@ -136,8 +147,11 @@ def _install_base_native(worktree: Path, repo_root: Path) -> None:
             "--no-deps",
             "--target",
             str(worktree.parent / "native-install"),
-            "--editable",
-            str(worktree),
+            *(
+                ["--config-setting", "maturin.build-args=--profile dev", str(worktree / RUNTIME_PROJECT), str(worktree)]
+                if standalone
+                else ["--editable", str(worktree)]
+            ),
         ],
         cwd=worktree,
         env=env,
@@ -149,6 +163,10 @@ def _native_inputs_unchanged(ref: str, repo_root: Path) -> bool:
 
 
 def _provide_base_native(worktree: Path, repo_root: Path, ref: str) -> None:
+    if (worktree / RUNTIME_PROJECT).is_dir() and "litellm-runtime==" in (worktree / "pyproject.toml").read_text():
+        if not _native_inputs_unchanged(ref, repo_root):
+            _install_base_native(worktree, repo_root, standalone=True)
+        return
     head_native: Final = repo_root / NATIVE_MODULE
     if head_native.is_file() and _native_inputs_unchanged(ref, repo_root):
         shutil.copy2(head_native, worktree / NATIVE_MODULE)
@@ -168,7 +186,7 @@ def base_counts(ref: str, repo_root: Path = REPO_ROOT, checker: Path = CHECKER) 
         base_checker: Final = worktree / "litellm/scripts" / "check_openapi_docs.py"
         shutil.copy(checker, base_checker)
         _provide_base_native(worktree, repo_root, ref)
-        proc: Final = _checker_run(worktree, base_checker)
+        proc: Final = _checker_run(worktree, base_checker, base=True)
         if proc.returncode != 0:
             sys.stderr.write(proc.stderr)
             sys.stderr.write(f"the OpenAPI checker failed at {ref} (exit {proc.returncode})\n")

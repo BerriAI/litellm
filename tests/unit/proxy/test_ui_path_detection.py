@@ -77,3 +77,15 @@ def test_an_export_counts_as_restructured_only_with_its_routes_in_place(
         path.write_text("")
 
     assert ui_static._is_pre_restructured(str(tmp_path)) is expected
+
+
+def test_packaged_dashboard_is_read_from_the_wheel_folder_and_falls_back_to_the_export(tmp_path: Path) -> None:
+    proxy: Final = tmp_path / "proxy"
+    export: Final = proxy / "_experimental" / "out"
+    export.mkdir(parents=True)
+
+    assert ui_static._packaged_ui_path(str(proxy)) == str(export)
+
+    (proxy / "_ui").mkdir()
+
+    assert ui_static._packaged_ui_path(str(proxy)) == str(proxy / "_ui")
