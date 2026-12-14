@@ -275,6 +275,17 @@ describe("AllModelsTable", () => {
       expect(screen.queryByText("Unknown date")).not.toBeInTheDocument();
     });
 
+    it("shows the creator the proxy returned even when the session still says unlicensed", async () => {
+      const withCreator = makeModel({
+        model_info: { created_by: "admin@example.com", created_at: undefined } as ModelData["model_info"],
+      });
+      render(<AllModelsTable {...baseProps} premiumUser={false} data={[withCreator]} />);
+      await showCreatedByColumn();
+
+      expect(screen.getByText("admin@example.com")).toBeInTheDocument();
+      expect(screen.queryByText("Enterprise feature")).not.toBeInTheDocument();
+    });
+
     it("still reads as unknown on a licensed proxy", async () => {
       render(<AllModelsTable {...baseProps} data={[withoutAuditFields]} />);
       await showCreatedByColumn();

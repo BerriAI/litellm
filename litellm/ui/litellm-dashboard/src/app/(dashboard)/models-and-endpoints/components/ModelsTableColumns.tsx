@@ -219,13 +219,13 @@ function createdByText(model: ModelData, premiumUser: boolean, t: TFunction): { 
   if (!model.model_info?.db_model) {
     return { primary: t("modelsAndEndpoints.modelsTableColumns.createdBy.definedInConfig"), secondary: "-" };
   }
-  if (!premiumUser) {
+  const { created_by: createdBy, created_at: createdAt } = model.model_info;
+  if (!premiumUser && !createdBy && !createdAt) {
     return { primary: t("modelsAndEndpoints.modelsTableColumns.createdBy.enterpriseFeature"), secondary: "-" };
   }
   return {
-    primary: model.model_info.created_by || t("modelsAndEndpoints.modelsTableColumns.createdBy.unknown"),
-    secondary:
-      formatShortDate(model.model_info.created_at) ?? t("modelsAndEndpoints.modelsTableColumns.createdBy.unknownDate"),
+    primary: createdBy || t("modelsAndEndpoints.modelsTableColumns.createdBy.unknown"),
+    secondary: formatShortDate(createdAt) ?? t("modelsAndEndpoints.modelsTableColumns.createdBy.unknownDate"),
   };
 }
 
