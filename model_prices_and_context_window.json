@@ -133530,6 +133530,19 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
+    "clod/nemotron-3p5-super-vl": {
+        "cache_read_input_token_cost": 2e-08,
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "clod",
+        "max_input_tokens": 262144,
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
+        "source": "https://app.clod.io/models/clod%2Fnemotron-3p5-super-vl",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "clod/qwen3p5-9b": {
         "cache_read_input_token_cost": 1.7e-07,
         "input_cost_per_token": 1.7e-07,

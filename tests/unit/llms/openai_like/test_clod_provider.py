@@ -15,6 +15,7 @@ CLOD_API_BASE: Final = "https://api.clod.io/v1"
 
 CLOD_MODELS: Final = (
     "gemma-4-31b-it",
+    "nemotron-3p5-super-vl",
     "qwen3p5-9b",
     "trinity-mini",
 )
