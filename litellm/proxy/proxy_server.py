@@ -6910,6 +6910,8 @@ class ProxyConfig:
                             reset_color_code,
                             cache_port,
                         )
+                    elif "type" not in cache_params and environment_has_redis_connection_target():
+                        cache_params["type"] = cache_type
 
                     # users can pass os.environ/ variables on the proxy - we should read them from the env
                     cache_params = {

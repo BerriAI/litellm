@@ -40,6 +40,7 @@ import litellm
 import litellm.proxy.proxy_server as proxy_server_module
 from litellm._logging import turn_on_json, verbose_proxy_logger
 from litellm.caching.caching import RedisCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
@@ -14196,6 +14197,58 @@ async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_ca
         expected_password,
     )
     assert (connection.get("credential_provider") is not None) is (expected_password is None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("redis_environment", "expected_backend", "expected_target"),
+    [
+        pytest.param({"REDIS_HOST": "redis-host", "REDIS_PORT": "6379"}, RedisCache, ("redis-host", 6379), id="REDIS_*"),
+        pytest.param({}, InMemoryCache, None, id="no Redis in the environment"),
+    ],
+)
+async def test_cache_params_without_a_type_or_connection_use_the_redis_named_by_the_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    redis_environment: dict[str, str],
+    expected_backend: type[RedisCache | InMemoryCache],
+    expected_target: tuple[str, int] | None,
+) -> None:
+    """`cache_params: {mode: default_off}` names no cache type. It is a Redis cache when REDIS_* names one (#26233)
+    and stays in-memory, with no startup error, when the environment names none."""
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    for name in ("REDIS_HOST", "REDIS_PORT", "REDIS_URL", "REDIS_CLUSTER_NODES", "REDIS_SENTINEL_NODES"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in redis_environment.items():
+        monkeypatch.setenv(name, value)
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        yaml.dump({"model_list": [], "litellm_settings": {"cache": True, "cache_params": {"mode": "default_off"}}})
+    )
+
+    class StartupRedis(redis.Redis):
+        def info(self, section: str | None = None) -> dict[str, str]:
+            return {"redis_version": "7.0.0"}
+
+        def ping(self) -> bool:
+            return True
+
+    monkeypatch.setattr(redis, "Redis", StartupRedis)
+    monkeypatch.setattr(proxy_server_module, "redis_usage_cache", None)
+    monkeypatch.setattr(litellm, "cache", None)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file), attach_coordination_redis=False)
+
+    response_cache: Final = litellm.cache
+    assert response_cache is not None
+    backend: Final = response_cache.cache
+    assert type(backend) is expected_backend
+    assert response_cache.mode == "default_off"
+    if isinstance(backend, RedisCache):
+        pool: Final = backend.async_redis_conn_pool
+        assert pool is not None
+        assert (pool.connection_kwargs["host"], pool.connection_kwargs["port"]) == expected_target
 
 
 def test_config_load_hands_its_redis_clients_the_url_it_resolved_without_reading_it_again(
