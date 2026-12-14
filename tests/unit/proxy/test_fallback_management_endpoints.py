@@ -388,6 +388,7 @@ class _StoredRouterSettings:
 FallbackWrite: TypeAlias = Callable[[], Awaitable[object]]
 TEAM_RULE: Final = {"team-primary": ["team-fallback"]}
 GATEWAY_RULE: Final = {"gpt-5.4-mini": ["team-fallback"]}
+SLASH_NAMED_RULE: Final = {"openrouter/gpt-4": ["team-fallback"]}
 MALFORMED_GATEWAY_RULE: Final = {"gpt-5.4-mini": "team-fallback"}
 NON_STANDARD_RULES: Final = [
     "claude-3-haiku",
@@ -898,6 +899,32 @@ class TestFallbackRoutesResolveTheirRepository:
             "fallback_models": ["team-fallback"],
             "fallback_type": "general",
         }
+
+    @pytest.mark.parametrize("path", ["/fallback/openrouter/gpt-4", "/fallback/openrouter%2Fgpt-4"])
+    def test_a_read_serves_the_rule_of_a_model_named_with_a_slash(self, stored: _StoredRouterSettings, path: str) -> None:
+        stored.written_by_another_instance({"fallbacks": [SLASH_NAMED_RULE]})
+        app.dependency_overrides[get_database] = lambda: Database(prisma=stored.prisma_client, native=NATIVE)
+
+        response: Final = TestClient(app).get(path, params={"fallback_type": "general"})
+
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            "model": "openrouter/gpt-4",
+            "fallback_models": ["team-fallback"],
+            "fallback_type": "general",
+        }
+
+    @pytest.mark.parametrize("path", ["/fallback/openrouter/gpt-4", "/fallback/openrouter%2Fgpt-4"])
+    def test_a_delete_removes_the_rule_of_a_model_named_with_a_slash(
+        self, stored: _StoredRouterSettings, path: str
+    ) -> None:
+        stored.written_by_another_instance({"fallbacks": [SLASH_NAMED_RULE, TEAM_RULE]})
+        app.dependency_overrides[get_database] = lambda: Database(prisma=stored.prisma_client, native=NATIVE)
+
+        response: Final = TestClient(app).delete(path, params={"fallback_type": "general"})
+
+        assert response.status_code == 200, response.text
+        assert stored.stored_fallbacks() == [TEAM_RULE]
 
     def test_a_read_without_a_database_answers_from_the_router(self, stored: _StoredRouterSettings) -> None:
         stored.written_by_another_instance({"fallbacks": [TEAM_RULE]})
