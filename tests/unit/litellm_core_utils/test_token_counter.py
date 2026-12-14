@@ -4061,11 +4061,12 @@ def test_image_estimate_reads_a_jpeg_size_behind_large_metadata(model: str) -> N
     assert estimate_image_tokens(model, behind_metadata) == estimate_image_tokens(model, _png_data_url(1024, 768))
 
 
-def test_image_estimate_skips_fill_bytes_before_a_jpeg_marker() -> None:
+@pytest.mark.parametrize("fill_bytes", [3, 100])
+def test_image_estimate_skips_fill_bytes_before_a_jpeg_marker(fill_bytes: int) -> None:
     output: Final = io.BytesIO()
     Image.new("RGB", (1024, 768)).save(output, format="JPEG")
     jpeg: Final = output.getvalue()
-    padded: Final = "data:image/jpeg;base64," + base64.b64encode(jpeg[:2] + b"\xff" * 3 + jpeg[2:]).decode()
+    padded: Final = "data:image/jpeg;base64," + base64.b64encode(jpeg[:2] + b"\xff" * fill_bytes + jpeg[2:]).decode()
     assert estimate_image_tokens("voyage/voyage-multimodal-3.5", padded) == estimate_image_tokens(
         "voyage/voyage-multimodal-3.5", _png_data_url(1024, 768)
     )
@@ -4088,8 +4089,15 @@ def test_image_estimate_treats_a_jpeg_cut_off_at_a_marker_as_unreadable(model: s
     assert estimate_image_tokens(model, truncated) == estimate_image_tokens(model, "data:image/png;base64,AAAA")
 
 
-def test_image_estimate_holds_the_maximum_for_a_jpeg_with_endless_metadata_segments() -> None:
+def test_image_estimate_reads_a_jpeg_with_thousands_of_segments_inside_its_first_48_kib() -> None:
     data: Final = _jpeg_data_url_behind_metadata(1024, 768, segments=5_000, segment_bytes=4)
+    assert estimate_image_tokens("voyage/voyage-multimodal-3.5", data) == estimate_image_tokens(
+        "voyage/voyage-multimodal-3.5", _png_data_url(1024, 768)
+    )
+
+
+def test_image_estimate_holds_the_maximum_for_a_jpeg_with_endless_metadata_segments() -> None:
+    data: Final = _jpeg_data_url_behind_metadata(1024, 768, segments=5_000, segment_bytes=12)
     assert estimate_image_tokens("voyage/voyage-multimodal-3.5", data) == 3572
 
 
