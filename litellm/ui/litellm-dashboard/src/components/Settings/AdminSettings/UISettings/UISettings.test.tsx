@@ -35,6 +35,7 @@ const buildSettingsResponse = (overrides?: Partial<Record<string, unknown>>) => 
         disable_team_admin_delete_team_user: {
           description: "Disable team admin delete team user",
         },
+        show_agents_and_mcp_on_public_ai_hub: { description: "List published agents and MCP servers." },
         require_auth_for_public_ai_hub: {
           description: "Require authentication for public AI Hub",
         },
@@ -353,7 +354,28 @@ describe("UISettings", () => {
     expect(toast.success).toHaveBeenCalledWith("UI settings updated successfully");
   });
 
+  it.each([
+    { userRole: "proxy_admin", isViewOnly: true },
+    { userRole: "internal_user", isViewOnly: false },
+  ])("hides the public catalogs switch for a non-editing $userRole", (role) => {
+    mockUseAuthorized.mockReturnValue({ ...role, accessToken: "test-token" });
+    render(<UISettings />);
+    expect(
+      screen.queryByRole("switch", { name: /Agent Hub and MCP Hub|List published agents and MCP servers/ }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides the public catalogs switch when the proxy does not support it", () => {
+    mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
+    mockUseUISettings.mockReturnValue(buildSettingsResponse({ data: { values: {} } }));
+    render(<UISettings />);
+    expect(
+      screen.queryByRole("switch", { name: /Agent Hub and MCP Hub|List published agents and MCP servers/ }),
+    ).not.toBeInTheDocument();
+  });
+
   it("turns on Agent Hub and MCP Hub for the public AI Hub", () => {
+    mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
     const mutateMock = vi.fn();
     mockUseUpdateUISettings.mockReturnValue({ mutate: mutateMock, isPending: false, error: null });
 
@@ -367,9 +389,11 @@ describe("UISettings", () => {
   });
 
   it("keeps a configuration-owned Agent Hub and MCP Hub switch read-only", () => {
+    mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
     mockUseUISettings.mockReturnValue(
       buildSettingsResponse({
         data: {
+          ...buildSettingsResponse().data,
           values: { show_agents_and_mcp_on_public_ai_hub: true },
           source: { show_agents_and_mcp_on_public_ai_hub: "config" },
         },

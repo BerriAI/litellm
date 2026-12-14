@@ -360,7 +360,7 @@ class UISettings(LiteLLMBaseModel):
         description="If true, requires authentication for accessing the public AI Hub.",
     )
 
-    show_agents_and_mcp_on_public_ai_hub: bool = Field(
+    show_agents_and_mcp_on_public_ai_hub: StrictBool = Field(
         default=False,
         description="If true, the public AI Hub also shows Agent Hub and MCP Hub, listing the agents and MCP servers that were made public.",
     )

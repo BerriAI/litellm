@@ -159,18 +159,18 @@ test.describe("Public model hub (/ui/model_hub_table)", () => {
     }
   });
 
-  test("retired catalog links return to Models and clear the old selection", async ({
+  test("disabled catalog links return to Models and clear the old selection", async ({
     page,
   }) => {
     for (const tab of ["agents", "mcp"]) {
       await page.goto(
-        `/ui/model_hub_table?tab=${tab}&open=retired-entry&key=preserved`,
+        `/ui/model_hub_table?tab=${tab}&open=retired-entry&openId=old-id&key=preserved`,
       );
       await dismissFeedbackPopup(page);
       await expect(
         page.getByRole("tab", { name: "Model Hub", exact: true }),
       ).toHaveAttribute("aria-selected", "true");
-      await expect(page).toHaveURL(/model_hub_table\?key=preserved$/);
+      await expect(page).toHaveURL(/model_hub_table\/?\?key=preserved$/);
       await expect(page.getByRole("dialog")).toHaveCount(0);
     }
   });
@@ -188,6 +188,12 @@ test.describe("Public model hub (/ui/model_hub_table)", () => {
         true,
       );
     };
+    const reads = new Set<string>();
+    page.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+      if (path.endsWith("/public/agent_hub")) reads.add("agents");
+      if (path.endsWith("/public/mcp_hub")) reads.add("mcp");
+    });
     await show(true);
     try {
       await page.goto("/ui/model_hub_table?tab=agents");
@@ -201,11 +207,13 @@ test.describe("Public model hub (/ui/model_hub_table)", () => {
       await expect(
         page.getByRole("textbox", { name: "Search agents", exact: true }),
       ).toBeVisible();
+      await expect.poll(() => [...reads]).toEqual(["agents"]);
       await page.getByRole("tab", { name: "MCP Hub", exact: true }).click();
       await expect(
         page.getByRole("textbox", { name: "Search MCP servers", exact: true }),
       ).toBeVisible();
       await expect(page).toHaveURL(/tab=mcp$/);
+      await expect.poll(() => [...reads]).toEqual(["agents", "mcp"]);
     } finally {
       await show(false);
     }

@@ -76,7 +76,7 @@ export const agentSnippets = (agent: AgentCard): { title: string; code: string }
 from a2a.client import A2ACardResolver
 
 httpx_client = httpx.AsyncClient(headers={"Authorization": "Bearer your_api_key"}, timeout=60.0)
-resolver = A2ACardResolver(httpx_client=httpx_client, base_url="${agent.url}")
+resolver = A2ACardResolver(httpx_client=httpx_client, base_url=${JSON.stringify(agent.url)})
 card = await resolver.get_agent_card()`,
   },
   {
@@ -105,8 +105,8 @@ export const mcpSnippet = (server: MCPServerData): string => `from fastmcp impor
 
 client = Client({
     "mcpServers": {
-        "${server.name}": {
-            "url": "${mcpEndpoint(server)}",
+        ${JSON.stringify(server.name)}: {
+            "url": ${JSON.stringify(mcpEndpoint(server))},
             "headers": {"x-litellm-api-key": "Bearer your_api_key"},
         }
     }

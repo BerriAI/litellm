@@ -5,10 +5,11 @@ import { useState } from "react";
 
 import type { ResourceListPage } from "@/app/(dashboard)/hooks/common/useResourceList";
 import type { Plugin } from "@/components/claude_code_plugins/types";
-import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { apiClient, getPublicModelHubInfo, getUiConfig } from "@/components/networking";
 import type { AgentCard, MCPServerData, ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
 
+import type { HubTab } from "./useHubUrlState";
+import type { usePublicHubSettings } from "./usePublicHubSettings";
 import { usePublicModelHubFacets } from "./usePublicModelHubFacets";
 import { PUBLIC_MODEL_HUB_PAGE_SIZE, PUBLIC_MODEL_HUB_PATH, usePublicModelHubList } from "./usePublicModelHubList";
 
@@ -28,17 +29,14 @@ const UI_CONFIG_QUERY = {
   retry: false,
 };
 
-export function useHubData() {
+export function useHubData(tab: HubTab, settings: ReturnType<typeof usePublicHubSettings>) {
   const config = useQuery(UI_CONFIG_QUERY);
   const ready = config.isSuccess || config.isError;
-  const settings = useUISettings();
-  const neverRead = settings.isPending && settings.fetchStatus === "idle";
-  const showAgentsAndMcp =
-    settings.data || neverRead ? settings.data?.values?.show_agents_and_mcp_on_public_ai_hub === true : undefined;
+  const showAgentsAndMcp = settings.showAgentsAndMcp === true;
   const gated = <T>(list: UseQueryResult<T[]>) => ({
-    rows: list.data,
-    loading: list.isPending && !settings.isLoadingError,
-    error: list.isError || settings.isLoadingError,
+    rows: showAgentsAndMcp ? list.data : undefined,
+    loading: !settings.isLoadingError && (!showAgentsAndMcp || list.isPending),
+    error: settings.isLoadingError || (showAgentsAndMcp && list.isError),
     onRetry: () => void (settings.isLoadingError ? settings : list).refetch(),
   });
 
@@ -50,12 +48,12 @@ export function useHubData() {
   const agents = useQuery<AgentCard[]>({
     queryKey: ["publicAiHub", "agents"],
     queryFn: async ({ signal }) => asArray<AgentCard>(await apiClient.get("/public/agent_hub", { signal })),
-    enabled: ready && showAgentsAndMcp === true,
+    enabled: ready && showAgentsAndMcp && tab === "agents",
   });
   const mcp = useQuery<MCPServerData[]>({
     queryKey: ["publicAiHub", "mcp"],
     queryFn: async ({ signal }) => asArray<MCPServerData>(await apiClient.get("/public/mcp_hub", { signal })),
-    enabled: ready && showAgentsAndMcp === true,
+    enabled: ready && showAgentsAndMcp && tab === "mcp",
   });
   const skills = useQuery<Plugin[]>({
     queryKey: ["publicAiHub", "skills"],
@@ -80,7 +78,6 @@ export function useHubData() {
     models,
     facets,
     modelTotal: settledTotal,
-    showAgentsAndMcp,
   };
 }
 

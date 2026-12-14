@@ -9055,6 +9055,7 @@
       "connect": "连接客户端"
     },
     "resourcePane": {
+      "ambiguous": "有多个条目名为“{{name}}”。请关闭此对话框并从列表中选择一个。",
       "search": "搜索{{noun}}"
     },
     "agentsPane": {

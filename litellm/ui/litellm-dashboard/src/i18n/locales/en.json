@@ -9339,6 +9339,7 @@
       "connect": "Connect a client"
     },
     "resourcePane": {
+      "ambiguous": "Several entries share the name “{{name}}”. Close this dialog and choose one from the list.",
       "search": "Search {{noun}}"
     },
     "agentsPane": {

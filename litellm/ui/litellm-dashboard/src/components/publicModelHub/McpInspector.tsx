@@ -9,6 +9,11 @@ import { CodeBlock, EndpointField, Facts, PaneSection } from "./HubParts";
 import { mcpEndpoint, mcpSnippet } from "./hubSnippets";
 import { InspectorHeader } from "./InspectorHeader";
 
+export function serverDescription(server: MCPServerData) {
+  const description = server.mcp_info?.description;
+  return typeof description === "string" ? description : undefined;
+}
+
 export function McpInspector({ server }: { server: MCPServerData }) {
   const { t } = useTranslation();
   return (
@@ -16,7 +21,7 @@ export function McpInspector({ server }: { server: MCPServerData }) {
       <InspectorHeader
         title={server.name}
         copyLabel={t("publicModelHub.mcpInspector.copyName")}
-        description={server.mcp_info?.description}
+        description={serverDescription(server)}
       />
       <Facts
         groups={[

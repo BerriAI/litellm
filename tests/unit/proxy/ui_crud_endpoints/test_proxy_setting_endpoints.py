@@ -2125,6 +2125,9 @@ class TestProxySettingEndpoints:
 
         try:
             before = client.get("/get/ui_settings")
+            invalid = client.patch("/update/ui_settings", json={"show_agents_and_mcp_on_public_ai_hub": "true"})
+            assert invalid.status_code == 422
+            mock_prisma.db.litellm_uisettings.upsert.assert_not_called()
             response = client.patch(
                 "/update/ui_settings",
                 json={"show_agents_and_mcp_on_public_ai_hub": True},

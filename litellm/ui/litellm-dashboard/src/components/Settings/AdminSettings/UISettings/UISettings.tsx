@@ -75,7 +75,10 @@ export default function UISettings() {
   const property = schema?.properties?.disable_model_add_for_internal_users;
   const disableTeamAdminDeleteProperty = schema?.properties?.disable_team_admin_delete_team_user;
   const requireAuthForPublicAIHubProperty = schema?.properties?.require_auth_for_public_ai_hub;
-  const showAgentsAndMcpProperty = schema?.properties?.show_agents_and_mcp_on_public_ai_hub;
+  const showAgentsAndMcp = schema?.properties?.show_agents_and_mcp_on_public_ai_hub;
+  const showAgentsAndMcpConfigOwned = data?.source?.show_agents_and_mcp_on_public_ai_hub === "config";
+  const canEditPublicHub = isProxyAdminRole(userRole) && !isViewOnly;
+  const showAgentsAndMcpLabel = term(t("adminPanel.uiSettings.settings.showAgentsAndMcpOnPublicAIHub.label"));
   const forwardClientHeadersProperty = schema?.properties?.forward_client_headers_to_llm_api;
   const forwardLLMProviderAuthHeadersProperty = schema?.properties?.forward_llm_provider_auth_headers;
   const enableChatUIProperty = schema?.properties?.enable_chat_ui;
@@ -94,7 +97,6 @@ export default function UISettings() {
   const usageRange = getUsageTimeRangeOption(values.usage_default_time_range).settingValue;
   const usageRangeConfigOwned = data?.source?.usage_default_time_range === "config";
   const ariaConfigOwned = data?.source?.disable_aria === "config";
-  const showAgentsAndMcpConfigOwned = data?.source?.show_agents_and_mcp_on_public_ai_hub === "config";
   const ariaAccessConfigOwned = data?.source?.aria_internal_user_access === "config";
   const moyaiUrl = (values.moyai_url as string | undefined) ?? null;
   const isMoyaiEnabled = values.enable_moyai_ui !== false;
@@ -215,23 +217,12 @@ export default function UISettings() {
     );
   };
 
-  const handleToggleRequireAuthForPublicAIHub = (checked: boolean) => {
+  const updatePublicHubSetting = (
+    setting: "require_auth_for_public_ai_hub" | "show_agents_and_mcp_on_public_ai_hub",
+    checked: boolean,
+  ) => {
     updateSettings(
-      { require_auth_for_public_ai_hub: checked },
-      {
-        onSuccess: () => {
-          toast.success(t("adminPanel.uiSettings.toasts.updated"));
-        },
-        onError: (error) => {
-          toast.fromError(error);
-        },
-      },
-    );
-  };
-
-  const handleToggleShowAgentsAndMcpOnPublicAIHub = (checked: boolean) => {
-    updateSettings(
-      { show_agents_and_mcp_on_public_ai_hub: checked },
+      { [setting]: checked },
       {
         onSuccess: () => {
           toast.success(t("adminPanel.uiSettings.toasts.updated"));
@@ -528,7 +519,7 @@ export default function UISettings() {
             <SettingRow
               checked={Boolean(values.require_auth_for_public_ai_hub)}
               disabled={isUpdating}
-              onCheckedChange={handleToggleRequireAuthForPublicAIHub}
+              onCheckedChange={(checked) => updatePublicHubSetting("require_auth_for_public_ai_hub", checked)}
               ariaLabel={term(
                 requireAuthForPublicAIHubProperty?.description ??
                   t("adminPanel.uiSettings.settings.requireAuthForPublicAIHub.label"),
@@ -538,21 +529,19 @@ export default function UISettings() {
                 requireAuthForPublicAIHubProperty?.description && term(requireAuthForPublicAIHubProperty.description)
               }
             />
-            <SettingRow
-              checked={Boolean(values.show_agents_and_mcp_on_public_ai_hub)}
-              disabled={isUpdating || showAgentsAndMcpConfigOwned}
-              onCheckedChange={handleToggleShowAgentsAndMcpOnPublicAIHub}
-              ariaLabel={term(
-                showAgentsAndMcpProperty?.description ??
-                  t("adminPanel.uiSettings.settings.showAgentsAndMcpOnPublicAIHub.label"),
-              )}
-              label={term(t("adminPanel.uiSettings.settings.showAgentsAndMcpOnPublicAIHub.label"))}
-              description={showAgentsAndMcpProperty?.description && term(showAgentsAndMcpProperty.description)}
-            />
-            {showAgentsAndMcpConfigOwned && (
-              <p className="ml-8 text-sm text-muted-foreground">
-                {t("adminPanel.uiSettings.settings.disableAria.managedByConfig")}
-              </p>
+            {showAgentsAndMcp && canEditPublicHub && (
+              <SettingRow
+                checked={values.show_agents_and_mcp_on_public_ai_hub === true}
+                disabled={isUpdating || showAgentsAndMcpConfigOwned}
+                onCheckedChange={(checked) => updatePublicHubSetting("show_agents_and_mcp_on_public_ai_hub", checked)}
+                ariaLabel={showAgentsAndMcpLabel}
+                label={showAgentsAndMcpLabel}
+                description={
+                  showAgentsAndMcpConfigOwned
+                    ? t("adminPanel.uiSettings.settings.disableAria.managedByConfig")
+                    : showAgentsAndMcp.description && term(showAgentsAndMcp.description)
+                }
+              />
             )}
             <SettingRow
               checked={Boolean(values.forward_client_headers_to_llm_api)}

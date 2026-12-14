@@ -6,23 +6,27 @@ import * as React from "react";
 import { useTranslation } from "react-i18next";
 
 import type { Plugin } from "@/components/claude_code_plugins/types";
-import type { AgentCard, MCPServerData } from "@/components/PublicModelHubTableColumns";
-import { DataTableSortHeader } from "@/components/shared/DataTable/DataTableSortHeader";
-import { DataTable } from "@/components/shared/DataTable";
+import { DataTable, DataTableSortHeader, useUrlTableState, type UrlTableState } from "@/components/shared/DataTable";
+import {
+  getAgentMetadataColumns,
+  getMcpMetadataColumns,
+  type AgentCard,
+  type MCPServerData,
+} from "@/components/PublicModelHubTableColumns";
+import { matchesSearchTerm } from "@/utils/searchUtils";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { SkillFilters } from "@/components/claude_code_plugins/SkillFilters";
 import { getSkillMetadataColumns } from "@/components/claude_code_plugins/SkillMetadataColumns";
 import { useSkillFilters, matchesSkillFilters, skillTags } from "@/components/claude_code_plugins/skillCatalog";
-import { matchesSearchTerm } from "@/utils/searchUtils";
 
-import { AgentInspector } from "./AgentInspector";
 import { CatalogDetails } from "./CatalogDetails";
 import { CatalogFilters } from "./CatalogFilters";
-import { mcpAuthLabel } from "./hubFormat";
 import { LoadFailed, NoResults, NotListed } from "./HubEmpty";
 import { Badges, SearchInput } from "./HubParts";
-import { McpInspector } from "./McpInspector";
+import { mcpAuthLabel } from "./hubFormat";
+import { AgentInspector } from "./AgentInspector";
+import { McpInspector, serverDescription } from "./McpInspector";
 import { SkillInspector } from "./SkillInspector";
 import { useOpenHref } from "./useHubUrlState";
 
@@ -32,21 +36,46 @@ interface PaneProps<T> {
   error: boolean;
   onRetry: () => void;
   selected: string | null;
-  onSelect: (key: string | null) => void;
+  selectedId?: string | null;
+  onSelect: (name: string | null, id?: string) => void;
 }
 
-function CatalogLink({
+interface ResourcePaneProps<T> extends PaneProps<T> {
+  table: UrlTableState;
+  idFor?: (row: T) => string;
+  noun: string;
+  icon: React.ReactNode;
+  heading: string;
+  loadingMessage: string;
+  countMessage: (count: number) => string;
+  filterLabel: string;
+  allLabel: string;
+  optionsFor: (row: T) => string[];
+  matches: (row: T) => boolean;
+  description: (row: T) => string | undefined | null;
+  metadata: ColumnDef<T>[];
+  renderDetail: (row: T) => React.ReactNode;
+  extraFilters?: {
+    active: boolean;
+    clear: () => void;
+    render: (active: boolean, clear: () => void) => React.ReactNode;
+  };
+}
+
+function ResourceLink({
   name,
   description,
-  note,
+  domain,
+  id,
   selected,
   onSelect,
 }: {
   name: string;
   description?: string | null;
-  note?: string | null;
-  selected: string | null;
-  onSelect: (key: string | null) => void;
+  domain?: string | null;
+  id?: string;
+  selected: boolean;
+  onSelect: (name: string, id?: string) => void;
 }) {
   const hrefFor = useOpenHref();
   const follow = (event: React.MouseEvent<HTMLAnchorElement>) => {
@@ -54,12 +83,12 @@ function CatalogLink({
     if (event.metaKey || event.ctrlKey) return;
     if (event.shiftKey || event.altKey) return;
     event.preventDefault();
-    onSelect(name);
+    onSelect(name, id);
   };
   return (
     <a
-      href={hrefFor(name)}
-      aria-current={selected === name ? "true" : undefined}
+      href={hrefFor(name, id)}
+      aria-current={selected ? "true" : undefined}
       className="flex min-w-0 flex-col gap-1 rounded-sm py-2 outline-none hover:text-primary focus-visible:ring-2 focus-visible:ring-ring"
       onClick={follow}
     >
@@ -67,214 +96,267 @@ function CatalogLink({
       {description && (
         <span className="line-clamp-2 text-xs whitespace-normal text-muted-foreground">{description}</span>
       )}
-      {note && <span className="text-xs whitespace-normal text-muted-foreground">{note}</span>}
+      {domain && <span className="text-xs whitespace-normal text-muted-foreground">{domain}</span>}
     </a>
   );
 }
 
-const facetOptions = <T,>(rows: T[], values: (row: T) => string[]) =>
-  [...new Set(rows.flatMap(values))].sort().map((value) => ({
-    value,
-    count: rows.filter((row) => values(row).includes(value)).length,
-  }));
+function filterOptions<T>(rows: T[], optionsFor: (row: T) => string[]) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    for (const option of new Set(optionsFor(row))) counts.set(option, (counts.get(option) ?? 0) + 1);
+  }
+  return Array.from(counts.entries()).sort(([a], [b]) => a.localeCompare(b));
+}
 
-function FacetFilter({
-  label,
-  allLabel,
-  total,
-  options,
-  values,
-  onChange,
-}: {
-  label: string;
-  allLabel: string;
-  total: React.ReactNode;
-  options: { value: string; count: number }[];
-  values: string[];
-  onChange: (values: string[]) => void;
-}) {
-  return (
-    <fieldset data-slot="catalog-filter-section" className="min-w-0">
-      <legend className="mb-3 text-sm font-medium">{label}</legend>
-      <div className="flex flex-col gap-3">
-        <Button
-          variant="ghost"
-          size="sm"
-          className="w-full justify-between"
-          aria-pressed={values.length === 0}
-          onClick={() => onChange([])}
-        >
-          {allLabel}
-          <span className="text-xs text-muted-foreground tabular-nums">{total}</span>
-        </Button>
-        {options.map(({ value, count }) => (
-          <label key={value} className="flex cursor-pointer items-center gap-2.5 text-sm">
-            <Checkbox
-              checked={values.includes(value)}
-              onCheckedChange={(checked) =>
-                onChange(checked ? [...values, value] : values.filter((chosen) => chosen !== value))
-              }
-            />
-            <span className="min-w-0 flex-1 wrap-anywhere">{value}</span>
-            <span aria-hidden="true" className="text-xs text-muted-foreground tabular-nums">
-              {count}
-            </span>
-          </label>
-        ))}
-      </div>
-    </fieldset>
+function responsiveMetadata<T>(columns: ColumnDef<T>[], mobileColumn: string) {
+  return columns.map((column) =>
+    column.id === mobileColumn
+      ? column
+      : {
+          ...column,
+          meta: { ...column.meta, className: "hidden sm:table-cell" },
+        },
   );
 }
 
-interface ResourcePaneProps<T> extends PaneProps<T> {
-  noun: string;
-  icon: React.ReactNode;
-  title: string;
-  name: (row: T) => string;
-  description: (row: T) => string | null | undefined;
-  facet: { label: string; allLabel: string; values: (row: T) => string[] };
-  columns: ColumnDef<T>[];
-  countLabel: (count: number) => string;
-  renderDetail: (row: T) => React.ReactNode;
-}
-
-function ResourcePane<T>({
-  rows,
+function ResourcePane<T extends { name: string; domain?: string | null }>({
+  rows: data,
   loading,
   error,
   onRetry,
+  idFor,
+  selectedId,
   selected,
   onSelect,
+  table,
   noun,
   icon,
-  title,
-  name,
+  heading,
+  loadingMessage,
+  countMessage,
+  filterLabel,
+  allLabel,
+  optionsFor,
+  matches,
   description,
-  facet,
-  columns,
-  countLabel,
+  metadata,
   renderDetail,
+  extraFilters,
 }: ResourcePaneProps<T>) {
   const { t } = useTranslation();
-  const [query, setQuery] = React.useState("");
   const [chosen, setChosen] = React.useState<string[]>([]);
-  const all = rows ?? [];
-  const shown = all.filter(
-    (row) =>
-      matchesSearchTerm(query, [name(row), description(row)]) &&
-      (chosen.length === 0 || facet.values(row).some((value) => chosen.includes(value))),
+  const rows = data ?? [];
+  const options = React.useMemo(() => filterOptions(data ?? [], optionsFor), [data, optionsFor]);
+  const shown = rows.filter(
+    (row) => matches(row) && (chosen.length === 0 || optionsFor(row).some((option) => chosen.includes(option))),
   );
-  const opened = all.find((row) => name(row) === selected);
-  const missingName = opened === undefined && !loading ? selected : null;
-  const showRefreshError = error && !loading && shown.length > 0;
-  const filtered = query.trim() !== "" || chosen.length > 0;
+  const matchesSelection =
+    selected === null
+      ? []
+      : rows.filter((row) => (selectedId && idFor ? idFor(row) === selectedId : row.name === selected));
+  const opened = matchesSelection.length === 1 ? matchesSelection[0] : undefined;
+  const details = () => {
+    if (opened) return renderDetail(opened);
+    if (selected === null || loading) return null;
+    if (error) return <LoadFailed noun={noun} onRetry={onRetry} />;
+    if (matchesSelection.length > 1) {
+      return <p className="p-6 text-sm">{t("publicModelHub.resourcePane.ambiguous", { name: selected })}</p>;
+    }
+    return <NotListed name={selected} />;
+  };
+  const showRefreshError = error && shown.length > 0;
+  const filtered = Boolean((extraFilters?.active ?? table.search.trim()) || chosen.length);
   const clear = () => {
-    setQuery("");
+    if (extraFilters) extraFilters.clear();
+    else table.setSearch("");
     setChosen([]);
   };
-  const loadingLabel = t("publicModelHub.catalog.loading", { noun });
-  const nameColumn: ColumnDef<T> = {
-    id: "name",
-    accessorFn: name,
-    header: ({ column }) => <DataTableSortHeader column={column} title={title} />,
-    meta: { skeleton: "twoLine", className: "min-w-48 whitespace-normal" },
-    cell: ({ row }) => (
-      <CatalogLink
-        name={name(row.original)}
-        description={description(row.original)}
-        selected={selected}
-        onSelect={onSelect}
-      />
-    ),
-  };
-
+  const columns: ColumnDef<T>[] = [
+    {
+      accessorKey: "name",
+      header: ({ column }) => <DataTableSortHeader column={column} title={heading} />,
+      meta: { skeleton: "twoLine", className: "min-w-48 whitespace-normal" },
+      cell: ({ row }) => (
+        <ResourceLink
+          name={row.original.name}
+          description={description(row.original)}
+          domain={row.original.domain}
+          id={idFor?.(row.original)}
+          selected={row.original === opened}
+          onSelect={onSelect}
+        />
+      ),
+    },
+    ...metadata,
+  ];
   return (
     <div
       data-slot="catalog-layout"
       className="grid min-w-0 grid-cols-[220px_minmax(0,1fr)] gap-8 catalog-narrow:grid-cols-1"
     >
       <CatalogFilters count={chosen.length} onClear={() => setChosen([])}>
-        <FacetFilter
-          label={facet.label}
-          allLabel={facet.allLabel}
-          total={loading ? "-" : all.length}
-          options={facetOptions(all, facet.values)}
-          values={chosen}
-          onChange={setChosen}
-        />
+        <fieldset data-slot="catalog-filter-section" className="min-w-0">
+          <legend className="mb-3 text-sm font-medium">{filterLabel}</legend>
+          <div className="flex flex-col gap-3">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="w-full justify-between"
+              aria-pressed={chosen.length === 0}
+              onClick={() => setChosen([])}
+            >
+              {allLabel}
+              <span className="text-xs text-muted-foreground tabular-nums">{loading ? "-" : rows.length}</span>
+            </Button>
+            {options.map(([option, count]) => (
+              <label key={option} className="flex cursor-pointer items-center gap-2.5 text-sm">
+                <Checkbox
+                  checked={chosen.includes(option)}
+                  onCheckedChange={(checked) =>
+                    setChosen((current) =>
+                      checked ? [...current, option] : current.filter((value) => value !== option),
+                    )
+                  }
+                />
+                <span className="min-w-0 flex-1 wrap-anywhere">{option}</span>
+                <span aria-hidden="true" className="text-xs text-muted-foreground tabular-nums">
+                  {count}
+                </span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
       </CatalogFilters>
       <div data-slot="catalog-results" className="flex min-w-0 flex-col gap-4">
         <div data-slot="catalog-toolbar" className="flex flex-wrap items-center gap-3">
-          <SearchInput
-            value={query}
-            onChange={setQuery}
-            placeholder={t("publicModelHub.resourcePane.search", { noun })}
-          />
+          {extraFilters ? (
+            extraFilters.render(filtered, clear)
+          ) : (
+            <SearchInput
+              value={table.search}
+              onChange={table.setSearch}
+              placeholder={t("publicModelHub.resourcePane.search", { noun })}
+            />
+          )}
         </div>
         <div data-slot="catalog-count" className="text-sm text-muted-foreground tabular-nums" aria-live="polite">
-          {loading ? loadingLabel : !error && countLabel(shown.length)}
+          {loading ? loadingMessage : !error && countMessage(shown.length)}
         </div>
         {showRefreshError && <LoadFailed noun={noun} onRetry={onRetry} />}
         <div data-slot="catalog-table" aria-busy={loading}>
           <DataTable
             data={shown}
             sortingMode="client"
-            defaultSorting={[{ id: "name", desc: false }]}
-            columns={[nameColumn, ...columns]}
-            getRowId={name}
+            sorting={table.sorting}
+            onSortingChange={table.onSortingChange}
+            columns={columns}
+            getRowId={idFor ?? ((row) => row.name)}
             isLoading={loading}
-            loadingMessage={loadingLabel}
+            loadingMessage={loadingMessage}
             isError={error}
             errorMessage={t("publicModelHub.loadFailed.title", { noun })}
             onRetry={onRetry}
-            rowClassName={(row) => (name(row.original) === selected ? "bg-muted/50" : "")}
-            noDataMessage={<NoResults icon={icon} noun={noun} query={query} onClear={filtered ? clear : undefined} />}
+            rowClassName={(row) => (row.original === opened ? "bg-muted/50" : "")}
+            noDataMessage={
+              <NoResults icon={icon} noun={noun} query={table.search} onClear={filtered ? clear : undefined} />
+            }
           />
         </div>
       </div>
       <CatalogDetails name={selected} loading={loading && opened === undefined} onClose={() => onSelect(null)}>
-        {opened && renderDetail(opened)}
-        {missingName !== null && !error && <NotListed name={missingName} />}
-        {missingName !== null && error && <LoadFailed noun={noun} onRetry={onRetry} />}
+        {details()}
       </CatalogDetails>
     </div>
   );
 }
 
+const skillDomains = (skill: Plugin) => (skill.domain ? [skill.domain] : []);
+const serverTransports = (server: MCPServerData) => (server.transport ? [server.transport] : []);
+
+export function SkillsPane(props: PaneProps<Plugin>) {
+  const { t } = useTranslation();
+  const filters = useSkillFilters();
+  const skills = React.useMemo(
+    () => [...(props.rows ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
+    [props.rows],
+  );
+  return (
+    <ResourcePane
+      {...props}
+      rows={skills}
+      table={filters}
+      extraFilters={{
+        active: filters.active,
+        clear: filters.clear,
+        render: (active, clear) => <SkillFilters {...filters} tags={skillTags(skills)} active={active} clear={clear} />,
+      }}
+      noun={t("publicModelHub.skillsPane.noun")}
+      icon={<Puzzle />}
+      heading={t("publicModelHub.catalog.skill")}
+      loadingMessage={t("publicModelHub.catalog.loadingSkills")}
+      countMessage={(count) => t("publicModelHub.catalog.skillCount", { count })}
+      filterLabel={t("publicModelHub.catalog.domain")}
+      allLabel={t("publicModelHub.catalog.allDomains")}
+      optionsFor={skillDomains}
+      matches={(skill) => matchesSkillFilters(skill, filters)}
+      description={(skill) => skill.description}
+      metadata={getSkillMetadataColumns<Plugin>()}
+      renderDetail={(skill) => <SkillInspector skill={skill} />}
+    />
+  );
+}
+
+const tableDefaults = { defaultPageSize: 50, defaultSort: { id: "name", desc: false }, filterColumns: [] } as const;
+
 const agentTags = (agent: AgentCard) => (agent.skills ?? []).flatMap((skill) => skill.tags ?? []);
+
+const agentId = (agent: AgentCard) => agent.url.slice(agent.url.lastIndexOf("/") + 1);
 
 export function AgentsPane(props: PaneProps<AgentCard>) {
   const { t } = useTranslation();
-  const columns: ColumnDef<AgentCard>[] = [
-    { accessorKey: "version", header: t("publicModelHub.agentInspector.facts.version"), enableSorting: false },
-    {
-      id: "owner",
-      header: t("publicModelHub.agentInspector.facts.owner"),
-      enableSorting: false,
-      cell: ({ row }) => row.original.provider?.organization ?? "—",
-    },
-    {
-      id: "tags",
-      header: t("publicModelHub.agentsPane.filterLabel"),
-      enableSorting: false,
-      cell: ({ row }) => <Badges items={[...new Set(agentTags(row.original))]} />,
-    },
-  ];
+  const table = useUrlTableState({ ...tableDefaults, keyPrefix: "agents_", sortFields: ["name", "version"] });
+  const rows = React.useMemo(
+    () => props.rows?.map((agent) => (agent.name?.trim() ? agent : { ...agent, name: agentId(agent) })),
+    [props.rows],
+  );
+  const metadata = responsiveMetadata<AgentCard>(
+    [
+      ...getAgentMetadataColumns(),
+      {
+        id: "tags",
+        header: t("publicModelHub.agentsPane.filterLabel"),
+        enableSorting: false,
+        cell: ({ row }) => <Badges items={[...new Set(agentTags(row.original))]} />,
+      },
+    ],
+    "version",
+  );
   return (
-    <ResourcePane<AgentCard>
+    <ResourcePane
       {...props}
+      rows={rows}
+      idFor={agentId}
+      table={table}
       noun={t("publicModelHub.agentsPane.noun")}
       icon={<Bot />}
-      title={t("publicModelHub.catalog.agent")}
-      name={(agent) => agent.name}
+      heading={t("publicModelHub.catalog.agent")}
+      loadingMessage={t("publicModelHub.catalog.loading", { noun: t("publicModelHub.agentsPane.noun") })}
+      countMessage={(count) => t("publicModelHub.catalog.agentCount", { count })}
+      filterLabel={t("publicModelHub.agentsPane.filterLabel")}
+      allLabel={t("publicModelHub.catalog.allSkillTags")}
+      optionsFor={agentTags}
+      matches={(agent) =>
+        matchesSearchTerm(table.search, [
+          agent.name,
+          agent.description,
+          agent.provider?.organization,
+          ...(agent.skills ?? []).map((skill) => skill.name),
+          ...agentTags(agent),
+        ])
+      }
       description={(agent) => agent.description}
-      facet={{
-        label: t("publicModelHub.agentsPane.filterLabel"),
-        allLabel: t("publicModelHub.catalog.allSkillTags"),
-        values: agentTags,
-      }}
-      columns={columns}
-      countLabel={(count) => t("publicModelHub.catalog.agentCount", { count })}
+      metadata={metadata}
       renderDetail={(agent) => <AgentInspector agent={agent} />}
     />
   );
@@ -282,144 +364,37 @@ export function AgentsPane(props: PaneProps<AgentCard>) {
 
 export function McpPane(props: PaneProps<MCPServerData>) {
   const { t } = useTranslation();
-  const columns: ColumnDef<MCPServerData>[] = [
-    { accessorKey: "transport", header: t("publicModelHub.mcpInspector.facts.transport"), enableSorting: false },
-    {
-      id: "auth_type",
-      header: t("publicModelHub.mcpInspector.facts.signIn"),
-      enableSorting: false,
-      cell: ({ row }) => mcpAuthLabel(row.original.auth_type),
-    },
-  ];
+  const metadata = responsiveMetadata(getMcpMetadataColumns(mcpAuthLabel), "transport");
+  const table = useUrlTableState({
+    ...tableDefaults,
+    keyPrefix: "mcp_",
+    sortFields: ["name", "transport", "auth_type"],
+  });
   return (
-    <ResourcePane<MCPServerData>
+    <ResourcePane
       {...props}
+      idFor={(server) => server.server_id}
+      table={table}
       noun={t("publicModelHub.mcpPane.noun")}
       icon={<Server />}
-      title={t("publicModelHub.catalog.mcpServer")}
-      name={(server) => server.name}
-      description={(server) => server.mcp_info?.description}
-      facet={{
-        label: t("publicModelHub.mcpPane.filterLabel"),
-        allLabel: t("publicModelHub.catalog.allTransports"),
-        values: (server) => (server.transport ? [server.transport] : []),
-      }}
-      columns={columns}
-      countLabel={(count) => t("publicModelHub.catalog.mcpServerCount", { count })}
+      heading={t("publicModelHub.catalog.mcpServer")}
+      loadingMessage={t("publicModelHub.catalog.loading", { noun: t("publicModelHub.mcpPane.noun") })}
+      countMessage={(count) => t("publicModelHub.catalog.mcpServerCount", { count })}
+      filterLabel={t("publicModelHub.mcpPane.filterLabel")}
+      allLabel={t("publicModelHub.catalog.allTransports")}
+      optionsFor={serverTransports}
+      matches={(server) =>
+        matchesSearchTerm(table.search, [
+          server.name,
+          server.server_name,
+          server.alias,
+          serverDescription(server),
+          server.transport,
+        ])
+      }
+      description={serverDescription}
+      metadata={metadata}
       renderDetail={(server) => <McpInspector server={server} />}
     />
-  );
-}
-
-export function SkillsPane({ rows, loading, error, onRetry, selected, onSelect }: PaneProps<Plugin>) {
-  const { t } = useTranslation();
-  const filters = useSkillFilters();
-  const query = filters.search;
-  const [domains, setDomains] = React.useState<string[]>([]);
-  const skills = React.useMemo(() => [...(rows ?? [])].sort((a, b) => a.name.localeCompare(b.name)), [rows]);
-  const options = React.useMemo(() => facetOptions(skills, (skill) => (skill.domain ? [skill.domain] : [])), [skills]);
-  const shown = React.useMemo(
-    () =>
-      skills.filter((skill) => {
-        const matchesQuery = matchesSkillFilters(skill, {
-          search: filters.search,
-          tag: filters.tag,
-          scan: filters.scan,
-        });
-        const matchesDomain = domains.length === 0 || domains.includes(skill.domain ?? "");
-        return matchesQuery && matchesDomain;
-      }),
-    [skills, filters.search, filters.tag, filters.scan, domains],
-  );
-  const opened = skills.find((skill) => skill.name === selected);
-  const missingName = opened === undefined && !loading ? selected : null;
-  const showRefreshError = error && !loading && shown.length > 0;
-  const filtered = filters.active || domains.length > 0;
-  const clear = () => {
-    filters.clear();
-    setDomains([]);
-  };
-  const columns: ColumnDef<Plugin>[] = [
-    {
-      accessorKey: "name",
-      header: ({ column }) => (
-        <DataTableSortHeader column={column} title={t("publicModelHub.catalog.skill", { defaultValue: "Skill" })} />
-      ),
-      meta: { skeleton: "twoLine", className: "min-w-48 whitespace-normal" },
-      cell: ({ row }) => (
-        <CatalogLink
-          name={row.original.name}
-          description={row.original.description}
-          note={row.original.domain}
-          selected={selected}
-          onSelect={onSelect}
-        />
-      ),
-    },
-    ...getSkillMetadataColumns<Plugin>(),
-  ];
-  const countOptions = {
-    count: shown.length,
-    defaultValue_one: "{{count}} skill",
-    defaultValue_other: "{{count}} skills",
-    defaultValue: "{{count}} skills",
-  };
-
-  return (
-    <div
-      data-slot="catalog-layout"
-      className="grid min-w-0 grid-cols-[220px_minmax(0,1fr)] gap-8 catalog-narrow:grid-cols-1"
-    >
-      <CatalogFilters count={domains.length} onClear={() => setDomains([])}>
-        <FacetFilter
-          label={t("publicModelHub.catalog.domain", { defaultValue: "Domain" })}
-          allLabel={t("publicModelHub.catalog.allDomains", { defaultValue: "All domains" })}
-          total={loading ? "-" : skills.length}
-          options={options}
-          values={domains}
-          onChange={setDomains}
-        />
-      </CatalogFilters>
-      <div data-slot="catalog-results" className="flex min-w-0 flex-col gap-4">
-        <div data-slot="catalog-toolbar" className="flex flex-wrap items-center gap-3">
-          <SkillFilters {...filters} tags={skillTags(skills)} active={filtered} clear={clear} />
-        </div>
-        <div data-slot="catalog-count" className="text-sm text-muted-foreground tabular-nums" aria-live="polite">
-          {loading
-            ? t("publicModelHub.catalog.loadingSkills", { defaultValue: "Loading skills…" })
-            : !error && t("publicModelHub.catalog.skillCount", countOptions)}
-        </div>
-        {showRefreshError && <LoadFailed noun={t("publicModelHub.skillsPane.noun")} onRetry={onRetry} />}
-        <div data-slot="catalog-table" aria-busy={loading}>
-          <DataTable
-            data={shown}
-            sortingMode="client"
-            sorting={filters.sorting}
-            onSortingChange={filters.onSortingChange}
-            columns={columns}
-            getRowId={(skill) => skill.name}
-            isLoading={loading}
-            loadingMessage={t("publicModelHub.catalog.loadingSkills", { defaultValue: "Loading skills…" })}
-            isError={error}
-            errorMessage={t("publicModelHub.loadFailed.title", { noun: t("publicModelHub.skillsPane.noun") })}
-            onRetry={onRetry}
-            rowClassName={(row) => (row.original.name === selected ? "bg-muted/50" : "")}
-            noDataMessage={
-              <NoResults
-                icon={<Puzzle />}
-                noun={t("publicModelHub.skillsPane.noun")}
-                query={query}
-                onClear={filtered ? clear : undefined}
-              />
-            }
-          />
-        </div>
-      </div>
-      <CatalogDetails name={selected} loading={loading && opened === undefined} onClose={() => onSelect(null)}>
-        {opened && <SkillInspector skill={opened} />}
-        {missingName !== null && !error && <NotListed name={missingName} />}
-        {missingName !== null && error && <LoadFailed noun={t("publicModelHub.skillsPane.noun")} onRetry={onRetry} />}
-      </CatalogDetails>
-    </div>
   );
 }

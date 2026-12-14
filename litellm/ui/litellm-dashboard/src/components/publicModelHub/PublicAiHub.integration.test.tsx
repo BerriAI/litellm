@@ -654,10 +654,10 @@ describe("PublicAiHub", () => {
     );
   });
 
-  it.each(["agents", "mcp"])("immediately discards incompatible selection from a retired %s tab", async (tab) => {
+  it.each(["agents", "mcp"])("clears the name and ID from a disabled %s tab", async (tab) => {
     const onUrlUpdate = vi.fn();
     renderWithProviders(<PublicAiHub accessToken={null} />, {
-      searchParams: { tab, open: "gpt-5", ref: "shared" },
+      searchParams: { tab, open: "gpt-5", openId: "retired", ref: "shared" },
       onUrlUpdate,
       resetUrlUpdateQueueOnMount: false,
     });
@@ -687,11 +687,16 @@ describe("PublicAiHub", () => {
       "MCP Hub",
       "Skills Hub",
     ]);
+    expect(apiGetMock).not.toHaveBeenCalledWith(AGENT_HUB_PATH, expect.anything());
+    expect(apiGetMock).not.toHaveBeenCalledWith(MCP_HUB_PATH, expect.anything());
     await user.click(screen.getByRole("tab", { name: "Agent Hub" }));
     expect(await screen.findByRole("link", { name: /currency-converter/ })).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 1, name: "Agent Hub" })).toBeInTheDocument();
     expect(screen.getByText("2 agents")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Search agents" }), { target: { value: "Finance Platform" } });
+    expect(screen.getByText("1 agent")).toBeInTheDocument();
     expect(screen.getByText("Finance Platform")).toBeInTheDocument();
+    expect(apiGetMock).not.toHaveBeenCalledWith(MCP_HUB_PATH, expect.anything());
     await user.click(screen.getByRole("tab", { name: "MCP Hub" }));
     expect(await screen.findByRole("link", { name: /github_tools/ })).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 1, name: "MCP Hub" })).toBeInTheDocument();
@@ -728,9 +733,37 @@ describe("PublicAiHub", () => {
     ).toBeInTheDocument();
     await waitFor(() =>
       expect(onUrlUpdate).toHaveBeenLastCalledWith(
-        expect.objectContaining({ queryString: "?tab=agents&open=currency-converter" }),
+        expect.objectContaining({ queryString: "?tab=agents&open=currency-converter&openId=agent-1" }),
       ),
     );
+  });
+
+  it("disambiguates named agents and uses the endpoint ID for an unnamed agent", async () => {
+    uiSettings.values = SHOW_AGENTS_AND_MCP;
+    const agents = [AGENTS[0], { ...AGENTS[1], name: AGENTS[0].name }, { url: "/a2a/agent-3" }];
+    apiGetMock.mockImplementation((path: string, options?: Query) =>
+      path === AGENT_HUB_PATH ? Promise.resolve(agents) : respond(path, options),
+    );
+    const user = userEvent.setup();
+    renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab: "agents", open: AGENTS[0].name } });
+    expect(await screen.findByText(/Several entries share the name/)).toHaveTextContent(AGENTS[0].name);
+    expect(screen.queryByRole("textbox", { name: "Endpoint" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    const second = await screen.findByRole("link", { name: /Classifies incoming incidents/ });
+    expect(second).toHaveAttribute("href", expect.stringContaining("openId=agent-2"));
+    await user.click(second);
+    expect(await screen.findByRole("textbox", { name: "Endpoint" })).toHaveValue(AGENTS[1].url);
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(await screen.findByRole("link", { name: "agent-3" }));
+    expect(await screen.findByRole("textbox", { name: "Endpoint" })).toHaveValue("/a2a/agent-3");
+  });
+
+  it("does not substitute another agent when a shared endpoint is removed", async () => {
+    uiSettings.values = SHOW_AGENTS_AND_MCP;
+    renderWithProviders(<PublicAiHub accessToken={null} />, {
+      searchParams: { tab: "agents", open: "currency-converter", openId: "removed" },
+    });
+    expect(await screen.findByText("“currency-converter” isn't listed here")).toBeInTheDocument();
   });
 
   it("narrows MCP servers by transport and opens the one named by a shared link", async () => {
@@ -810,6 +843,11 @@ describe("PublicAiHub", () => {
   it("offers a retry on a shared agent link when the admin setting cannot be read", async () => {
     uiSettings.state = "failed";
     uiSettings.values = SHOW_AGENTS_AND_MCP;
+    apiGetMock.mockImplementation((path: string, options?: Query) =>
+      path === MODEL_HUB_PATH || path === SKILL_HUB_PATH
+        ? Promise.reject(new Error("Unavailable"))
+        : respond(path, options),
+    );
     const onUrlUpdate = vi.fn();
     const user = userEvent.setup();
     const view = renderWithProviders(<PublicAiHub accessToken={null} />, {
@@ -857,19 +895,22 @@ describe("PublicAiHub", () => {
   });
 
   it.each(["missing", "expired"])("redirects a visitor with a %s session when sign-in is required", async (session) => {
-    uiSettings.values = { require_auth_for_public_ai_hub: true };
+    uiSettings.values = { require_auth_for_public_ai_hub: true, ...SHOW_AGENTS_AND_MCP };
     if (session === "expired") document.cookie = `token=${tokenExpiringIn(-3600)}; path=/`;
-    renderWithProviders(<PublicAiHub accessToken={null} />);
+    renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab: "agents" } });
 
     await waitFor(() => expect(replaceMock).toHaveBeenCalledWith(expect.stringContaining("login")));
+    expect(screen.queryByRole("tab", { name: "Agent Hub" })).not.toBeInTheDocument();
+    expect(apiGetMock).not.toHaveBeenCalledWith(AGENT_HUB_PATH, expect.anything());
+    expect(apiGetMock).not.toHaveBeenCalledWith(MCP_HUB_PATH, expect.anything());
   });
 
   it("keeps a signed-in visitor on the hub when the admin requires sign-in", async () => {
-    uiSettings.values = { require_auth_for_public_ai_hub: true };
+    uiSettings.values = { require_auth_for_public_ai_hub: true, ...SHOW_AGENTS_AND_MCP };
     document.cookie = `token=${tokenExpiringIn(3600)}; path=/`;
-    renderWithProviders(<PublicAiHub accessToken={null} />);
+    renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab: "mcp" } });
 
-    expect(await screen.findByRole("link", { name: /claude-sonnet-4-5/ })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /github_tools/ })).toBeInTheDocument();
     expect(replaceMock).not.toHaveBeenCalled();
   });
 
