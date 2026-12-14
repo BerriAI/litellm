@@ -2597,8 +2597,8 @@ def test_translate_system_message_skips_empty_list_content():
         [{"type": "text", "text": " \n"}, {"type": "text", "text": "\t"}],
     ],
 )
-def test_transform_request_drops_whitespace_only_system_message(system_content):
-    request = AnthropicConfig().transform_request(
+def test_transform_request_drops_whitespace_only_system_message(system_content: str | list[dict[str, str]]) -> None:
+    request: Final = AnthropicConfig().transform_request(
         model="claude-haiku-4-5",
         messages=[{"role": "system", "content": system_content}, {"role": "user", "content": "Hello"}],
         optional_params={},
@@ -2610,8 +2610,8 @@ def test_transform_request_drops_whitespace_only_system_message(system_content):
     assert request["messages"] == [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]
 
 
-def test_transform_request_keeps_only_non_whitespace_system_blocks():
-    request = AnthropicConfig().transform_request(
+def test_transform_request_keeps_only_non_whitespace_system_blocks() -> None:
+    request: Final = AnthropicConfig().transform_request(
         model="claude-haiku-4-5",
         messages=[
             {"role": "system", "content": "  "},
