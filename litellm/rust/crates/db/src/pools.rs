@@ -3,7 +3,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -123,10 +123,38 @@ impl FailFastPool {
     }
 }
 
+/// Counts a connection as checked out of its pool until dropped.
+struct Lease(Arc<AtomicU32>);
+
+impl Lease {
+    fn take(checked_out: &Arc<AtomicU32>) -> Self {
+        checked_out.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(checked_out))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A connection and the schema configured on the endpoint that supplied it.
 pub struct Checkout<'a> {
     pub connection: Connection,
     pub schema: Option<&'a str>,
+    _lease: Option<Lease>,
+}
+
+impl Checkout<'static> {
+    /// A connection from a pool other than [`Pools`], which no health check counts as busy.
+    pub fn unpooled(connection: Connection) -> Self {
+        Self {
+            connection,
+            schema: None,
+            _lease: None,
+        }
+    }
 }
 
 struct Side {
@@ -134,6 +162,8 @@ struct Side {
     pool: FailFastPool,
     breaker: Breaker,
     recycled: Arc<Recycled>,
+    checked_out: Arc<AtomicU32>,
+    connect_timeout: Option<Duration>,
 }
 
 impl Side {
@@ -156,6 +186,8 @@ impl Side {
             },
             schema: endpoint.schema.clone(),
             recycled,
+            checked_out: Arc::default(),
+            connect_timeout: endpoint.connect_timeout()?,
             breaker: Breaker::new(
                 Config {
                     failure_threshold: 1,
@@ -171,6 +203,7 @@ impl Side {
         Checkout {
             connection,
             schema: self.schema.as_deref(),
+            _lease: Some(Lease::take(&self.checked_out)),
         }
     }
 
@@ -194,6 +227,18 @@ impl Side {
             self.breaker.record_failure(Failure::Hard, Instant::now());
         }
         result.map(|connection| self.checkout(connection))
+    }
+
+    async fn acquire_within_connect_timeout(&self) -> Result<Checkout<'_>, Error> {
+        let Some(limit) = self.connect_timeout else {
+            return self.acquire().await;
+        };
+        tokio::time::timeout(limit, self.acquire())
+            .await
+            .unwrap_or_else(|_| {
+                self.breaker.record_failure(Failure::Hard, Instant::now());
+                Err(Error::ConnectProbe(io::ErrorKind::TimedOut.into()))
+            })
     }
 }
 
@@ -267,9 +312,18 @@ impl Pools {
         self.writer.acquire().await
     }
 
+    /// [`Self::writer_only`] for a caller that keeps waiting after its own deadline, given up at the connect timeout.
+    /// sqlx bounds a connect only by the pool timeout, so a server that accepts and then never answers would
+    /// otherwise keep the slot that long after the database is back.
+    pub(crate) async fn writer_only_within_connect_timeout(&self) -> Result<Checkout<'_>, Error> {
+        self.writer.acquire_within_connect_timeout().await
+    }
+
+    /// Every writer slot holds a connection checked out to a caller. A slot sqlx is still connecting counts toward
+    /// its pool size, so the size alone would call a server that never finished a connect busy.
     pub fn writer_is_saturated(&self) -> bool {
-        let pool = self.writer();
-        pool.num_idle() == 0 && pool.size() >= pool.options().get_max_connections()
+        self.writer.checked_out.load(Ordering::Acquire)
+            >= self.writer().options().get_max_connections()
     }
 
     pub fn recycle_after(&self, error: &Error) -> bool {
@@ -397,22 +451,26 @@ mod tests {
             run(&format!("ALTER TABLE {table} ADD COLUMN extra int"))
                 .execute(&mut admin)
                 .await?;
+            let before = backend_pid(&pools).await?;
+            let mut transaction = pools.writer().begin().await?;
             let stale = Error::from(
                 run(&select)
-                    .fetch_all(pools.writer())
+                    .fetch_all(&mut *transaction)
                     .await
                     .expect_err("the cached plan must be stale"),
             );
+            drop(transaction);
             let recycled = pools.recycle_after(&stale);
+            let replaced = backend_pid(&pools).await? != before;
             run(&select).fetch_all(pools.writer()).await?;
-            Ok::<_, Box<dyn StdError>>((stale.kind(), recycled))
+            Ok::<_, Box<dyn StdError>>((stale.kind(), recycled, replaced))
         }
         .await;
         run(&format!("DROP TABLE {table}"))
             .execute(&mut admin)
             .await?;
 
-        assert_eq!(outcome?, (ErrorKind::StalePlan, true));
+        assert_eq!(outcome?, (ErrorKind::StalePlan, true, true));
         Ok(())
     }
 

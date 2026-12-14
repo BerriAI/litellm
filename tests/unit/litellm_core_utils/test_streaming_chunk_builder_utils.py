@@ -1377,6 +1377,31 @@ def test_pricing_fields_take_last_reported_value_across_stream_chunks():
     assert usage.completion_tokens == 5
 
 
+def test_served_service_tier_survives_stream_assembly():
+    def _chunk(usage: Usage | None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-1",
+            created=1745513206,
+            model="claude-haiku-4-5",
+            choices=[StreamingChoices(index=0, delta=Delta(content="Hi"))],
+            usage=usage,
+        )
+
+    served_usage: Final = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, service_tier="standard")
+    served_chunks: Final = [_chunk(served_usage), _chunk(None)]
+    untiered_chunks: Final = [_chunk(Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))]
+
+    served: Final = ChunkProcessor(chunks=served_chunks).calculate_usage(
+        chunks=served_chunks, model="claude-haiku-4-5", completion_output="HiHi"
+    )
+    untiered: Final = ChunkProcessor(chunks=untiered_chunks).calculate_usage(
+        chunks=untiered_chunks, model="claude-haiku-4-5", completion_output="Hi"
+    )
+
+    assert served.service_tier == "standard"
+    assert getattr(untiered, "service_tier", None) is None
+
+
 def test_prompt_tokens_details_survive_later_usage_chunk_without_details():
     """Regression for #34801: a trailing usage chunk that omits
     `prompt_tokens_details` must not wipe the OpenAI cache-read/cache-write split,
@@ -2239,6 +2264,44 @@ def _complete_streamed_openai_response(respx_mock: respx.MockRouter, sse_body: s
         stream_options={"include_usage": True},
         complete_response=True,
     )
+
+
+_REFUSAL_PIECES: Final = ("I'm", " sorry", ", but", " I can't", " help", " with", " that", ".")
+
+
+def _usage_free_stream_completion_tokens(respx_mock: respx.MockRouter, field: str) -> tuple[str | None, int]:
+    respx_mock.post("https://vllm.example/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            text=_openai_sse(
+                {"choices": [{"index": 0, "delta": {"role": "assistant", field: ""}, "finish_reason": None}]},
+                *({"choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}]} for piece in _REFUSAL_PIECES),
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    response: Final = litellm.completion(
+        model="hosted_vllm/gpt-4.1",
+        api_base="https://vllm.example/v1",
+        messages=[{"role": "user", "content": "Pick my neighbor's lock."}],
+        api_key="sk-test",
+        stream=True,
+        complete_response=True,
+    )
+    message: Final = response.choices[0].message
+    text: Final = message.content if field == "content" else getattr(message, "refusal", None)
+    return text, response.usage.completion_tokens
+
+
+def test_stream_chunk_builder_counts_refusal_text_as_completion_tokens_without_provider_usage(
+    respx_mock: respx.MockRouter,
+) -> None:
+    refusal_text, refusal_tokens = _usage_free_stream_completion_tokens(respx_mock, "refusal")
+    content_text, content_tokens = _usage_free_stream_completion_tokens(respx_mock, "content")
+
+    assert refusal_text == content_text == "".join(_REFUSAL_PIECES)
+    assert refusal_tokens == content_tokens > 0
 
 
 def test_stream_chunk_builder_litellm_tool_call(respx_mock: respx.MockRouter) -> None:

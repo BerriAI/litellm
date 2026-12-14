@@ -1223,6 +1223,7 @@ class ChunkProcessor:
             cost=cost,
             inference_geo=self._last_provider_pricing_field(usage_chunks, "inference_geo"),
             speed=self._last_provider_pricing_field(usage_chunks, "speed"),
+            service_tier=self._last_provider_pricing_field(usage_chunks, "service_tier"),
             iterations=next(
                 (
                     attempts
@@ -1432,6 +1433,7 @@ class ChunkProcessor:
             for field, value in (
                 ("inference_geo", calculated_usage_per_chunk["inference_geo"]),
                 ("speed", calculated_usage_per_chunk["speed"]),
+                ("service_tier", calculated_usage_per_chunk["service_tier"]),
                 ("iterations", calculated_usage_per_chunk["iterations"]),
             )
             if value is not None
@@ -1762,6 +1764,11 @@ def _chunk_reasoning_items(chunk: object) -> Sequence[object]:
 
 def _chunk_refusal(chunk: object) -> str:
     refusal: Final = _field_of(_chunk_first_delta(chunk), "refusal")
+    return refusal if isinstance(refusal, str) else ""
+
+
+def _message_refusal(choice: object) -> str:
+    refusal: Final = _field_of(_field_of(choice, "message"), "refusal")
     return refusal if isinstance(refusal, str) else ""
 
 
@@ -2115,7 +2122,7 @@ def _assembled_stream_response(
             for field, value in _assembled_message_fields(processor, choice_chunks):
                 choice.message[field] = value
 
-        completion_output = get_content_from_model_response(response)
+        completion_output = get_content_from_model_response(response) + "".join(map(_message_refusal, response.choices))
 
         reasoning_tokens: Final = processor.count_reasoning_tokens(response)
 
