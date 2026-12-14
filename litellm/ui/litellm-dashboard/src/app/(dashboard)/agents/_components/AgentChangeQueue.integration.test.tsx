@@ -1,9 +1,9 @@
 import React from "react";
 import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { renderWithProviders as render } from "@/../tests/test-utils";
+import { renderWithProviders as render, testQueryClient } from "@/../tests/test-utils";
 
 import type { Agent } from "@/components/agents/types";
 import { decideChangeRequestCall, type ChangeRequest } from "@/components/networking";
@@ -72,6 +72,11 @@ const queue = (proposals: ChangeRequest[], props: Partial<React.ComponentProps<t
 );
 
 describe("AgentChangeQueue", () => {
+  beforeEach(() => {
+    testQueryClient.clear();
+    vi.mocked(decideChangeRequestCall).mockReset();
+  });
+
   it("uses the writer's name even if a different worker still lists the previous name", async () => {
     const user = userEvent.setup();
     const current = { ...liveAgent, agent_name: "latest-billing" };
@@ -285,11 +290,8 @@ describe("AgentChangeQueue", () => {
 
   it("keeps a decision pending when the reviewer reopens the same proposal", async () => {
     const user = userEvent.setup();
-    let finish!: (result: ChangeRequest) => void;
-    const response = new Promise<ChangeRequest>((resolve) => {
-      finish = resolve;
-    });
-    vi.mocked(decideChangeRequestCall).mockReturnValueOnce(response);
+    const response = Promise.withResolvers<ChangeRequest>();
+    vi.mocked(decideChangeRequestCall).mockReturnValueOnce(response.promise);
     render(queue([update, create]));
 
     const review = (name: string) => screen.getByRole("button", { name: "Review " + name });
@@ -301,7 +303,7 @@ describe("AgentChangeQueue", () => {
 
     expect(screen.getByRole("button", { name: "Deploy" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
-    await act(async () => finish({ ...update, status: "deployed" }));
+    await act(async () => response.resolve({ ...update, status: "deployed" }));
     expect(decideChangeRequestCall).toHaveBeenCalledTimes(1);
   });
 

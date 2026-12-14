@@ -31,7 +31,6 @@ const AgentChangeDecision: React.FC<AgentChangeDecisionProps> = ({
   const missingLive = !proposal.is_create && !liveAvailable;
   const cannotDeploy = proposal.out_of_date || missingLive || hiddenDestination;
   const mutationKey = ["changeRequests", "decide", proposal.id];
-  // A decided proposal can stay visible until the queue refresh finishes.
   const decisions = useMutationState({ filters: { mutationKey }, select: (mutation) => mutation.state.status });
   const disabled = decisions.some((status) => status === "pending" || status === "success");
   const options: UseMutationOptions<ChangeRequest, Error, boolean> = {
