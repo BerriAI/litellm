@@ -55,6 +55,7 @@ from litellm.llms.base_llm.managed_resources.utils import (
     extract_provider_resource_id_from_unified_id,
     is_base64_encoded_unified_id,
 )
+from litellm.models.budget_schedule import resolve_scheduled_windows, window_label
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.models.team import LiteLLM_TeamRebuiltFromToken
 from litellm.proxy._types import (
@@ -7934,8 +7935,8 @@ async def _team_multi_budget_check(
 
     from litellm.proxy.proxy_server import get_current_spend
 
-    for window in team_object.budget_limits:
-        w: dict = window if isinstance(window, dict) else window.model_dump()
+    for window in resolve_scheduled_windows(team_object.budget_limits):
+        w: dict = dict(window) if isinstance(window, Mapping) else window.model_dump()
         counter_key = team_window_counter(team_object.team_id, str(w["budget_duration"]))
         window_spend = await get_current_spend(
             counter_key=counter_key,
@@ -7951,7 +7952,7 @@ async def _team_multi_budget_check(
                 "check": "team_window",
                 "spend": window_spend,
                 "max_budget": w["max_budget"],
-                "budget_duration": str(w["budget_duration"]),
+                "budget_duration": window_label(str(w["budget_duration"])),
                 "team_id": team_object.team_id,
             }
         )

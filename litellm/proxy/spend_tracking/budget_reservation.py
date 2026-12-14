@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.models.budget import BudgetLimit
+from litellm.models.budget_schedule import is_resolved_period, is_scheduled_duration, resolve_scheduled_windows
 from litellm.proxy._types import (
     CLAUDE_CODE_GATEWAY_PREFIX,
     LiteLLM_TeamMembership,
@@ -1132,7 +1133,7 @@ def _get_budget_limit_counters(
     if not budget_limits:
         return counters
 
-    for window in budget_limits:
+    for window in resolve_scheduled_windows(budget_limits):
         window_dict = _coerce_window(window)
         budget_duration = window_dict.get("budget_duration")
         max_budget = _to_float(window_dict.get("max_budget"))
@@ -1291,6 +1292,8 @@ def get_budget_window_start(window: object, reset_settings: BudgetResetSettings 
     window_dict: Final = _coerce_window(window)
     budget_duration: Final = window_dict.get("budget_duration")
     if budget_duration is None:
+        return None
+    if is_scheduled_duration(budget_duration) and not is_resolved_period(budget_duration):
         return None
     saved_start: Final = _coerce_datetime(window_dict.get("window_start"))
     if saved_start is not None:

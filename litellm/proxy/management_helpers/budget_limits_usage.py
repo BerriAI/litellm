@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping
 from typing import Final, Literal, TypeAlias
 
 from litellm.litellm_core_utils.core_helpers import iter_items
+from litellm.models.budget_schedule import BudgetSchedule, resolve_scheduled_windows, schedule_clock
 from litellm.proxy.spend_tracking.budget_reservation import get_budget_window_start
 
 BudgetWindowEntityType: TypeAlias = Literal["Key", "Team", "User"]
@@ -47,16 +48,28 @@ async def _budget_window_usage(
     duration: Final = window.get("budget_duration")
     if not isinstance(duration, str) or not duration:
         return None
+    schedule: Final = BudgetSchedule.from_label(duration)
+    applicable: Final = resolve_scheduled_windows((window,))
+    if schedule is not None and not applicable:
+        return duration, {"current_spend": 0.0, "active": False, "next_start": _next_start(schedule)}
+    window_start: Final = get_budget_window_start(applicable[0])
+    window_name: Final = str(applicable[0]["budget_duration"])
     spend: Final = await get_current_spend(
-        counter_key=counter_key(duration),
+        counter_key=counter_key(window_name),
         fallback_spend=0.0,
         max_budget=_window_max_budget(window),
         window_entity_type=entity_type,
         window_entity_id=entity_id,
-        window_duration=duration,
-        window_start=get_budget_window_start(window),
+        window_duration=window_name,
+        window_start=window_start,
     )
-    return duration, {"current_spend": spend}
+    if schedule is None:
+        return duration, {"current_spend": spend}
+    return duration, {"current_spend": spend, "active": True, "next_start": _next_start(schedule)}
+
+
+def _next_start(schedule: BudgetSchedule) -> str:
+    return schedule.next_start(schedule_clock()).isoformat()
 
 
 async def build_budget_limits_usage(

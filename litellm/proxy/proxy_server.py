@@ -146,6 +146,7 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     kimi_k3_template_tokens,
     kimi_k3_tokens,
 )
+from litellm.models.budget_schedule import resolve_scheduled_windows, resolve_schedules_at
 from litellm.proxy._types import (
     UI_TEAM_ID,
     AwsErrorTypeProxyException,
@@ -1665,6 +1666,7 @@ _ANTHROPIC_BETA_HEADERS_RELOAD_CONFIG: Final = TypeAdapter(_AnthropicBetaHeaders
 _LITELLM_PARAMS_COPY: Final = TypeAdapter(dict[str, object])
 _WEBSEARCH_INTERCEPTION_LITELLM_SETTINGS: Final = TypeAdapter(_WebsearchInterceptionLitellmSettings)
 _UNTYPED_VALUE: Final = TypeAdapter(object)
+_UNTYPED_WINDOWS: Final = TypeAdapter(tuple[object, ...])
 
 
 class _CacheConstructorKwargs(TypedDict, total=False, extra_items=object):
@@ -3709,6 +3711,7 @@ async def increment_spend_counters(
     windows_from_ledger: bool = False,
     customer_counters: Sequence[BudgetCounter] = (),
     customer_hierarchy: object = None,
+    admitted_at: datetime | None = None,
 ):
     """
     Atomically increment spend counters for budget enforcement.
@@ -3726,56 +3729,67 @@ async def increment_spend_counters(
     Deprecated: the ledger-off branch below is frozen and lives in
     ``legacy_spend_counters``. Delete it together with the ledger-off setting.
     """
-    if windows_from_ledger:
-        await charge_spend_counters(
-            token=token,
-            team_id=team_id,
-            user_id=user_id,
-            response_cost=response_cost,
-            org_id=org_id,
-            budget_reservation=budget_reservation,
-            end_user_id=end_user_id,
-            tags=tags,
-            model_access_groups=model_access_groups,
-            project_id=project_id,
-            committed_spend_scope=committed_spend_scope,
-            customer_counters=customer_counters,
-            customer_hierarchy=customer_hierarchy,
-        )
-        return
-    with spend_counter_batch_scope(
-        spend_counter_store,
-        counter_keys=post_call_counter_keys(
-            token=token,
-            team_id=team_id,
-            user_id=user_id,
-            org_id=org_id,
-            end_user_id=end_user_id,
-            tags=tags,
-            model_access_groups=model_access_groups,
-            project_id=project_id,
-        )
-        | frozenset(counter.counter_key for counter in customer_counters),
-    ):
-        await legacy_spend_counters.increment_spend_counters_batched(  # pyright: ignore[reportUnknownMemberType]  # the frozen ledger-off step, moved out unchanged
-            token=token,
-            team_id=team_id,
-            user_id=user_id,
-            response_cost=response_cost,
-            org_id=org_id,
-            budget_reservation=budget_reservation,
-            end_user_id=end_user_id,
-            tags=tags,
-            request_started_at=request_started_at,
-            model_access_groups=model_access_groups,
-            project_id=project_id,
-            committed_spend_scope=committed_spend_scope,
-            windows_from_ledger=windows_from_ledger,
-            customer_counters=customer_counters,
-        )
+    with resolve_schedules_at(admitted_at or request_started_at):
+        if windows_from_ledger:
+            await charge_spend_counters(
+                token=token,
+                team_id=team_id,
+                user_id=user_id,
+                response_cost=response_cost,
+                org_id=org_id,
+                budget_reservation=budget_reservation,
+                end_user_id=end_user_id,
+                tags=tags,
+                model_access_groups=model_access_groups,
+                project_id=project_id,
+                committed_spend_scope=committed_spend_scope,
+                customer_counters=customer_counters,
+                customer_hierarchy=customer_hierarchy,
+            )
+            return
+        with spend_counter_batch_scope(
+            spend_counter_store,
+            counter_keys=post_call_counter_keys(
+                token=token,
+                team_id=team_id,
+                user_id=user_id,
+                org_id=org_id,
+                end_user_id=end_user_id,
+                tags=tags,
+                model_access_groups=model_access_groups,
+                project_id=project_id,
+            )
+            | frozenset(counter.counter_key for counter in customer_counters),
+        ):
+            await legacy_spend_counters.increment_spend_counters_batched(  # pyright: ignore[reportUnknownMemberType]  # the frozen ledger-off step, moved out unchanged
+                token=token,
+                team_id=team_id,
+                user_id=user_id,
+                response_cost=response_cost,
+                org_id=org_id,
+                budget_reservation=budget_reservation,
+                end_user_id=end_user_id,
+                tags=tags,
+                request_started_at=request_started_at,
+                model_access_groups=model_access_groups,
+                project_id=project_id,
+                committed_spend_scope=committed_spend_scope,
+                windows_from_ledger=windows_from_ledger,
+                customer_counters=customer_counters,
+            )
 
 
 def _cached_budget_limits(cached: object) -> object:
+    return _applicable_budget_limits(_saved_budget_limits(cached))
+
+
+def _applicable_budget_limits(budget_limits: object) -> object:
+    if not isinstance(budget_limits, (list, tuple)):
+        return budget_limits
+    return resolve_scheduled_windows(_UNTYPED_WINDOWS.validate_python(budget_limits))
+
+
+def _saved_budget_limits(cached: object) -> object:
     from_attribute: Final[object] = _UNTYPED_VALUE.validate_python(getattr(cached, "budget_limits", None))
     cached_mapping: Final = as_str_mapping(cached)
     stored: Final[object] = from_attribute or (
@@ -3932,9 +3946,9 @@ async def _stored_budget_limits(entity_type: Litellm_EntityType, entity_id: str)
         )
         _finish_pending_read(absent_key, pending_read, remember_absent=False)
         return None
-    budget_limits: Final[object] = None if row is None else _cached_budget_limits(row)
+    budget_limits: Final[object] = None if row is None else _saved_budget_limits(row)
     _finish_pending_read(absent_key, pending_read, remember_absent=not _has_budget_windows(budget_limits))
-    return budget_limits
+    return _applicable_budget_limits(budget_limits)
 
 
 async def ensure_spend_counter_initialized(
