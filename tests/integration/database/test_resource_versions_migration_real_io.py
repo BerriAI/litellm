@@ -109,6 +109,32 @@ def _insert_version(
     )
 
 
+@pytest.mark.parametrize(
+    ("damage", "missing"),
+    [
+        ('ALTER TABLE "LiteLLM_AgentsTable" DROP COLUMN version', "LiteLLM_AgentsTable.version"),
+        ('DROP TABLE "LiteLLM_ResourceVersion"', "LiteLLM_ResourceVersion"),
+    ],
+)
+def test_ledgerless_recovery_cannot_reset_a_versioned_agent(
+    monkeypatch: pytest.MonkeyPatch, damage: LiteralString, missing: str
+) -> None:
+    with scratch_database("partial_restore") as database_url:
+        _use_database(monkeypatch, database_url)
+        _prisma(database_url, PRISMA_DIR, "db", "push", "--skip-generate")
+        write_rows(INSERT_AGENT, ("agent-a", "invoice"), database_url=database_url)
+        write_rows('UPDATE "LiteLLM_AgentsTable" SET version = 1', (), database_url=database_url)
+        _insert_version(database_url, "v1", 1, "deployed", "reviewer", True)
+        with psycopg.connect(database_url, autocommit=True) as connection:
+            connection.execute(damage)
+            for migrate in (False, True):
+                ok, message = PrismaManager.migration_dry_run_summary(use_migrate=migrate)
+                assert not ok and missing in message, message
+                with pytest.raises(RuntimeError, match=missing):
+                    PrismaManager.setup_database(use_migrate=migrate, use_v2_resolver=True)
+            assert connection.execute("SELECT to_regclass('_prisma_migrations')").fetchone() == (None,)
+
+
 def test_a_version_zero_edit_keeps_its_base_and_the_default_snapshot_format(upgraded: tuple[str, Rows]) -> None:
     database_url, _ = upgraded
     _insert_version(database_url, "legacy-edit", None, "proposed", None, False)

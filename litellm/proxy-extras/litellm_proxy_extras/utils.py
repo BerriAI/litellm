@@ -1501,6 +1501,29 @@ class ProxyExtrasDBManager:
         )
 
     @staticmethod
+    def _partial_version_storage(connection: "psycopg.Connection[tuple[object, ...]]", schema: str) -> str | None:
+        """A first deployment may create empty storage, but must never reset a surviving version."""
+        from psycopg import sql
+
+        agents: Final = sql.Identifier(schema, "LiteLLM_AgentsTable")
+        history: Final = sql.Identifier(schema, "LiteLLM_ResourceVersion")
+        present: Final = connection.execute(
+            """SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass(%s)
+                              AND attname = 'version' AND NOT attisdropped), to_regclass(%s) IS NOT NULL""",
+            (agents.as_string(), history.as_string()),
+        ).fetchone()
+        if present == (True, False):
+            if (
+                connection.execute(sql.SQL("SELECT 1 FROM {} WHERE version <> 0 LIMIT 1").format(agents)).fetchone()
+                is not None
+            ):
+                return "LiteLLM_ResourceVersion"
+        elif present == (False, True):
+            if connection.execute(sql.SQL("SELECT 1 FROM {} LIMIT 1").format(history)).fetchone() is not None:
+                return "LiteLLM_AgentsTable.version"
+        return None
+
+    @staticmethod
     def _resource_version_drift(connection: "psycopg.Connection[tuple[object, ...]]", schema: str) -> str | None:
         """Check existing objects before adoption and require the full schema after migration."""
         import psycopg
@@ -1654,6 +1677,13 @@ class ProxyExtrasDBManager:
 
         recorded: Final = migration_recorded()
         rows: Final = connection.execute(catalog, (*tables, recorded is not False, schema, schema)).fetchall()
+        if not rows and recorded is False:
+            partial: Final = ProxyExtrasDBManager._partial_version_storage(connection, schema)
+            if partial:
+                return (
+                    f"Migration {migration} cannot recreate missing {partial} while versioned data survives. "
+                    "Restore matching agent and history data from backup before retrying."
+                )
         if not rows:
             return None
         if recorded is None:
