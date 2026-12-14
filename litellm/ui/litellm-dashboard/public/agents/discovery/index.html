@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Agent discovery | LiteLLM</title>
+  </head>
+  <body>
+    <button id="lock" hidden>Lock view</button>
+    <main>
+      <form id="login">
+        <h2>Open agent discovery</h2>
+        <p>
+          Use a proxy admin or read-only admin key for <strong id="destination"></strong>. The page keeps it in memory
+          until you lock or close it.
+        </p>
+        <label for="key">Admin key</label
+        ><input type="password" id="key" required autocomplete="off" spellcheck="false" />
+        <button class="primary" id="open" disabled>Open inventory</button>
+        <p id="note" role="alert"></p>
+      </form>
+      <div id="view" hidden>
+        <h1>Agent discovery</h1>
+        <button id="refresh">Refresh</button>
+        <div id="issue" role="alert" hidden></div>
+        <div id="data">
+          <p id="scope"></p>
+          <p id="health" role="status"></p>
+          <section>
+            <div class="empty" id="empty">
+              <h2 id="empty-title"></h2>
+            </div>
+            <div id="list" class="table" hidden>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Agent name</th>
+                    <th>Resource ID</th>
+                    <th>Governance</th>
+                  </tr>
+                </thead>
+                <tbody id="rows"></tbody>
+              </table>
+            </div>
+            <div class="line paging" id="paging" hidden>
+              <button id="prev">Previous</button><button id="next">Next</button>
+            </div>
+          </section>
+          <footer id="help"></footer>
+        </div>
+      </div>
+    </main>
+    <script>
+      "use strict";
+      const el = (id) => document.getElementById(id);
+      const providers = {
+        aws_agentcore: "Amazon Bedrock AgentCore",
+        azure_foundry: "Azure AI Foundry",
+        vertex_ai: "Google Vertex AI",
+      };
+      let key = "",
+        offset = 0,
+        pending = false,
+        lastScan = null;
+      const root = new URL(location.pathname.replace(/ui\/agents\/discovery\/?(?:index\.html)?$/, ""), location.origin);
+      async function configure() {
+        if (!window.isSecureContext) return text("note", "Use HTTPS or a localhost port forward.");
+        const config = new URL("ui/litellm-runtime-config.json", root);
+        let backend = root;
+        try {
+          const result = await fetch(config, { cache: "no-store", redirect: "error" });
+          if (result.ok && result.headers.get("content-type")?.includes("application/json")) {
+            const { backend_url } = await result.json();
+            if (backend_url) {
+              backend = new URL(backend_url.replace(/\/+$/, "") + "/");
+              if (
+                backend.username ||
+                backend.password ||
+                backend.search ||
+                backend.hash ||
+                (backend.origin !== location.origin && backend.protocol !== "https:")
+              )
+                throw Error();
+            }
+          } else if (!result.ok && result.status !== 404) throw Error();
+          text("destination", backend.href);
+          el("open").disabled = false;
+          return new URL("v1/agents/discovery/inventory", backend);
+        } catch {
+          text("note", "Cannot load the gateway address. Check the dashboard configuration.");
+          return null;
+        }
+      }
+      const endpoint = configure();
+      function text(id, value) {
+        el(id).textContent = value;
+      }
+      function render({ inventory: scan, registered, database_backed, database_empty }) {
+        const platform = providers[scan.provider];
+        const published = Boolean(scan.active_scan && scan.published_at);
+        const scope = [scan.account, scan.project, scan.region].filter(Boolean).join(" · ") || scan.source;
+        const stale = published && (scan.stale !== false || scan.retired || !scan.enabled || scan.last_error);
+        const absent = published && !stale && registered === 0 && database_backed === true && database_empty === true;
+        const status = absent ? "Ungoverned in this database" : "Unknown";
+        text("scope", platform + " · " + scope);
+        text("health", stale ? "Stale inventory" : published ? "Scan complete" : "Waiting for scan");
+        text("help", absent ? "No agents registered in this gateway database." : "Registry coverage is unknown.");
+        text("empty-title", published ? "No agents discovered" : "Waiting for a complete scan");
+        el("empty").hidden = published && scan.total > 0;
+        el("list").hidden = !published || !scan.total;
+        el("paging").hidden = !published || scan.total <= 25;
+        el("prev").disabled = offset === 0;
+        el("next").disabled = offset + 25 >= scan.total;
+        el("rows").replaceChildren();
+        for (const agent of published ? scan.agents : []) {
+          const row = el("rows").insertRow();
+          row.insertCell().textContent = agent.name;
+          row.insertCell().textContent = agent.id;
+          row.insertCell().textContent = status;
+        }
+      }
+      async function load() {
+        if (pending || !key) return;
+        pending = el("refresh").disabled = true;
+        try {
+          const url = new URL(await endpoint);
+          url.searchParams.set("offset", offset);
+          if (offset && lastScan) url.searchParams.set("generation", lastScan);
+          const response = await fetch(url, {
+            headers: { Authorization: "Bearer " + key },
+            redirect: "error",
+            cache: "no-store",
+          });
+          if (offset && response.status === 409) {
+            offset = 0;
+            el("data").hidden = true;
+            setTimeout(load, 0);
+            return;
+          }
+          if ([401, 403].includes(response.status)) {
+            key = "";
+            offset = 0;
+            lastScan = null;
+            el("view").hidden = el("lock").hidden = true;
+            el("login").hidden = false;
+            text("note", "Use a valid proxy admin key with access to agents.");
+            return;
+          }
+          if (response.status === 404) throw Error("Configure the discovery service and source on the proxy.");
+          if (response.status === 502) throw Error("Configure a valid discovery source and viewer token on the proxy.");
+          if (!response.ok) throw Error();
+          const snapshot = await response.json();
+          if (offset && (snapshot.inventory.total <= offset || lastScan !== snapshot.inventory.active_scan)) {
+            offset = 0;
+            setTimeout(load, 0);
+            return;
+          }
+          lastScan = snapshot.inventory.active_scan;
+          render(snapshot);
+          el("login").hidden = el("issue").hidden = true;
+          el("data").hidden = el("view").hidden = el("lock").hidden = false;
+        } catch (error) {
+          if (!el("login").hidden) key = "";
+          const msg = error.message.startsWith("Configure ")
+            ? error.message
+            : "Inventory unavailable. Check the worker connection and retry.";
+          el("data").hidden = true;
+          text("note", msg);
+          text("issue", msg);
+          el("issue").hidden = false;
+        } finally {
+          pending = el("refresh").disabled = false;
+        }
+      }
+      el("login").onsubmit = (event) => {
+        event.preventDefault();
+        if (pending || el("open").disabled) return;
+        key = el("key").value.trim();
+        el("key").value = "";
+        load();
+      };
+      el("lock").onclick = () => location.reload();
+      function move(distance) {
+        if (pending) return;
+        offset += distance;
+        load();
+      }
+      el("prev").onclick = () => move(-25);
+      el("next").onclick = () => move(25);
+      el("refresh").onclick = load;
+    </script>
+  </body>
+</html>
