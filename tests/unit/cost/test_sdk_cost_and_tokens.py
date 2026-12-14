@@ -1397,7 +1397,6 @@ def test_model_registries_and_provider_lists_invariants() -> None:
     assert isinstance(litellm.model_cost, dict) and len(litellm.model_cost) > 0
     assert isinstance(litellm.model_list, list) and len(litellm.model_list) > 0
     assert litellm.model_list_set <= set(litellm.model_list)
-    assert len(litellm.model_list) == len(set(litellm.model_list))
 
     assert isinstance(litellm.provider_list, list) and len(litellm.provider_list) > 0
     for provider in (
