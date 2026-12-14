@@ -1611,8 +1611,17 @@ def _png_data_uri(width: int, height: int) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", ["jina_ai/jina-clip-v2", "jina_ai/jina-embeddings-v5-omni-nano"])
+@pytest.mark.parametrize(
+    "image_input",
+    [
+        _png_data_uri(2048, 1536),
+        {"image": _png_data_uri(2048, 1536)},
+        {"image": _png_data_uri(2048, 1536).split(",", 1)[1]},
+    ],
+    ids=["data_uri", "object_data_uri", "object_raw_base64"],
+)
 async def test_an_image_a_jina_model_bills_by_its_pixels_is_refused_past_the_key_tpm_limit(
-    monkeypatch: pytest.MonkeyPatch, model: str
+    monkeypatch: pytest.MonkeyPatch, model: str, image_input: object
 ) -> None:
     monkeypatch.delenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", raising=False)
     cache: Final = DualCache()
@@ -1624,7 +1633,7 @@ async def test_an_image_a_jina_model_bills_by_its_pixels_is_refused_past_the_key
         await handler.async_pre_call_hook(
             user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("jina-image-key"), tpm_limit=1_000),
             cache=cache,
-            data={"model": "jina-image", "input": [_png_data_uri(2048, 1536)]},
+            data={"model": "jina-image", "input": [image_input]},
             call_type="aembedding",
         )
 

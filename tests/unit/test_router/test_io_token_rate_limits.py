@@ -2056,12 +2056,44 @@ async def test_each_text_in_a_batch_counts_toward_itpm_as_the_provider_receives_
         [{"text": "a " * 400}],
         {"text": "a " * 400},
         [{"content": [{"type": "text", "text": "a " * 400}]}],
-        [{"image": base64.b64encode(random.Random(0).randbytes(3_000)).decode()}],
     ],
-    ids=["text_objects", "one_text_object", "content_objects", "image_objects"],
+    ids=["text_objects", "one_text_object", "content_objects"],
 )
 async def test_an_embedding_of_objects_counts_them_toward_itpm(embedding_input: object) -> None:
     await _itpm_350_refusal(_memory_usage(), {"input": embedding_input}, opens_responses_socket=False)
+
+
+async def _itpm_reserved(embedding_input: object, deployment: Mapping[str, object]) -> object:
+    metadata: Final[dict[str, object]] = {}
+    set_io_token_rate_limit_request_kwargs(
+        {"input": embedding_input, "metadata": metadata}, opens_responses_socket=False, metadata_channel="metadata"
+    )
+    await async_io_token_pre_call_check(_memory_usage(), dict(deployment))
+    return metadata[ITPM_RESERVED_KEY]
+
+
+_BASE64_BYTES: Final = base64.b64encode(random.Random(0).randbytes(3_000)).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("embedding_input", "its_text"),
+    [
+        ([{"text": "a " * 40, "image": {"bytesBase64Encoded": _BASE64_BYTES}}], [{"text": "a " * 40}]),
+        ([{"text": "a " * 40, "image": _BASE64_BYTES}], [{"text": "a " * 40}]),
+        (
+            [{"content": [{"type": "text", "text": "a " * 40}, {"type": "image_base64", "image_base64": _BASE64_BYTES}]}],
+            [{"content": [{"type": "text", "text": "a " * 40}]}],
+        ),
+    ],
+    ids=["image_instance", "inline_image_instance", "image_content_block"],
+)
+async def test_the_media_in_an_embedding_object_counts_none_of_its_bytes_as_text_toward_itpm(
+    embedding_input: object, its_text: object
+) -> None:
+    assert await _itpm_reserved(embedding_input, _ITPM_350_DEPLOYMENT) == await _itpm_reserved(
+        its_text, _ITPM_350_DEPLOYMENT
+    )
 
 
 @pytest.mark.asyncio
@@ -2203,6 +2235,24 @@ async def test_a_jina_omni_image_of_any_size_is_admitted_under_the_most_image_to
 
     # Jina billed v5-omni-nano 1,230 image tokens for 2048x1536 and 4000x3000 alike (live API, 2026-12-12)
     assert metadata[ITPM_RESERVED_KEY] in range(1_000, 2_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_base64", [False, True], ids=["data_uri", "raw_base64"])
+async def test_a_jina_image_sent_as_an_object_counts_toward_itpm_as_the_same_image_sent_as_a_string(
+    raw_base64: bool,
+) -> None:
+    image: Final = _png_data_uri(512, 512, 60_000)
+    deployment: Final = {
+        "litellm_params": {"model": _media_embedding_model("jina_ai", "clip"), "itpm": 100_000},
+        "model_info": {"id": f"jina-itpm-{uuid4().hex}"},
+    }
+
+    object_reserved: Final = await _itpm_reserved(
+        [{"image": image.split(",", 1)[1] if raw_base64 else image}], deployment
+    )
+
+    assert object_reserved == await _itpm_reserved([image], deployment)
 
 
 @pytest.mark.asyncio

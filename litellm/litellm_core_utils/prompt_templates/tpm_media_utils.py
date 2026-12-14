@@ -198,10 +198,26 @@ def _tpm_embedding_file_block(part: Mapping[str, object]) -> _TPMMediaProjection
     return _TPMMediaProjection({**part, "file": _tpm_blank_fields(fields, ("file_data",))} if media else part, media)
 
 
+def _inline_image_data_uri(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    data_uri: Final = value if value.startswith("data:") else f"data:application/octet-stream;base64,{value}"
+    return data_uri if _is_base64_data_uri(data_uri) else None
+
+
+def _tpm_inline_image_instance(part: Mapping[str, object]) -> _TPMMediaProjection:
+    data_uri: Final = _inline_image_data_uri(part.get("image"))
+    if data_uri is None:
+        return _TPMMediaProjection(part)
+    return _TPMMediaProjection(_tpm_blank_fields(part, ("image",)), (_tpm_image_part(data_uri),))
+
+
 def _tpm_embedding_leaf(value: object) -> _TPMMediaProjection:
     part: Final = as_str_mapping(value)
     if part is not None and part.get("type") == "file":
         return _tpm_embedding_file_block(part)
+    if part is not None and _is_media_instance(part):
+        return _tpm_inline_image_instance(part)
     if not isinstance(value, str) or is_plain_embedding_text(value):
         return _tpm_media_leaf(value)
     if not _is_base64_data_uri(value):
@@ -222,9 +238,21 @@ def _is_media_instance(value: object) -> bool:
     return part is not None and "type" not in part and not EMBEDDING_MEDIA_KINDS.isdisjoint(part)
 
 
-def is_embedding_instance(value: object) -> bool:
+def _is_media_instance_read_as_text(value: object) -> bool:
+    return _is_media_instance(value) and not _tpm_embedding_leaf(value).media
+
+
+def _content_block_text(block: object) -> object:
+    fields: Final = as_str_mapping(block)
+    return fields.get("text") if fields is not None and fields.get("type") == "text" else None
+
+
+def embedding_instance_text(value: object) -> str | None:
     part: Final = as_str_mapping(value)
-    return part is not None and "type" not in part and "role" not in part
+    if part is None or "type" in part or "role" in part:
+        return None
+    texts: Final = (part.get("text"), *map(_content_block_text, as_object_list(part.get("content")) or ()))
+    return "\n".join(text for text in texts if isinstance(text, str))
 
 
 def embedding_input_type(request: Mapping[str, object] | None) -> str | None:
@@ -235,7 +263,10 @@ def embedding_input_type(request: Mapping[str, object] | None) -> str | None:
 def embedding_input_holds_media_read_as_text(value: object, input_type: str | None) -> bool:
     items: Final = cast(Sequence[object], value) if _is_json_array(value) else (value,)  # cast-ok: JSON arrays
     reads_strings_as_media: Final = input_type in EMBEDDING_MEDIA_KINDS
-    return any(_is_media_instance(item) or (reads_strings_as_media and is_plain_embedding_text(item)) for item in items)
+    return any(
+        _is_media_instance_read_as_text(item) or (reads_strings_as_media and is_plain_embedding_text(item))
+        for item in items
+    )
 
 
 def _is_json_array(value: object) -> bool:

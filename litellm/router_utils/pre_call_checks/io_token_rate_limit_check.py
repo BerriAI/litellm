@@ -45,7 +45,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     OTPM_COUNTER_KEY,
     OTPM_RESERVED_KEY,
 )
-from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_type, is_embedding_instance
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_type, embedding_instance_text
 from litellm.litellm_core_utils.token_counter import (
     count_pretokenized_input,
     deployment_openai_model,
@@ -204,12 +204,13 @@ def _tokenizer_and_served_models(deployment: object) -> tuple[str, str]:
 def _countable_texts(text: object) -> tuple[str, ...] | None:
     items: Final = as_object_list(text)
     if items is None:
-        return (str(text),) if is_embedding_instance(text) else None
-    return tuple(item if isinstance(item, str) else str(item) for item in items if _is_countable_item(item))
+        instance_text: Final = embedding_instance_text(text)
+        return None if instance_text is None else (instance_text,)
+    return tuple(item_text for item_text in map(_item_text, items) if item_text is not None)
 
 
-def _is_countable_item(item: object) -> bool:
-    return isinstance(item, str) or is_embedding_instance(item)
+def _item_text(item: object) -> str | None:
+    return item if isinstance(item, str) else embedding_instance_text(item)
 
 
 def _estimate_input_tokens(
