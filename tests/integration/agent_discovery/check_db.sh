@@ -31,4 +31,6 @@ echo "unix_socket_directories = ''" >> "$temp/db/postgresql.conf"
 pg_ctl -D "$temp/db" -o "-p $PGPORT -h $PGHOST -F" -l "$temp/pg.log" start >/dev/null
 createdb "$PGDATABASE"
 cd "$temp"
-python -m pytest --noconftest -q "$root/tests/unit/proxy/agent_discovery/test_contracts.py" "$here/test_store.py"
+python "$here/prove.py"
+node "$here/verify.mjs"
+python -m pytest --noconftest -q "$root/tests/unit/proxy/agent_discovery/test_contracts.py" "$here/test_store.py" "$here/test_inventory.py"
