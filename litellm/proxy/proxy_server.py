@@ -1808,9 +1808,11 @@ async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState
                 from litellm.proxy.agent_discovery.reader import inventory_lifespan
 
                 transport: Final = await resources.enter_async_context(inventory_lifespan())
-                yield {**state, "inventory_transport": transport}
-            else:
-                yield state
+                if transport is not None:
+                    serving_state: Final[ProxyLifespanState] = {**state, "inventory_transport": transport}
+                    yield serving_state
+                    return
+            yield state
 
 
 def register_prompt_cache_alerts(
