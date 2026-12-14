@@ -217,3 +217,25 @@ def test_provider_error_on_an_individual_row_is_not_inventory(provider: str) -> 
         listing = {"reasoningEngines": [{"name": "a", "error": {}}]}
     with pytest.raises(ValueError, match="provider error"):
         parse(source, None, listing)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "not-a-resource",
+        "projects/111/locations/us-east1/reasoningEngines/12",
+        "projects/wrong/locations/us-central1/reasoningEngines/12",
+        "projects/111/locations/us-central1/reasoningEngines/bad",
+    ],
+)
+def test_vertex_rejects_invalid_resource_scope(name: str) -> None:
+    with pytest.raises(ValueError):
+        parse(vertex(), None, {"reasoningEngines": [{"name": name}]})
+
+
+def test_numeric_vertex_project_must_match() -> None:
+    name = "projects/111/locations/us-central1/reasoningEngines/12"
+    listing = {"reasoningEngines": [{"name": name}]}
+    assert parse(vertex(project="111"), None, listing).agents[0].external_id == name
+    with pytest.raises(ValueError, match="project"):
+        parse(vertex(project="222"), None, listing)

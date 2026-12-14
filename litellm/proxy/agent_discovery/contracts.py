@@ -166,4 +166,17 @@ def parse(source: Source, cursor: str | None, body: object) -> Page:
     if continuation is not None and continuation == cursor:
         raise ValueError("repeated continuation")
     agents: Final = tuple(_agent(source.provider, item) for item in entries)
-    return Page.model_validate({"agents": agents, "cursor": continuation})
+    page: Final = Page.model_validate({"agents": agents, "cursor": continuation})
+    if source.provider == "vertex_ai":
+        for agent in page.agents:
+            match: Final = re.fullmatch(
+                r"projects/([^/]+)/locations/([^/]+)/reasoningEngines/([0-9]+)", agent.external_id
+            )
+            if not match or match[2] != source.region:
+                raise ValueError("invalid Vertex resource or region")
+            # A project ID can be returned as its numeric project number.
+            if match[1] != source.project and (
+                not match[1].isascii() or not match[1].isdigit() or str(source.project).isdigit()
+            ):
+                raise ValueError("unexpected Vertex project")
+    return page
