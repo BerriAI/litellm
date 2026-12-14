@@ -153,6 +153,7 @@ else:
 
 
 class ProxyLifespanState(TypedDict):
+    inventory_transport: ReadOnly[NotRequired[httpx.AsyncBaseTransport]]
     tracing_receiver: ReadOnly["TraceReceiver | None"]
     database: ReadOnly["Database | None"]
 
@@ -577,6 +578,7 @@ class LiteLLMRoutes(enum.Enum):
     # scope reads by role, so these also appear in self_managed_routes.
     agent_management_routes = (
         "/v1/agents",
+        "/v1/agents/discovery/inventory",
         "/v1/agents/{agent_id}",
         "/v1/agents/make_public",
         "/v1/agents/{agent_id}/make_public",
