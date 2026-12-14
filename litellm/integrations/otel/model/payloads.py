@@ -605,7 +605,6 @@ class MCPToolCallSpanData:
     error: SpanError | None
     response_cost: float | None
     identity: RequestIdentity
-    caller_session_id: str | None = None
     trace: TraceControls = field(default_factory=TraceControls)
 
     @classmethod
@@ -614,7 +613,6 @@ class MCPToolCallSpanData:
         payload: StandardLoggingPayload,
         capture_content: bool = False,
         trace: TraceControls | None = None,
-        caller_session_id: str | None = None,
     ) -> MCPToolCallSpanData:
         meta: Final = _mcp_tool_call_metadata(cast(Mapping[str, object], payload))
         address, port = _upstream_address_port(as_str(meta.get("mcp_server_resource")) or None)
@@ -635,7 +633,6 @@ class MCPToolCallSpanData:
             error=_parse_error(payload),
             response_cost=as_float(payload.get("response_cost")),
             identity=RequestContext.from_standard_logging_payload(payload).identity,
-            caller_session_id=caller_session_id,
             trace=trace or TraceControls(),
         )
 

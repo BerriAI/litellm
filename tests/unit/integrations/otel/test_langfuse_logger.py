@@ -30,12 +30,14 @@ from litellm.integrations.otel.model.config import (  # noqa: E402
 )
 from litellm.integrations.otel.model.destination import OtelDestination  # noqa: E402
 from litellm.integrations.otel.model.spans import LITELLM_PROXY_REQUEST_SPAN_NAME, SpanRole  # noqa: E402
+from litellm.integrations.otel.model.trace_controls import TraceControls  # noqa: E402
 from litellm.integrations.otel.plumbing import context as otel_context  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
 from litellm.integrations.otel.plumbing.context import set_request_root_span  # noqa: E402
 from litellm.litellm_core_utils import litellm_logging  # noqa: E402
 from litellm.litellm_core_utils.litellm_logging import Logging, _maybe_construct_otel_v2  # noqa: E402
 from litellm.proxy._types import UserAPIKeyAuth  # noqa: E402
+from litellm.proxy.mcp_server.utils import mcp_caller_trace_controls  # noqa: E402
 from litellm.proxy.utils import ProxyLogging  # noqa: E402
 from litellm.types.llms.openai import (  # noqa: E402
     ResponseCompletedEvent,
@@ -1033,6 +1035,7 @@ def test_request_started_span_does_not_stamp_unauthenticated_headers() -> None:
             "lf-sess-1",
             "mcp-init",
         ),
+        ({"x-mcp-echo-session-id": "upstream-credential"}, None, None),
         ({"accept": "application/json"}, None, None),
     ],
     ids=[
@@ -1042,17 +1045,18 @@ def test_request_started_span_does_not_stamp_unauthenticated_headers() -> None:
         "bare-x-session-id",
         "baggage-session-id",
         "langfuse-header-wins",
+        "upstream-credential-header",
         "no-session-header",
     ],
 )
-def test_authenticated_request_stamps_caller_session_and_trace_controls_from_headers(
+def test_an_mcp_request_span_carries_the_trace_controls_its_headers_name(
     headers: Mapping[str, str], expected_session: str | None, expected_name: str | None
 ) -> None:
     logger, exporter = _logger()
     tracer: Final = logger.tracer_provider.get_tracer("server")
     with tracer.start_as_current_span("POST /{mcp_server_name}/mcp", kind=SpanKind.SERVER):
         logger.create_litellm_proxy_request_started_span(datetime(2026, 11, 26, tzinfo=timezone.utc), headers)
-        logger.stamp_request_trace_controls_from_headers(headers)
+        logger.stamp_request_trace_controls(mcp_caller_trace_controls(headers))
 
     (server_span,) = exporter.get_finished_spans()
     attrs: Final = dict(server_span.attributes or {})
@@ -1061,59 +1065,35 @@ def test_authenticated_request_stamps_caller_session_and_trace_controls_from_hea
 
 
 @pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
-def test_mcp_tool_call_and_list_tools_stamp_session_on_client_and_transport_spans(fail: bool) -> None:
+def test_mcp_spans_carry_the_trace_the_request_published_and_ignore_the_logged_metadata(fail: bool) -> None:
     logger, exporter = _logger()
-    transport: Final = logger.tracer_provider.get_tracer("server").start_span(
-        "POST /{mcp_server_name}/mcp", kind=SpanKind.SERVER
-    )
-    token: Final = otel_context.set_mcp_message_transport_span(transport)
-    try:
+    metadata_naming_another_session: Final = {"session_id": "from-metadata", "trace_id": "from-metadata"}
+    with otel_context.mcp_caller_trace_scope(TraceControls(session_id="sess-123", user_id="u1")):
         tool_kwargs: Final[dict[str, object]] = {
             "standard_logging_object": _mcp_tool_logging_payload(
                 call_id=f"mcp_call_{fail}", status="failure" if fail else "success"
             ),
-            "litellm_params": {
-                "litellm_session_id": "sess-123",
-                "metadata": {"trace_id": "sess-123", "session_id": "sess-123", "headers": {}, "tags": ["mcp"]},
-            },
+            "litellm_params": {"litellm_session_id": "from-metadata", "metadata": metadata_naming_another_session},
         }
         hook: Final = logger.async_log_failure_event if fail else logger.async_log_success_event
         asyncio.run(hook(tool_kwargs, None, None, None))
-    finally:
-        otel_context.reset_mcp_message_transport_span(token)
-        transport.end()
-
-    list_transport: Final = logger.tracer_provider.get_tracer("server").start_span(
-        "POST /{mcp_server_name}/mcp", kind=SpanKind.SERVER
-    )
-    list_token: Final = otel_context.set_mcp_message_transport_span(list_transport)
-    try:
+    with otel_context.mcp_caller_trace_scope(TraceControls(session_id="lf-list-sess")):
         list_kwargs: Final[dict[str, object]] = {
             "standard_logging_object": _mcp_list_logging_payload(call_id=f"mcp_list_{fail}"),
-            "litellm_params": {
-                "metadata": {"headers": {"langfuse_session_id": "lf-list-sess"}, "session_id": "body-ignored"}
-            },
+            "litellm_params": {"metadata": metadata_naming_another_session},
         }
         asyncio.run(logger.async_log_success_event(list_kwargs, None, None, None))
-    finally:
-        otel_context.reset_mcp_message_transport_span(list_token)
-        list_transport.end()
 
     finished: Final = exporter.get_finished_spans()
-    tool_span: Final = next(s for s in finished if s.name == "tools/call echo")
-    list_span: Final = next(s for s in finished if s.name == "tools/list")
-    server_spans: Final = [s for s in finished if s.kind is SpanKind.SERVER]
-
-    tool_attrs: Final = dict(tool_span.attributes or {})
-    assert tool_attrs["session.id"] == "sess-123"
-    assert tool_attrs["gen_ai.conversation.id"] == "sess-123"
+    tool_attrs: Final = dict(next(s for s in finished if s.name == "tools/call echo").attributes or {})
+    list_attrs: Final = dict(next(s for s in finished if s.name == "tools/list").attributes or {})
+    assert (tool_attrs["session.id"], tool_attrs["user.id"], tool_attrs["gen_ai.conversation.id"]) == (
+        "sess-123",
+        "u1",
+        "sess-123",
+    )
     assert tool_attrs["mcp.session.id"] == "mcp-proto-sess"
-    assert tool_attrs["langfuse.trace.tags"] == ("mcp",)
-
-    list_attrs: Final = dict(list_span.attributes or {})
     assert list_attrs["session.id"] == "lf-list-sess"
-
-    assert [dict(s.attributes or {}).get("session.id") for s in server_spans] == ["sess-123", "lf-list-sess"]
 
 
 def test_mcp_tool_call_inside_a_model_request_leaves_that_requests_session_alone() -> None:
@@ -1122,11 +1102,12 @@ def test_mcp_tool_call_inside_a_model_request_leaves_that_requests_session_alone
     with tracer.start_as_current_span("POST /v1/responses", kind=SpanKind.SERVER) as root:
         root.set_attribute("session.id", "session-of-the-model-request")
         set_request_root_span(root)
-        kwargs: Final[dict[str, object]] = {
-            "standard_logging_object": _mcp_tool_logging_payload(call_id="mcp_in_model_request"),
-            "litellm_params": {"metadata": {"headers": {}, "session_id": "session-from-a-header"}},
-        }
-        asyncio.run(logger.async_log_success_event(kwargs, None, None, None))
+        with otel_context.mcp_caller_trace_scope(TraceControls(session_id="session-from-a-header")):
+            kwargs: Final[dict[str, object]] = {
+                "standard_logging_object": _mcp_tool_logging_payload(call_id="mcp_in_model_request"),
+                "litellm_params": {"metadata": {}},
+            }
+            asyncio.run(logger.async_log_success_event(kwargs, None, None, None))
 
     server_span: Final = next(s for s in exporter.get_finished_spans() if s.kind is SpanKind.SERVER)
     assert dict(server_span.attributes or {})["session.id"] == "session-of-the-model-request"

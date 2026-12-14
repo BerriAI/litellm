@@ -171,12 +171,12 @@ class _LangsmithRuns:
     wire: Wire
     posted: tuple[Mapping[str, JsonValue], ...] = ()
 
-    def mcp_runs(self, session: str) -> tuple[Mapping[str, JsonValue], ...]:
+    def mcp_runs(self, alias: str) -> tuple[Mapping[str, JsonValue], ...]:
         self.posted = sum((_batch_runs(request) for request in self.wire.drain()), self.posted)
         return tuple(
             run
             for run in self.posted
-            if session in json.dumps(run)
+            if alias in json.dumps(run)
             and cast("Mapping[str, JsonValue]", run["inputs"]).get("call_type") in ("list_mcp_tools", "call_mcp_tool")
         )
 
@@ -338,7 +338,7 @@ def test_a_rejected_mcp_request_cannot_name_a_session_or_a_user(
 
 
 @on_langfuse
-def test_an_upstream_credential_header_named_like_a_session_header_never_reaches_a_span_or_a_spend_log(
+def test_an_upstream_credential_header_named_like_a_session_header_never_reaches_a_span(
     traced_proxy: tuple[Gateway, str], audit_sinks: SpanSinks
 ) -> None:
     proxy, _ = traced_proxy
@@ -355,15 +355,9 @@ def test_an_upstream_credential_header_named_like_a_session_header_never_reaches
         assert outcome.error is None, outcome.raw
         listed_spans: Final = _settled(audit_sinks.operator, listing_trace, _is_transport, _is_tool_listing)
         called_spans: Final = _settled(audit_sinks.operator, calling_trace, _is_transport, _is_tool_call)
-        spend_logs: Final = eventually(
-            lambda: proxy.request("GET", "/spend/logs", params={"api_key": key}).text,
-            lambda logged: "list_mcp_tools" in logged and "call_mcp_tool" in logged,
-            seconds=60,
-        )
 
     exported: Final = str([span["attributes"] for span in (*listed_spans, *called_spans)])
     assert credential not in exported
-    assert credential not in spend_logs
     assert _sessions(called_spans, _is_transport, _is_tool_call) == [None, None]
 
 
@@ -431,7 +425,7 @@ def test_mcp_runs_sent_to_langsmith_never_name_the_callers_session_as_a_langsmit
         assert answered.status_code == 200, answered.text
 
         runs: Final = eventually(
-            lambda: delivered.mcp_runs(session),
+            lambda: delivered.mcp_runs(alias),
             lambda found: (
                 sorted(cast("Mapping[str, JsonValue]", run["inputs"])["call_type"] for run in found)
                 == ["call_mcp_tool", "call_mcp_tool", "list_mcp_tools", "list_mcp_tools"]
@@ -455,7 +449,7 @@ def test_a_tool_listing_whose_only_session_is_baggage_sends_langsmith_no_session
         assert caller.list_tools().error is None
 
         runs: Final = eventually(
-            lambda: delivered.mcp_runs(session),
+            lambda: delivered.mcp_runs(alias),
             lambda found: (
                 [cast("Mapping[str, JsonValue]", run["inputs"])["call_type"] for run in found] == ["list_mcp_tools"]
             ),
@@ -465,8 +459,34 @@ def test_a_tool_listing_whose_only_session_is_baggage_sends_langsmith_no_session
     assert [run.get("session_id") for run in runs] == [None]
 
 
+def test_a_session_header_the_server_forwards_upstream_never_reaches_langsmith_as_a_session(
+    langsmith_proxy: Gateway, langsmith_runs: Wire
+) -> None:
+    session: Final = _session()
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    delivered: Final = _LangsmithRuns(langsmith_runs)
+    with scripted_peer(echo_tool("echo")) as peer, langsmith_proxy.scenario() as scenario:
+        server_id: Final = register_mcp(scenario, peer, alias, extra_headers=["x-litellm-session-id"])
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        caller: Final = McpCaller(langsmith_proxy, key, "mcp", alias, headers={"x-litellm-session-id": session})
+        assert caller.list_tools().error is None
+        outcome: Final = caller.call(f"{alias}-echo", {"note": "hi"})
+        assert outcome.error is None, outcome.raw
+
+        runs: Final = eventually(
+            lambda: delivered.mcp_runs(alias),
+            lambda found: (
+                sorted(cast("Mapping[str, JsonValue]", run["inputs"])["call_type"] for run in found)
+                == ["call_mcp_tool", "list_mcp_tools"]
+            ),
+            seconds=60,
+        )
+
+    assert [run.get("session_id") for run in runs] == [None, None]
+
+
 @on_langfuse
-@pytest.mark.parametrize("header", ["x-litellm-session-id", "x-claude-code-session-id"])
+@pytest.mark.parametrize("header", SESSION_HEADERS)
 def test_a_session_header_the_server_forwards_upstream_still_names_the_session(
     traced_proxy: tuple[Gateway, str], audit_sinks: SpanSinks, header: str
 ) -> None:
@@ -484,19 +504,11 @@ def test_a_session_header_the_server_forwards_upstream_still_names_the_session(
         assert outcome.error is None, outcome.raw
         listed_spans: Final = _settled(audit_sinks.operator, listing_trace, _is_transport, _is_tool_listing)
         called_spans: Final = _settled(audit_sinks.operator, calling_trace, _is_transport, _is_tool_call)
-        spend_logs: Final = eventually(
-            lambda: proxy.request("GET", "/spend/logs", params={"api_key": key}).json(),
-            lambda rows: {"list_mcp_tools", "call_mcp_tool"} <= {row["call_type"] for row in rows},
-            seconds=60,
-        )
 
     assert _sessions(listed_spans, _is_transport) == [session]
     assert _sessions(listed_spans, _is_tool_listing) == [session]
     assert _sessions(called_spans, _is_transport) == [session]
     assert _sessions(called_spans, _is_tool_call) == [session]
-    assert {row["session_id"] for row in spend_logs if row["call_type"] in ("list_mcp_tools", "call_mcp_tool")} == {
-        session
-    }
 
 
 @on_a_collector

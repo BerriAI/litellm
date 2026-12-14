@@ -1,14 +1,14 @@
 """The MCP ``mcp-session-id`` is captured for tool-call logging so the otel span
 can carry ``mcp.session.id``. Guards the header read against casing and absence."""
 
+from types import SimpleNamespace
 from typing import Final
-from unittest.mock import AsyncMock
 
 import pytest
 
-from litellm.proxy.mcp_server import operations
 from litellm.proxy.mcp_server import server as mcp_server
 from litellm.proxy.mcp_server.server import _mcp_session_id_from_headers
+from litellm.proxy.mcp_server.utils import in_mcp_caller_trace_scope
 
 
 def test_reads_session_id_case_insensitively():
@@ -26,97 +26,44 @@ def test_stateless_call_has_no_session_id():
     assert _mcp_session_id_from_headers({}) is None
 
 
-@pytest.mark.asyncio
-async def test_list_mcp_tools_threads_caller_session_without_inventing_from_trace_id(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: Final[list[dict[str, object]]] = []
+def test_an_mcp_message_reads_the_callers_trace_its_request_published() -> None:
+    pytest.importorskip("opentelemetry")
+    from litellm.integrations.otel.plumbing.context import mcp_caller_trace
 
-    def fake_function_setup(*_args: object, **kwargs: object) -> tuple[None, None]:
-        captured.append(dict(kwargs))
-        return None, None
-
-    monkeypatch.setattr(operations, "function_setup", fake_function_setup)
-    monkeypatch.setattr(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[]))
-
-    await operations._get_tools_from_mcp_servers(
-        user_api_key_auth=None,
-        mcp_auth_header=None,
-        mcp_servers=None,
-        raw_headers={"x-litellm-session-id": "sess-list-1", "langfuse_session_id": "lf-list-1"},
-        log_list_tools_to_spendlogs=True,
-    )
-    await operations._get_tools_from_mcp_servers(
-        user_api_key_auth=None,
-        mcp_auth_header=None,
-        mcp_servers=None,
-        raw_headers={},
-        litellm_trace_id="generated-trace-only",
-        log_list_tools_to_spendlogs=True,
-    )
-    await operations._get_tools_from_mcp_servers(
-        user_api_key_auth=None,
-        mcp_auth_header=None,
-        mcp_servers=None,
-        raw_headers={"baggage": "session.id=sess-baggage-1"},
-        log_list_tools_to_spendlogs=True,
-    )
-
-    with_session, trace_only, baggage_only = captured
-    assert with_session["litellm_session_id"] == "sess-list-1"
-    with_meta: Final = with_session["metadata"]
-    assert isinstance(with_meta, dict)
-    assert (with_meta["session_id"], with_meta["trace_id"]) == ("sess-list-1", "sess-list-1")
-    assert isinstance(with_meta["headers"], dict)
-    assert with_meta["headers"]["langfuse_session_id"] == "lf-list-1"
-
-    assert "litellm_session_id" not in trace_only
-    trace_only_meta: Final = trace_only["metadata"]
-    assert isinstance(trace_only_meta, dict)
-    assert "session_id" not in trace_only_meta
-
-    assert baggage_only["litellm_session_id"] == "sess-baggage-1"
-    assert baggage_only["litellm_trace_id"] == baggage_only["litellm_call_id"] != "sess-baggage-1"
-    baggage_meta: Final = baggage_only["metadata"]
-    assert isinstance(baggage_meta, dict)
-    assert ("session_id" in baggage_meta, "trace_id" in baggage_meta) == (False, False)
-
-
-@pytest.mark.asyncio
-async def test_keyless_mcp_tool_call_threads_sanitized_headers_and_caller_session(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: Final[dict[str, object]] = {}
-
-    async def fake_call_mcp_tool(**kwargs: object) -> object:
-        captured.update(kwargs)
-        return mcp_server.CallToolResult(content=[mcp_server.TextContent(type="text", text="ok")])
-
-    monkeypatch.setattr(operations, "_dispatch_virtual_mcp_tool", AsyncMock(return_value=None))
-    monkeypatch.setattr(operations, "call_mcp_tool", fake_call_mcp_tool)
-
-    context: Final = operations.OperationContext(
-        _caller=None,
-        raw_headers={
-            "x-litellm-session-id": "keyless-sess-1",
-            "langfuse_session_id": "lf-keyless-1",
-            "x-litellm-api-key": "-".join(("sk", "secret")),
+    scope: Final[dict[str, object]] = {"type": "http", "method": "POST", "path": "/echo/mcp", "headers": []}
+    mcp_server._otel_publish_caller_trace_on_scope(
+        scope,  # pyright: ignore[reportArgumentType]  # minimal test ASGI scope
+        {
+            "x-mcp-echo-session-id": "-".join(("upstream", "credential", "value")),
+            "x-litellm-session-id": "caller-sess-1",
+            "langfuse_trace_user_id": "caller-user-1",
         },
     )
-    await operations._execute_mcp_server_tool_call(
-        context,
-        mcp_server.CallToolRequestParams(name="echo", arguments={"text": "hi"}),
-    )
+    message: Final = SimpleNamespace(request=SimpleNamespace(scope=scope))
 
-    assert captured["litellm_session_id"] == "keyless-sess-1"
-    metadata: Final = captured["metadata"]
-    assert isinstance(metadata, dict)
-    assert metadata["session_id"] == "keyless-sess-1"
-    assert metadata["trace_id"] == captured["litellm_trace_id"] == "keyless-sess-1"
-    headers: Final = metadata["headers"]
-    assert isinstance(headers, dict)
-    assert headers["langfuse_session_id"] == "lf-keyless-1"
-    assert "x-litellm-api-key" not in headers
+    with mcp_server._otel_mcp_caller_trace_scope(message):
+        published: Final = mcp_caller_trace()
+
+    assert (published.session_id, published.user_id) == ("caller-sess-1", "caller-user-1")
+    assert mcp_caller_trace().session_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("positional", [False, True], ids=["keyword", "positional"])
+async def test_a_nested_mcp_call_runs_in_the_session_its_raw_headers_name(positional: bool) -> None:
+    pytest.importorskip("opentelemetry")
+    from litellm.integrations.otel.plumbing.context import mcp_caller_trace
+
+    @in_mcp_caller_trace_scope
+    async def nested(tool: str, raw_headers: dict[str, str] | None = None) -> str | None:
+        return mcp_caller_trace().session_id
+
+    headers: Final = {"x-claude-code-session-id": "claude-sess-1234"}
+    seen: Final = await (nested("echo", headers) if positional else nested("echo", raw_headers=headers))
+
+    assert seen == "claude-sess-1234"
+    assert await nested("echo") is None
+    assert mcp_caller_trace().session_id is None
 
 
 def test_keyless_mcp_request_span_carries_the_callers_session_without_becoming_the_request_root(
@@ -145,6 +92,9 @@ def test_keyless_mcp_request_span_carries_the_callers_session_without_becoming_t
     try:
         with provider.get_tracer("server").start_as_current_span("POST /{mcp_server_name}/mcp", kind=SpanKind.SERVER):
             mcp_server._otel_publish_transport_span_on_scope(
+                scope,  # pyright: ignore[reportArgumentType]  # minimal test ASGI scope
+            )
+            mcp_server._otel_publish_caller_trace_on_scope(
                 scope,  # pyright: ignore[reportArgumentType]  # minimal test ASGI scope
                 {
                     "x-mcp-echo-session-id": "-".join(("upstream", "credential", "value")),

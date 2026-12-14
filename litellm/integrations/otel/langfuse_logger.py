@@ -1,5 +1,4 @@
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
-from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -22,9 +21,9 @@ from litellm.integrations.otel.mappers.langfuse import (
 )
 from litellm.integrations.otel.model.metadata import internal_call_origin
 from litellm.integrations.otel.model.request_io import request_input, response_output, stream_output
-from litellm.integrations.otel.model.trace_controls import caller_trace_controls, trace_controls_from_headers
+from litellm.integrations.otel.model.trace_controls import TraceControls, caller_trace_controls
 from litellm.integrations.otel.model.utils import as_str
-from litellm.integrations.otel.plumbing.context import mcp_message_transport_span, request_root_span
+from litellm.integrations.otel.plumbing.context import request_root_span
 from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.redact_messages import (
@@ -55,17 +54,11 @@ class LangfuseOpenTelemetryV2(OpenTelemetryV2):
         # as they were.
         return data
 
-    def stamp_request_trace_controls_from_headers(self, headers: Mapping[str, str] | None) -> None:
-        if not headers:
-            return
+    def stamp_request_trace_controls(self, trace: TraceControls) -> None:
         anchored: Final = request_root_span()
         span: Final = anchored if anchored is not None else get_current_span()
-        if not span.is_recording():
-            return
-        from litellm.proxy.litellm_pre_call_utils import get_session_id_from_headers
-
-        controls: Final = trace_controls_from_headers(headers, session_id=get_session_id_from_headers(headers))
-        self._stamp_trace_attributes(span, LangfuseMapper.trace_attributes(controls))
+        if span.is_recording():
+            self._stamp_trace_attributes(span, LangfuseMapper.trace_attributes(trace))
 
     def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
         root: Final = request_root_span()
@@ -76,33 +69,6 @@ class LangfuseOpenTelemetryV2(OpenTelemetryV2):
             )
             self._stamp_trace_attributes(root, stamped)
         super().log_pre_api_call(model, messages, kwargs)
-
-    def _emit_mcp_tool_call(
-        self,
-        kwargs: Mapping[str, object],
-        start_time: datetime | float | None,
-        end_time: datetime | float | None,
-    ) -> bool:
-        if not super()._emit_mcp_tool_call(kwargs, start_time, end_time):
-            return False
-        self._stamp_mcp_transport_trace_controls(kwargs)
-        return True
-
-    def _emit_mcp_list_tools(
-        self,
-        kwargs: Mapping[str, object],
-        start_time: datetime | float | None,
-        end_time: datetime | float | None,
-    ) -> bool:
-        if not super()._emit_mcp_list_tools(kwargs, start_time, end_time):
-            return False
-        self._stamp_mcp_transport_trace_controls(kwargs)
-        return True
-
-    def _stamp_mcp_transport_trace_controls(self, kwargs: Mapping[str, object]) -> None:
-        transport: Final = mcp_message_transport_span()
-        if transport is not None and transport.is_recording():
-            self._stamp_trace_attributes(transport, LangfuseMapper.trace_attributes(caller_trace_controls(kwargs)))
 
     @staticmethod
     def _stamp_trace_attributes(span: "Span", stamped: AttributeMap) -> None:

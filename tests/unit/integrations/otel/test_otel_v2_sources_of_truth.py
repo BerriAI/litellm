@@ -1920,37 +1920,6 @@ def test_upstream_address_port(resource, expected):
 
 
 @pytest.mark.parametrize(
-    ("request_data", "expected"),
-    [
-        (
-            {"metadata": {"headers": {"langfuse_session_id": "lf-1", "langfuse_trace_name": "mcp-op"}}},
-            TraceControls(name="mcp-op", session_id="lf-1"),
-        ),
-        (
-            {"metadata": {"headers": {"Langfuse_Session_Id": "lf-mixed"}, "session_id": "body-sess"}},
-            TraceControls(session_id="lf-mixed"),
-        ),
-        (
-            {
-                "proxy_server_request": {"headers": {"langfuse_session_id": "proxy-hdr"}},
-                "metadata": {"headers": {"langfuse_session_id": "meta-hdr"}, "session_id": "body-sess"},
-            },
-            TraceControls(session_id="proxy-hdr"),
-        ),
-        (
-            {"metadata": {"headers": {}, "session_id": "chain-sess"}},
-            TraceControls(session_id="chain-sess"),
-        ),
-    ],
-    ids=["metadata-headers", "case-insensitive-beats-body", "proxy-headers-beat-metadata-headers", "body-fallback"],
-)
-def test_caller_trace_controls_reads_langfuse_headers_from_metadata_headers(
-    request_data: Mapping[str, object], expected: TraceControls
-) -> None:
-    assert caller_trace_controls({"litellm_params": request_data}) == expected
-
-
-@pytest.mark.parametrize(
     ("headers", "session_id", "expected"),
     [
         (
@@ -1976,9 +1945,7 @@ def test_mcp_span_mappers_keep_caller_session_separate_from_mcp_protocol_session
     from litellm.integrations.otel.model.payloads import MCPListToolsSpanData, MCPToolCallSpanData
 
     trace: Final = TraceControls(name="agent-turn", session_id="caller-sess-1", tags=("prod",))
-    tool_data: Final = MCPToolCallSpanData.from_standard_logging_payload(
-        _mcp_payload(), trace=trace, caller_session_id="caller-sess-1"
-    )
+    tool_data: Final = MCPToolCallSpanData.from_standard_logging_payload(_mcp_payload(), trace=trace)
     list_data: Final = MCPListToolsSpanData.from_standard_logging_payload(
         {"call_type": "list_mcp_tools", "status": "success", "litellm_call_id": "mcp_list_1", "metadata": {}},
         trace=trace,
