@@ -17,6 +17,7 @@ config:
       ttl: 600
       supported_call_types: []
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:
