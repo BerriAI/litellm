@@ -3,7 +3,7 @@
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ImagePlus, Link2, Music, Video, X } from "lucide-react";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   decodedDataUrlBytes,
@@ -17,7 +17,7 @@ import {
 interface ImageAttachmentsProps {
   images: readonly string[];
   limits: ImageLimits;
-  onChange: (images: string[]) => void;
+  onChange: (updater: (current: readonly string[]) => string[]) => void;
 }
 
 function summarizeLimits(limits: ImageLimits): string | undefined {
@@ -64,13 +64,38 @@ function imageCaption(url: string): string {
   }
 }
 
+function appendImagesWithinLimits(current: readonly string[], added: readonly string[], limits: ImageLimits): string[] {
+  const next = [...current];
+  let totalBytes = current.reduce((sum, url) => sum + decodedDataUrlBytes(url), 0);
+  for (const dataUrl of added) {
+    if (limits.maxImages !== undefined && next.length >= limits.maxImages) {
+      break;
+    }
+    const bytes = decodedDataUrlBytes(dataUrl);
+    if (limits.maxTotalImageBytes !== undefined && totalBytes + bytes > limits.maxTotalImageBytes) {
+      continue;
+    }
+    totalBytes += bytes;
+    next.push(dataUrl);
+  }
+  return next;
+}
+
 export function ImageAttachments({ images, limits, onChange }: ImageAttachmentsProps) {
   const { t } = useTranslation();
   const fileInputId = useId();
   const urlInputId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
   const [urlDraft, setUrlDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const accept = limits.imageMediaTypes?.length ? limits.imageMediaTypes.join(",") : "image/*";
   const atLimit = limits.maxImages !== undefined && images.length >= limits.maxImages;
@@ -82,12 +107,13 @@ export function ImageAttachments({ images, limits, onChange }: ImageAttachmentsP
     }
     setError(null);
     const files = Array.from(fileList);
-    const next = [...images];
+    const added: string[] = [];
+    let count = images.length;
     let totalBytes = images.reduce((sum, url) => sum + decodedDataUrlBytes(url), 0);
 
     for (const file of files) {
-      if (limits.maxImages !== undefined && next.length >= limits.maxImages) {
-        setError(t("playground.systemOne.media.tooManyImages", { max: limits.maxImages, count: next.length + 1 }));
+      if (limits.maxImages !== undefined && count >= limits.maxImages) {
+        setError(t("playground.systemOne.media.tooManyImages", { max: limits.maxImages, count: count + 1 }));
         break;
       }
       const type = file.type.toLowerCase();
@@ -124,15 +150,22 @@ export function ImageAttachments({ images, limits, onChange }: ImageAttachmentsP
       }
       try {
         const dataUrl = await readFileAsDataUrl(file);
+        if (!mountedRef.current) {
+          return;
+        }
         totalBytes += decodedDataUrlBytes(dataUrl);
-        next.push(dataUrl);
+        count += 1;
+        added.push(dataUrl);
       } catch {
+        if (!mountedRef.current) {
+          return;
+        }
         setError(t("playground.systemOne.media.fileReadError", { name: file.name }));
       }
     }
 
-    if (next.length !== images.length) {
-      onChange(next);
+    if (added.length > 0) {
+      onChange((current) => appendImagesWithinLimits(current, added, limits));
     }
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
@@ -164,7 +197,7 @@ export function ImageAttachments({ images, limits, onChange }: ImageAttachmentsP
     }
     setError(null);
     setUrlDraft("");
-    onChange([...images, trimmed]);
+    onChange((current) => appendImagesWithinLimits(current, [trimmed], limits));
   }
 
   return (
@@ -248,7 +281,7 @@ export function ImageAttachments({ images, limits, onChange }: ImageAttachmentsP
               <button
                 type="button"
                 aria-label={t("playground.systemOne.media.removeImage", { number: index + 1 })}
-                onClick={() => onChange(images.filter((_, i) => i !== index))}
+                onClick={() => onChange((current) => current.filter((_, i) => i !== index))}
                 className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-background/90 text-foreground shadow-sm hover:bg-destructive hover:text-destructive-foreground"
               >
                 <X className="h-3 w-3" />
@@ -265,14 +298,22 @@ interface ClipAttachmentsProps {
   kind: "audio" | "video";
   clips: readonly string[];
   maxClips: number;
-  onChange: (clips: string[]) => void;
+  onChange: (updater: (current: readonly string[]) => string[]) => void;
 }
 
 export function ClipAttachments({ kind, clips, maxClips, onChange }: ClipAttachmentsProps) {
   const { t } = useTranslation();
   const fileInputId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const isAudio = kind === "audio";
   const atLimit = clips.length >= maxClips;
@@ -284,14 +325,15 @@ export function ClipAttachments({ kind, clips, maxClips, onChange }: ClipAttachm
     }
     setError(null);
     const files = Array.from(fileList);
-    const next = [...clips];
+    const added: string[] = [];
+    let count = clips.length;
 
     for (const file of files) {
-      if (next.length >= maxClips) {
+      if (count >= maxClips) {
         setError(
           isAudio
-            ? t("playground.systemOne.media.tooManyAudio", { max: maxClips, count: next.length + 1 })
-            : t("playground.systemOne.media.tooManyVideos", { max: maxClips, count: next.length + 1 }),
+            ? t("playground.systemOne.media.tooManyAudio", { max: maxClips, count: count + 1 })
+            : t("playground.systemOne.media.tooManyVideos", { max: maxClips, count: count + 1 }),
         );
         break;
       }
@@ -305,14 +347,21 @@ export function ClipAttachments({ kind, clips, maxClips, onChange }: ClipAttachm
       }
       try {
         const dataUrl = await readFileAsDataUrl(file);
-        next.push(dataUrl);
+        if (!mountedRef.current) {
+          return;
+        }
+        count += 1;
+        added.push(dataUrl);
       } catch {
+        if (!mountedRef.current) {
+          return;
+        }
         setError(t("playground.systemOne.media.fileReadError", { name: file.name }));
       }
     }
 
-    if (next.length !== clips.length) {
-      onChange(next);
+    if (added.length > 0) {
+      onChange((current) => [...current, ...added].slice(0, maxClips));
     }
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
@@ -388,7 +437,7 @@ export function ClipAttachments({ kind, clips, maxClips, onChange }: ClipAttachm
                     ? t("playground.systemOne.media.removeAudio", { number: index + 1 })
                     : t("playground.systemOne.media.removeVideo", { number: index + 1 })
                 }
-                onClick={() => onChange(clips.filter((_, i) => i !== index))}
+                onClick={() => onChange((current) => current.filter((_, i) => i !== index))}
                 className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
               >
                 <X className="h-3.5 w-3.5" />

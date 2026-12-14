@@ -48,7 +48,7 @@ const isQuestionType = (value: unknown): value is QuestionType => QUESTION_TYPES
 
 interface SystemOneFormProps {
   value: string;
-  onChange: (value: string) => void;
+  onChange: (value: string | ((current: string) => string)) => void;
   validation: SystemOnePayloadValidation;
   onReset: () => void;
   modelInfo?: DecisionModelInfo;
@@ -313,6 +313,14 @@ export default function SystemOneForm({ value, onChange, validation, onReset, mo
   const showVideos = Boolean(modelInfo?.supports_video_input) || videos.length > 0;
   const write = (next: FormPayload) => onChange(JSON.stringify(next, null, 2));
   const writeQuestions = (next: Record<string, FormQuestion>) => write({ ...form, questions: next });
+  const updateMedia = (field: "images" | "audio" | "videos", updater: (current: readonly string[]) => string[]) =>
+    onChange((raw) => {
+      const latest = readForm(raw);
+      if (latest === undefined) {
+        return raw;
+      }
+      return JSON.stringify(withMediaField(latest, field, updater(latest[field] ?? [])), null, 2);
+    });
 
   return (
     <FormFrame validation={validation}>
@@ -326,17 +334,13 @@ export default function SystemOneForm({ value, onChange, validation, onReset, mo
           placeholder={t("playground.systemOne.systemOneForm.inputPlaceholder")}
           onChange={(event) => write({ ...form, state: event.target.value })}
         />
-        <ImageAttachments
-          images={images}
-          limits={imageLimits}
-          onChange={(nextImages) => write(withMediaField(form, "images", nextImages))}
-        />
+        <ImageAttachments images={images} limits={imageLimits} onChange={(updater) => updateMedia("images", updater)} />
         {showAudio && (
           <ClipAttachments
             kind="audio"
             clips={audio}
             maxClips={MAX_AUDIO_CLIPS}
-            onChange={(nextAudio) => write(withMediaField(form, "audio", nextAudio))}
+            onChange={(updater) => updateMedia("audio", updater)}
           />
         )}
         {showVideos && (
@@ -344,7 +348,7 @@ export default function SystemOneForm({ value, onChange, validation, onReset, mo
             kind="video"
             clips={videos}
             maxClips={MAX_VIDEO_CLIPS}
-            onChange={(nextVideos) => write(withMediaField(form, "videos", nextVideos))}
+            onChange={(updater) => updateMedia("videos", updater)}
           />
         )}
       </div>

@@ -91,12 +91,19 @@ function validatePayload<T>(raw: string, schema: z.ZodType<T>, t: TFunction): Pa
 const isBlankContext = (context: unknown): boolean =>
   (typeof context === "string" && context.trim() === "") || (Array.isArray(context) && context.length === 0);
 
+const hasMediaAttachments = (record: Record<string, unknown>): boolean =>
+  (["images", "audio", "videos"] as const).some((field) => Array.isArray(record[field]) && record[field].length > 0);
+
 const isMissingContext = (raw: string, path: "state" | "input"): boolean => {
   const json = parseJson(raw);
   if (!json.ok || typeof json.value !== "object" || json.value === null) {
     return false;
   }
-  return isBlankContext((json.value as Record<string, unknown>)[path]);
+  const record = json.value as Record<string, unknown>;
+  if (path === "state" && hasMediaAttachments(record)) {
+    return false;
+  }
+  return isBlankContext(record[path]);
 };
 
 const requireContext = <T>(

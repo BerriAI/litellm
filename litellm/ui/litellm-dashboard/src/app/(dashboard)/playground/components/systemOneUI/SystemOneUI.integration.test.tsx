@@ -1063,5 +1063,44 @@ describe("SystemOneUI integration", () => {
       expect(screen.queryByLabelText("Upload audio")).not.toBeInTheDocument();
       expect(screen.queryByLabelText("Upload video")).not.toBeInTheDocument();
     });
+
+    it("preserves text edits made while a file upload is still reading", async () => {
+      const user = userEvent.setup();
+      let finishRead: (() => void) | undefined;
+      const originalFileReader = globalThis.FileReader;
+      class DeferredFileReader {
+        result: string | null = null;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        readAsDataURL() {
+          finishRead = () => {
+            this.result = "data:image/png;base64,iVBORw0KGgo=";
+            this.onload?.();
+          };
+        }
+      }
+      globalThis.FileReader = DeferredFileReader as unknown as typeof FileReader;
+
+      try {
+        await renderPopulated(<SystemOneUI accessToken="session-key" />);
+        const file = new File(["png"], "slow.png", { type: "image/png" });
+        await user.upload(screen.getByLabelText("Upload image"), file);
+
+        const stateBox = screen.getByLabelText("Input");
+        fireEvent.change(stateBox, { target: { value: "Edited while uploading" } });
+
+        await act(async () => {
+          finishRead?.();
+        });
+
+        expect(await screen.findByAltText("Attached image 1")).toBeInTheDocument();
+        expect(stateBox).toHaveValue("Edited while uploading");
+        const payload = (await readCurlPayload()) as { state?: string; images?: string[] };
+        expect(payload.state).toBe("Edited while uploading");
+        expect(payload.images).toEqual(["data:image/png;base64,iVBORw0KGgo="]);
+      } finally {
+        globalThis.FileReader = originalFileReader;
+      }
+    });
   });
 });

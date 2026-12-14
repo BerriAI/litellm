@@ -80,6 +80,19 @@ function getCustomProxyBaseUrl(): string | undefined {
   return typeof window === "undefined" ? undefined : window.sessionStorage.getItem("customProxyBaseUrl") || undefined;
 }
 
+type PayloadUpdate = string | ((current: string) => string);
+
+function applyPayloadUpdate(
+  drafts: Partial<Record<PlaygroundDecisionRequest["endpoint"], string>>,
+  endpoint: PlaygroundDecisionRequest["endpoint"],
+  fallback: string,
+  next: PayloadUpdate,
+): Partial<Record<PlaygroundDecisionRequest["endpoint"], string>> {
+  const prev = drafts[endpoint] ?? fallback;
+  const resolved = typeof next === "function" ? next(prev) : next;
+  return resolved === prev ? drafts : { ...drafts, [endpoint]: resolved };
+}
+
 export default function SystemOneUI({ accessToken, disabledPersonalKeyCreation = false }: SystemOneUIProps) {
   const { t } = useTranslation();
   const [apiKeySource, setApiKeySource] = useState<ApiKeySource>(disabledPersonalKeyCreation ? "custom" : "session");
@@ -132,11 +145,14 @@ export default function SystemOneUI({ accessToken, disabledPersonalKeyCreation =
     handlePayloadChange(presetPayload(DECISION_PRESETS[0], endpoint, draftModel ?? decisionModels[0]));
   }
 
-  function handlePayloadChange(value: string) {
-    if (value !== rawPayload) {
-      clearRequestState();
-      setDrafts((current) => ({ ...current, [endpoint]: value }));
+  function handlePayloadChange(value: PayloadUpdate) {
+    if (value === rawPayload) {
+      return;
     }
+    const targetEndpoint = endpoint;
+    const fallback = emptyPayload(targetEndpoint, decisionModels[0]);
+    clearRequestState();
+    setDrafts((current) => applyPayloadUpdate(current, targetEndpoint, fallback, value));
   }
 
   function handlePresetPick(id: string) {

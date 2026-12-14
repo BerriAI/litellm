@@ -221,7 +221,7 @@ function QuestionCard({ question, index, onChange, onRemove }: QuestionCardProps
 
 interface OpenAIDecisionsFormProps {
   value: string;
-  onChange: (value: string) => void;
+  onChange: (value: string | ((current: string) => string)) => void;
   validation: PayloadValidation<OpenAIDecisionsRequest>;
   onReset: () => void;
   modelInfo?: DecisionModelInfo;
@@ -255,6 +255,22 @@ export default function OpenAIDecisionsForm({
   const imageLimits = resolveImageLimits(modelInfo?.providers);
   const write = (next: DecisionsFormPayload) => onChange(JSON.stringify(next, null, 2));
   const writeQuestions = (next: DecisionsFormQuestion[]) => write({ ...form, questions: next });
+  const updateImages = (updater: (current: readonly string[]) => string[]) =>
+    onChange((raw) => {
+      const latest = readDecisionsForm(raw);
+      if (latest === undefined) {
+        return raw;
+      }
+      const latestInput = readEditableInput(latest.input);
+      if (!latestInput.editable) {
+        return raw;
+      }
+      return JSON.stringify(
+        { ...latest, input: writeEditableInput(latestInput.text, updater(latestInput.images)) },
+        null,
+        2,
+      );
+    });
 
   return (
     <FormFrame validation={validation}>
@@ -273,11 +289,7 @@ export default function OpenAIDecisionsForm({
                 write({ ...form, input: writeEditableInput(event.target.value, editableInput.images) })
               }
             />
-            <ImageAttachments
-              images={editableInput.images}
-              limits={imageLimits}
-              onChange={(images) => write({ ...form, input: writeEditableInput(editableInput.text, images) })}
-            />
+            <ImageAttachments images={editableInput.images} limits={imageLimits} onChange={updateImages} />
           </>
         )}
       </div>
