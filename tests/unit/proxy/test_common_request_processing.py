@@ -59,6 +59,7 @@ from litellm.litellm_core_utils.total_deadline import current_total_deadline
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.openai.common_utils import CreatedButUnreadable, read_create_answer
 from litellm.llms.vertex_ai.gemini.long_decode import AsyncStreamResume
 from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErrorTypes, ProxyException
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
@@ -6330,6 +6331,41 @@ class TestHandleLLMApiExceptionCreateMayExist:
 
         proxy_exc: Final = await self._invoke(exc, route_type, monkeypatch)
 
+        assert proxy_exc.headers["x-should-retry"] == "false"
+        assert (
+            f"The provider may already have created this {created}, so {where_to_check} before you send it again"
+            in proxy_exc.message
+        )
+
+    @staticmethod
+    def _create_whose_answer_a_parser_could_not_read() -> openai.APIError:
+        def parse_a_list_as_an_object() -> str:
+            raise AttributeError("'list' object has no attribute 'get'")
+
+        try:
+            read_create_answer(parse_a_list_as_an_object)
+        except CreatedButUnreadable as unreadable:
+            try:
+                litellm.exception_type(model="sora-2", custom_llm_provider="openai", original_exception=unreadable)
+            except openai.APIError as mapped:
+                return mapped
+        raise AssertionError("an unreadable create answer must map to an openai.APIError")
+
+    @pytest.mark.parametrize(
+        ("route_type", "created", "where_to_check"),
+        (
+            ("avideo_generation", "video", "check with the provider"),
+            ("acreate_container", "container", "check your newest containers"),
+        ),
+    )
+    async def test_a_create_whose_answer_a_parser_could_not_read_is_not_called_an_invalid_request(
+        self, route_type: ProxyRouteType, created: str, where_to_check: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        exc: Final = self._create_whose_answer_a_parser_could_not_read()
+
+        proxy_exc: Final = await self._invoke(exc, route_type, monkeypatch)
+
+        assert proxy_exc.code != "400"
         assert proxy_exc.headers["x-should-retry"] == "false"
         assert (
             f"The provider may already have created this {created}, so {where_to_check} before you send it again"

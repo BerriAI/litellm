@@ -6056,7 +6056,7 @@ class ProxyBaseLLMRequestProcessing:
         # so walk __cause__, __context__, and original_exception recursively.
         has_attribute_error: Final = _has_attribute_error_in_chain(failure)
 
-        if has_attribute_error:
+        if has_attribute_error and created is None:
             raise ProxyException(
                 message=f"Invalid request format: {error_msg}",
                 type="invalid_request_error",
