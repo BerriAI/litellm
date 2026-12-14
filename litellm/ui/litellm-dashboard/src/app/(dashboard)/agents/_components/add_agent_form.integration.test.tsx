@@ -739,14 +739,15 @@ describe("AddAgentForm submit payload", () => {
     }
     const error = vi.spyOn(toast, "error");
     fireEvent.click(await screen.findByRole("button", { name: new RegExp(action) }));
-    const unregister = registerControlPlaneProxy({
+    const otherDataplane = {
       prefix: "/proxy",
       dataplane: "other",
       token: "test-token",
       canRead: true,
       canWrite: true,
       expire: vi.fn(),
-    });
+    };
+    const unregister = registerControlPlaneProxy(otherDataplane);
     try {
       await waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining("The dataplane changed")));
       expect(networking.proposeAgentChangeCall).not.toHaveBeenCalled();
@@ -767,11 +768,12 @@ describe("AddAgentForm submit payload", () => {
         .mockReset()
         .mockResolvedValue({} as never);
       const onSuccess = vi.fn();
+      const onClose = vi.fn();
       const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
       const proposalForm = (availableTeams: Team[]) => (
         <AddAgentForm
           visible={true}
-          onClose={vi.fn()}
+          onClose={onClose}
           accessToken="tok"
           onSuccess={onSuccess}
           teams={availableTeams}
@@ -779,7 +781,7 @@ describe("AddAgentForm submit payload", () => {
         />
       );
       const { rerender } = render(proposalForm(teams));
-      return { user, onSuccess, updateTeams: (next: Team[]) => rerender(proposalForm(next)) };
+      return { user, onSuccess, onClose, updateTeams: (next: Team[]) => rerender(proposalForm(next)) };
     };
 
     it("does not offer publishing to AI Hub in a proposal", async () => {
@@ -874,8 +876,8 @@ describe("AddAgentForm submit payload", () => {
       expect(networking.proposeAgentChangeCall).toHaveBeenCalledOnce();
     });
 
-    it("keeps the member from changing the team while the proposal is pending", async () => {
-      const { user } = setupProposal([platform, support]);
+    it("prevents dismissal and team changes while the proposal is pending", async () => {
+      const { user, onClose } = setupProposal([platform, support]);
       const pending = Promise.withResolvers<networking.ChangeRequest>();
       vi.mocked(networking.proposeAgentChangeCall).mockReturnValueOnce(pending.promise);
       await fillAgent();
@@ -887,6 +889,8 @@ describe("AddAgentForm submit payload", () => {
       const cancel = screen.getByRole("button", { name: "Cancel" });
       expect(back).toBeDisabled();
       expect(cancel).toBeDisabled();
+      await user.keyboard("{Escape}");
+      expect(onClose).not.toHaveBeenCalled();
       pending.reject(new Error("Team unavailable"));
       await waitFor(() => expect(back).toBeEnabled());
       expect(cancel).toBeEnabled();
@@ -894,7 +898,7 @@ describe("AddAgentForm submit payload", () => {
       expect(await screen.findByRole("combobox", { name: "Team" })).toHaveTextContent("Support");
     });
 
-    it("revises the existing agent at the reviewed version", async () => {
+    it.each([0, 7])("revises the existing agent at reviewed version %i", async (madeFrom) => {
       vi.mocked(networking.proposeAgentChangeCall)
         .mockReset()
         .mockResolvedValue({} as never);
@@ -902,12 +906,13 @@ describe("AddAgentForm submit payload", () => {
         id: "cr-1",
         resource_type: "agent",
         resource_id: "agent-1",
-        made_from: 7,
+        made_from: madeFrom,
         is_create: false,
         out_of_date: false,
         status: "rejected",
-        version: 7,
+        version: null,
         config: { agent_name: "old-name" },
+        live_config: { agent_name: "old-name", litellm_params: { model: "untouched" } },
         team_id: "team-1",
         created_by: "alice",
         decided_by: "reviewer",
@@ -932,9 +937,13 @@ describe("AddAgentForm submit payload", () => {
       await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
 
       await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
-      expect(vi.mocked(networking.proposeAgentChangeCall).mock.calls[0][1]).toEqual(
-        expect.objectContaining({ resourceId: "agent-1", expectedVersion: 7, teamId: "team-1" }),
-      );
+      const expected = {
+        resourceId: "agent-1",
+        expectedVersion: madeFrom,
+        teamId: "team-1",
+        change: { agent_name: "team-agent", agent_card_patch: { name: "Team agent", description: "d" } },
+      };
+      expect(vi.mocked(networking.proposeAgentChangeCall).mock.calls[0][1]).toEqual(expected);
     });
 
     it("keeps the only team selected when switching agent types", async () => {

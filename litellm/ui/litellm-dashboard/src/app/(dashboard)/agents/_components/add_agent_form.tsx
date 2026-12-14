@@ -47,7 +47,7 @@ import { AGENT_FORM_CONFIG } from "./agent_config";
 import { KILL_SWITCH_PANEL_KEY } from "./kill_switch_config";
 import ProposalTeamField, { proposalTeamOptions } from "./ProposalTeamField";
 import { proposalChange, proposalDraft } from "./agent_change_requests";
-import { buildInitialValues, CUSTOM_AGENT_TYPE, mapAgentCreate } from "./mapper";
+import { buildInitialValues, CUSTOM_AGENT_TYPE, mapAgentCreate, proposedCardEdits, proposedParamEdits } from "./mapper";
 import { useAgentFormSchema } from "./schema";
 import {
   AgentFormField,
@@ -208,6 +208,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({
   const [stepIndex, setStepIndex] = useState(0);
   const currentStep = flow.steps[stepIndex];
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingProposal = proposeMode && isSubmitting;
   const [agentType, setAgentType] = useState<string>("a2a");
   const [agentTypeMetadata, setAgentTypeMetadata] = useState<AgentCreateInfo[]>([]);
 
@@ -372,15 +373,24 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({
       toast.error(t("agents.addForm.configure.team.required"));
       return;
     }
-    const revisionTarget =
-      revision && !revision.is_create
-        ? { resourceId: revision.resource_id, expectedVersion: revision.version ?? undefined }
-        : {};
-    await proposeAgentChangeCall(token, {
-      change: proposalChange(agentData),
-      teamId: selectedTeamId,
-      ...revisionTarget,
-    });
+    if (revision && !revision.is_create) {
+      const values = form.getValues();
+      const isDirty = (name: string) => form.getFieldState(name).isDirty;
+      const edits = {
+        agent_name: values.agent_name,
+        agent_card_params: proposedCardEdits(values, isDirty),
+        litellm_params: proposedParamEdits(values, isDirty),
+      };
+      const proposal = {
+        resourceId: revision.resource_id,
+        expectedVersion: revision.made_from,
+        teamId: selectedTeamId,
+        change: proposalChange(edits, revision.live_config ?? {}),
+      };
+      await proposeAgentChangeCall(token, proposal);
+    } else {
+      await proposeAgentChangeCall(token, { change: proposalChange(agentData), teamId: selectedTeamId });
+    }
     setCreatedAgentName(agentData.agent_name || formName || "");
     setStepIndex(flow.steps.length - 1);
     onSuccess();
@@ -475,6 +485,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({
   };
 
   const handleClose = () => {
+    if (submittingProposal) return;
     form.reset(buildInitialValues(agentType));
     setAgentType("a2a");
     setStepIndex(0);
@@ -1190,14 +1201,14 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({
             <div className="mt-6 flex items-center justify-between border-t border-border pt-6">
               <div>
                 {currentStep > 0 && currentStep < 4 && (
-                  <Button type="button" variant="outline" onClick={handleBack} disabled={proposeMode && isSubmitting}>
+                  <Button type="button" variant="outline" onClick={handleBack} disabled={submittingProposal}>
                     {t("agents.addForm.dialog.back")}
                   </Button>
                 )}
               </div>
               <div className="flex gap-3">
                 {currentStep < 4 && (
-                  <Button variant="secondary" onClick={handleClose} disabled={isSubmitting}>
+                  <Button variant="secondary" onClick={handleClose} disabled={submittingProposal}>
                     {t("agents.addForm.dialog.cancel")}
                   </Button>
                 )}
