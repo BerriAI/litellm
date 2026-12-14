@@ -154,6 +154,7 @@ from litellm.router_rust.invoke.streaming import (
     continuation_flag,
     continuation_routing,
     first_output_deadline,
+    first_output_deadline_sync,
     first_output_expiry,
     is_cached_stream_response,
     open_attempt_stream,
@@ -6137,6 +6138,7 @@ class _Driver:
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
+            first_output: Final = first_output_deadline_sync(self._op, self._request, call.kwargs)
             answered: Final = self._core._host.invoke(call.host_op)(**bounded)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
@@ -6151,7 +6153,7 @@ class _Driver:
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
             self._reading_first_chunk = True
-            response: Final = open_attempt_stream_sync(stream, answered)
+            response: Final = open_attempt_stream_sync(stream, answered, first_output)
             self._track_pod_stream(response, stream)
             self._reading_first_chunk = False
             logs_failure = False  # rebind-ok: see attempt

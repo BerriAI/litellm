@@ -1,5 +1,6 @@
 import asyncio
 import threading
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import replace
 from datetime import datetime
@@ -16,7 +17,7 @@ from openai.types.audio import TranscriptionStreamEvent
 
 import litellm
 from litellm.caching.redis_cache import RedisCache
-from litellm.exceptions import MidStreamFallbackError
+from litellm.exceptions import MidStreamFallbackError, is_stream_ttft_expiry
 from litellm.files.streaming import FileContentStreamingResponse
 from litellm.files.types import FileContentStreamingResult
 from litellm.google_genai.streaming_iterator import (
@@ -24,6 +25,7 @@ from litellm.google_genai.streaming_iterator import (
     GoogleGenAIGenerateContentStreamingIterator,
 )
 from litellm.images.streaming import AsyncImageStream, ImageStream
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.interactions.streaming_iterator import (
     InteractionsAPIStreamingIterator,
     SyncInteractionsAPIStreamingIterator,
@@ -41,12 +43,14 @@ from litellm.llms.custom_httpx.stream_close import (
 from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
 from litellm.llms.gemini.interactions.transformation import GoogleAIStudioInteractionsConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.main import _AsyncTextCompletionStream
 from litellm.redis.stores.router_pod_sessions import PodAttemptLease, PodReservation, RouterPodSessionStore
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator, SyncResponsesAPIStreamingIterator
 from litellm.router_config import build_router_config
 from litellm.router_python_host import python_host
 from litellm.router_rust.core import RustCore
 from litellm.router_rust.invoke.streaming import (
+    FirstOutputDeadline,
     StreamAttempt,
     _chat_cache_read_tokens,
     _chat_total_tokens,
@@ -58,6 +62,7 @@ from litellm.router_rust.invoke.streaming import (
     _usage_total_tokens,
     close_unclaimed_attempt_stream,
     close_unclaimed_attempt_stream_sync,
+    first_output_deadline,
     open_attempt_stream,
     open_attempt_stream_sync,
     wrap_anthropic_stream,
@@ -65,7 +70,8 @@ from litellm.router_rust.invoke.streaming import (
 )
 from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 from litellm.types.llms.openai import HttpxBinaryResponseContent
-from litellm.types.utils import Delta, GenericStreamingChunk, ModelResponseStream, StreamingChoices
+from litellm.types.utils import Delta, GenericStreamingChunk, ModelResponseStream, StreamingChoices, Usage
+from litellm.utils import custom_llm_setup
 
 
 class _ManualClock:
@@ -184,7 +190,7 @@ def test_generic_sync_iterator_owns_its_pod_lease(stream_attempt: StreamAttempt)
     held: Final = store.reserve("pool", "held", pods, 0, "held")
     assert isinstance(held, PodReservation)
     lease: Final = PodAttemptLease(store, held)
-    stream: Final = open_attempt_stream_sync(replace(stream_attempt, pod_lease=lease), iter(("frame",)))
+    stream: Final = open_attempt_stream_sync(replace(stream_attempt, pod_lease=lease), iter(("frame",)), None)
     assert lease.transferred
     assert isinstance(stream, Iterator)
     assert tuple(stream) == ("frame",)
@@ -312,7 +318,7 @@ async def test_async_close_on_generic_sync_stream_releases_its_pod_lease(stream_
     held: Final = store.reserve("pool", "held", pods, 0, "held")
     assert isinstance(held, PodReservation)
     lease: Final = PodAttemptLease(store, held)
-    stream: Final = open_attempt_stream_sync(replace(stream_attempt, pod_lease=lease), Source())
+    stream: Final = open_attempt_stream_sync(replace(stream_attempt, pod_lease=lease), Source(), None)
     assert lease.transferred
     await cast(SupportsAclose, stream).aclose()
     assert closed.is_set()
@@ -626,7 +632,7 @@ async def test_routed_stream_lease_lifecycle(
         opened: Final = (
             await open_attempt_stream(attempt, source, None)
             if asynchronous
-            else open_attempt_stream_sync(attempt, source)
+            else open_attempt_stream_sync(attempt, source, None)
         )
         assert lease.transferred
         assert events == []
@@ -1123,3 +1129,400 @@ def test_leased_async_stream_second_sync_close_without_running_loop_is_idempoten
     assert events == ["source_aclose", "lease_released"]
 
 
+
+
+def _chat_chunk(**delta: str) -> ModelResponseStream:
+    return ModelResponseStream(model="claude", choices=[StreamingChoices(index=0, delta=Delta(**delta))])
+
+
+class _HeldChunks:
+    def __init__(
+        self, before: tuple[ModelResponseStream, ...], release: threading.Event, then_fails: bool = False
+    ) -> None:
+        self.waiting: Final = threading.Event()
+        self.closed: Final = threading.Event()
+        self._release: Final = release
+        self._items: Final = self._chunks(before, then_fails)
+
+    def _chunks(self, before: tuple[ModelResponseStream, ...], then_fails: bool) -> Iterator[ModelResponseStream]:
+        yield from before
+        self.waiting.set()
+        _ = self._release.wait(timeout=5)
+        if then_fails:
+            raise RuntimeError("upstream broke")
+        yield _chat_chunk(content="late")
+
+    def __iter__(self) -> "_HeldChunks":
+        return self
+
+    def __next__(self) -> ModelResponseStream:
+        return next(self._items)
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+def _chat_attempt(stream_attempt: StreamAttempt, caller: bool = False) -> StreamAttempt:
+    request: Final = MappingProxyType(
+        {"stream": True, "model": "claude", **({"client_side_stream_ttft_timeout": True} if caller else {})}
+    )
+    return replace(stream_attempt, op="completion", kwargs=request, request=request)
+
+
+def _cached_chat_stream(
+    source: Iterator[ModelResponseStream] | str | None, fetch: object = None, provider: str = "cached_response"
+) -> CustomStreamWrapper:
+    return CustomStreamWrapper(
+        completion_stream=source,
+        model="claude",
+        custom_llm_provider=provider,
+        make_call=fetch,
+        logging_obj=Logging(
+            model="claude",
+            messages=[],
+            stream=True,
+            call_type="completion",
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id="first-output",
+            function_id="first-output",
+            supports_correlation_logging=False,
+        ),
+    )
+
+
+def _deadline_in(seconds: float) -> FirstOutputDeadline:
+    return FirstOutputDeadline(seconds=seconds, at=time.monotonic() + seconds)
+
+
+@pytest.mark.parametrize(
+    "phase, caller",
+    (
+        ("reading", False),
+        ("reading", True),
+        ("reading_then_fails", False),
+        ("held", False),
+        ("fetching", False),
+        ("already_expired", False),
+    ),
+    ids=("reading", "reading-caller-deadline", "reading-then-fails", "held-before-reading", "fetching", "already-expired"),
+)
+def test_a_sync_chat_stream_missing_its_first_output_deadline_raises_a_marked_timeout_and_closes_when_its_read_returns(
+    stream_attempt: StreamAttempt, phase: str, caller: bool
+) -> None:
+    release: Final = threading.Event()
+    held: Final = _HeldChunks(
+        (_chat_chunk(role="assistant"),) if phase == "held" else (), release, then_fails=phase == "reading_then_fails"
+    )
+    fetched: Final = threading.Event()
+
+    def fetch(*, client: object) -> _HeldChunks:
+        fetched.set()
+        _ = release.wait(timeout=5)
+        return held
+
+    stream: Final = _cached_chat_stream(None, fetch) if phase == "fetching" else _cached_chat_stream(held)
+    deadline: Final = _deadline_in(-1 if phase == "already_expired" else 0.5)
+
+    with pytest.raises(litellm.Timeout, match="stream_ttft_timeout") as raised:
+        open_attempt_stream_sync(_chat_attempt(stream_attempt, caller), stream, deadline)
+
+    assert is_stream_ttft_expiry(raised.value)
+    assert getattr(raised.value, "stream_ttft_client_side", None) is caller
+    if phase == "already_expired":
+        assert held.closed.is_set()
+        assert not fetched.is_set()
+        return
+    if phase != "held":
+        assert not held.closed.is_set()
+    release.set()
+    assert held.closed.wait(timeout=5)
+
+
+def _upstream_broke() -> Iterator[ModelResponseStream]:
+    raise RuntimeError("upstream broke")
+    yield _chat_chunk(content="never")
+
+
+def _streamed(stream_attempt: StreamAttempt, source: CustomStreamWrapper, deadline: FirstOutputDeadline | None) -> object:
+    try:
+        stream: Final = open_attempt_stream_sync(_chat_attempt(stream_attempt), source, deadline)
+        assert isinstance(stream, Iterator)
+        return tuple(
+            (chunk.choices[0].delta.role, chunk.choices[0].delta.content, chunk.choices[0].finish_reason)
+            for chunk in cast(Iterator[ModelResponseStream], stream)
+        )
+    except litellm.APIConnectionError as error:
+        return (type(error), str(error).splitlines()[0])
+
+
+@pytest.mark.parametrize(
+    "make_source",
+    (
+        lambda: _cached_chat_stream(
+            iter((_chat_chunk(role="assistant"), _chat_chunk(content="hi"), _chat_chunk(content=" there")))
+        ),
+        lambda: _cached_chat_stream(iter((_chat_chunk(role="assistant"),))),
+        lambda: _cached_chat_stream(iter(())),
+        lambda: _cached_chat_stream("hello there", provider="petals"),
+        lambda: _cached_chat_stream(_upstream_broke()),
+    ),
+    ids=("output-after-held-chunks", "ends-before-output", "empty", "whole-text-source", "fails-before-output"),
+)
+def test_a_sync_chat_stream_under_a_first_output_deadline_streams_what_it_streams_without_one(
+    stream_attempt: StreamAttempt, make_source: Callable[[], CustomStreamWrapper]
+) -> None:
+    unbounded: Final = _streamed(stream_attempt, make_source(), None)
+    assert unbounded
+    assert _streamed(stream_attempt, make_source(), _deadline_in(60)) == unbounded
+
+
+def test_a_sync_chat_stream_without_a_first_output_deadline_opens_on_its_first_chunk(
+    stream_attempt: StreamAttempt,
+) -> None:
+    release: Final = threading.Event()
+    held: Final = _HeldChunks((_chat_chunk(role="assistant"),), release)
+    stream: Final = open_attempt_stream_sync(_chat_attempt(stream_attempt), _cached_chat_stream(held), None)
+    assert isinstance(stream, Iterator)
+    assert not held.waiting.is_set()
+    release.set()
+    contents: Final = tuple(chunk.choices[0].delta.content for chunk in stream)
+    assert contents[:2] == (None, "late")
+
+
+class _ChunksHeldUntilReleased:
+    def __init__(self, release: threading.Event, closed: threading.Event) -> None:
+        self._release: Final = release
+        self._closed: Final = closed
+        self._items: Final = self._chunks()
+
+    def _chunks(self) -> Iterator[GenericStreamingChunk]:
+        _ = self._release.wait(timeout=2)
+        yield GenericStreamingChunk(text="primary", is_finished=True, finish_reason="stop", index=0)
+
+    def __iter__(self) -> "_ChunksHeldUntilReleased":
+        return self
+
+    def __next__(self) -> GenericStreamingChunk:
+        return next(self._items)
+
+    def close(self) -> None:
+        self._closed.set()
+
+
+class _ProviderHeldUntilReleased(litellm.CustomLLM):
+    def __init__(self, release: threading.Event, closed: threading.Event) -> None:
+        super().__init__()
+        self._release: Final = release
+        self._closed: Final = closed
+
+    def streaming(self, *args: object, **kwargs: object) -> Iterator[GenericStreamingChunk]:
+        return _ChunksHeldUntilReleased(self._release, self._closed)
+
+
+class _ProviderAnswering(litellm.CustomLLM):
+    def streaming(self, *args: object, **kwargs: object) -> Iterator[GenericStreamingChunk]:
+        yield GenericStreamingChunk(text="fallback", is_finished=True, finish_reason="stop", index=0)
+
+
+class _FailureLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[tuple[object, object], ...] = ()
+
+    def log_failure_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        details: Final = cast(dict[str, object], kwargs)  # cast-ok: litellm's model_call_details
+        payload: Final = cast(dict[str, object], details.get("standard_logging_object") or {})  # cast-ok: see above
+        self.failures = (*self.failures, (payload.get("model_id"), details.get("exception")))
+
+
+@pytest.mark.parametrize("shared_logging", (False, True), ids=("own-logging", "shared-logging"))
+def test_a_sync_router_stream_past_its_first_output_deadline_is_logged_and_counted_once_and_served_by_the_fallback(
+    monkeypatch: pytest.MonkeyPatch, shared_logging: bool
+) -> None:
+    release: Final = threading.Event()
+    closed: Final = threading.Event()
+    failure_log: Final = _FailureLog()
+    monkeypatch.setattr(
+        litellm,
+        "custom_provider_map",
+        [
+            {"provider": "ttft-held", "custom_handler": _ProviderHeldUntilReleased(release, closed)},
+            {"provider": "ttft-answer", "custom_handler": _ProviderAnswering()},
+        ],
+    )
+    monkeypatch.setattr(litellm, "provider_list", list(litellm.provider_list))
+    monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
+    monkeypatch.setattr(litellm, "failure_callback", [failure_log])
+    custom_llm_setup()
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {"model": "ttft-held/model", "stream_ttft_timeout": 0.05},
+                "model_info": {"id": "ttft-primary"},
+            },
+            {"model_name": "fallback", "litellm_params": {"model": "ttft-answer/model"}, "model_info": {"id": "ttft-fallback"}},
+        ],
+        fallbacks=[{"primary": ["fallback"]}],
+        num_retries=0,
+        allowed_fails=100,
+    )
+    shared: Final = (
+        {
+            "litellm_logging_obj": Logging(
+                model="primary",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+                call_type="completion",
+                start_time=datetime(2026, 1, 1),
+                litellm_call_id="shared-first-output",
+                function_id="shared-first-output",
+                supports_correlation_logging=False,
+            )
+        }
+        if shared_logging
+        else {}
+    )
+
+    stream: Final = router.completion(
+        model="primary", messages=[{"role": "user", "content": "hi"}], stream=True, **shared
+    )
+    text: Final = "".join(chunk.choices[0].delta.content or "" for chunk in stream)
+
+    assert text == "fallback"
+    assert tuple((model_id, type(error)) for model_id, error in failure_log.failures) == (
+        ("ttft-primary", litellm.Timeout),
+    )
+    assert is_stream_ttft_expiry(cast(BaseException, failure_log.failures[0][1]))  # cast-ok: checked above
+    assert router.health().failures_this_minute("ttft-primary") == 1
+    release.set()
+    assert closed.wait(timeout=5)
+    assert len(failure_log.failures) == 1
+
+
+class _AsyncFailureLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[tuple[object, object], ...] = ()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_failure_event(
+        self, kwargs: object, response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        details: Final = cast(dict[str, object], kwargs)  # cast-ok: litellm's model_call_details
+        payload: Final = cast(dict[str, object], details.get("standard_logging_object") or {})  # cast-ok: see above
+        self.failures = (*self.failures, (type(details.get("exception")), payload.get("prompt_tokens")))
+        self.logged.set()
+
+
+def _text_logging(failure_log: CustomLogger | None = None) -> Logging:
+    return Logging(
+        model="claude",
+        messages=[],
+        stream=True,
+        call_type="atext_completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="text-first-output",
+        function_id="text-first-output",
+        supports_correlation_logging=False,
+        dynamic_async_failure_callbacks=None if failure_log is None else [failure_log],
+    )
+
+
+def _text_attempt(
+    stream_attempt: StreamAttempt, logging_obj: Logging, seconds: float
+) -> tuple[StreamAttempt, FirstOutputDeadline | None]:
+    request: Final = MappingProxyType(
+        {"stream": True, "model": "claude", "stream_ttft_timeout": seconds, "litellm_logging_obj": logging_obj}
+    )
+    return (
+        replace(stream_attempt, op="atext_completion", kwargs=request, request=request),
+        first_output_deadline("atext_completion", request, request),
+    )
+
+
+def _text_stream(chunks: AsyncIterator[ModelResponseStream], logging_obj: Logging) -> TextCompletionStreamWrapper:
+    chat: Final = CustomStreamWrapper(
+        completion_stream=chunks, model="claude", custom_llm_provider="cached_response", logging_obj=logging_obj
+    )
+    return TextCompletionStreamWrapper(
+        completion_stream=_AsyncTextCompletionStream(chat, "claude", "anthropic", {}),
+        model="claude",
+        custom_llm_provider="anthropic",
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_async_text_stream_missing_its_first_output_deadline_raises_a_marked_timeout_closes_and_logs_once(
+    stream_attempt: StreamAttempt,
+) -> None:
+    closed: Final = asyncio.Event()
+
+    async def held_before_output() -> AsyncIterator[ModelResponseStream]:
+        try:
+            yield ModelResponseStream(
+                model="claude",
+                choices=[StreamingChoices(index=0, delta=Delta(role="assistant"))],
+                usage=Usage(prompt_tokens=7, completion_tokens=0, total_tokens=7),
+            )
+            await anyio.sleep_forever()
+        finally:
+            closed.set()
+
+    failure_log: Final = _AsyncFailureLog()
+    logging_obj: Final = _text_logging(failure_log)
+    attempt, deadline = _text_attempt(stream_attempt, logging_obj, 0.05)
+
+    with pytest.raises(litellm.Timeout, match="stream_ttft_timeout") as raised:
+        await open_attempt_stream(attempt, _text_stream(held_before_output(), logging_obj), deadline)
+
+    assert is_stream_ttft_expiry(raised.value)
+    assert closed.is_set()
+    with anyio.fail_after(5):
+        await failure_log.logged.wait()
+    assert failure_log.failures == ((litellm.Timeout, 7),)
+
+
+@pytest.mark.asyncio
+async def test_an_async_text_stream_under_a_first_output_deadline_opens_once_its_output_arrives_and_streams_it_all(
+    stream_attempt: StreamAttempt,
+) -> None:
+    output_read: Final = asyncio.Event()
+
+    async def output_after_a_held_chunk() -> AsyncIterator[ModelResponseStream]:
+        yield _chat_chunk(role="assistant")
+        output_read.set()
+        yield _chat_chunk(content="hi")
+        yield _chat_chunk(content=" there")
+
+    async def texts(stream: object) -> tuple[tuple[object, object], ...]:
+        assert isinstance(stream, TextCompletionStreamWrapper)
+        return tuple([(chunk.choices[0].text, chunk.choices[0].finish_reason) async for chunk in stream])
+
+    unbounded: Final = await texts(
+        await open_attempt_stream(
+            replace(stream_attempt, op="atext_completion"), _text_stream(output_after_a_held_chunk(), _text_logging()), None
+        )
+    )
+    output_read.clear()
+    logging_obj: Final = _text_logging()
+    attempt, deadline = _text_attempt(stream_attempt, logging_obj, 60)
+    opened: Final = await open_attempt_stream(attempt, _text_stream(output_after_a_held_chunk(), logging_obj), deadline)
+
+    assert output_read.is_set()
+    assert await texts(opened) == unbounded
+
+
+@pytest.mark.asyncio
+async def test_an_async_text_stream_failing_before_its_first_output_under_a_deadline_fails_its_attempt(
+    stream_attempt: StreamAttempt,
+) -> None:
+    async def fails_before_output() -> AsyncIterator[ModelResponseStream]:
+        yield _chat_chunk(role="assistant")
+        raise RuntimeError("upstream broke")
+
+    logging_obj: Final = _text_logging()
+    attempt, deadline = _text_attempt(stream_attempt, logging_obj, 60)
+
+    with pytest.raises(litellm.APIConnectionError, match="upstream broke"):
+        await open_attempt_stream(attempt, _text_stream(fails_before_output(), logging_obj), deadline)

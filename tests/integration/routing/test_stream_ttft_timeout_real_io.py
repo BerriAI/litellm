@@ -1,4 +1,5 @@
 import json
+import threading
 from collections.abc import Mapping
 from typing import Final
 
@@ -30,6 +31,27 @@ class _AttemptLog(CustomLogger):
         )
 
     async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
+        self.failures = (*self.failures, (payload.get("model_id"), type(kwargs.get("exception")).__name__))
+
+
+class _SyncAttemptLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.successes: tuple[object, ...] = ()
+        self.failures: tuple[tuple[object, str], ...] = ()
+        self.served: Final = threading.Event()
+
+    def log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
+        self.successes = (*self.successes, payload.get("model_id"))
+        self.served.set()
+
+    def log_failure_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
     ) -> None:
         payload: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
@@ -137,3 +159,71 @@ def test_a_sync_chat_stream_held_by_pings_past_its_first_output_deadline_is_serv
         assert (text, models) == ("fallback", ("ttft-primary", "ttft-fallback")), (
             f"the primary's first output comes 3s after its 1s stream_ttft_timeout, got {text!r} from {models}"
         )
+
+
+@pytest.mark.asyncio
+async def test_a_text_completion_stream_held_by_pings_past_its_first_output_deadline_is_served_by_the_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await GLOBAL_LOGGING_WORKER.flush()
+    attempt_log: Final = _AttemptLog()
+    monkeypatch.setattr(litellm, "_async_success_callback", [attempt_log])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [attempt_log])
+    with recording_service() as server:
+        server.expected_requests = 2
+        server.enqueue(
+            ResponseSpec(body=None, events=_held_by_pings("primary", 500, 11), chunked=True, chunk_delay=0.25)
+        )
+        server.enqueue(ResponseSpec(body=None, events=_messages_answer("fallback", 50), chunked=True))
+        router: Final = Router(
+            model_list=[
+                _deployment("primary", server.base_url, {"stream_ttft_timeout": 1}),
+                _deployment("fallback", server.base_url, {}),
+            ],
+            fallbacks=[{"primary": ["fallback"]}],
+            num_retries=0,
+        )
+        stream: Final = await router.atext_completion(
+            model="primary",
+            prompt="hi",
+            max_tokens=10,
+            stream=True,
+            litellm_logging_obj=request_logging("primary"),
+        )
+        text: Final = "".join([chunk.choices[0].text or "" async for chunk in stream])
+        await GLOBAL_LOGGING_WORKER.flush()
+        models: Final = tuple((as_str_mapping(request.body) or {}).get("model") for request in server.requests)
+    assert (text, models) == ("fallback", ("ttft-primary", "ttft-fallback")), (
+        f"the primary's first output comes 3s after its 1s stream_ttft_timeout, got {text!r} from {models}"
+    )
+    assert attempt_log.failures == (("ttft-primary", "Timeout"),)
+
+
+def test_a_sync_chat_stream_cut_at_its_first_output_deadline_logs_one_primary_timeout_and_the_fallback_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempt_log: Final = _SyncAttemptLog()
+    monkeypatch.setattr(litellm, "success_callback", [attempt_log])
+    monkeypatch.setattr(litellm, "failure_callback", [attempt_log])
+    with recording_service() as server:
+        server.expected_requests = 2
+        server.enqueue(
+            ResponseSpec(body=None, events=_held_by_pings("primary", 500, 11), chunked=True, chunk_delay=0.25)
+        )
+        server.enqueue(ResponseSpec(body=None, events=_messages_answer("fallback", 50), chunked=True))
+        router: Final = Router(
+            model_list=[
+                _deployment("primary", server.base_url, {"stream_ttft_timeout": 1}),
+                _deployment("fallback", server.base_url, {}),
+            ],
+            fallbacks=[{"primary": ["fallback"]}],
+            num_retries=0,
+        )
+        stream: Final = router.completion(
+            model="primary", messages=[{"role": "user", "content": "hi"}], max_tokens=10, stream=True
+        )
+        text: Final = "".join(_chunk_text(chunk) for chunk in stream)
+        assert attempt_log.served.wait(timeout=10)
+    assert text == "fallback"
+    assert attempt_log.successes == ("ttft-fallback",)
+    assert attempt_log.failures == (("ttft-primary", "Timeout"),)
