@@ -92,8 +92,8 @@ _BY_ID_OPERATIONS: Final = (
     ("provider", "model", "provider_kwargs"),
     (
         ("azure_ai", "claude-sonnet-4-6", {"api_base": "https://example-resource.services.ai.azure.com"}),
-        ("bedrock", "us.openai.gpt-5.4", {"aws_region_name": "us-east-1"}),
-        ("bedrock_mantle", "openai.gpt-5.4", {"aws_region_name": "us-east-1"}),
+        ("bedrock", "anthropic.claude-sonnet-4-6", {"aws_region_name": "us-east-1"}),
+        ("bedrock_mantle", "anthropic.claude-sonnet-5-5", {"aws_region_name": "us-east-1"}),
     ),
 )
 def test_response_operation_by_id_fails_before_http_when_deployment_cannot_serve_it(
@@ -113,6 +113,28 @@ def test_response_operation_by_id_fails_before_http_when_deployment_cannot_serve
     assert exc_info.value.status_code == 500
     assert f"not supported for {provider}" in str(exc_info.value)
     assert calls == (), f"{provider} {model} cannot serve a stored response, so nothing may be sent upstream"
+
+
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    (("bedrock", "us.openai.gpt-5.4"), ("bedrock", None), ("bedrock_mantle", "openai.gpt-5.4")),
+)
+def test_list_input_items_fails_before_http_on_bedrock_which_has_no_such_route(
+    provider: str, model: str | None
+) -> None:
+    with respx.mock() as mock_router:
+        with pytest.raises(litellm.APIConnectionError) as exc_info:
+            litellm.list_input_items(
+                response_id="resp_stored",
+                custom_llm_provider=provider,
+                model=model,
+                api_key="test-key",
+                aws_region_name="us-east-1",
+            )
+        calls: Final = tuple(mock_router.calls)
+
+    assert f"list_input_items is not supported for {provider}" in str(exc_info.value)
+    assert calls == ()
 
 
 @pytest.mark.parametrize(

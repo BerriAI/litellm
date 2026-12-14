@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from typing import Final, Literal, Protocol
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.asyncify import asyncify
@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
+from litellm.llms.custom_httpx.stream_close import cut_at_first_output_deadline
 from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -33,6 +34,9 @@ from .background_response_creator import (
 )
 from .llm_provider_handlers.anthropic_passthrough_logging_handler import (
     AnthropicPassthroughLoggingHandler,
+)
+from .llm_provider_handlers.fal_ai_passthrough_logging_handler import (
+    FalAIPassthroughLoggingHandler,
 )
 from .llm_provider_handlers.gemini_passthrough_logging_handler import (
     GeminiPassthroughLoggingHandler,
@@ -94,6 +98,13 @@ def _interactions_provider(
     )
 
 
+def _fal_ai_response_body(raw_bytes: Sequence[bytes]) -> Mapping[str, object] | None:
+    try:
+        return _REQUEST_FIELDS.validate_json(b"".join(raw_bytes))
+    except ValidationError:
+        return None
+
+
 class PassThroughStreamingHandler:
     @staticmethod
     def _stamp_first_chunk_if_needed(litellm_logging_obj: LiteLLMLoggingObj) -> None:
@@ -146,6 +157,42 @@ class PassThroughStreamingHandler:
             raw_bytes=raw_bytes,
             exception=anthropic_error_frame_exception(error_type, message, status_code, str(litellm_logging_obj.model)),
         )
+
+    @staticmethod
+    async def _log_stream_end(
+        litellm_logging_obj: LiteLLMLoggingObj,
+        endpoint_type: EndpointType,
+        request_body: Mapping[str, object],
+        raw_bytes: tuple[bytes, ...],
+        stream_ended: bool,
+        stream_context: PassThroughStreamContext,
+        success_logging: Callable[[], Coroutine[None, None, None]],
+    ) -> None:
+        superseded_error_event: Final = (
+            None if stream_ended else PassThroughStreamingHandler._error_frame_closed_at(endpoint_type, raw_bytes)
+        )
+        try:
+            if cut_at_first_output_deadline():
+                PassThroughStreamingHandler._record_partial_usage_for_failure(
+                    litellm_logging_obj=litellm_logging_obj,
+                    endpoint_type=endpoint_type,
+                    request_body=dict(request_body),
+                    raw_bytes=raw_bytes,
+                    stream_context=stream_context,
+                )
+                return
+            await PassThroughStreamingHandler._schedule_stream_end_logging(
+                litellm_logging_obj=litellm_logging_obj,
+                endpoint_type=endpoint_type,
+                request_body=request_body,
+                raw_bytes=raw_bytes,
+                error_event=superseded_error_event,
+                success_logging=success_logging,
+            )
+        except Exception as e:
+            verbose_proxy_logger.error("Error scheduling chunk_processor logging: %s", e)
+            return
+        bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
 
     @staticmethod
     def _record_partial_usage_for_failure(
@@ -330,24 +377,19 @@ class PassThroughStreamingHandler:
             # a success would double-log the same request.
             if not logging_scheduled and raw_bytes and response.status_code < 400:
                 logging_scheduled = True
-                superseded_error_event: Final = (
-                    None
-                    if stream_ended
-                    else PassThroughStreamingHandler._error_frame_closed_at(endpoint_type, raw_bytes)
+                await PassThroughStreamingHandler._log_stream_end(
+                    litellm_logging_obj=litellm_logging_obj,
+                    endpoint_type=endpoint_type,
+                    request_body=resolved_request_body,
+                    raw_bytes=tuple(raw_bytes),
+                    stream_ended=stream_ended,
+                    stream_context=PassThroughStreamContext(
+                        passthrough_success_handler_obj=passthrough_success_handler_obj,
+                        url_route=url_route,
+                        start_time=start_time,
+                    ),
+                    success_logging=_build_logging_coroutine,
                 )
-                try:
-                    await PassThroughStreamingHandler._schedule_stream_end_logging(
-                        litellm_logging_obj=litellm_logging_obj,
-                        endpoint_type=endpoint_type,
-                        request_body=resolved_request_body,
-                        raw_bytes=tuple(raw_bytes),
-                        error_event=superseded_error_event,
-                        success_logging=_build_logging_coroutine,
-                    )
-                except Exception as e:
-                    verbose_proxy_logger.error("Error scheduling chunk_processor logging: %s", e)
-                else:
-                    bind_budget_reservation_to_callbacks(litellm_logging_obj.litellm_params)
             PassThroughStreamingHandler._schedule_background_create_registration(
                 passthrough_success_handler_obj=passthrough_success_handler_obj,
                 endpoint_type=endpoint_type,
@@ -371,6 +413,20 @@ class PassThroughStreamingHandler:
         start_time: datetime,
     ) -> None:
         if response.status_code >= 400 or not raw_bytes:
+            return
+        custom_llm_provider: Final = _custom_llm_provider_of(litellm_logging_obj)
+        if FalAIPassthroughLoggingHandler.is_fal_ai_route(url_route, custom_llm_provider):
+            if response.request.method != "POST":
+                return
+            GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
+                async_coroutine=passthrough_success_handler_obj.register_fal_ai_job(
+                    create_request=response.request,
+                    response_body=_fal_ai_response_body(raw_bytes),
+                    logging_obj=litellm_logging_obj,
+                    start_time=start_time,
+                    custom_llm_provider=custom_llm_provider,
+                )
+            )
             return
         if not (
             OpenAIPassthroughLoggingHandler.creates_in_background(url_route, request_body)
@@ -731,6 +787,16 @@ class PassThroughStreamingHandler:
             kwargs = (  # rebind-ok: branch bind in shared if/elif dispatch
                 interactions_logging_result[1]
             )
+        elif FalAIPassthroughLoggingHandler.is_fal_ai_route(url_route, _custom_llm_provider_of(litellm_logging_obj)):
+            fal_ai_handler_result: Final = FalAIPassthroughLoggingHandler().fal_ai_passthrough_handler(
+                response_body=_fal_ai_response_body(raw_bytes) or {},
+                request_body=request_body,
+                logging_obj=litellm_logging_obj,
+                url_route=url_route,
+                kwargs=kwargs,
+            )
+            standard_logging_response_object = fal_ai_handler_result["result"]  # rebind-ok: elif-chain
+            kwargs = _REQUEST_FIELDS.validate_python(fal_ai_handler_result["kwargs"])  # rebind-ok: elif-chain
 
         if standard_logging_response_object is None:
             standard_logging_response_object = StandardPassThroughResponseObject(

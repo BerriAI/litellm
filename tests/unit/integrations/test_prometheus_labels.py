@@ -2,6 +2,7 @@
 Unit tests for prometheus metric labels configuration
 """
 
+from datetime import datetime
 from typing import Final, Literal
 
 import pytest
@@ -1824,6 +1825,70 @@ def test_deployment_latency_per_output_token_emits_model_group_from_enum_values(
         assert values == {"example-model-group"}, (
             f"expected model_group=example-model-group on {metric._name}, got {values}"
         )
+    finally:
+        _clear_prometheus_registry()
+
+
+_BEFORE_START: Final = datetime(2026, 1, 1, 0, 0, 9)
+_REQUEST_START: Final = datetime(2026, 1, 1, 0, 0, 10)
+_FIRST_CHUNK: Final = datetime(2026, 1, 1, 0, 0, 12)
+_REQUEST_END: Final = datetime(2026, 1, 1, 0, 0, 20)
+_AFTER_END: Final = datetime(2026, 1, 1, 0, 0, 21)
+
+
+@pytest.mark.parametrize(
+    ("request_timing", "output_tokens", "seconds_per_token"),
+    [
+        pytest.param({"stream": True, "completion_start_time": _FIRST_CHUNK}, 5, [2.0], id="stream"),
+        pytest.param({"stream": True, "completion_start_time": _REQUEST_START}, 5, [2.5], id="first-chunk-at-start"),
+        pytest.param({"stream": True, "completion_start_time": _FIRST_CHUNK}, 2, [8.0], id="stream-of-two-tokens"),
+        pytest.param({"stream": True, "completion_start_time": _FIRST_CHUNK}, 1, [], id="stream-of-one-token"),
+        pytest.param({"stream": True}, 5, [], id="stream-without-first-chunk"),
+        pytest.param({"stream": True, "completion_start_time": None}, 5, [], id="stream-with-unset-first-chunk"),
+        pytest.param({"stream": True, "completion_start_time": _REQUEST_END}, 5, [], id="first-chunk-at-end"),
+        pytest.param({"stream": True, "completion_start_time": _BEFORE_START}, 5, [], id="first-chunk-before-start"),
+        pytest.param({"stream": True, "completion_start_time": _AFTER_END}, 5, [], id="first-chunk-after-end"),
+        pytest.param({}, 5, [2.0], id="whole-response"),
+        pytest.param({}, 1, [10.0], id="whole-response-of-one-token"),
+        pytest.param({}, 0, [], id="whole-response-of-no-tokens"),
+        pytest.param({"completion_start_time": _FIRST_CHUNK}, 5, [2.0], id="whole-response-with-first-chunk"),
+    ],
+)
+def test_deployment_success_observes_seconds_per_output_token(
+    request_timing: dict[str, bool | datetime | None],
+    output_tokens: int,
+    seconds_per_token: list[float],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.integrations.prometheus import PrometheusLogger, UserAPIKeyLabelValues
+
+    _clear_prometheus_registry()
+    try:
+        PrometheusLogger().set_llm_deployment_success_metrics(
+            request_kwargs={
+                "model": "gpt-4o-mini",
+                "litellm_params": {"metadata": {"model_info": {"id": "model-123"}}},
+                "standard_logging_object": {
+                    "model_group": "example-model-group",
+                    "model_id": "model-123",
+                    "api_base": "https://api.openai.com",
+                    "hidden_params": {"additional_headers": None, "litellm_overhead_time_ms": None},
+                },
+                **request_timing,
+            },
+            start_time=_REQUEST_START,
+            end_time=_REQUEST_END,
+            enum_values=UserAPIKeyLabelValues(model_group="example-model-group", litellm_model_name="gpt-4o-mini"),
+            output_tokens=output_tokens,
+        )
+
+        observed: Final = [
+            sample.value for sample in _collected_samples("litellm_deployment_latency_per_output_token_sum")
+        ]
+        assert observed == seconds_per_token
+        succeeded: Final = _collected_samples("litellm_deployment_success_responses_total")
+        assert [sample.value for sample in succeeded] == [1.0]
+        assert [record.getMessage() for record in caplog.records if record.levelname == "ERROR"] == []
     finally:
         _clear_prometheus_registry()
 
