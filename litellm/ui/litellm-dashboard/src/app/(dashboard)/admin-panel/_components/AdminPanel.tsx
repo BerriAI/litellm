@@ -22,6 +22,7 @@ import SCIMConfig from "@/components/SCIM";
 import LoggingSettings from "@/components/Settings/AdminSettings/LoggingSettings/LoggingSettings";
 import SSOSettings from "@/components/Settings/AdminSettings/SSOSettings/SSOSettings";
 import UISettings from "@/components/Settings/AdminSettings/UISettings/UISettings";
+import AgentInstructionsSettings from "@/components/Settings/AdminSettings/UISettings/AgentInstructionsSettings";
 import TeamAdminEditableFieldsSettings from "@/components/Settings/AdminSettings/UISettings/TeamAdminEditableFieldsSettings";
 import UserBannerSettings from "@/components/Settings/AdminSettings/UserBannerSettings/UserBannerSettings";
 import CyberArk from "@/components/Settings/AdminSettings/CyberArk/CyberArk";
@@ -402,6 +403,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
         <div className="flex flex-col gap-4">
           <UISettings />
           <TeamAdminEditableFieldsSettings />
+          <AgentInstructionsSettings />
           <UserBannerSettings />
         </div>
       ),

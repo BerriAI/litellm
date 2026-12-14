@@ -4,39 +4,19 @@ import { ChevronDown, ChevronUp } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
 import anthropicLogo from "../../../public/assets/logos/anthropic.svg";
 import openaiLogo from "../../../public/assets/logos/openai_small.svg";
+import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { getGatewayBaseUrl } from "@/components/networking";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/lib/toast";
 import { productNames } from "@/i18n/untranslated/productNames";
+import { hasCustomAgentInstructionsTemplate, renderAgentInstructions } from "./agentInstructionsTemplate";
 
 interface CreatedKeyDisplayProps {
   apiKey: string;
 }
 
-export const buildAgentInstructions = (baseUrl: string, apiKey: string): string => {
-  const normalizedBaseUrl = baseUrl.replace(/\/+$/, "");
-  const endpointIntroduction =
-    "LiteLLM is a gateway that exposes OpenAI and Anthropic compatible APIs. " +
-    `Send the Virtual Key as a Bearer token (Authorization: Bearer ${apiKey}) to:`;
-
-  return [
-    "Use this LiteLLM AI gateway for model inference.",
-    "",
-    `Gateway URL: ${normalizedBaseUrl}`,
-    `Virtual Key: ${apiKey}`,
-    "",
-    endpointIntroduction,
-    `- POST ${normalizedBaseUrl}/v1/chat/completions (OpenAI Chat Completions)`,
-    `- POST ${normalizedBaseUrl}/v1/responses (OpenAI Responses)`,
-    `- POST ${normalizedBaseUrl}/v1/messages (Anthropic Messages)`,
-    `- GET ${normalizedBaseUrl}/v1/models (models this key can use)`,
-    "",
-    `To run Claude Code through this gateway, set ANTHROPIC_BASE_URL=${normalizedBaseUrl} and ANTHROPIC_AUTH_TOKEN=${apiKey}.`,
-    `To run Codex through this gateway, set OPENAI_BASE_URL=${normalizedBaseUrl}/v1 and OPENAI_API_KEY=${apiKey}.`,
-    "",
-    "Docs for everything else LiteLLM supports: https://docs.litellm.ai/docs/",
-  ].join("\n");
-};
+export const buildAgentInstructions = (baseUrl: string, apiKey: string, customTemplate?: string | null): string =>
+  renderAgentInstructions(baseUrl, apiKey, customTemplate);
 
 /**
  * Shared component for displaying a newly-created virtual key.
@@ -44,11 +24,14 @@ export const buildAgentInstructions = (baseUrl: string, apiKey: string): string 
  */
 const CreatedKeyDisplay: React.FC<CreatedKeyDisplayProps> = ({ apiKey }) => {
   const { t } = useTranslation();
+  const { data: uiSettings } = useUISettings();
   const [copied, setCopied] = useState(false);
   const [instructionsCopied, setInstructionsCopied] = useState(false);
   const [showInstructions, setShowInstructions] = useState(false);
   const baseUrl = getGatewayBaseUrl().replace(/\/+$/, "");
-  const instructions = buildAgentInstructions(baseUrl, apiKey);
+  const customTemplate = uiSettings?.values?.agent_instructions_template;
+  const isCustomized = hasCustomAgentInstructionsTemplate(customTemplate);
+  const instructions = buildAgentInstructions(baseUrl, apiKey, customTemplate);
 
   const handleCopy = () => {
     setCopied(true);
@@ -96,18 +79,22 @@ const CreatedKeyDisplay: React.FC<CreatedKeyDisplayProps> = ({ apiKey }) => {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <p className="text-sm font-medium">{t("shared.createdKeyDisplay.agentInstructions")}</p>
-            <img
-              src={anthropicLogo.src}
-              alt={productNames.claudeCode}
-              title={productNames.claudeCode}
-              className="size-5 object-contain"
-            />
-            <img
-              src={openaiLogo.src}
-              alt={productNames.codex}
-              title={productNames.codex}
-              className="size-5 object-contain"
-            />
+            {!isCustomized && (
+              <>
+                <img
+                  src={anthropicLogo.src}
+                  alt={productNames.claudeCode}
+                  title={productNames.claudeCode}
+                  className="size-5 object-contain"
+                />
+                <img
+                  src={openaiLogo.src}
+                  alt={productNames.codex}
+                  title={productNames.codex}
+                  className="size-5 object-contain"
+                />
+              </>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <CopyToClipboard text={instructions} onCopy={handleCopyInstructions}>
