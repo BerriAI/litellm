@@ -1,5 +1,7 @@
 import hashlib
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Final, Literal
 from uuid import UUID, uuid4
@@ -21,6 +23,10 @@ class Claim:
     epoch: int
     cursor: str | None
     failures: int
+
+
+class _ClaimExpired(Exception):
+    """Abort the entire transaction, including staged rows and the generation pointer."""
 
 
 class Inventory(Store):
@@ -70,16 +76,18 @@ class Inventory(Store):
 
     def _consume(self, conn: Connection, claim: Claim) -> DictRow | None:
         # All three rows can be locked by concurrent transactions. Check expiry after acquiring them.
-        conn.execute("SELECT name FROM discovery.source WHERE name = %s FOR UPDATE", (claim.name,))
+        state: Final = conn.execute(
+            "SELECT pages, seen, lease_until FROM discovery.source WHERE name = %s FOR UPDATE", (claim.name,)
+        ).fetchone()
         conn.execute("SELECT id FROM discovery.run WHERE id = %s FOR UPDATE", (claim.scan,))
         conn.execute("SELECT singleton FROM discovery.publication FOR UPDATE")
-        return conn.execute(
+        consumed: Final = conn.execute(
             """UPDATE discovery.source SET epoch = epoch + 1, lease_until = NULL
                WHERE name = %s AND epoch = %s AND scan = %s AND lease_until > clock_timestamp()
-               AND installation IS NOT DISTINCT FROM %s
-               RETURNING pages, seen""",
+               AND installation IS NOT DISTINCT FROM %s""",
             (claim.name, claim.epoch, claim.scan, self._installation),
-        ).fetchone()
+        )
+        return state if consumed.rowcount == 1 else None
 
     @staticmethod
     def _finish(conn: Connection, claim: Claim, error: str | None, pages: int, retry_seconds: int = 0) -> None:
@@ -105,38 +113,77 @@ class Inventory(Store):
             ),
         )
 
-    def defer(self, claim: Claim) -> None:
-        with self.connection() as conn:
-            if self._consume(conn, claim):
-                conn.execute("UPDATE discovery.source SET due = clock_timestamp() WHERE name = %s", (claim.name,))
-
-    def fail(self, claim: Claim, error: str, retry_seconds: int | None = None) -> bool:
+    @contextmanager
+    def _claim_transaction(self, claim: Claim) -> Generator[tuple[Connection, DictRow | None], None, None]:
         with self.connection() as conn:
             state: Final = self._consume(conn, claim)
-            if not state:
-                return False
-            if retry_seconds:
-                conn.execute(
-                    """INSERT INTO discovery.cooldown AS c (scope, deadline)
-                       SELECT discovery.scope_key(definition), clock_timestamp() + make_interval(secs => %s)
-                       FROM discovery.source WHERE name = %s
-                       ON CONFLICT (scope) DO UPDATE SET deadline = greatest(c.deadline, excluded.deadline)""",
-                    (retry_seconds, claim.name),
-                )
-            if retry_seconds is None or claim.failures >= 4:
-                self._finish(conn, claim, error, state["pages"], retry_seconds or 0)
-            else:
-                conn.execute(
-                    """UPDATE discovery.source SET failures = failures + 1, needs_refresh = true, last_error = %s,
-                       retry_until = now() + make_interval(secs => %s), due = now() + make_interval(secs => %s) WHERE name = %s""",
-                    (error, retry_seconds, retry_seconds, claim.name),
-                )
+            yield conn, state
+            # Even a rejection can wait for locks. Recheck before committing any claim outcome.
+            if state and not conn.execute("SELECT 1 WHERE clock_timestamp() < %s", (state["lease_until"],)).fetchone():
+                raise _ClaimExpired
+
+    def defer(self, claim: Claim) -> None:
+        try:
+            with self._claim_transaction(claim) as (conn, state):
+                if state:
+                    conn.execute("UPDATE discovery.source SET due = clock_timestamp() WHERE name = %s", (claim.name,))
+        except _ClaimExpired:
+            return
+
+    def fail(self, claim: Claim, error: str, retry_seconds: int | None = None) -> bool:
+        try:
+            with self._claim_transaction(claim) as (conn, state):
+                if not state:
+                    return False
+                if retry_seconds:
+                    conn.execute(
+                        """INSERT INTO discovery.cooldown AS c (scope, deadline)
+                           SELECT discovery.scope_key(definition), clock_timestamp() + make_interval(secs => %s)
+                           FROM discovery.source WHERE name = %s
+                           ON CONFLICT (scope) DO UPDATE SET deadline = greatest(c.deadline, excluded.deadline)""",
+                        (retry_seconds, claim.name),
+                    )
+                if retry_seconds is None or claim.failures >= 4:
+                    self._finish(conn, claim, error, state["pages"], retry_seconds or 0)
+                else:
+                    conn.execute(
+                        """UPDATE discovery.source SET failures = failures + 1, needs_refresh = true, last_error = %s,
+                           retry_until = now() + make_interval(secs => %s), due = now() + make_interval(secs => %s) WHERE name = %s""",
+                        (error, retry_seconds, retry_seconds, claim.name),
+                    )
+                return True
+        except _ClaimExpired:
+            return False
+
+    @staticmethod
+    def _same_project(conn: Connection, claim: Claim, page: Page) -> bool:
+        # The parser has already checked every resource path and project on this page.
+        if claim.source.provider != "vertex_ai" or not claim.cursor:
             return True
+        if not page.cursor:
+            # An older worker may have staged mixed projects. Check the whole scan once.
+            checked: Final = conn.execute(
+                """SELECT min(project) IS NOT DISTINCT FROM max(project) AS consistent
+                   FROM (
+                       SELECT split_part(external_id, '/', 2) COLLATE "C" AS project
+                       FROM discovery.agent WHERE scan = %s
+                       UNION ALL SELECT split_part(%s::text, '/', 2)
+                   ) AS projects""",
+                (claim.scan, page.agents[0].external_id if page.agents else None),
+            ).fetchone()
+            return checked is not None and checked["consistent"] is True
+        if not page.agents:
+            return True
+        first: Final = conn.execute(
+            """SELECT split_part(external_id, '/', 2) = split_part(%s, '/', 2) AS same_project
+               FROM discovery.agent WHERE scan = %s ORDER BY external_id LIMIT 1""",
+            (page.agents[0].external_id, claim.scan),
+        ).fetchone()
+        return first is None or first["same_project"] is True
 
     def commit(self, claim: Claim, page: Page) -> bool:
         try:
-            with self.connection() as conn:
-                state: Final = self._consume(conn, claim)
+            with self._claim_transaction(claim) as (conn, state):
                 if not state:
                     return False
                 count: Final = state["pages"] + 1
@@ -144,6 +191,9 @@ class Inventory(Store):
                 if digest and (count >= MAX_PAGES or digest in state["seen"]):
                     reason: Final = "invalid_page" if digest in state["seen"] else "page_limit"
                     self._finish(conn, claim, reason, count - 1)
+                    return False
+                if not self._same_project(conn, claim, page):
+                    self._finish(conn, claim, "invalid_page", count - 1)
                     return False
                 if page.agents:
                     with conn.cursor() as cur:
@@ -161,6 +211,8 @@ class Inventory(Store):
                     )
                     conn.execute("UPDATE discovery.run SET pages = %s WHERE id = %s", (count, claim.scan))
                 return True
+        except _ClaimExpired:
+            return False
         except UniqueViolation:
             self.fail(claim, "invalid_page")
             return False

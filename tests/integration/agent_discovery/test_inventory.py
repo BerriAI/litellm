@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 
-from litellm.proxy.agent_discovery.contracts import Agent, Page, Source
+from litellm.proxy.agent_discovery.contracts import Agent, Page, Source, parse
 from litellm.proxy.agent_discovery.inventory import Inventory
 
 pytestmark = pytest.mark.skipif(
@@ -509,3 +509,127 @@ def test_unrelated_claim_preserves_published_resource_cursor(store: Inventory) -
     generation, _ = store.resource_page(1, 0, None)
     assert store.claim() is not None
     assert store.resource_page(1, 0, generation)[0] == generation
+
+
+@pytest.mark.parametrize("cursor", [None, "next"])
+def test_expiry_during_insert_preserves_inventory_and_retries_same_page(store, cursor):
+    store.put("blue", SOURCE)
+    assert store.commit(store.claim(), page("prior"))
+    store.sync("blue")
+    claim = store.claim()
+    # Confirm that a valid claim actually reached the insert. Sequence increments survive rollback.
+    with store.connection() as conn:
+        conn.execute("CREATE SEQUENCE discovery.insert_started")
+        conn.execute("""
+            CREATE FUNCTION discovery.slow_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('discovery.insert_started');
+                PERFORM pg_sleep(0.8);
+                RETURN NEW;
+            END $$
+        """)
+        conn.execute("""
+            CREATE TRIGGER delay_insert BEFORE INSERT ON discovery.agent
+            FOR EACH ROW EXECUTE FUNCTION discovery.slow_insert()
+        """)
+        conn.execute("UPDATE discovery.source SET lease_until = clock_timestamp() + interval '400 ms'")
+    try:
+        accepted = store.commit(claim, page("late", cursor))
+        with store.connection() as conn:
+            assert conn.execute("SELECT is_called FROM discovery.insert_started").fetchone()["is_called"]
+    finally:
+        with store.connection() as conn:
+            conn.execute("DROP TRIGGER delay_insert ON discovery.agent")
+            conn.execute("DROP FUNCTION discovery.slow_insert()")
+            conn.execute("DROP SEQUENCE discovery.insert_started")
+    assert not accepted
+    assert names(store) == ["prior"]
+    expire(store)
+    retry = store.claim()
+    assert retry.scan == claim.scan and retry.cursor == claim.cursor
+    assert retry.epoch > claim.epoch
+    assert store.commit(retry, page("late"))
+    assert names(store) == ["late"]
+
+
+def test_cross_page_vertex_project_change_discards_the_whole_scan(store):
+    def vertex(project_number, index, token=None):
+        name = f"projects/{project_number}/locations/us-central1/reasoningEngines/{index}"
+        body = {"reasoningEngines": [{"name": name, "displayName": str(index)}]}
+        if token:
+            body["nextPageToken"] = token
+        return parse(SOURCE, None, body)
+
+    store.put("blue", SOURCE)
+    assert store.commit(store.claim(), vertex(111, 1))
+    store.sync("blue")
+    assert store.commit(store.claim(), vertex(111, 2, "second"))
+    assert store.commit(store.claim(), Page(agents=(), cursor="third"))
+    assert not store.commit(store.claim(), vertex(222, 3))
+    assert names(store) == ["1"]
+    assert store.runs("blue")[0]["error"] == "invalid_page"
+    store.sync("blue")
+    assert store.commit(store.claim(), vertex(111, 2, "last"))
+    assert store.commit(store.claim(), vertex(111, 3))
+    assert sorted(names(store)) == ["2", "3"]
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_partial_rollout_rejects_mixed_staged_vertex_projects(store, empty):
+    store.put("blue", SOURCE)
+    assert store.commit(store.claim(), page("prior"))
+    store.sync("blue")
+    first = store.claim()
+    prefix = "projects/111/locations/us-central1/reasoningEngines/"
+    assert store.commit(first, page(prefix + "1", "next"))
+    # Simulate a page accepted by an older worker that checked only one page at a time.
+    with store.connection() as conn:
+        conn.execute(
+            "INSERT INTO discovery.agent (scan, external_id, name) VALUES (%s, %s, %s)",
+            (first.scan, "projects/222/locations/us-central1/reasoningEngines/2", "foreign"),
+        )
+    terminal = Page(agents=()) if empty else page(prefix + "3")
+    assert not store.commit(store.claim(), terminal)
+    assert names(store) == ["prior"]
+    assert store.runs("blue")[0]["error"] == "invalid_page"
+
+
+@pytest.mark.parametrize("failure", ["project", "provider"])
+def test_expiry_during_rejection_preserves_claim_for_recovery(store, failure):
+    store.put("blue", SOURCE)
+    prefix = "projects/111/locations/us-central1/reasoningEngines/"
+    assert store.commit(store.claim(), page(prefix + "1", "next"))
+    claim = store.claim()
+    with store.connection() as conn:
+        conn.execute("CREATE SEQUENCE discovery.failure_started")
+        conn.execute("""
+            CREATE FUNCTION discovery.slow_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('discovery.failure_started');
+                PERFORM pg_sleep(0.8);
+                RETURN NEW;
+            END $$
+        """)
+        conn.execute("""
+            CREATE TRIGGER delay_failure BEFORE UPDATE OF status ON discovery.run
+            FOR EACH ROW EXECUTE FUNCTION discovery.slow_failure()
+        """)
+        conn.execute("UPDATE discovery.source SET lease_until = clock_timestamp() + interval '400 ms'")
+    try:
+        if failure == "provider":
+            accepted = store.fail(claim, "access_denied")
+        else:
+            accepted = store.commit(claim, page("projects/222/locations/us-central1/reasoningEngines/3"))
+        with store.connection() as conn:
+            assert conn.execute("SELECT is_called FROM discovery.failure_started").fetchone()["is_called"]
+    finally:
+        with store.connection() as conn:
+            conn.execute("DROP TRIGGER delay_failure ON discovery.run")
+            conn.execute("DROP FUNCTION discovery.slow_failure()")
+            conn.execute("DROP SEQUENCE discovery.failure_started")
+    assert not accepted
+    assert store.runs("blue")[0]["status"] == "running"
+    expire(store)
+    retry = store.claim()
+    assert retry.scan == claim.scan and retry.cursor == "next"
+    assert store.commit(retry, page(prefix + "2"))
