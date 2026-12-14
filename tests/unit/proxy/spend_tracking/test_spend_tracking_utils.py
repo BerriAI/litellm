@@ -6706,6 +6706,46 @@ def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
     forget()
 
 
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "request_headers,stored_query,stored_documents",
+    [
+        pytest.param(
+            {"x-litellm-enable-message-redaction": "true"},
+            "redacted-by-litellm",
+            "redacted-by-litellm",
+            id="redaction_on",
+        ),
+        pytest.param({}, "private query", ["private document"], id="redaction_off"),
+    ],
+)
+def test_spend_log_stores_a_rerank_query_and_documents_only_while_message_logging_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    request_headers: Mapping[str, str],
+    stored_query: str,
+    stored_documents: object,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    body: Final = {"model": "rerank-model", "query": "private query", "documents": ["private document"], "top_n": 3}
+
+    row: Final = get_logging_payload(
+        kwargs={
+            "model": "rerank-model",
+            "call_type": "arerank",
+            "litellm_params": {"metadata": {"headers": dict(request_headers)}, "proxy_server_request": {"body": body}},
+        },
+        response_obj={"id": "rerank-response"},
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert (stored["query"], stored["documents"]) == (stored_query, stored_documents)
+    assert (stored["model"], stored["top_n"]) == ("rerank-model", 3)
+
+
 def _attribution_row(
     request_metadata: Mapping[str, object],
     payload_fields: Mapping[str, object],

@@ -82,6 +82,8 @@
  ],
  "_REDACTED_REQUEST_FIELDS": [
   "instructions",
+  "query",
+  "documents",
   "query_image",
   "images",
   "retrievalQuery",
