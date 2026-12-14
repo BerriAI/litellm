@@ -43,7 +43,8 @@ class TransactionBufferStore:
         return await self._handle.pop(queue, count)
 
     async def pop_all(self, takes: Sequence[tuple[str, int]]) -> Sequence[Sequence[str]]:
-        """Takes up to each queue's count of its oldest values in one round trip, in the order given."""
+        """Takes up to each queue's count of its oldest values in one round trip, in the order given. A queue
+        whose pop failed reads as empty when another queue gave up values."""
         if not takes:
             return ()
         return await self._handle.pop_all(tuple(takes))
