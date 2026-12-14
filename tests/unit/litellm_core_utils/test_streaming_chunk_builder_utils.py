@@ -1875,6 +1875,17 @@ def test_get_combined_tool_content_keeps_the_name_when_a_later_delta_changes_the
     assert [(tool_call.id, tool_call.function.name) for tool_call in combined] == [("call_final", "get_weather")] * 2
 
 
+def test_get_combined_tool_content_keeps_a_call_whose_upstream_sends_a_numeric_id() -> None:
+    processor = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk({"index": 0, "id": 123, "function": {"name": "get_weather", "arguments": "{}"}}),
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [tool_call.function.name for tool_call in combined] == ["get_weather"]
+
+
 def test_get_combined_tool_content_returns_the_later_kind_of_call_when_an_upstream_reuses_an_index() -> None:
     processor = ChunkProcessor.__new__(ChunkProcessor)
     chunks: Final = [

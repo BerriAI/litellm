@@ -804,7 +804,6 @@ class ChunkProcessor:
                         tool_call_map[index] = _ToolCallAccumulator()
 
                     delta_id = _field_of(tool_call, "id")
-                    delta_type = _field_of(tool_call, "type")
                     delta_names = tuple(_iter_name_pieces(tool_call))
                     if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
                         name_pieces.pop((index, "name"), None)
@@ -813,10 +812,16 @@ class ChunkProcessor:
                     for name_kind, piece in delta_names:
                         name_pieces.setdefault((index, name_kind), []).append(piece)
 
-                    if isinstance(delta_id, str) and delta_id:
-                        tool_call_map[index] = replace(tool_call_map[index], id=delta_id)
-                    if isinstance(delta_type, str) and delta_type:
-                        tool_call_map[index] = replace(tool_call_map[index], type=delta_type)
+                    if isinstance(tool_call, dict):
+                        if fragment_id := tool_call.get("id"):
+                            tool_call_map[index] = replace(tool_call_map[index], id=fragment_id)
+                        if fragment_type := tool_call.get("type"):
+                            tool_call_map[index] = replace(tool_call_map[index], type=fragment_type)
+                    else:
+                        if hasattr(tool_call, "id") and tool_call.id:
+                            tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
+                        if hasattr(tool_call, "type") and tool_call.type:
+                            tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
 
                     # Preserve provider_specific_fields from streaming chunks
                     provider_fields: object = None
