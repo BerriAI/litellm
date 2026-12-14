@@ -2217,10 +2217,14 @@ class AmazonConverseConfig(BaseConfig):
         if not text_blocks:
             return None
         note: Final = ChatCompletionTextObject(type="text", text=f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n")
+        last_sent: Final = max(
+            (index for index, block in enumerate(text_blocks) if block["text"].strip()), default=len(text_blocks) - 1
+        )
         body: Final = [
             note,
-            *text_blocks[:-1],
-            {**text_blocks[-1], "text": f"{text_blocks[-1]['text']}\n\n"},
+            *text_blocks[:last_sent],
+            {**text_blocks[last_sent], "text": f"{text_blocks[last_sent]['text']}\n\n"},
+            *text_blocks[last_sent + 1 :],
         ]
         return ChatCompletionUserMessage(
             role="user",

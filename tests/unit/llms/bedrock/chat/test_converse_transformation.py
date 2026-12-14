@@ -14679,8 +14679,9 @@ def test_mid_conversation_system_text_is_separated_from_the_user_text_it_merges_
         "Last failed code: ZX81",
         [{"type": "text", "text": "Last failed code: ZX81"}],
         [{"type": "text", "text": "Last failed code: ZX81", "cache_control": {"type": "ephemeral"}}],
+        [{"type": "text", "text": "Last failed code: ZX81"}, {"type": "text", "text": "\n"}],
     ],
-    ids=["string_content", "list_content", "cached_content"],
+    ids=["string_content", "list_content", "cached_content", "blank_last_part"],
 )
 def test_mid_conversation_system_text_is_separated_from_the_user_text_that_follows_it(
     system_content: str | list[dict[str, object]],
