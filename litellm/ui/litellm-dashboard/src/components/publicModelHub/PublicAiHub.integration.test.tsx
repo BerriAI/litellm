@@ -21,11 +21,7 @@ const { apiGetMock, realGet, navigation, uiSettings, replaceMock, hubInfo, theme
     current: (..._args: Parameters<typeof apiClient.get>): Promise<unknown> => Promise.reject(new Error("unset")),
   },
   navigation: { params: new URLSearchParams() },
-  uiSettings: {
-    values: {} as Record<string, unknown>,
-    state: "loaded" as "loaded" | "fetching" | "paused" | "failed" | "unread",
-    refetch: vi.fn(),
-  },
+  uiSettings: vi.fn(),
   replaceMock: vi.fn(),
   hubInfo: {
     docs_title: "",
@@ -51,16 +47,7 @@ vi.mock("next/font/google", () => ({
 
 vi.mock("@/lib/telemetry/uiEvents", () => ({ recordUiEvent: vi.fn() }));
 
-vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
-  useUISettings: () => ({
-    data: uiSettings.state === "loaded" ? uiSettings : undefined,
-    isLoading: uiSettings.state === "fetching",
-    isPending: uiSettings.state !== "loaded" && uiSettings.state !== "failed",
-    fetchStatus: uiSettings.state === "fetching" || uiSettings.state === "paused" ? uiSettings.state : "idle",
-    isLoadingError: uiSettings.state === "failed",
-    refetch: uiSettings.refetch,
-  }),
-}));
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({ useUISettings: uiSettings }));
 
 vi.mock("@/components/networking", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/components/networking")>();
@@ -78,7 +65,11 @@ const MODEL_HUB_PATH = "/public/v1/model_hub";
 const SKILL_HUB_PATH = "/public/skill_hub";
 const AGENT_HUB_PATH = "/public/agent_hub";
 const MCP_HUB_PATH = "/public/mcp_hub";
-const SHOW_AGENTS_AND_MCP = { show_agents_and_mcp_on_public_ai_hub: true };
+const enabled = { isEnabled: true, data: { values: { show_agents_and_mcp_on_public_ai_hub: true } } };
+const requiresAuth = {
+  isEnabled: true,
+  data: { values: { ...enabled.data.values, require_auth_for_public_ai_hub: true } },
+};
 
 const MODELS = [
   {
@@ -161,46 +152,21 @@ const SKILLS: Plugin[] = [
 
 const AGENTS = [
   {
-    protocolVersion: "1.0",
-    name: "currency-converter",
-    description: "Converts amounts between currencies",
-    url: "https://gateway.example.com/a2a/agent-1",
-    version: "1.2.0",
-    capabilities: { streaming: true },
-    defaultInputModes: ["text"],
-    defaultOutputModes: ["text"],
-    provider: { organization: "Finance Platform", url: "https://example.com" },
-    skills: [{ id: "convert", name: "Convert currency", description: "Convert an amount", tags: ["finance"] }],
+    name: "converter",
+    url: "/a2a/agent-1",
+    provider: { organization: "Finance Platform" },
+    skills: [{ id: "convert", name: "Convert currency", tags: ["finance"] }],
   },
   {
-    protocolVersion: "1.0",
-    name: "incident-triage",
-    description: "Classifies incoming incidents",
-    url: "https://gateway.example.com/a2a/agent-2",
-    version: "2.0.0",
-    defaultInputModes: ["text"],
-    defaultOutputModes: ["text"],
-    skills: [{ id: "triage", name: "Triage", description: "Assign severity", tags: ["operations"] }],
+    name: "triage",
+    url: "/a2a/agent-2",
+    description: "Handles incidents",
+    skills: [{ id: "triage", name: "Triage", tags: ["operations"] }],
   },
 ];
-
 const MCP_SERVERS = [
-  {
-    server_id: "server-1",
-    name: "github_tools",
-    server_name: "github_tools",
-    transport: "http",
-    auth_type: "oauth2",
-    mcp_info: { server_name: "github_tools", description: "Search repositories" },
-  },
-  {
-    server_id: "server-2",
-    name: "docs_search",
-    server_name: "docs_search",
-    transport: "sse",
-    auth_type: "api_key",
-    mcp_info: { server_name: "docs_search", description: "Search the documentation" },
-  },
+  { server_id: "s1", name: "github", transport: "http", auth_type: "oauth2", mcp_info: { description: "Find code" } },
+  { server_id: "s2", name: "docs", transport: "sse", auth_type: "none" },
 ];
 
 const FACETS: Record<string, string[]> = {
@@ -246,8 +212,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   theme.resolvedTheme = undefined;
   testQueryClient.clear();
-  uiSettings.values = {};
-  uiSettings.state = "loaded";
+  uiSettings.mockReturnValue({ isEnabled: true, data: { values: {} } });
   navigation.params = new URLSearchParams();
   document.cookie = "token=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
   respondWithModels();
@@ -654,7 +619,12 @@ describe("PublicAiHub", () => {
     );
   });
 
-  it.each(["agents", "mcp"])("clears the name and ID from a disabled %s tab", async (tab) => {
+  it.each([
+    { tab: "agents", settings: { isEnabled: true, data: { values: { show_agents_and_mcp_on_public_ai_hub: false } } } },
+    { tab: "mcp", settings: { isEnabled: true, data: { values: {} } } },
+    { tab: "agents", settings: { ...enabled, isEnabled: false } },
+  ])("clears the name and ID from a disabled $tab tab", async ({ tab, settings }) => {
+    uiSettings.mockReturnValue(settings);
     const onUrlUpdate = vi.fn();
     renderWithProviders(<PublicAiHub accessToken={null} />, {
       searchParams: { tab, open: "gpt-5", openId: "retired", ref: "shared" },
@@ -675,71 +645,41 @@ describe("PublicAiHub", () => {
     );
   });
 
-  it("adds Agent Hub and MCP Hub between Models and Skills when the admin turns them on", async () => {
-    uiSettings.values = SHOW_AGENTS_AND_MCP;
+  it.each([
+    { tab: "agents", name: "converter", filter: "operations", search: "Finance Platform", endpoint: "/a2a/agent-1" },
+    {
+      tab: "mcp",
+      name: "github",
+      filter: "sse",
+      search: "Find code",
+      endpoint: "https://gateway.example.com/github/mcp",
+    },
+  ])("filters, searches and opens a published item in $tab", async ({ tab, name, filter, search, endpoint }) => {
+    uiSettings.mockReturnValue(enabled);
     const user = userEvent.setup();
-    renderWithProviders(<PublicAiHub accessToken={null} />);
-
-    await screen.findByRole("link", { name: /claude-sonnet-4-5/ });
-    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
-      "Model Hub",
-      "Agent Hub",
-      "MCP Hub",
-      "Skills Hub",
-    ]);
-    expect(apiGetMock).not.toHaveBeenCalledWith(AGENT_HUB_PATH, expect.anything());
-    expect(apiGetMock).not.toHaveBeenCalledWith(MCP_HUB_PATH, expect.anything());
-    await user.click(screen.getByRole("tab", { name: "Agent Hub" }));
-    expect(await screen.findByRole("link", { name: /currency-converter/ })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 1, name: "Agent Hub" })).toBeInTheDocument();
-    expect(screen.getByText("2 agents")).toBeInTheDocument();
-    fireEvent.change(screen.getByRole("textbox", { name: "Search agents" }), { target: { value: "Finance Platform" } });
-    expect(screen.getByText("1 agent")).toBeInTheDocument();
-    expect(screen.getByText("Finance Platform")).toBeInTheDocument();
-    expect(apiGetMock).not.toHaveBeenCalledWith(MCP_HUB_PATH, expect.anything());
-    await user.click(screen.getByRole("tab", { name: "MCP Hub" }));
-    expect(await screen.findByRole("link", { name: /github_tools/ })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { level: 1, name: "MCP Hub" })).toBeInTheDocument();
-    expect(screen.getByText("2 MCP servers")).toBeInTheDocument();
-    expect(screen.getByText("OAuth")).toBeInTheDocument();
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  });
-
-  it("narrows agents by skill tag and search, then opens one with its endpoint and call steps", async () => {
-    uiSettings.values = SHOW_AGENTS_AND_MCP;
-    const onUrlUpdate = vi.fn();
-    const user = userEvent.setup();
-    renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab: "agents" }, onUrlUpdate });
-    await screen.findByRole("link", { name: /currency-converter/ });
-
-    await user.click(screen.getByRole("checkbox", { name: "operations" }));
-    expect(screen.queryByRole("link", { name: /currency-converter/ })).not.toBeInTheDocument();
-    expect(screen.getByText("1 agent")).toBeInTheDocument();
-    fireEvent.change(screen.getByRole("textbox", { name: "Search agents" }), { target: { value: "currencies" } });
-    expect(screen.getByText('No agents match "currencies"')).toBeInTheDocument();
+    renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab } });
+    await user.click(await screen.findByRole("checkbox", { name: filter }));
+    const link = { name: new RegExp(name) };
+    expect(screen.queryByRole("link", link)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: /^Search / }), { target: { value: search } });
+    expect(screen.getByText(new RegExp(`No .* match "${search}"`))).toBeInTheDocument();
     await user.click(within(screen.getByRole("table")).getByRole("button", { name: "Clear filters" }));
-    expect(screen.getByText("2 agents")).toBeInTheDocument();
-    expect(screen.getByRole("checkbox", { name: "operations" })).not.toBeChecked();
-    await user.click(screen.getByRole("link", { name: /currency-converter/ }));
-
-    const dialog = await screen.findByRole("dialog", { name: "Details" });
-    expect(within(dialog).getByRole("heading", { level: 2, name: "currency-converter" })).toBeInTheDocument();
-    expect(within(dialog).getByRole("textbox", { name: "Endpoint" })).toHaveValue(AGENTS[0].url);
-    expect(within(dialog).getByText("Convert currency")).toBeInTheDocument();
-    expect(within(dialog).getByText("Step 2: Call the agent")).toBeInTheDocument();
-    expect(within(dialog).getByText(/httpx_client = httpx\.AsyncClient\(/)).toBeInTheDocument();
-    expect(
-      within(dialog).getByText(/ClientFactory\(ClientConfig\(httpx_client=httpx_client\)\)\.create\(card\)/),
-    ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(onUrlUpdate).toHaveBeenLastCalledWith(
-        expect.objectContaining({ queryString: "?tab=agents&open=currency-converter&openId=agent-1" }),
-      ),
-    );
+    expect(screen.getByRole("checkbox", { name: filter })).not.toBeChecked();
+    await user.click(screen.getByRole("link", link));
+    const details = within(await screen.findByRole("dialog"));
+    expect(details.getByRole("textbox", { name: "Endpoint" })).toHaveValue(endpoint);
+    if (tab === "agents") {
+      expect(details.getByText("Convert currency")).toBeInTheDocument();
+      expect(details.getByText(/A2ACardResolver/)).toBeInTheDocument();
+      expect(details.getByText(/ClientFactory/)).toBeInTheDocument();
+    } else {
+      expect(details.getByText("OAuth")).toBeInTheDocument();
+      expect(details.getByText(/from fastmcp import Client/)).toBeInTheDocument();
+    }
   });
 
   it("disambiguates named agents and uses the endpoint ID for an unnamed agent", async () => {
-    uiSettings.values = SHOW_AGENTS_AND_MCP;
+    uiSettings.mockReturnValue(enabled);
     const agents = [AGENTS[0], { ...AGENTS[1], name: AGENTS[0].name }, { url: "/a2a/agent-3" }];
     apiGetMock.mockImplementation((path: string, options?: Query) =>
       path === AGENT_HUB_PATH ? Promise.resolve(agents) : respond(path, options),
@@ -749,7 +689,7 @@ describe("PublicAiHub", () => {
     expect(await screen.findByText(/Several entries share the name/)).toHaveTextContent(AGENTS[0].name);
     expect(screen.queryByRole("textbox", { name: "Endpoint" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Close" }));
-    const second = await screen.findByRole("link", { name: /Classifies incoming incidents/ });
+    const second = await screen.findByRole("link", { name: /Handles incidents/ });
     expect(second).toHaveAttribute("href", expect.stringContaining("openId=agent-2"));
     await user.click(second);
     expect(await screen.findByRole("textbox", { name: "Endpoint" })).toHaveValue(AGENTS[1].url);
@@ -758,131 +698,62 @@ describe("PublicAiHub", () => {
     expect(await screen.findByRole("textbox", { name: "Endpoint" })).toHaveValue("/a2a/agent-3");
   });
 
-  it("does not substitute another agent when a shared endpoint is removed", async () => {
-    uiSettings.values = SHOW_AGENTS_AND_MCP;
-    renderWithProviders(<PublicAiHub accessToken={null} />, {
-      searchParams: { tab: "agents", open: "currency-converter", openId: "removed" },
-    });
-    expect(await screen.findByText("“currency-converter” isn't listed here")).toBeInTheDocument();
-  });
+  it.each(["agents", "mcp"])(
+    "retries failed %s links without substituting another entry for a removed ID",
+    async (tab) => {
+      uiSettings.mockReturnValue(enabled);
+      const name = tab === "agents" ? "converter" : "github";
+      apiGetMock.mockRejectedValue(new Error("HTTP 500"));
+      renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab, open: name, openId: "removed" } });
+      const details = within(await screen.findByRole("dialog"));
+      const retry = await details.findByRole("button", { name: "Try again" });
+      respondWithModels();
+      await userEvent.setup().click(retry);
+      expect(await details.findByText(`“${name}” isn't listed here`)).toBeInTheDocument();
+    },
+  );
 
-  it("narrows MCP servers by transport and opens the one named by a shared link", async () => {
-    uiSettings.values = SHOW_AGENTS_AND_MCP;
-    const user = userEvent.setup();
-    renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab: "mcp", open: "github_tools" } });
-
-    const dialog = await screen.findByRole("dialog", { name: "Details" });
-    expect(await within(dialog).findByRole("heading", { level: 2, name: "github_tools" })).toBeInTheDocument();
-    expect(within(dialog).getByRole("textbox", { name: "Endpoint" })).toHaveValue(
-      "https://gateway.example.com/github_tools/mcp",
-    );
-    expect(within(dialog).getByText(/from fastmcp import Client/)).toBeInTheDocument();
-    await user.click(within(dialog).getByRole("button", { name: "Close" }));
-    await user.click(screen.getByRole("checkbox", { name: "sse" }));
-    expect(screen.getByRole("link", { name: /docs_search/ })).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: /github_tools/ })).not.toBeInTheDocument();
-    expect(screen.getByText("1 MCP server")).toBeInTheDocument();
-  });
-
-  it.each(["agents", "mcp"])("reports a missing shared item and a failed load in the %s tab", async (tab) => {
-    uiSettings.values = SHOW_AGENTS_AND_MCP;
-    const user = userEvent.setup();
-    const failing = vi.fn(() => Promise.reject(new Error("HTTP 500")));
-    apiGetMock.mockImplementation((path: string, options?: Query) =>
-      path === AGENT_HUB_PATH || path === MCP_HUB_PATH ? failing() : respond(path, options),
-    );
-    renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab, open: "retired-item" } });
-
-    const dialog = await screen.findByRole("dialog", { name: "Details" });
-    const retry = await within(dialog).findByRole("button", { name: "Try again" });
-    respondWithModels();
-    await user.click(retry);
-
-    expect(await within(dialog).findByText("“retired-item” isn't listed here")).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: tab === "agents" ? "Agent Hub" : "MCP Hub", hidden: true })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-  });
-
-  it.each(["fetching", "paused"] as const)("holds a shared agent link while the admin setting is %s", async (state) => {
-    uiSettings.state = state;
-    uiSettings.values = SHOW_AGENTS_AND_MCP;
-    const onUrlUpdate = vi.fn();
-    const view = renderWithProviders(<PublicAiHub accessToken={null} />, {
-      searchParams: { tab: "agents", open: "incident-triage" },
-      onUrlUpdate,
-    });
-
-    await waitFor(() => expect(apiGetMock).toHaveBeenCalledWith(SKILL_HUB_PATH, expect.anything()));
-    expect(apiGetMock).not.toHaveBeenCalledWith(AGENT_HUB_PATH, expect.anything());
-    expect(screen.getByRole("textbox", { name: "Search agents" })).toBeInTheDocument();
-    expect(screen.getAllByRole("tab")).toHaveLength(2);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    uiSettings.state = "loaded";
-    view.rerender(<PublicAiHub accessToken={null} />);
-
-    expect(await screen.findByRole("heading", { level: 2, name: "incident-triage" })).toBeInTheDocument();
-    expect(onUrlUpdate).not.toHaveBeenCalled();
-  });
+  it.each(["fetching", "paused", "failed"])(
+    "preserves a shared link while the settings request is %s",
+    async (state) => {
+      const refetch = vi.fn();
+      const settings = { isEnabled: true, fetchStatus: state, isLoadingError: state === "failed", refetch };
+      uiSettings.mockReturnValue(settings);
+      const onUrlUpdate = vi.fn();
+      const view = renderWithProviders(<PublicAiHub accessToken={null} />, {
+        searchParams: { tab: "agents", open: "triage" },
+        onUrlUpdate,
+      });
+      await waitFor(() => expect(apiGetMock).toHaveBeenCalledWith(SKILL_HUB_PATH, expect.anything()));
+      expect(apiGetMock).not.toHaveBeenCalledWith(AGENT_HUB_PATH, expect.anything());
+      expect(screen.getAllByRole("tab")).toHaveLength(2);
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      if (state === "failed") {
+        await userEvent.setup().click(screen.getByRole("button", { name: "Try again" }));
+        expect(refetch).toHaveBeenCalledOnce();
+      }
+      uiSettings.mockReturnValue(enabled);
+      view.rerender(<PublicAiHub accessToken={null} />);
+      expect(await screen.findByRole("heading", { level: 2, name: "triage" })).toBeInTheDocument();
+      expect(onUrlUpdate).not.toHaveBeenCalled();
+    },
+  );
 
   it("stays on Model Hub when a visitor searches models before the admin setting loads", async () => {
-    uiSettings.state = "fetching";
-    uiSettings.values = SHOW_AGENTS_AND_MCP;
+    uiSettings.mockReturnValue({ isEnabled: true });
     const view = renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab: "agents" } });
 
     fireEvent.change(screen.getByRole("searchbox", { name: "Search models" }), { target: { value: "claude" } });
     expect(await screen.findByRole("link", { name: /claude-sonnet/ })).toBeInTheDocument();
-    uiSettings.state = "loaded";
+    uiSettings.mockReturnValue(enabled);
     view.rerender(<PublicAiHub accessToken={null} />);
 
     expect(screen.getAllByRole("tab")).toHaveLength(4);
     expect(screen.getByRole("tab", { name: "Model Hub" })).toHaveAttribute("aria-selected", "true");
   });
 
-  it("offers a retry on a shared agent link when the admin setting cannot be read", async () => {
-    uiSettings.state = "failed";
-    uiSettings.values = SHOW_AGENTS_AND_MCP;
-    apiGetMock.mockImplementation((path: string, options?: Query) =>
-      path === MODEL_HUB_PATH || path === SKILL_HUB_PATH
-        ? Promise.reject(new Error("Unavailable"))
-        : respond(path, options),
-    );
-    const onUrlUpdate = vi.fn();
-    const user = userEvent.setup();
-    const view = renderWithProviders(<PublicAiHub accessToken={null} />, {
-      searchParams: { tab: "agents" },
-      onUrlUpdate,
-    });
-    uiSettings.refetch.mockImplementationOnce(() => {
-      uiSettings.state = "loaded";
-      view.rerender(<PublicAiHub accessToken={null} />);
-    });
-
-    await user.click(await screen.findByRole("button", { name: "Retry" }));
-
-    expect(await screen.findByRole("link", { name: /incident-triage/ })).toBeInTheDocument();
-    expect(screen.getAllByRole("tab")).toHaveLength(4);
-    expect(onUrlUpdate).not.toHaveBeenCalled();
-  });
-
-  it("retires an old agent link where settings are never read", async () => {
-    uiSettings.state = "unread";
-    const onUrlUpdate = vi.fn();
-    renderWithProviders(<PublicAiHub accessToken={null} />, {
-      searchParams: { tab: "agents", open: "incident-triage", ref: "shared" },
-      onUrlUpdate,
-      resetUrlUpdateQueueOnMount: false,
-    });
-
-    await waitFor(() =>
-      expect(onUrlUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ queryString: "?ref=shared" })),
-    );
-    expect(screen.getByRole("tab", { name: "Model Hub" })).toHaveAttribute("aria-selected", "true");
-  });
-
-  it("keeps Agent Hub open when models and skills cannot load", async () => {
-    uiSettings.values = SHOW_AGENTS_AND_MCP;
+  it("loads only the selected catalog even when models and skills fail", async () => {
+    uiSettings.mockReturnValue(enabled);
     const user = userEvent.setup();
     apiGetMock.mockImplementation((path: string, options?: Query) =>
       path === AGENT_HUB_PATH || path === MCP_HUB_PATH ? respond(path, options) : Promise.reject(new Error("HTTP 500")),
@@ -890,12 +761,16 @@ describe("PublicAiHub", () => {
     renderWithProviders(<PublicAiHub accessToken={null} />);
 
     expect(await screen.findByText("Couldn't load models")).toBeInTheDocument();
+    expect(apiGetMock).not.toHaveBeenCalledWith(AGENT_HUB_PATH, expect.anything());
     await user.click(screen.getByRole("tab", { name: "Agent Hub" }));
-    expect(await screen.findByRole("link", { name: /incident-triage/ })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /triage/ })).toBeInTheDocument();
+    expect(apiGetMock).not.toHaveBeenCalledWith(MCP_HUB_PATH, expect.anything());
+    await user.click(screen.getByRole("tab", { name: "MCP Hub" }));
+    expect(await screen.findByRole("link", { name: /Find code/ })).toBeInTheDocument();
   });
 
   it.each(["missing", "expired"])("redirects a visitor with a %s session when sign-in is required", async (session) => {
-    uiSettings.values = { require_auth_for_public_ai_hub: true, ...SHOW_AGENTS_AND_MCP };
+    uiSettings.mockReturnValue(requiresAuth);
     if (session === "expired") document.cookie = `token=${tokenExpiringIn(-3600)}; path=/`;
     renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab: "agents" } });
 
@@ -906,11 +781,13 @@ describe("PublicAiHub", () => {
   });
 
   it("keeps a signed-in visitor on the hub when the admin requires sign-in", async () => {
-    uiSettings.values = { require_auth_for_public_ai_hub: true, ...SHOW_AGENTS_AND_MCP };
+    uiSettings.mockReturnValue(requiresAuth);
     document.cookie = `token=${tokenExpiringIn(3600)}; path=/`;
-    renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab: "mcp" } });
+    renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab: "mcp", open: "github" } });
 
-    expect(await screen.findByRole("link", { name: /github_tools/ })).toBeInTheDocument();
+    expect(await screen.findByRole("textbox", { name: "Endpoint" })).toHaveValue(
+      "https://gateway.example.com/github/mcp",
+    );
     expect(replaceMock).not.toHaveBeenCalled();
   });
 

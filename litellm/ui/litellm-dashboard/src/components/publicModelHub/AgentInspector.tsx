@@ -9,8 +9,9 @@ import { Field, FieldDescription } from "@/components/ui/field";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/ui/item";
 
 import { agentCapabilities } from "./hubFormat";
-import { Badges, CodeBlock, EndpointField, Facts, PaneSection } from "./HubParts";
+import { Badges, CodeBlock, Facts, PaneSection } from "./HubParts";
 import { agentSnippets } from "./hubSnippets";
+import { HubUrlField } from "./HubHeader";
 import { InspectorHeader } from "./InspectorHeader";
 
 const modes = (agent: AgentCard) => {
@@ -49,7 +50,7 @@ export function AgentInspector({ agent }: { agent: AgentCard }) {
           ],
         ]}
       />
-      <EndpointField id={`agent-endpoint-${agent.name}`} value={agent.url} />
+      <HubUrlField endpoint={agent.url} />
       {agent.documentationUrl && (
         <Button
           variant="link"

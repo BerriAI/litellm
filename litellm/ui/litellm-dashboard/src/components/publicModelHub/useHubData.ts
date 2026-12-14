@@ -1,6 +1,6 @@
 "use client";
 
-import { type UseQueryResult, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
 import type { ResourceListPage } from "@/app/(dashboard)/hooks/common/useResourceList";
@@ -9,7 +9,6 @@ import { apiClient, getPublicModelHubInfo, getUiConfig } from "@/components/netw
 import type { AgentCard, MCPServerData, ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
 
 import type { HubTab } from "./useHubUrlState";
-import type { usePublicHubSettings } from "./usePublicHubSettings";
 import { usePublicModelHubFacets } from "./usePublicModelHubFacets";
 import { PUBLIC_MODEL_HUB_PAGE_SIZE, PUBLIC_MODEL_HUB_PATH, usePublicModelHubList } from "./usePublicModelHubList";
 
@@ -20,8 +19,6 @@ export interface HubInfo {
   useful_links: Record<string, string | { url: string; index?: number }>;
 }
 
-const asArray = <T>(data: unknown): T[] => (Array.isArray(data) ? (data as T[]) : []);
-
 const UI_CONFIG_QUERY = {
   queryKey: ["publicAiHub", "uiConfig"],
   queryFn: () => getUiConfig(),
@@ -29,31 +26,41 @@ const UI_CONFIG_QUERY = {
   retry: false,
 };
 
-export function useHubData(tab: HubTab, settings: ReturnType<typeof usePublicHubSettings>) {
+function agentRows(cards: AgentCard[]) {
+  if (!Array.isArray(cards)) return [];
+  return cards.map((agent) => {
+    const catalogId = agent.url.slice(agent.url.lastIndexOf("/") + 1);
+    return { ...agent, catalogId, name: agent.name?.trim() ? agent.name : catalogId };
+  });
+}
+
+function mcpRows(servers: MCPServerData[]) {
+  if (!Array.isArray(servers)) return [];
+  return servers.map((server) => ({
+    ...server,
+    catalogId: server.server_id,
+    description: typeof server.mcp_info?.description === "string" ? server.mcp_info.description : undefined,
+  }));
+}
+
+export function useHubData(activeCatalog?: HubTab) {
   const config = useQuery(UI_CONFIG_QUERY);
   const ready = config.isSuccess || config.isError;
-  const showAgentsAndMcp = settings.showAgentsAndMcp === true;
-  const gated = <T>(list: UseQueryResult<T[]>) => ({
-    rows: showAgentsAndMcp ? list.data : undefined,
-    loading: !settings.isLoadingError && (!showAgentsAndMcp || list.isPending),
-    error: settings.isLoadingError || (showAgentsAndMcp && list.isError),
-    onRetry: () => void (settings.isLoadingError ? settings : list).refetch(),
-  });
 
   const info = useQuery<HubInfo>({
     queryKey: ["publicAiHub", "info"],
     queryFn: () => getPublicModelHubInfo(),
     enabled: ready,
   });
-  const agents = useQuery<AgentCard[]>({
+  const agents = useQuery({
     queryKey: ["publicAiHub", "agents"],
-    queryFn: async ({ signal }) => asArray<AgentCard>(await apiClient.get("/public/agent_hub", { signal })),
-    enabled: ready && showAgentsAndMcp && tab === "agents",
+    queryFn: ({ signal }) => apiClient.get<AgentCard[]>("/public/agent_hub", { signal }).then(agentRows),
+    enabled: ready && activeCatalog === "agents",
   });
-  const mcp = useQuery<MCPServerData[]>({
+  const mcp = useQuery({
     queryKey: ["publicAiHub", "mcp"],
-    queryFn: async ({ signal }) => asArray<MCPServerData>(await apiClient.get("/public/mcp_hub", { signal })),
-    enabled: ready && showAgentsAndMcp && tab === "mcp",
+    queryFn: ({ signal }) => apiClient.get<MCPServerData[]>("/public/mcp_hub", { signal }).then(mcpRows),
+    enabled: ready && activeCatalog === "mcp",
   });
   const skills = useQuery<Plugin[]>({
     queryKey: ["publicAiHub", "skills"],
@@ -70,15 +77,7 @@ export function useHubData(tab: HubTab, settings: ReturnType<typeof usePublicHub
   const settledTotal = !listLoading && !models.hasActiveQuery && !models.error ? models.rowCount : modelTotal;
   if (settledTotal !== modelTotal) setModelTotal(settledTotal);
 
-  return {
-    info,
-    agents: gated(agents),
-    mcp: gated(mcp),
-    skills,
-    models,
-    facets,
-    modelTotal: settledTotal,
-  };
+  return { info, agents, mcp, skills, models, facets, modelTotal: settledTotal };
 }
 
 export type HubData = ReturnType<typeof useHubData>;

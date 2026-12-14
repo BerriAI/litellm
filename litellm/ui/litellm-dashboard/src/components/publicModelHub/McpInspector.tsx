@@ -5,14 +5,10 @@ import { useTranslation } from "react-i18next";
 import type { MCPServerData } from "@/components/PublicModelHubTableColumns";
 
 import { mcpAuthLabel } from "./hubFormat";
-import { CodeBlock, EndpointField, Facts, PaneSection } from "./HubParts";
+import { CodeBlock, Facts, PaneSection } from "./HubParts";
 import { mcpEndpoint, mcpSnippet } from "./hubSnippets";
+import { HubUrlField } from "./HubHeader";
 import { InspectorHeader } from "./InspectorHeader";
-
-export function serverDescription(server: MCPServerData) {
-  const description = server.mcp_info?.description;
-  return typeof description === "string" ? description : undefined;
-}
 
 export function McpInspector({ server }: { server: MCPServerData }) {
   const { t } = useTranslation();
@@ -21,7 +17,7 @@ export function McpInspector({ server }: { server: MCPServerData }) {
       <InspectorHeader
         title={server.name}
         copyLabel={t("publicModelHub.mcpInspector.copyName")}
-        description={serverDescription(server)}
+        description={server.description}
       />
       <Facts
         groups={[
@@ -32,7 +28,7 @@ export function McpInspector({ server }: { server: MCPServerData }) {
           ],
         ]}
       />
-      <EndpointField id={`mcp-endpoint-${server.server_id}`} value={mcpEndpoint(server)} />
+      <HubUrlField endpoint={mcpEndpoint(server)} />
       <PaneSection title={t("publicModelHub.mcpInspector.connect")}>
         <CodeBlock code={mcpSnippet(server)} />
       </PaneSection>

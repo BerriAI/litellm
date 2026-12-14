@@ -2105,42 +2105,6 @@ class TestProxySettingEndpoints:
         stored_settings = json.loads(call_args.kwargs["data"]["create"]["ui_settings"])
         assert stored_settings["require_auth_for_public_ai_hub"] is True
 
-    def test_public_ai_hub_agents_and_mcp_are_off_until_an_admin_turns_them_on(
-        self, mock_auth, monkeypatch
-    ):
-        from unittest.mock import AsyncMock
-
-        from litellm.proxy._types import UserAPIKeyAuth
-        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-
-        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
-            user_id="test-user-123",
-            user_role=LitellmUserRoles.PROXY_ADMIN,
-        )
-        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
-        mock_prisma = _ui_settings_prisma()
-        mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
-        mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
-        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
-
-        try:
-            before = client.get("/get/ui_settings")
-            invalid = client.patch("/update/ui_settings", json={"show_agents_and_mcp_on_public_ai_hub": "true"})
-            assert invalid.status_code == 422
-            mock_prisma.db.litellm_uisettings.upsert.assert_not_called()
-            response = client.patch(
-                "/update/ui_settings",
-                json={"show_agents_and_mcp_on_public_ai_hub": True},
-            )
-        finally:
-            app.dependency_overrides.clear()
-
-        assert before.json()["values"]["show_agents_and_mcp_on_public_ai_hub"] is False
-        assert response.status_code == 200
-        call_args = mock_prisma.db.litellm_uisettings.upsert.call_args
-        stored_settings = json.loads(call_args.kwargs["data"]["create"]["ui_settings"])
-        assert stored_settings["show_agents_and_mcp_on_public_ai_hub"] is True
-
     def test_update_ui_settings_persists_forward_llm_provider_auth_headers(
         self, mock_auth, monkeypatch
     ):
@@ -5034,6 +4998,8 @@ class TestMoyaiUrlSetting:
     ("usage_default_time_range", None, "last_30_days", "month_to_date"),
     ("usage_default_time_range", "last_7_days", "month_to_date", "month_to_date"),
     ("usage_default_time_range", None, "year_to_date", "month_to_date"),
+    ("show_agents_and_mcp_on_public_ai_hub", None, True, False),
+    ("show_agents_and_mcp_on_public_ai_hub", True, False, False),
     ("disable_aria", None, False, False),
     ("disable_aria", None, True, False),
     ("disable_aria", False, True, False),
@@ -5084,7 +5050,9 @@ def test_ui_setting_round_trips_without_overwriting_other_settings(
 
 
 @pytest.mark.parametrize("submitted", ["invalid", None, 7])
-@pytest.mark.parametrize("setting", ("usage_default_time_range", "disable_aria", "aria_internal_user_access"))
+@pytest.mark.parametrize("setting", (
+    "usage_default_time_range", "disable_aria", "aria_internal_user_access", "show_agents_and_mcp_on_public_ai_hub",
+))
 def test_ui_setting_rejects_invalid_values_without_writing(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, submitted: object, setting: str,
 ) -> None:
@@ -5109,7 +5077,10 @@ def test_ui_setting_rejects_invalid_values_without_writing(
 
 
 @pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY])
-@pytest.mark.parametrize("setting,value", (("usage_default_time_range", "month_to_date"), ("disable_aria", True), ("aria_internal_user_access", "none")))
+@pytest.mark.parametrize("setting,value", (
+    ("usage_default_time_range", "month_to_date"), ("disable_aria", True), ("aria_internal_user_access", "none"),
+    ("show_agents_and_mcp_on_public_ai_hub", True),
+))
 def test_ui_setting_cannot_be_changed_by_non_admins(
     mock_auth: None, monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, setting: str, value: str | bool,
 ) -> None:
@@ -5132,14 +5103,16 @@ def test_ui_setting_cannot_be_changed_by_non_admins(
         app.dependency_overrides.clear()
 
 
-@pytest.mark.parametrize("setting,stored,configured", (
-    ("usage_default_time_range", "today", "month_to_date"),
-    ("disable_aria", False, True),
-    ("disable_aria", True, False),
-    ("aria_internal_user_access", "own_and_team_usage", "none"),
+@pytest.mark.parametrize("setting,stored,configured,expected", (
+    ("usage_default_time_range", "today", "month_to_date", "month_to_date"),
+    ("show_agents_and_mcp_on_public_ai_hub", False, "true", True),
+    ("show_agents_and_mcp_on_public_ai_hub", True, "false", False),
+    ("disable_aria", False, True, True),
+    ("disable_aria", True, False, False),
+    ("aria_internal_user_access", "own_and_team_usage", "none", "none"),
 ))
 def test_ui_setting_reports_config_precedence(
-    mock_auth: None, monkeypatch: pytest.MonkeyPatch, setting: str, stored: str | bool, configured: str | bool,
+    mock_auth: None, monkeypatch: pytest.MonkeyPatch, setting: str, stored: str | bool, configured: str | bool, expected: str | bool,
 ) -> None:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
@@ -5156,7 +5129,7 @@ def test_ui_setting_reports_config_precedence(
     monkeypatch.setattr(proxy_server.proxy_config, "settings", settings)
     response: Final = client.get("/get/ui_settings")
     assert response.status_code == 200, response.text
-    assert response.json()["values"][setting] == configured
+    assert response.json()["values"][setting] == expected
     assert response.json()["source"][setting] == "config"
 
 

@@ -325,7 +325,11 @@ describe("UISettings", () => {
     expect(toast.success).toHaveBeenCalledWith("UI settings updated successfully");
   });
 
-  it("should toggle require auth for public AI Hub setting and call update", () => {
+  it.each([
+    ["Require authentication for public AI Hub", "require_auth_for_public_ai_hub"],
+    ["Show Agent Hub and MCP Hub on public AI Hub", "show_agents_and_mcp_on_public_ai_hub"],
+  ])("enables %s", (name, key) => {
+    mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
     const mutateMock = vi.fn((_settings, options) => {
       options?.onSuccess?.();
     });
@@ -338,14 +342,15 @@ describe("UISettings", () => {
 
     render(<UISettings />);
 
-    const toggle = screen.getByRole("switch", { name: "Require authentication for public AI Hub" });
+    const toggle = screen.getByRole("switch", { name });
+    expect(toggle).not.toBeChecked();
 
     act(() => {
       fireEvent.click(toggle);
     });
 
     expect(mutateMock).toHaveBeenCalledWith(
-      { require_auth_for_public_ai_hub: true },
+      { [key]: true },
       expect.objectContaining({
         onSuccess: expect.any(Function),
         onError: expect.any(Function),
@@ -355,50 +360,29 @@ describe("UISettings", () => {
   });
 
   it.each([
-    { userRole: "proxy_admin", isViewOnly: true },
-    { userRole: "internal_user", isViewOnly: false },
-  ])("hides the public catalogs switch for a non-editing $userRole", (role) => {
-    mockUseAuthorized.mockReturnValue({ ...role, accessToken: "test-token" });
-    render(<UISettings />);
-    expect(
-      screen.queryByRole("switch", { name: /Agent Hub and MCP Hub|List published agents and MCP servers/ }),
-    ).not.toBeInTheDocument();
-  });
-
-  it("hides the public catalogs switch when the proxy does not support it", () => {
-    mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
-    mockUseUISettings.mockReturnValue(buildSettingsResponse({ data: { values: {} } }));
-    render(<UISettings />);
-    expect(
-      screen.queryByRole("switch", { name: /Agent Hub and MCP Hub|List published agents and MCP servers/ }),
-    ).not.toBeInTheDocument();
-  });
-
-  it("turns on Agent Hub and MCP Hub for the public AI Hub", () => {
-    mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
-    const mutateMock = vi.fn();
-    mockUseUpdateUISettings.mockReturnValue({ mutate: mutateMock, isPending: false, error: null });
-
-    render(<UISettings />);
-
-    const toggle = screen.getByRole("switch", { name: "Show Agent Hub and MCP Hub on public AI Hub" });
-    expect(toggle).not.toBeChecked();
-    fireEvent.click(toggle);
-
-    expect(mutateMock).toHaveBeenCalledWith({ show_agents_and_mcp_on_public_ai_hub: true }, expect.any(Object));
-  });
+    { userRole: "proxy_admin", isViewOnly: true, supported: true },
+    { userRole: "internal_user", isViewOnly: false, supported: true },
+    { userRole: "proxy_admin", isViewOnly: false, supported: false },
+  ])(
+    "hides the catalog switch when unavailable to $userRole (viewOnly=$isViewOnly, supported=$supported)",
+    ({ supported, ...role }) => {
+      mockUseAuthorized.mockReturnValue({ ...role, accessToken: "test-token" });
+      if (!supported) mockUseUISettings.mockReturnValue(buildSettingsResponse({ data: { values: {} } }));
+      render(<UISettings />);
+      expect(screen.queryByRole("switch", { name: /Agent Hub and MCP Hub/ })).not.toBeInTheDocument();
+    },
+  );
 
   it("keeps a configuration-owned Agent Hub and MCP Hub switch read-only", () => {
     mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
-    mockUseUISettings.mockReturnValue(
-      buildSettingsResponse({
-        data: {
-          ...buildSettingsResponse().data,
-          values: { show_agents_and_mcp_on_public_ai_hub: true },
-          source: { show_agents_and_mcp_on_public_ai_hub: "config" },
-        },
-      }),
-    );
+    const { data } = buildSettingsResponse();
+    mockUseUISettings.mockReturnValue({
+      data: {
+        ...data,
+        values: { show_agents_and_mcp_on_public_ai_hub: true },
+        source: { show_agents_and_mcp_on_public_ai_hub: "config" },
+      },
+    });
     render(<UISettings />);
 
     const toggle = screen.getByRole("switch", { name: "Show Agent Hub and MCP Hub on public AI Hub" });

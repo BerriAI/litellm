@@ -179,22 +179,12 @@ test.describe("Public model hub (/ui/model_hub_table)", () => {
     page,
     request,
   }) => {
-    const show = async (shown: boolean) => {
-      const saved = await request.patch("/update/ui_settings", {
+    const setCatalogs = (visible: boolean) =>
+      request.patch("/update/ui_settings", {
         headers: { Authorization: `Bearer ${masterKey()}` },
-        data: { show_agents_and_mcp_on_public_ai_hub: shown },
+        data: { show_agents_and_mcp_on_public_ai_hub: visible },
       });
-      expect(saved.ok(), `UI setting update failed (${saved.status()})`).toBe(
-        true,
-      );
-    };
-    const reads = new Set<string>();
-    page.on("request", (request) => {
-      const path = new URL(request.url()).pathname;
-      if (path.endsWith("/public/agent_hub")) reads.add("agents");
-      if (path.endsWith("/public/mcp_hub")) reads.add("mcp");
-    });
-    await show(true);
+    await expect(await setCatalogs(true)).toBeOK();
     try {
       await page.goto("/ui/model_hub_table?tab=agents");
       await dismissFeedbackPopup(page);
@@ -204,18 +194,12 @@ test.describe("Public model hub (/ui/model_hub_table)", () => {
         "MCP Hub",
         "Skills Hub",
       ]);
-      await expect(
-        page.getByRole("textbox", { name: "Search agents", exact: true }),
-      ).toBeVisible();
-      await expect.poll(() => [...reads]).toEqual(["agents"]);
-      await page.getByRole("tab", { name: "MCP Hub", exact: true }).click();
-      await expect(
-        page.getByRole("textbox", { name: "Search MCP servers", exact: true }),
-      ).toBeVisible();
+      await expect(page.getByRole("textbox", { name: "Search agents" })).toBeVisible();
+      await page.getByRole("tab", { name: "MCP Hub" }).click();
+      await expect(page.getByRole("textbox", { name: "Search MCP servers" })).toBeVisible();
       await expect(page).toHaveURL(/tab=mcp$/);
-      await expect.poll(() => [...reads]).toEqual(["agents", "mcp"]);
     } finally {
-      await show(false);
+      await expect(await setCatalogs(false)).toBeOK();
     }
   });
 });

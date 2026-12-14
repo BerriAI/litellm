@@ -8765,8 +8765,6 @@
     "catalog": {
       "modelHub": "模型中心",
       "skillsHub": "技能中心",
-      "agentHub": "智能体中心",
-      "mcpHub": "MCP 中心",
       "eyebrow": "LiteLLM 目录",
       "quickStart": "LiteLLM 快速入门",
       "moreNavigation": "更多导航",
@@ -8816,7 +8814,6 @@
       "mcpServer": "MCP 服务器",
       "allSkillTags": "全部技能标签",
       "allTransports": "全部传输方式",
-      "loading": "正在加载{{noun}}…",
       "agentCount_one": "{{count}} 个智能体",
       "agentCount_other": "{{count}} 个智能体",
       "mcpServerCount_one": "{{count}} 个 MCP 服务器",

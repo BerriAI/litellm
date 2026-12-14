@@ -9049,8 +9049,6 @@
     "catalog": {
       "modelHub": "Model Hub",
       "skillsHub": "Skills Hub",
-      "agentHub": "Agent Hub",
-      "mcpHub": "MCP Hub",
       "eyebrow": "The LiteLLM catalog",
       "quickStart": "Quick start with LiteLLM",
       "moreNavigation": "More navigation",
@@ -9100,7 +9098,6 @@
       "mcpServer": "MCP server",
       "allSkillTags": "All skill tags",
       "allTransports": "All transports",
-      "loading": "Loading {{noun}}…",
       "agentCount_one": "{{count}} agent",
       "agentCount_other": "{{count}} agents",
       "mcpServerCount_one": "{{count}} MCP server",

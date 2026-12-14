@@ -452,7 +452,31 @@ export const getPublicAgentHubColumns = (): ColumnDef<AgentCard>[] => [
       </span>
     ),
   },
-  ...getAgentMetadataColumns(),
+  {
+    id: "version",
+    accessorKey: "version",
+    meta: { title: i18n.t("aiHub.publicModelHubColumns.agents.version") },
+    header: ({ column }) => (
+      <DataTableSortHeader column={column} title={i18n.t("aiHub.publicModelHubColumns.agents.version")} />
+    ),
+    size: 90,
+    enableSorting: true,
+    sortingFn: "alphanumeric",
+    cell: ({ row }) => <span className="text-sm">{row.original.version}</span>,
+  },
+  {
+    id: "provider",
+    meta: { title: i18n.t("aiHub.publicModelHubColumns.agents.provider") },
+    header: i18n.t("aiHub.publicModelHubColumns.agents.provider"),
+    size: 130,
+    enableSorting: false,
+    cell: ({ row }) =>
+      row.original.provider ? (
+        <span className="text-sm font-medium">{row.original.provider.organization}</span>
+      ) : (
+        <span className="text-xs text-muted-foreground">-</span>
+      ),
+  },
   {
     id: "skills",
     meta: { title: i18n.t("aiHub.publicModelHubColumns.agents.skills"), skeleton: "chips" },
@@ -487,35 +511,9 @@ export const getPublicAgentHubColumns = (): ColumnDef<AgentCard>[] => [
   },
 ];
 
-export const getAgentMetadataColumns = (): ColumnDef<AgentCard>[] => [
-  {
-    id: "version",
-    accessorKey: "version",
-    meta: { title: i18n.t("aiHub.publicModelHubColumns.agents.version") },
-    header: ({ column }) => (
-      <DataTableSortHeader column={column} title={i18n.t("aiHub.publicModelHubColumns.agents.version")} />
-    ),
-    size: 90,
-    enableSorting: true,
-    sortingFn: "alphanumeric",
-    cell: ({ row }) => <span className="text-sm">{row.original.version}</span>,
-  },
-  {
-    id: "provider",
-    meta: { title: i18n.t("aiHub.publicModelHubColumns.agents.provider") },
-    header: i18n.t("aiHub.publicModelHubColumns.agents.provider"),
-    size: 130,
-    enableSorting: false,
-    cell: ({ row }) =>
-      row.original.provider ? (
-        <span className="text-sm font-medium">{row.original.provider.organization}</span>
-      ) : (
-        <span className="text-xs text-muted-foreground">-</span>
-      ),
-  },
-];
-
-export const getPublicMCPHubColumns = (): ColumnDef<MCPServerData>[] => [
+export const getPublicMCPHubColumns = (
+  authLabel: (value: string) => string = (value) => value,
+): ColumnDef<MCPServerData>[] => [
   {
     id: "server_name",
     accessorKey: "server_name",
@@ -549,12 +547,6 @@ export const getPublicMCPHubColumns = (): ColumnDef<MCPServerData>[] => [
       );
     },
   },
-  ...getMcpMetadataColumns(),
-];
-
-export const getMcpMetadataColumns = (
-  authLabel: (value: string) => string = (value) => value,
-): ColumnDef<MCPServerData>[] => [
   {
     id: "transport",
     accessorKey: "transport",

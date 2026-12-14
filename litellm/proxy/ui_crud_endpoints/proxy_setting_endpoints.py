@@ -50,6 +50,7 @@ from litellm.proxy.common_utils.ui_theme_asset_store import (
 )
 from litellm.proxy.common_utils.validation_error_body import public_validation_errors
 from litellm.proxy.config_resolvers import FieldSource, SettingsStore, source_for
+from litellm.proxy.config_resolvers.settings_rules import coerce_bool
 from litellm.proxy.config_resolvers.settings_store import ConfigOwnedKeyError
 from litellm.proxy.config_resolvers.sso import (
     SSO_FIELD_ENV_VARS,
@@ -505,6 +506,8 @@ class UISettingsResponse(SettingsResponse):
     )
 
 
+PUBLIC_HUB_CATALOGS_SETTING: Final = "show_agents_and_mcp_on_public_ai_hub"
+
 # Allowlist of UI settings that can be stored
 ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "usage_default_time_range",
@@ -514,7 +517,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "allow_lens_self_opt_out",
     "enabled_ui_pages_internal_users",
     "require_auth_for_public_ai_hub",
-    "show_agents_and_mcp_on_public_ai_hub",
+    PUBLIC_HUB_CATALOGS_SETTING,
     "allow_public_health_readiness_details",
     "forward_client_headers_to_llm_api",
     "forward_llm_provider_auth_headers",
@@ -2185,9 +2188,9 @@ async def get_ui_settings(
         {
             **ui_settings,
             **{
-                key: proxy_config.settings[key]
-                for key in ALLOWED_UI_SETTINGS_FIELDS - {"allow_lens_self_opt_out"}
-                if key in proxy_config.settings
+                key: coerce_bool(value) if key == PUBLIC_HUB_CATALOGS_SETTING and isinstance(value, str) else value
+                for key, value in proxy_config.settings.items()
+                if key in ALLOWED_UI_SETTINGS_FIELDS and key != "allow_lens_self_opt_out"
             },
         }
     )
@@ -2320,7 +2323,11 @@ async def update_ui_settings(
     incoming: Final = {k: v for k, v in settings_dict.items() if k in ALLOWED_UI_SETTINGS_FIELDS}
     proxy_config.reject_config_owned_writes(
         section_name="general_settings",
-        changed_keys={k: v for k, v in incoming.items() if k in ("enable_moyai_ui", "artifacts_enabled")},
+        changed_keys={
+            k: v
+            for k, v in incoming.items()
+            if k in ("enable_moyai_ui", "artifacts_enabled", PUBLIC_HUB_CATALOGS_SETTING)
+        },
     )
 
     if domains or incoming.get("artifacts_enabled") is True:
