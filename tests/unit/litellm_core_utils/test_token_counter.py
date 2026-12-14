@@ -12,6 +12,7 @@ import time
 import wave
 from collections.abc import Callable, Collection, Mapping, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from datetime import date
 from itertools import chain
 from queue import SimpleQueue
 from typing import Final, Literal, cast
@@ -924,6 +925,26 @@ def test_token_counter_tools_match_billed_prompt_for_json_tool_chat_templates(
     )
 
     assert abs(counted - billed_prompt_tokens) <= billed_prompt_tokens * 0.05
+
+
+@pytest.mark.parametrize("model", ["DeepSeek-V4-Flash-0731", "databricks-qwen35-122b-a10b"])
+def test_token_counter_estimates_tool_schema_with_python_default(model: str) -> None:
+    tools: Final = [
+        _openai_tool(
+            {
+                "name": "find_event",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"when": {"type": "string", "format": "date", "default": date(2026, 1, 1)}},
+                },
+            }
+        )
+    ]
+    messages: Final = list(_USER_MESSAGES)
+
+    assert token_counter_new(model=model, messages=messages, tools=tools) > token_counter_new(
+        model=model, messages=messages
+    )
 
 
 @pytest.mark.parametrize(
