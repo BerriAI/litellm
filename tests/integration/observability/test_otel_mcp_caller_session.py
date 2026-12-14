@@ -85,6 +85,12 @@ def _sessions(spans: tuple[Span, ...], *selected: Callable[[Span], bool]) -> lis
     return [span["attributes"].get(SESSION) for span in spans if any(select(span) for select in selected)]
 
 
+def _attribute_names(spans: tuple[Span, ...]) -> Iterator[tuple[JsonValue, str]]:
+    for span in spans:
+        for name in span["attributes"]:
+            yield span["name"], name
+
+
 def _identities(spans: tuple[Span, ...], selected: Callable[[Span], bool]) -> list[tuple[JsonValue, JsonValue]]:
     return [(span["attributes"].get(SESSION), span["attributes"].get(CONVERSATION)) for span in spans if selected(span)]
 
@@ -300,9 +306,7 @@ def test_an_mcp_request_without_a_session_header_exports_no_session(
         assert outcome.error is None, outcome.raw
         spans: Final = _settled(audit_sinks.operator, trace_id, _is_transport, _is_tool_call)
 
-    assert [
-        (span["name"], name) for span in spans for name in (SESSION, CONVERSATION) if name in span["attributes"]
-    ] == []
+    assert [(span, name) for span, name in _attribute_names(spans) if name in (SESSION, CONVERSATION)] == []
 
 
 @on_every_backend
@@ -538,4 +542,4 @@ def test_a_collector_gets_no_langfuse_fields_on_mcp_spans(
         assert outcome.error is None, outcome.raw
         spans: Final = _settled(audit_sinks.operator, trace_id, _is_transport, _is_tool_call)
 
-    assert [(span["name"], name) for span in spans for name in span["attributes"] if name.startswith("langfuse.")] == []
+    assert [(span, name) for span, name in _attribute_names(spans) if name.startswith("langfuse.")] == []
