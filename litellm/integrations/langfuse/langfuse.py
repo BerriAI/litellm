@@ -1,5 +1,6 @@
 #### What this does ####
 #    On success, logs events to Langfuse
+import json
 import os
 import re
 import traceback
@@ -33,6 +34,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_langfuse_environment_value,
 )
 from litellm.litellm_core_utils.redact_messages import redact_user_api_key_info
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.secret_managers.main import str_to_bool
@@ -115,6 +117,17 @@ def _is_session_header_trace(trace_id: object, session_id: object, proxy_server_
         )
         for key, value in headers.items()
     )
+
+
+def caller_tag_list(value: object) -> tuple[str, ...]:
+    parsed: Final = (
+        safe_json_loads(value, default=value) if isinstance(value, str) and value.strip().startswith("[") else value
+    )
+    if isinstance(parsed, list):
+        return tuple(tag if isinstance(tag, str) else json.dumps(tag, default=str) for tag in parsed)
+    if isinstance(parsed, str) and parsed:
+        return tuple(tag.strip() for tag in parsed.split(",")) if "," in parsed else (parsed,)
+    return ()
 
 
 def langfuse_trace_metadata(metadata: object, proxy_server_request: object) -> Mapping[str, object]:
@@ -490,8 +503,8 @@ class LangFuseLogger:
     @staticmethod
     def add_metadata_from_header(litellm_params: dict, metadata: dict) -> dict[str, object]:
         """
-        Adds metadata from proxy request headers to Langfuse logging if keys start with "langfuse_"
-        and overwrites litellm_params.metadata if already included.
+        Returns the metadata with proxy request headers that start with "langfuse_" laid over it.
+        The request's own metadata is left as it is, since the router reuses it for the next attempt.
 
         For example if you want to append your trace to an existing `trace_id` via header, send
         `headers: { ..., langfuse_existing_trace_id: your-existing-trace-id }` via proxy request.
@@ -502,21 +515,19 @@ class LangFuseLogger:
         if litellm_params.get("proxy_server_request") is None:
             return metadata
 
-        if metadata is None:
-            metadata = {}
+        proxy_headers: Final = as_str_mapping(litellm_params.get("proxy_server_request", {}).get("headers")) or {}
+        header_metadata: Final = {
+            header.replace("langfuse_", "", 1): value
+            for header, value in proxy_headers.items()
+            if header.startswith("langfuse_")
+        }
+        for trace_param_key in header_metadata:
+            if metadata is not None and trace_param_key in metadata:
+                verbose_logger.warning("Overwriting Langfuse `%s` from request header", trace_param_key)
+            else:
+                verbose_logger.debug("Found Langfuse `%s` in request header", trace_param_key)
 
-        proxy_headers: Final = litellm_params.get("proxy_server_request", {}).get("headers", {}) or {}
-
-        for metadata_param_key in proxy_headers:
-            if metadata_param_key.startswith("langfuse_"):
-                trace_param_key = metadata_param_key.replace("langfuse_", "", 1)
-                if trace_param_key in metadata:
-                    verbose_logger.warning("Overwriting Langfuse `%s` from request header", trace_param_key)
-                else:
-                    verbose_logger.debug("Found Langfuse `%s` in request header", trace_param_key)
-                metadata[trace_param_key] = proxy_headers.get(metadata_param_key)
-
-        return metadata
+        return {**(metadata or {}), **header_metadata}
 
     def log_event_on_langfuse(
         self,
@@ -714,7 +725,7 @@ class LangFuseLogger:
                 StandardLoggingPayload | None,
                 kwargs.get("standard_logging_object", None),
             )
-            tags = self._get_langfuse_tags(standard_logging_object=standard_logging_object)
+            tags = self._get_langfuse_tags(standard_logging_object=standard_logging_object, metadata=metadata)
 
             allowlisted_metadata: Final[StandardLoggingMetadata | Mapping[str, object]] = (
                 standard_logging_object["metadata"] if standard_logging_object is not None else _NO_METADATA
@@ -1085,10 +1096,10 @@ class LangFuseLogger:
     @staticmethod
     def _get_langfuse_tags(
         standard_logging_object: StandardLoggingPayload | None,
+        metadata: Mapping[str, object] = _NO_METADATA,
     ) -> list[str]:
-        if standard_logging_object is None:
-            return []
-        return standard_logging_object.get("request_tags", []) or []
+        request_tags: Final = (standard_logging_object or {}).get("request_tags") or []
+        return list(dict.fromkeys((*caller_tag_list(metadata.get("tags")), *request_tags)))
 
     def add_default_langfuse_tags(self, tags: list[str], kwargs: Mapping[str, object], metadata) -> list[str]:
         """

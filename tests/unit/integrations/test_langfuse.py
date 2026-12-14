@@ -1877,8 +1877,7 @@ def test_session_header_trace_provenance(headers, metadata, expected_id, level):
             assert span.attributes.get("session.id") == headers.get(
                 "langfuse_session_id", original_metadata.get("session_id")
             )
-        steering = {key[len("langfuse_") :]: value for key, value in headers.items() if key.startswith("langfuse_")}
-        assert data["metadata"] == {**original_metadata, **steering}
+        assert data["metadata"] == original_metadata
 
 
 def test_session_header_trace_without_call_id_keeps_session_alias():
@@ -1967,6 +1966,47 @@ def test_session_header_classifier_survives_non_string_header_keys():
     headers: Final = {7: "numeric key", "x-litellm-session-id": session}
     assert _is_session_header_trace(session, session, {"headers": headers}) is True
     assert _is_session_header_trace(session, session, {"headers": {7: "numeric key"}}) is False
+
+
+def test_tags_header_reaches_the_trace_ahead_of_the_request_tags():
+    logger, exporter = _steering_logger()
+    now = datetime.datetime.now()
+
+    logger.log_event_on_langfuse(
+        kwargs={
+            "call_type": "completion",
+            "litellm_params": {
+                "metadata": {"tags": ["team:a"]},
+                "proxy_server_request": {"headers": {"langfuse_tags": "org:x, agent:y"}},
+            },
+            "standard_logging_object": {"request_tags": ["team:a", "User-Agent: curl"], "metadata": {}},
+            "messages": [{"role": "user", "content": "the-input"}],
+            "optional_params": {},
+        },
+        response_obj=litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": "the-output"}}]),
+        start_time=now,
+        end_time=now,
+    )
+
+    assert list(_trace_params(_exported_span(logger, exporter))["tags"]) == [
+        "org:x",
+        "agent:y",
+        "team:a",
+        "User-Agent: curl",
+    ]
+
+
+def test_tags_header_leaves_the_request_tags_the_next_router_attempt_reuses():
+    request_metadata = {"tags": ["team:a"]}
+    litellm_params = {
+        "metadata": request_metadata,
+        "proxy_server_request": {"headers": {"langfuse_tags": "org:x,agent:y"}},
+    }
+
+    logged = LangFuseLogger.add_metadata_from_header(litellm_params, request_metadata)
+
+    assert logged["tags"] == "org:x,agent:y"
+    assert litellm_params["metadata"] == {"tags": ["team:a"]}
 
 
 def test_mask_input_header_false_keeps_the_prompt():
