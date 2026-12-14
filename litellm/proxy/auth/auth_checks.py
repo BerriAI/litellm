@@ -7389,9 +7389,10 @@ async def virtual_key_soft_budget_check(
 
     from litellm.proxy.proxy_server import get_current_spend
 
-    spend: Final = await get_current_spend(
-        counter_key=key_counter(str(valid_token.token)),
-        fallback_spend=valid_token.spend or 0.0,
+    cached_spend: Final = valid_token.spend or 0.0
+    spend: Final = max(
+        await get_current_spend(counter_key=key_counter(str(valid_token.token)), fallback_spend=cached_spend),
+        cached_spend,
     )
     native: Final = _native_budget_decision(
         {"check": "key_soft", "spend": spend, "soft_budget": valid_token.soft_budget}
