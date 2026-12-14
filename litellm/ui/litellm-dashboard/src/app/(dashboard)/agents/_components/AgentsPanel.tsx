@@ -6,6 +6,7 @@ import { Bot, Info, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getAgentsList, deleteAgentCall } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
+import { useUIConfig } from "@/app/(dashboard)/hooks/uiConfig/useUIConfig";
 import { isAdminRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
 import AgentsTable from "./AgentsTable";
@@ -47,6 +48,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
   const [healthCheckEnabled, setHealthCheckEnabled] = useState(false);
 
   const isAdmin = userRole ? isAdminRole(userRole) : false;
+  const { data: uiConfig } = useUIConfig();
 
   useEffect(() => {
     let cancelled = false;
@@ -163,6 +165,11 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
             <Plus />
             {t("agents.panel.addAgent")}
           </Button>
+          {userRole !== "org_admin" && uiConfig?.agent_discovery_enabled && (
+            <Button asChild variant="link">
+              <a href="./discovery/">{t("agents.panel.discovery")}</a>
+            </Button>
+          )}
         </div>
       )}
 

@@ -55,6 +55,9 @@ class Batch:
             claim = self._store.claim()
             if not claim:
                 break
+            if time.monotonic() >= deadline:
+                self._store.fail(claim, "unavailable", 5)
+                break
             try:
                 page = self._fetch(claim.source, claim.cursor)
             except PermissionError:

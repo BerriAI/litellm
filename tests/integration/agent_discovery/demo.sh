@@ -43,7 +43,9 @@ pg_ctl -D "$temp/db" -o "-p $PGPORT -k $PGHOST -c listen_addresses='' -F" -l "$t
 createdb "$PGDATABASE"
 cd "$temp"
 if [[ "${1:-}" == --suite ]]; then
-    python -m pytest --noconftest -q "$root/tests/unit/proxy/agent_endpoints/test_discovery_contracts.py" "$here"
+    node "$here/governance.mjs"
+    python -m pytest --noconftest -q "$root/tests/unit/proxy/agent_endpoints"/test_discovery_*.py \
+        "$root/tests/unit/proxy/agent_discovery" "$here"
     exit
 fi
 cat > "$CONFIG_FILE_PATH" <<'YAML'
