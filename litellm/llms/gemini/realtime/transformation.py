@@ -2010,7 +2010,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             input_tx: Final = server_content.get("inputTranscription")
             if isinstance(input_tx, dict) and input_tx.get("text"):
                 transcription_usage: Final = self._consume_input_transcription_usage(
-                    model, as_str_mapping(json_message.get("usageMetadata"))
+                    model, as_str_mapping(server_frame.get("usageMetadata"))
                 )
                 returned_message.append(
                     cast(
