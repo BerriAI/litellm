@@ -5327,6 +5327,34 @@ class TestGetRequestRouteTemplate:
         assert get_request_route_template(req) is None
 
 
+@pytest.mark.parametrize(
+    ("root_path", "dispatched"),
+    [
+        ("/v1/", "/v1/messages"),
+        ("/v1", "/messages"),
+        ("/", "/v1/messages"),
+        ("", "/v1/messages"),
+    ],
+)
+def test_request_route_is_the_route_the_request_is_dispatched_to(root_path: str, dispatched: str) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from litellm.proxy.auth.auth_utils import get_request_route
+
+    app: Final = FastAPI(root_path=root_path)
+
+    def seen(request: Request) -> dict[str, str]:
+        return {"dispatched": request.scope["route"].path, "auth": get_request_route(request)}
+
+    app.add_api_route("/v1/messages", seen, methods=["POST"])
+    app.add_api_route("/messages", seen, methods=["POST"])
+
+    response: Final = TestClient(app).post("/v1/messages")
+
+    assert response.json() == {"dispatched": dispatched, "auth": dispatched}
+
+
 class TestIsRequestBodySafeBlocksModelList:
     """model_list is an SDK-only field with no proxy API meaning; it must
     be rejected from the request body regardless of any opt-in."""
@@ -5635,6 +5663,95 @@ class TestIsSsoProviderFullyConfigured:
         monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "ms-secret")
         monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
         assert is_sso_provider_fully_configured() is True
+
+    def test_microsoft_ready_reads_secret_from_secret_manager_without_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+
+        import litellm
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+        class _MapSecretManager(CustomSecretManager):
+            def __init__(self, values: dict[str, str]) -> None:
+                self._values = values
+
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
+                return self._values.get(secret_name)
+
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
+                return self._values.get(secret_name)
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-client")
+        monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
+        monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+        monkeypatch.setattr(
+            litellm,
+            "secret_manager_client",
+            _MapSecretManager({"MICROSOFT_CLIENT_SECRET": "sm-ms-secret"}),
+        )
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(
+            litellm,
+            "_key_management_settings",
+            KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+        )
+
+        assert is_sso_provider_fully_configured() is True
+        assert "MICROSOFT_CLIENT_SECRET" not in os.environ
+
+    def test_microsoft_ready_falls_back_to_env_when_secret_manager_misses(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.proxy.auth.auth_utils import is_sso_provider_fully_configured
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+        class _EmptySecretManager(CustomSecretManager):
+            def sync_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
+                return None
+
+            async def async_read_secret(
+                self,
+                secret_name: str,
+                optional_params: dict[str, object] | None = None,
+                timeout: float | int | None = None,
+            ) -> str | None:
+                return None
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_ID", "ms-client")
+        monkeypatch.setenv("MICROSOFT_TENANT", "ms-tenant")
+        monkeypatch.setattr(litellm, "secret_manager_client", _EmptySecretManager())
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(
+            litellm,
+            "_key_management_settings",
+            KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
+        )
+
+        monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "env-ms-secret")
+        assert is_sso_provider_fully_configured() is True
+
+        monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
+        assert is_sso_provider_fully_configured() is False
 
 
 class TestIsRequestBodySafeBlocksAwsIdentitySelectors:

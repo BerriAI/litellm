@@ -53,6 +53,7 @@ pub trait BaseAudioTranscriptionConfig: Sync {
     fn validate_environment(
         &self,
         headers: Headers,
+        api_key: Option<&str>,
         model: &str,
         optional_params: &Map<String, Value>,
         env_lookup: &dyn Fn(&str) -> Option<String>,

@@ -22,7 +22,11 @@ from starlette.responses import Response
 from litellm.caching.caching import DualCache
 from litellm.llms.base_llm.auth.jwt_signing import rfc7638_thumbprint
 from litellm.proxy.auth.dpop import access_token_hash
-from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
+from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    decrypt_bearer_token,
+    encrypt_bearer_token,
+    encrypt_value_helper,
+)
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     _AUTH_CODE_DEBUG_KEY,
     ACCESS_TOKEN_TOKEN_TYPE,
@@ -1127,7 +1131,11 @@ async def _finish_connect_page(response, scoped_server=None):
 def _sealed_wire_json(sealed, prefix, debug_key):
     from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 
-    raw = decrypt_value_helper(sealed.removeprefix(prefix), debug_key, return_original_value=False)
+    raw = (
+        decrypt_bearer_token(sealed, prefix=prefix)
+        if prefix == GATEWAY_AUTH_CODE_PREFIX
+        else decrypt_value_helper(sealed.removeprefix(prefix), debug_key, return_original_value=False)
+    )
     assert isinstance(raw, str)
     return json.loads(raw)
 
@@ -1164,23 +1172,25 @@ def test_legacy_server_scope_payloads_open_as_single_server_ids():
         "exp": 2,
         "resource_server_id": "server-1",
     }
-    encrypted_code_payload: Final = encrypt_value_helper(json.dumps(code_payload))
-    assert isinstance(encrypted_code_payload, str)
+    encrypted_code_payload: Final = encrypt_bearer_token(
+        json.dumps(code_payload),
+        prefix=GATEWAY_AUTH_CODE_PREFIX,
+    )
     opened_code: Final = _open_sealed(
-        f"{GATEWAY_AUTH_CODE_PREFIX}{encrypted_code_payload}",
+        encrypted_code_payload,
         GATEWAY_AUTH_CODE_PREFIX,
         _GatewayAuthCode,
         _AUTH_CODE_DEBUG_KEY,
     )
     assert opened_code is not None
     assert opened_code.resource_server_ids == ("server-1",)
-    rejected_code_payload: Final = encrypt_value_helper(
-        json.dumps(code_payload | {"resource_server_ids": ["server-1"]})
+    rejected_code_payload: Final = encrypt_bearer_token(
+        json.dumps(code_payload | {"resource_server_ids": ["server-1"]}),
+        prefix=GATEWAY_AUTH_CODE_PREFIX,
     )
-    assert isinstance(rejected_code_payload, str)
     assert (
         _open_sealed(
-            f"{GATEWAY_AUTH_CODE_PREFIX}{rejected_code_payload}",
+            rejected_code_payload,
             GATEWAY_AUTH_CODE_PREFIX,
             _GatewayAuthCode,
             _AUTH_CODE_DEBUG_KEY,
@@ -4378,3 +4388,43 @@ async def test_an_agent_refusal_at_redemption_leaves_the_assertion_unused() -> N
     served: Final = await _redeem_assertion_native(_Minter(), _Redeemer(), cache=cache)
 
     assert (refused.status_code, served.status_code) == (400, 200)
+
+
+@pytest.mark.asyncio
+async def test_gateway_auth_code_rejects_generic_and_reprefixed_ciphertexts() -> None:
+    now: Final = int(datetime.now(timezone.utc).timestamp())
+    payload: Final = json.dumps(
+        {
+            "user_id": "u1",
+            "client_id": "llm_dcrc_x",
+            "redirect_uri": REDIRECT_URI,
+            "code_challenge": CODE_CHALLENGE,
+            "jti": "forged-jti",
+            "iat": now,
+            "exp": now + GATEWAY_AUTH_CODE_TTL_SECONDS,
+        }
+    )
+    generic_ciphertext: Final = encrypt_value_helper(payload)
+    assert isinstance(generic_ciphertext, str)
+    forged_from_generic: Final = f"{GATEWAY_AUTH_CODE_PREFIX}{generic_ciphertext}"
+    other_purpose_ciphertext: Final = encrypt_bearer_token(payload, prefix="llm_other_")
+    reprefixed: Final = f"{GATEWAY_AUTH_CODE_PREFIX}{other_purpose_ciphertext.removeprefix('llm_other_')}"
+
+    assert _open_sealed(forged_from_generic, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
+    assert _open_sealed(reprefixed, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
+
+    for bad_code in (forged_from_generic, reprefixed):
+        response: Final = await aggregate_token(
+            request=_request("/token", method="POST"),
+            grant_type="authorization_code",
+            code=bad_code,
+            redirect_uri=REDIRECT_URI,
+            client_id="llm_dcrc_x",
+            code_verifier=CODE_VERIFIER,
+            refresh_token=None,
+            master_key=MASTER_KEY,
+            reload_user=_reload_user_active,
+            cache=DualCache(),
+        )
+        assert response.status_code == 400
+        assert json.loads(response.body)["error"] == "invalid_grant"
