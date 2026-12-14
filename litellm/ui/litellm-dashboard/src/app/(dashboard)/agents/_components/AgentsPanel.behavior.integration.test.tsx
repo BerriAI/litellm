@@ -966,6 +966,52 @@ describe("AgentsPanel", () => {
         expect(screen.queryByRole("cell", { name: "bot-0" })).not.toBeInTheDocument();
       });
 
+      it("keeps unfiltered rows pending while waiting for the first health read", async () => {
+        vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [refundBot] });
+        const { list, decide, user } = await openCreates(1);
+        await decide(0);
+        const toggle = screen.getByRole("switch");
+        await user.click(toggle);
+
+        expect(toggle).toHaveAttribute("aria-disabled", "true");
+        expect(screen.getByText("refund-bot")).toBeInTheDocument();
+        list.mockImplementation(async (_, healthy) => ({ agents: healthy ? [] : [refundBot] }));
+        await advance();
+        expect(toggle).not.toHaveAttribute("aria-disabled", "true");
+        expect(screen.queryByText("refund-bot")).not.toBeInTheDocument();
+      });
+
+      it("keeps pending health through a subsequent decision", async () => {
+        vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [refundBot] });
+        const { list, decide, user } = await openCreates(2);
+        await decide(0);
+        await user.click(screen.getByRole("switch"));
+        await decide(1, false);
+
+        expect(screen.getByText("refund-bot")).toBeInTheDocument();
+        list.mockImplementation(async (_, healthy) => ({ agents: healthy ? [] : [refundBot] }));
+        await advance();
+        expect(screen.queryByText("refund-bot")).not.toBeInTheDocument();
+      });
+
+      it("uses the latest rows for the final health read when deployment retries fail", async () => {
+        vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [refundBot] });
+        const { list, decide, user } = await openCreates(1);
+        await user.click(screen.getByRole("switch"));
+        list.mockResolvedValueOnce({ agents: [{ ...refundBot, agent_name: "updated-bot" }] });
+        list.mockImplementation(async (_, healthy) => {
+          if (healthy) return { agents: [refundBot] };
+          throw new Error("list unavailable");
+        });
+        await decide(0);
+        expect(screen.getByText("updated-bot")).toBeInTheDocument();
+        await advance();
+
+        expect(list).toHaveBeenLastCalledWith("test-token", true);
+        expect(screen.getByText("updated-bot")).toBeInTheDocument();
+        expect(screen.queryByText("refund-bot")).not.toBeInTheDocument();
+      });
+
       it("keeps the health filter through a retry interrupted by another decision", async () => {
         const { agents, list, decide, user } = await openCreates(2);
         await decide(0);
