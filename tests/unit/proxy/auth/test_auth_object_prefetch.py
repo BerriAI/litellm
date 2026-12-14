@@ -29,6 +29,7 @@ from tests.unit.proxy.rust_auth_stores import (
     FakeTeamStore,
     RustAuthStores,
     install_rust_auth_stores,
+    native_database_failure,
 )
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
@@ -262,6 +263,58 @@ async def test_team_misses_bypass_stale_batched_rows_with_change_requests_or_a_r
 
     assert team.max_budget == 55.0
     assert stores.team.lookups == [(TEAM_ID, replica)]
+
+
+@pytest.mark.asyncio
+async def test_ordinary_team_read_survives_a_writer_outage_without_caching_replica_data(
+    stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setenv("DATABASE_URL_READ_REPLICA", "fake-replica")
+    stores.team.rows[TEAM_ID] = TEAM_ROW
+    stores.team.writer = {TEAM_ID: native_database_failure("unreachable")}
+    cache = _cache(FakeAuthCache())
+    prisma = _prisma()
+
+    during = await get_team_object(team_id=TEAM_ID, prisma_client=prisma, user_api_key_cache=cache)
+    stores.team.writer = {TEAM_ID: {**TEAM_ROW, "max_budget": 55.0}}
+    after = await get_team_object(team_id=TEAM_ID, prisma_client=prisma, user_api_key_cache=cache)
+
+    assert (during.max_budget, after.max_budget) == (500.0, 55.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["explicit", "strict", "review", "invalid", "capacity"])
+async def test_team_reads_that_require_the_writer_never_use_the_replica(
+    stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.repositories.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_change_requests": mode == "review"})
+    monkeypatch.setenv("DATABASE_URL_READ_REPLICA", "fake-replica")
+    stores.team.rows[TEAM_ID] = TEAM_ROW
+    stores.team.writer = {
+        TEAM_ID: native_database_failure(
+            "other" if mode == "invalid" else "capacity" if mode == "capacity" else "unreachable"
+        )
+    }
+    token = require_strict_cache_refill() if mode == "strict" else None
+    try:
+        with pytest.raises(HTTPException) as failure:
+            await get_team_object(
+                team_id=TEAM_ID,
+                prisma_client=_prisma(),
+                user_api_key_cache=_cache(FakeAuthCache()),
+                check_db_only=mode == "explicit",
+            )
+        assert failure.value.status_code == 503
+        assert (TEAM_ID, False) not in stores.team.lookups
+    finally:
+        if token is not None:
+            release_strict_cache_refill(token)
 
 
 @pytest.mark.asyncio
