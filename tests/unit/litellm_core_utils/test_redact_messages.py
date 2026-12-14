@@ -2500,6 +2500,19 @@ def test_redaction_ignores_a_call_type_that_is_not_a_string() -> None:
     assert details["optional_params"] == _rerank_request()
 
 
+def test_redaction_reads_the_payload_call_type_when_the_request_one_is_unusable() -> None:
+    details: Final = {**_logged_request_details("arerank", _rerank_request()), "call_type": ["arerank"]}
+
+    perform_redaction(details, result=None)
+
+    assert details["standard_logging_object"]["model_parameters"] == {
+        "query": REDACTED_BY_LITELLM,
+        "documents": REDACTED_BY_LITELLM,
+        "instruction": REDACTED_BY_LITELLM,
+        "top_n": 3,
+    }
+
+
 @pytest.mark.parametrize("call_type", ["asearch", "avector_store_search", "aocr"])
 def test_redaction_keeps_query_and_documents_on_calls_that_are_not_rerank(call_type: str) -> None:
     details: Final = _logged_request_details(call_type, _rerank_request())
