@@ -2274,6 +2274,24 @@ class TestOpenTelemetry(unittest.TestCase):
 
         mock_tracer.start_span.assert_not_called()
 
+    @patch.dict(os.environ, {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": ""})
+    @patch("litellm.turn_off_message_logging", False)
+    def test_maybe_log_raw_request_skips_a_request_that_redacts_its_messages(self) -> None:
+        otel: Final = OpenTelemetry()
+        otel.message_logging = True
+        mock_tracer: Final = MagicMock()
+        otel.get_tracer_to_use_for_request = MagicMock(return_value=mock_tracer)
+        otel._to_ns = MagicMock(return_value=1234567890)
+
+        kwargs: Final = {
+            "litellm_params": {"metadata": {}},
+            "standard_callback_dynamic_params": {"turn_off_message_logging": True},
+            "additional_args": {"complete_input_dict": {"messages": [{"role": "user", "content": "VERMILION-42"}]}},
+        }
+        otel._maybe_log_raw_request(kwargs, {}, datetime.now(), datetime.now(), MagicMock())
+
+        mock_tracer.start_span.assert_not_called()
+
 
 class TestOpenTelemetryToNs(unittest.TestCase):
     """``_to_ns`` converts a span boundary to epoch nanoseconds. Service spans now

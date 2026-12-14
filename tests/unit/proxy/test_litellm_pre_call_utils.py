@@ -2171,10 +2171,10 @@ async def test_add_litellm_data_to_request_no_log_mode(
     headers: dict[str, str],
     auth_kwargs: dict[str, object],
     expected: tuple[object, bool],
-):
+) -> None:
     monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
     monkeypatch.setattr(litellm, "global_disable_no_log_param", global_disable_no_log_param)
-    request_mock = MagicMock(spec=Request)
+    request_mock: Final = MagicMock(spec=Request)
     request_mock.url = MagicMock()
     request_mock.url.path = "/v1/chat/completions"
     request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
@@ -2184,7 +2184,7 @@ async def test_add_litellm_data_to_request_no_log_mode(
     request_mock.client = MagicMock()
     request_mock.client.host = "127.0.0.1"
 
-    updated = await add_litellm_data_to_request(
+    updated: Final = await add_litellm_data_to_request(
         data={"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hello"}], **body},
         request=request_mock,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", **auth_kwargs),
@@ -2193,7 +2193,7 @@ async def test_add_litellm_data_to_request_no_log_mode(
         version="test-version",
     )
 
-    redacts = should_redact_message_logging(
+    redacts: Final = should_redact_message_logging(
         {
             "litellm_params": {"metadata": updated["metadata"]},
             "standard_callback_dynamic_params": initialize_standard_callback_dynamic_params(updated),

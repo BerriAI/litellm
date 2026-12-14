@@ -3,6 +3,7 @@ import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -102,20 +103,18 @@ class _Rig:
 
     def events(self, call: "_Call") -> tuple[Mapping[str, object], ...]:
         self.batches.extend(self.sink.drain())
+        logged: Final = chain.from_iterable(json.loads(batch.body) for batch in self.batches)
         return tuple(
-            event
-            for batch in self.batches
-            for event in json.loads(batch.body)
-            if event.get("litellm_call_id") == call.response.headers["x-litellm-call-id"]
+            event for event in logged if event.get("litellm_call_id") == call.response.headers["x-litellm-call-id"]
         )
 
     def counted_requests(self, call: "_Call") -> float:
         scrape: Final = self.proxy.request("GET", "/metrics/")
         assert scrape.status_code == 200, scrape.text
+        samples: Final = chain.from_iterable(family.samples for family in text_string_to_metric_families(scrape.text))
         return sum(
             sample.value
-            for family in text_string_to_metric_families(scrape.text)
-            for sample in family.samples
+            for sample in samples
             if sample.name == _REQUESTS_METRIC and sample.labels.get("api_key_alias") == call.alias
         )
 
