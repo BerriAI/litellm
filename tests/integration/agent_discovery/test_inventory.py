@@ -592,3 +592,44 @@ def test_partial_rollout_rejects_mixed_staged_vertex_projects(store, empty):
     assert not store.commit(store.claim(), terminal)
     assert names(store) == ["prior"]
     assert store.runs("blue")[0]["error"] == "invalid_page"
+
+
+@pytest.mark.parametrize("failure", ["project", "provider"])
+def test_expiry_during_rejection_preserves_claim_for_recovery(store, failure):
+    store.put("blue", SOURCE)
+    prefix = "projects/111/locations/us-central1/reasoningEngines/"
+    assert store.commit(store.claim(), page(prefix + "1", "next"))
+    claim = store.claim()
+    with store.connection() as conn:
+        conn.execute("CREATE SEQUENCE discovery.failure_started")
+        conn.execute("""
+            CREATE FUNCTION discovery.slow_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('discovery.failure_started');
+                PERFORM pg_sleep(0.8);
+                RETURN NEW;
+            END $$
+        """)
+        conn.execute("""
+            CREATE TRIGGER delay_failure BEFORE UPDATE OF status ON discovery.run
+            FOR EACH ROW EXECUTE FUNCTION discovery.slow_failure()
+        """)
+        conn.execute("UPDATE discovery.source SET lease_until = clock_timestamp() + interval '400 ms'")
+    try:
+        if failure == "provider":
+            accepted = store.fail(claim, "access_denied")
+        else:
+            accepted = store.commit(claim, page("projects/222/locations/us-central1/reasoningEngines/3"))
+        with store.connection() as conn:
+            assert conn.execute("SELECT is_called FROM discovery.failure_started").fetchone()["is_called"]
+    finally:
+        with store.connection() as conn:
+            conn.execute("DROP TRIGGER delay_failure ON discovery.run")
+            conn.execute("DROP FUNCTION discovery.slow_failure()")
+            conn.execute("DROP SEQUENCE discovery.failure_started")
+    assert not accepted
+    assert store.runs("blue")[0]["status"] == "running"
+    expire(store)
+    retry = store.claim()
+    assert retry.scan == claim.scan and retry.cursor == "next"
+    assert store.commit(retry, page(prefix + "2"))

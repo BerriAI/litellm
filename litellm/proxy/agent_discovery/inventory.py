@@ -1,5 +1,7 @@
 import hashlib
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Final, Literal
 from uuid import UUID, uuid4
@@ -23,7 +25,7 @@ class Claim:
     failures: int
 
 
-class _PageExpired(Exception):
+class _ClaimExpired(Exception):
     """Abort the entire transaction, including staged rows and the generation pointer."""
 
 
@@ -111,33 +113,47 @@ class Inventory(Store):
             ),
         )
 
-    def defer(self, claim: Claim) -> None:
-        with self.connection() as conn:
-            if self._consume(conn, claim):
-                conn.execute("UPDATE discovery.source SET due = clock_timestamp() WHERE name = %s", (claim.name,))
-
-    def fail(self, claim: Claim, error: str, retry_seconds: int | None = None) -> bool:
+    @contextmanager
+    def _claim_transaction(self, claim: Claim) -> Generator[tuple[Connection, DictRow | None], None, None]:
         with self.connection() as conn:
             state: Final = self._consume(conn, claim)
-            if not state:
-                return False
-            if retry_seconds:
-                conn.execute(
-                    """INSERT INTO discovery.cooldown AS c (scope, deadline)
-                       SELECT discovery.scope_key(definition), clock_timestamp() + make_interval(secs => %s)
-                       FROM discovery.source WHERE name = %s
-                       ON CONFLICT (scope) DO UPDATE SET deadline = greatest(c.deadline, excluded.deadline)""",
-                    (retry_seconds, claim.name),
-                )
-            if retry_seconds is None or claim.failures >= 4:
-                self._finish(conn, claim, error, state["pages"], retry_seconds or 0)
-            else:
-                conn.execute(
-                    """UPDATE discovery.source SET failures = failures + 1, needs_refresh = true, last_error = %s,
-                       retry_until = now() + make_interval(secs => %s), due = now() + make_interval(secs => %s) WHERE name = %s""",
-                    (error, retry_seconds, retry_seconds, claim.name),
-                )
-            return True
+            yield conn, state
+            # Even a rejection can wait for locks. Recheck before committing any claim outcome.
+            if state and not conn.execute("SELECT 1 WHERE clock_timestamp() < %s", (state["lease_until"],)).fetchone():
+                raise _ClaimExpired
+
+    def defer(self, claim: Claim) -> None:
+        try:
+            with self._claim_transaction(claim) as (conn, state):
+                if state:
+                    conn.execute("UPDATE discovery.source SET due = clock_timestamp() WHERE name = %s", (claim.name,))
+        except _ClaimExpired:
+            return
+
+    def fail(self, claim: Claim, error: str, retry_seconds: int | None = None) -> bool:
+        try:
+            with self._claim_transaction(claim) as (conn, state):
+                if not state:
+                    return False
+                if retry_seconds:
+                    conn.execute(
+                        """INSERT INTO discovery.cooldown AS c (scope, deadline)
+                           SELECT discovery.scope_key(definition), clock_timestamp() + make_interval(secs => %s)
+                           FROM discovery.source WHERE name = %s
+                           ON CONFLICT (scope) DO UPDATE SET deadline = greatest(c.deadline, excluded.deadline)""",
+                        (retry_seconds, claim.name),
+                    )
+                if retry_seconds is None or claim.failures >= 4:
+                    self._finish(conn, claim, error, state["pages"], retry_seconds or 0)
+                else:
+                    conn.execute(
+                        """UPDATE discovery.source SET failures = failures + 1, needs_refresh = true, last_error = %s,
+                           retry_until = now() + make_interval(secs => %s), due = now() + make_interval(secs => %s) WHERE name = %s""",
+                        (error, retry_seconds, retry_seconds, claim.name),
+                    )
+                return True
+        except _ClaimExpired:
+            return False
 
     @staticmethod
     def _same_project(conn: Connection, claim: Claim, page: Page) -> bool:
@@ -167,8 +183,7 @@ class Inventory(Store):
 
     def commit(self, claim: Claim, page: Page) -> bool:
         try:
-            with self.connection() as conn:
-                state: Final = self._consume(conn, claim)
+            with self._claim_transaction(claim) as (conn, state):
                 if not state:
                     return False
                 count: Final = state["pages"] + 1
@@ -195,12 +210,8 @@ class Inventory(Store):
                         (page.cursor, digest, count, claim.name),
                     )
                     conn.execute("UPDATE discovery.run SET pages = %s WHERE id = %s", (count, claim.scan))
-                # SQL writes can wait even after all ownership locks have been acquired.
-                valid: Final = conn.execute("SELECT 1 WHERE clock_timestamp() < %s", (state["lease_until"],)).fetchone()
-                if not valid:
-                    raise _PageExpired
                 return True
-        except _PageExpired:
+        except _ClaimExpired:
             return False
         except UniqueViolation:
             self.fail(claim, "invalid_page")
