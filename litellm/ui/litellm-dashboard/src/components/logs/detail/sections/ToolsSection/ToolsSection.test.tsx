@@ -4,7 +4,7 @@
 
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { parseToolsFromLog } from "./utils";
 import { ToolsSection } from "./ToolsSection";
 import { LogEntry } from "../../../types";
@@ -166,6 +166,26 @@ describe("ToolsSection rendering", () => {
     render(<ToolsSection log={logWithTools(["alpha", "beta", "gamma"])} />);
 
     expect(screen.getByText(/alpha, beta/)).toBeInTheDocument();
+  });
+
+  it("shows a search without attributing it to two tool declarations", async () => {
+    const log = logWithTools([]);
+    log.proxy_server_request = JSON.stringify({
+      tools: [{ type: "web_search" }, { type: "web_search_preview" }],
+    });
+    log.response = JSON.stringify({ output: [{ type: "web_search_call" }] });
+
+    using consoleError = vi.spyOn(console, "error");
+    render(<ToolsSection log={log} />);
+    expect(screen.getByText("2 provided, 0 confirmed called · Web search ran")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByText("Tools"));
+    expect(screen.getByText("1. Web search")).toBeVisible();
+    expect(screen.getByText("2. Web search")).toBeVisible();
+    expect(screen.getAllByText("call not attributed")).toHaveLength(2);
+    expect(consoleError.mock.calls.map(([message]) => message)).not.toContainEqual(
+      expect.stringContaining("Encountered two children with the same key"),
+    );
   });
 
   it("renders nothing when the log has no tools", () => {

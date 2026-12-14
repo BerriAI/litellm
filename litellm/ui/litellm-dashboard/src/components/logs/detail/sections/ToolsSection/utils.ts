@@ -162,6 +162,10 @@ export function parseToolsFromLog(log: LogEntry): ParsedTool[] {
   const responseData: LoggedResponse | null | undefined = parseData(log.response);
   const output = responseData?.output;
   const webSearchCalled = Array.isArray(output) && output.some((item) => item?.type === "web_search_call");
+  const toolTypes = requestTools.map((tool) => (typeof tool.type === "string" ? tool.type.trim() : ""));
+  const webSearchToolCount = toolTypes.filter((type) => webSearchToolTypes.has(type)).length;
+  // The output records a search without identifying its tool declaration.
+  const webSearchStatus = webSearchCalled && (webSearchToolCount === 1 ? true : null);
   const toolCalls = extractToolCallsFromResponse(responseData);
   // Map tool calls by name for quick lookup
   const toolCallMap = new Map<string, NonNullable<ParsedTool["callData"]>>();
@@ -180,7 +184,7 @@ export function parseToolsFromLog(log: LogEntry): ParsedTool[] {
   // Handle both OpenAI format (tool.function.name) and Anthropic format (tool.name + tool.input_schema)
   return requestTools.map((tool, index) => {
     const declaredName = tool.function?.name || tool.name;
-    const type = typeof tool.type === "string" ? tool.type.trim() : "";
+    const type = toolTypes[index];
     const isWebSearch = webSearchToolTypes.has(type);
     const typeLabel = isWebSearch ? i18n.t("logs.detail.tools.webSearch") : type;
     const name = declaredName || typeLabel || i18n.t("logs.detail.tools.fallbackName", { index: index + 1 });
@@ -193,7 +197,7 @@ export function parseToolsFromLog(log: LogEntry): ParsedTool[] {
       name,
       description,
       parameters,
-      called: callData !== undefined || (isWebSearch && webSearchCalled),
+      called: callData !== undefined || (isWebSearch && webSearchStatus),
       callData,
     };
   });
