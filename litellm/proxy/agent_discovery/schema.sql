@@ -78,8 +78,10 @@ CREATE TABLE IF NOT EXISTS discovery.lifecycle (
     PRIMARY KEY (source, revision)
 );
 
-CREATE TABLE IF NOT EXISTS discovery.progress (
-    singleton boolean PRIMARY KEY CHECK (singleton),
+CREATE SEQUENCE IF NOT EXISTS discovery.manual_revision;
+
+CREATE TABLE IF NOT EXISTS discovery.worker_progress (
+    worker_group text PRIMARY KEY,
     completed_at timestamptz NOT NULL
 );
 
@@ -117,5 +119,6 @@ $$;
 
 DROP TRIGGER IF EXISTS discovery_sources_changed ON discovery.source;
 CREATE TRIGGER discovery_sources_changed
-AFTER INSERT OR DELETE OR UPDATE OF definition, retired ON discovery.source
+AFTER INSERT OR DELETE OR UPDATE OF definition, retired, revision, needs_refresh,
+    active_scan, published_at, pages, due, last_error, failures ON discovery.source
 FOR EACH ROW EXECUTE FUNCTION discovery.change_generation();
