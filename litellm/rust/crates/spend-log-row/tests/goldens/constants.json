@@ -85,6 +85,7 @@
   "instructions",
   "query_image",
   "images",
+  "retried_request_body",
   "retrievalQuery",
   "retrieval_query"
  ],
