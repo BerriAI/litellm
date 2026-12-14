@@ -1067,3 +1067,52 @@ def test_key_logging_entries_leaves_an_entry_with_a_non_string_credential_name_a
     entry: Final = {"callback_name": "arize", "litellm_credential_name": 5, "callback_vars": {}}
 
     assert key_logging_entries({"logging": [entry]}) == (entry,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("env_value", "blocks"), [("true", True), ("false", False)])
+async def test_initialize_callbacks_on_proxy_wires_azure_content_safety_fail_closed_from_env(
+    monkeypatch, env_value: str, blocks: bool
+):
+    from azure.core.exceptions import ServiceRequestError
+    from fastapi import HTTPException
+
+    from litellm.proxy.hooks.azure_content_safety import PROXY_AzureContentSafety
+
+    class _UnreachableClient:
+        async def analyze_text(self, request: object) -> object:
+            raise ServiceRequestError("connection refused")
+
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", SimpleNamespace(prisma_client=None))
+    monkeypatch.setenv("AZURE_CONTENT_SAFETY_FAIL_CLOSED", env_value)
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    initialize_callbacks_on_proxy(
+        value=["azure_content_safety"],
+        premium_user=False,
+        config_file_path=".",
+        litellm_settings={
+            "azure_content_safety_params": {
+                "endpoint": "https://example.invalid",
+                "api_key": "<API_KEY>",
+                "fail_closed": "os.environ/AZURE_CONTENT_SAFETY_FAIL_CLOSED",
+            }
+        },
+    )
+    hook: Final = next(c for c in litellm.callbacks if isinstance(c, PROXY_AzureContentSafety))
+    hook.client = _UnreachableClient()
+
+    async def _pre_call() -> object:
+        return await hook.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            cache=DualCache(),
+            data={"messages": [{"role": "user", "content": "hello"}]},
+            call_type="completion",
+        )
+
+    if not blocks:
+        assert await _pre_call() is None
+        return
+    with pytest.raises(HTTPException) as exc_info:
+        await _pre_call()
+    assert exc_info.value.status_code == 500
