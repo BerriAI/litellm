@@ -4,7 +4,7 @@ Unit tests for Prometheus user and team count metrics
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Final
+from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -35,7 +35,7 @@ def cleanup_prometheus_registry():
             pass
 
 
-type _Row = Mapping[str, str | float | None]
+_Row: TypeAlias = Mapping[str, str | float | None]
 
 
 def _condition_matches(field: str, condition: object, row: _Row) -> bool:
@@ -209,7 +209,9 @@ class TestPrometheusUserTeamCountMetrics:
         prometheus_logger._initialize_user_and_team_count_metrics.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_initialize_api_key_budget_metrics_emits_keys_without_a_team(self, prometheus_logger):
+    async def test_initialize_api_key_budget_metrics_emits_keys_without_a_team(
+        self, prometheus_logger: PrometheusLogger
+    ) -> None:
         from litellm.proxy import proxy_server
 
         rows: Final[tuple[_Row, ...]] = (
