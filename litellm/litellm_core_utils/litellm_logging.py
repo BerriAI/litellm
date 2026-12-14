@@ -215,6 +215,7 @@ from litellm.litellm_core_utils.redact_messages import (
     redacted_model_call_details_for_custom_logger,
     redacted_response_obj_for_custom_logger,
     redacted_standard_logging_payload,
+    redacting_every_call,
     should_redact_message_logging,
 )
 from litellm.litellm_core_utils.served_output_texts import (
@@ -6108,7 +6109,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self, guardrail: CustomGuardrail, unredacted: _LogHookRun
     ) -> dict[str, object]:  # mutable-ok: loggers take a dict
         logged: Final = as_str_mapping(self._model_call_details_view.get("standard_logging_object"))
-        with prompt_free_guardrail_spans():
+        with prompt_free_guardrail_spans(), redacting_every_call():
             scanned_details, _ = await guardrail.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook is typed with a bare dict
                 kwargs={**unredacted.details, "standard_logging_object": logged},
                 result=unredacted.result,

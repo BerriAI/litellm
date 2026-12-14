@@ -8,10 +8,12 @@
 #  Thank you users! We ❤️ you! - Krrish & Ishaan
 
 import asyncio
+import contextlib
+import contextvars
 import copy
 import inspect
 import json
-from collections.abc import Awaitable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
@@ -93,6 +95,18 @@ class _HasAction(Protocol):
 
 
 MESSAGE_REDACTION_ENABLE_HEADERS: Final = ("litellm-enable-message-redaction", "x-litellm-enable-message-redaction")
+_redacts_every_call: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "litellm_redacts_every_call", default=False
+)
+
+
+@contextlib.contextmanager
+def redacting_every_call() -> Generator[None]:
+    token: Final = _redacts_every_call.set(True)
+    try:
+        yield
+    finally:
+        _redacts_every_call.reset(token)
 
 
 def _opted_out_of_message_logging(custom_logger: CustomLogger) -> bool:
@@ -1227,6 +1241,8 @@ def should_redact_message_logging(model_call_details: dict) -> bool:
     2. Headers (litellm-disable-message-redaction / litellm-enable-message-redaction)
     3. Global setting (litellm.turn_off_message_logging)
     """
+    if _redacts_every_call.get():
+        return True
     litellm_params: Final = model_call_details.get("litellm_params", {})
 
     metadata_field: Final = get_metadata_variable_name_from_kwargs(litellm_params)

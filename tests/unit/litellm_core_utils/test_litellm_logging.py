@@ -5339,6 +5339,76 @@ async def test_a_logging_only_guardrail_with_its_own_logging_hook_still_sees_the
     assert "raw prompt" not in json.dumps(logged, default=str)
 
 
+@pytest.mark.asyncio
+async def test_a_call_a_raw_logging_only_scan_makes_logs_redacted_under_per_request_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.utils import GenericGuardrailAPIInputs
+
+    judged: Final[list[str]] = []
+    logged: Final[list[Mapping[str, object]]] = []
+
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(kwargs)
+
+    class JudgingGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: object = None,
+        ) -> GenericGuardrailAPIInputs:
+            prompt: Final = " ".join(inputs.get("texts") or ())
+            judged.append(prompt)
+            _ = await litellm.acompletion(
+                model="gpt-4o-mini", mock_response="safe", messages=[{"role": "user", "content": f"judge: {prompt}"}]
+            )
+            return inputs
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    monkeypatch.setattr(litellm, "callbacks", [RecordingLogger()])
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "raw prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="judged-under-key-redaction",
+        function_id="judged-under-key-redaction",
+        dynamic_async_success_callbacks=[
+            JudgingGuardrail(guardrail_name="judge", default_on=True, event_hook=GuardrailEventHooks.logging_only)
+        ],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    logging_obj.model_call_details["standard_callback_dynamic_params"] = {"turn_off_message_logging": True}
+    await logging_obj.async_success_handler(
+        result=ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
+        )
+    )
+    await asyncio.sleep(0)
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+
+    assert "raw prompt" in judged
+    assert logged
+    assert "raw prompt" not in json.dumps(logged, default=str)
+
+    _ = await litellm.acompletion(
+        model="gpt-4o-mini", mock_response="ok", messages=[{"role": "user", "content": "unredacted later call"}]
+    )
+    await asyncio.sleep(0)
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+    assert "unredacted later call" in json.dumps(logged[-1]["messages"])
+
+
 _VLLM_PHONE: Final = "555-123-4567"
 _VLLM_MASKED_MESSAGES: Final = ({"role": "user", "content": "My phone is [PHONE]"},)
 _VLLM_PROMPT_FIELDS: Final = MappingProxyType(
