@@ -9,13 +9,14 @@ import { AgentFormField, AgentFormValues } from "./AgentFormKit";
 
 export const proposalTeamOptions = (teams: Team[]) => {
   const items = teams.map(({ team_id, team_alias }) => ({ value: team_id, label: team_alias?.trim() || team_id }));
-  const byLabel = Object.groupBy(items, (item) => item.label);
+  const counts = new Map<string, number>();
+  for (const { label } of items) counts.set(label, (counts.get(label) ?? 0) + 1);
   // An alias can itself be another team's label with its ID appended.
   const withId = items.map(({ value, label }) => `${label} (${value})`);
   const reserved = new Set(withId);
   const options = items.map(({ value, label }, index) => ({
     value,
-    label: byLabel[label]?.length === 1 && !reserved.has(label) ? label : withId[index],
+    label: counts.get(label) === 1 && !reserved.has(label) ? label : withId[index],
   }));
   // Custom IDs can contain the same parentheses as our suffix. Only IDs are unique then.
   if (new Set(options.map((option) => option.label)).size !== options.length) {

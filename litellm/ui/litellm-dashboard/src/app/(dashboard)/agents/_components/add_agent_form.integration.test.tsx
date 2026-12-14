@@ -791,6 +791,20 @@ describe("AddAgentForm submit payload", () => {
       expect(screen.queryByRole("switch", { name: "Make Public" })).not.toBeInTheDocument();
     });
 
+    it("shows teams in browsers without Object.groupBy", async () => {
+      const original = Object.getOwnPropertyDescriptor(Object, "groupBy");
+      Object.defineProperty(Object, "groupBy", { configurable: true, value: undefined });
+      try {
+        const { user } = setupProposal([platform, { ...support, team_alias: "Platform" }]);
+        await user.click(screen.getByRole("combobox", { name: "Team" }));
+        expect(await screen.findByRole("option", { name: "Platform (team-1)" })).toBeVisible();
+        expect(screen.getByRole("option", { name: "Platform (team-2)" })).toBeVisible();
+      } finally {
+        if (original) Object.defineProperty(Object, "groupBy", original);
+        else Reflect.deleteProperty(Object, "groupBy");
+      }
+    });
+
     it("distinguishes equal team names in the choices, selection and confirmation", async () => {
       const { user, updateTeams } = setupProposal([platform, { ...support, team_alias: "Platform" }]);
       await fillAgent();
