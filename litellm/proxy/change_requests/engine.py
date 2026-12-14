@@ -656,7 +656,7 @@ def _proposal_audience(author: str | None, include_team: bool, proposal_id: str 
     team_lookup: Final = "OFFSET 0" if proposal_id is None else ""
     return f"""id IN (
         SELECT id FROM "LiteLLM_ResourceVersion" WHERE created_by = $3 AND from_proposal
-        UNION ALL
+        UNION
         SELECT r.id FROM (
             SELECT team_id FROM "LiteLLM_TeamTable"
             WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $3::text, 'role', 'admin'))
