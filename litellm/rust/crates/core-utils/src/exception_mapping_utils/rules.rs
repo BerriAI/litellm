@@ -33,6 +33,12 @@ pub(super) fn contains_any(text: &str, markers: &[&str]) -> bool {
     markers.iter().any(|marker| text.contains(marker))
 }
 
+/// `_client_error_status`: a 4xx answer, whose message can repeat what the request carried (a
+/// header value, a model id), so its text must not move it to another class.
+pub(super) fn is_client_error(status: Option<u16>) -> bool {
+    matches!(status, Some(400..500))
+}
+
 static STANDALONE_429: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b429\b").expect("valid regex"));
 static RATE_LIMIT_PHRASE: LazyLock<Regex> =
