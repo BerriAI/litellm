@@ -125,12 +125,8 @@ class TestPrometheusQueueTimeMetric:
             enum_values=enum_values,
         )
 
-        observed_totals = [
-            sample.value
-            for family in prometheus_logger.litellm_request_total_latency_metric.collect()
-            for sample in family.samples
-            if sample.name.endswith("_sum")
-        ]
+        (total_latency,) = prometheus_logger.litellm_request_total_latency_metric.collect()
+        observed_totals = [sample.value for sample in total_latency.samples if sample.name.endswith("_sum")]
         assert observed_totals == [pytest.approx(2.0)]
 
     def test_queue_time_metric_not_recorded_when_missing(self):
