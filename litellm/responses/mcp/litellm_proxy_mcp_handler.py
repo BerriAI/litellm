@@ -30,11 +30,11 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.result_conversion import url_elicitation_as_error_result
 from litellm.proxy.mcp_server.utils import (
+    in_mcp_caller_trace_scope,
     iter_known_server_prefixes,
     iter_known_tool_name_spellings,
     logging_safe_mcp_headers,
     match_known_tool_name,
-    mcp_headers_without_upstream_credentials,
     split_server_prefix_from_name,
     strip_known_server_prefix,
 )
@@ -365,6 +365,7 @@ class LiteLLM_Proxy_MCP_Handler:
 
     @staticmethod
     @catalog_operation(global_manager)
+    @in_mcp_caller_trace_scope
     async def _get_mcp_tools_from_manager(
         user_api_key_auth: "UserAPIKeyAuth | None",
         mcp_tools_with_litellm_proxy: Iterable[Mapping[str, object]] | None,
@@ -924,6 +925,7 @@ class LiteLLM_Proxy_MCP_Handler:
 
     @staticmethod
     @catalog_operation(global_manager)
+    @in_mcp_caller_trace_scope
     async def execute_tool_calls(
         tool_server_map: dict[str, str],
         tool_calls: Sequence[object],
@@ -954,12 +956,7 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_results: Final[list[MCPToolResult]] = []
         tool_call_id: str | None = None
         rules_obj: Final = Rules()
-        from litellm.proxy.litellm_pre_call_utils import get_chain_id_from_headers
-
         logging_safe_headers: Final = logging_safe_mcp_headers(raw_headers)
-        caller_session_id: Final = get_chain_id_from_headers(
-            dict(mcp_headers_without_upstream_credentials(raw_headers))
-        )
         typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = user_api_key_auth
         for tool_call in tool_calls:
             logging_request_data: dict[str, object] = {}
@@ -1002,7 +999,6 @@ class LiteLLM_Proxy_MCP_Handler:
                     "tool_name": sanitized_tool_name,
                     "server_name": server_name,
                     "headers": logging_safe_headers,
-                    **({"trace_id": caller_session_id, "session_id": caller_session_id} if caller_session_id else {}),
                 }
                 logging_request_data = {
                     "model": f"MCP: {tool_name}",

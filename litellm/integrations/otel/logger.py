@@ -42,7 +42,6 @@ from litellm.integrations.otel.model.metadata import (
     LLMCallEvent,
     RequestIdentity,
     auth_metadata,
-    caller_session_id,
     metadata_from_request_data,
     model_from_request_data,
 )
@@ -58,13 +57,14 @@ from litellm.integrations.otel.model.payloads import (
 )
 from litellm.integrations.otel.model.semconv import Error
 from litellm.integrations.otel.model.spans import SpanRole, span_role_for_service
-from litellm.integrations.otel.model.trace_controls import caller_trace_controls
+from litellm.integrations.otel.model.trace_controls import TraceControls
 from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
     active_phase,
     active_phase_span,
     inbound_user_id,
     is_recordable_span,
+    mcp_caller_trace,
     mcp_message_transport_span,
     post_response_root,
     request_destinations,
@@ -473,30 +473,21 @@ class OpenTelemetryV2(CustomLogger):
         return set_request_baggage(bag, context=context) if bag else context
 
     def _mcp_span_for_payload(
-        self, payload: "StandardLoggingPayload", kwargs: Mapping[str, object]
+        self, payload: "StandardLoggingPayload"
     ) -> tuple[SpanRole, MCPToolCallSpanData | MCPListToolsSpanData] | None:
         mapping: Final = cast(Mapping[str, object], payload)
         if is_mcp_tool_call(mapping):
-            trace: Final = caller_trace_controls(kwargs)
             return (
                 SpanRole.MCP_TOOL_CALL,
                 MCPToolCallSpanData.from_standard_logging_payload(
-                    payload,
-                    capture_content=self._capture_span_content(),
-                    trace=trace,
-                    caller_session_id=caller_session_id(kwargs, trace),
+                    payload, capture_content=self._capture_span_content(), trace=mcp_caller_trace()
                 ),
             )
         if is_mcp_list_tools(mapping):
-            controls: Final = caller_trace_controls(kwargs)
             return (
                 SpanRole.MCP_LIST_TOOLS,
                 MCPListToolsSpanData.from_standard_logging_payload(
-                    payload,
-                    capture_content=self._capture_span_content(),
-                    trace=controls
-                    if controls.session_id
-                    else replace(controls, session_id=caller_session_id(kwargs, controls)),
+                    payload, capture_content=self._capture_span_content(), trace=mcp_caller_trace()
                 ),
             )
         return None
@@ -511,7 +502,7 @@ class OpenTelemetryV2(CustomLogger):
         if not raw_payload:
             return False
         payload: Final = cast("StandardLoggingPayload", raw_payload)
-        resolved: Final = self._mcp_span_for_payload(payload, kwargs)
+        resolved: Final = self._mcp_span_for_payload(payload)
         if resolved is None:
             return False
         role, data = resolved
@@ -972,7 +963,7 @@ class OpenTelemetryV2(CustomLogger):
         set_request_root_span(span)
         return span
 
-    def stamp_request_trace_controls_from_headers(self, headers: Mapping[str, str] | None) -> None:
+    def stamp_request_trace_controls(self, trace: TraceControls) -> None:
         return None
 
 
@@ -1108,10 +1099,10 @@ def seed_request_identity(user_api_key_dict: object, model: str | None = None, r
         )
 
 
-def stamp_caller_trace_controls_on_request_span(headers: Mapping[str, str] | None) -> None:
+def stamp_caller_trace_controls_on_request_span(trace: TraceControls) -> None:
     logger: Final = _registered_v2_logger()
     if logger is not None:
-        logger.stamp_request_trace_controls_from_headers(headers)
+        logger.stamp_request_trace_controls(trace)
 
 
 def fan_out_provider() -> ApiTracerProvider:

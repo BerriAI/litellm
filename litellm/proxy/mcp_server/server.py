@@ -104,7 +104,7 @@ from litellm.proxy.mcp_server.utils import (
     LITELLM_MCP_SERVER_NAME,
     LITELLM_MCP_SERVER_VERSION,
     asgi_scope_fields,
-    mcp_headers_without_upstream_credentials,
+    mcp_caller_trace_controls,
     merge_mcp_headers,
     string_field,
 )
@@ -140,6 +140,7 @@ _MCP_ROUTING_PEEK_MAX_BYTES: Final = 4096
 # ASGI scope keys carrying OTel request state into a stateful MCP message handler.
 _MCP_TRANSPORT_SPAN_SCOPE_KEY: Final = "litellm_otel_transport_span"
 _MCP_DESTINATIONS_SCOPE_KEY: Final = "litellm_otel_request_destinations"
+_MCP_CALLER_TRACE_SCOPE_KEY: Final = "litellm_otel_caller_trace"
 _MCP_REQUEST_AUTH_SNAPSHOT: Final = "litellm_mcp_request_auth_snapshot"
 _MCP_SSE_MESSAGE_TEAM_ID: Final = "litellm_mcp_sse_message_team_id"
 _USE_SSE_CONNECTION_TEAM: Final = object()
@@ -366,10 +367,7 @@ def _otel_reset_mcp_trace_carrier(token: object) -> None:
         return
 
 
-def _otel_publish_transport_span_on_scope(
-    scope: Scope,
-    raw_headers: Mapping[str, str] | None = None,
-) -> None:
+def _otel_publish_transport_span_on_scope(scope: Scope) -> None:
     """Record this request's tracing span on its own ASGI scope.
 
     Resolved on the ASGI request task, where the proxy's server span is anchored,
@@ -390,7 +388,6 @@ def _otel_publish_transport_span_on_scope(
     an optional dependency; a no-op when otel_v2 is unavailable or no request span is
     anchored."""
     try:
-        from litellm.integrations.otel.logger import stamp_caller_trace_controls_on_request_span
         from litellm.integrations.otel.plumbing.context import (
             request_root_span,
         )
@@ -398,9 +395,31 @@ def _otel_publish_transport_span_on_scope(
         span: Final = request_root_span()
     except ImportError:
         return
-    stamp_caller_trace_controls_on_request_span(mcp_headers_without_upstream_credentials(raw_headers))
     if span is not None:
         scope[_MCP_TRANSPORT_SPAN_SCOPE_KEY] = span
+
+
+def _otel_publish_caller_trace_on_scope(scope: Scope, raw_headers: Mapping[str, str] | None) -> None:
+    """Stamp the caller's trace controls on this request's span and record them on its ASGI scope,
+    where the MCP message handler reads them back for the MCP spans the message emits, the same
+    way it reads the transport span."""
+    try:
+        from litellm.integrations.otel.logger import stamp_caller_trace_controls_on_request_span
+    except ImportError:
+        return
+    trace: Final = mcp_caller_trace_controls(raw_headers)
+    stamp_caller_trace_controls_on_request_span(trace)
+    scope[_MCP_CALLER_TRACE_SCOPE_KEY] = trace  # rebind-ok: the ASGI scope carries request state to the handler
+
+
+def _otel_mcp_caller_trace_scope(req_ctx: object) -> contextlib.AbstractContextManager[None]:
+    try:
+        from litellm.integrations.otel.model.trace_controls import TraceControls
+        from litellm.integrations.otel.plumbing.context import mcp_caller_trace_scope
+    except ImportError:
+        return contextlib.nullcontext()
+    trace: Final = _otel_value_from_message_scope(req_ctx, _MCP_CALLER_TRACE_SCOPE_KEY)
+    return mcp_caller_trace_scope(trace) if isinstance(trace, TraceControls) else contextlib.nullcontext()
 
 
 def _otel_value_from_message_scope(req_ctx: object, key: str) -> object:
@@ -970,6 +989,7 @@ if MCP_AVAILABLE:
                     _otel_reset_mcp_transport_span, _otel_set_mcp_transport_span(_otel_transport_span_from_message(ctx))
                 )
                 cleanup.callback(_otel_reset_mcp_request_destinations, _otel_set_mcp_request_destinations(ctx))
+                cleanup.enter_context(_otel_mcp_caller_trace_scope(ctx))
             request: Final[object] = getattr(ctx, "request", None)
             (
                 auth,
@@ -2936,7 +2956,8 @@ if MCP_AVAILABLE:
                 _increment_active_request_session(initialized_session_id)
 
             async def _dispatch() -> None:
-                _otel_publish_transport_span_on_scope(scope, raw_headers)
+                _otel_publish_transport_span_on_scope(scope)
+                _otel_publish_caller_trace_on_scope(scope, raw_headers)
                 _otel_publish_request_destinations_on_scope(scope)
                 auth_user: Final = _set_or_update_auth_context(
                     user_api_key_auth=user_api_key_auth,
