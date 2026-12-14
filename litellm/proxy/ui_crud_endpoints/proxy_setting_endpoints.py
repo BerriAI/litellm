@@ -91,7 +91,7 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 
 _DECODED_JSON: Final = TypeAdapter(object)
-_ALLOWED_IPS: Final = TypeAdapter(tuple[str, ...])
+_ALLOWED_IPS: Final = TypeAdapter(tuple[JsonValue, ...])
 _SETTINGS_ROW: Final = TypeAdapter(dict[str, JsonValue])
 
 
@@ -780,8 +780,8 @@ def _store_allowed_ips(general_settings: MutableMapping[str, object], allowed_ip
 @dataclass(frozen=True, slots=True)
 class _AllowedIpRemoval:
     row: Mapping[str, JsonValue]
-    before: tuple[str, ...]
-    after: tuple[str, ...]
+    before: tuple[JsonValue, ...]
+    after: tuple[JsonValue, ...]
 
 
 def _allowed_ip_removal(ip: str) -> Callable[[object], tuple[object, _AllowedIpRemoval]]:
@@ -872,6 +872,7 @@ async def delete_allowed_ip(
         general_settings,
         prisma_client,
         proxy_config,
+        store_model_in_db,
     )
 
     _allowed_ips: Final[Sequence[str]] = general_settings.get("allowed_ips") or ()
@@ -884,25 +885,33 @@ async def delete_allowed_ip(
             )
         )
 
-    removal: Final = await ConfigRepository(prisma_client, use_writer=True).edit_param(
-        "general_settings", _allowed_ip_removal(ip_address.ip)
+    stores_settings: Final = store_model_in_db is True or general_settings.get("store_model_in_db") is True
+    removal: Final = (
+        await ConfigRepository(prisma_client, use_writer=True).edit_param(
+            "general_settings", _allowed_ip_removal(ip_address.ip)
+        )
+        if stores_settings
+        else _allowed_ip_removal(ip_address.ip)({"allowed_ips": list(_allowed_ips)})[1]
     )
-    proxy_config.settings.apply_db_row("general_settings", removal.row)
+    if stores_settings:
+        proxy_config.settings.apply_db_row("general_settings", removal.row)
     if "allowed_ips" in removal.row:
         general_settings["allowed_ips"] = removal.row["allowed_ips"]
     elif "allowed_ips" in general_settings:
         del general_settings["allowed_ips"]
-    await invalidate_config_param("general_settings")
+    if stores_settings:
+        await invalidate_config_param("general_settings")
 
-    asyncio.create_task(
-        create_config_audit_log(
-            param_name="general_settings",
-            action="deleted",
-            before_value={"allowed_ips": list(removal.before)},
-            after_value={"allowed_ips": list(removal.after)},
-            user_api_key_dict=user_api_key_dict,
+    if removal.after != removal.before:
+        asyncio.create_task(
+            create_config_audit_log(
+                param_name="general_settings",
+                action="deleted",
+                before_value={"allowed_ips": list(removal.before)},
+                after_value={"allowed_ips": list(removal.after)},
+                user_api_key_dict=user_api_key_dict,
+            )
         )
-    )
 
     return {"message": f"IP {ip_address.ip} deleted successfully", "status": "success"}
 
