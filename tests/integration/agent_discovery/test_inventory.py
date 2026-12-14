@@ -51,7 +51,8 @@ def names(db):
     return [item["name"] for item in db.resources()]
 
 
-def test_lease_is_checked_after_waiting_for_the_source_lock(store):
+@pytest.mark.parametrize("lock", ["source", "publication"])
+def test_lease_is_checked_after_waiting_for_locks(store, lock):
     store.put("blue", SOURCE)
     claim = store.claim()
     assert claim is not None
@@ -64,7 +65,10 @@ def test_lease_is_checked_after_waiting_for_the_source_lock(store):
 
     with ThreadPoolExecutor(1) as pool:
         with store.connection() as blocker:
-            blocker.execute("SELECT name FROM discovery.source WHERE name = 'blue' FOR UPDATE")
+            if lock == "source":
+                blocker.execute("SELECT name FROM discovery.source WHERE name = 'blue' FOR UPDATE")
+            else:
+                blocker.execute("SELECT singleton FROM discovery.publication FOR UPDATE")
             blocker.execute("SET LOCAL statement_timeout = '40s'")
             pending = pool.submit(consume)
             blocker.execute("SELECT pg_sleep_until(lease_until + interval '20 milliseconds') FROM discovery.source")

@@ -65,6 +65,7 @@ el("monogram").src = new URL("ui/assets/logos/litellm_monogram.svg", root);
 el("registry").href = new URL("ui/agents/", root);
 el("discovery").href = new URL("ui/agents/discovery/", root);
 async function configure() {
+  if (!window.isSecureContext) return text("note", "Use HTTPS or a localhost port forward.");
   const config = new URL("ui/litellm-runtime-config.json", root);
   let backend = root;
   try {
@@ -171,6 +172,7 @@ async function load() {
     el("login").hidden = el("issue").hidden = true;
     el("data").hidden = el("view").hidden = el("lock").hidden = false;
   } catch (error) {
+    if (!el("login").hidden) key = "";
     const msg = error.message.startsWith("Configure ") ? error.message : "Inventory unavailable. Check the worker connection and retry.";
     el("data").hidden = true;
     text("note", msg);

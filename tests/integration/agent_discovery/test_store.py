@@ -147,3 +147,22 @@ def test_revision_leaves_room_for_retirement_and_restore(storage: Store) -> None
     row = storage.sources("blue")[0]
     assert row["revision"] == maximum + 2
     assert not row["retired"]
+
+
+def test_change_of_publication_invalidates_a_resource_traversal(storage: Store) -> None:
+    storage.put("blue", Source(provider="vertex_ai", project="example-project", region="us-east1"))
+    generation, _ = storage.resource_page(1, 0, None)
+    with storage.connection() as conn:
+        conn.execute("UPDATE discovery.source SET published_at = clock_timestamp() WHERE name = 'blue'")
+    with pytest.raises(ValueError, match="inventory changed"):
+        storage.resource_page(1, 1, generation)
+
+
+def test_stale_revision_cannot_delete_recreated_source(storage: Store) -> None:
+    source = Source(provider="aws_agentcore", region="us-west-2")
+    original = storage.put("blue", source)
+    storage.delete("blue", original["revision"])
+    current = storage.put("blue", source)
+    with pytest.raises(ValueError, match="revision conflict"):
+        storage.delete("blue", original["revision"])
+    assert storage.sources("blue") == [current]

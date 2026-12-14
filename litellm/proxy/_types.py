@@ -578,7 +578,6 @@ class LiteLLMRoutes(enum.Enum):
     # scope reads by role, so these also appear in self_managed_routes.
     agent_management_routes = (
         "/v1/agents",
-        "/v1/agents/discovery/inventory",
         "/v1/agents/{agent_id}",
         "/v1/agents/make_public",
         "/v1/agents/{agent_id}/make_public",
@@ -706,6 +705,7 @@ class LiteLLMRoutes(enum.Enum):
 
     management_routes = (
         [
+            "/v1/agents/discovery/inventory",
             # user
             "/user/new",
             "/management/v1/users/bulk",

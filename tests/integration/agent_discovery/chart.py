@@ -66,6 +66,10 @@ for mode in ("true", "false"):
     assert context["seccompProfile"]["type"] == "RuntimeDefault"
     container = pod["spec"]["containers"][0]
     assert container["image"] == "example.org/worker:v2"
+    workload = next(after[key] for key in extra if key[0] == "Deployment")
+    strategy = workload["spec"]["strategy"]
+    assert strategy["type"] == "RollingUpdate"
+    assert strategy["rollingUpdate"] == {"maxUnavailable": 0, "maxSurge": 1}
     assert container["command"] == ["python", "-m", "litellm.proxy.agent_discovery"]
     assert container["readinessProbe"]["httpGet"] == {"path": "/ready", "port": "admin"}
     env = {v["name"]: v for v in container["env"]}
@@ -94,6 +98,14 @@ render(
     'discovery.sources={"west":{"provider":"aws_agentcore","region":"us-west-2","role_arn":null,"project":null}}',
 )
 
+for region, partition in (("cn-north-1", "aws-cn"), ("us-gov-west-1", "aws-us-gov"), ("us-east-1", "aws")):
+    source = {
+        "provider": "aws_agentcore",
+        "region": region,
+        "role_arn": f"arn:{partition}:iam::123456789012:role/reader",
+    }
+    render("true", True, "--set-json", "discovery.sources=" + json.dumps({"west": source}))
+
 for limits in (
     '{"cpu":1,"memory":"1Gi"}',
     '{"cpu":"0.25","memory":"512Mi"}',
@@ -109,6 +121,12 @@ for invalid in (
     'sources={"test":{"provider":"vertex_ai","region":"us-east1","project":"Finance_US.01"}}',
     'sources={"test":{"provider":"azure_foundry","account":"example","project":"a/b"}}',
     'sources={"test":{"provider":"aws_agentcore","region":null}}',
+    'sources={"test":{"provider":"aws_agentcore","region":"us-east-1",'
+    '"role_arn":"arn:aws-cn:iam::123456789012:role/reader"}}',
+    'sources={"test":{"provider":"aws_agentcore","region":"us-gov-west-1",'
+    '"role_arn":"arn:aws:iam::123456789012:role/reader"}}',
+    'sources={"test":{"provider":"aws_agentcore","region":"cn-north-1",'
+    '"role_arn":"arn:aws-us-gov:iam::123456789012:role/reader"}}',
     'sources={"test":{"provider":"vertex_ai","project":"demo-project"}}',
     'sources={"test":{"provider":"aws_agentcore","region":"us-east-1","interval_seconds":30}}',
     'sources={"test":{"provider":"azure_foundry","project":"lab","account":"lab","region":"us-east-1"}}',
@@ -151,6 +169,8 @@ for mode in ("true", "false"):
             False,
             "--set",
             f"discovery.enabled=true,discovery.secretName=separate,discovery.image=worker,discovery.installation={installation}",
+            "--set",
+            "discovery.revision=3",
             *sources,
         )
         pod = next(
@@ -160,7 +180,8 @@ for mode in ("true", "false"):
         )
         variables = {v["name"]: v.get("value") for v in pod["spec"]["containers"][0]["env"]}
         assert variables["DISCOVERY_INSTALLATION"] == installation
-        assert ("LITELLM_DISCOVERY_SOURCES" in variables) == bool(sources)
+        assert json.loads(variables["LITELLM_DISCOVERY_SOURCES"]) == {}
+        assert variables["DISCOVERY_REVISION"] == "3"
 
 
 render(
