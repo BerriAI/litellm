@@ -191,6 +191,56 @@ describe("modelInfoCall", () => {
   });
 });
 
+describe("modelHubCall", () => {
+  let currentFetch: typeof global.fetch;
+
+  beforeEach(() => {
+    currentFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = currentFetch;
+  });
+
+  it.each([
+    ["scopes the listing to the given team", "team-1", "team-1"],
+    ["sends no team scope without a team", undefined, null],
+  ])("%s", async (_name, teamId, expected) => {
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [] }), { status: 200 }));
+    global.fetch = mockFetch as any;
+
+    await Networking.modelHubCall("token", teamId);
+
+    const parsed = new URL(mockFetch.mock.calls[0][0] as string, "http://example.com");
+    expect(parsed.pathname).toBe("/model_group/info");
+    expect(parsed.searchParams.get("team_id")).toBe(expected);
+  });
+});
+
+describe("createGuardrailCall", () => {
+  let currentFetch: typeof global.fetch;
+
+  beforeEach(() => {
+    currentFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = currentFetch;
+  });
+
+  it("asks for JSON, since POST /guardrails shares its path with the dashboard's guardrails page", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, json: vi.fn().mockResolvedValue({}) });
+    global.fetch = mockFetch as unknown as typeof global.fetch;
+
+    await Networking.createGuardrailCall("token", { guardrail_name: "my-guard" });
+
+    const [url, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(new URL(url, "http://example.com").pathname).toBe("/guardrails");
+    expect(init.method).toBe("POST");
+    expect(new Headers(init.headers).get("Accept")).toBe("application/json");
+  });
+});
+
 describe("UI config and public endpoints", () => {
   const originalFetch = global.fetch;
 

@@ -8,7 +8,9 @@
 //! The runtime flags the admin UI saves in `LiteLLM_UISettings` are layered under the file whenever
 //! the gateway has a database, `store_model_in_db` or not, since the proxy syncs them at startup
 //! whenever it has one (`sync_ui_settings_to_general_settings`). The poller reads them again only
-//! while `store_model_in_db` is on, as the proxy does on each reload.
+//! while `store_model_in_db` is on, as the proxy does on each reload. The `coordination_redis`
+//! block the admin UI saves is layered in whenever the gateway has a database too, since the proxy
+//! boots its coordination Redis from it whenever it has one (`init_coordination_redis_from_db`).
 //!
 //! Every stored string is decrypted the way Python decrypts it before it is layered in: each
 //! top-level string of a model's `litellm_params` (`_resolve_db_litellm_param`), each credential
@@ -29,7 +31,7 @@ use litellm_config::{
     db::{
         models::{DbCredential, DbModel, MissingCredential},
         settings::{Section, SettingsRows, UiSettings},
-        switches::{DbObject, FipsMode, store_model_in_db},
+        switches::{DbObject, store_model_in_db},
     },
 };
 use litellm_config_load::Document;
@@ -64,6 +66,8 @@ pub enum StoredConfig {
     /// It is off and the UI settings could not be read or layered in, so the Rust app runs the
     /// file alone and serves nothing. No stored model is ever loaded for it.
     UiSettingsUnread,
+    /// A transient database outage prevented the first policy read.
+    Unavailable,
 }
 
 /// Whether `objects` holds an `object` the proxy loads beside the stored config into something a
@@ -167,7 +171,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
     let file = document.clone().resolve(secrets()).await?;
     let resources = Resources::build(&file)?;
     let environment = resources.environment.clone();
-    let connected = crate::db::connect(&file, &resources.secrets).await?;
+    let connected = crate::db::connect(&file, &resources.secrets, None).await?;
     let Some((pools, database)) = connected.pools() else {
         let on = store_model_in_db(
             file.general_settings.store_model_in_db,
@@ -181,7 +185,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
         }
         return Ok(without_stored(file, on));
     };
-    let key = salt_key(&*environment, &file);
+    let key = salt_key(&*environment, &file, FIPS_BUILD);
     let switched_on = store_model_in_db(
         file.general_settings.store_model_in_db,
         &*environment,
@@ -220,7 +224,7 @@ pub(crate) async fn load(path: &Path, secrets: Arc<Secrets>) -> Result<Loaded, E
 /// With it off nothing stored but the UI settings is ever layered in, and they are not read again.
 fn reads_again(stored: StoredConfig) -> bool {
     match stored {
-        StoredConfig::Loaded(_) | StoredConfig::Unread => true,
+        StoredConfig::Loaded(_) | StoredConfig::Unread | StoredConfig::Unavailable => true,
         StoredConfig::Unused | StoredConfig::UiSettingsUnread => false,
     }
 }
@@ -241,13 +245,13 @@ pub(crate) async fn load_stored_config(
     let switched_on = file.general_settings.store_model_in_db;
     let readable_key = key.as_ref().ok().and_then(Option::as_ref);
     let ui_settings = match rows.find_ui_settings().await {
-        Ok(column) => Some(column.map(|column| UiSettings::from_json(column.get()))),
+        Ok(column) => Ok(column.map(|column| UiSettings::from_json(column.get()))),
         Err(error) => {
             tracing::warn!(
                 error = %Report::new(&error),
                 "could not read the UI settings the proxy stores in its database"
             );
-            None
+            Err(error)
         }
     };
     let settings = match rows.find_settings().await {
@@ -257,18 +261,26 @@ pub(crate) async fn load_stored_config(
                 error = %Report::new(&error),
                 "could not read the settings the proxy stores in its database, so whether store_model_in_db is on is unknown and python answers every request"
             );
-            return (without_stored(file, true), None);
+            return (unread_database(file, true, &error), None);
         }
     };
     let on = store_model_in_db(switched_on, environment, &settings);
     let ui_settings = match (on, ui_settings) {
-        (_, Some(ui_settings)) => ui_settings,
-        (true, None) => return (without_stored(file, true), None),
-        (false, None) => return (ui_settings_unread(file), None),
+        (_, Ok(ui_settings)) => ui_settings,
+        (_, Err(error)) => return (unread_database(file, on, &error), None),
     };
     if !on {
+        let unsaved = ui_settings.is_none();
+        let always_read = SettingsRows {
+            ui_settings: ui_settings.unwrap_or_default(),
+            ..settings
+        }
+        .always_read();
+        if unsaved && always_read.general_settings.is_empty() {
+            return (without_stored(file, false), None);
+        }
         return (
-            with_ui_settings(document, file, ui_settings, secrets).await,
+            with_always_read(document, file, always_read, secrets).await,
             None,
         );
     }
@@ -293,7 +305,7 @@ pub(crate) async fn load_stored_config(
                 error = %Report::new(&error),
                 "could not read the models the proxy stores in its database, so python answers every request until a later read loads them"
             );
-            return (without_stored(file, true), None);
+            return (unread_database(file, true, &error), None);
         }
     };
     match build(document, &fetched, secrets).await {
@@ -315,18 +327,14 @@ pub(crate) async fn load_stored_config(
     }
 }
 
-/// `document` with only the UI settings layered in, for a proxy that reads no other stored
-/// config, or `file` when the UI never saved settings.
-async fn with_ui_settings(
+/// `document` with only `always_read` layered in, for a proxy that reads no other stored config.
+async fn with_always_read(
     document: Document,
     file: Config,
-    ui_settings: Option<UiSettings>,
+    always_read: SettingsRows,
     secrets: &Secrets,
 ) -> Loaded {
-    let Some(ui_settings) = ui_settings else {
-        return without_stored(file, false);
-    };
-    match ui_settings_only(document, ui_settings, secrets).await {
+    match always_read_only(document, always_read, secrets).await {
         Ok(config) => Loaded {
             config,
             stored: StoredConfig::Unused,
@@ -335,25 +343,36 @@ async fn with_ui_settings(
         Err(error) => {
             tracing::warn!(
                 error = %Report::new(&error),
-                "the config with the stored UI settings layered in does not load, so python answers every request"
+                "the config with the stored UI settings and coordination_redis layered in does not load, so python answers every request"
             );
             ui_settings_unread(file)
         }
     }
 }
 
-/// The config `document` describes with only `ui_settings` layered in, what a proxy with
-/// `store_model_in_db` off serves.
-pub(crate) async fn ui_settings_only(
+/// The config `document` describes with only `always_read`, [`SettingsRows::always_read`] of the
+/// stored settings, layered in, what a proxy with `store_model_in_db` off serves.
+pub(crate) async fn always_read_only(
     document: Document,
-    ui_settings: UiSettings,
+    always_read: SettingsRows,
     secrets: &Secrets,
 ) -> Result<Config, litellm_config_load::Error> {
-    let rows = SettingsRows {
-        ui_settings,
-        ..SettingsRows::default()
-    };
-    document.overlay(&rows).0.resolve(secrets()).await
+    document.overlay(&always_read).0.resolve(secrets()).await
+}
+
+fn unread_database(file: Config, on: bool, error: &litellm_db::Error) -> Loaded {
+    if file.general_settings.allow_requests_on_db_unavailable && error.is_unavailable() {
+        return Loaded {
+            config: file,
+            stored: StoredConfig::Unavailable,
+            source: None,
+        };
+    }
+    if on {
+        without_stored(file, true)
+    } else {
+        ui_settings_unread(file)
+    }
 }
 
 /// `file` alone, for a proxy that reads no stored config but whose UI settings could not be read
@@ -508,37 +527,39 @@ async fn resolve_with_stored(
 /// start over each of these, so the gateway never falls back to another key.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Unkeyed {
-    #[error("general_settings.fips_mode is not a boolean")]
-    FipsModeNotABoolean,
-    #[error("general_settings.fips_mode is on and LITELLM_SALT_KEY is not set")]
+    #[error("this FIPS build needs LITELLM_SALT_KEY and it is not set")]
     NoSaltKeyInFipsMode,
     #[error("the salt key does not give a cipher key")]
     Key(#[from] KeyError),
 }
 
-/// The key the proxy decrypts stored values with, `None` when it decrypts nothing. With
-/// `general_settings.fips_mode` on it is the KBKDF key of `LITELLM_SALT_KEY` alone, as
-/// `fips_mode_refusal` and `_fips_at_rest_key` require. Otherwise `get_salt_key`: the SHA-256 key
-/// of `LITELLM_SALT_KEY`, else of the master key the proxy runs with, which is the file's
-/// `general_settings.master_key` with its `os.environ/` reference read, else
-/// `LITELLM_MASTER_KEY`.
-fn salt_key(environment: &dyn Lookup, file: &Config) -> Result<Option<AtRestKey>, Unkeyed> {
+/// Whether this build carries the AWS-LC FIPS module, as the FIPS image builds it. That build runs
+/// in fips_mode, as the proxy's does.
+const FIPS_BUILD: bool = cfg!(feature = "fips");
+
+/// The key the proxy decrypts stored values with, `None` when it decrypts nothing. In a FIPS
+/// build it is the KBKDF key of `LITELLM_SALT_KEY` alone, as `fips_mode_refusal` and
+/// `_fips_at_rest_key` require. Otherwise `get_salt_key`: the SHA-256 key of `LITELLM_SALT_KEY`,
+/// else of the master key the proxy runs with, which is the file's `general_settings.master_key`
+/// with its `os.environ/` reference read, else `LITELLM_MASTER_KEY`.
+fn salt_key(
+    environment: &dyn Lookup,
+    file: &Config,
+    fips_build: bool,
+) -> Result<Option<AtRestKey>, Unkeyed> {
     let salt_key = environment.get(SALT_KEY).map(SecretValue::new);
-    match FipsMode::of(&file.general_settings) {
-        FipsMode::NotABoolean => Err(Unkeyed::FipsModeNotABoolean),
-        FipsMode::On => {
-            let salt_key = salt_key.ok_or(Unkeyed::NoSaltKeyInFipsMode)?;
-            Ok(Some(AtRestKey::derive(
-                &salt_key,
-                KeyDerivation::FipsKbkdf,
-            )?))
-        }
-        FipsMode::Off => Ok(salt_key
-            .or_else(|| file.general_settings.master_key.clone())
-            .or_else(|| environment.get(MASTER_KEY).map(SecretValue::new))
-            .map(|salt_key| AtRestKey::derive(&salt_key, KeyDerivation::Sha256))
-            .transpose()?),
+    if fips_build {
+        let salt_key = salt_key.ok_or(Unkeyed::NoSaltKeyInFipsMode)?;
+        return Ok(Some(AtRestKey::derive(
+            &salt_key,
+            KeyDerivation::FipsKbkdf,
+        )?));
     }
+    Ok(salt_key
+        .or_else(|| file.general_settings.master_key.clone())
+        .or_else(|| environment.get(MASTER_KEY).map(SecretValue::new))
+        .map(|salt_key| AtRestKey::derive(&salt_key, KeyDerivation::Sha256))
+        .transpose()?)
 }
 
 /// `value` decrypted when it is a string that decrypts under `key`, and as stored otherwise.
@@ -645,6 +666,53 @@ mod tests {
     const FILE: &str = "model_list:\n  - model_name: file\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n";
     const ON: &str = "general_settings:\n  store_model_in_db: true\n";
     const STORED: &str = r#"{"model": "anthropic/claude-haiku-5-5", "api_key": "stored-key"}"#;
+    const SAVED_REDIS: &str =
+        r#"{"coordination_redis": {"host": "saved"}, "completion_model": "stored-model"}"#;
+    const FILE_REDIS: &str = "general_settings:\n  coordination_redis:\n    host: file\n";
+
+    fn coordination_host(loaded: &Loaded) -> Option<&str> {
+        let redis = loaded.config.general_settings.coordination_redis.as_ref()?;
+        redis.fields().get("host")?.as_str()
+    }
+
+    #[rstest]
+    #[case::off_and_the_file_names_none(FILE, Some(SAVED_REDIS), Some("saved"))]
+    #[case::off_and_the_file_names_another(FILE_REDIS, Some(SAVED_REDIS), Some("saved"))]
+    #[case::on_and_the_file_names_another(
+        &format!("{FILE_REDIS}  store_model_in_db: true\n"),
+        Some(SAVED_REDIS),
+        Some("saved")
+    )]
+    #[case::off_and_the_saved_block_names_no_target(
+        FILE_REDIS,
+        Some(r#"{"coordination_redis": {"port": 6379}}"#),
+        Some("file")
+    )]
+    #[case::off_and_nothing_saved(FILE_REDIS, None, Some("file"))]
+    #[tokio::test]
+    async fn the_saved_coordination_redis_is_the_one_the_config_names(
+        #[case] yaml: &str,
+        #[case] general_settings: Option<&str>,
+        #[case] host: Option<&str>,
+    ) {
+        let loaded = layered_over(yaml, &rows_with(general_settings, true, true), &[]).await;
+
+        assert_eq!(coordination_host(&loaded), host);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn only_the_saved_coordination_redis_is_layered_in_with_store_model_in_db_off() {
+        let loaded = layered_over(FILE, &rows_with(Some(SAVED_REDIS), true, true), &[]).await;
+
+        assert_eq!(
+            (
+                served(&loaded),
+                loaded.config.general_settings.completion_model.is_some()
+            ),
+            ((StoredConfig::Unused, vec!["file"]), false)
+        );
+    }
 
     fn encrypted(salt_key: &str, plaintext: &str) -> String {
         AtRestKey::derive(
@@ -662,6 +730,16 @@ mod tests {
 
     /// The config file `yaml` with `rows` layered in, with `variables` as the process environment.
     async fn layered_over(yaml: &str, rows: &Rows, variables: Variables) -> Loaded {
+        layered_over_in(FIPS_BUILD, yaml, rows, variables).await
+    }
+
+    /// `layered_over` in a FIPS build when `fips_build` is true, and in a standard build otherwise.
+    async fn layered_over_in(
+        fips_build: bool,
+        yaml: &str,
+        rows: &Rows,
+        variables: Variables,
+    ) -> Loaded {
         let mut file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
         file.write_all(yaml.as_bytes()).unwrap();
         let document = Document::read(file.path()).unwrap();
@@ -670,7 +748,7 @@ mod tests {
             .resolve(secrets(variables)())
             .await
             .unwrap();
-        let key = salt_key(&environment(variables), &config);
+        let key = salt_key(&environment(variables), &config, fips_build);
         load_stored_config(
             document,
             config,
@@ -952,7 +1030,7 @@ mod tests {
     #[tokio::test]
     async fn a_ui_settings_flag_python_honors_sends_requests_to_python() {
         let rows = Rows {
-            ui_settings: Ok(Some(FORWARD_HEADERS)),
+            ui_settings: Ok(Some(r#"{"forward_llm_provider_auth_headers": true}"#)),
             ..rows_with(None, true, true)
         };
         let loaded = layered_over(FILE, &rows, &[]).await;
@@ -971,7 +1049,7 @@ mod tests {
 
         assert_eq!(
             refused.as_deref(),
-            Some("general_settings.forward_client_headers_to_llm_api")
+            Some("general_settings.forward_llm_provider_auth_headers")
         );
     }
 
@@ -1030,39 +1108,34 @@ mod tests {
     }
 
     #[rstest]
-    #[case::fips_mode_decrypts_a_value_written_in_fips_mode(
-        "true",
+    #[case::a_fips_build_decrypts_a_value_written_in_fips_mode(
+        true,
         &[("LITELLM_SALT_KEY", FIPS_SALT_KEY)],
         StoredConfig::Loaded(StoredObjects::default()),
         Some("fips-key")
     )]
-    #[case::fips_mode_without_a_salt_key_is_unread(
-        "true",
-        &[],
-        StoredConfig::Unread,
-        None
-    )]
-    #[case::fips_mode_with_a_short_salt_key_is_unread(
-        "true",
+    #[case::a_fips_build_without_a_salt_key_is_unread(true, &[], StoredConfig::Unread, None)]
+    #[case::a_fips_build_with_a_short_salt_key_is_unread(
+        true,
         &[("LITELLM_SALT_KEY", "short")],
         StoredConfig::Unread,
         None
     )]
-    #[case::fips_mode_that_is_not_a_boolean_is_unread(
-        "'yes'",
-        &[("LITELLM_SALT_KEY", FIPS_SALT_KEY)],
-        StoredConfig::Unread,
-        None
-    )]
-    #[case::fips_mode_off_keeps_the_value_it_cannot_decrypt(
-        "false",
+    #[case::a_standard_build_keeps_the_value_it_cannot_decrypt(
+        false,
         &[("LITELLM_SALT_KEY", FIPS_SALT_KEY)],
         StoredConfig::Loaded(StoredObjects::default()),
         None
     )]
+    #[case::a_standard_build_ignores_a_fips_mode_setting_left_in_the_file(
+        false,
+        &[("LITELLM_SALT_KEY", FIPS_SALT_KEY), ("LITELLM_FIPS_MODE", "true")],
+        StoredConfig::Loaded(StoredObjects::default()),
+        None
+    )]
     #[tokio::test]
-    async fn fips_mode_decrypts_with_the_kbkdf_key_of_the_salt_key_or_reads_nothing(
-        #[case] fips_mode: &str,
+    async fn a_fips_build_decrypts_with_the_kbkdf_key_of_the_salt_key_or_reads_nothing(
+        #[case] fips_build: bool,
         #[case] variables: Variables,
         #[case] stored: StoredConfig,
         #[case] decrypted: Option<&str>,
@@ -1072,9 +1145,9 @@ mod tests {
             models: Some(vec![model("stored", &params_with_api_key(&ciphertext))]),
             ..rows_with(None, true, true)
         };
-        let file = format!("{FILE}{ON}  master_key: {MASTER_KEY}\n  fips_mode: {fips_mode}\n");
+        let file = format!("{FILE}{ON}  master_key: {MASTER_KEY}\n  fips_mode: true\n");
 
-        let loaded = layered_over(&file, &rows, variables).await;
+        let loaded = layered_over_in(fips_build, &file, &rows, variables).await;
 
         let api_key = loaded
             .config

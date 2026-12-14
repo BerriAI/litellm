@@ -34,6 +34,8 @@ pub struct Call<H: Host> {
     pub(crate) gateway: Arc<Gateway<H>>,
     pub(crate) identity: Authenticated<H::Rows>,
     pub(crate) headers: HeaderMap,
+    /// The client headers every attempt sends on to its provider, `None` when it sends none.
+    pub(crate) forwarded_headers: Option<Map<String, Value>>,
     pub(crate) request_id: Option<String>,
     /// The `x-litellm-call-id` the gateway's call id layer resolved, `None` on a router that does
     /// not wear it.
@@ -58,6 +60,7 @@ impl<H: Host> FromRequestParts<Arc<Gateway<H>>> for Call<H> {
             gateway: gateway.clone(),
             identity,
             headers: parts.headers.clone(),
+            forwarded_headers: gateway.forwarded_client_headers(parts),
             request_id,
             call_id,
         })

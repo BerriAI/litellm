@@ -75,7 +75,7 @@ pub struct CatalogRow {
     pub lowered: Arc<LoweredRow>,
 }
 
-/// Port of Python's `_cost_map_entry_prices_anything`
+/// Port of Python's `cost_map_entry_prices_anything`
 pub fn prices_anything(fields: &Fields) -> bool {
     fields
         .iter()
