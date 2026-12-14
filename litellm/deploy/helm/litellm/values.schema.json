@@ -13,6 +13,7 @@
   },
   "properties": {
     "discovery": {
+      "not": { "enum": [true, "true"] },
       "properties": { "enabled": { "enum": [true, false, "false"] } },
       "if": { "type": "object", "required": ["enabled"], "properties": { "enabled": { "const": true } } },
       "then": {
