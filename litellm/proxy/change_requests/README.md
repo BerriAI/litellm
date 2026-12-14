@@ -12,7 +12,7 @@ A proxy admin can review all agent changes by other people. With team delegation
 
 ## Use the API
 
-Use a direct proxy for single-proposal reads and restoration. Use a team-bound key for programmatic submissions. A dashboard session names the receiving team in `team_id`. Verify teamless control-plane submissions in your deployment before relying on them.
+Use a direct proxy for single-proposal reads and restoration. Use a team-bound key for programmatic submissions. Dashboard sessions and users forwarded through control-plane service-token impersonation must name the receiving team in `team_id`. The proxy checks the user’s membership in that team before storing the proposal. A personal key without a team cannot select one.
 
 | Request | Result |
 |---|---|
