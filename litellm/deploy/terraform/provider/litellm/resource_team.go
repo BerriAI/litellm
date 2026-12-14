@@ -336,23 +336,55 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	if teamResp.Prompts != nil {
 		d.Set("prompts", teamResp.Prompts)
 	}
+	var memberBudget *float64
 	if teamResp.TeamMemberBudget != nil {
-		d.Set("team_member_budget", *teamResp.TeamMemberBudget)
+		memberBudget = teamResp.TeamMemberBudget
+	} else if teamResp.TeamMemberBudgetTable != nil {
+		memberBudget = teamResp.TeamMemberBudgetTable.MaxBudget
+	}
+	if memberBudget != nil {
+		d.Set("team_member_budget", *memberBudget)
 	} else {
 		d.Set("team_member_budget", nil)
 	}
-	d.Set("team_member_budget_duration", teamResp.TeamMemberBudgetDuration)
+
+	memberBudgetDuration := teamResp.TeamMemberBudgetDuration
+	if memberBudgetDuration == "" && teamResp.TeamMemberBudgetTable != nil {
+		memberBudgetDuration = teamResp.TeamMemberBudgetTable.BudgetDuration
+	}
+	d.Set("team_member_budget_duration", memberBudgetDuration)
+
+	var memberRPMLimit *int
 	if teamResp.TeamMemberRPMLimit != nil {
-		d.Set("team_member_rpm_limit", *teamResp.TeamMemberRPMLimit)
+		memberRPMLimit = teamResp.TeamMemberRPMLimit
+	} else if teamResp.TeamMemberBudgetTable != nil {
+		memberRPMLimit = teamResp.TeamMemberBudgetTable.RPMLimit
+	}
+	if memberRPMLimit != nil {
+		d.Set("team_member_rpm_limit", *memberRPMLimit)
 	} else {
 		d.Set("team_member_rpm_limit", nil)
 	}
+
+	var memberTPMLimit *int
 	if teamResp.TeamMemberTPMLimit != nil {
-		d.Set("team_member_tpm_limit", *teamResp.TeamMemberTPMLimit)
+		memberTPMLimit = teamResp.TeamMemberTPMLimit
+	} else if teamResp.TeamMemberBudgetTable != nil {
+		memberTPMLimit = teamResp.TeamMemberBudgetTable.TPMLimit
+	}
+	if memberTPMLimit != nil {
+		d.Set("team_member_tpm_limit", *memberTPMLimit)
 	} else {
 		d.Set("team_member_tpm_limit", nil)
 	}
-	d.Set("team_member_key_duration", teamResp.TeamMemberKeyDuration)
+
+	memberKeyDuration := teamResp.TeamMemberKeyDuration
+	if memberKeyDuration == "" {
+		if v, ok := teamResp.Metadata["team_member_key_duration"].(string); ok {
+			memberKeyDuration = v
+		}
+	}
+	d.Set("team_member_key_duration", memberKeyDuration)
 	if v := teamModelLimit(teamResp.ModelRPMLimit, teamResp.Metadata, "model_rpm_limit"); v != nil {
 		d.Set("model_rpm_limit", v)
 	} else {
@@ -412,14 +444,14 @@ func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 			maps.Copy(metadata, current.Metadata)
 		} else {
 			oldDeclared, _ := d.GetChange("metadata")
-			metadata = mergeTeamMetadata(current.Metadata, oldDeclared.(map[string]interface{}), declared)
+			metadata = mergeTeamMetadata(current.Metadata, oldDeclared.(map[string]interface{}), declared, teamData)
 		}
 		if callbacksChanged {
 			for _, field := range []string{
 				"guardrails", "tags", "prompts", "team_member_key_duration", "allowed_passthrough_routes",
 				"model_rpm_limit", "model_tpm_limit",
 			} {
-				if d.HasChange(field) {
+				if _, sending := teamData[field]; sending || d.HasChange(field) {
 					delete(metadata, field)
 				}
 			}
@@ -729,12 +761,27 @@ func getTeamInfo(client *Client, teamID string) (*TeamResponse, error) {
 	return &infoResp.TeamInfo, nil
 }
 
-func mergeTeamMetadata(server, oldDeclared, newDeclared map[string]interface{}) map[string]interface{} {
+func teamClearableFieldMap() map[string]bool {
+	m := make(map[string]bool, len(teamClearableFieldOrder))
+	for _, field := range teamClearableFieldOrder {
+		m[field] = true
+	}
+	return m
+}
+
+func mergeTeamMetadata(server, oldDeclared, newDeclared, teamData map[string]interface{}) map[string]interface{} {
 	owned := ResourceLiteLLMTeam().Schema
+	clearable := teamClearableFieldMap()
 	result := make(map[string]interface{}, len(server)+len(newDeclared))
 	for k, v := range server {
-		if _, ok := owned[k]; !ok {
+		if _, isOwned := owned[k]; !isOwned {
 			result[k] = v
+			continue
+		}
+		if clearable[k] {
+			if _, sending := teamData[k]; !sending {
+				result[k] = v
+			}
 		}
 	}
 	for k := range oldDeclared {
@@ -778,7 +825,7 @@ func splitTeamMetadata(raw map[string]interface{}) (map[string]string, []string,
 			tags = toStringSlice(v)
 		case "soft_budget_alerting_emails":
 			alertEmails = toStringSlice(v)
-		case "team_member_budget_id":
+		case "team_member_budget_id", "team_member_key_duration":
 		default:
 			if s, ok := v.(string); ok {
 				metadata[k] = s

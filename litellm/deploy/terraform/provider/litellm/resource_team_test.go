@@ -1434,3 +1434,146 @@ func TestTeamReadClearsNullLimitsFromState(t *testing.T) {
 		t.Errorf("model_tpm_limit = %v, want empty", got)
 	}
 }
+
+func TestTeamReadMapsMemberLimitsFromBudgetTableAndMetadata(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng",
+			"metadata": {
+				"department": "platform",
+				"team_member_key_duration": "14d"
+			},
+			"team_member_budget_table": {
+				"max_budget": 25.5,
+				"budget_duration": "30d",
+				"rpm_limit": 40,
+				"tpm_limit": 5000
+			}
+		}
+	}`)
+	defer srv.Close()
+
+	d := newTeamResourceData(t, map[string]interface{}{"team_alias": "eng"})
+	d.SetId("team-1")
+
+	if err := resourceLiteLLMTeamRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if got := d.Get("team_member_budget").(float64); got != 25.5 {
+		t.Errorf("team_member_budget = %v, want 25.5", got)
+	}
+	if got := d.Get("team_member_budget_duration").(string); got != "30d" {
+		t.Errorf("team_member_budget_duration = %q, want 30d", got)
+	}
+	if got := d.Get("team_member_rpm_limit").(int); got != 40 {
+		t.Errorf("team_member_rpm_limit = %d, want 40", got)
+	}
+	if got := d.Get("team_member_tpm_limit").(int); got != 5000 {
+		t.Errorf("team_member_tpm_limit = %d, want 5000", got)
+	}
+	if got := d.Get("team_member_key_duration").(string); got != "14d" {
+		t.Errorf("team_member_key_duration = %q, want 14d", got)
+	}
+	meta := d.Get("metadata").(map[string]interface{})
+	if _, leaked := meta["team_member_key_duration"]; leaked {
+		t.Errorf("metadata leaked team_member_key_duration: %v", meta)
+	}
+	if meta["department"] != "platform" {
+		t.Errorf("metadata department = %v, want platform", meta["department"])
+	}
+}
+
+func TestTeamUpdateMetadataPreservesOmittedModelLimitsAndKeyDuration(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng",
+			"metadata": {
+				"department": "old",
+				"model_rpm_limit": {"gpt-4": 60},
+				"model_tpm_limit": {"gpt-4": 60000},
+				"team_member_key_duration": "7d"
+			}
+		}
+	}`)
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	client := NewClient(srv.URL, "test-key", true)
+	priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"team_alias":               "eng",
+		"metadata":                 map[string]interface{}{"department": "old"},
+		"model_rpm_limit":          map[string]interface{}{"gpt-4": 60},
+		"model_tpm_limit":          map[string]interface{}{"gpt-4": 60000},
+		"team_member_key_duration": "7d",
+	})
+	priorData.SetId("team-1")
+	prior := priorData.State()
+
+	updateCfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "eng",
+		"metadata":   map[string]interface{}{"department": "new"},
+	})
+	diff, err := res.Diff(context.Background(), prior, updateCfg, client)
+	if err != nil {
+		t.Fatalf("update diff failed: %v", err)
+	}
+	diff.RawConfig = teamRawConfigWithNulls(res, map[string]cty.Value{
+		"team_alias": cty.StringVal("eng"),
+		"metadata":   cty.MapVal(map[string]cty.Value{"department": cty.StringVal("new")}),
+	})
+	if _, diags := res.Apply(context.Background(), prior, diff, client); diags.HasError() {
+		t.Fatalf("update apply failed: %v", diags)
+	}
+
+	meta, ok := captured["metadata"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected metadata map in payload, got %#v", captured["metadata"])
+	}
+	if meta["department"] != "new" {
+		t.Errorf("metadata.department = %v, want new", meta["department"])
+	}
+	if !reflect.DeepEqual(meta["model_rpm_limit"], map[string]interface{}{"gpt-4": float64(60)}) {
+		t.Errorf("metadata.model_rpm_limit = %#v, want preserved gpt-4:60", meta["model_rpm_limit"])
+	}
+	if !reflect.DeepEqual(meta["model_tpm_limit"], map[string]interface{}{"gpt-4": float64(60000)}) {
+		t.Errorf("metadata.model_tpm_limit = %#v, want preserved gpt-4:60000", meta["model_tpm_limit"])
+	}
+	if meta["team_member_key_duration"] != "7d" {
+		t.Errorf("metadata.team_member_key_duration = %v, want preserved 7d", meta["team_member_key_duration"])
+	}
+
+	captured = nil
+	clearCfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias":   "eng",
+		"metadata":     map[string]interface{}{"department": "cleared"},
+		"clear_fields": []interface{}{"model_rpm_limit", "team_member_key_duration"},
+	})
+	clearDiff, err := res.Diff(context.Background(), prior, clearCfg, client)
+	if err != nil {
+		t.Fatalf("clear diff failed: %v", err)
+	}
+	clearDiff.RawConfig = teamRawConfigWithNulls(res, map[string]cty.Value{
+		"team_alias":   cty.StringVal("eng"),
+		"metadata":     cty.MapVal(map[string]cty.Value{"department": cty.StringVal("cleared")}),
+		"clear_fields": cty.SetVal([]cty.Value{cty.StringVal("model_rpm_limit"), cty.StringVal("team_member_key_duration")}),
+	})
+	if _, diags := res.Apply(context.Background(), prior, clearDiff, client); diags.HasError() {
+		t.Fatalf("clear apply failed: %v", diags)
+	}
+	clearMeta := captured["metadata"].(map[string]interface{})
+	if _, stillThere := clearMeta["model_rpm_limit"]; stillThere {
+		t.Errorf("cleared model_rpm_limit should be dropped from metadata, got %#v", clearMeta)
+	}
+	if _, stillThere := clearMeta["team_member_key_duration"]; stillThere {
+		t.Errorf("cleared team_member_key_duration should be dropped from metadata, got %#v", clearMeta)
+	}
+	if !reflect.DeepEqual(clearMeta["model_tpm_limit"], map[string]interface{}{"gpt-4": float64(60000)}) {
+		t.Errorf("unlisted model_tpm_limit should stay preserved in metadata, got %#v", clearMeta["model_tpm_limit"])
+	}
+}
