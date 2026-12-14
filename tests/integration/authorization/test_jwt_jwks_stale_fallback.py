@@ -331,6 +331,55 @@ def test_jwt_request_on_a_peer_after_a_shared_jwks_refresh_was_refused_is_denied
         assert after.status_code == 401, after.text
 
 
+def test_jwt_request_on_a_peer_during_a_shared_jwks_refresh_after_a_refusal_recovered_is_served_the_stale_keys(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token: Final = _admin_jwt(private_key)
+    idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
+    with (
+        _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+
+        def models_then_fetches() -> tuple[httpx.Response, int]:
+            response: Final = first.request("GET", "/v1/models", key=token)
+            return response, jwks.received.qsize()
+
+        warm, fetched = models_then_fetches()
+        assert warm.status_code == 200, warm.text
+        idp.refusing.set()
+        refused, refused_fetches = eventually(
+            models_then_fetches, lambda seen: seen[1] > fetched, seconds=_REFRESH_WINDOW_TTL_SECONDS * 15
+        )
+        assert refused.status_code == 401, refused.text
+        idp.refusing.clear()
+        recovered, recovered_fetches = models_then_fetches()
+        assert recovered.status_code == 200, recovered.text
+        assert recovered_fetches == refused_fetches + 1
+        idp.holding.set()
+        refreshing: Final = pool.submit(
+            eventually,
+            models_then_fetches,
+            lambda seen: seen[1] > recovered_fetches,
+            _REFRESH_WINDOW_TTL_SECONDS * 15,
+        )
+        try:
+            assert idp.refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = peer.client.get(
+                "/v1/models", headers={"Authorization": f"Bearer {token}"}, timeout=_DURING_REFRESH_TIMEOUT_SECONDS
+            )
+            fetches_during: Final = jwks.received.qsize()
+        finally:
+            idp.holding.clear()
+            idp.released.set()
+        refreshed, _ = refreshing.result()
+
+        assert during.status_code == 200, during.text
+        assert fetches_during == recovered_fetches + 1
+        assert refreshed.status_code == 200, refreshed.text
+
+
 def _expired_reply_after_idp_fails(
     tmp_path: Path,
     key_path: str,
