@@ -506,9 +506,13 @@ async def test_hanging_alert_names_the_key_and_team_that_sent_the_request(alerti
         data={"litellm_call_id": "stuck", "model": "hang-test", "messages": [], "metadata": {}},
         call_type="completion",
     )
-    while (tracked := await alerting_proxy.checker.hanging_request_cache.async_get_cache(key="stuck")) is None:
-        await asyncio.sleep(0)
 
+    async def tracked_request() -> HangingRequestData:
+        while (entry := await alerting_proxy.checker.hanging_request_cache.async_get_cache(key="stuck")) is None:
+            await asyncio.sleep(0)
+        return entry
+
+    tracked: Final = await asyncio.wait_for(tracked_request(), timeout=DEADLOCK_GUARD_SECONDS)
     tracked.created_at = START
     await alerting_proxy.tick_at(threshold)
 
