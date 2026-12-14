@@ -209,9 +209,9 @@ async def main() -> int:
     native_path: str | None = None
     native_sha256: str | None = None
     try:
-        from litellm.rust_bridge import _native
+        from litellm.rust_bridge import _rust
 
-        native: Final = Path(_native.__file__).resolve()
+        native: Final = Path(_rust.__file__).resolve()
         native_path = str(native)
         native_sha256 = hashlib.file_digest(native.open("rb"), "sha256").hexdigest()
     except ImportError:

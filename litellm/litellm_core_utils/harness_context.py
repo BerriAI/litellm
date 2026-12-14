@@ -5,11 +5,13 @@ own message. Codex sends its AGENTS.md and environment as separate user messages
 """
 
 import string
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from itertools import accumulate
 from typing import Final, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
+
+from litellm.litellm_core_utils.core_helpers import is_codex_user_agent
 
 MarkerPairs: TypeAlias = tuple[tuple[str, str], ...]
 
@@ -25,6 +27,7 @@ OPENCODE_MARKERS: Final[MarkerPairs] = SYSTEM_REMINDER_MARKERS + (
     ("<task_result>", "</task_result>"),
     ("<subagent ", "</subagent>"),
 )
+_OPENCODE_USER_AGENT_PREFIX: Final = "opencode/"
 _ASCII_LOWER: Final = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _TEXT_PART_TYPES: Final = frozenset({"text", "input_text"})
 _INSTRUCTION_ROLES: Final = frozenset({"user", "developer", "system"})
@@ -153,3 +156,66 @@ def without_harness_context(messages: object, marker_pairs: MarkerPairs) -> obje
         return messages
     kept: Final = (_without_blocks_in_message(message, marker_pairs) for message in items)
     return [message for message in kept if message is not None]
+
+
+def message_text(content: object) -> str:
+    """Flatten message content to plain text, joining multi-part text blocks.
+
+    Keeping only text parts drops tool-result turns with no tool-specific handling:
+    Messages-surface tool output rides a user turn as non-text `tool_result` blocks, so the
+    turn flattens to empty and callers skip it, and chat-completions puts it on a `tool` role
+    they never read.
+    """
+    if isinstance(content, list):
+        parts: Final = tuple(
+            text
+            for part in content
+            if isinstance(part, Mapping)
+            and part.get("type") in _TEXT_PART_TYPES
+            and isinstance(text := part.get("text"), str)
+        )
+        return " ".join(parts).strip()
+    return content if isinstance(content, str) else ""
+
+
+def human_text(content: object, marker_pairs: MarkerPairs = SYSTEM_REMINDER_MARKERS) -> str:
+    """Message content as the text a human wrote, with complete reminder blocks removed."""
+    return strip_marked_blocks(message_text(content), marker_pairs)
+
+
+def iter_human_asks_newest_first(
+    messages: Sequence[Mapping[str, object]],
+    marker_pairs: MarkerPairs = SYSTEM_REMINDER_MARKERS,
+) -> Iterator[str]:
+    """Yield user-turn texts that carry a real human ask, newest first, with harness noise removed."""
+    return (
+        text
+        for msg in reversed(messages)
+        if msg.get("role") == "user" and (text := human_text(msg.get("content"), marker_pairs))
+    )
+
+
+def _metadata_user_agent_matches(metadata: object, matches: Callable[[str], bool]) -> bool:
+    if not isinstance(metadata, Mapping):
+        return False
+    user_agent: Final = metadata.get("user_agent")
+    return isinstance(user_agent, str) and matches(user_agent)
+
+
+def _request_user_agent_matches(request_kwargs: Mapping[str, object], matches: Callable[[str], bool]) -> bool:
+    return any(
+        _metadata_user_agent_matches(request_kwargs.get(metadata_key), matches)
+        for metadata_key in ("litellm_metadata", "metadata")
+    )
+
+
+def reminder_markers_for_request(request_kwargs: Mapping[str, object]) -> MarkerPairs:
+    """Harness marker pairs inferred from the caller's user agent, defaulting to system reminders."""
+    if _request_user_agent_matches(request_kwargs, is_codex_user_agent):
+        return CODEX_MARKERS
+    if _request_user_agent_matches(
+        request_kwargs,
+        lambda user_agent: user_agent.lower().startswith(_OPENCODE_USER_AGENT_PREFIX),
+    ):
+        return OPENCODE_MARKERS
+    return SYSTEM_REMINDER_MARKERS

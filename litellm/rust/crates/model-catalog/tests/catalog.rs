@@ -35,7 +35,7 @@ fn utf16(text: &[u8], mark: [u8; 2], bytes: fn(u16) -> [u8; 2]) -> Vec<u8> {
 
 fn written(catalog: &Catalog) -> String {
     let document: Map<String, Value> = catalog
-        .written()
+        .entries_as_written()
         .map(|(key, value)| {
             let value = match value {
                 Written::Entry(fields) => serde_json::to_value(fields).unwrap(),
@@ -58,10 +58,12 @@ fn error_text(document: Value) -> Vec<String> {
 #[rstest]
 #[case::decisions("decisions", Mode::Decisions)]
 #[case::legacy_evaluation("evaluation", Mode::Evaluation)]
-fn parses_decision_modes(#[case] mode: &str, #[case] expected: Mode) {
+#[case::three_d_generation("3d_generation", Mode::ThreeDGeneration)]
+fn parses_modes(#[case] mode: &str, #[case] expected: Mode) {
     let catalog = catalog(json!({"Test": {"litellm_provider": "test", "mode": mode}}));
     let model = Model::from_fields(catalog.lookup("Test").unwrap().entry.fields()).unwrap();
     assert_eq!(model.attributes.mode, Some(expected));
+    assert_eq!(serde_json::to_value(expected).unwrap(), json!(mode));
 }
 
 #[rstest]
@@ -78,6 +80,30 @@ fn a_minimum_billed_input_token_count_is_read_and_mergeable() {
     let catalog = catalog(document);
     let model = Model::from_fields(catalog.lookup("Test").unwrap().entry.fields()).unwrap();
     assert_eq!(model.attributes.min_billed_input_tokens, Some(600));
+}
+
+#[rstest]
+fn a_shared_context_window_is_read_and_mergeable() {
+    let document = json!({
+        "fallback_generalizations": {"rules": [{"name": "family", "pattern": "^new-", "model_info": {}}]},
+        "Test": {"litellm_provider": "test", "max_context_tokens": 1048576}
+    });
+    let problems: Vec<String> = Catalog::problems(document.to_string().as_bytes())
+        .iter()
+        .map(report)
+        .collect();
+    assert!(problems.is_empty(), "{problems:#?}");
+    let catalog = catalog(document);
+    let model = Model::from_fields(catalog.lookup("Test").unwrap().entry.fields()).unwrap();
+    assert_eq!(model.attributes.max_context_tokens, Some(1048576));
+}
+
+#[rstest]
+fn a_negative_shared_context_window_is_reported_on_its_row() {
+    let problems =
+        error_text(json!({"Test": {"litellm_provider": "test", "max_context_tokens": -1}}));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("Test.max_context_tokens: invalid value"));
 }
 
 #[rstest]
@@ -120,7 +146,7 @@ fn sections_aliases_and_raw_fields_are_read_in_their_document_views(fixture_cata
     assert_eq!(fixture_catalog.model_count(), 1);
     assert_eq!(
         fixture_catalog
-            .served()
+            .served_entries()
             .map(|(key, _)| key)
             .collect::<Vec<_>>(),
         ["Alpha", "short"]
@@ -309,7 +335,7 @@ fn bundled_per_row_errors_match_document_errors() {
     let parsed = Catalog::parse(BUNDLED_REGISTRY).unwrap();
     let row_errors: Vec<_> = parsed
         .value
-        .written()
+        .entries_as_written()
         .flat_map(|(key, written)| match written {
             Written::Entry(fields) => Catalog::row_errors(key, fields),
             Written::Section(_) => Vec::new(),
@@ -452,7 +478,10 @@ fn an_alias_of_row_is_served_as_its_target_and_written_as_itself() {
     );
     assert_eq!(catalog.model_count(), 2);
     assert_eq!(
-        catalog.served().map(|(key, _)| key).collect::<Vec<_>>(),
+        catalog
+            .served_entries()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>(),
         ["Real", "After", "real-latest"]
     );
     assert_eq!(
@@ -534,15 +563,15 @@ fn bundled_model_count_matches_the_parsed_registry() {
 #[rstest]
 fn the_bundled_catalog_serves_the_registry_like_a_full_parse() {
     let full = Catalog::parse(BUNDLED_REGISTRY).unwrap().value;
-    let bundled = Catalog::bundled().unwrap().value;
+    let bundled = Catalog::parse_bundled().unwrap().value;
 
     assert_eq!(bundled.aliases(), full.aliases());
-    assert!(bundled.served().eq(full.served()));
+    assert!(bundled.served_entries().eq(full.served_entries()));
     assert!(
         bundled
-            .written()
+            .entries_as_written()
             .map(|(key, _)| key)
-            .eq(full.written().map(|(key, _)| key))
+            .eq(full.entries_as_written().map(|(key, _)| key))
     );
     assert_eq!(
         bundled.fallback_rules().map(<[_]>::len),

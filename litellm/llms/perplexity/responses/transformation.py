@@ -52,6 +52,9 @@ class PerplexityResponsesConfig(OpenAIResponsesAPIConfig):
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.PERPLEXITY
 
+    def starts_background_runs(self, model: str, api_base: str | None) -> bool:
+        return True
+
     def validate_environment(
         self, headers: dict[str, object], model: str, litellm_params: GenericLiteLLMParams | None
     ) -> dict[str, object]:
@@ -94,7 +97,9 @@ class PerplexityResponsesConfig(OpenAIResponsesAPIConfig):
         """Handle preset/ model prefix: send as {"preset": name} instead of {"model": name}."""
         input = self._ensure_message_type(input)
         if model.startswith("preset/"):
-            input = self._validate_input_param(input, drop_params=drops_params(litellm_params))
+            input = self._validate_input_param(
+                self._drop_bridge_minted_items(input), drop_params=drops_params(litellm_params)
+            )
             data: Final[dict[str, object]] = {
                 "preset": model[len("preset/") :],
                 "input": input,

@@ -11,8 +11,8 @@ use redis::{
 use litellm_circuit_breaker::Breaker;
 use litellm_secret_value::SecretValue;
 
-use pkcs8::EncryptedPrivateKeyInfo;
-
+#[cfg(feature = "fips")]
+use crate::fips::decrypt;
 use crate::{ConnectError, KeyError, Namespace, RedisEvents};
 use litellm_redis_types::{Cluster, RedisUrl, Target, TlsOptions};
 
@@ -203,9 +203,7 @@ fn client_key(path: &PathBuf, password: Option<&SecretValue>) -> Result<Vec<u8>,
     match (encrypted, password) {
         (Some(_), None) => Err(key_error(KeyError::MissingPassword)),
         (Some(section), Some(password)) => {
-            let decrypted = EncryptedPrivateKeyInfo::try_from(section.contents())
-                .and_then(|info| info.decrypt(password.expose()))
-                .map_err(|source| key_error(KeyError::Decrypt(source)))?;
+            let decrypted = decrypt(section.contents(), password.expose()).map_err(key_error)?;
             Ok(pem::encode(&pem::Pem::new("PRIVATE KEY", decrypted.as_bytes())).into_bytes())
         }
         (None, _) if sections.iter().any(is_legacy_encrypted) => {
@@ -213,6 +211,13 @@ fn client_key(path: &PathBuf, password: Option<&SecretValue>) -> Result<Vec<u8>,
         }
         (None, _) => Ok(contents),
     }
+}
+
+#[cfg(not(feature = "fips"))]
+fn decrypt(der: &[u8], password: &str) -> Result<pkcs8::SecretDocument, KeyError> {
+    pkcs8::EncryptedPrivateKeyInfo::try_from(der)
+        .and_then(|info| info.decrypt(password))
+        .map_err(KeyError::Decrypt)
 }
 
 fn is_legacy_encrypted(section: &pem::Pem) -> bool {
@@ -334,7 +339,7 @@ fn static_credentials(
 
 /// `settings` with the credentials a connection opened now sends. A provider is asked once for its
 /// current pair, which is when redis-py asks its `credential_provider`.
-pub(crate) async fn authenticated(
+pub(crate) async fn with_credentials(
     settings: RedisConnectionInfo,
     credentials: &Credentials,
 ) -> RedisResult<RedisConnectionInfo> {
@@ -355,6 +360,11 @@ pub(crate) async fn authenticated(
 #[cfg(test)]
 mod tests {
     use litellm_redis_types::{RedisUrl, UnixSocket};
+    use pkcs8::{
+        EncryptedPrivateKeyInfo,
+        der::{self, Encode},
+        pkcs5::{self, pbes1, pbes2},
+    };
     use rstest::rstest;
 
     use super::*;
@@ -454,5 +464,397 @@ mod tests {
         let info = connection_info(&target, &Credentials::NONE, true).unwrap();
 
         assert_eq!(info.redis_settings().protocol(), ProtocolVersion::RESP2);
+    }
+
+    const KEY_PASSWORD: &str = "redis-client-key-password";
+    const SALT: &[u8] = b"redis-client-key-salt";
+    const AES_IV: [u8; 16] = [7; 16];
+    const DES_IV: [u8; 8] = [7; 8];
+    const OPENSSL_KEY: &str = "MC4CAQAwBQYDK2VwBCIEIPZi/sVwfl31RuldRWGBkxFUm0MRR4zS/AbJfSTz5gOw";
+    const OPENSSL_HMAC_WITH_SHA1_KEY: &str =
+        "MIGVMFEGCSqGSIb3DQEFDTBEMCMGCSqGSIb3DQEFDDAWBBCRvGF1153XINGkL/wD
+EgY4AgIIADAdBglghkgBZQMEASoEEH9vndpePllOy6PJUhCMlAUEQLdZnvnhiZuO
+sLWSue44qzZw+jyxQrpO9O8SISliRoKVOjdLkXgrHZl5wtIPiMXhoT8MRinzg6cd
+y63XfYzSYy8=";
+    const OPENSSL_PBE_SHA1_3DES_KEY: &str =
+        "MFgwHAYKKoZIhvcNAQwBAzAOBAiCCdCCvCTnsAICCAAEOMVv1UPE3cHvyeVvhGCd
+zXA1SpqeOrKcBoTKZLC4qYz3gAVroajHXDfTrpKq/N+ojqtnYPwGCWpD";
+    const OPENSSL_PBE_SHA1_RC4_128_KEY: &str =
+        "MFAwHAYKKoZIhvcNAQwBATAOBAjTvdpgk5rFsQICCAAEMKXaF0krhnKC9g4DqR0A
+7s6f0+miF76+Nl6x6lN0KbFcxUIAju2eZsGlwWmfs8fgXA==";
+
+    fn openssl_pem(label: &str, body: &str) -> pem::Pem {
+        pem::parse(format!(
+            "-----BEGIN {label}-----\n{body}\n-----END {label}-----"
+        ))
+        .unwrap()
+    }
+
+    fn key_der() -> Vec<u8> {
+        openssl_pem("PRIVATE KEY", OPENSSL_KEY).into_contents()
+    }
+
+    fn pbkdf2(prf: pbes2::Pbkdf2Prf) -> pbes2::Kdf<'static> {
+        pbkdf2_with(SALT, 1000, prf)
+    }
+
+    fn pbkdf2_with(
+        salt: &'static [u8],
+        iteration_count: u32,
+        prf: pbes2::Pbkdf2Prf,
+    ) -> pbes2::Kdf<'static> {
+        pbes2::Pbkdf2Params {
+            salt,
+            iteration_count,
+            key_length: None,
+            prf,
+        }
+        .into()
+    }
+
+    fn scrypt() -> pbes2::Kdf<'static> {
+        let params = pkcs5::scrypt::Params::new(10, 8, 1, 32).unwrap();
+        pbes2::ScryptParams::from_params_and_salt(params, SALT)
+            .unwrap()
+            .into()
+    }
+
+    fn with_key_length(kdf: pbes2::Kdf<'static>, length: u16) -> pbes2::Kdf<'static> {
+        let key_length = Some(length);
+        match kdf {
+            pbes2::Kdf::Pbkdf2(params) => pbes2::Pbkdf2Params {
+                key_length,
+                ..params
+            }
+            .into(),
+            pbes2::Kdf::Scrypt(params) => pbes2::ScryptParams {
+                key_length,
+                ..params
+            }
+            .into(),
+            other => other,
+        }
+    }
+
+    fn encrypted(
+        kdf: pbes2::Kdf<'static>,
+        encryption: pbes2::EncryptionScheme<'static>,
+    ) -> Vec<u8> {
+        encrypted_with(kdf, encryption, KEY_PASSWORD)
+    }
+
+    fn encrypted_with(
+        kdf: pbes2::Kdf<'static>,
+        encryption: pbes2::EncryptionScheme<'static>,
+        password: &str,
+    ) -> Vec<u8> {
+        let params = pbes2::Parameters { kdf, encryption };
+        let encrypted_data = params.encrypt(password, &key_der()).unwrap();
+        EncryptedPrivateKeyInfo {
+            encryption_algorithm: params.into(),
+            encrypted_data: &encrypted_data,
+        }
+        .to_der()
+        .unwrap()
+    }
+
+    /// A key whose parameters the default build refuses before deriving a key, so its data is never read
+    fn unread(encryption_algorithm: pkcs5::EncryptionScheme<'static>) -> Vec<u8> {
+        EncryptedPrivateKeyInfo {
+            encryption_algorithm,
+            encrypted_data: &[0; 48],
+        }
+        .to_der()
+        .unwrap()
+    }
+
+    fn decrypted(key: &[u8], password: &str) -> Result<Vec<u8>, String> {
+        decrypt(key, password)
+            .map(|document| document.as_bytes().to_vec())
+            .map_err(|error| error.to_string())
+    }
+
+    #[rstest]
+    #[case::aes_128(pbes2::EncryptionScheme::Aes128Cbc { iv: &AES_IV })]
+    #[case::aes_192(pbes2::EncryptionScheme::Aes192Cbc { iv: &AES_IV })]
+    #[case::aes_256(pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV })]
+    fn a_pbkdf2_hmac_sha256_aes_cbc_key_decrypts_only_with_its_ssl_password(
+        #[case] encryption: pbes2::EncryptionScheme<'static>,
+    ) {
+        let key = encrypted(pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha256), encryption);
+
+        assert_eq!(decrypted(&key, KEY_PASSWORD), Ok(key_der()));
+        let wrong = decrypt(&key, "wrong-password");
+        assert!(
+            matches!(
+                wrong,
+                Err(KeyError::Decrypt(pkcs8::Error::EncryptedPrivateKey(
+                    pkcs5::Error::EncryptFailed
+                )))
+            ),
+            "{wrong:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::hmac_with_sha384(
+        pbes2::Pbkdf2Prf::HmacWithSha384,
+        pbes2::EncryptionScheme::Aes128Cbc { iv: &AES_IV }
+    )]
+    #[case::hmac_with_sha512(
+        pbes2::Pbkdf2Prf::HmacWithSha512,
+        pbes2::EncryptionScheme::Aes192Cbc { iv: &AES_IV }
+    )]
+    fn a_pbkdf2_key_with_another_sha2_prf_decrypts(
+        #[case] prf: pbes2::Pbkdf2Prf,
+        #[case] encryption: pbes2::EncryptionScheme<'static>,
+    ) {
+        let key = encrypted(pbkdf2(prf), encryption);
+
+        assert_eq!(decrypted(&key, KEY_PASSWORD), Ok(key_der()));
+    }
+
+    #[rstest]
+    fn an_openssl_key_whose_prf_defaults_to_hmac_with_sha1_is_refused() {
+        let key = openssl_pem("ENCRYPTED PRIVATE KEY", OPENSSL_HMAC_WITH_SHA1_KEY);
+
+        let refused = decrypt(key.contents(), KEY_PASSWORD);
+
+        assert!(
+            matches!(
+                &refused,
+                Err(KeyError::Decrypt(pkcs8::Error::EncryptedPrivateKey(
+                    pkcs5::Error::UnsupportedAlgorithm { oid }
+                ))) if *oid == pbes2::HMAC_WITH_SHA1_OID
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::aes_256_cbc(
+        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha1),
+        pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+        KEY_PASSWORD
+    )]
+    #[case::des_ede3_cbc(
+        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha1),
+        pbes2::EncryptionScheme::DesEde3Cbc { iv: &DES_IV },
+        KEY_PASSWORD
+    )]
+    #[case::below_the_fips_minimums(
+        pbkdf2_with(&SALT[..8], 1, pbes2::Pbkdf2Prf::HmacWithSha1),
+        pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+        "short"
+    )]
+    fn a_hmac_with_sha1_key_gets_the_default_builds_error_whatever_else_it_uses(
+        #[case] kdf: pbes2::Kdf<'static>,
+        #[case] encryption: pbes2::EncryptionScheme<'static>,
+        #[case] password: &str,
+    ) {
+        let key = unread(pbes2::Parameters { kdf, encryption }.into());
+
+        let refused = decrypt(&key, password);
+
+        assert!(
+            matches!(
+                &refused,
+                Err(KeyError::Decrypt(pkcs8::Error::EncryptedPrivateKey(
+                    pkcs5::Error::UnsupportedAlgorithm { oid }
+                ))) if *oid == pbes2::HMAC_WITH_SHA1_OID
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::des_ede3_cbc(
+        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha256),
+        pbes2::EncryptionScheme::DesEde3Cbc { iv: &DES_IV },
+        "des-ede3-cbc"
+    )]
+    #[case::scrypt(scrypt(), pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV }, "scrypt")]
+    #[case::hmac_with_sha224(
+        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha224),
+        pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+        "hmacWithSHA224"
+    )]
+    fn a_key_the_fips_module_does_not_approve_decrypts_only_in_the_default_build(
+        #[case] kdf: pbes2::Kdf<'static>,
+        #[case] encryption: pbes2::EncryptionScheme<'static>,
+        #[case] scheme: &str,
+    ) {
+        let key = encrypted(kdf, encryption);
+
+        let result = decrypt(&key, KEY_PASSWORD);
+
+        #[cfg(feature = "fips")]
+        assert!(
+            matches!(&result, Err(error @ KeyError::NotApproved(name)) if *name == scheme && error.to_string().contains("openssl pkcs8 -topk8")),
+            "{result:?}"
+        );
+        #[cfg(not(feature = "fips"))]
+        assert_eq!(result.unwrap().as_bytes(), key_der(), "{scheme}");
+    }
+
+    #[rstest]
+    #[case::aes_256_cbc(
+        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha256),
+        pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+        KEY_PASSWORD
+    )]
+    #[case::des_ede3_cbc(
+        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha256),
+        pbes2::EncryptionScheme::DesEde3Cbc { iv: &DES_IV },
+        KEY_PASSWORD
+    )]
+    #[case::scrypt(scrypt(), pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV }, KEY_PASSWORD)]
+    #[case::hmac_with_sha1(
+        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha1),
+        pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+        KEY_PASSWORD
+    )]
+    #[case::hmac_with_sha224(
+        pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha224),
+        pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+        KEY_PASSWORD
+    )]
+    #[case::below_the_fips_minimums(
+        pbkdf2_with(&SALT[..8], 1, pbes2::Pbkdf2Prf::HmacWithSha256),
+        pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+        "short"
+    )]
+    fn a_key_length_that_does_not_fit_the_cipher_is_refused_before_anything_else(
+        #[case] kdf: pbes2::Kdf<'static>,
+        #[case] encryption: pbes2::EncryptionScheme<'static>,
+        #[case] password: &str,
+    ) {
+        let kdf_oid = kdf.oid();
+        let kdf = with_key_length(kdf, 16);
+        let key = unread(pbes2::Parameters { kdf, encryption }.into());
+
+        let result = decrypt(&key, password);
+
+        assert!(
+            matches!(
+                &result,
+                Err(KeyError::Decrypt(pkcs8::Error::EncryptedPrivateKey(
+                    pkcs5::Error::AlgorithmParametersInvalid { oid }
+                ))) if *oid == kdf_oid
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::octet_string(
+        vec![0x04, 0x03, 1, 2, 3],
+        der::ErrorKind::TagUnexpected { expected: Some(der::Tag::Sequence), actual: der::Tag::OctetString }
+    )]
+    #[case::null_before_a_key(
+        [vec![0x05, 0x00], key_der()].concat(),
+        der::ErrorKind::TagUnexpected { expected: Some(der::Tag::Sequence), actual: der::Tag::Null }
+    )]
+    #[case::null_after_a_key(
+        [key_der(), vec![0x05, 0x00]].concat(),
+        der::ErrorKind::TrailingData { decoded: der::Length::new(48), remaining: der::Length::new(2) }
+    )]
+    fn a_decrypted_key_that_is_not_one_sequence_is_refused(
+        #[case] plaintext: Vec<u8>,
+        #[case] expected: der::ErrorKind,
+    ) {
+        let params = pbes2::Parameters {
+            kdf: pbkdf2(pbes2::Pbkdf2Prf::HmacWithSha256),
+            encryption: pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+        };
+        let encrypted_data = params.encrypt(KEY_PASSWORD, &plaintext).unwrap();
+        let key = EncryptedPrivateKeyInfo {
+            encryption_algorithm: params.into(),
+            encrypted_data: &encrypted_data,
+        }
+        .to_der()
+        .unwrap();
+
+        let result = decrypt(&key, KEY_PASSWORD);
+
+        assert!(
+            matches!(&result, Err(KeyError::Decrypt(pkcs8::Error::Asn1(error))) if error.kind() == expected),
+            "{result:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::salt_below_16_bytes(&SALT[..15], 1000, KEY_PASSWORD)]
+    #[case::iterations_below_1000(SALT, 999, KEY_PASSWORD)]
+    #[case::ssl_password_below_14_bytes(SALT, 1000, "13-byte-pass!")]
+    fn a_pbkdf2_key_below_the_fips_minimums_decrypts_only_in_the_default_build(
+        #[case] salt: &'static [u8],
+        #[case] iteration_count: u32,
+        #[case] password: &str,
+    ) {
+        let key = encrypted_with(
+            pbkdf2_with(salt, iteration_count, pbes2::Pbkdf2Prf::HmacWithSha256),
+            pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+            password,
+        );
+
+        let result = decrypt(&key, password);
+
+        #[cfg(feature = "fips")]
+        assert!(
+            matches!(&result, Err(error @ KeyError::WeakPbkdf2) if error.to_string().contains("openssl pkcs8 -topk8")),
+            "{result:?}"
+        );
+        #[cfg(not(feature = "fips"))]
+        assert_eq!(result.unwrap().as_bytes(), key_der());
+    }
+
+    #[rstest]
+    fn a_pbkdf2_key_at_the_fips_minimums_decrypts() {
+        let password = "14-byte-pass!!";
+        let key = encrypted_with(
+            pbkdf2_with(&SALT[..16], 1000, pbes2::Pbkdf2Prf::HmacWithSha256),
+            pbes2::EncryptionScheme::Aes256Cbc { iv: &AES_IV },
+            password,
+        );
+
+        assert_eq!(decrypted(&key, password), Ok(key_der()));
+    }
+
+    #[rstest]
+    fn a_pbes1_key_is_refused() {
+        let key = unread(
+            pbes1::Algorithm {
+                encryption: pbes1::EncryptionScheme::PbeWithSha1AndDesCbc,
+                parameters: pbes1::Parameters {
+                    salt: [7; 8],
+                    iteration_count: 1000,
+                },
+            }
+            .into(),
+        );
+
+        let result = decrypt(&key, KEY_PASSWORD);
+
+        assert!(
+            matches!(
+                result,
+                Err(KeyError::Decrypt(pkcs8::Error::EncryptedPrivateKey(
+                    pkcs5::Error::NoPbes1CryptSupport
+                )))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[rstest]
+    #[case::pbe_sha1_3des(OPENSSL_PBE_SHA1_3DES_KEY)]
+    #[case::pbe_sha1_rc4_128(OPENSSL_PBE_SHA1_RC4_128_KEY)]
+    fn a_pkcs12_pbe_key_is_refused(#[case] key: &str) {
+        let key = openssl_pem("ENCRYPTED PRIVATE KEY", key);
+
+        let result = decrypt(key.contents(), KEY_PASSWORD);
+
+        assert!(matches!(result, Err(KeyError::Decrypt(_))), "{result:?}");
     }
 }

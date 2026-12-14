@@ -181,7 +181,7 @@ GEMINI_3_8_FLASH_TEST_CASE: Final = TranslationTestCase(
                 "text_tokens": 64,
             },
             "total_tokens": 750,
-            "cost": None,
+            "cost": 0.0017504999999999999,
         },
     },
 )
@@ -327,7 +327,7 @@ GEMINI_3_1_PRO_PREVIEW_TEST_CASE: Final = TranslationTestCase(
                 "text_tokens": 41,
             },
             "total_tokens": 429,
-            "cost": None,
+            "cost": 0.001608,
         },
     },
 )
@@ -492,7 +492,7 @@ GEMINI_4_ARGON_TEST_CASE: Final = TranslationTestCase(
                 "text_tokens": 65,
             },
             "total_tokens": 614,
-            "cost": None,
+            "cost": 0.005688,
         },
     },
 )
@@ -581,7 +581,7 @@ GEMINI_3_5_FLASH_TEST_CASE: Final = TranslationTestCase(
             "output_tokens": 127,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 125, "text_tokens": 2},
             "total_tokens": 137,
-            "cost": None,
+            "cost": 0.0011580000000000002,
         },
         "user": None,
         "store": None,
