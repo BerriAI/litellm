@@ -3536,8 +3536,6 @@ def test_password_refresh_keeps_main_s_rule_that_a_url_password_wins_over_the_pa
 def test_password_refresh_does_not_hand_a_cluster_url_s_password_to_the_clients_that_ignore_the_url(
     clean_redis_environment: None, password_read_every_connection: None, url: str
 ) -> None:
-    """Only redis-py's sync cluster client reads a url. The async and native cluster clients connect to
-    `startup_nodes` with the `ssl` and `password` settings, so a `rediss://` url's password must not reach them."""
     cluster = {"url": "os.environ/CACHE_URL", "startup_nodes": [{"host": "cache.example.com", "port": 6380}]}
     with patch.dict(os.environ, {"CACHE_URL": url}):
         refreshed = merge_redis_kwargs({**cluster, "password_refresh": True})
@@ -3546,6 +3544,28 @@ def test_password_refresh_does_not_hand_a_cluster_url_s_password_to_the_clients_
         assert refreshed == merge_redis_kwargs(cluster)
     assert async_client.connection_kwargs.get("credential_provider") is None
     assert async_client.connection_kwargs.get("password") is None
+
+
+def test_password_refresh_warns_once_that_a_cluster_url_password_is_not_re_read(
+    clean_redis_environment: None, password_read_every_connection: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    litellm._redis._warn_once.cache_clear()
+    cluster = {
+        "url": "os.environ/CACHE_URL",
+        "startup_nodes": [{"host": "cache.example.com", "port": 6380}],
+        "password_refresh": True,
+    }
+    with (
+        patch.dict(os.environ, {"CACHE_URL": _url_with_credentials("url-user")}),
+        caplog.at_level("WARNING", logger="LiteLLM"),
+    ):
+        merge_redis_kwargs(cluster)
+        merge_redis_kwargs(cluster)
+
+    warnings = [record.getMessage() for record in caplog.records if "Redis Cluster" in record.getMessage()]
+    assert len(warnings) == 1
+    assert "`password` setting" in warnings[0]
+    assert _URL_PASSWORD not in caplog.text
 
 
 def test_password_refresh_leaves_a_url_without_a_password_as_main_does(clean_redis_environment: None) -> None:
