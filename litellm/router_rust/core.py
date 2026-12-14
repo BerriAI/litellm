@@ -2279,6 +2279,7 @@ class RustCore(
         deleted: Final = [self._hosted._core_delete_deployment(id=i) for i in changes.delete]  # pyright: ignore[reportPrivateUsage]  # see __init__
         if changes.redis_cache is not None:
             # `_core_update_redis_cache`: the routing state's cache gains the Redis cache.
+            first_redis: Final = self._cache.redis_cache is None
             self._cache.attach_redis_cache(changes.redis_cache)
             redis: Final = connect(changes.redis_cache)
             self._usage.attach_redis(redis)
@@ -2287,6 +2288,9 @@ class RustCore(
             self._session_pins.attach_redis(redis)
             self._checks.prompt_caching_pin_cache.attach_redis_cache(changes.redis_cache)
             self._prerouter.attach_redis_cache(changes.redis_cache)
+            budget_limiter: Final = self._checks.budget_limiter()
+            if first_redis and budget_limiter is not None:
+                budget_limiter.reopen_provider_budgets_from_shared_cache()
         return ApplyResult(
             version=self._hosted._registry_version,  # pyright: ignore[reportPrivateUsage]  # see __init__
             upserted=upserted,
