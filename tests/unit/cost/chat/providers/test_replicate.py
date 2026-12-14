@@ -1,4 +1,3 @@
-import time
 from typing import Final
 
 import pytest
@@ -40,6 +39,14 @@ def test_completion_cost_prices_an_unmapped_replicate_model_by_its_timestamps() 
 
 
 def test_replicate_response_without_an_end_time_is_not_billed_for_its_age() -> None:
-    saved_an_hour_ago: Final = ModelResponse(created=int(time.time()) - 3600)
+    saved_long_ago: Final = ModelResponse(created=100)
 
-    assert get_replicate_completion_pricing(saved_an_hour_ago) == 0
+    assert get_replicate_completion_pricing(saved_long_ago) == 0
+
+
+def test_completion_cost_prices_an_unmapped_replicate_model_by_total_time_without_a_response() -> None:
+    cost: Final = litellm.completion_cost(
+        model="replicate/some-owner/unmapped-model", custom_llm_provider="replicate", total_time=60_000
+    )
+
+    assert cost == pytest.approx(SIXTY_SECOND_RUN_COST)

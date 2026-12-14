@@ -10,9 +10,10 @@ def get_replicate_completion_pricing(completion_response: dict[str, float], tota
     a100_80gb_price_per_second_public: Final = (
         DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND  # assume all calls sent to A100 80GB for now
     )
+    if total_time != 0.0:
+        return a100_80gb_price_per_second_public * total_time / 1000
     ended: Final = completion_response.get("ended")
-    recorded_seconds: Final = 0.0 if ended is None else ended - completion_response.get("created", ended)
-    runtime_seconds: Final = recorded_seconds if total_time == 0.0 else total_time / 1000
+    runtime_seconds: Final = 0.0 if ended is None else ended - completion_response.get("created", ended)
     return a100_80gb_price_per_second_public * runtime_seconds
 
 
