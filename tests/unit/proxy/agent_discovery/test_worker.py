@@ -11,42 +11,31 @@ from litellm.proxy.agent_discovery.worker import Batch
 
 def test_claim_finishing_outside_budget_does_not_start_provider_call() -> None:
     store: Final = Mock()
-    outstanding: Final = [store.claim.return_value]
-    store.defer.side_effect = outstanding.remove
     provider: Final = Mock(side_effect=AssertionError("provider started after the deadline"))
 
     with patch("litellm.proxy.agent_discovery.worker.time") as clock:
         clock.monotonic.side_effect = [0, 11.5, 13]
-        Batch(store, provider).run()
-    assert outstanding == []
+        assert Batch(store, provider)._run_once() == "SUCCEEDED"
+    store.defer.assert_called_once_with(store.claim.return_value)
     store.fail.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("error", "seconds", "alias_delay"),
+    ("error", "kind", "seconds", "shared"),
     [
-        (OSError(), 6, 0),
-        (TimeoutError(), 6, 0),
-        (Retryable("30"), 30, 30),
-        (Throttled("90"), 90, 90),
+        (OSError(), "unavailable", 6, False),
+        (TimeoutError(), "unavailable", 6, False),
+        (Retryable("30"), "unavailable", 30, True),
+        (Throttled("90"), "throttled", 90, True),
     ],
 )
-def test_only_provider_responses_share_retry_deadlines(error: OSError, seconds: int, alias_delay: int) -> None:
+def test_only_provider_responses_share_retry_deadlines(error: OSError, kind: str, seconds: int, shared: bool) -> None:
     store: Final = Mock()
-    deadlines: Final = {"primary": 0, "alias": 0}
-
-    def defer_source(claim: Mock, kind: str, delay: int, *, shared: bool = True) -> None:
-        deadlines[claim.name] = delay
-        if shared:
-            deadlines["alias"] = delay
-
-    store.fail.side_effect = defer_source
     claim: Final = Mock(failures=0)
-    claim.name = "primary"
     store.claim.side_effect = [claim, None]
     with patch("litellm.proxy.agent_discovery.worker.random.randint", return_value=6):
-        Batch(store, Mock(side_effect=error)).run()
-    assert deadlines == {"primary": seconds, "alias": alias_delay}
+        assert Batch(store, Mock(side_effect=error))._run_once() == "SUCCEEDED"
+    store.fail.assert_called_once_with(claim, kind, seconds, shared=shared)
 
 
 @pytest.mark.parametrize(("code", "kind"), [(4, "throttled"), (5, "unavailable")])
@@ -56,14 +45,6 @@ def test_completed_provider_delay_survives_late_wakeup(code: int, kind: str, res
     claim: Final = Mock(failures=0, cursor=None)
     claim.source.model_dump.return_value = {}
     store.claim.side_effect = [claim, None]
-    delays: Final = {"primary": 0, "alias": 0}
-
-    def record_failure(source: Mock, error: str, delay: int, *, shared: bool = True) -> None:
-        delays["primary"] = delay
-        if shared:
-            delays["alias"] = delay
-
-    store.fail.side_effect = record_failure
     child: Final = Mock(returncode=code)
     child.communicate.return_value = (b"90", None)
     with (
@@ -73,9 +54,8 @@ def test_completed_provider_delay_survives_late_wakeup(code: int, kind: str, res
     ):
         process.Popen.return_value = child
         clock.monotonic.side_effect = [0, 0, resumed]
-        Batch(store, deadline._Reader().fetch).run()
+        assert Batch(store, deadline._Reader().fetch)._run_once() == "SUCCEEDED"
     child.communicate.assert_called_once_with(b"[{}, null]", timeout=8)
-    assert delays == {"primary": 90, "alias": 90}
     store.fail.assert_called_once_with(claim, kind, 90, shared=True)
     store.commit.assert_not_called()
 
@@ -120,3 +100,20 @@ def test_reader_killed_at_the_deadline_does_not_publish_partial_output() -> None
     child.stdout.read.assert_not_called()
     child.stdout.close.assert_called_once()
     child.stdin.close.assert_called_once()
+
+
+@pytest.mark.parametrize("code", [4, 5])
+def test_missing_retry_delay_cannot_publish_a_shared_cooldown(code: int) -> None:
+    store: Final = Mock()
+    claim: Final = Mock(failures=0, cursor=None)
+    claim.source.model_dump.return_value = {}
+    store.claim.side_effect = [claim, None]
+    child: Final = Mock(returncode=code)
+    child.communicate.return_value = (b"", None)
+    with (
+        patch.object(deadline.subprocess, "Popen", return_value=child),
+        patch("litellm.proxy.agent_discovery.worker.random.randint", return_value=6),
+    ):
+        assert Batch(store, deadline._Reader().fetch)._run_once() == "SUCCEEDED"
+    store.fail.assert_called_once_with(claim, "unavailable", 6, shared=False)
+    store.commit.assert_not_called()

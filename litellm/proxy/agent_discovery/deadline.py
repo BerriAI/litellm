@@ -47,15 +47,20 @@ class _Reader:
 fetch: Final = _Reader().fetch
 
 
-def _pending_delay(child: subprocess.Popen[bytes]) -> bytes:
-    # A timed-out communicate may have read only part of the decimal delay. Never wait for more data.
-    if os.name != "posix" or child.stdout is None or child.stdout.closed:
-        return b""
+def _retry_output(child: subprocess.Popen[bytes], error: subprocess.TimeoutExpired) -> bytes:
+    copied: Final = error.stdout if isinstance(error.stdout, bytes) else b""
+    if os.name != "posix" or child.stdout is None:
+        return copied
+    if child.stdout.closed:
+        # A timeout waiting for exit can leave all bytes cached in communicate after EOF.
+        return copied or child.communicate(timeout=0)[0]
     os.set_blocking(child.stdout.fileno(), False)
-    return child.stdout.read(10) or b""
+    return copied + (child.stdout.read(10) or b"")
 
 
 def _retry(code: int, data: bytes) -> Retryable:
+    if not data.isdigit():
+        raise OSError("invalid discovery reader retry delay")
     failure: Final = Throttled if code == 4 else Retryable
     return failure(data.decode("ascii"))
 
@@ -72,8 +77,7 @@ def _receive(child: subprocess.Popen[bytes], payload: bytes, deadline: float) ->
         try:
             child.wait(timeout=1)
             if isinstance(error, subprocess.TimeoutExpired) and child.returncode in (4, 5):
-                copied: Final = error.output if isinstance(error.output, bytes) else b""
-                raise _retry(child.returncode, copied + _pending_delay(child)) from None
+                raise _retry(child.returncode, _retry_output(child, error)) from None
         except subprocess.TimeoutExpired:
             raise TimeoutError("reader cleanup deadline exceeded") from None
         finally:
