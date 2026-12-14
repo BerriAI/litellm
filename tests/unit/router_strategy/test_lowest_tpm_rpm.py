@@ -1,6 +1,7 @@
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Final
+from unittest.mock import patch
 
 import pytest
 
@@ -116,14 +117,17 @@ async def test_v2_async_selection_uses_prefetched_counters_only_when_they_cover_
 
 async def _v2_pick_with_recorded_rpm(recorded: int) -> dict[str, object]:
     deployments: Final = [{"model_name": "g", "litellm_params": {"model": "m", "rpm": RPM_LIMIT}, "model_info": {"id": "a"}}]
-    minute: Final = get_utc_datetime().strftime("%H-%M")
-    tpm_counter: Final = UsageCounter.for_deployment("a", "m", "tpm", minute)
-    rpm_counter: Final = UsageCounter.for_deployment("a", "m", "rpm", minute)
+    now: Final = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    tpm_counter: Final = UsageCounter.for_deployment("a", "m", "tpm", now.strftime("%H-%M"))
+    rpm_counter: Final = UsageCounter.for_deployment("a", "m", "rpm", now.strftime("%H-%M"))
     strategy: Final = LowestTPMLoggingHandler_v2(usage=usage_store(FakeUsageHandle()))
     usage: Final = PrefetchedUsage(
         counters=frozenset((tpm_counter, rpm_counter)), values={tpm_counter: 0, rpm_counter: recorded}
     )
-    with PrefetchedUsage.scoped(usage):
+    with (
+        patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=now),
+        PrefetchedUsage.scoped(usage),
+    ):
         return await strategy.async_get_available_deployments(model_group="g", healthy_deployments=deployments)
 
 
