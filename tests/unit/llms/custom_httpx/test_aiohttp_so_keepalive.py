@@ -19,20 +19,20 @@ def _invoke_connector_factory(http_handler_module):
 
 
 def test_socket_factory_omitted_when_disabled(monkeypatch):
+    from litellm.llms.custom_httpx import aiohttp_sessions
     from litellm.llms.custom_httpx import http_handler as http_handler_module
 
     monkeypatch.setattr(http_handler_module, "AIOHTTP_SO_KEEPALIVE", False)
-    monkeypatch.setattr(http_handler_module, "_AIOHTTP_SUPPORTS_SOCKET_FACTORY", True)
+    monkeypatch.setattr(aiohttp_sessions, "SUPPORTS_SOCKET_FACTORY", True)
 
     connector_mock = MagicMock(name="connector")
     session_mock = MagicMock(name="session")
 
-    with patch.object(
-        http_handler_module, "TCPConnector", return_value=connector_mock
-    ) as mock_tcp_connector:
-        with patch.object(
-            http_handler_module, "ClientSession", return_value=session_mock
-        ), patch.object(http_handler_module, "DummyCookieJar", return_value=MagicMock(name="cookie_jar")):
+    with patch.object(aiohttp_sessions, "TCPConnector", return_value=connector_mock) as mock_tcp_connector:
+        with (
+            patch.object(aiohttp_sessions, "ClientSession", return_value=session_mock),
+            patch.object(aiohttp_sessions, "DummyCookieJar", return_value=MagicMock(name="cookie_jar")),
+        ):
             _invoke_connector_factory(http_handler_module)
 
     assert mock_tcp_connector.call_count >= 1
@@ -40,20 +40,20 @@ def test_socket_factory_omitted_when_disabled(monkeypatch):
 
 
 def test_socket_factory_attached_when_enabled(monkeypatch):
+    from litellm.llms.custom_httpx import aiohttp_sessions
     from litellm.llms.custom_httpx import http_handler as http_handler_module
 
     monkeypatch.setattr(http_handler_module, "AIOHTTP_SO_KEEPALIVE", True)
-    monkeypatch.setattr(http_handler_module, "_AIOHTTP_SUPPORTS_SOCKET_FACTORY", True)
+    monkeypatch.setattr(aiohttp_sessions, "SUPPORTS_SOCKET_FACTORY", True)
 
     connector_mock = MagicMock(name="connector")
     session_mock = MagicMock(name="session")
 
-    with patch.object(
-        http_handler_module, "TCPConnector", return_value=connector_mock
-    ) as mock_tcp_connector:
-        with patch.object(
-            http_handler_module, "ClientSession", return_value=session_mock
-        ), patch.object(http_handler_module, "DummyCookieJar", return_value=MagicMock(name="cookie_jar")):
+    with patch.object(aiohttp_sessions, "TCPConnector", return_value=connector_mock) as mock_tcp_connector:
+        with (
+            patch.object(aiohttp_sessions, "ClientSession", return_value=session_mock),
+            patch.object(aiohttp_sessions, "DummyCookieJar", return_value=MagicMock(name="cookie_jar")),
+        ):
             _invoke_connector_factory(http_handler_module)
 
     assert mock_tcp_connector.call_count >= 1
@@ -62,20 +62,20 @@ def test_socket_factory_attached_when_enabled(monkeypatch):
 
 
 def test_socket_factory_skipped_on_old_aiohttp(monkeypatch):
+    from litellm.llms.custom_httpx import aiohttp_sessions
     from litellm.llms.custom_httpx import http_handler as http_handler_module
 
     monkeypatch.setattr(http_handler_module, "AIOHTTP_SO_KEEPALIVE", True)
-    monkeypatch.setattr(http_handler_module, "_AIOHTTP_SUPPORTS_SOCKET_FACTORY", False)
+    monkeypatch.setattr(aiohttp_sessions, "SUPPORTS_SOCKET_FACTORY", False)
 
     connector_mock = MagicMock(name="connector")
     session_mock = MagicMock(name="session")
 
-    with patch.object(
-        http_handler_module, "TCPConnector", return_value=connector_mock
-    ) as mock_tcp_connector:
-        with patch.object(
-            http_handler_module, "ClientSession", return_value=session_mock
-        ), patch.object(http_handler_module, "DummyCookieJar", return_value=MagicMock(name="cookie_jar")):
+    with patch.object(aiohttp_sessions, "TCPConnector", return_value=connector_mock) as mock_tcp_connector:
+        with (
+            patch.object(aiohttp_sessions, "ClientSession", return_value=session_mock),
+            patch.object(aiohttp_sessions, "DummyCookieJar", return_value=MagicMock(name="cookie_jar")),
+        ):
             _invoke_connector_factory(http_handler_module)
 
     assert mock_tcp_connector.call_count >= 1
@@ -83,10 +83,11 @@ def test_socket_factory_skipped_on_old_aiohttp(monkeypatch):
 
 
 def test_socket_factory_sets_keepalive_options(monkeypatch):
+    from litellm.llms.custom_httpx import aiohttp_sessions
     from litellm.llms.custom_httpx import http_handler as http_handler_module
 
     monkeypatch.setattr(http_handler_module, "AIOHTTP_SO_KEEPALIVE", True)
-    monkeypatch.setattr(http_handler_module, "_AIOHTTP_SUPPORTS_SOCKET_FACTORY", True)
+    monkeypatch.setattr(aiohttp_sessions, "SUPPORTS_SOCKET_FACTORY", True)
     monkeypatch.setattr(http_handler_module, "AIOHTTP_TCP_KEEPIDLE", 45)
     monkeypatch.setattr(http_handler_module, "AIOHTTP_TCP_KEEPINTVL", 15)
     monkeypatch.setattr(http_handler_module, "AIOHTTP_TCP_KEEPCNT", 4)
@@ -100,16 +101,11 @@ def test_socket_factory_sets_keepalive_options(monkeypatch):
     with patch("socket.socket", return_value=fake_sock) as sock_ctor:
         returned = factory(addr_info)
 
-    sock_ctor.assert_called_once_with(
-        family=socket.AF_INET, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
-    )
+    sock_ctor.assert_called_once_with(family=socket.AF_INET, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
     assert returned is fake_sock
     fake_sock.setblocking.assert_called_once_with(False)
 
-    setsockopt_calls = {
-        (call.args[0], call.args[1]): call.args[2]
-        for call in fake_sock.setsockopt.call_args_list
-    }
+    setsockopt_calls = {(call.args[0], call.args[1]): call.args[2] for call in fake_sock.setsockopt.call_args_list}
     assert setsockopt_calls[(socket.SOL_SOCKET, socket.SO_KEEPALIVE)] == 1
 
     if hasattr(socket, "TCP_KEEPIDLE"):
@@ -129,10 +125,11 @@ def test_socket_factory_uses_tcp_keepalive_when_keepidle_unavailable(monkeypatch
     Linux CI runners always have TCP_KEEPIDLE, so we patch socket itself to
     simulate the BSD-derived environment.
     """
+    from litellm.llms.custom_httpx import aiohttp_sessions
     from litellm.llms.custom_httpx import http_handler as http_handler_module
 
     monkeypatch.setattr(http_handler_module, "AIOHTTP_SO_KEEPALIVE", True)
-    monkeypatch.setattr(http_handler_module, "_AIOHTTP_SUPPORTS_SOCKET_FACTORY", True)
+    monkeypatch.setattr(aiohttp_sessions, "SUPPORTS_SOCKET_FACTORY", True)
     monkeypatch.setattr(http_handler_module, "AIOHTTP_TCP_KEEPIDLE", 60)
 
     factory = http_handler_module.build_aiohttp_keepalive_socket_factory()
@@ -151,14 +148,9 @@ def test_socket_factory_uses_tcp_keepalive_when_keepidle_unavailable(monkeypatch
     with patch.object(http_handler_module, "socket", fake_socket_module):
         factory(addr_info)
 
-    setsockopt_calls = {
-        (call.args[0], call.args[1]): call.args[2]
-        for call in fake_sock.setsockopt.call_args_list
-    }
+    setsockopt_calls = {(call.args[0], call.args[1]): call.args[2] for call in fake_sock.setsockopt.call_args_list}
     assert setsockopt_calls[(socket.SOL_SOCKET, socket.SO_KEEPALIVE)] == 1
-    assert (
-        setsockopt_calls[(socket.IPPROTO_TCP, fake_socket_module.TCP_KEEPALIVE)] == 60
-    )
+    assert setsockopt_calls[(socket.IPPROTO_TCP, fake_socket_module.TCP_KEEPALIVE)] == 60
     assert (socket.IPPROTO_TCP, getattr(socket, "TCP_KEEPIDLE", -1)) not in setsockopt_calls
 
 
@@ -171,10 +163,11 @@ async def test_shared_session_transport_rebuilds_with_socket_factory(monkeypatch
     and the configured keepalive timeout, otherwise AIOHTTP_SO_KEEPALIVE stops
     protecting every later request served by that transport.
     """
+    from litellm.llms.custom_httpx import aiohttp_sessions
     from litellm.llms.custom_httpx import http_handler as http_handler_module
 
     monkeypatch.setattr(http_handler_module, "AIOHTTP_SO_KEEPALIVE", True)
-    monkeypatch.setattr(http_handler_module, "_AIOHTTP_SUPPORTS_SOCKET_FACTORY", True)
+    monkeypatch.setattr(aiohttp_sessions, "SUPPORTS_SOCKET_FACTORY", True)
 
     shared_session = aiohttp.ClientSession()
     transport = http_handler_module.AsyncHTTPHandler.create_aiohttp_transport(shared_session=shared_session)
@@ -182,10 +175,8 @@ async def test_shared_session_transport_rebuilds_with_socket_factory(monkeypatch
 
     rebuilt_session = MagicMock(name="rebuilt_session")
 
-    with patch.object(
-        http_handler_module, "TCPConnector", return_value=MagicMock(name="connector")
-    ) as mock_tcp_connector:
-        with patch.object(http_handler_module, "ClientSession", return_value=rebuilt_session):
+    with patch.object(aiohttp_sessions, "TCPConnector", return_value=MagicMock(name="connector")) as mock_tcp_connector:
+        with patch.object(aiohttp_sessions, "ClientSession", return_value=rebuilt_session):
             assert transport.get_valid_client_session() is rebuilt_session
 
     assert mock_tcp_connector.call_count == 1

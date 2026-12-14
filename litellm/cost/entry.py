@@ -79,7 +79,7 @@ from litellm.cost.transcription.route import transcription_cost
 from litellm.cost.video.route import video_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.llms.base_llm.search.transformation import SearchResponse
-from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
+from litellm.types.decisions_response import DecisionsResponse, OpenAIDecisionResponse
 from litellm.types.extraction import ExtractionResponse
 from litellm.types.llms.openai import HttpxBinaryResponseContent, OpenAIModerationResponse, ResponsesAPIResponse
 from litellm.types.rerank import RerankResponse

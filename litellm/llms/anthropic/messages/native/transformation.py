@@ -21,6 +21,7 @@ from litellm.anthropic_beta_headers_manager import (
 )
 from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
+from litellm.litellm_core_utils.claude_targets import is_claude_model_target
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_non_string_reasoning_effort
@@ -56,7 +57,6 @@ from ...common_utils import (
     context_management_betas,
     disables_thinking,
     drop_clear_thinking_edits_for_model,
-    is_claude_model_target,
     merge_anthropic_beta_headers,
     optionally_handle_anthropic_oauth,
     requests_thinking,
