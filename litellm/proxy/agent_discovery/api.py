@@ -1,7 +1,7 @@
 import os
 import secrets
 from collections.abc import Mapping
-from typing import Annotated, Final
+from typing import Annotated, Final, Literal
 from uuid import UUID
 
 import psycopg
@@ -27,25 +27,16 @@ def create_app(store: Inventory, token: str, view_token: str | None = None) -> F
     api: Final = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app: Final = APIRouter(dependencies=[Depends(authorize)])
 
-    async def _invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
-        return JSONResponse({"detail": "invalid discovery request"}, status_code=422)
+    def register_error(error: type[Exception], status: int, detail: str) -> None:
+        async def respond(request: Request, exc: Exception) -> JSONResponse:
+            return JSONResponse({"detail": detail}, status_code=status)
 
-    api.exception_handler(RequestValidationError)(_invalid)
+        api.add_exception_handler(error, respond)
 
-    async def _unavailable(request: Request, exc: psycopg.OperationalError) -> JSONResponse:
-        return JSONResponse({"detail": "discovery database unavailable"}, status_code=503)
-
-    api.exception_handler(psycopg.OperationalError)(_unavailable)
-
-    async def _invalid_data(request: Request, exc: ValidationError) -> JSONResponse:
-        return JSONResponse({"detail": "invalid stored discovery data"}, status_code=500)
-
-    api.exception_handler(ValidationError)(_invalid_data)
-
-    async def _conflict(request: Request, exc: DiscoveryConflictError) -> JSONResponse:
-        return JSONResponse({"detail": "source ownership, scope or state conflict"}, status_code=409)
-
-    api.exception_handler(DiscoveryConflictError)(_conflict)
+    register_error(RequestValidationError, 422, "invalid discovery request")
+    register_error(psycopg.OperationalError, 503, "discovery database unavailable")
+    register_error(ValidationError, 500, "invalid stored discovery data")
+    register_error(DiscoveryConflictError, 409, "source ownership, scope or state conflict")
 
     def _ready() -> Mapping[str, object]:
         if not store.ready():
@@ -54,8 +45,9 @@ def create_app(store: Inventory, token: str, view_token: str | None = None) -> F
 
     api.get("/ready")(_ready)
 
+    _collection(app, store, "sources")
     _sources(app, store)
-    _resources(app, store)
+    _collection(app, store, "resources")
     api.include_router(app)
     if view_token:
         if len(view_token) < 32 or not view_token.isascii() or view_token == token:
@@ -64,22 +56,27 @@ def create_app(store: Inventory, token: str, view_token: str | None = None) -> F
     return api
 
 
-def _sources(app: APIRouter, store: Inventory) -> None:
-    def _sources(
+def _collection(app: APIRouter, store: Inventory, name: Literal["sources", "resources"]) -> None:
+    def _page(
         limit: int = Query(100, ge=1, le=100),
         offset: int = Query(0, ge=0, le=9223372036854775807),
         generation: UUID | None = None,
     ) -> Mapping[str, object]:
         if offset and generation is None:
-            raise HTTPException(409, "restart source traversal at offset zero")
+            subject: Final = "source" if name == "sources" else "inventory"
+            raise HTTPException(409, f"restart {subject} traversal at offset zero")
+        read: Final = store.source_page if name == "sources" else store.resource_page
         try:
-            current, rows = store.source_page(limit, offset, generation if offset else None)
+            current, rows = read(limit, offset, generation if offset else None)
         except DiscoveryConflictError:
-            raise HTTPException(409, "sources changed, restart at offset zero") from None
+            changed: Final = "sources" if name == "sources" else "inventory"
+            raise HTTPException(409, f"{changed} changed, restart at offset zero") from None
         return {"data": rows, "generation": current}
 
-    app.get("/v1/discovery/sources")(_sources)
+    app.get(f"/v1/discovery/{name}", name=f"_{name}")(_page)
 
+
+def _sources(app: APIRouter, store: Inventory) -> None:
     def _source(name: Name) -> Mapping[str, object]:
         rows: Final = store.sources(name)
         if not rows:
@@ -119,28 +116,10 @@ def _sources(app: APIRouter, store: Inventory) -> None:
         return {"queued": name}
 
     app.post("/v1/discovery/sources/{name}/sync", status_code=202)(_sync)
-
-
-def _resources(app: APIRouter, store: Inventory) -> None:
     def _runs(name: Name) -> Mapping[str, object]:
         return {"data": store.runs(name)}
 
     app.get("/v1/discovery/sources/{name}/runs")(_runs)
-
-    def _resources(
-        limit: int = Query(100, ge=1, le=100),
-        offset: int = Query(0, ge=0, le=9223372036854775807),
-        generation: UUID | None = None,
-    ) -> Mapping[str, object]:
-        if offset and generation is None:
-            raise HTTPException(409, "restart inventory traversal at offset zero")
-        try:
-            current, rows = store.resource_page(limit, offset, generation if offset else None)
-        except DiscoveryConflictError:
-            raise HTTPException(409, "inventory changed, restart at offset zero") from None
-        return {"data": rows, "generation": current}
-
-    app.get("/v1/discovery/resources")(_resources)
 
 
 def _viewer(api: FastAPI, store: Inventory, view_token: str) -> None:
