@@ -232,12 +232,13 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         mask_request_content: bool = False,
         mask_response_content: bool = False,
         include_masked_response_on_block: object = False,
-        allow_request_profile_override: object = False,
         app_name: str | None = None,
         fallback_on_error: Literal["block", "allow"] = "block",
         timeout: float = 10.0,
         violation_message_template: str | None = None,
         http_client: AsyncHTTPHandler | None = None,
+        *,
+        allow_request_profile_override: object = False,
         **kwargs,
     ):
         """Initialize PANW Prisma AIRS guardrail handler."""

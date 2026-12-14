@@ -158,6 +158,26 @@ def assert_canonical_tool_event(
 class TestPanwAirsInitialization:
     """Test guardrail initialization and configuration."""
 
+    def test_positional_app_name_keeps_its_slot(self):
+        handler = PanwPrismaAirsHandler(
+            "test", "profile", "test_key", None, True, False, False, False, False, "dashboard"
+        )
+        assert handler.app_name == "LiteLLM-dashboard"
+        assert handler.allow_request_profile_override is False
+
+    def test_legacy_initializer_forwards_profile_override(self):
+        from litellm.proxy.guardrails.guardrail_initializers import initialize_panw_prisma_airs
+
+        params = LitellmParams(
+            guardrail="panw_prisma_airs",
+            mode="pre_call",
+            api_key="test_key",
+            profile_name="profile",
+            allow_request_profile_override=True,
+        )
+        handler = initialize_panw_prisma_airs(params, {"guardrail_name": "test_legacy"})
+        assert handler.allow_request_profile_override is True
+
     def test_successful_initialization(self):
         """Test successful guardrail initialization with valid config."""
         handler = PanwPrismaAirsHandler(
