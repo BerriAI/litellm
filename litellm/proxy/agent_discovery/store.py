@@ -1,0 +1,196 @@
+import os
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from queue import Empty, LifoQueue
+from threading import Lock
+from typing import Final, TypeAlias
+from uuid import UUID
+
+import psycopg
+from psycopg.rows import DictRow, dict_row
+from psycopg.types.json import Jsonb
+from pydantic import TypeAdapter
+from typing_extensions import Self
+
+from .contracts import Name, Source
+
+Connection: TypeAlias = psycopg.Connection[DictRow]
+_SOURCE_NAME: Final = TypeAdapter[str](Name)
+
+
+class Store:
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._slots: LifoQueue[Connection | None] = LifoQueue(2)
+        self._slots.put(None)
+        self._slots.put(None)
+        self._closed = False
+        self._shutdown = Lock()
+
+    @classmethod
+    def from_env(cls) -> Self:
+        return cls(os.environ["DISCOVERY_DATABASE_URL"])
+
+    @contextmanager
+    def connection(self) -> Generator[Connection, None, None]:
+        if self._closed:
+            raise psycopg.OperationalError("discovery database closed")
+        try:
+            slot: Final = self._slots.get(timeout=2)
+        except Empty as exc:
+            raise psycopg.OperationalError("discovery database busy") from exc
+        try:
+            if self._closed:
+                if slot is not None:
+                    slot.close()
+                raise psycopg.OperationalError("discovery database closed")
+            conn: Final = (
+                slot
+                if slot is not None and not slot.closed
+                else Connection.connect(
+                    self._url,
+                    row_factory=dict_row,
+                    connect_timeout=3,
+                    application_name="litellm-discovery",
+                    options="-c statement_timeout=2500 -c lock_timeout=300 -c idle_in_transaction_session_timeout=5000",
+                )
+            )
+        except BaseException:
+            self._slots.put(slot)
+            self._slots.task_done()
+            raise
+        try:
+            with conn.transaction():
+                yield conn
+        except psycopg.OperationalError:
+            conn.close()
+            raise
+        finally:
+            with self._shutdown:
+                if self._closed:
+                    conn.close()
+                self._slots.put(None if conn.closed else conn)
+            self._slots.task_done()
+
+    def close(self) -> None:
+        with self._shutdown:
+            self._closed = True
+        while True:
+            try:
+                conn = self._slots.get_nowait()
+            except Empty:
+                return
+            if conn is not None:
+                conn.close()
+            self._slots.task_done()
+
+    def install(self) -> None:
+        with self.connection() as conn:
+            conn.execute(Path(__file__).with_name("schema.sql").read_bytes())
+
+    def sources(self, name: str | None = None, *, limit: int = 100, offset: int = 0) -> Sequence[DictRow]:
+        with self.connection() as conn:
+            return self._sources(conn, name, limit, offset)
+
+    @staticmethod
+    def _sources(conn: Connection, name: str | None, limit: int, offset: int) -> Sequence[DictRow]:
+        return conn.execute(
+            """SELECT name, definition, managed, revision, retired, active_scan, due, published_at, pages, last_error, failures
+               FROM discovery.source WHERE %s::text IS NULL OR name = %s ORDER BY name LIMIT %s OFFSET %s""",
+            (name, name, limit, offset),
+        ).fetchall()
+
+    def resources(self, limit: int = 100, offset: int = 0) -> Sequence[DictRow]:
+        return self.resource_page(limit, offset, None)[1]
+
+    def resource_page(self, limit: int, offset: int, expected: UUID | None) -> tuple[UUID, Sequence[DictRow]]:
+        with self.connection() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            publication: Final = conn.execute("SELECT resources AS generation FROM discovery.publication").fetchone()
+            if not publication or (expected is not None and expected != publication["generation"]):
+                raise ValueError("inventory changed")
+            rows: Final = conn.execute(
+                """SELECT s.name AS source, s.definition->>'provider' AS provider,
+                       s.definition->>'account' AS account, a.scan,
+                          (s.needs_refresh OR s.retired OR s.definition->>'enabled' <> 'true'
+                           OR s.published_at + make_interval(secs => (s.definition->>'interval_seconds')::int)
+                              <= statement_timestamp()) AS stale,
+                          a.external_id, a.name, a.version
+                   FROM discovery.source s JOIN discovery.agent a ON a.scan = s.active_scan
+                   ORDER BY s.name, a.external_id LIMIT %s OFFSET %s""",
+                (limit, offset),
+            ).fetchall()
+
+            return publication["generation"], rows
+
+    def snapshot(self, name: str, offset: int) -> DictRow | None:
+        with self.connection() as conn:
+            return conn.execute(
+                """
+                SELECT s.name AS source, s.definition->>'provider' AS provider,
+                       s.definition->>'region' AS region, s.definition->>'project' AS project,
+                       s.definition->>'account' AS account,
+                       (s.definition->>'enabled')::boolean AS enabled, s.retired,
+                       (s.active_scan IS NOT NULL AND (
+                           s.needs_refresh OR s.retired OR s.definition->>'enabled' <> 'true'
+                           OR s.published_at + make_interval(secs => (s.definition->>'interval_seconds')::int)
+                              <= statement_timestamp()
+                       )) AS stale,
+                       s.published_at, s.active_scan, s.last_error, s.scan IS NOT NULL AS scanning, s.failures,
+                       (SELECT count(*) FROM discovery.agent WHERE scan = s.active_scan) AS total,
+                       ARRAY(SELECT json_build_object('id', a.external_id, 'name', a.name, 'version', a.version)
+                             FROM discovery.agent a WHERE a.scan = s.active_scan
+                             ORDER BY a.external_id LIMIT 25 OFFSET %s) AS agents
+                  FROM discovery.source s WHERE s.name = %s
+                """,
+                (offset, name),
+            ).fetchone()
+
+    def runs(self, name: str) -> Sequence[DictRow]:
+        with self.connection() as conn:
+            return conn.execute(
+                "SELECT * FROM discovery.run WHERE source = %s ORDER BY started_at DESC LIMIT 20",
+                (name,),
+            ).fetchall()
+
+    def put(self, name: str, source: Source) -> DictRow:
+        with self.connection() as conn:
+            self._put(conn, name, source, False)
+            # Keep the row lock until the response has captured this writer's version.
+            return self._sources(conn, name, 1, 0)[0]
+
+    @staticmethod
+    def _put(
+        conn: Connection, name: str, source: Source, managed: bool, installation: UUID | None = None, revision: int = 0
+    ) -> None:
+        _SOURCE_NAME.validate_python(name)
+        definition: Final = Jsonb(source.model_dump())
+        conn.execute(
+            """INSERT INTO discovery.source(name, definition, managed, installation, revision, config_revision)
+               VALUES (%s,%s,%s,%s,CASE WHEN %s THEN %s ELSE nextval('discovery.manual_revision') END,%s)
+               ON CONFLICT(name) DO NOTHING""",
+            (name, definition, managed, installation, managed, revision, revision),
+        )
+        row: Final = conn.execute("SELECT * FROM discovery.source WHERE name = %s FOR UPDATE", (name,)).fetchone()
+        if not row or row["managed"] != managed or row["installation"] != installation:
+            raise ValueError("source belongs to another configuration owner")
+        previous: Final = Source.model_validate(row["definition"])
+        if previous.scope() != source.scope():
+            raise ValueError("use a new name for a different cloud scope")
+        if previous == source:
+            return
+        if row["scan"]:
+            conn.execute(
+                "UPDATE discovery.run SET status = 'cancelled', finished_at = now() WHERE id = %s",
+                (row["scan"],),
+            )
+        conn.execute(
+            """UPDATE discovery.source SET definition = %s, epoch = epoch + 1, needs_refresh = true,
+                   revision = CASE WHEN managed THEN revision ELSE nextval('discovery.manual_revision') END,
+                   due = CASE WHEN failures > 0 THEN greatest(now(), coalesce(retry_until, due)) ELSE now() END,
+                   scan = NULL, continuation = NULL, lease_until = NULL, pages = 0,
+                   seen = '{}', failures = CASE WHEN coalesce(retry_until, due) > now() THEN failures ELSE 0 END,
+                   last_error = CASE WHEN failures > 0 AND coalesce(retry_until, due) > now() THEN last_error END WHERE name = %s""",
+            (definition, name),
+        )
