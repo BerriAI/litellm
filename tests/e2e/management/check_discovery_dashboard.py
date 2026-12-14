@@ -60,8 +60,21 @@ def check(page: Page) -> None:
     assert page.locator("#list").evaluate("table => table.scrollWidth > table.clientWidth")
     trigger = row.get_by_role("button", name="View details")
     trigger.press("Enter")
-    assert page.locator("#detail").evaluate("dialog => dialog.getBoundingClientRect().right <= innerWidth")
-    expect(page.locator("#facts").get_by_text(expected, exact=True)).to_have_count(1)
+    dialog = page.locator("#detail")
+    expect(dialog).to_be_visible()
+    assert dialog.evaluate("""dialog => {
+        const bounds = dialog.getBoundingClientRect();
+        return bounds.left >= 0 && bounds.right <= innerWidth && dialog.scrollWidth <= dialog.clientWidth;
+    }""")
+    title = dialog.locator("#agent-name")
+    expect(title).to_have_text(inventory.agents[index].name)
+    resource = dialog.locator("#facts").get_by_text(expected, exact=True)
+    expect(resource).to_have_count(1)
+    for field in (title, resource):
+        expect(field).to_be_visible()
+        assert field.evaluate(
+            "element => element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight"
+        ), "The resource name or ID is clipped inside the dialog"
     absent = (
         snapshot.database_backed
         and snapshot.database_empty is True
