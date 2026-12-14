@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from litellm.proxy.agent_discovery.cloud import Throttled, _get
+from litellm.proxy.agent_discovery.cloud import Retryable, Throttled, _get
 from litellm.proxy.agent_discovery.contracts import Source, parse
 
 TOKEN = secrets.token_hex(20)
@@ -86,7 +86,7 @@ def test_invalid_vertex_payload_cannot_clear_previous_inventory(body: object) ->
 
 @pytest.mark.parametrize("status", [408, 503])
 def test_transient_failure_preserves_retry_after(endpoint: str, status: int) -> None:
-    with pytest.raises(OSError) as caught:
+    with pytest.raises(Retryable) as caught:
         _get(endpoint + str(status), {"after": "+/="}, TOKEN)
     assert not isinstance(caught.value, Throttled)
-    assert getattr(caught.value, "retry_after", None) == 42
+    assert caught.value.retry_after == 42
