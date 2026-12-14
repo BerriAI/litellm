@@ -4641,8 +4641,8 @@ class ProxyBaseLLMRequestProcessing:
                         # The router reads a chat stream's first chunk before create_response watches for a
                         # disconnect (#51393).
                         if (streams and route_type == "acompletion") or general_settings.get(
-                            "cancel_on_disconnect", False
-                        ):
+                            "cancel_on_disconnect"
+                        ) is not False:
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
                             responses = await llm_responses
@@ -4662,7 +4662,7 @@ class ProxyBaseLLMRequestProcessing:
             del tasks
 
         response = responses[1]
-        reads_on: Final = read_stream_on_after_disconnect and general_settings.get("cancel_on_disconnect") is not True
+        reads_on: Final = read_stream_on_after_disconnect and general_settings.get("cancel_on_disconnect") is False
         if reads_on and isinstance(responses[1], OutlivesItsConsumer):
             responses[1].outlive_consumer_until_settled()
 
