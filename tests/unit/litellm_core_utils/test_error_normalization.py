@@ -334,8 +334,34 @@ def test_exceeded_without_a_following_budget_on_the_same_line_is_not_budget(mess
             ),
             "400_INVALID_REQUEST",
         ),
+        (
+            litellm.BadRequestError(
+                "OpenAIException - tools[0].function.name: 'Overloaded' is not a valid name",
+                llm_provider="openai",
+                model="gpt",
+                body={"code": "invalid_value"},
+            ),
+            "400_INVALID_REQUEST",
+        ),
+        (
+            litellm.BadRequestError(
+                "OpenAIException - Unsupported parameter: 'request_timeout'",
+                llm_provider="openai",
+                model="gpt",
+                body={"code": "unsupported_parameter"},
+            ),
+            "400_INVALID_REQUEST",
+        ),
     ],
-    ids=["400-overloaded", "404-overloaded", "400-connection-reset", "400-timed-out", "499-overloaded"],
+    ids=[
+        "400-overloaded",
+        "404-overloaded",
+        "400-connection-reset",
+        "400-timed-out",
+        "499-overloaded",
+        "400-text-code-overloaded",
+        "400-text-code-timeout",
+    ],
 )
 def test_a_4xx_whose_text_names_a_provider_failure_keeps_the_code_of_its_class(exc: Exception, expected: str) -> None:
     assert StandardLoggingPayloadSetup.get_error_information(exc)["normalized_error"] == expected

@@ -542,6 +542,13 @@ mod tests {
         "404",
         "404_RESOURCE_NOT_FOUND"
     )]
+    #[case::bad_request_with_a_text_code_naming_overloaded(
+        400,
+        r#"{"error":{"type":"invalid_request_error","code":"invalid_value","message":"tools[0].function.name: 'Overloaded' is not a valid name"}}"#,
+        "BadRequestError",
+        "400",
+        "400_INVALID_REQUEST"
+    )]
     #[case::too_large(
         413,
         "request too large",

@@ -448,8 +448,9 @@ const PROVIDER_FAILURES: &[NormalizedError] = &[
     NormalizedError::UpstreamTimeout,
 ];
 
-/// `_REJECTED_REQUEST_STATUSES`: a 4xx other than 408 and 429, whose message can repeat what the
-/// request carried (a tool or model name).
+/// `_REJECTED_REQUEST_STATUSES` on `_http_status`: a 4xx other than 408 and 429, whose message can
+/// repeat what the request carried (a tool or model name). A Rust provider failure's `code` is
+/// already its HTTP status, so the text codes Python's `exception.code` can hold do not reach it.
 fn is_rejected_request(code: &str) -> bool {
     matches!(code.as_bytes(), [b'4', b'0'..=b'9', b'0'..=b'9']) && !matches!(code, "408" | "429")
 }

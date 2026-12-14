@@ -196,6 +196,13 @@ def _classify_by_class(exc: Exception) -> str | None:
     return None
 
 
+def _http_status(exc: Exception, status_code: str) -> str:
+    """The exception's own HTTP status. ``status_code`` holds its ``code`` first, which an OpenAI-style body sets to
+    a text code such as ``invalid_value``."""
+    own_status: Final = getattr(exc, "status_code", None)
+    return str(own_status) if isinstance(own_status, int) else status_code
+
+
 def normalize_error(exc: Exception | None, status_code: str, message: str) -> str | None:
     """
     Return a stable cluster key for ``exc``. ``status_code`` and ``message`` are the values
@@ -211,7 +218,7 @@ def normalize_error(exc: Exception | None, status_code: str, message: str) -> st
         BUDGET_EXCEEDED if _exceeded_before_budget(message) else _classify_by_message(message, _MESSAGE_PATTERNS)
     )
     blames_the_provider_for_a_rejected_request: Final = (
-        by_message in _PROVIDER_FAILURES and status_code in _REJECTED_REQUEST_STATUSES
+        by_message in _PROVIDER_FAILURES and _http_status(exc, status_code) in _REJECTED_REQUEST_STATUSES
     )
     if by_message is not None and not blames_the_provider_for_a_rejected_request:
         return by_message
