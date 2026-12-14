@@ -3,7 +3,7 @@ Unit tests for prometheus queue time and guardrail metrics
 """
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
@@ -98,6 +98,40 @@ class TestPrometheusQueueTimeMetric:
                     break
         assert observed_value == queue_time_seconds
         assert observed_value >= 0
+
+    def test_total_latency_recorded_when_only_one_request_time_has_a_timezone(self):
+        prometheus_logger = PrometheusLogger()
+        started_at_epoch_seconds = 1_700_000_000
+        kwargs = {
+            "litellm_params": {"metadata": {}},
+            "model": "gpt-3.5-turbo",
+            "start_time": datetime.fromtimestamp(started_at_epoch_seconds),
+            "end_time": datetime.fromtimestamp(started_at_epoch_seconds + 2, tz=timezone.utc),
+        }
+        enum_values = UserAPIKeyLabelValues(
+            hashed_api_key="test-key",
+            requested_model="gpt-3.5-turbo",
+            model="gpt-3.5-turbo",
+            status_code="200",
+        )
+
+        prometheus_logger._set_latency_metrics(
+            kwargs=kwargs,
+            model="gpt-3.5-turbo",
+            user_api_key="test-key",
+            user_api_key_alias=None,
+            user_api_team=None,
+            user_api_team_alias=None,
+            enum_values=enum_values,
+        )
+
+        observed_totals = [
+            sample.value
+            for family in prometheus_logger.litellm_request_total_latency_metric.collect()
+            for sample in family.samples
+            if sample.name.endswith("_sum")
+        ]
+        assert observed_totals == [pytest.approx(2.0)]
 
     def test_queue_time_metric_not_recorded_when_missing(self):
         """Test that queue time metric is not recorded when queue_time_seconds is missing"""
