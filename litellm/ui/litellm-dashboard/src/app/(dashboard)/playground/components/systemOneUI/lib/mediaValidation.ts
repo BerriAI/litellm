@@ -8,7 +8,8 @@ const MIB = 1024 * 1024;
 export const MAX_AUDIO_CLIPS = 4;
 export const MAX_VIDEO_CLIPS = 2;
 
-export const IMAGE_URL_PATTERN = /^(?:data:image\/[^;,\s]+(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?:\/\/\S+)$/i;
+export const IMAGE_URL_PATTERN =
+  /^(?:data:image\/[^;,\s]+(?:;[^;,\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?:\/\/\S+)$/i;
 export const AUDIO_DATA_URL_PATTERN = /^data:audio\/[^;,\s]+;base64,.+$/i;
 export const VIDEO_DATA_URL_PATTERN = /^data:video\/[^;,\s]+;base64,.+$/i;
 
@@ -93,7 +94,10 @@ export function decodedDataUrlBytes(url: string): number {
   if (comma === -1) {
     return 0;
   }
-  const payload = url.slice(comma + 1).replace(/\s+/g, "").replace(/=+$/, "");
+  const payload = url
+    .slice(comma + 1)
+    .replace(/\s+/g, "")
+    .replace(/=+$/, "");
   return Math.floor((payload.length * 3) / 4);
 }
 

@@ -33,7 +33,14 @@ function summarizeLimits(limits: ImageLimits): string | undefined {
   }
   if (limits.imageMediaTypes && limits.imageMediaTypes.length > 0) {
     const names = Array.from(
-      new Set(limits.imageMediaTypes.map((type) => type.replace(/^image\//, "").toUpperCase().replace("JPG", "JPEG"))),
+      new Set(
+        limits.imageMediaTypes.map((type) =>
+          type
+            .replace(/^image\//, "")
+            .toUpperCase()
+            .replace("JPG", "JPEG"),
+        ),
+      ),
     );
     parts.push(names.join(", "));
   }
@@ -42,7 +49,10 @@ function summarizeLimits(limits: ImageLimits): string | undefined {
 
 function imageCaption(url: string): string {
   if (url.startsWith("data:")) {
-    const media = imageMediaType(url)?.replace(/^image\//, "").toUpperCase() ?? "IMAGE";
+    const media =
+      imageMediaType(url)
+        ?.replace(/^image\//, "")
+        .toUpperCase() ?? "IMAGE";
     return `${media} · ${formatBytes(decodedDataUrlBytes(url))}`;
   }
   try {

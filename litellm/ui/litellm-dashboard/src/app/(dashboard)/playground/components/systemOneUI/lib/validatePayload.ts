@@ -130,7 +130,10 @@ function extractOpenAIImages(input: OpenAIDecisionsRequest["input"]): string[] {
   return urls;
 }
 
-function mergeIssues<T>(result: PayloadValidation<T>, extraIssues: readonly SystemOnePayloadIssue[]): PayloadValidation<T> {
+function mergeIssues<T>(
+  result: PayloadValidation<T>,
+  extraIssues: readonly SystemOnePayloadIssue[],
+): PayloadValidation<T> {
   if (extraIssues.length === 0) {
     return result;
   }

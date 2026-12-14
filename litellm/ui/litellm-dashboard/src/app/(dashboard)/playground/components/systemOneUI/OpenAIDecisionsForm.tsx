@@ -260,9 +260,7 @@ export default function OpenAIDecisionsForm({
     <FormFrame validation={validation}>
       <div className="grid gap-1.5">
         {!editableInput.editable ? (
-          <p className="text-sm text-muted-foreground">
-            {t("playground.systemOne.openAIDecisionsForm.inputMessages")}
-          </p>
+          <p className="text-sm text-muted-foreground">{t("playground.systemOne.openAIDecisionsForm.inputMessages")}</p>
         ) : (
           <>
             <Label htmlFor={inputId}>{t("playground.systemOne.openAIDecisionsForm.input")}</Label>

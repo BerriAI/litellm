@@ -35,9 +35,7 @@ export function readDecisionsForm(raw: string): DecisionsFormPayload | undefined
   return json.ok ? formPayloadInInputOrder.safeParse(json.value).data : undefined;
 }
 
-export type EditableDecisionsInput =
-  | { editable: true; text: string; images: string[] }
-  | { editable: false };
+export type EditableDecisionsInput = { editable: true; text: string; images: string[] } | { editable: false };
 
 export function readEditableInput(input: DecisionsFormPayload["input"]): EditableDecisionsInput {
   if (input === undefined) {
