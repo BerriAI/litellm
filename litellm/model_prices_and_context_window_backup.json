@@ -135758,6 +135758,28 @@
         "supports_tool_choice": true,
         "supports_vision": false
     },
+    "powerspring/qwen4-35b-a3b": {
+        "cache_read_input_token_cost": 3.48138e-09,
+        "input_cost_per_token": 5.686254e-08,
+        "litellm_provider": "powerspring",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 3.4697754e-07,
+        "source": "https://api.powerspring.eu/v1/models",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
     "powerspring/qwen3.8-27b": {
         "cache_read_input_token_cost": 4.177656e-08,
         "input_cost_per_token": 1.044414e-07,
