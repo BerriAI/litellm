@@ -4,6 +4,7 @@
 
 import { useTranslation } from "react-i18next";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { SimpleToolCallBlock } from "../../SimpleToolCallBlock";
 import { ParsedTool, ParameterRow } from "./types";
 
 interface FormattedToolViewProps {
@@ -66,6 +67,7 @@ export function FormattedToolView({ tool }: FormattedToolViewProps) {
         </div>
       )}
 
+      {tool.searches?.map((search, index) => <SimpleToolCallBlock key={search.id || index} tool={search} />)}
       {/* If tool was called, show the arguments used */}
       {tool.called && tool.callData && (
         <div className="mt-4">

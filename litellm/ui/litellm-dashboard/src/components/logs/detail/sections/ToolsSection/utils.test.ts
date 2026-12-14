@@ -8,6 +8,27 @@ import { LogEntry } from "../../../types";
 
 describe("ToolsSection utils", () => {
   describe("parseToolsFromLog", () => {
+    it("matches a hosted search by type and keeps the arguments for every search", () => {
+      const log = {
+        proxy_server_request: { tools: [{ type: "web_search" }] },
+        response: {
+          output: ["first", "second"].map((query) => ({
+            type: "web_search_call",
+            id: query,
+            action: { type: "search", query },
+          })),
+        },
+      } as LogEntry;
+
+      expect(parseToolsFromLog(log)).toMatchObject([
+        {
+          name: "web_search",
+          called: true,
+          searches: [{ arguments: { query: "first" } }, { arguments: { query: "second" } }],
+        },
+      ]);
+    });
+
     it("should return empty array when no tools in request", () => {
       const log: Partial<LogEntry> = {
         request_id: "test-1",

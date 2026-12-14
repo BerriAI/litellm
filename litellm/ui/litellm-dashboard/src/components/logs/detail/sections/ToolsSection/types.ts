@@ -2,6 +2,8 @@
  * Type definitions for the Tools section
  */
 
+import type { ToolCall as MessageToolCall } from "../../prettyMessagesTypes";
+
 export interface ToolDefinition {
   type: string;
   function: {
@@ -26,6 +28,7 @@ export interface ParsedTool {
   description: string;
   parameters: Record<string, any>;
   called: boolean;
+  searches?: MessageToolCall[];
   callData?: {
     id: string;
     name: string;

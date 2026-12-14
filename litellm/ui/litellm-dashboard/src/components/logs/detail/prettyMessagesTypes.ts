@@ -9,6 +9,7 @@ export interface ParsedMessage {
   content: string;
   toolCalls?: ToolCall[];
   toolCallId?: string;
+  citations?: string[];
 }
 
 export type RequestPayload =
@@ -25,6 +26,7 @@ export interface ToolCall {
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  response?: Record<string, unknown>;
 }
 
 export interface ParsedMessages {
