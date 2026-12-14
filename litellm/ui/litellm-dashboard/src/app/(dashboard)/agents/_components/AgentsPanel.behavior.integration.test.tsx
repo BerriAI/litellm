@@ -180,6 +180,43 @@ describe("AgentsPanel", () => {
     expect(networking.listChangeRequestsCall).toHaveBeenCalledTimes(1);
   });
 
+  it("filters loaded rows by ID when a health worker still lists old names and removed agents", async () => {
+    const user = userEvent.setup();
+    const offline = { ...refundBot, agent_id: "offline", agent_name: "offline-bot" };
+    const removed = { ...refundBot, agent_id: "removed", agent_name: "removed-bot" };
+    vi.mocked(networking.getAgentsList)
+      .mockResolvedValueOnce({ agents: [refundBot, offline] })
+      .mockResolvedValueOnce({ agents: [{ ...refundBot, agent_name: "old-name" }, removed] });
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+    expect(await screen.findByText("offline-bot")).toBeVisible();
+
+    await user.click(screen.getByRole("switch"));
+    await waitFor(() => expect(screen.queryByText("offline-bot")).not.toBeInTheDocument());
+    expect(screen.getByText("refund-bot")).toBeVisible();
+    expect(screen.queryByText("removed-bot")).not.toBeInTheDocument();
+    expect(screen.queryByText("old-name")).not.toBeInTheDocument();
+  });
+
+  it("refreshes the full list before filtering after a delete with health checks on", async () => {
+    const user = userEvent.setup();
+    const added = { ...refundBot, agent_id: "added", agent_name: "new-bot" };
+    vi.mocked(networking.getAgentsList)
+      .mockResolvedValueOnce({ agents: [refundBot] })
+      .mockResolvedValueOnce({ agents: [refundBot] })
+      .mockImplementation(async (_, healthy) => ({ agents: healthy ? [refundBot, added] : [added] }));
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+    expect(await screen.findByText("refund-bot")).toBeVisible();
+
+    await user.click(screen.getByRole("switch"));
+    await user.click(screen.getByTestId("agent-actions-agent-1"));
+    await user.click(await screen.findByTestId("agent-action-delete"));
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: /^delete$/i }));
+
+    expect(await screen.findByText("new-bot")).toBeVisible();
+    expect(screen.queryByText("refund-bot")).not.toBeInTheDocument();
+    expect(screen.getByRole("switch")).toBeChecked();
+  });
+
   it("keeps loaded agents visible while the first health result is pending", async () => {
     const health = Promise.withResolvers<{ agents: Agent[] }>();
     vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);

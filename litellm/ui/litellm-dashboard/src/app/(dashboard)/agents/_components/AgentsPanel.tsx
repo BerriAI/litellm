@@ -53,6 +53,13 @@ interface AgentRefresh {
   timer?: number;
 }
 
+interface RefreshOptions {
+  toggle?: boolean;
+  deployed?: ChangeRequest;
+  saved?: Agent;
+  retryRows?: Agent[] | null;
+}
+
 interface AgentsResponse {
   agents: Agent[];
 }
@@ -250,15 +257,11 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
     };
   }, [accessToken]);
 
-  const refetchAgents = async (
-    healthCheck: boolean,
-    deployed?: ChangeRequest,
-    saved?: Agent,
-    retryRows?: Agent[] | null,
-  ) => {
+  const refetchAgents = async ({ toggle, deployed, saved, retryRows }: RefreshOptions) => {
     if (!accessToken || !activeRefresh.current) return;
     window.clearTimeout(activeRefresh.current.timer);
     const { deployments } = activeRefresh.current;
+    const healthCheck = toggle ?? activeRefresh.current.healthCheck;
     if (deployed) deployments.set(deployed.resource_id, { proposal: deployed, attempt: 0, retryAt: 0 });
     const refresh: AgentRefresh = { healthCheck, deployments };
     activeRefresh.current = refresh;
@@ -269,9 +272,9 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
     };
 
     try {
-      const needsLiveAgents = queuedProposals || deployments.size || saved;
-      if (healthCheck && agentsList !== null && !needsLiveAgents) {
-        await refreshHealth(null);
+      const needsLiveAgents = queuedProposals || deployments.size;
+      if (toggle && agentsList !== null && !needsLiveAgents) {
+        await refreshHealth(agentsList);
         return;
       }
       const live = await getAgentsList(accessToken, false).catch((error) => {
@@ -287,7 +290,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
         setHealthyAgents((current) => (healthCheck && current ? filterHealthyAgents(rows, current) : null));
       }
       if (Number.isFinite(retryIn)) {
-        refresh.timer = window.setTimeout(() => refetchAgents(healthCheck, undefined, saved, latestRows), retryIn);
+        refresh.timer = window.setTimeout(() => refetchAgents({ saved, retryRows: latestRows }), retryIn);
         return;
       }
       if (healthCheck) await refreshHealth(latestRows);
@@ -310,7 +313,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
     if (agentsList !== null) setHealthyAgents(null);
     else if (checked) setHealthyAgents((current) => current ?? []);
     setIsHealthCheckLoading(true);
-    await refetchAgents(checked);
+    await refetchAgents({ toggle: checked });
   };
 
   // A refetch can temporarily clear the proposal list or team membership.
@@ -329,14 +332,14 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
   const handleDecision = (deployed?: ChangeRequest) => {
     if (!activeRefresh.current) return;
     reloadQueue();
-    return refetchAgents(activeRefresh.current.healthCheck, deployed);
+    return refetchAgents({ deployed });
   };
 
   const handleSuccess = (saved?: Agent) => {
     if (!activeRefresh.current) return;
     reloadQueue();
     reloadOwn();
-    return refetchAgents(activeRefresh.current.healthCheck, undefined, saved);
+    return refetchAgents({ saved });
   };
 
   const handleUpdated = (saved: Agent) => {
