@@ -31,9 +31,14 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
     inherited from the native Anthropic config.
     """
 
-    def __init__(self, cache_control_ttl: bool = False) -> None:
+    def __init__(self, cache_control_ttl: bool = False, *, thinking_capabilities: frozenset[str] = frozenset()) -> None:
         super().__init__()
         self._cache_control_ttl: Final = cache_control_ttl
+        self._thinking_capabilities: Final = thinking_capabilities
+
+    @property
+    def _deployment_thinking_capabilities(self) -> frozenset[str]:
+        return self._thinking_capabilities
 
     def is_native_messages_route(self) -> bool:
         return False
@@ -87,7 +92,7 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
         anthropic_messages_optional_request_params: dict[str, object],  # mutable-ok: matches dict-typed base signature
         litellm_params: GenericLiteLLMParams,
         headers: dict[str, str],  # mutable-ok: matches dict-typed base signature
-    ) -> dict:  # mutable-ok: matches dict-typed base signature
+    ) -> dict[str, object]:  # mutable-ok: matches dict-typed base signature
         """
         Anthropic ignores prompt-caching hints it cannot honor, but strict
         non-Anthropic implementations of the Messages API 400 the whole request

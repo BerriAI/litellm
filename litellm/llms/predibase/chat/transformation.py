@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_factory,
     render_custom_prompt_template,
 )
+from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.types.llms.openai import AllMessageValues
@@ -110,7 +111,7 @@ class PredibaseConfig(BaseConfig):
     def map_openai_params(
         self,
         non_default_params: Mapping[str, object],
-        optional_params: dict,
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:
@@ -154,7 +155,7 @@ class PredibaseConfig(BaseConfig):
         request_data: dict,
         messages: list[AllMessageValues],
         optional_params: dict,
-        litellm_params: dict,
+        litellm_params: Mapping[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -234,7 +235,7 @@ class PredibaseConfig(BaseConfig):
 
         prompt_tokens = 0
         try:
-            prompt_tokens = litellm.token_counter(messages=messages)
+            prompt_tokens = litellm.token_counter(messages=without_input_audio(messages))
         except Exception:
             # Keep usage calculation non-blocking if token counting fails.
             pass
@@ -276,7 +277,7 @@ class PredibaseConfig(BaseConfig):
         messages: list[AllMessageValues],
         optional_params: Mapping[str, object],
         litellm_params: dict,
-        headers: dict,
+        headers: Mapping[str, object],
     ) -> dict[str, object]:
         custom_prompt_dict: Final = litellm_params.get("custom_prompt_dict", {})
         if model in custom_prompt_dict:
@@ -357,8 +358,8 @@ class PredibaseConfig(BaseConfig):
         headers: dict,
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[str, object]:

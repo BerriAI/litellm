@@ -408,7 +408,23 @@ class MissingMessageRoleError(MalformedRequestFieldError):
     pass
 
 
+class MissingResponsesMessageRoleError(MissingMessageRoleError):
+    pass
+
+
+class UnresolvablePreviousResponseError(MalformedRequestFieldError):
+    pass
+
+
+class UnknownPreviousResponseError(UnresolvablePreviousResponseError):
+    pass
+
+
 class UnsupportedEndpointError(BadRequestError):
+    pass
+
+
+class DocumentFetchError(BadRequestError):
     pass
 
 
@@ -473,7 +489,7 @@ class Timeout(openai.APITimeoutError):
         litellm_debug_info: str | None = None,
         max_retries: int | None = None,
         num_retries: int | None = None,
-        headers: dict | None = None,
+        headers: Mapping[str, object] | None = None,
         exception_status_code: int | None = None,
         response: httpx.Response | None = None,
     ):
@@ -757,7 +773,7 @@ class RejectedRequestError(BadRequestError):
         message: object,
         model: str | None,
         llm_provider: str | None,
-        request_data: dict,
+        request_data: dict[str, object],
         litellm_debug_info: str | None = None,
     ):
         self.status_code = 400
@@ -802,7 +818,7 @@ class ContentPolicyViolationError(BadRequestError):
         llm_provider: str | None,
         response: httpx.Response | None = None,
         litellm_debug_info: str | None = None,
-        provider_specific_fields: dict | None = None,
+        provider_specific_fields: Mapping[str, object] | None = None,
         body: Mapping[str, object] | None = None,
     ):
         self.status_code = 400
@@ -1134,6 +1150,7 @@ class UnsupportedParamsError(BadRequestError):
         litellm_debug_info: str | None = None,
         max_retries: int | None = None,
         num_retries: int | None = None,
+        body: Mapping[str, object] | None = None,
     ):
         super().__init__(
             message=message,
@@ -1143,6 +1160,7 @@ class UnsupportedParamsError(BadRequestError):
             litellm_debug_info=litellm_debug_info,
             max_retries=max_retries,
             num_retries=num_retries,
+            body=body,
         )
         self.message = f"litellm.UnsupportedParamsError: {message}"
         self.args = (self.message,)
@@ -1155,6 +1173,7 @@ LITELLM_EXCEPTION_TYPES: Final = [
     UnprocessableEntityError,
     UnsupportedParamsError,
     UnsupportedEndpointError,
+    DocumentFetchError,
     Timeout,
     PermissionDeniedError,
     RateLimitError,
@@ -1406,6 +1425,13 @@ class MidStreamFallbackError(ServiceUnavailableError):
 
     def __repr__(self):
         return self.__str__()
+
+
+def is_stream_ttft_expiry(exception: BaseException | None) -> bool:
+    return getattr(exception, "stream_ttft_expired", None) is True or (
+        isinstance(exception, MidStreamFallbackError)
+        and getattr(exception.original_exception, "stream_ttft_expired", None) is True
+    )
 
 
 class ModifyResponseException(Exception):
