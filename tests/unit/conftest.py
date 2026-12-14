@@ -147,6 +147,7 @@ run_in_utc()
 
 
 import litellm  # noqa: E402  # litellm reads LITELLM_LOCAL_MODEL_COST_MAP at import
+import litellm._redis  # noqa: E402  # same import-time dependency; _flush_client_caches clears its state
 from litellm._logging import ALL_LOGGERS  # noqa: E402  # same import-time dependency
 from litellm.anthropic_beta_headers_manager import (
     reload_beta_headers_config,  # noqa: E402  # same import-time dependency
@@ -345,6 +346,7 @@ def _flush_client_caches() -> None:
     litellm.in_memory_llm_clients_cache.flush_cache()
     image_handling_module.in_memory_cache.flush_cache()
     image_handling_module.pdf_probe_verdicts.flush_cache()
+    litellm._redis._FIRST_RESOLUTIONS.clear()
     _reset_aws_auth_caches()
 
 
@@ -647,17 +649,3 @@ def in_operator_error(value: Container[object]) -> str:
     with pytest.raises(TypeError) as native:
         _ = "key" in value
     return str(native.value)
-
-
-@pytest.fixture(autouse=True)
-def _teams_have_no_budget_scopes() -> Iterator[None]:
-    """Team loads and budget edits read LiteLLM_BudgetScope; unit prisma doubles do not model that table."""
-    from litellm.repositories.budget_scope_repository import BudgetScopeRepository
-
-    async def no_scopes(*_args: object) -> tuple[()]:
-        return ()
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(BudgetScopeRepository, "for_team", no_scopes)
-        patch.setattr(BudgetScopeRepository, "for_budget", no_scopes)
-        yield
