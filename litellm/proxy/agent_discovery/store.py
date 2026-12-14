@@ -19,6 +19,10 @@ Connection: TypeAlias = psycopg.Connection[DictRow]
 _SOURCE_NAME: Final = TypeAdapter[str](Name)
 
 
+class DiscoveryConflictError(ValueError):
+    """The requested operation conflicts with the current inventory state."""
+
+
 class Store:
     def __init__(self, url: str) -> None:
         self._url = url
@@ -120,9 +124,12 @@ class Store:
             "SELECT CASE WHEN %s THEN resources ELSE generation END AS generation FROM discovery.publication",
             (resources,),
         ).fetchone()
-        if not publication or (expected is not None and expected != publication["generation"]):
-            raise ValueError("inventory changed")
-        return publication["generation"]
+        generation: Final = publication["generation"] if publication else None
+        if not isinstance(generation, UUID):
+            raise psycopg.OperationalError("missing discovery publication")
+        if expected is not None and expected != generation:
+            raise DiscoveryConflictError("inventory changed")
+        return generation
 
     def resource_page(self, limit: int, offset: int, expected: UUID | None) -> tuple[UUID, Sequence[DictRow]]:
         with self.connection() as conn:
@@ -184,7 +191,7 @@ class Store:
                     (name, expected_revision),
                 ).fetchone()
             ):
-                raise ValueError("manual source revision conflict")
+                raise DiscoveryConflictError("manual source revision conflict")
             self._put(conn, name, source, False, self._installation, create_only=create_only)
             # Keep the row lock until the response has captured this writer's version.
             return self._sources(conn, name, 1, 0)[0]
@@ -210,16 +217,16 @@ class Store:
         )
         row: Final = conn.execute("SELECT * FROM discovery.source WHERE name = %s FOR UPDATE", (name,)).fetchone()
         if not row or row["managed"] != managed or row["installation"] != installation:
-            raise ValueError("source belongs to another configuration owner")
+            raise DiscoveryConflictError("source belongs to another configuration owner")
         config_revision: Final = int(row["config_revision"] if row["config_revision"] is not None else row["revision"])
         if managed and revision < config_revision:
             return
         previous: Final = Source.model_validate(row["definition"])
         if previous.scope() != source.scope():
-            raise ValueError("use a new name for a different cloud scope")
+            raise DiscoveryConflictError("use a new name for a different cloud scope")
         if managed:
             if revision == config_revision and previous != source:
-                raise ValueError("conflicting source revision")
+                raise DiscoveryConflictError("conflicting source revision")
             if revision > config_revision:
                 conn.execute(
                     """UPDATE discovery.source SET config_revision = %s,
@@ -230,7 +237,7 @@ class Store:
         if previous == source:
             return
         if create_only:
-            raise ValueError("expected_revision required to replace this source")
+            raise DiscoveryConflictError("expected_revision required to replace this source")
         if row["scan"]:
             conn.execute(
                 "UPDATE discovery.run SET status = 'cancelled', finished_at = now() WHERE id = %s",
@@ -275,7 +282,7 @@ class Store:
                 (retired, name, installation, expected_revision, retired),
             ).fetchone()
             if not row:
-                raise ValueError("source ownership, state or revision conflict")
+                raise DiscoveryConflictError("source ownership, state or revision conflict")
             if row["scan"]:
                 conn.execute(
                     "UPDATE discovery.run SET status = 'cancelled', finished_at = now() WHERE id = %s",
@@ -319,9 +326,9 @@ class Store:
                 (name, self._installation),
             ).fetchone()
             if row is None:
-                raise ValueError("source missing or managed by Helm")
+                raise DiscoveryConflictError("source missing or managed by Helm")
             if expected_revision is not None and row["revision"] != expected_revision:
-                raise ValueError("manual source revision conflict")
+                raise DiscoveryConflictError("manual source revision conflict")
             self._remove(conn, name)
 
     def sync(self, name: str) -> None:
@@ -333,4 +340,4 @@ class Store:
                                    WHERE scope = discovery.scope_key(definition) AND deadline > now())""",
                 (name, self._installation),
             ).rowcount:
-                raise ValueError("source missing, disabled, busy or cooling down")
+                raise DiscoveryConflictError("source missing, disabled, busy or cooling down")
