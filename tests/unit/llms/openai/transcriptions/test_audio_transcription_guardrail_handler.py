@@ -659,6 +659,27 @@ class TestPIIMaskingScenario:
         ]
 
     @pytest.mark.asyncio
+    async def test_a_whole_extra_text_the_guardrail_returns_lands_in_no_word(self):
+        class ApproveWithNote(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [*inputs["texts"], "Reviewed by policy."]}
+
+        spoken = ["thanks", "a", "lot", "and", "talk", "soon"]
+        response = TranscriptionResponse(
+            text="Thanks a lot, and talk soon.",
+            words=[{"word": word, "start": index * 0.4, "end": index * 0.4 + 0.4} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, ApproveWithNote(guardrail_name="approve_with_note")
+        )
+
+        assert result.text == "Thanks a lot, and talk soon."
+        assert [word["word"] for word in result.words] == spoken
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("spoken", "name", "mask", "note", "masked_segment", "masked_words"),
         [

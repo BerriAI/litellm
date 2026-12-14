@@ -617,7 +617,7 @@ def _applied_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...],
     if len(returned_texts) == len(sent_texts):
         return returned_texts
     if len(returned_texts) > len(sent_texts):
-        return _aligned_texts(sent_texts, returned_texts)
+        return _aligned_texts(sent_texts, returned_texts, keep_added=False)
     originals: Final = _tokens(sent_texts[source])
     returned: Final = _tokens(returned_texts[0])
     changes: Final = _aligned_texts(originals, returned)
