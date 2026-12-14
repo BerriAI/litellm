@@ -719,19 +719,21 @@ def _masked_counts(text: str) -> Mapping[str, int]:
     return Counter(_normalized(_tokens(_INNERMOST_BRACKETED.sub(_MASK_TOKEN, text))))
 
 
+def _verbatim_changes(sent_texts: tuple[str, ...], window: tuple[str, ...]) -> int:
+    return sum((Counter(_tokens(text)) - Counter(_tokens(copy))).total() for text, copy in zip(sent_texts, window))
+
+
 def _windowed_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...] | None:
     sent: Final = tuple(map(_masked_counts, sent_texts))
     returned: Final = tuple(map(_masked_counts, returned_texts))
     size: Final = len(sent_texts)
     starts: Final = (0, len(returned_texts) - size)
-    return next(
-        (
-            returned_texts[start : start + size]
-            for start in starts
-            if _fits(sent, returned[start : start + size], returned[:start] + returned[start + size :])
-        ),
-        None,
+    fitting: Final = tuple(
+        returned_texts[start : start + size]
+        for start in starts
+        if _fits(sent, returned[start : start + size], returned[:start] + returned[start + size :])
     )
+    return min(fitting, key=lambda window: _verbatim_changes(sent_texts, window), default=None)
 
 
 def _written_indexes(returned_texts: tuple[str, ...], source: int) -> range:

@@ -747,6 +747,63 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("note_first", [False, True])
+    async def test_a_note_sharing_most_words_of_a_short_clip_lands_in_no_field(self, note_first: bool):
+        note = "The names in this meeting were masked by the team."
+
+        class NameMaskWithCommonWordNote(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                masked = [text.replace("Dana Whitfield", "[PERSON]") for text in inputs["texts"]]
+                return {"texts": [note, *masked] if note_first else [*masked, note]}
+
+        spoken = ["The", "team", "met", "Dana", "Whitfield", "in", "last", "meeting"]
+        response = TranscriptionResponse(
+            text="The team met Dana Whitfield in last meeting.",
+            segments=[{"id": 0, "start": 0.0, "end": 3.0, "text": " The team met Dana Whitfield in last meeting."}],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, NameMaskWithCommonWordNote(guardrail_name="name_mask_with_common_word_note")
+        )
+
+        assert result.text == "The team met [PERSON] in last meeting."
+        assert [segment["text"] for segment in result.segments] == [" The team met [PERSON] in last meeting."]
+        assert " ".join(filter(None, (word["word"] for word in result.words))) == "The team met [PERSON] in last meeting"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("repeated", ["first", "last"])
+    async def test_a_masked_copy_the_guardrail_returns_twice_lands_once_in_its_own_field(self, repeated: str):
+        class NameMaskRepeatingOneCopy(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                masked = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
+                return {"texts": [masked[0], *masked] if repeated == "first" else [*masked, masked[-1]]}
+
+        first = " Hi team, this is Dana with the budget."
+        second = " Any questions? Thanks."
+        spoken = [word.strip(",.?") for word in f"{first}{second}".split()]
+        response = TranscriptionResponse(
+            text=f"{first}{second}".strip(),
+            segments=[
+                {"id": 0, "start": 0.0, "end": 3.0, "text": first},
+                {"id": 1, "start": 3.0, "end": 5.0, "text": second},
+            ],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, NameMaskRepeatingOneCopy(guardrail_name="name_mask_repeating_one_copy")
+        )
+
+        assert result.text == f"{first}{second}".strip().replace("Dana", "[PERSON]")
+        assert [segment["text"] for segment in result.segments] == [first.replace("Dana", "[PERSON]"), second]
+        assert [word["word"] for word in result.words] == [word.replace("Dana", "[PERSON]") for word in spoken]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("note_first", [False, True])
     async def test_a_bracketed_note_beside_every_masked_copy_lands_in_no_field(self, note_first: bool):
         note = "[Reviewed by policy]"
 
