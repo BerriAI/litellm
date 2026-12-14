@@ -29,6 +29,7 @@ def emulator(tmp_path, monkeypatch, unused_tcp_port):
             monkeypatch.delenv(key)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
     monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint)
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
@@ -37,7 +38,7 @@ def emulator(tmp_path, monkeypatch, unused_tcp_port):
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(state / "emulator_credentials"))
 
     process = subprocess.Popen(
-        [binary, "-p", port, "-t", "off", "--idle-timeout", "180"],
+        [binary, "--bind", "127.0.0.1", "-p", port, "-t", "off", "--idle-timeout", "180"],
         env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -59,7 +60,10 @@ def emulator(tmp_path, monkeypatch, unused_tcp_port):
         ):
             yield iam, control
     finally:
-        assert stop_root_process(process)
+        if not stop_root_process(process):
+            process.kill()
+            process.wait(timeout=5)
+            pytest.fail("Emulator did not stop gracefully")
 
 
 def inventory():

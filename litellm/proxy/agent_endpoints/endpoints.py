@@ -428,13 +428,14 @@ async def agent_discovery_inventory(
     request: Request,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     offset: int = Query(0, ge=0, le=9223372036854775807),
+    generation: uuid.UUID | None = None,
 ) -> JSONResponse:
 
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
     from litellm.proxy.proxy_server import prisma_client
 
-    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
-        raise HTTPException(403, "Proxy administrator required")
+    if user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY):
+        raise HTTPException(403, "Proxy administrator or read-only administrator required")
     await check_feature_access_for_user(user_api_key_dict, "agents")
     endpoint: Final = os.getenv("DISCOVERY_SERVICE_URL")
     source: Final = os.getenv("DISCOVERY_UI_SOURCE")
@@ -443,7 +444,10 @@ async def agent_discovery_inventory(
     if not endpoint or not source or not token:
         raise HTTPException(404, "Agent discovery is not configured")
     if transport is None:
-        raise HTTPException(404, "Agent discovery is not configured")
+        raise HTTPException(503, "Discovery inventory transport unavailable")
+    params: Final = {"source": source, "offset": str(offset)}
+    if generation is not None:
+        params["generation"] = str(generation)
 
     try:
         client: Final = get_async_httpx_client(
@@ -452,13 +456,17 @@ async def agent_discovery_inventory(
         )
         response: Final = await client.get(
             f"{endpoint.rstrip('/')}/v1/discovery/inventory",
-            params={"source": source, "offset": str(offset)},
+            params=params,
             headers={"Authorization": f"Bearer {token}"},
             follow_redirects=False,
         )
         response.raise_for_status()
         snapshot: Final = response.json()
     except httpx.HTTPStatusError as error:
+        if error.response.status_code == 409:
+            raise HTTPException(
+                409, "Inventory changed, restart at offset zero", headers={"Cache-Control": "no-store"}
+            ) from None
         if error.response.status_code in (401, 403, 404, 422):
             raise HTTPException(502, "Check the discovery source and viewer credentials") from None
         raise HTTPException(503, "Discovery inventory unavailable") from None

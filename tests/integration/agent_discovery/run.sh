@@ -16,6 +16,7 @@ python -m prisma generate --schema native.prisma
 if [[ "${1:-}" == --suite ]]; then
     python "$here/prove.py"
     node "$here/verify.mjs"
+    node "$here/governance.mjs"
     (cd "$root" && python "$here/chart.py")
 fi
 bash "$here/demo.sh" "$@"

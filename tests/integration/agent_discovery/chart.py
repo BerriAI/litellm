@@ -6,7 +6,7 @@ import yaml
 CHART = "litellm/deploy/helm/litellm"
 
 
-def render(monolith, discovery, *values):
+def render(monolith: str, discovery: bool, *values: str) -> dict:
     command = [
         "helm",
         "template",
@@ -42,10 +42,21 @@ def render(monolith, discovery, *values):
 
 for mode in ("true", "false"):
     before = render(mode, False)
+    assert render(mode, False, "--set", "discovery.registry=legacy") == before
+    assert render(mode, False, "--set", "discovery=legacy") == before
     after = render(mode, True)
     extra = after.keys() - before.keys()
     assert sorted(kind for kind, _ in extra) == ["Deployment", "Service", "ServiceAccount"]
     pod = next(after[key]["spec"]["template"] for key in extra if key[0] == "Deployment")
+    assert pod["spec"]["automountServiceAccountToken"] is False
+    for revision in (41, 42):
+        custom = render(
+            mode, True, "--set", f"discovery.revision={revision},discovery.automountServiceAccountToken=true"
+        )
+        custom_spec = next(custom[key]["spec"]["template"]["spec"] for key in extra if key[0] == "Deployment")
+        assert custom_spec["automountServiceAccountToken"] is True
+        custom_env = custom_spec["containers"][0]["env"]
+        assert next(entry["value"] for entry in custom_env if entry["name"] == "DISCOVERY_REVISION") == str(revision)
     assert pod["spec"]["nodeSelector"]["pool"] == "background"
     context = pod["spec"]["securityContext"]
     assert context["runAsNonRoot"] and "runAsUser" not in context
@@ -83,7 +94,7 @@ render(
 for limits in (
     '{"cpu":1,"memory":"1Gi"}',
     '{"cpu":"0.25","memory":"512Mi"}',
-    '{"cpu":" 500m ","memory":" 1Gi "}',
+    '{"cpu":".5","memory":"1Gi"}',
 ):
     render("true", True, "--set-json", "discovery.resources.limits=" + limits)
 
@@ -99,6 +110,10 @@ for invalid in (
     'sources={"test":{"provider":"aws_agentcore","region":"us-east-1","interval_seconds":30}}',
     'sources={"test":{"provider":"azure_foundry","project":"lab","account":"lab","region":"us-east-1"}}',
     'sources={"bad name":{"provider":"aws_agentcore","region":"us-east-1"}}',
+    'resources={"limits":{"cpu":"1garbage","memory":"1Gi"}}',
+    'resources={"limits":{"cpu":"1","memory":" 1Gi "}}',
+    "revision=0",
+    'installation="not-a-uuid"',
     "sources=false",
     "sources=[]",
     'sources=""',
@@ -111,7 +126,14 @@ for invalid in (
     'resources={"limits":{"cpu":"0.0","memory":"1Gi"}}',
 ):
     try:
-        render("true", invalid.startswith("resources="), "--set-json", "discovery." + invalid)
+        render(
+            "true",
+            False,
+            "--set-json",
+            'discovery={"enabled":true,"secretName":"worker","image":"example","installation":"71482c9a-46e5-4dec-be37-e1e9f41ea73f"}',
+            "--set-json",
+            "discovery." + invalid,
+        )
     except subprocess.CalledProcessError:
         continue
     else:
@@ -124,7 +146,7 @@ for mode in ("true", "false"):
             mode,
             False,
             "--set",
-            f"discovery.enabled=true,discovery.secretName=separate,discovery.installation={installation}",
+            f"discovery.enabled=true,discovery.secretName=separate,discovery.image=worker,discovery.installation={installation}",
             *sources,
         )
         pod = next(
