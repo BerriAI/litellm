@@ -47,6 +47,7 @@ function canonical(value) {
     return JSON.stringify(
       Object.fromEntries(
         Object.keys(value)
+          .filter((key) => value[key] !== undefined)
           .sort()
           .map((key) => [key, JSON.parse(canonical(value[key]))]),
       ),
@@ -150,6 +151,22 @@ export function layersFor(policies, scope) {
 
 export function stableText(value) {
   return JSON.stringify(value, null, 2);
+}
+
+export function settingsForEditor(policies, scope) {
+  const settings = structuredClone(policies[scope].claude_code);
+  if (scope === "global") return settings;
+  const effective = resolveLayers(layersFor(policies, scope)).settings;
+  for (const path of policies.global.locked_keys) {
+    const keys = path.split(".").slice(1);
+    const key = keys.pop();
+    const parent = keys.reduce((entry, part) => entry?.[part], settings);
+    if (!object(parent) || !Object.hasOwn(parent, key)) continue;
+    const value = [...keys, key].reduce((entry, part) => entry?.[part], effective);
+    if (value === undefined) delete parent[key];
+    else parent[key] = structuredClone(value);
+  }
+  return settings;
 }
 
 export async function etagFor(settings) {

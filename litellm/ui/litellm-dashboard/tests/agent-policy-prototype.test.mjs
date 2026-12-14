@@ -6,6 +6,7 @@ import {
   layersFor,
   resolveLayers,
   validatePolicy,
+  settingsForEditor,
 } from "../public/prototypes/agent-policies/model.mjs";
 
 test("A team can add permissions and MCP servers without changing the global baseline", () => {
@@ -98,4 +99,26 @@ test("The simulated ETag changes with effective settings, not JSON property orde
   const changed = await etagFor({ env: { A: "changed", B: "two" }, permissions: { defaultMode: "plan" } });
   assert.equal(first, reordered);
   assert.notEqual(first, changed);
+});
+
+test("Locked guided fields display effective values instead of ignored team overrides", () => {
+  const policies = initialPolicies();
+  policies.global.claude_code.permissions.defaultMode = "default";
+  policies.global.locked_keys.push("claude_code.permissions.defaultMode");
+  policies.support.claude_code.env.ANTHROPIC_BASE_URL = "https://ignored.example.com";
+  const shown = settingsForEditor(policies, "support");
+  assert.equal(shown.permissions.defaultMode, "default");
+  assert.equal(shown.env.ANTHROPIC_BASE_URL, policies.global.claude_code.env.ANTHROPIC_BASE_URL);
+  assert.equal(policies.support.claude_code.permissions.defaultMode, "plan");
+});
+
+test("Locking an absent future setting omits team overrides without breaking its ETag", async () => {
+  const policies = initialPolicies();
+  policies.global.locked_keys.push("claude_code.futureSetting");
+  policies.support.claude_code.futureSetting = "ignored";
+  const result = resolveLayers(layersFor(policies, "support"));
+  const shown = settingsForEditor(policies, "support");
+  assert.equal(shown.futureSetting, undefined);
+  assert.equal(JSON.parse(JSON.stringify(result.settings)).futureSetting, undefined);
+  assert.equal(await etagFor(result.settings), await etagFor(JSON.parse(JSON.stringify(result.settings))));
 });

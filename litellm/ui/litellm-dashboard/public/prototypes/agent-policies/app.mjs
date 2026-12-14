@@ -1,4 +1,13 @@
-import { teams, initialPolicies, resolveLayers, layersFor, stableText, etagFor, validatePolicy } from "./model.mjs";
+import {
+  teams,
+  initialPolicies,
+  resolveLayers,
+  layersFor,
+  stableText,
+  etagFor,
+  validatePolicy,
+  settingsForEditor,
+} from "./model.mjs";
 
 const app = document.querySelector("#app");
 const dialog = document.querySelector("#publish-dialog");
@@ -123,12 +132,19 @@ function inheritedPanel() {
 }
 
 function settingsEditor() {
-  const settings = draft[scope].claude_code;
+  const settings = settingsForEditor(draft, scope);
   const effective = resolved();
   const modes = ["default", "plan", "acceptEdits", "dontAsk", "bypassPermissions"];
   const selectedMode = settings.permissions?.defaultMode || effective.settings.permissions?.defaultMode || "default";
   if (!modes.includes(selectedMode)) modes.push(selectedMode);
-  return `<div class="workspace">${layerPanel()}<div class="panel"><header class="scope-head"><div><h2>${icon(scope === "global" ? "globe" : "users")}${scopeName()}</h2><p class="muted small" style="margin-top:6px">${scope === "global" ? "Applies to all teams" : `${teams.find((team) => team.id === scope).members} members · Inherits Global Base`}</p></div><span class="status ${isDirty() ? "draft" : ""}"><i></i>${isDirty() ? "Unpublished changes" : `Published · v${version}`}</span></header>${inheritedPanel()}<section class="section"><div class="section-title"><h3>${scope === "global" ? "Global configuration" : "Team configuration"}</h3></div><div class="field"><label for="default-mode">Default permission mode<small>permissions.defaultMode</small></label><div><select id="default-mode" ${isLocked("claude_code.permissions.defaultMode") ? "disabled" : ""}>${modes.map((mode) => `<option ${mode === selectedMode ? "selected" : ""}>${escape(mode)}</option>`).join("")}</select>${scope === "global" ? lockControl("claude_code.permissions.defaultMode", "Lock default mode") : ""}</div></div>${scope === "global" ? `<div class="field"><span class="field-label">Disable bypass mode</span><div class="row"><input type="checkbox" id="bypass" ${settings.permissions?.disableBypassPermissionsMode === "disable" ? "checked" : ""}/><label for="bypass">Block permission bypass</label></div></div><div class="field"><span></span>${lockControl("claude_code.permissions.disableBypassPermissionsMode", "Lock bypass setting")}</div>` : ""}${denyField(settings)}${mcpField(settings)}</section>${pluginsSection(settings)}${environmentSection(settings)}${advancedSection(settings)}<footer class="workspace-footer"><span class="row">${icon("info")}Claude Code first · Design under exploration</span><span>Browser-only prototype</span></footer></div></div>`;
+  return `<div class="workspace">${layerPanel()}<div class="panel"><header class="scope-head"><div><h2>${icon(scope === "global" ? "globe" : "users")}${scopeName()}</h2><p class="muted small" style="margin-top:6px">${scope === "global" ? "Applies to all teams" : `${teams.find((team) => team.id === scope).members} members · Inherits Global Base`}</p></div><span class="status ${isDirty() ? "draft" : ""}"><i></i>${isDirty() ? "Unpublished changes" : `Published · v${version}`}</span></header>${inheritedPanel()}<section class="section"><div class="section-title"><h3>${scope === "global" ? "Global configuration" : "Team configuration"}</h3></div><div class="field"><label for="default-mode">Default permission mode<small>permissions.defaultMode</small></label><div><select id="default-mode" ${isLocked("claude_code.permissions.defaultMode") ? "disabled" : ""}>${modes.map((mode) => `<option ${mode === selectedMode ? "selected" : ""}>${escape(mode)}</option>`).join("")}</select>${defaultModeHelp()}</div></div>${scope === "global" ? `<div class="field"><span class="field-label">Disable bypass mode</span><div class="row"><input type="checkbox" id="bypass" ${settings.permissions?.disableBypassPermissionsMode === "disable" ? "checked" : ""}/><label for="bypass">Block permission bypass</label></div></div><div class="field"><span></span>${lockControl("claude_code.permissions.disableBypassPermissionsMode", "Lock bypass setting")}</div>` : ""}${denyField(settings)}${mcpField(settings)}</section>${pluginsSection(settings)}${environmentSection(settings)}${advancedSection(settings)}<footer class="workspace-footer"><span class="row">${icon("info")}Claude Code first · Design under exploration</span><span>Browser-only prototype</span></footer></div></div>`;
+}
+
+function defaultModeHelp() {
+  if (scope === "global") return lockControl("claude_code.permissions.defaultMode", "Lock default mode");
+  if (isLocked("claude_code.permissions.defaultMode"))
+    return '<p class="field-help">Locked by Global Base. Any team override is ignored.</p>';
+  return "";
 }
 
 function pluginsSection(settings) {
@@ -381,6 +397,9 @@ document.addEventListener("change", (event) => {
     });
   if (input.dataset.lock)
     mutate((policy) => {
+      if (input.checked && input.dataset.lock === "claude_code.permissions.defaultMode") {
+        (policy.claude_code.permissions ||= {}).defaultMode ||= "default";
+      }
       policy.locked_keys = input.checked
         ? [...new Set([...policy.locked_keys, input.dataset.lock])]
         : policy.locked_keys.filter((key) => key !== input.dataset.lock);
