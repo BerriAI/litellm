@@ -30,8 +30,8 @@ def test_claim_finishing_outside_budget_does_not_start_provider_call() -> None:
     ],
 )
 def test_only_provider_responses_share_retry_deadlines(error: OSError, seconds: int, alias_delay: int) -> None:
-    store = Mock()
-    deadlines = {"primary": 0, "alias": 0}
+    store: Final = Mock()
+    deadlines: Final = {"primary": 0, "alias": 0}
 
     def defer_source(claim: Mock, kind: str, delay: int, *, shared: bool = True) -> None:
         deadlines[claim.name] = delay
@@ -39,7 +39,7 @@ def test_only_provider_responses_share_retry_deadlines(error: OSError, seconds: 
             deadlines["alias"] = delay
 
     store.fail.side_effect = defer_source
-    claim = Mock(failures=0)
+    claim: Final = Mock(failures=0)
     claim.name = "primary"
     store.claim.side_effect = [claim, None]
     with patch("litellm.proxy.agent_discovery.worker.random.randint", return_value=6):

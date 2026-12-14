@@ -1,5 +1,6 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
+from typing import Final
 from uuid import uuid4
 
 import pytest
@@ -639,7 +640,7 @@ def test_provider_cooldown_survives_expiry_during_a_slow_write(store: Inventory)
     store.put("blue", SOURCE)
     assert store.commit(store.claim(), page("prior"))
     store.sync("blue")
-    claim = store.claim()
+    claim: Final = store.claim()
     with store.connection() as conn:
         conn.execute("CREATE SEQUENCE discovery.cooldown_started")
         conn.execute("""
@@ -660,7 +661,7 @@ def test_provider_cooldown_survives_expiry_during_a_slow_write(store: Inventory)
         assert not store.fail(claim, "throttled", 300)
         with store.connection() as conn:
             assert conn.execute("SELECT is_called FROM discovery.cooldown_started").fetchone()["is_called"]
-            row = conn.execute("""
+            row: Final = conn.execute("""
                 SELECT epoch, scan, lease_until < clock_timestamp() AS expired
                 FROM discovery.source WHERE name = 'blue'
             """).fetchone()
@@ -685,16 +686,16 @@ def test_expired_foreign_and_replayed_claims_cannot_add_cooldown(
     store: Inventory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store.put("blue", SOURCE)
-    claim = store.claim()
+    claim: Final = store.claim()
     monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
-    other = Inventory.from_env()
+    other: Final = Inventory.from_env()
     try:
         assert not other.fail(claim, "throttled", 600)
     finally:
         other.close()
     expire(store)
     assert not store.fail(claim, "throttled", 600)
-    current = store.claim()
+    current: Final = store.claim()
     assert not store.fail(claim, "throttled", 600)
     assert store.commit(current, page("one"))
     assert not store.fail(current, "throttled", 600)
@@ -712,9 +713,9 @@ def test_scope_cooldown_serializes_claims_across_installations(
     for _ in range(failures):
         assert store.fail(store.claim(), "throttled", 300)
         expire(store)
-    claim = store.claim()
+    claim: Final = store.claim()
     monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
-    other = Inventory.from_env()
+    other: Final = Inventory.from_env()
     try:
         other.put("alias", SOURCE)
         other.put("independent", SOURCE.model_copy(update={"project": "other-project"}))
@@ -733,17 +734,17 @@ def test_scope_cooldown_serializes_claims_across_installations(
                 FOR EACH ROW EXECUTE FUNCTION discovery.delay_retry()
             """)
         with ThreadPoolExecutor(1) as pool:
-            pending = pool.submit(store.fail, claim, "throttled", 300)
-            deadline = time.monotonic() + 2
+            pending: Final = pool.submit(store.fail, claim, "throttled", 300)
+            deadline: Final = time.monotonic() + 2
             with store.connection() as conn:
                 while not conn.execute("SELECT is_called FROM discovery.entered").fetchone()["is_called"]:
                     assert time.monotonic() < deadline
                     time.sleep(0.005)
-            healthy = other.claim()
+            healthy: Final = other.claim()
             assert not pending.done()
             assert pending.result()
         with store.connection() as conn:
-            row = conn.execute("""
+            row: Final = conn.execute("""
                 SELECT retry_until = deadline AS same_deadline FROM discovery.source
                 JOIN discovery.cooldown ON scope = discovery.scope_key(definition)
                 WHERE name = 'blue'
@@ -760,7 +761,7 @@ def test_scope_cooldown_serializes_claims_across_installations(
 
 def test_local_failure_does_not_block_an_alias(store: Inventory) -> None:
     store.put("blue", SOURCE)
-    claim = store.claim()
+    claim: Final = store.claim()
     store.put("alias", SOURCE)
     assert store.fail(claim, "unavailable", 30, shared=False)
     assert store.claim().name == "alias"
@@ -777,25 +778,25 @@ def test_terminal_retry_does_not_add_the_interval_to_a_peers_deadline(
     for _ in range(4):
         assert store.fail(store.claim(), "throttled", 100)
         expire(store)
-    primary = store.claim()
+    primary: Final = store.claim()
     assert primary.failures == 4
     monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
-    other = Inventory.from_env()
+    other: Final = Inventory.from_env()
     try:
         other.put("alias", SOURCE)
-        peer = other.claim()
+        peer: Final = other.claim()
         assert other.fail(peer, "throttled", peer_delay)
         with store.connection() as conn:
-            before = conn.execute("SELECT clock_timestamp() AS start").fetchone()["start"]
+            before: Final = conn.execute("SELECT clock_timestamp() AS start").fetchone()["start"]
         assert store.fail(primary, "throttled", 100)
         with store.connection() as conn:
-            row = conn.execute("""
+            row: Final = conn.execute("""
                 SELECT due, retry_until, deadline, clock_timestamp() AS finish FROM discovery.source
                 JOIN discovery.cooldown ON scope = discovery.scope_key(definition) WHERE name = 'blue'
             """).fetchone()
         from datetime import timedelta
 
-        interval = timedelta(seconds=3600)
+        interval: Final = timedelta(seconds=3600)
         assert row["retry_until"] == row["deadline"]
         assert max(row["deadline"], before + interval) <= row["due"] <= max(row["deadline"], row["finish"] + interval)
     finally:
@@ -807,12 +808,12 @@ def test_claim_sees_cooldown_committed_during_selection(store: Inventory, isolat
     import time
 
     store.put("alias", SOURCE)
-    other = Inventory.from_env()
+    other: Final = Inventory.from_env()
     try:
         with other.connection() as conn:
             conn.execute("SELECT set_config('default_transaction_isolation', %s, false)", (isolation,))
             conn.execute("SET lock_timeout = '2s'")
-            pid = conn.info.backend_pid
+            pid: Final = conn.info.backend_pid
         with ThreadPoolExecutor(1) as pool:
             with store.connection() as conn:
                 conn.execute("LOCK TABLE discovery.cooldown IN ACCESS EXCLUSIVE MODE")
@@ -821,8 +822,8 @@ def test_claim_sees_cooldown_committed_during_selection(store: Inventory, isolat
                     SELECT discovery.scope_key(definition), clock_timestamp() + interval '5 minutes'
                     FROM discovery.source WHERE name = 'alias'
                 """)
-                pending = pool.submit(other.claim)
-                deadline = time.monotonic() + 2
+                pending: Final = pool.submit(other.claim)
+                deadline: Final = time.monotonic() + 2
                 while not conn.execute(
                     """SELECT 1 FROM pg_locks WHERE pid = %s AND NOT granted
                        AND relation = 'discovery.cooldown'::regclass""",
@@ -839,9 +840,9 @@ def test_claim_sees_cooldown_committed_during_selection(store: Inventory, isolat
 
 def test_explicit_zero_retries_the_same_scan_immediately(store: Inventory) -> None:
     store.put("blue", SOURCE)
-    first = store.claim()
+    first: Final = store.claim()
     assert store.fail(first, "unavailable", 0)
-    retry = store.claim()
+    retry: Final = store.claim()
     assert retry is not None and retry.scan == first.scan and retry.failures == 1
     with store.connection() as conn:
         assert not conn.execute("SELECT * FROM discovery.cooldown").fetchall()
@@ -854,12 +855,12 @@ def test_concurrent_provider_response_keeps_the_longer_deadline(
     import time
 
     store.put("blue", SOURCE)
-    first = store.claim()
+    first: Final = store.claim()
     monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
-    peer = Inventory.from_env()
+    peer: Final = Inventory.from_env()
     try:
         peer.put("alias", SOURCE)
-        second = peer.claim()
+        second: Final = peer.claim()
         with peer.connection() as conn:
             conn.execute("SELECT set_config('default_transaction_isolation', %s, false)", (isolation,))
         with store.connection() as conn:
@@ -878,9 +879,9 @@ def test_concurrent_provider_response_keeps_the_longer_deadline(
                 FOR EACH ROW EXECUTE FUNCTION discovery.stall_first()
             """)
         with ThreadPoolExecutor(1) as pool:
-            pending = pool.submit(store.fail, first, "throttled", 300)
+            pending: Final = pool.submit(store.fail, first, "throttled", 300)
             with store.connection() as conn:
-                deadline = time.monotonic() + 2
+                deadline: Final = time.monotonic() + 2
                 while not conn.execute("SELECT is_called FROM discovery.first_insert").fetchone()["is_called"]:
                     assert time.monotonic() < deadline
                     time.sleep(0.005)
@@ -908,7 +909,7 @@ def test_expired_refresh_stays_stale_until_success(store: Inventory) -> None:
     expire(store)
     assert store.snapshot("blue", 0)["stale"] is True
     assert store.resources()[0]["stale"] is True
-    retry = store.claim()
+    retry: Final = store.claim()
     assert store.snapshot("blue", 0)["stale"] is True
     assert store.commit(retry, page("next"))
     assert store.snapshot("blue", 0)["stale"] is False
@@ -921,7 +922,7 @@ def test_fifth_expiry_anchors_poll_at_lease_end(store: Inventory) -> None:
         expire(store)
     assert store.claim().failures == 4
     with store.connection() as conn:
-        lease = conn.execute("""
+        lease: Final = conn.execute("""
             UPDATE discovery.source SET due = now(), lease_until = now() - interval '20 minutes'
             RETURNING lease_until + interval '1 hour' AS expected
         """).fetchone()
@@ -938,14 +939,14 @@ def test_busy_scope_does_not_hide_later_project(store: Inventory) -> None:
             SELECT pg_advisory_xact_lock(hashtextextended(discovery.scope_key(definition)::text, 0))
             FROM discovery.source WHERE name = 'alias-0'
         """)
-        healthy = store.claim()
+        healthy: Final = store.claim()
         assert healthy is not None and healthy.name == "later"
     assert store.claim().name.startswith("alias-")
 
 
 def test_publish_preserves_session_isolation(store: Inventory) -> None:
     store.put("blue", SOURCE)
-    claim = store.claim()
+    claim: Final = store.claim()
     with store.connection() as conn:
         conn.execute("SET default_transaction_isolation = 'serializable'")
         conn.execute("""
@@ -974,7 +975,7 @@ def test_scope_wait_cannot_erase_an_admitted_response(store: Inventory) -> None:
     import time
 
     store.put("blue", SOURCE)
-    claim = store.claim()
+    claim: Final = store.claim()
     store.put("alias", SOURCE)
     with store.connection() as conn:
         conn.execute(
@@ -986,8 +987,8 @@ def test_scope_wait_cannot_erase_an_admitted_response(store: Inventory) -> None:
                 SELECT pg_advisory_xact_lock(hashtextextended(discovery.scope_key(definition)::text, 0))
                 FROM discovery.source WHERE name = 'blue'
             """)
-            pending = pool.submit(store.fail, claim, "throttled", 7200)
-            limit = time.monotonic() + 1
+            pending: Final = pool.submit(store.fail, claim, "throttled", 7200)
+            limit: Final = time.monotonic() + 1
             while not conn.execute("""
                 SELECT 1 FROM pg_locks
                 WHERE locktype = 'advisory' AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
