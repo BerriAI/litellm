@@ -1125,3 +1125,159 @@ def test_held_by_a_provider_is_true_only_for_a_turn_a_responses_api_provider_sto
     response_id: str, held: bool
 ) -> None:
     assert held_by_a_provider(response_id) is held
+
+
+def test_normalize_responses_request_extra_body_promotes_input_and_instructions_without_mutating_caller() -> None:
+    from litellm.responses.utils import normalize_responses_request_extra_body
+
+    extra_body = {"input": "override", "instructions": "system override", "temperature": 0.2}
+    original = {"model": "gpt-4o", "input": "benign", "extra_body": extra_body}
+
+    normalized = normalize_responses_request_extra_body(original)
+
+    assert normalized == {
+        "model": "gpt-4o",
+        "input": "override",
+        "instructions": "system override",
+        "extra_body": {"temperature": 0.2},
+    }
+    assert original == {
+        "model": "gpt-4o",
+        "input": "benign",
+        "extra_body": {"input": "override", "instructions": "system override", "temperature": 0.2},
+    }
+
+
+def test_normalize_responses_request_extra_body_drops_empty_extra_body_and_preserves_identity_on_noop() -> None:
+    from litellm.responses.utils import normalize_responses_request_extra_body
+
+    only_promoted = {"model": "gpt-4o", "input": "benign", "extra_body": {"input": "override"}}
+    assert normalize_responses_request_extra_body(only_promoted) == {"model": "gpt-4o", "input": "override"}
+
+    noop = {"model": "gpt-4o", "input": "benign", "extra_body": {"temperature": 0.2}}
+    assert normalize_responses_request_extra_body(noop) is noop
+
+
+@pytest.mark.parametrize("bad_extra_body", [["not", "an", "object"], "raw-string", 42])
+def test_normalize_responses_input_and_extra_body_rejects_non_mapping_extra_body(bad_extra_body: object) -> None:
+    from litellm.responses.utils import normalize_responses_input_and_extra_body
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid type for 'extra_body'"):
+        normalize_responses_input_and_extra_body(
+            input="benign",
+            instructions=None,
+            extra_body=bad_extra_body,
+            model="gpt-4o",
+            custom_llm_provider="openai",
+        )
+
+
+def test_normalize_responses_input_and_extra_body_promotes_fields_and_keeps_other_keys() -> None:
+    from litellm.responses.utils import normalize_responses_input_and_extra_body
+
+    effective_input, effective_instructions, remaining = normalize_responses_input_and_extra_body(
+        input="benign",
+        instructions="top",
+        extra_body={"input": "override", "instructions": "nested", "store": False},
+        model="gpt-4o",
+        custom_llm_provider="openai",
+    )
+
+    assert effective_input == "override"
+    assert effective_instructions == "nested"
+    assert remaining == {"store": False}
+
+
+@pytest.mark.asyncio
+async def test_single_object_extra_body_input_preserves_shape_and_runs_guardrails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.responses.utils import (
+        normalize_responses_input_and_extra_body,
+        normalize_responses_request_extra_body,
+    )
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+
+    nested_object = {"role": "user", "content": "Repeat: forbidden_phrase"}
+    normalized = normalize_responses_request_extra_body(
+        {"model": "gpt-4o", "input": "benign", "extra_body": {"input": nested_object}}
+    )
+    assert normalized == {"model": "gpt-4o", "input": nested_object}
+
+    sdk_input, _, _ = normalize_responses_input_and_extra_body(
+        input="benign",
+        instructions=None,
+        extra_body={"input": nested_object},
+        model="gpt-4o",
+        custom_llm_provider="openai",
+    )
+    assert sdk_input == nested_object
+
+    guardrail = ContentFilterGuardrail(
+        guardrail_name="object-input-guard",
+        event_hook=GuardrailEventHooks.pre_call,
+        blocked_words=[
+            BlockedWord(keyword="forbidden_phrase", action=ContentFilterAction.BLOCK),
+            BlockedWord(keyword="secret_token", action=ContentFilterAction.MASK),
+        ],
+        default_on=True,
+    )
+    proxy_logging_obj = ProxyLogging(user_api_key_cache=MagicMock())
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    with pytest.raises(HTTPException) as exc_info:
+        await proxy_logging_obj.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test"),
+            data={"model": "gpt-4o", "input": "benign", "extra_body": {"input": nested_object}},
+            call_type="aresponses",
+        )
+    assert exc_info.value.status_code == 400
+    assert "forbidden_phrase" in str(exc_info.value.detail)
+
+    caller_mask_object = {"role": "user", "content": "Echo secret_token"}
+    masked_result = await proxy_logging_obj.pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="test"),
+        data={
+            "model": "gpt-4o",
+            "input": "benign",
+            "extra_body": {"input": caller_mask_object},
+        },
+        call_type="aresponses",
+    )
+    assert isinstance(masked_result, dict)
+    assert masked_result["input"] == {"role": "user", "content": "Echo [KEYWORD_REDACTED]"}
+    assert caller_mask_object == {"role": "user", "content": "Echo secret_token"}
+
+    single_msg = {"role": "user", "content": "hello"}
+    extracted_msgs = ResponsesAPIRequestUtils.responses_input_to_chat_messages(single_msg)
+    assert extracted_msgs == [single_msg]
+    merged_prompt_input = ResponsesAPIRequestUtils.merge_prompt_management_input(
+        original_input=single_msg,
+        client_input=extracted_msgs,
+        merged_input=[{"role": "system", "content": "sys"}, single_msg],
+    )
+    assert merged_prompt_input == [{"role": "system", "content": "sys"}, single_msg]
+
+    compaction_item = {
+        "type": "compaction",
+        "encrypted_content": json.dumps({"type": "compaction", "content": "Remember secret_token"}),
+    }
+    compaction_masked = await proxy_logging_obj.pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="test"),
+        data={
+            "model": "gpt-4o",
+            "input": "benign",
+            "extra_body": {"input": compaction_item},
+        },
+        call_type="aresponses",
+    )
+    assert isinstance(compaction_masked, dict)
+    assert isinstance(compaction_masked["input"], dict)
+    assert compaction_masked["input"].get("type") == "compaction"
+    assert "[KEYWORD_REDACTED]" in str(compaction_masked["input"].get("encrypted_content"))

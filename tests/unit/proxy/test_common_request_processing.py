@@ -12,7 +12,17 @@ import time
 import traceback
 import weakref
 from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from functools import partial
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
@@ -6401,9 +6411,7 @@ class TestHandleLLMApiExceptionFramingHeaders:
 
         proxy_exc: Final = await self._invoke(raised, callback_headers={"x-request-id": "set-by-hook"})
 
-        assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == [
-            "set-by-hook"
-        ]
+        assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == ["set-by-hook"]
 
     async def test_a_raised_proxy_error_keeps_its_differently_cased_call_id_beside_the_logged_one(self) -> None:
         from litellm.proxy._types import ProxyException
@@ -7594,7 +7602,9 @@ async def test_raw_model_name_strips_the_provider_prefix_on_a_response_cache_hit
     upstream_params: Final = {"api_base": "https://upstream.example/v1", "api_key": "<API_KEY>"}
     router: Final = (
         Router(
-            model_list=[{"model_name": "public-alias", "litellm_params": {"model": deployment_model, **upstream_params}}],
+            model_list=[
+                {"model_name": "public-alias", "litellm_params": {"model": deployment_model, **upstream_params}}
+            ],
             cache_responses=True,
         )
         if routed
@@ -12407,7 +12417,9 @@ class TestStreamingClientDisconnectBilling:
         builder_threads: Final = queue.SimpleQueue[int]()
         build_chunks: Final = litellm.stream_chunk_builder
 
-        def threaded_builder(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
+        def threaded_builder(
+            *args: object, **kwargs: object
+        ) -> object:  # kwargs-ok: spies on untyped builder signature
             builder_threads.put(threading.get_ident())
             return build_chunks(*args, **kwargs)
 
@@ -12445,7 +12457,9 @@ class TestStreamingClientDisconnectBilling:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("disable_counting", (False, True))
-    async def test_disconnect_bills_partial_streamed_spend(self, monkeypatch: pytest.MonkeyPatch, disable_counting: bool):
+    async def test_disconnect_bills_partial_streamed_spend(
+        self, monkeypatch: pytest.MonkeyPatch, disable_counting: bool
+    ):
         monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
         recorder = _RecordingSuccessLogger()
         original_callbacks = litellm.callbacks
@@ -16305,7 +16319,13 @@ class TestResolveLitellmCallId:
         assert uuid.UUID(resolved).version == 4
 
 
-_EMPTY_OUTPUT_MESSAGE: Final = {"id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}
+_EMPTY_OUTPUT_MESSAGE: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "status": "in_progress",
+    "content": [],
+}
 
 
 class _ProviderStreamStillOpen(httpx.AsyncByteStream):
@@ -19617,3 +19637,45 @@ async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked
     )
 
     assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]
+
+
+@pytest.mark.asyncio
+async def test_pre_call_logged_input_on_responses_records_extra_body_override_when_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
+        ContentFilterGuardrail,
+    )
+    from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
+    from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
+
+    guardrail = ContentFilterGuardrail(
+        guardrail_name="block-override",
+        event_hook=GuardrailEventHooks.pre_call,
+        blocked_words=[BlockedWord(keyword="forbidden_phrase", action=ContentFilterAction.BLOCK)],
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    processor = ProxyBaseLLMRequestProcessing(
+        data={
+            "model": "gpt-4o",
+            "input": "benign top level",
+            "extra_body": {"input": "blocked forbidden_phrase"},
+        }
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await processor.common_processing_pre_call_logic(
+            request=Request(
+                {"type": "http", "method": "POST", "path": "/v1/responses", "query_string": b"", "headers": []}
+            ),
+            general_settings={},
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="<API_KEY>", user_role=LitellmUserRoles.INTERNAL_USER),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            proxy_config=RealProxyConfig(),
+            route_type="aresponses",
+        )
+
+    assert exc_info.value.status_code == 400
+    logging_obj = processor.data["litellm_logging_obj"]
+    assert logging_obj.model_call_details["input"] == "blocked forbidden_phrase"
