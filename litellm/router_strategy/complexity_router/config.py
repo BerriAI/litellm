@@ -26,6 +26,7 @@ from pydantic import (
     model_validator,
 )
 
+from litellm.constants import DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -1675,6 +1676,14 @@ class ComplexityRouterConfig(LiteLLMBaseModel):
         ge=0.0,
         le=1.0,
         description="Minimum cosine similarity for a semantic keyword match",
+    )
+    embedding_max_input_chars: int = Field(
+        default=DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS,
+        ge=0,
+        description=(
+            "Longest user ask, in characters, sent to embedding_model for semantic keyword matching. Longer asks "
+            "are cut to their first embedding_max_input_chars characters. 0 sends the whole ask"
+        ),
     )
 
     classification_mode: Literal["every_request", "user_turn"] = Field(
