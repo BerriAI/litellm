@@ -118,6 +118,8 @@ for flag in ([], ["--set", "discovery.enabled=false"]):
     assert render("true", False, *flag, "--set-json", "discovery.resources.limits=" + disabled) == render("true", False)
 
 for invalid in (
+    'secretName="bad_secret"',
+    'secretName="bad..name"',
     'sources={"test":{"provider":"vertex_ai","region":"us-east1","project":"Finance_US.01"}}',
     'sources={"test":{"provider":"azure_foundry","account":"example","project":"a/b"}}',
     'sources={"test":{"provider":"aws_agentcore","region":null}}',
