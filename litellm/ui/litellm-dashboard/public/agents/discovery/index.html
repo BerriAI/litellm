@@ -5,6 +5,64 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>Agent discovery | LiteLLM</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#151d31;--muted:#5b687f;--blue:#2451cf;--border:#dfe4ec;--soft:#f5f7fb;--green:#06744c}
+body{margin:0;background:#fff;color:var(--ink);font:15px/1.5 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif}
+[hidden]{display:none!important}
+header,nav,.line,.action,.source,.pill,.identity,.brand,button,a{display:flex;align-items:center;gap:10px}
+a{color:var(--blue);text-decoration:none}
+header{height:69px;border-bottom:1px solid var(--border);padding:0 4%;gap:38px}
+nav{height:100%;gap:25px}
+nav a{padding:0 3px;height:100%;font-weight:500;color:var(--muted);border-bottom:3px solid transparent}
+nav a[aria-current]{color:var(--blue);border-color:var(--blue)}
+.brand{color:var(--ink);font-size:21px;font-weight:700;letter-spacing:-.7px}
+.brand img{width:28px;height:28px}
+main{max-width:1440px;margin:auto;padding:39px 5%}
+.line{justify-content:space-between;flex-wrap:wrap}
+h1,h2,h3,p{margin:0}h1{font-size:33px;line-height:1.3;letter-spacing:-1.1px}
+h2{font-size:20px;letter-spacing:-.45px}h3{font-size:16px}p,small,.sub,dt{color:var(--muted)}
+p{margin-top:5px}small,.sub,dt{font-size:13px}
+button,input{font:inherit;color:inherit;border:1px solid #cdd5e1;background:white;padding:9px 15px;border-radius:8px}
+button{font-weight:600;font-size:14px;cursor:pointer;box-shadow:0 1px 2px #0f172a0c;justify-content:center}
+button:hover{background:var(--soft)}button:disabled{opacity:.6;cursor:wait}
+button.primary{background:var(--blue);color:white;border-color:var(--blue)}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #7698fd;outline-offset:3px}
+section,.card,form{border:1px solid var(--border);border-radius:13px;background:#fff}
+form{width:min(440px,100%);margin:11vh auto;padding:30px}
+label{display:block;font-weight:600;margin-top:23px}form input,form button{margin-top:9px;width:100%}form button{margin-top:17px}
+.source{padding:18px 21px;margin-top:28px;gap:15px;background:#f8faff;border:1px solid #dfe6f5;border-radius:12px;flex-wrap:wrap}
+.icon{width:46px;height:46px;border:1px solid var(--border);border-radius:11px;background:white;display:grid;place-items:center;flex-shrink:0}
+.icon img{width:32px;height:32px;object-fit:contain}
+.right{margin-left:auto}.source h3{overflow-wrap:anywhere}
+.pill{display:inline-flex;vertical-align:middle;gap:7px;font-size:13px;border-radius:20px;padding:4px 11px;font-weight:600;white-space:nowrap;background:#edf2fe;color:var(--blue)}
+.pill:before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.good{background:#e4f7ee;color:var(--green)}.amber{background:#fff2cf;color:#914500}.bad{background:#feecea;color:#ad3420}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:20px 0 26px}
+.card{padding:18px 22px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.card strong{font-size:36px;letter-spacing:-1px;line-height:1.2}.card span{color:var(--muted);font-weight:500}
+#risk{color:#a24f06}
+section{overflow:hidden}.heading{padding:18px 22px;border-bottom:1px solid var(--border)}
+.empty{padding:54px 20px 66px;text-align:center}
+.empty svg{color:var(--blue);background:#eef3ff;border-radius:16px;box-sizing:content-box;padding:13px;margin-bottom:11px}
+.empty p{font-size:15px}
+.table{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left}
+td,th{padding:17px 22px;border-bottom:1px solid var(--border)}
+th{background:var(--soft);font-size:13px;color:var(--muted);font-weight:600;padding-block:11px}
+td:first-child{max-width:460px;overflow-wrap:anywhere;color:var(--ink);font-weight:600}
+td:last-child{text-align:right}.identity{word-break:break-word}
+.name{font-size:16px;letter-spacing:-.25px;text-align:left;white-space:normal;overflow-wrap:anywhere;color:var(--blue);padding:0;border:0;box-shadow:none;justify-content:flex-start}
+td .sub{display:block;font-size:13px;font-weight:400;margin-top:4px}
+tbody tr:last-child td{border:0}.paging{padding:11px 18px;border-top:1px solid var(--border)}
+#issue{padding:12px 16px;border-radius:8px;margin:18px 0 0;background:#fff3de;color:#713c00}
+dialog{margin:0 0 0 auto;height:100%;max-height:100%;width:min(520px,100%);border:none;padding:30px;color:var(--ink);box-shadow:-8px 0 40px #1522401c}
+dialog::backdrop{background:#111b3040}dialog h1{font-size:25px;overflow-wrap:anywhere;margin:28px 0 14px}
+dl{margin:28px 0 0;border-top:1px solid var(--border)}dt{margin-top:19px}dd{margin:4px 0 0;overflow-wrap:anywhere;font-weight:500}
+#explain{margin:16px 0 0;font-size:15px;line-height:1.65}#detail-status{font-size:14px}
+footer{margin-top:20px;font-size:14px;color:var(--muted)}
+#note{margin-top:18px;color:#a53b21}
+@media(max-width:760px){main{padding:25px 4%}header,nav{gap:12px;font-size:13px}header{padding:0 3%}.brand{font-size:0;gap:0}.stats{gap:6px}.card{flex-direction:column-reverse;align-items:flex-start;justify-content:end;padding:12px 9px}.card span{font-size:12px}.card strong{font-size:28px}.right{margin-left:0}.source{gap:10px}.action{flex-wrap:wrap}.source .sub{overflow-wrap:anywhere}h1{font-size:27px}.source>div{min-width:0}td,th{padding:13px}}
+</style>
 </head>
 <body>
 <header>
@@ -32,7 +90,7 @@
    </div>
    <div class="stats">
     <div class="card"><span>Discovered</span><strong id="total"></strong></div>
-    <div class="card"><span>Governance unknown</span><strong id="risk"></strong></div>
+    <div class="card"><span id="risk-label">Governance unknown</span><strong id="risk"></strong></div>
     <div class="card"><span>Local registry entries</span><strong id="routes"></strong></div>
    </div>
    <section>
@@ -42,7 +100,7 @@
      <h2 id="empty-title"></h2><p id="empty-text"></p>
     </div>
     <div id="list" class="table" hidden>
-     <table><thead><tr><th>Agent name</th><th>Region / project</th><th>Governance</th><th>Resource ID</th></tr></thead><tbody id="rows"></tbody></table>
+     <table><thead><tr><th>Agent name</th><th>Region / project</th><th>Governance</th><th aria-label="Details"></th></tr></thead><tbody id="rows"></tbody></table>
     </div>
     <div class="line paging" id="paging" hidden><button id="prev">Previous</button><button id="next">Next</button></div>
    </section>
@@ -50,6 +108,10 @@
   </div>
  </div>
 </main>
+<dialog id="detail" aria-labelledby="agent-name">
+ <div class="line"><h2>Agent details</h2><button id="close">Close</button></div>
+ <h1 id="agent-name"></h1><span id="detail-status" class="pill"></span><p id="explain"></p><dl id="facts"></dl>
+</dialog>
 <script>
 "use strict";
 const el = id => document.getElementById(id);
@@ -96,22 +158,25 @@ function node(tag, value, cls = "") {
   return child;
 }
 const time = stamp => new Date(stamp).toISOString().slice(0, 19).replace("T", " ") + " UTC";
-function render({inventory: scan, registered, database_backed}) {
+function render({inventory: scan, registered, database_backed, database_empty}) {
   const [platform, icon] = providers[scan.provider];
   const published = Boolean(scan.active_scan && scan.published_at);
   const scope = [scan.account, scan.project, scan.region].filter(Boolean).join(" · ") || scan.source;
-  const status = "Unknown";
+  const stale = published && (scan.stale !== false || scan.retired || !scan.enabled || scan.last_error);
+  const absent = published && !stale && registered === 0 && database_backed === true && database_empty === true;
+  const status = absent ? "Ungoverned in this database" : "Unknown";
   const badge = "pill amber";
-  const details = (database_backed ? "This proxy uses a database. " : "This proxy uses an in-memory registry. ") +
-    "The local count cannot establish whether this provider ID is governed. Check the authorized registry before granting access.";
+  const details = absent
+    ? "The gateway database had no registered agents at the last check. Other gateways and external controls are outside this view."
+    : "The local count cannot establish whether this provider ID is governed. Check the authorized registry before granting access.";
+  text("risk-label", absent ? status : "Governance unknown");
   text("platform", platform);
   el("brand").src = new URL("ui/assets/logos/" + icon, root);
   text("scope", scope + "   ·   " + scan.source);
   text("updated", published ? "Last complete scan  " + time(scan.published_at) : "No completed scan");
   const label = scan.retired ? "Retired" : !scan.enabled ? "Paused" : scan.scanning && scan.failures ? "Retrying" : scan.scanning ? "Scanning" : scan.last_error ? "Scan failed" : published ? "Scan complete" : "Waiting for scan";
-  const stale = published && (scan.stale !== false || scan.retired || !scan.enabled || scan.last_error);
-  text("health", stale ? label + " · Stale inventory" : label);
-  el("health").className = "pill " + (label === "Scan complete" ? "good" : label === "Scan failed" ? "bad" : "");
+  text("health", stale ? (label === "Scan complete" ? "Stale inventory" : label + " · Stale inventory") : label);
+  el("health").className = "pill " + (stale ? "amber" : label === "Scan complete" ? "good" : label === "Scan failed" ? "bad" : "");
   text("total", published ? scan.total : "—");
   text("risk", published ? scan.total : "—");
   text("routes", registered);
@@ -127,15 +192,27 @@ function render({inventory: scan, registered, database_backed}) {
   el("next").disabled = offset + 25 >= scan.total;
   el("rows").replaceChildren();
   for (const agent of scan.agents) {
+    function show() {
+      text("agent-name", agent.name);
+      text("detail-status", status);
+      el("detail-status").className = badge;
+      text("explain", details);
+      const facts = [["Provider", platform], ["Location", scope], ["Resource ID", agent.id], ["Version", agent.version || "—"], ["Source", scan.source], ["Last complete scan", new Date(scan.published_at).toUTCString()]];
+      el("facts").replaceChildren(...facts.flatMap(([label, value]) => [node("dt",label),node("dd",value)]));
+      el("detail").showModal();
+    }
     const row = el("rows").insertRow();
-    row.insertCell().textContent = agent.name;
+    const name = node("button", agent.name, "name");
+    const open = node("button","View details");
+    name.onclick = open.onclick = show;
+    row.insertCell().append(name, node("span",platform,"sub"));
     row.insertCell().textContent = scope;
-    row.insertCell().textContent = status;
-    row.insertCell().textContent = agent.id;
+    row.insertCell().append(node("span",status,badge));
+    row.insertCell().append(open);
   }
 }
 async function load() {
-  if (pending || !key) return;
+  if (pending || !key || el("detail").open) return;
   pending = el("refresh").disabled = true;
   try {
     const url = new URL(await endpoint);
@@ -178,6 +255,7 @@ el("login").onsubmit = event => {
   el("key").value = "";
   load();
 };
+el("close").onclick = () => el("detail").close();
 el("lock").onclick = () => location.reload();
 el("prev").onclick = () => { if (!pending) { offset -= 25; load(); }};
 el("next").onclick = () => { if (!pending) { offset += 25; load(); }};
