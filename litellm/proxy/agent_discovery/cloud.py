@@ -1,5 +1,8 @@
+import math
+import time
 from collections.abc import Mapping
 from contextlib import closing
+from email.utils import parsedate_to_datetime
 from importlib import import_module
 from typing import Final, Protocol
 
@@ -13,7 +16,20 @@ LIMIT: Final = 2 * 1024 * 1024
 
 class Throttled(OSError):
     def __init__(self, delay: str) -> None:
-        self.retry_after = min(3600, int(delay)) if delay.isascii() and delay.isdigit() and len(delay) < 9 else 60
+        self.retry_after = _retry_seconds(delay.strip())
+
+
+def _retry_seconds(delay: str) -> int:
+    if delay.isascii() and delay.isdigit():
+        return min(int(delay), 2**31 - 1) if len(delay) <= 10 else 2**31 - 1
+    try:
+        return max(0, math.ceil(parsedate_to_datetime(delay).timestamp() - time.time()))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 60
+
+
+class _TooLarge(ValueError):
+    pass
 
 
 def _get(url: str, params: Mapping[str, str], token: str) -> object:
@@ -37,23 +53,24 @@ def _get(url: str, params: Mapping[str, str], token: str) -> object:
             payload: Final = bytearray()
             for chunk in response.iter_bytes(65536):
                 if len(payload) + len(chunk) > LIMIT:
-                    raise ValueError("discovery response too large")
+                    raise _TooLarge("discovery response too large")
                 payload.extend(chunk)
             return TypeAdapter(object).validate_json(payload)
-    except httpx.HTTPError as error:
-        raise OSError from error
+    except httpx.HTTPError:
+        raise OSError from None
 
 
 def _foundry(source: Source, cursor: str | None) -> object:
     from azure.identity import DefaultAzureCredential
 
     url: Final = f"https://{source.account}.services.ai.azure.com/api/projects/{source.project}/agents"
-    params: Final = {"api-version": "v1", "limit": "100"}
-    if cursor:
-        params["after"] = cursor
+    params: Final = {"api-version": "v1", **({"after": cursor} if cursor else {})}
     with DefaultAzureCredential(exclude_interactive_browser_credential=True) as identity:
         token: Final = identity.get_token("https://ai.azure.com/.default")
-        return _get(url, params, token.token)
+        try:
+            return _get(url, {**params, "limit": "100"}, token.token)
+        except _TooLarge:
+            return _get(url, {**params, "limit": "1"}, token.token)
 
 
 def _vertex(source: Source, cursor: str | None) -> object:
@@ -66,9 +83,7 @@ def _vertex(source: Source, cursor: str | None) -> object:
         f"https://{source.region}-aiplatform.googleapis.com/v1/projects/{source.project}"
         f"/locations/{source.region}/reasoningEngines"
     )
-    params: Final = {"pageSize": "100"}
-    if cursor:
-        params["pageToken"] = cursor
+    params: Final = {"pageSize": "100", **({"pageToken": cursor} if cursor else {})}
     return _get(url, params, credentials.token)
 
 
@@ -99,12 +114,15 @@ def _agentcore(source: Source, cursor: str | None) -> object:
         ) as client:
             return _runtimes(client, cursor)
     except ClientError as error:
-        status: Final = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        metadata: Final = error.response.get("ResponseMetadata", {})
+        status: Final = metadata.get("HTTPStatusCode")
         if status in (401, 403) or error.response.get("Error", {}).get("Code") == "AccessDeniedException":
-            raise PermissionError from error
+            raise PermissionError from None
         if status == 429 or error.response.get("Error", {}).get("Code") == "ThrottlingException":
-            raise Throttled("") from error
-        raise OSError from error
+            raise Throttled(metadata.get("HTTPHeaders", {}).get("retry-after", "")) from None
+        if status and 400 <= status < 500 and status != 408:
+            raise ValueError("invalid AgentCore request") from None
+        raise OSError from None
 
 
 class _AgentCore(Protocol):
@@ -163,6 +181,6 @@ def read_page(source: Source, cursor: str | None) -> Page:
         return parse(source, cursor, reader(source, cursor))
     except (OSError, ValueError):
         raise
-    except Exception as error:
-        # Identity SDK errors can contain credentials and must never appear in run history.
-        raise OSError from error
+    except Exception:
+        pass
+    raise OSError("provider unavailable")

@@ -11,12 +11,12 @@ from litellm.proxy.agent_discovery.contracts import Source
 
 
 @pytest.mark.parametrize("first_protocol", ["A2A", "HTTP", "AGUI", None, "changed", "absent", "empty", "null"])
-def test_agentcore_signs_lists_and_filters_mcp(monkeypatch, first_protocol):
+def test_agentcore_signs_lists_and_filters_mcp(monkeypatch: pytest.MonkeyPatch, first_protocol: str | None) -> None:
     calls = []
     ids = ["support-abcdefghij", "tools-0123456789"]
 
     class Cloud(BaseHTTPRequestHandler):
-        def send(self, body):
+        def send(self, body: object) -> None:
             calls.append(
                 (self.command, self.path, self.headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256"))
             )
@@ -25,7 +25,7 @@ def test_agentcore_signs_lists_and_filters_mcp(monkeypatch, first_protocol):
             self.end_headers()
             self.wfile.write(json.dumps(body).encode())
 
-        def do_POST(self):
+        def do_POST(self) -> None:
             body = parse_qs(urlsplit(self.path).query)
             assert body == {"maxResults": ["4"], "nextToken": ["next"]}
             if first_protocol in ("absent", "empty"):
@@ -40,7 +40,7 @@ def test_agentcore_signs_lists_and_filters_mcp(monkeypatch, first_protocol):
                 }
             )
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             key = ids[0] if ids[0] in self.path else ids[1]
             protocol = first_protocol if key == ids[0] else "MCP"
             if protocol is None:
@@ -99,14 +99,14 @@ def test_agentcore_signs_lists_and_filters_mcp(monkeypatch, first_protocol):
         {"agentRuntimeId": "demo-abcdefghij", "agentRuntimeVersion": "123456"},
     ],
 )
-def test_invalid_listing_never_starts_detail_reads(row):
+def test_invalid_listing_never_starts_detail_reads(row: object) -> None:
     from litellm.proxy.agent_discovery.cloud import _runtimes
 
     class Client:
-        def list_agent_runtimes(self, **kwargs):
+        def list_agent_runtimes(self, **kwargs: object) -> object:
             return {"agentRuntimes": [{"agentRuntimeId": "demo-abcdefghij", "agentRuntimeVersion": "1"}, row]}
 
-        def get_agent_runtime(self, **kwargs):
+        def get_agent_runtime(self, **kwargs: object) -> object:
             pytest.fail("detail read before validating the full listing")
 
     with pytest.raises(ValueError, match=r"invalid runtime"):
