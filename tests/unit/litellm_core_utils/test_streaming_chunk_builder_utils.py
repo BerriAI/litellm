@@ -1788,6 +1788,178 @@ def test_get_combined_tool_content_joins_many_custom_tool_input_fragments_in_ord
     assert combined[1].custom.input == "".join(object_fragments)
 
 
+def _make_tool_call_delta(
+    shape: str,
+    *,
+    index: int,
+    call_id: str | None = None,
+    call_type: str | None = None,
+    name: str | None = None,
+    arguments: str = "",
+) -> dict[str, object] | ChatCompletionDeltaToolCall:
+    if shape == "dict_function":
+        tool_call: dict[str, object] = {"index": index, "function": {"name": name, "arguments": arguments}}
+        if call_id is not None:
+            tool_call["id"] = call_id
+        if call_type is not None:
+            tool_call["type"] = call_type
+        return tool_call
+    function = Function(name=name, arguments=arguments)
+    if shape == "dict_with_function_object":
+        tool_call = {"index": index, "function": function}
+        if call_id is not None:
+            tool_call["id"] = call_id
+        if call_type is not None:
+            tool_call["type"] = call_type
+        return tool_call
+    return ChatCompletionDeltaToolCall(index=index, id=call_id, type=call_type, function=function)
+
+
+@pytest.mark.parametrize("shape", ["dict_function", "dict_with_function_object", "object_tool_call"])
+def test_get_combined_tool_content_concatenates_split_function_names_across_shapes(shape: str) -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(
+            _make_tool_call_delta(
+                shape, index=0, call_id="call_weather", call_type="function", name="get_", arguments='{"city":'
+            )
+        ),
+        _tool_call_delta_chunk(
+            _make_tool_call_delta(shape, index=1, call_id="call_profile", call_type="function", name="", arguments="")
+        ),
+        _tool_call_delta_chunk(_make_tool_call_delta(shape, index=0, name="", arguments="")),
+        _tool_call_delta_chunk(_make_tool_call_delta(shape, index=1, name=None, arguments='{"user":')),
+        _tool_call_delta_chunk(_make_tool_call_delta(shape, index=0, name=None, arguments=' "SF"')),
+        _tool_call_delta_chunk(_make_tool_call_delta(shape, index=1, name="fetch", arguments="")),
+        _tool_call_delta_chunk(_make_tool_call_delta(shape, index=0, name="weather", arguments="}")),
+        _tool_call_delta_chunk(_make_tool_call_delta(shape, index=1, name="_user", arguments=' "ada"')),
+        _tool_call_delta_chunk(_make_tool_call_delta(shape, index=1, name="_profile", arguments="}")),
+        _tool_call_delta_chunk(
+            _make_tool_call_delta(shape, index=2, call_id="call_empty", call_type="function", name="", arguments="{}")
+        ),
+        _tool_call_delta_chunk(_make_tool_call_delta(shape, index=2, name=None, arguments="")),
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(call.id, call.function.name, call.function.arguments) for call in combined] == [
+        ("call_weather", "get_weather", '{"city": "SF"}'),
+        ("call_profile", "fetch_user_profile", '{"user": "ada"}'),
+    ]
+
+
+@pytest.mark.parametrize("as_dict", [False, True], ids=["model_response_objects", "dict_chunks"])
+def test_stream_chunk_builder_concatenates_split_function_name_deltas(as_dict: bool) -> None:
+    from litellm.types.utils import ModelResponse
+
+    raw_chunks: Final = [
+        ModelResponse(
+            id="cmpl-split-name",
+            model="gpt-4o",
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        role="assistant",
+                        tool_calls=[
+                            ChatCompletionDeltaToolCall(
+                                index=0,
+                                id="call_s",
+                                type="function",
+                                function=Function(name="get_", arguments='{"city":'),
+                            )
+                        ],
+                    ),
+                )
+            ],
+        ),
+        ModelResponse(
+            id="cmpl-split-name",
+            model="gpt-4o",
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        tool_calls=[
+                            ChatCompletionDeltaToolCall(
+                                index=0,
+                                function=Function(name="weather", arguments=' "SF"}'),
+                            )
+                        ]
+                    ),
+                )
+            ],
+        ),
+        ModelResponse(
+            id="cmpl-split-name",
+            model="gpt-4o",
+            choices=[StreamingChoices(index=0, finish_reason="tool_calls", delta=Delta())],
+        ),
+    ]
+    chunks: Final = [chunk.model_dump() for chunk in raw_chunks] if as_dict else raw_chunks
+
+    response: Final = stream_chunk_builder(chunks)
+
+    assert response is not None
+    assert response.choices[0].finish_reason == "tool_calls"
+    assert [
+        (call.id, call.function.name, call.function.arguments) for call in response.choices[0].message.tool_calls
+    ] == [("call_s", "get_weather", '{"city": "SF"}')]
+
+
+def test_stream_chunk_builder_keeps_split_function_names_isolated_across_choices() -> None:
+    def choice_chunk(
+        choice_index: int,
+        tool_call: ChatCompletionDeltaToolCall,
+        finish_reason: str | None = None,
+    ) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-split-choices",
+            object="chat.completion.chunk",
+            created=1234567890,
+            model="gpt-4.1-mini",
+            choices=[
+                StreamingChoices(index=choice_index, delta=Delta(tool_calls=[tool_call]), finish_reason=finish_reason)
+            ],
+        )
+
+    response: Final = stream_chunk_builder(
+        chunks=[
+            choice_chunk(
+                0,
+                ChatCompletionDeltaToolCall(
+                    id="call_a", index=0, type="function", function=Function(name="get_", arguments='{"city":')
+                ),
+            ),
+            choice_chunk(
+                1,
+                ChatCompletionDeltaToolCall(
+                    id="call_b", index=0, type="function", function=Function(name="lookup_", arguments='{"tz":')
+                ),
+            ),
+            choice_chunk(
+                0,
+                ChatCompletionDeltaToolCall(index=0, function=Function(name="weather", arguments=' "SF"}')),
+                finish_reason="tool_calls",
+            ),
+            choice_chunk(
+                1,
+                ChatCompletionDeltaToolCall(index=0, function=Function(name="time", arguments=' "UTC"}')),
+                finish_reason="tool_calls",
+            ),
+        ]
+    )
+
+    assert response is not None
+    assert [
+        (choice.index, [(call.id, call.function.name, call.function.arguments) for call in choice.message.tool_calls])
+        for choice in response.choices
+    ] == [
+        (0, [("call_a", "get_weather", '{"city": "SF"}')]),
+        (1, [("call_b", "lookup_time", '{"tz": "UTC"}')]),
+    ]
+
+
 def _reasoning_stream_chunk() -> ModelResponseStream:
     return ModelResponseStream(
         id="chatcmpl-reasoning",

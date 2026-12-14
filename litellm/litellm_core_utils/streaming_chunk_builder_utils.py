@@ -323,6 +323,9 @@ class _ToolCallAccumulator:
     custom_name: str | None = None
     provider_specific_fields: Mapping[str, object] | None = None
 
+    def with_name_fragment(self, fragment: str) -> "_ToolCallAccumulator":
+        return replace(self, name=(self.name or "") + fragment)
+
 
 class _ToolCallChunk(TypedDict):
     choices: ReadOnly[Sequence[_ToolCallChoice]]
@@ -794,12 +797,12 @@ class ChunkProcessor:
 
                         function = tool_call.get("function", {})
                         if isinstance(function, dict):
-                            if fragment_name := function.get("name"):
-                                tool_call_map[index] = replace(tool_call_map[index], name=fragment_name)
+                            if isinstance(fragment_name := function.get("name"), str) and fragment_name:
+                                tool_call_map[index] = tool_call_map[index].with_name_fragment(fragment_name)
                         else:
                             # function is an object
-                            if function_name := getattr(function, "name", None):
-                                tool_call_map[index] = replace(tool_call_map[index], name=function_name)
+                            if isinstance(function_name := getattr(function, "name", None), str) and function_name:
+                                tool_call_map[index] = tool_call_map[index].with_name_fragment(function_name)
 
                         custom = tool_call.get("custom")
                         if isinstance(custom, dict):
@@ -811,8 +814,14 @@ class ChunkProcessor:
                             tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
-                        if object_function_name := getattr(getattr(tool_call, "function", None), "name", None):
-                            tool_call_map[index] = replace(tool_call_map[index], name=object_function_name)
+                        if (
+                            isinstance(
+                                object_function_name := getattr(getattr(tool_call, "function", None), "name", None),
+                                str,
+                            )
+                            and object_function_name
+                        ):
+                            tool_call_map[index] = tool_call_map[index].with_name_fragment(object_function_name)
 
                         object_custom: ChatCompletionDeltaCustomToolCallPayload | None = getattr(
                             tool_call, "custom", None
