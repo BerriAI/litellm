@@ -893,16 +893,20 @@ def _flatten_leaf_groups(
     return tuple(leaf for group in materialized if group is not None for leaf in group)
 
 
-def exceeds_json_nesting_depth(value: object, depth: int = 0) -> bool:
-    """Return True when ``value`` is nested past ``MAX_STRUCTURED_CONTENT_SCAN_DEPTH``."""
-    if depth > MAX_STRUCTURED_CONTENT_SCAN_DEPTH:
-        return True
-    mapping: Final = as_str_mapping(value)
-    if mapping is not None:
-        return any(exceeds_json_nesting_depth(item, depth + 1) for item in mapping.values())
-    listed: Final = as_object_list(value)
-    if listed is not None:
-        return any(exceeds_json_nesting_depth(item, depth + 1) for item in listed)
+def exceeds_json_nesting_depth(value: object) -> bool:
+    stack: Final = [iter((value,))]
+    while stack:
+        try:
+            current = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        if len(stack) - 1 > MAX_STRUCTURED_CONTENT_SCAN_DEPTH:
+            return True
+        if (mapping := as_str_mapping(current)) is not None:
+            stack.append(iter(mapping.values()))
+        elif (items := as_object_list(current)) is not None:
+            stack.append(iter(items))
     return False
 
 
