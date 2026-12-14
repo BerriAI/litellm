@@ -1459,3 +1459,42 @@ def test_split_by_model_ids_passes_anything_without_a_listed_model_id_to_the_rou
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["chat", "embedding"])
+async def test_vllm_engine_probe_updates_deployment_health_without_inference(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployments: Final = (
+        {
+            "model_name": "local",
+            "litellm_params": {
+                "model": "openai/local",
+                "api_base": "https://worker.example/prefix/v1/?discard=this",
+                "api_key": "<API_KEY>",
+            },
+            "model_info": {"id": "worker-a", "mode": mode, "health_check_mode": "vllm_health"},
+        },
+    )
+    with respx.mock as upstream:
+        probe: Final = upstream.get("https://worker.example/prefix/health").mock(
+            side_effect=(
+                httpx.Response(200),
+                httpx.Response(503),
+                httpx.Response(302, headers={"Location": "https://other.example/health"}),
+                httpx.ConnectError("Worker offline"),
+                httpx.Response(200),
+            )
+        )
+        for expected_healthy in (True, False, False, False, True):
+            healthy, unhealthy, errors = await perform_health_check(deployments)
+            result: Final = healthy if expected_healthy else unhealthy
+            assert [entry["model_id"] for entry in result] == ["worker-a"], (healthy, unhealthy, errors)
+            assert not (unhealthy if expected_healthy else healthy)
+
+        assert len(upstream.calls) == 5
+        for call in probe.calls:
+            assert call.request.content == b""
+            assert "authorization" not in call.request.headers

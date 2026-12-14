@@ -13,6 +13,7 @@ from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
 
+import httpx
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
@@ -32,6 +33,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.health_check_helpers import native_health_check_mode
 from litellm.litellm_core_utils.routing_common_utils import deployment_model_id_pin, is_model_capability_field
+from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     StrategyRouterDependency,
     classify_strategy_router_model,
@@ -686,12 +688,42 @@ def _finalize_strategy_router_endpoints(
     )
 
 
-async def _run_model_health_check(model: dict):
-    litellm_params = model["litellm_params"]
-    model_info: Final = model.get("model_info", {})
+async def _check_vllm_engine(api_base: object) -> Mapping[str, str]:
+    if not isinstance(api_base, str):
+        return {"error": "vLLM health checks require litellm_params.api_base"}
 
+    try:
+        base: Final = httpx.URL(api_base)
+    except httpx.InvalidURL:
+        return {"error": "Invalid vLLM api_base"}
+    if base.scheme not in ("http", "https") or not base.host or base.userinfo:
+        return {"error": "vLLM health checks require an HTTP(S) api_base without user credentials"}
+
+    path: Final = base.raw_path.split(b"?", 1)[0].rstrip(b"/").removesuffix(b"/v1")
+    url: Final = base.copy_with(raw_path=path + b"/health", fragment=None)
+    client: Final = get_async_httpx_client("vllm_health")
+    try:
+        response: Final = await client.get(str(url), follow_redirects=False)
+    except httpx.RequestError:
+        return {"error": "vLLM health endpoint request failed"}
+    if response.status_code != 200:
+        return {"error": f"vLLM health endpoint returned HTTP {response.status_code}"}
+    return {}
+
+
+async def _run_model_health_check(model: Mapping[str, object]):
+    litellm_params = model["litellm_params"]
+    if not isinstance(litellm_params, dict):
+        raise TypeError("Health check deployment requires a litellm_params dictionary")
     if _is_strategy_router_deployment(litellm_params):
         return {}
+
+    model_info: Final = _PROBE_PARAMS_ADAPTER.validate_python(model.get("model_info", {}))
+    configured_timeout: Final = model_info.get("health_check_timeout") or HEALTH_CHECK_TIMEOUT_SECONDS
+    timeout: Final = _HEALTH_TIMEOUT_ADAPTER.validate_python(configured_timeout, strict=True)
+    if model_info.get("health_check_mode") == "vllm_health":
+        params: Final = _as_mapping(model["litellm_params"])
+        return await run_with_timeout(_check_vllm_engine(params.get("api_base")), timeout)
 
     mode: Final = resolve_health_check_mode(
         model_info,
@@ -700,7 +732,6 @@ async def _run_model_health_check(model: dict):
     litellm_params = update_litellm_params_for_health_check(  # rebind-ok: pre-existing rebinding on a rename-only line
         model_info, litellm_params
     )
-    timeout: Final = model_info.get("health_check_timeout") or HEALTH_CHECK_TIMEOUT_SECONDS
     probe_params: Final = (
         {**litellm_params, "model_info": {"mode": model_info["mode"]}} if "mode" in model_info else litellm_params
     )
@@ -931,6 +962,7 @@ def _resolve_health_check_max_tokens(model_info: dict, litellm_params: dict[str,
     return None
 
 
+_HEALTH_TIMEOUT_ADAPTER: Final = TypeAdapter(float)
 _PROBE_PARAMS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 

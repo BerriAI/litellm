@@ -310,6 +310,7 @@ def _reject_bool_keepalive_timeout(value: object) -> object:
 
 
 class ModelInfo(MirroredPricingParams):
+    health_check_mode: Literal["inference", "vllm_health"] | None = None
     enforce_supported_endpoints: bool | None = None
     id: str | None  # Allow id to be optional on input, but it will always be present as a str in the model instance
     db_model: bool = False  # used for proxy - to separate models which are stored in the db vs. config.
