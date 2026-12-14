@@ -4640,9 +4640,9 @@ class ProxyBaseLLMRequestProcessing:
                 llm_responses: Final = asyncio.gather(*tasks)
                 try:
                     try:
-                        # The router reads a chat stream's first chunk before create_response watches for a
-                        # disconnect (#51393).
-                        if (streams and route_type == "acompletion") or general_settings.get(
+                        # The router reads a chat or image stream's first chunk before create_response watches
+                        # for a disconnect (#51393).
+                        if (streams and route_type in ("acompletion", "aimage_edit")) or general_settings.get(
                             "cancel_on_disconnect", False
                         ):
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)

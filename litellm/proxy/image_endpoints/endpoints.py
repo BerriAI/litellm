@@ -30,6 +30,7 @@ from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
+    await_llm_call_cancelling_on_disconnect,
     create_response,
     hierarchical_router_settings_updates,
     log_llm_api_exception,
@@ -283,7 +284,11 @@ async def image_generation(
             user_model=user_model,
             user_api_key_dict=user_api_key_dict,
         )
-        generated: Final = await llm_call
+        generated: Final = (
+            await await_llm_call_cancelling_on_disconnect(request, asyncio.ensure_future(llm_call))
+            if streams
+            else await llm_call
+        )
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))

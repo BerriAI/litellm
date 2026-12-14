@@ -14,7 +14,7 @@ import pytest
 import pytest_asyncio
 import respx
 from openai import AsyncOpenAI, AsyncStream
-from openai.types import ImageGenCompletedEvent
+from openai.types import ImageGenCompletedEvent, ImageGenPartialImageEvent
 from openai.types.audio import TranscriptionStreamEvent
 from pydantic import BaseModel
 
@@ -453,7 +453,19 @@ def test_sync_chat_closes_failed_source_before_releasing_its_pod(stream_attempt:
     assert events == ["upstream closed", "sync Redis"]
 
 
-def _matrix_image_events(body: _LifecycleBody) -> Iterator[ImageGenCompletedEvent]:
+def _matrix_image_events(body: _LifecycleBody) -> Iterator[ImageGenPartialImageEvent | ImageGenCompletedEvent]:
+    yield ImageGenPartialImageEvent.model_validate(
+        {
+            "type": "image_generation.partial_image",
+            "created_at": 1,
+            "b64_json": "AA==",
+            "background": "opaque",
+            "output_format": "png",
+            "quality": "low",
+            "size": "1024x1024",
+            "partial_image_index": 0,
+        }
+    )
     body.after_first_frame()
     yield ImageGenCompletedEvent.model_validate(
         {
@@ -474,7 +486,9 @@ def _matrix_image_events(body: _LifecycleBody) -> Iterator[ImageGenCompletedEven
     )
 
 
-async def _matrix_async_image_events(body: _LifecycleBody) -> AsyncIterator[ImageGenCompletedEvent]:
+async def _matrix_async_image_events(
+    body: _LifecycleBody,
+) -> AsyncIterator[ImageGenPartialImageEvent | ImageGenCompletedEvent]:
     for event in _matrix_image_events(body):
         yield event
 
@@ -1244,5 +1258,3 @@ def test_leased_async_stream_second_sync_close_without_running_loop_is_idempoten
     stream.close()
     stream.close()
     assert events == ["source_aclose", "lease_released"]
-
-
