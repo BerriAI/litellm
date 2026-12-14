@@ -1,0 +1,70 @@
+model LiteLLM_ChangeRequest {
+  request_id         String   @id @client.Uuid
+  team_id            String
+  submitter_kind     String
+  submitter_id       String
+  idempotency_key    String
+  submit_fingerprint Bytes
+  resource_type      String
+  resource_id        String?
+  operation          String
+  status             String   @default("pending")
+  current_revision   Int
+  decided_by         String?
+  decided_at         DateTime? @client.Timestamptz(3)
+  decision_note      String?
+  audit_id           String?   @unique
+  created_at         DateTime  @default(now()) @client.Timestamptz(3)
+
+  team               LiteLLM_TeamTable             @relation(fields: [team_id], references: [team_id], onDelete: Restrict, onUpdate: Cascade)
+  audit              LiteLLM_AuditLog?             @relation(fields: [audit_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  revisions          LiteLLM_ChangeRequestRevision[] @relation("RequestRevisions")
+  current            LiteLLM_ChangeRequestRevision @relation("CurrentRevision", fields: [request_id, current_revision], references: [request_id, revision], onDelete: NoAction, onUpdate: NoAction, map: "change_request_current_revision")
+
+  @@unique([team_id, submitter_kind, submitter_id, idempotency_key], map: "change_request_submit_key")
+  @@index([team_id, status, created_at, request_id], map: "change_request_queue_idx")
+}
+
+model LiteLLM_ChangeRequestRevision {
+  request_id      String   @client.Uuid
+  revision        Int
+  base_version    BigInt?
+  proposal        Json
+  review_snapshot Json
+  created_at      DateTime @default(now()) @client.Timestamptz(3)
+
+  request     LiteLLM_ChangeRequest @relation("RequestRevisions", fields: [request_id], references: [request_id], onDelete: Restrict, onUpdate: Cascade)
+  current_for LiteLLM_ChangeRequest[] @relation("CurrentRevision")
+  events      LiteLLM_ChangeRequestOutbox[]
+
+  @@id([request_id, revision])
+}
+
+model LiteLLM_ChangeRequestOutbox {
+  event_id          String    @id @client.Uuid
+  request_id        String    @client.Uuid
+  revision          Int
+  event_type        String
+  payload           Json
+  created_at        DateTime  @default(now()) @client.Timestamptz(3)
+  available_at      DateTime  @default(now()) @client.Timestamptz(3)
+  delivery_attempts Int      @default(0)
+  delivered_at      DateTime? @client.Timestamptz(3)
+
+  reviewed_revision LiteLLM_ChangeRequestRevision @relation(fields: [request_id, revision], references: [request_id, revision], onDelete: Restrict, onUpdate: Cascade, map: "change_request_outbox_revision")
+
+  @@unique([request_id, revision, event_type], map: "change_request_outbox_event")
+  @@index([delivered_at, available_at, event_id], map: "change_request_outbox_ready_idx")
+}
+
+model LiteLLM_GovernedAgent {
+  agent_id       String    @id
+  owner_team_id  String
+  config_version BigInt
+  retired_at     DateTime? @client.Timestamptz(3)
+
+  agent      LiteLLM_AgentsTable @relation(fields: [agent_id], references: [agent_id], onDelete: Restrict, onUpdate: Cascade)
+  owner_team LiteLLM_TeamTable   @relation(fields: [owner_team_id], references: [team_id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([owner_team_id, agent_id], map: "governed_agent_team_idx")
+}

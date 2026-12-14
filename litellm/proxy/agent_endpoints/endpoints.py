@@ -790,6 +790,11 @@ async def get_agent_by_id(
     ```
     """
     await check_feature_access_for_user(user_api_key_dict, "agents")
+    from litellm.proxy.agent_endpoints.governed_access import governed_agent_for_management
+
+    governed: Final = await governed_agent_for_management(agent_id, user_api_key_dict)
+    if governed is not None:
+        return _redact_sensitive_agent_fields((governed,), is_admin=False, request_base_url=str(request.base_url))[0]
 
     if not user_api_key_has_admin_view(user_api_key_dict):
         from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
@@ -831,6 +836,12 @@ async def get_agent_by_id(
 
         if agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found")
+
+        now_governed: Final = await governed_agent_for_management(agent.agent_id, user_api_key_dict)
+        if now_governed is not None:
+            return _redact_sensitive_agent_fields(
+                (now_governed,), is_admin=False, request_base_url=str(request.base_url)
+            )[0]
 
         await _attach_keys_to_agents([agent], prisma_client)
 

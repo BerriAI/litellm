@@ -776,11 +776,14 @@ async def get_agent_card(
     )
 
     try:
-        agent: Final = await _get_agent(agent_id)
+        from litellm.proxy.agent_endpoints.governed_access import AgentLookup, GovernedAgent, resolve_agent_for_use
+
+        resolved: Final = await resolve_agent_for_use(AgentLookup.ID_OR_NAME, agent_id, user_api_key_dict, _get_agent)
+        agent: Final = resolved.agent if isinstance(resolved, GovernedAgent) else resolved
         if agent is None:
             raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found")
 
-        is_allowed: Final = await AgentRequestHandler.is_agent_allowed(
+        is_allowed: Final = isinstance(resolved, GovernedAgent) or await AgentRequestHandler.is_agent_allowed(
             agent_id=agent.agent_id,
             user_api_key_auth=user_api_key_dict,
         )
@@ -900,7 +903,10 @@ async def invoke_agent_a2a(
                 params.pop(key)
 
         # Find the agent
-        agent: Final = await _get_agent(agent_id)
+        from litellm.proxy.agent_endpoints.governed_access import AgentLookup, GovernedAgent, resolve_agent_for_use
+
+        resolved: Final = await resolve_agent_for_use(AgentLookup.ID_OR_NAME, agent_id, user_api_key_dict, _get_agent)
+        agent: Final = resolved.agent if isinstance(resolved, GovernedAgent) else resolved
         if agent is None:
             await _log_agent_rejection(
                 proxy_logging_obj=proxy_logging_obj,
@@ -915,7 +921,7 @@ async def invoke_agent_a2a(
 
         served_version: Final = _served_version(agent, request, original_method)
 
-        is_allowed: Final = await AgentRequestHandler.is_agent_allowed(
+        is_allowed: Final = isinstance(resolved, GovernedAgent) or await AgentRequestHandler.is_agent_allowed(
             agent_id=agent.agent_id,
             user_api_key_auth=user_api_key_dict,
         )

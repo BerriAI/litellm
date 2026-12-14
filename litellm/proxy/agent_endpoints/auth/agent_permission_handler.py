@@ -850,10 +850,11 @@ async def accessible_agents(
 ) -> tuple[AgentResponse, ...]:
     """Every registry agent for proxy admins, else only the agents the caller was granted."""
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+    from litellm.proxy.agent_endpoints.governed_access import agents_for_discovery
 
     agents: Final = global_agent_registry.get_agent_list() if all_agents is None else all_agents
     if user_api_key_auth.user_role in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN.value):
-        return agents
+        return await agents_for_discovery(agents, user_api_key_auth)
     allowed_agent_ids: Final = await _granted_agent_ids(
         user_api_key_auth,
         AgentRequestHandler.resolve_agent_access if resolve_access is None else resolve_access,
@@ -871,11 +872,12 @@ async def accessible_agents(
         for agent, permitted in zip((agent for agent in agents if agent.identity_managed), allowed)
         if permitted
     )
-    return tuple(
+    visible: Final = tuple(
         agent
         for agent in agents
         if (agent.agent_id in managed_ids if agent.identity_managed else agent.agent_id in allowed_agent_ids)
     )
+    return await agents_for_discovery(visible, user_api_key_auth)
 
 
 async def _strict_agent_access(auth: UserAPIKeyAuth) -> AgentAccess:
