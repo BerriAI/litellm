@@ -68,7 +68,10 @@ def test_declarative_source_and_read_only_inventory(client: TestClient) -> None:
     assert client.get(ROOT + "/resources").json()["data"] == []
     assert client.post(ROOT + "/resources", json={}).status_code == 405
     assert client.get("/v1/agents").status_code == 404
-    assert client.put(path, json={**BODY, "enabled": False}).status_code == 200
+    rev = client.get(path).json()["revision"]
+    assert client.put(path, params={"expected_revision": rev}, json={**BODY, "enabled": False}).status_code == 200
+    assert client.put(path, json=BODY).status_code == 409
+    assert not client.get(path).json()["definition"]["enabled"]
     assert client.post(path + "/sync").status_code == 409
     assert client.delete(path).status_code == 422
     revision = client.get(path).json()["revision"]
@@ -83,9 +86,14 @@ def test_write_response_belongs_to_its_writer(client: TestClient) -> None:
 
     def put(interval: int) -> int:
         barrier.wait()
-        response = client.put(path, json={**BODY, "interval_seconds": interval})
-        assert response.status_code == 200
-        return response.json()["definition"]["interval_seconds"]
+        for _ in range(4):
+            current = client.get(path)
+            params = {"expected_revision": current.json()["revision"]} if current.is_success else {}
+            response = client.put(path, json={**BODY, "interval_seconds": interval}, params=params)
+            if response.status_code == 200:
+                return response.json()["definition"]["interval_seconds"]
+            assert response.status_code == 409
+        pytest.fail("Each other writer can invalidate at most one observation")
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert list(pool.map(put, range(120, 124))) == [120, 121, 122, 123]

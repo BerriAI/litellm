@@ -22,7 +22,7 @@
         "additionalProperties": false,
         "properties": {
           "enabled": { "type": "boolean" },
-          "secretName": { "type": "string", "minLength": 1 },
+          "secretName": { "type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" },
           "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
           "automountServiceAccountToken": { "type": "boolean" },
           "installation": { "type": "string", "pattern": "^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$" },
