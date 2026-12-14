@@ -39,6 +39,9 @@ Metric = Literal[
     "postgres_active_sessions",
     "postgres_slowest_statement_seconds",
     "sustained_rps",
+    "accounting_pending_delta",
+    "accounting_parked_delta",
+    "accounting_oldest_pending_seconds",
 ]
 
 
@@ -197,6 +200,16 @@ class MockLatency:
 
 
 @dataclass(frozen=True, slots=True)
+class SpendLogDeliverySeed:
+    """Synthetic backlog inserted into `LiteLLM_SpendLogDelivery` before the measured traffic window and
+    deleted in teardown, so a perf case can exercise the accounting delivery worker against a large table."""
+
+    pending_fresh: int
+    pending_retry: int = 0
+    applied: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class PerformanceTestCase:
     """`model_groups` and `guardrails` name what the gateway config deploys (setup checks they are
     there); everything else the test creates or sends. `mock_latency` is how long every mock provider waits
@@ -216,6 +229,7 @@ class PerformanceTestCase:
     """Tables whose background write is one upsert per writer flush and, at this case's request rate, lands
     above the `postgres_max_background_statement_per_request` cap without being per request."""
     event_loop: EventLoopStalls | None = None
+    spend_log_delivery_seed: SpendLogDeliverySeed | None = None
 
     def team(self, name: str) -> Team:
         return next(team for team in self.teams if team.name == name)
@@ -267,3 +281,11 @@ class PerformanceTestCase:
         assert 0 <= self.mock_latency.jitter_seconds <= self.mock_latency.seconds or self.mock_latency.seconds == 0, (
             f"{self.name}: mock latency jitter {self.mock_latency.jitter_seconds} s exceeds {self.mock_latency.seconds} s"
         )
+        seed: Final = self.spend_log_delivery_seed
+        if seed is not None:
+            assert seed.pending_fresh >= 0 and seed.pending_retry >= 0 and seed.applied >= 0, (
+                f"{self.name}: spend_log_delivery_seed counts must be non-negative"
+            )
+            assert seed.pending_fresh + seed.pending_retry + seed.applied > 0, (
+                f"{self.name}: spend_log_delivery_seed must seed at least one row"
+            )
