@@ -134689,10 +134689,6 @@
         "supported_output_modalities": [
             "text"
         ],
-        "supported_regions": [
-            "us",
-            "eu"
-        ],
         "supports_audio_input": true,
         "supports_function_calling": false,
         "supports_prompt_caching": false
@@ -134714,10 +134710,6 @@
         ],
         "supported_output_modalities": [
             "text"
-        ],
-        "supported_regions": [
-            "us",
-            "eu"
         ],
         "supports_audio_input": true,
         "supports_function_calling": false,
