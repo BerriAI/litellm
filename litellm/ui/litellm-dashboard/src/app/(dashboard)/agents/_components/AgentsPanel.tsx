@@ -340,6 +340,8 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
 
   const handleSuccess = (saved?: Agent) => {
     if (!activeRefresh.current) return;
+    // A health toggle would supersede this refresh before the saved rows arrive.
+    setIsHealthCheckLoading(true);
     reloadQueue();
     reloadOwn();
     return refetchAgents({ saved });

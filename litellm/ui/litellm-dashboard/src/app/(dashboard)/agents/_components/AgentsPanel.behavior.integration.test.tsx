@@ -218,6 +218,39 @@ describe("AgentsPanel", () => {
     expect(screen.getByRole("switch")).toBeChecked();
   });
 
+  it("keeps a saved name when Health Check overlaps the save refresh", async () => {
+    vi.stubGlobal("fetch", async () => jsonResponse([]));
+    try {
+      const user = userEvent.setup();
+      const saved = { ...refundBot, agent_name: "saved-bot" };
+      const refresh = Promise.withResolvers<{ agents: Agent[] }>();
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
+      vi.mocked(networking.getAgentInfo).mockResolvedValue(refundBot);
+      vi.mocked(networking.patchAgentCall).mockResolvedValue(saved);
+      vi.mocked(networking.getAgentsList)
+        .mockResolvedValueOnce({ agents: [refundBot] })
+        .mockReturnValueOnce(refresh.promise)
+        .mockResolvedValue({ agents: [refundBot] });
+      render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />);
+      await user.click(await screen.findByRole("button", { name: "agent-1" }));
+      await user.click(await screen.findByRole("tab", { name: "Settings" }));
+      await user.click(await screen.findByRole("button", { name: "Edit Settings" }));
+      fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "saved-bot" } });
+      await user.click(screen.getByRole("button", { name: "Save Changes" }));
+      await user.click(await screen.findByRole("button", { name: "Back to Agents" }));
+      await user.click(screen.getByRole("switch"));
+      await act(async () => refresh.resolve({ agents: [saved] }));
+      expect(await screen.findByText("saved-bot")).toBeVisible();
+      expect(screen.queryByText("refund-bot")).not.toBeInTheDocument();
+      const toggle = screen.getByRole("switch");
+      await user.click(toggle);
+      expect(toggle).toBeChecked();
+      expect(screen.getByText("saved-bot")).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps loaded agents visible while the first health result is pending", async () => {
     const health = Promise.withResolvers<{ agents: Agent[] }>();
     vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
