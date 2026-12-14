@@ -1,4 +1,7 @@
 import os
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from uuid import uuid4
 
 import pytest
@@ -18,8 +21,11 @@ BODY = {"provider": "vertex_ai", "project": "demo-project", "region": "us-centra
 
 
 @pytest.fixture
-def client():
-    if os.environ["DISCOVERY_DATABASE_URL"] != "postgresql://discovery_demo@127.0.0.1:56347/discovery_test":
+def client() -> Iterator[TestClient]:
+    if (
+        os.environ["DISCOVERY_DATABASE_URL"]
+        != f"postgresql://discovery_demo@localhost:56347/discovery_test?host={os.environ['PGHOST']}"
+    ):
         raise RuntimeError("Requires the isolated discovery database")
     db = Inventory.from_env()
     with db.connection() as conn:
@@ -28,7 +34,7 @@ def client():
     with TestClient(create_app(db, TOKEN)) as client:
         yield client
     with db.connection() as conn:
-        conn.execute("TRUNCATE discovery.source CASCADE")
+        conn.execute("TRUNCATE discovery.installation, discovery.source CASCADE")
     db.close()
 
 
@@ -44,12 +50,12 @@ def client():
     ],
 )
 @pytest.mark.parametrize("auth", ["", "Bearer wrong"])
-def test_discovery_requires_its_own_administrator(client, method, route, auth):
+def test_discovery_requires_its_own_administrator(client: TestClient, method: str, route: str, auth: str) -> None:
     response = client.request(method, ROOT + route, headers={"Authorization": auth}, json=BODY)
     assert response.status_code in (401, 403), response.text
 
 
-def test_declarative_source_and_read_only_inventory(client):
+def test_declarative_source_and_read_only_inventory(client: TestClient) -> None:
     client.headers["Authorization"] = "Bearer " + TOKEN
     path = ROOT + "/sources/support"
     assert client.put(path, json={**BODY, "url": "http://127.0.0.1"}).status_code == 422
@@ -68,27 +74,23 @@ def test_declarative_source_and_read_only_inventory(client):
     assert client.get(path).status_code == 404
 
 
-def test_write_response_belongs_to_its_writer(client, monkeypatch):
+def test_write_response_belongs_to_its_writer(client: TestClient) -> None:
     path = ROOT + "/sources/support"
     client.headers["Authorization"] = "Bearer " + TOKEN
-    put = Inventory.put
+    barrier = Barrier(4, timeout=10)
 
-    def interleave(store, name, source):
-        written = put(store, name, source)
-        # Force a real second commit before the first HTTP response is assembled.
-        put(store, name, source.model_copy(update={"interval_seconds": 180}))
-        return written
+    def put(interval: int) -> int:
+        barrier.wait()
+        response = client.put(path, json={**BODY, "interval_seconds": interval})
+        assert response.status_code == 200
+        return response.json()["definition"]["interval_seconds"]
 
-    monkeypatch.setattr(Inventory, "put", interleave)
-    response = client.put(path, json={**BODY, "interval_seconds": 120})
-    assert response.status_code == 200
-    assert response.json()["definition"]["interval_seconds"] == 120
-    current = client.get(path).json()
-    assert current["definition"]["interval_seconds"] == 180
-    assert response.json().keys() == current.keys()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(put, range(120, 124))) == [120, 121, 122, 123]
+    assert client.get(path).json()["definition"]["interval_seconds"] in range(120, 124)
 
 
-def test_inventory_reader_cannot_change_sources_or_invoke_agents(client):
+def test_inventory_reader_cannot_change_sources_or_invoke_agents(client: TestClient) -> None:
     admin = {"Authorization": "Bearer " + TOKEN}
     token = "b" * 48
     reader = {"Authorization": "Bearer " + token}
@@ -114,9 +116,20 @@ def test_inventory_reader_cannot_change_sources_or_invoke_agents(client):
         assert pending["active_scan"] is None and pending["agents"] == []
         assert "role_arn" not in response.text
         assert pending["project"] == BODY["project"]
+        from litellm.proxy.agent_discovery.contracts import Page
+
+        assert db.commit(db.claim(), Page(agents=()))
+        published = view.get(path).json()["active_scan"]
+        assert view.get(path + "&offset=25").status_code == 409
+        next_page = path + "&offset=25&generation=" + published
+        assert view.get(next_page).status_code == 200
+        db.sync("support")
+        assert db.commit(db.claim(), Page(agents=()))
+        assert view.get(next_page).status_code == 409
+        assert view.get(path + "&generation=" + published).status_code == 200
 
 
-def test_snapshot_only_exposes_published_rows_from_one_source(client):
+def test_snapshot_only_exposes_published_rows_from_one_source(client: TestClient) -> None:
     from litellm.proxy.agent_discovery.contracts import Agent, Page
 
     client.headers["Authorization"] = "Bearer " + TOKEN
@@ -143,16 +156,24 @@ def test_snapshot_only_exposes_published_rows_from_one_source(client):
     assert db.snapshot("other", 0) is None
 
 
-def test_source_list_is_bounded_and_ordered(client):
+def test_source_list_is_bounded_and_ordered(client: TestClient) -> None:
     client.headers.update({"Authorization": "Bearer " + TOKEN})
     for name in ("blue", "azure", "coding"):
         assert client.put(ROOT + "/sources/" + name, json=BODY).is_success
-    result = client.get(ROOT + "/sources?limit=1&offset=1")
+    generation = client.get(ROOT + "/sources?limit=1").json()["generation"]
+    path = ROOT + "/sources?limit=1&offset=1"
+    assert client.get(path).status_code == 409
+    result = client.get(path + "&generation=" + generation)
     assert [row["name"] for row in result.json()["data"]] == ["blue"]
     assert client.get(ROOT + "/sources?limit=101").status_code == 422
+    assert client.delete(ROOT + "/sources/azure").status_code == 200
+    assert client.get(path + "&generation=" + generation).status_code == 409
+    first = client.get(ROOT + "/sources?limit=1&generation=" + generation).json()
+    assert first["generation"] != generation
+    assert first["data"][0]["name"] == "blue"
 
 
-def test_viewer_can_distinguish_foundry_accounts(client):
+def test_viewer_can_distinguish_foundry_accounts(client: TestClient) -> None:
     client.headers["Authorization"] = "Bearer " + TOKEN
     payload = {"provider": "azure_foundry", "project": "support"}
     for account in ("east", "west"):
@@ -167,7 +188,7 @@ def test_viewer_can_distinguish_foundry_accounts(client):
         db.close()
 
 
-def test_reconcile_rejects_names_that_named_endpoints_cannot_read(client):
+def test_reconcile_rejects_names_that_named_endpoints_cannot_read(client: TestClient) -> None:
     from litellm.proxy.agent_discovery.contracts import Source
 
     db = Inventory.from_env()
@@ -181,7 +202,7 @@ def test_reconcile_rejects_names_that_named_endpoints_cannot_read(client):
         db.close()
 
 
-def test_readiness_requires_a_recent_completed_batch(client):
+def test_readiness_requires_a_recent_completed_batch(client: TestClient) -> None:
     db = Inventory.from_env()
     try:
         with db.connection() as conn:
@@ -196,7 +217,7 @@ def test_readiness_requires_a_recent_completed_batch(client):
         db.close()
 
 
-def test_resource_traversal_restarts_on_publication_or_deletion(client):
+def test_resource_traversal_restarts_on_publication_or_deletion(client: TestClient) -> None:
     from litellm.proxy.agent_discovery.contracts import Agent, Page
 
     client.headers["Authorization"] = "Bearer " + TOKEN
