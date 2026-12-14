@@ -25,7 +25,7 @@ from respx.models import Call
 import litellm
 from litellm._version import version as litellm_version
 from litellm.constants import AWS_SIGNING_MAX_THREADS
-from litellm.cost_calculator import get_response_cost_from_hidden_params
+from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_model_cost_map import ModelCostMapReloaded, install_model_cost_map
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -5903,6 +5903,49 @@ async def test_ollama_decisions_resolves_environment_key_and_explicit_connection
 
     assert route.calls.last.request.headers["authorization"] == f"Bearer {explicit_key or 'environment-key'}"
     assert response.answers["is_defect"] == NoulAnswer(type="noul", noul=0.9)
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("provider", ("ollama", "ollama_chat"))
+@pytest.mark.parametrize(
+    ("api_base", "api_key", "authorization"),
+    (
+        (None, None, "Bearer environment-key"),
+        ("http://ollama.local:11434/v1", "call-key", "Bearer call-key"),
+        ("http://ollama.local:11434/v1", "fake-api-key", None),
+    ),
+    ids=("environment", "explicit", "placeholder"),
+)
+async def test_ollama_decisions_model_info_lookups_go_to_the_call_server_with_the_call_key(
+    provider: str,
+    api_base: str | None,
+    api_key: str | None,
+    authorization: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    from litellm.utils import cached_get_model_info_helper
+
+    monkeypatch.setenv("OLLAMA_API_BASE", "http://ignored.local:11434" if api_base else "http://ollama.local:11434")
+    monkeypatch.setenv("OLLAMA_API_KEY", "environment-key")
+    route: Final = respx_mock.post("http://ollama.local:11434/v1/systemone").respond(json=_RESPONSE)
+    lookup: Final = respx_mock.post("http://ollama.local:11434/api/show").respond(json={"model_info": {}})
+    stray: Final = respx_mock.route().respond(404)
+    litellm.get_model_info.cache_clear()
+    cached_get_model_info_helper.cache_clear()
+    try:
+        await litellm.asystemone(
+            model=f"{provider}/d3:4b", state="review", questions=_QUESTIONS, api_base=api_base, api_key=api_key
+        )
+    finally:
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+
+    assert route.calls.last.request.headers.get("authorization") == authorization
+    assert lookup.call_count > 0
+    assert {call.request.headers.get("authorization") for call in lookup.calls} == {authorization}
+    assert [str(call.request.url) for call in stray.calls] == []
 
 
 @pytest.mark.asyncio

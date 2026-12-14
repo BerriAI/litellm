@@ -210,6 +210,29 @@ class TestTransformRequest:
         audio_config = request_data.data["generationConfig"]["audioTranscriptionConfig"]
         assert audio_config["languageCodes"] == expected_language_codes
 
+    @pytest.mark.parametrize(
+        "optional_params,expected_audio_config",
+        [
+            ({"timestamp_granularities": ["word"]}, {"wordTimestamp": True, "diarization": True}),
+            (
+                {"timestamp_granularities": ["word", "segment"], "language": "en"},
+                {"languageCodes": ("en-US",), "wordTimestamp": True, "diarization": True},
+            ),
+            ({"timestamp_granularities": ["segment"]}, {}),
+            ({"timestamp_granularities": None, "language": "en"}, {"languageCodes": ("en-US",)}),
+        ],
+    )
+    def test_word_timestamp_granularity_requests_word_timestamps_and_diarization(
+        self, config, optional_params, expected_audio_config
+    ):
+        request_data = config.transform_audio_transcription_request(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=AUDIO_BYTES,
+            optional_params=optional_params,
+            litellm_params={},
+        )
+        assert request_data.data["generationConfig"]["audioTranscriptionConfig"] == expected_audio_config
+
     def test_body_round_trips_through_json(self, config):
         request_data = config.transform_audio_transcription_request(
             model="gemini-3.5-transcribe-preview",
@@ -234,6 +257,83 @@ class TestTransformResponse:
         assert response.usage.total_tokens == 502
         assert response.usage.input_token_details.audio_tokens == 440
         assert response.usage.input_token_details.text_tokens == 0
+
+    def test_word_timestamps_map_to_words_with_speaker_and_duration(self, config):
+        raw_response = httpx.Response(
+            status_code=200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "text": "Hello there.",
+                                    "audioTranscription": {
+                                        "text": "Hello there.",
+                                        "speakerLabel": "1",
+                                        "words": [
+                                            {"word": "Hello", "startOffset": "0.400s", "endOffset": "0.700s"},
+                                            {"word": "there.", "startOffset": "0.700s", "endOffset": "1.100s"},
+                                        ],
+                                    },
+                                },
+                                {
+                                    "text": "Hi.",
+                                    "audioTranscription": {
+                                        "text": "Hi.",
+                                        "speakerLabel": "2",
+                                        "words": [{"word": "Hi.", "startOffset": "2s", "endOffset": "2.350s"}],
+                                    },
+                                },
+                            ],
+                        }
+                    }
+                ],
+            },
+        )
+        response = config.transform_audio_transcription_response(raw_response)
+        assert response.text == "Hello there. Hi."
+        assert response["words"] == [
+            {"word": "Hello", "start": 0.4, "end": 0.7, "speaker": "1"},
+            {"word": "there.", "start": 0.7, "end": 1.1, "speaker": "1"},
+            {"word": "Hi.", "start": 2.0, "end": 2.35, "speaker": "2"},
+        ]
+        assert response["duration"] == 2.35
+
+    def test_words_without_speaker_or_parseable_offsets_keep_only_known_fields(self, config):
+        raw_response = httpx.Response(
+            status_code=200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": "Hello there",
+                                    "audioTranscription": {
+                                        "words": [
+                                            {"word": "Hello", "startOffset": "0.400s", "endOffset": "soon"},
+                                            {"startOffset": "0.700s", "endOffset": "1.100s"},
+                                            {"word": "there", "startOffset": "0.700s"},
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ],
+            },
+        )
+        response = config.transform_audio_transcription_response(raw_response)
+        assert response["words"] == [{"word": "Hello", "start": 0.4}, {"word": "there", "start": 0.7}]
+        assert "duration" not in response.model_dump(exclude_none=True)
+
+    def test_response_without_word_timestamps_has_no_words_or_duration(self, config):
+        raw_response = httpx.Response(status_code=200, json=GENERATE_CONTENT_RESPONSE)
+        dumped = config.transform_audio_transcription_response(raw_response).model_dump(exclude_none=True)
+        assert "words" not in dumped
+        assert "duration" not in dumped
 
     def test_multi_part_texts_are_joined(self, config):
         raw_response = httpx.Response(
@@ -303,7 +403,17 @@ class TestOptionalParams:
         assert optional_params["language"] == "fr-FR"
         assert optional_params["response_format"] == "json"
 
-    @pytest.mark.parametrize("response_format", ["verbose_json", "srt", "vtt"])
+    def test_word_timestamps_and_verbose_json_pass_through(self):
+        optional_params = get_optional_params_transcription(
+            model="gemini-3.5-transcribe-preview",
+            custom_llm_provider="vertex_ai",
+            response_format="verbose_json",
+            timestamp_granularities=["word"],
+        )
+        assert optional_params["response_format"] == "verbose_json"
+        assert optional_params["timestamp_granularities"] == ["word"]
+
+    @pytest.mark.parametrize("response_format", ["srt", "vtt"])
     def test_unsupported_response_format_raises(self, response_format):
         with pytest.raises(litellm.utils.UnsupportedParamsError, match="response_format"):
             get_optional_params_transcription(
@@ -312,7 +422,7 @@ class TestOptionalParams:
                 response_format=response_format,
             )
 
-    @pytest.mark.parametrize("response_format", ["verbose_json", "srt", "vtt"])
+    @pytest.mark.parametrize("response_format", ["srt", "vtt"])
     def test_unsupported_response_format_dropped_with_drop_params(self, response_format):
         optional_params = get_optional_params_transcription(
             model="gemini-3.5-transcribe-preview",

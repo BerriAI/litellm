@@ -80,6 +80,10 @@ export INTEGRATION_PEER_URL=""
 export INTEGRATION_UPSTREAM_URL=http://127.0.0.1:8190
 export INTEGRATION_MASTER_KEY="$LITELLM_MASTER_KEY"
 export LITELLM_UI_PATH="$PWD/litellm/proxy/_experimental/out"
+if [ "$suite" != browser ] && [ ! -f "$LITELLM_UI_PATH/index.html" ]; then
+  mkdir -p "$LITELLM_UI_PATH/_next"
+  touch "$LITELLM_UI_PATH/index.html"
+fi
 if [ "$suite" = browser ]; then
   export LITELLM_UI_PATH="$PWD/litellm/ui/litellm-dashboard/out"
   test -f "$LITELLM_UI_PATH/index.html"
@@ -270,6 +274,7 @@ env -i PATH="$PATH" HOME="$HOME" PYTHONPATH="$PYTHONPATH" \
   INTEGRATION_PROXY_READ_REPLICA_URL="$INTEGRATION_PROXY_READ_REPLICA_URL" \
   INTEGRATION_ROUTING="$INTEGRATION_ROUTING" \
   MCP_TEST_PEER_PYTHON="${MCP_TEST_PEER_PYTHON:-}" \
+  LITE_TLS_REQUESTS_ROOT="${LITE_TLS_REQUESTS_ROOT:-}" \
   .venv/bin/python tests/integration/run.py "$suite" --results "$results" \
   "${shard_arguments[@]}"
 

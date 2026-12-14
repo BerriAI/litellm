@@ -10,7 +10,7 @@ use crate::{
     base_llm::messages::streaming::{ByteStream, FrameStream},
 };
 
-use crate::bedrock::chat::invoke_handler::{BedrockStreamRaise, aiter_bytes, raised};
+use crate::bedrock::chat::invoke_handler::{BedrockStreamRaise, aiter_bytes, stream_error};
 
 const METRICS_USAGE_KEYS: [(&str, &str); 4] = [
     ("input_tokens", "inputTokenCount"),
@@ -71,7 +71,11 @@ fn dict_or_empty(value: Option<&Value>) -> Fields {
 fn chunk_parser(chunk: Value) -> Result<Fields, Error> {
     let mut fields = match chunk {
         Value::Dict(fields) => fields,
-        other => return Err(raised(BedrockStreamRaise::NotAnObject(dumped(&other)?))),
+        other => {
+            return Err(stream_error(BedrockStreamRaise::NotAnObject(dumps(
+                &other,
+            )?)));
+        }
     };
     let Some(metrics) = pop(&mut fields, INVOCATION_METRICS_KEY).filter(truthy) else {
         return Ok(fields);
@@ -116,7 +120,7 @@ impl UsagePromoter {
         }
     }
 
-    fn completed(&self, mut delta: Fields, stop: Option<&Fields>) -> Fields {
+    fn with_promoted_usage(&self, mut delta: Fields, stop: Option<&Fields>) -> Fields {
         let mut delta_usage = dict_or_empty(get(&delta, "usage").filter(|usage| truthy(usage)));
         if let Some(stop) = stop {
             for field in CACHE_FIELDS {
@@ -160,7 +164,7 @@ impl UsagePromoter {
             && let Some(delta) = self.pending_delta.take()
         {
             let stop_usage = dict_or_empty(get(&chunk, "usage").filter(|usage| truthy(usage)));
-            return vec![self.completed(delta, Some(&stop_usage)), chunk];
+            return vec![self.with_promoted_usage(delta, Some(&stop_usage)), chunk];
         }
         self.pending_delta
             .take()
@@ -171,11 +175,11 @@ impl UsagePromoter {
 
     fn finish(&mut self) -> Option<Fields> {
         let delta = self.pending_delta.take()?;
-        Some(self.completed(delta, None))
+        Some(self.with_promoted_usage(delta, None))
     }
 }
 
-fn dumped(value: &Value) -> Result<String, Error> {
+fn dumps(value: &Value) -> Result<String, Error> {
     json::dumps(value)
         .map_err(|error| Error::InvalidResponse(ErrorDetail::failed("SSE event", error)))
 }
@@ -183,7 +187,7 @@ fn dumped(value: &Value) -> Result<String, Error> {
 /// `BaseAnthropicMessagesStreamingIterator._convert_chunk_to_sse_format` for a decoded chunk.
 fn sse_frame(chunk: Fields) -> Result<Bytes, Error> {
     let event_type = get(&chunk, "type").map_or_else(|| "message".to_string(), repr::to_str);
-    let data = dumped(&Value::Dict(chunk))?;
+    let data = dumps(&Value::Dict(chunk))?;
     Ok(Bytes::from(format!(
         "event: {event_type}\ndata: {data}\n\n"
     )))

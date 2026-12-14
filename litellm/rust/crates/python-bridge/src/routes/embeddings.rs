@@ -1,7 +1,7 @@
 use litellm_error::Report;
 use pyo3::prelude::*;
 
-use super::NativeCall;
+use super::RustCall;
 use crate::errors::RustBridgeDeclined;
 
 #[derive(Debug, thiserror::Error)]
@@ -15,13 +15,13 @@ impl From<NotImplemented> for PyErr {
 }
 
 #[pyfunction]
-pub(crate) fn embedding(call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
+pub(crate) fn embedding(call: RustCall<'_>) -> PyResult<Py<PyAny>> {
     drop(call);
     Err(NotImplemented.into())
 }
 
 #[pyfunction]
-pub(crate) fn aembedding(call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
+pub(crate) fn aembedding(call: RustCall<'_>) -> PyResult<Py<PyAny>> {
     embedding(call)
 }
 
@@ -46,7 +46,7 @@ call = SimpleNamespace(args=(), kwargs={'model':'test-model','input':'hello'}, b
                 Some(&locals),
             )
             .unwrap();
-            let call: super::NativeCall<'_> =
+            let call: super::RustCall<'_> =
                 locals.get_item("call").unwrap().unwrap().extract().unwrap();
             let error = if asynchronous {
                 super::aembedding(call)

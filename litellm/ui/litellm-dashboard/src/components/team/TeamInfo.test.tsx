@@ -139,10 +139,12 @@ vi.mock("@/components/mcp_server_management/MCPServerSelector", () => ({
 vi.mock("@/components/team/TeamMemberTab", () => ({
   default: vi.fn(
     ({
+      canCreateMemberKeys,
       setIsAddMemberModalVisible,
       setSelectedEditMember,
       setIsEditMemberModalVisible,
     }: {
+      canCreateMemberKeys: boolean;
       setIsAddMemberModalVisible: (visible: boolean) => void;
       setSelectedEditMember: (member: Member) => void;
       setIsEditMemberModalVisible: (visible: boolean) => void;
@@ -157,6 +159,7 @@ vi.mock("@/components/team/TeamMemberTab", () => ({
         >
           Edit Member
         </button>
+        {canCreateMemberKeys && <button>Create keys for members</button>}
       </div>
     ),
   ),
@@ -252,7 +255,6 @@ vi.mock("../key_team_helpers/filter_helpers", () => ({
     userIds: [],
   }),
   fetchAllKeyAliases: vi.fn().mockResolvedValue([]),
-  fetchAllOrganizations: vi.fn().mockResolvedValue([]),
 }));
 
 import { useAllProxyModels, useModelAccessGroupNames } from "@/app/(dashboard)/hooks/models/useModels";
@@ -1142,6 +1144,35 @@ describe("TeamInfoView", () => {
       await waitFor(() => {
         expect(networking.teamMemberAddCall).toHaveBeenCalled();
       });
+    });
+
+    it("offers bulk key creation to a proxy admin but not to a view-only admin the route would refuse", async () => {
+      const user = userEvent.setup({ delay: null });
+      vi.mocked(networking.teamInfoCall).mockResolvedValue(createMockTeamData());
+
+      const { unmount } = renderWithProviders(<TeamInfoView {...defaultProps} is_team_admin={false} />);
+      await user.click(await screen.findByRole("tab", { name: "Members" }));
+      expect(await screen.findByRole("button", { name: "Create keys for members" })).toBeInTheDocument();
+      unmount();
+
+      authState.isViewOnly = true;
+      renderWithProviders(<TeamInfoView {...defaultProps} is_team_admin={false} />);
+      await user.click(await screen.findByRole("tab", { name: "Members" }));
+      await screen.findByRole("button", { name: "Edit Member" });
+      expect(screen.queryByRole("button", { name: "Create keys for members" })).not.toBeInTheDocument();
+    });
+
+    it("offers bulk key creation to a team admin the server reports, even when the page did not pass the team in", async () => {
+      const user = userEvent.setup({ delay: null });
+      authState.userRole = "Internal User";
+      vi.mocked(networking.teamInfoCall).mockResolvedValue(
+        createMockTeamData({ caller_edit_access: { kind: "team_admin_disabled" } }),
+      );
+
+      renderWithProviders(<TeamInfoView {...defaultProps} is_team_admin={false} is_proxy_admin={false} />);
+      await user.click(await screen.findByRole("tab", { name: "Members" }));
+
+      expect(await screen.findByRole("button", { name: "Create keys for members" })).toBeInTheDocument();
     });
 
     it("invalidates the member budget query after a successful member update", async () => {
@@ -2310,6 +2341,7 @@ describe("TeamInfoView - member defaults editor", () => {
     expect(payload.team_member_tpm_limit).toBe(11);
     expect(payload.team_member_rpm_limit).toBe(22);
     expect(payload.default_team_member_models).toEqual(["gpt-4"]);
+    expect(payload).not.toHaveProperty("team_member_rollover_max_budget");
   });
 
   it("sends a null team_member_budget_duration when Default Budget Duration is set to never reset", async () => {
@@ -2380,6 +2412,29 @@ describe("TeamInfoView - member defaults editor", () => {
     const payload = await save(user);
 
     expect(payload.team_member_budget).toBe(12.5);
+  });
+
+  it.each([
+    ["90", 90],
+    ["", null],
+  ])("saves an edited rollover cap of %s from Member Defaults", async (input, expected) => {
+    const user = userEvent.setup({ delay: null });
+    const savedBudget = {
+      max_budget: 42,
+      rollover_max_budget: 84,
+      budget_duration: "30d",
+      tpm_limit: 11,
+      rpm_limit: 22,
+    };
+    await openEditor(user, savedBudget);
+
+    const cap = await screen.findByLabelText("Member Rollover Cap (USD)");
+    expect(cap).toHaveValue(84);
+    fireEvent.change(cap, { target: { value: input } });
+    const payload = await save(user);
+
+    expect(payload.team_member_rollover_max_budget).toBe(expected);
+    expect(payload.team_member_budget).toBe(42);
   });
 
   it("omits object_permission.search_tools while Search Tool Settings is closed", async () => {
