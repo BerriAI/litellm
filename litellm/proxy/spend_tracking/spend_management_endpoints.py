@@ -398,7 +398,10 @@ def _spend_logs_daily_summary_sql(
         if value is not None
     )
     filter_clauses: Final[tuple[str, ...]] = tuple(
-        f"AND {column} = ${index}" for index, (column, _) in enumerate(filter_params, start=3)
+        f"AND (request_id = ${index} OR litellm_call_id = ${index})"
+        if column == "request_id"
+        else f"AND {column} = ${index}"
+        for index, (column, _) in enumerate(filter_params, start=3)
     )
     filter_sql: Final = "\n".join(filter_clauses)
     organization_param: Final = 3 + len(filter_params)
