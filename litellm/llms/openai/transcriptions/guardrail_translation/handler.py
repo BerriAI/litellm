@@ -727,6 +727,20 @@ def _masks(window: tuple[Mapping[str, int], ...]) -> int:
     return sum(copy.get(_MASK_TOKEN, 0) for copy in window)
 
 
+def _symbols(text: str) -> Iterator[str]:
+    return (char for char in text if not (char.isalnum() or char.isspace()))
+
+
+def _layout_change(text: str, copy: str) -> int:
+    sent, copied = Counter(_symbols(text)), Counter(_symbols(copy))
+    moved_space: Final = text[:1].isspace() != copy[:1].isspace()
+    return moved_space + (sent - copied).total() + (copied - sent).total()
+
+
+def _layout_changes(sent_texts: tuple[str, ...], window: tuple[str, ...]) -> int:
+    return sum(map(_layout_change, sent_texts, window))
+
+
 def _windowed_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...] | None:
     sent: Final = tuple(map(_masked_counts, sent_texts))
     returned: Final = tuple(map(_masked_counts, returned_texts))
@@ -742,6 +756,7 @@ def _windowed_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
         key=lambda start: (
             -_masks(returned[start : start + size]),
             _verbatim_changes(sent_texts, returned_texts[start : start + size]),
+            _layout_changes(sent_texts, returned_texts[start : start + size]),
         ),
         default=None,
     )

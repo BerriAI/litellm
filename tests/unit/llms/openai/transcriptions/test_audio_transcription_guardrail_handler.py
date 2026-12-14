@@ -805,14 +805,17 @@ class TestPIIMaskingScenario:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("masked_first", [True, False])
     async def test_masked_copies_win_over_the_originals_the_guardrail_also_returns(self, masked_first: bool):
+        def mask(text: str) -> str:
+            return text.replace("Dana", "[PERSON]").replace("555-0134", "[PHONE]")
+
         class NameMaskReturningOriginals(CustomGuardrail):
             async def apply_guardrail(
                 self, inputs: dict, request_data: dict, input_type: str, **kwargs
             ) -> dict:
-                masked = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
+                masked = [mask(text) for text in inputs["texts"]]
                 return {"texts": [*masked, *inputs["texts"]] if masked_first else [*inputs["texts"], *masked]}
 
-        first = " Hi team, this is Dana with the budget."
+        first = " Hi team, this is Dana at 555-0134 with the budget."
         second = " Any questions? Thanks."
         spoken = [word.strip(",.?") for word in f"{first}{second}".split()]
         response = TranscriptionResponse(
@@ -828,9 +831,51 @@ class TestPIIMaskingScenario:
             response, NameMaskReturningOriginals(guardrail_name="name_mask_returning_originals")
         )
 
-        assert result.text == f"{first}{second}".strip().replace("Dana", "[PERSON]")
-        assert [segment["text"] for segment in result.segments] == [first.replace("Dana", "[PERSON]"), second]
-        assert [word["word"] for word in result.words] == [word.replace("Dana", "[PERSON]") for word in spoken]
+        assert result.text == mask(f"{first}{second}".strip())
+        assert [segment["text"] for segment in result.segments] == [mask(first), second]
+        assert [word["word"] for word in result.words] == [mask(word) for word in spoken]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "text, segment, spoken",
+        [
+            ("Dana Whitfield.", " Dana Whitfield.", ["Dana", "Whitfield"]),
+            ("Dana Whitfield.", " Dana Whitfield.", ["Dana", "Whitfield."]),
+            ("Dana Whitfield.", "Dana Whitfield.", ["Dana", "Whitfield"]),
+            ("It's 555-0134.", " It's 555-0134.", ["It's", "555-0134"]),
+            ("Dana Whitfield", "Dana Whitfield", ["Dana", "Whitfield."]),
+        ],
+    )
+    async def test_a_repeated_first_copy_changes_no_field(self, text: str, segment: str, spoken: List[str]):
+        class PIIMask(CustomGuardrail):
+            def __init__(self, repeat_first: bool, **kwargs):
+                super().__init__(**kwargs)
+                self.repeat_first = repeat_first
+
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                masked = [
+                    sent.replace("Dana Whitfield", "[PERSON]").replace("555-0134", "[PHONE NUMBER]")
+                    for sent in inputs["texts"]
+                ]
+                return {"texts": [masked[0], *masked] if self.repeat_first else masked}
+
+        def transcript() -> TranscriptionResponse:
+            return TranscriptionResponse(
+                text=text,
+                segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": segment}],
+                words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+            )
+
+        handler = OpenAIAudioTranscriptionHandler()
+        once = await handler.process_output_response(transcript(), PIIMask(False, guardrail_name="pii_mask"))
+        repeated = await handler.process_output_response(transcript(), PIIMask(True, guardrail_name="pii_mask"))
+
+        assert "Dana" not in once.text and "555" not in once.text
+        assert repeated.text == once.text
+        assert [entry["text"] for entry in repeated.segments] == [entry["text"] for entry in once.segments]
+        assert [word["word"] for word in repeated.words] == [word["word"] for word in once.words]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("note_first", [False, True])
