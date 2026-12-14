@@ -48,6 +48,26 @@ const STATUS_TONE: Record<ChangeRequestStatus, StatusTone> = {
 
 const isStale = (proposal: ChangeRequest) => proposal.status === "proposed" && proposal.out_of_date;
 
+// A second click can arrive before React renders the disabled button.
+const useProposalAction = () => {
+  const started = React.useRef(false);
+  const [pending, setPending] = useState(false);
+
+  const begin = () => {
+    if (started.current) return false;
+    started.current = true;
+    setPending(true);
+    return true;
+  };
+
+  const allowRetry = () => {
+    started.current = false;
+    setPending(false);
+  };
+
+  return { pending, begin, allowRetry };
+};
+
 interface WithdrawProposalProps {
   id: string;
   name: string;
@@ -57,17 +77,16 @@ interface WithdrawProposalProps {
 
 const WithdrawProposal = ({ id, name, accessToken, onChanged }: WithdrawProposalProps) => {
   const { t } = useTranslation();
-  const [pending, setPending] = useState(false);
+  const { pending, begin, allowRetry } = useProposalAction();
 
   const withdraw = async () => {
-    if (!accessToken) return;
-    setPending(true);
+    if (!accessToken || !begin()) return;
     try {
       await withdrawChangeRequestCall(accessToken, id);
       // Withdrawal is final. Keep this button disabled until the refreshed row removes it.
       toast.success(t("agents.changeRequests.mine.withdrawn", { name }));
     } catch (error) {
-      setPending(false);
+      allowRetry();
       toast.error(t("agents.changeRequests.mine.withdrawFailed", { name }), {
         description: extractProxyErrorMessage(error),
       });
@@ -110,11 +129,11 @@ interface RetryDeletionProps {
 
 const RetryDeletion = ({ agent, expectedVersion, team, accessToken, onChanged }: RetryDeletionProps) => {
   const { t } = useTranslation();
-  const [submitting, setSubmitting] = useState(false);
+  const { pending, begin, allowRetry } = useProposalAction();
   const name = agent.agent_name;
 
   const propose = async () => {
-    setSubmitting(true);
+    if (!begin()) return;
     try {
       const deletion = {
         resourceId: agent.agent_id,
@@ -125,7 +144,7 @@ const RetryDeletion = ({ agent, expectedVersion, team, accessToken, onChanged }:
       await proposeAgentChangeCall(accessToken, deletion);
       toast.success(t("agents.info.toasts.proposed"));
     } catch (error) {
-      setSubmitting(false);
+      allowRetry();
       toast.error(t("agents.info.toasts.proposeFailed"), { description: extractProxyErrorMessage(error) });
     } finally {
       onChanged();
@@ -136,7 +155,7 @@ const RetryDeletion = ({ agent, expectedVersion, team, accessToken, onChanged }:
     <AlertDialog>
       <AlertDialogTrigger
         render={<Button variant="ghost" size="sm" />}
-        disabled={submitting}
+        disabled={pending}
         aria-label={t("agents.changeRequests.mine.proposeAgainLabel", { name })}
       >
         {t("agents.changeRequests.mine.proposeAgain")}
@@ -150,7 +169,7 @@ const RetryDeletion = ({ agent, expectedVersion, team, accessToken, onChanged }:
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>{t("agents.panel.deleteDialog.cancel")}</AlertDialogCancel>
-          <AlertDialogAction disabled={submitting} onClick={propose}>
+          <AlertDialogAction disabled={pending} onClick={propose}>
             {t("agents.changeRequests.mine.proposeDeletion")}
           </AlertDialogAction>
         </AlertDialogFooter>

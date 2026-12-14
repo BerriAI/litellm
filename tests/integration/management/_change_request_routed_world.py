@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry, global_agent_registry
+from litellm.proxy.agent_endpoints.endpoints import router as agent_router
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.change_requests.routes import router
 from litellm.proxy.utils import PrismaClient
@@ -51,6 +52,7 @@ class RoutedWorld:
     async def signed_in(self, caller: UserAPIKeyAuth) -> AsyncGenerator[httpx.AsyncClient]:
         app: Final = FastAPI()
         app.include_router(router)
+        app.include_router(agent_router)
 
         app.exception_handler(ProxyException)(proxy_server.openai_exception_handler)
         assert callable(user_api_key_auth)

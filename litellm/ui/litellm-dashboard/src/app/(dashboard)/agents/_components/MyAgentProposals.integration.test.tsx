@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -99,6 +99,39 @@ describe("MyAgentProposals", () => {
     await user.click(second);
     await user.click(first);
     expect(withdrawChangeRequestCall).toHaveBeenCalledTimes(2);
+  });
+
+  it("submits only one withdrawal before disabled state renders", async () => {
+    renderPanel([proposal({})]);
+    const button = screen.getByRole("button", { name: "Withdraw the change to billing-bot" });
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+    expect(withdrawChangeRequestCall).toHaveBeenCalledTimes(1);
+    expect(button).toBeDisabled();
+  });
+
+  it("submits only one deletion retry before disabled state renders", async () => {
+    const user = userEvent.setup();
+    vi.mocked(proposeAgentChangeCall).mockResolvedValue(proposal({ config: null }));
+    render(
+      <MyAgentProposals
+        proposals={[proposal({ status: "rejected", config: null })]}
+        agents={[liveAgent]}
+        accessToken="test-token"
+        teams={[team]}
+        onChanged={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: /again/ }));
+    const confirm = await screen.findByRole("button", { name: "Propose deletion" });
+    await act(async () => {
+      confirm.click();
+      confirm.click();
+    });
+    expect(proposeAgentChangeCall).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: /again/ })).toBeDisabled();
   });
 
   it("lets the author retry a failed withdrawal", async () => {

@@ -221,3 +221,40 @@ async def test_a_rejected_custom_create_keeps_its_empty_destination_in_the_autho
             item: Final = await client.get(path)
             assert item.json()["status"] == "rejected"
             assert item.json()["config"]["agent_card_params"]["url"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["agent_card_params", "agent_card_patch"])
+async def test_editing_a_members_copy_of_a_custom_card_preserves_the_empty_destination(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    async with routed_world(monkeypatch) as world:
+        team: Final = await world.team([MEMBER])
+        author: Final = UserAPIKeyAuth(user_id="ana", team_id=team, user_role=LitellmUserRoles.INTERNAL_USER)
+        reviewer: Final = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_ADMIN)
+        card: Final = {"name": "Custom", "protocolVersion": "1.0", "url": "", "description": "Invoices"}
+        change: Final = {**new_agent(), "agent_card_params": card}
+        async with world.signed_in(author) as client:
+            create: Final = await client.post("/v1/change_requests", json=_propose(change, team))
+            assert create.status_code == 200, create.text
+            agent_id: Final = create.json()["resource_id"]
+        async with world.signed_in(reviewer) as client:
+            approved: Final = await client.post(
+                f"/v1/change_requests/{create.json()['id']}/decide", json={"deploy": True}
+            )
+            assert approved.status_code == 200, approved.text
+        async with world.signed_in(author) as client:
+            response: Final = await client.get(f"/v1/agents/{agent_id}")
+            assert response.status_code == 200, response.text
+            shown: Final = response.json()["agent_card_params"]
+            assert shown["url"] == f"http://gateway.example/a2a/{agent_id}"
+            edit: Final = _propose({field: {**shown, "description": "Updated"}}, team)
+            update: Final = await client.post("/v1/change_requests", json={**edit, "resource_id": agent_id})
+            assert update.status_code == 200, update.text
+        stored: Final = read_rows(
+            """SELECT config->'agent_card_params'->>'url' AS url,
+                      config->'agent_card_params'->>'description' AS description
+               FROM "LiteLLM_ResourceVersion" WHERE id = %s""",
+            (update.json()["id"],),
+        )
+        assert stored == [{"url": "", "description": "Updated"}]
