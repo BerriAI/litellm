@@ -229,7 +229,7 @@ def test_provider_error_on_an_individual_row_is_not_inventory(provider: str) -> 
     ],
 )
 def test_vertex_rejects_invalid_resource_scope(name: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Vertex"):
         parse(vertex(), None, {"reasoningEngines": [{"name": name}]})
 
 

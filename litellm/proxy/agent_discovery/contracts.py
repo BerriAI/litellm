@@ -151,6 +151,16 @@ def _continuation(provider: Provider, body: Mapping[str, object]) -> object:
     return None if provider == "vertex_ai" and token == "" else token
 
 
+def _check_vertex_name(source: Source, name: str) -> None:
+    match: Final = re.fullmatch(r"projects/([^/]+)/locations/([^/]+)/reasoningEngines/([0-9]+)", name)
+    if not match or match[2] != source.region:
+        raise ValueError("invalid Vertex resource or region")
+    # A project ID can be returned as its numeric project number.
+    number: Final = match[1].isascii() and match[1].isdigit()
+    if match[1] != source.project and (not number or str(source.project).isdigit()):
+        raise ValueError("unexpected Vertex project")
+
+
 def parse(source: Source, cursor: str | None, body: object) -> Page:
     listing: Final = _BODY.validate_python(body, strict=True)
     rows, _, _, _, token = _FIELDS[source.provider]
@@ -169,14 +179,5 @@ def parse(source: Source, cursor: str | None, body: object) -> Page:
     page: Final = Page.model_validate({"agents": agents, "cursor": continuation})
     if source.provider == "vertex_ai":
         for agent in page.agents:
-            match: Final = re.fullmatch(
-                r"projects/([^/]+)/locations/([^/]+)/reasoningEngines/([0-9]+)", agent.external_id
-            )
-            if not match or match[2] != source.region:
-                raise ValueError("invalid Vertex resource or region")
-            # A project ID can be returned as its numeric project number.
-            if match[1] != source.project and (
-                not match[1].isascii() or not match[1].isdigit() or str(source.project).isdigit()
-            ):
-                raise ValueError("unexpected Vertex project")
+            _check_vertex_name(source, agent.external_id)
     return page
