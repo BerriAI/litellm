@@ -23,7 +23,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 
 interface AgentsPanelProps {
   accessToken: string | null;
@@ -166,9 +166,9 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
             {t("agents.panel.addAgent")}
           </Button>
           {userRole !== "org_admin" && uiConfig?.agent_discovery_enabled && (
-            <Button asChild variant="link">
-              <a href="./discovery/">{t("agents.panel.discovery")}</a>
-            </Button>
+            <a className={buttonVariants({ variant: "link" })} href="./discovery/">
+              {t("agents.panel.discovery")}
+            </a>
           )}
         </div>
       )}
