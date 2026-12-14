@@ -519,7 +519,7 @@ def uses_spend_logs_ledger() -> bool:
 def drains_spend_logs_ledger() -> bool:
     from litellm.proxy.proxy_server import general_settings_view
 
-    return spend_logs_ledger_drains(general_settings_view())
+    return spend_logs_ledger_drains(general_settings_view(), behind_rust_gateway=False)
 
 
 @lru_cache(maxsize=8)
