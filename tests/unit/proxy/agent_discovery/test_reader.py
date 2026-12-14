@@ -111,5 +111,5 @@ def test_worker_payload_matches_requested_source() -> None:
         {**valid, "enabled": 1},
         {**valid, "agents": [{}]},
     ):
-        with pytest.raises(ValueError, match="validation error|invalid discovery inventory"):
+        with pytest.raises(ValueError, match=r"validation error|invalid discovery inventory"):
             validate_snapshot(invalid, "demo")

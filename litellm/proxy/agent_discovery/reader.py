@@ -1,5 +1,5 @@
 import os
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Final
 
@@ -35,14 +35,14 @@ async def inventory_lifespan() -> AsyncGenerator[InventoryTransport | None, None
 
 
 class InventoryItem(BaseModel):
-    model_config = ConfigDict(strict=True)
+    model_config = ConfigDict(strict=True, frozen=True)
     id: str = Field(min_length=1)
     name: str = Field(min_length=1)
     version: str | None
 
 
 class InventorySnapshot(BaseModel):
-    model_config = ConfigDict(strict=True)
+    model_config = ConfigDict(strict=True, frozen=True)
     source: str
     provider: Provider
     account: str | None
@@ -57,10 +57,10 @@ class InventorySnapshot(BaseModel):
     scanning: bool
     failures: int
     total: int = Field(ge=0)
-    agents: list[InventoryItem] = Field(max_length=25)
+    agents: Sequence[InventoryItem] = Field(max_length=25)
 
 
-def validate_snapshot(payload: object, source: str) -> dict[str, object]:
+def validate_snapshot(payload: object, source: str) -> Mapping[str, object]:
     snapshot: Final = InventorySnapshot.model_validate(payload)
     if snapshot.source != source or len(snapshot.agents) > snapshot.total:
         raise ValueError("invalid discovery inventory")
