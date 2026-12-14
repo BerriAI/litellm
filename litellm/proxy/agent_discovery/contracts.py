@@ -2,7 +2,7 @@ import re
 from collections.abc import Mapping
 from typing import Annotated, Final, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from typing_extensions import Self
 
 _LABEL: Final = r"^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$"
@@ -18,13 +18,18 @@ class Source(BaseModel):
     provider: Provider
     region: Label | None = None
     project: Project | None = None
-    account: Label | None = None
+    account: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9-]{0,61}[A-Za-z0-9]$")
     role_arn: str | None = Field(
         default=None,
-        pattern=r"^arn:aws:iam::[0-9]{12}:role/(?:[!-~]{1,510}/)?[A-Za-z0-9+=,.@_-]{1,64}$",
+        pattern=r"^arn:aws(-cn|-us-gov)?:iam::[0-9]{12}:role/(?:[!-~]{1,510}/)?[A-Za-z0-9+=,.@_-]{1,64}$",
     )
     enabled: bool = True
     interval_seconds: int = Field(default=3600, ge=60, le=604800)
+
+    @field_validator("account")
+    @classmethod
+    def canonical_subdomain(cls, value: str | None) -> str | None:
+        return value.lower() if value else value
 
     @model_validator(mode="after")
     def valid_scope(self) -> Self:
@@ -36,6 +41,16 @@ class Source(BaseModel):
         supplied: Final = {field for field in ("region", "account", "project") if getattr(self, field) is not None}
         if supplied != required[self.provider] or (self.role_arn and self.provider != "aws_agentcore"):
             raise ValueError("invalid provider scope")
+        if self.role_arn and self.region:
+            partition: Final = (
+                "aws-cn"
+                if self.region.startswith("cn-")
+                else "aws-us-gov"
+                if self.region.startswith("us-gov-")
+                else "aws"
+            )
+            if not self.role_arn.startswith(f"arn:{partition}:"):
+                raise ValueError("role partition must match region")
         if self.provider == "vertex_ai" and not re.fullmatch(_LABEL, self.project or ""):
             raise ValueError("invalid Vertex project")
         return self
@@ -45,11 +60,18 @@ class Source(BaseModel):
 
 
 class Agent(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, strict=True)
 
     external_id: str = Field(min_length=1, max_length=512, pattern=r"^[^\x00]*$")
     name: str = Field(min_length=1, max_length=512, pattern=r"^[^\x00]*$")
     version: str | None = Field(default=None, max_length=256, pattern=r"^[^\x00]*$")
+
+    @field_validator("external_id", "version")
+    @classmethod
+    def valid_identity(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or value.strip() != value):
+            raise ValueError("invalid provider identity")
+        return value
 
 
 class Page(BaseModel):
@@ -60,6 +82,8 @@ class Page(BaseModel):
 
     @model_validator(mode="after")
     def unique_ids(self) -> Self:
+        if self.cursor is not None and not self.cursor.strip():
+            raise ValueError("blank continuation")
         if len({agent.external_id for agent in self.agents}) != len(self.agents):
             raise ValueError("duplicate agent id")
         return self
@@ -109,7 +133,7 @@ def _agent(provider: Provider, item: Mapping[str, object]) -> Agent:
     return Agent.model_validate(
         {
             "external_id": item[identifier],
-            "name": item.get(label) or item[identifier],
+            "name": item[label] if item.get(label) is not None else item[identifier],
             "version": _foundry_version(item) if provider == "azure_foundry" else item.get(version),
         }
     )

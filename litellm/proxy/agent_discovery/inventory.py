@@ -1,6 +1,6 @@
 import hashlib
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 from uuid import UUID, uuid4
 
 from psycopg.errors import UniqueViolation
@@ -24,6 +24,13 @@ class Claim:
 
 class Inventory(Store):
     def claim(self) -> Claim | None:
+        for _ in range(10):
+            result: Final = self._claim_one()
+            if result is not False:
+                return result
+        return None
+
+    def _claim_one(self) -> Claim | None | Literal[False]:
         with self.connection() as conn:
             row: Final = conn.execute(
                 """SELECT * FROM discovery.source WHERE NOT retired AND definition->>'enabled' = 'true'
@@ -49,7 +56,7 @@ class Inventory(Store):
             )
             if failures >= 5:
                 self._finish(conn, claim, "lease_expired", row["pages"])
-                return None
+                return False
             conn.execute(
                 """UPDATE discovery.source SET epoch = epoch + 1, scan = %s, failures = %s, retry_until = NULL,
                    due = now() + interval '30 seconds', lease_until = now() + interval '30 seconds'
