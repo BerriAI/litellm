@@ -8,12 +8,16 @@ from typing import TYPE_CHECKING, Final
 from pydantic import BaseModel, ConfigDict
 
 import litellm
+from litellm import verbose_logger
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, OPENAI_CHAT_COMPLETION_PARAMS
+from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.secret_managers.main import get_secret_bool, get_secret_str
 from litellm.types.router import LiteLLM_Params
 from litellm.utils import add_path_to_api_base
 
 from ...openai.chat.gpt_transformation import OpenAIGPTConfig
+from ..common_utils import discovered_model_info
 
 if TYPE_CHECKING:
     from litellm.types.llms.openai import AllMessageValues
@@ -140,6 +144,47 @@ class LiteLLMProxyChatConfig(OpenAIGPTConfig):
 
         return model, custom_llm_provider, api_key, api_base
 
+    def look_up_model_info(
+        self,
+        model: str,
+        api_base: str | None = None,
+        api_key: str | None = None,
+    ) -> Mapping[str, object] | None:
+        resolved_base, resolved_key = self._get_openai_compatible_provider_info(api_base, api_key)
+        return discovered_model_info(model=model, api_base=resolved_base, api_key=resolved_key)
+
+    def _gated_optional_params(
+        self,
+        model: str,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        if "reasoning_effort" not in optional_params:
+            return optional_params
+        raw_api_base: Final = litellm_params.get("api_base")
+        raw_api_key: Final = litellm_params.get("api_key")
+        api_base, api_key = self._get_openai_compatible_provider_info(
+            raw_api_base if isinstance(raw_api_base, str) else None,
+            raw_api_key if isinstance(raw_api_key, str) else None,
+        )
+        info: Final = discovered_model_info(model=model, api_base=api_base, api_key=api_key)
+        if info is None or info.get("reasoning_effort_levels"):
+            return optional_params
+        if drops_unsupported_params(litellm_params.get("drop_params")):
+            verbose_logger.warning(
+                "Dropped reasoning_effort for model %s because the upstream proxy does not advertise reasoning_effort_levels.",
+                model,
+            )
+            return {param: value for param, value in optional_params.items() if param != "reasoning_effort"}
+        raise UnsupportedParamsError(
+            message=(
+                f"Model {model} declares no reasoning_effort_levels, so reasoning_effort is not forwarded. "
+                "Set drop_params=True to drop it."
+            ),
+            model=model,
+            llm_provider="litellm_proxy",
+        )
+
     def transform_request(
         self,
         model: str,
@@ -152,7 +197,7 @@ class LiteLLMProxyChatConfig(OpenAIGPTConfig):
         return {
             "model": model,
             "messages": messages,
-            **optional_params,
+            **self._gated_optional_params(model, optional_params, litellm_params),
         }
 
     async def async_transform_request(
@@ -167,5 +212,5 @@ class LiteLLMProxyChatConfig(OpenAIGPTConfig):
         return {
             "model": model,
             "messages": messages,
-            **optional_params,
+            **self._gated_optional_params(model, optional_params, litellm_params),
         }
