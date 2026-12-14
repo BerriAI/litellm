@@ -8,12 +8,14 @@ export const CAPTURE_RATE_PROVIDERS = [
   "bedrock",
   "azure",
   "vertex_ai",
+  "anthropic",
 ] as const satisfies readonly CaptureRateProvider[];
 export const CAPTURE_RATE_PROVIDER_NAMES: Record<CaptureRateProvider, string> = {
   openai: productNames.openAI,
   bedrock: productNames.amazonBedrock,
   azure: productNames.azure,
   vertex_ai: productNames.vertexAI,
+  anthropic: productNames.anthropic,
 };
 export type CaptureRateStatus = "healthy" | "below" | "above" | "no_bill";
 

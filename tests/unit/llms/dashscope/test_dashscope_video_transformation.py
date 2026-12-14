@@ -33,7 +33,14 @@ from litellm.types.videos.utils import (
     decode_video_id_with_provider,
     encode_video_id_with_provider,
 )
-from litellm.videos.main import avideo_content, avideo_generation, avideo_status, video_content
+from litellm.videos.main import (
+    avideo_content,
+    avideo_generation,
+    avideo_status,
+    video_content,
+    video_generation,
+    video_status,
+)
 
 PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -1074,17 +1081,52 @@ class TestDashScopeVideoContentDownload:
         assert sent == [f"{API_BASE}/api/v1/tasks/{TASK_ID}", OSS_URL]
 
 
+class TestDashScopeAsyncHeaderScope:
+    """A dedicated DashScope endpoint answers a task poll that carries X-DashScope-Async with
+    403 'current user api does not support asynchronous calls', and answers a video-synthesis
+    call that lacks it with 403 'does not support synchronous calls'."""
+
+    @staticmethod
+    def _dedicated_endpoint(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == OSS_URL:
+            return httpx.Response(200, content=VIDEO_BYTES)
+        sends_async_header: Final = "x-dashscope-async" in request.headers
+        if request.method == "POST":
+            if sends_async_header:
+                return httpx.Response(200, json={"output": {"task_id": TASK_ID, "task_status": "PENDING"}})
+            return httpx.Response(403, json={"code": "AccessDenied", "message": "does not support synchronous calls"})
+        if sends_async_header:
+            return httpx.Response(403, json={"code": "AccessDenied", "message": "does not support asynchronous calls"})
+        return httpx.Response(200, json=_succeeded_task_payload())
+
+    @pytest.mark.asyncio
+    async def test_async_create_poll_and_download_all_succeed_on_one_endpoint(self):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(self._dedicated_endpoint)) as http_client:
+            handler: Final = AsyncHTTPHandler()
+            await handler.close()
+            handler.client = http_client
+            created = await avideo_generation(
+                model="dashscope/wan3.0-video", prompt="p", api_key="test-key", api_base=API_BASE, client=handler
+            )
+            polled = await avideo_status(video_id=created.id, api_key="test-key", api_base=API_BASE, client=handler)
+            content = await avideo_content(video_id=created.id, api_key="test-key", api_base=API_BASE, client=handler)
+
+        assert (created.status, polled.status, content) == ("queued", "completed", VIDEO_BYTES)
+
+    def test_sync_create_poll_and_download_all_succeed_on_one_endpoint(self):
+        with httpx.Client(transport=httpx.MockTransport(self._dedicated_endpoint)) as http_client:
+            handler: Final = HTTPHandler()
+            handler.client = http_client
+            created = video_generation(
+                model="dashscope/wan3.0-video", prompt="p", api_key="test-key", api_base=API_BASE, client=handler
+            )
+            polled = video_status(video_id=created.id, api_key="test-key", api_base=API_BASE, client=handler)
+            content = video_content(video_id=created.id, api_key="test-key", api_base=API_BASE, client=handler)
+
+        assert (created.status, polled.status, content) == ("queued", "completed", VIDEO_BYTES)
+
+
 class TestDashScopeVideoEnvironment:
-    def test_async_header_is_always_sent(self):
-        """DashScope rejects video-synthesis calls without X-DashScope-Async,
-        with 'current user api does not support synchronous calls'."""
-        headers = DashScopeVideoConfig().validate_environment(
-            headers={}, model="wan3.0-video", api_key="sk-test", litellm_params=GenericLiteLLMParams()
-        )
-
-        assert headers["X-DashScope-Async"] == "enable"
-        assert headers["Authorization"] == "Bearer sk-test"
-
     def test_api_key_from_litellm_params(self):
         headers = DashScopeVideoConfig().validate_environment(
             headers={}, model="wan3.0-video", api_key=None, litellm_params=GenericLiteLLMParams(api_key="sk-params")
