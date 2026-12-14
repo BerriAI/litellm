@@ -112062,9 +112062,9 @@
     },
     "fal_ai/mirelo-ai/sfx2.0/video-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated audio per sample; promotional 33% off rate through 2026-12-13 per the page; the standard rate of $0.015 per second applies from 2026-12-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10); mode and endpoint follow fal_ai/sonilo/v1.1/video-to-video-sound-effects"},
+        "metadata": {"comment":"per second of generated audio per sample; mode and endpoint follow fal_ai/sonilo/v1.1/video-to-video-sound-effects"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.01,
+        "output_cost_per_second": 0.015,
         "source": "https://fal.ai/models/mirelo-ai/sfx2.0/video-to-video",
         "supported_endpoints": [
             "/v1/videos"
