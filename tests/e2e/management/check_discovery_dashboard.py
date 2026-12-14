@@ -70,7 +70,7 @@ def check(page: Page) -> None:
     expect(title).to_have_text(inventory.agents[index].name)
     resource = dialog.locator("#facts").get_by_text(expected, exact=True)
     expect(resource).to_have_count(1)
-    for field in (title, resource):
+    for field in (title, dialog.locator("#facts"), resource):
         expect(field).to_be_visible()
         assert field.evaluate(
             "element => element.scrollWidth <= element.clientWidth && element.scrollHeight <= element.clientHeight"
