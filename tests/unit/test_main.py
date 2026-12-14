@@ -3105,6 +3105,134 @@ def test_openai_responses_bridge_drops_only_a_refused_effort_under_drop_params(
     assert request_body["reasoning"] == expected_reasoning
 
 
+_PERSISTENT_REASONING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+_FUNCTION_TOOL: Final = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+
+
+@pytest.fixture
+def persistent_reasoning_routes(
+    restore_model_registry, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> tuple[respx.Route, respx.Route]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_function_calling": True,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+                **capability,
+            }
+            for model, capability in (
+                ("gpt-6.3-persistent", {"supports_persistent_reasoning": True}),
+                ("gpt-6.3-transient", {}),
+            )
+        },
+        persist_across_reloads=False,
+    )
+    responses_route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
+    )
+    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        json=_OPENAI_CHAT_ANSWER
+    )
+    return responses_route, chat_route
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("tools", "expected_tools"),
+    [
+        ({}, [{"type": "clock"}]),
+        ({"tools": [{"type": "clock"}]}, [{"type": "clock"}]),
+        (
+            {"tools": [_FUNCTION_TOOL]},
+            [
+                {"type": "function", "name": "lookup", "parameters": {"type": "object"}, "strict": None, "description": None},
+                {"type": "clock"},
+            ],
+        ),
+    ],
+)
+def test_chat_sends_persistent_reasoning_to_responses_with_one_clock_tool(
+    drop_params: bool,
+    tools: dict[str, list[dict[str, object]]],
+    expected_tools: list[dict[str, object]],
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    response: Final = litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        drop_params=drop_params,
+        api_key="fake-key",
+        **tools,
+    )
+
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert request_body["reasoning"] == _PERSISTENT_REASONING
+    assert request_body["tools"] == expected_tools
+    assert not chat_route.called
+    assert response.choices[0].message.content == "hi"
+
+
+def test_chat_without_persistent_reasoning_adds_no_clock_tool(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="high",
+        api_key="fake-key",
+    )
+
+    assert not responses_route.called
+    assert "tools" not in json.loads(chat_route.calls[0].request.content)
+
+
+def test_chat_drops_persistent_reasoning_under_drop_params_for_a_model_without_it(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-transient",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(chat_route.calls[0].request.content)
+    assert "reasoning_effort" not in request_body
+    assert "tools" not in request_body
+    assert not responses_route.called
+
+
+def test_chat_rejects_persistent_reasoning_without_drop_params_for_a_model_without_it(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning_effort\.experimental"):
+        litellm.completion(
+            model="openai/gpt-6.3-transient",
+            messages=[{"role": "user", "content": "hello"}],
+            reasoning_effort=_PERSISTENT_REASONING,
+            api_key="fake-key",
+        )
+
+    assert not responses_route.called
+    assert not chat_route.called
+
+
 def test_openai_responses_bridge_drops_a_reasoning_effort_dict_for_a_model_without_reasoning(
     openai_responses_route: respx.Route,
 ):
@@ -4849,6 +4977,11 @@ def test_non_openai_responses_bridge_sends_the_whole_reasoning_effort_dict_with_
         ("perplexity", {"effort": "low", "mode": "standard", "context": "every_turn"}, {"effort": "low", "mode": "standard"}),
         ("xai", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low"}),
         ("fireworks_ai", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low"}),
+        (
+            "litellm_proxy",
+            {"effort": "low", "experimental": {"persistent": {"deadline": "24h"}}},
+            {"effort": "low", "experimental": {"persistent": {"deadline": "24h"}}},
+        ),
     ],
 )
 @pytest.mark.parametrize("summary", [{}, {"summary": "auto"}])

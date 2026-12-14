@@ -1632,7 +1632,7 @@ def _declared_values(values: Sequence[str] | None) -> frozenset[str | None] | No
     return None if values is None else frozenset(values)
 
 
-_REFUSABLE_REASONING_FIELDS: Final = frozenset({"mode", "context"})
+_REFUSABLE_REASONING_FIELDS: Final = frozenset({"mode", "context", "experimental"})
 
 
 def _openai_reasoning_field_values(model: str) -> ReasoningFieldValues:
@@ -1646,6 +1646,7 @@ def _openai_reasoning_field_values(model: str) -> ReasoningFieldValues:
             "summary": REASONING_SUMMARY_VALUES,
             "mode": _declared_values(model_info.get("reasoning_modes")),
             "context": _declared_values(model_info.get("reasoning_contexts")),
+            **_persistent_reasoning_values(model_info),
         }
     )
 
@@ -1657,11 +1658,20 @@ def _catalog_values(values: object) -> frozenset[str | None]:
     return frozenset(value for value in iter_items(values) if isinstance(value, str))
 
 
-def _declared_reasoning_values(row: Mapping[str, object] | None) -> Mapping[str, frozenset[str | None]]:
+def _persistent_reasoning_values(row: Mapping[str, object]) -> Mapping[str, None]:
+    return {"experimental": None} if row.get("supports_persistent_reasoning") is True else {}
+
+
+def _declared_reasoning_values(row: Mapping[str, object] | None) -> Mapping[str, frozenset[str | None] | None]:
     if row is None:
         return {}
     return {
-        field: _catalog_values(row[key]) for field, key in _CATALOG_REASONING_FIELDS if isinstance(row.get(key), list)
+        **{
+            field: _catalog_values(row[key])
+            for field, key in _CATALOG_REASONING_FIELDS
+            if isinstance(row.get(key), list)
+        },
+        **_persistent_reasoning_values(row),
     }
 
 

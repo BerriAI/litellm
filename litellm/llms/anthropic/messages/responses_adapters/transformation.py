@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     ANTHROPIC_DEFAULT_EFFORT,
+    is_hosted_clock_tool,
     reasoning_effort_from_thinking,
     requested_reasoning_effort_or,
 )
@@ -937,6 +938,8 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
     def _translate_tool_to_responses_api(tool_dict: Mapping[str, object]) -> dict[str, object]:
         if _is_web_search_tool(tool_dict):
             return _web_search_tool(tool_dict)
+        if is_hosted_clock_tool(tool_dict):
+            return {"type": "clock"}
         tool_name: Final = tool_dict.get("name", "")
         # Responses turns strict mode on when `strict` is omitted, silently rewriting
         # `required` to every property. Anthropic tools are non-strict unless asked.

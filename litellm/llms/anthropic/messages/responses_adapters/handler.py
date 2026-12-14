@@ -31,7 +31,11 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     prompt_cache_breakpoint_with_readable_mode,
     with_prompt_cache_breakpoint,
 )
-from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    reasoning_effort_level,
+    requests_persistent_reasoning,
+    with_persistent_reasoning_clock,
+)
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
 from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -469,6 +473,16 @@ def _reasoning_for_target(
     return reasoning if normalized == effort else {**reasoning_params, "effort": normalized}
 
 
+def _with_forwarded_persistent_reasoning(reasoning: object, forwarded_kwargs: Mapping[str, object]) -> object:
+    target: Final = as_str_mapping(reasoning)
+    forwarded: Final = as_str_mapping(forwarded_kwargs.get("reasoning")) or as_str_mapping(
+        forwarded_kwargs.get("reasoning_effort")
+    )
+    if target is None or forwarded is None or not requests_persistent_reasoning(forwarded):
+        return reasoning
+    return {**{key: value for key, value in target.items() if key != "effort"}, **forwarded}
+
+
 def _falls_back_to_budget(requested_reasoning: object, thinking: object) -> bool:
     thinking_params: Final = as_str_mapping(thinking)
     return (
@@ -756,7 +770,7 @@ def _build_responses_kwargs(
         anthropic_request, deployment_effort
     )
     if target_reasoning is not None and not client_effort_dropped:
-        responses_kwargs["reasoning"] = target_reasoning
+        responses_kwargs["reasoning"] = _with_forwarded_persistent_reasoning(target_reasoning, forwarded_kwargs)
 
     if stream:
         responses_kwargs["stream"] = True
@@ -808,7 +822,7 @@ def _build_responses_kwargs(
             *(item for item in deployment_include if item not in bridge_include),
         ]
 
-    return dict(with_long_instructions_in_input(responses_kwargs))
+    return dict(with_long_instructions_in_input(with_persistent_reasoning_clock(responses_kwargs)))
 
 
 _ResponsesKwargsFor: TypeAlias = Callable[[AnthropicRequestMessages], Mapping[str, object]]

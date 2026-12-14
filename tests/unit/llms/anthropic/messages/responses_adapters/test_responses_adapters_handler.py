@@ -2369,6 +2369,104 @@ async def _body_sent_upstream(
     return json.loads(upstream.calls[0].request.content)
 
 
+PERSISTENT_REASONING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+
+
+def _register_persistence(monkeypatch: pytest.MonkeyPatch, model: str, *, persistent: bool) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": "openai",
+            "mode": "responses",
+            "supports_reasoning": True,
+            "supports_persistent_reasoning": persistent,
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+        },
+    )
+    monkeypatch.setattr(litellm, "open_ai_chat_completion_models", {*litellm.open_ai_chat_completion_models, model})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    "thinking_fields",
+    [
+        {},
+        {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}},
+        {"thinking": {"type": "enabled", "budget_tokens": 2048}},
+    ],
+)
+@pytest.mark.parametrize(
+    "persistent_fields",
+    [{"reasoning_effort": PERSISTENT_REASONING}, {"extra_body": {"reasoning": PERSISTENT_REASONING}}],
+)
+async def test_messages_sends_persistent_reasoning_over_the_thinking_effort_with_one_clock_tool(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    drop_params: bool,
+    thinking_fields: dict[str, object],
+    persistent_fields: dict[str, object],
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        drop_params=drop_params,
+        **thinking_fields,
+        **persistent_fields,
+    )
+
+    assert body["reasoning"] == PERSISTENT_REASONING
+    assert body["tools"] == [{"type": "clock"}]
+
+
+@pytest.mark.asyncio
+async def test_messages_sends_an_anthropic_clock_tool_as_the_hosted_clock(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-persistent", persistent=True)
+
+    body: Final = await _body_sent_upstream(
+        respx_mock,
+        monkeypatch,
+        model="gpt-6.3-persistent",
+        reasoning_effort=PERSISTENT_REASONING,
+        tools=[{"type": "clock"}, {"name": "lookup", "input_schema": {"type": "object", "properties": {}}}],
+    )
+
+    assert body["tools"] == [
+        {"type": "clock"},
+        {"type": "function", "name": "lookup", "strict": False, "parameters": {"type": "object", "properties": {}}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("persistent", "request_fields"),
+    [
+        (True, {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}),
+        (False, {"reasoning_effort": PERSISTENT_REASONING, "drop_params": True}),
+        (False, {"reasoning_effort": PERSISTENT_REASONING, "thinking": {"type": "adaptive"}, "drop_params": True}),
+    ],
+)
+async def test_messages_adds_no_clock_tool_unless_persistent_reasoning_is_sent(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    persistent: bool,
+    request_fields: dict[str, object],
+) -> None:
+    _register_persistence(monkeypatch, "gpt-6.3-model", persistent=persistent)
+
+    body: Final = await _body_sent_upstream(respx_mock, monkeypatch, model="gpt-6.3-model", **request_fields)
+
+    assert "experimental" not in cast(Mapping[str, object], body.get("reasoning") or {})
+    assert "tools" not in body
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_fields",

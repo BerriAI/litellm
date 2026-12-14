@@ -13,7 +13,7 @@ from litellm.constants import (
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
 )
 from litellm.exceptions import UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.reasoning_effort_strength import DEFAULT_REASONING_EFFORT
 
 OpenAIStyleReasoningEffort = Literal["minimal", "low", "medium", "high"]
@@ -126,6 +126,35 @@ def reasoning_effort_level(reasoning_effort: object) -> str | None:
     fields: Final = as_str_mapping(reasoning_effort)
     level: Final = fields.get("effort") if fields is not None else reasoning_effort
     return level if isinstance(level, str) and level else None
+
+
+def requests_persistent_reasoning(reasoning: object) -> bool:
+    experimental: Final = as_str_mapping((as_str_mapping(reasoning) or {}).get("experimental"))
+    return experimental is not None and experimental.get("persistent") is not None
+
+
+def is_hosted_clock_tool(tool: object) -> bool:
+    return (as_str_mapping(tool) or {}).get("type") == "clock"
+
+
+def _sent_reasoning(request: Mapping[str, object]) -> object:
+    extra_body: Final = as_str_mapping(request.get("extra_body")) or {}
+    candidates: Final = (
+        extra_body.get("reasoning"),
+        extra_body.get("reasoning_effort"),
+        request.get("reasoning"),
+        request.get("reasoning_effort"),
+    )
+    return next((candidate for candidate in candidates if candidate is not None), None)
+
+
+def with_persistent_reasoning_clock(request: Mapping[str, object]) -> Mapping[str, object]:
+    if not requests_persistent_reasoning(_sent_reasoning(request)):
+        return request
+    tools: Final = as_object_list(request.get("tools")) or ()
+    if any(is_hosted_clock_tool(tool) for tool in tools):
+        return request
+    return {**request, "tools": [*tools, {"type": "clock"}]}
 
 
 def non_numeric_thinking_budget_error(budget: object) -> UnsupportedParamsError:
