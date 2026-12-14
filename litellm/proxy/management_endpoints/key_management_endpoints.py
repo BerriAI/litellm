@@ -5029,7 +5029,10 @@ async def update_key_fn(
 
         if response is None:
             raise ValueError("Failed to update key got response = None")
-        return {"key": key, **response["data"]}
+        response_data: Final = {
+            field: value for field, value in response["data"].items() if field != "key_alias_generated"
+        }
+        return {"key": key, **response_data}
         # update based on remaining passed in values
     except Exception as e:
         if fleet_key_id is not None:
