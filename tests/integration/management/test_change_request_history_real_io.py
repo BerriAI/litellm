@@ -2,7 +2,7 @@ import asyncio
 import os
 import uuid
 from collections.abc import Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack
 from typing import Final
 
 import psycopg
@@ -271,23 +271,30 @@ async def test_a_rollback_conflicts_if_the_live_agent_changes_during_the_write(
     async with isolated_world(monkeypatch) as world:
         agent_id: Final = await world.admin_agent({"tpm_limit": 1})
         await _patched(world, agent_id, {"tpm_limit": 2})
-        with psycopg.connect(os.environ["DATABASE_URL"]) as writer:
-            writer.execute(
-                'DELETE FROM "LiteLLM_AgentsTable" WHERE agent_id = %s'
-                if deleted
-                else 'UPDATE "LiteLLM_AgentsTable" SET version = 3, tpm_limit = 3 WHERE agent_id = %s',
-                (agent_id,),
-            )
-            rollback: Final = asyncio.ensure_future(world.engine.rollback(ADMIN, _rollback(agent_id, 1), BASE_URL))
-            await asyncio.to_thread(
-                eventually,
-                lambda: read_rows(
-                    "SELECT 1 FROM pg_stat_activity WHERE %s::integer = ANY(pg_blocking_pids(pid))",
-                    (str(writer.info.backend_pid),),
-                ),
-                bool,
-            )
-        result: Final = await rollback
+
+        async def cancel_rollback(task: asyncio.Future[object]) -> None:
+            _ = task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        async with AsyncExitStack() as cleanup:
+            with psycopg.connect(os.environ["DATABASE_URL"]) as writer:
+                writer.execute(
+                    'DELETE FROM "LiteLLM_AgentsTable" WHERE agent_id = %s'
+                    if deleted
+                    else 'UPDATE "LiteLLM_AgentsTable" SET version = 3, tpm_limit = 3 WHERE agent_id = %s',
+                    (agent_id,),
+                )
+                rollback: Final = asyncio.ensure_future(world.engine.rollback(ADMIN, _rollback(agent_id, 1), BASE_URL))
+                cleanup.push_async_callback(cancel_rollback, rollback)
+                await asyncio.to_thread(
+                    eventually,
+                    lambda: read_rows(
+                        "SELECT 1 FROM pg_stat_activity WHERE %s::integer = ANY(pg_blocking_pids(pid))",
+                        (str(writer.info.backend_pid),),
+                    ),
+                    bool,
+                )
+            result: Final = await rollback
         versions: Final = versions_of(agent_id)
         live: Final = agent_rows(agent_id)
     assert isinstance(result, Refusal)
