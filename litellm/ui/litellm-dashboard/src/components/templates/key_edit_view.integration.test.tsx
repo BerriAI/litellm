@@ -1101,6 +1101,16 @@ describe("KeyEditView", () => {
       expect(values).not.toHaveProperty("aliases");
       expect(dirtyFields).not.toContain("aliases");
     });
+
+    it("does not save the key when Enter is pressed in the new alias name field", async () => {
+      const onSubmit = renderKeyWithAliases({ "team-fast": "gpt-4o-mini" });
+
+      const aliasName = await screen.findByLabelText("Alias Name");
+      await userEvent.type(aliasName, "team-new{Enter}");
+
+      expect(aliasName).toHaveValue("team-new");
+      expect(onSubmit).not.toHaveBeenCalled();
+    });
   });
 
   it("should preserve a budget draft when the same key refreshes before saving", async () => {

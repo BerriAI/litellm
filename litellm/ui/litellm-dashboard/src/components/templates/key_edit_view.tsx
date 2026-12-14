@@ -464,12 +464,18 @@ function KeyEditSession({
                   t("keyDetail.keyEditView.fields.modelAliasesHint"),
                 )}
               </FieldLabel>
-              <ModelAliasManager
-                accessToken={accessToken || ""}
-                initialModelAliases={modelAliases}
-                onAliasUpdate={setModelAliases}
-                showExampleConfig={false}
-              />
+              <div
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && event.target instanceof HTMLInputElement) event.preventDefault();
+                }}
+              >
+                <ModelAliasManager
+                  accessToken={accessToken || ""}
+                  initialModelAliases={modelAliases}
+                  onAliasUpdate={setModelAliases}
+                  showExampleConfig={false}
+                />
+              </div>
             </Field>
           )}
 
