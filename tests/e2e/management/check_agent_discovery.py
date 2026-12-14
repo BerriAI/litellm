@@ -2,7 +2,6 @@ import logging
 import os
 import time
 from urllib.parse import quote, urlsplit
-from urllib.request import proxy_bypass
 
 from e2e_http import AuthHeaders, NoBody, UnauthorizedError, get_external, post_external, unwrap_status
 from pydantic import BaseModel
@@ -96,7 +95,9 @@ if __name__ == "__main__":
     url = urlsplit(origin)
     if url.scheme != "https" and (url.scheme != "http" or url.hostname != "127.0.0.1"):
         raise ValueError("use HTTPS or a loopback port forward")
-    if url.hostname == "127.0.0.1" and not proxy_bypass(url.hostname):
+    bypass = os.environ.get("no_proxy") or os.environ.get("NO_PROXY", "")
+    exclusions = {item.strip() for item in bypass.split(",")}
+    if url.hostname == "127.0.0.1" and not exclusions.intersection({"*", url.hostname}):
         raise ValueError("include 127.0.0.1 in NO_PROXY for local checks")
     root = origin + "/v1/discovery"
     assert isinstance(get_external(root + "/sources", response_type=NoBody, timeout=10), UnauthorizedError)
