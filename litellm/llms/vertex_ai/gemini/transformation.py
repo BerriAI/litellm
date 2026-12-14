@@ -1261,7 +1261,9 @@ def _in_tool_call_order(results: Sequence[tuple[int | None, Sequence[PartType]]]
 
     A result that names no call keeps the slot it arrived in, the rest fill the other slots in call order.
     """
-    matched: Final = iter(sorted((index, parts) for index, parts in results if index is not None))
+    matched: Final = iter(
+        sorted(((index, parts) for index, parts in results if index is not None), key=lambda result: result[0])
+    )
     return tuple(chain.from_iterable(parts if index is None else next(matched)[1] for index, parts in results))
 
 

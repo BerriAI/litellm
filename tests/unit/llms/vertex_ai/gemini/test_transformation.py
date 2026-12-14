@@ -1553,6 +1553,23 @@ def test_a_tool_result_that_names_no_call_keeps_its_place_among_reordered_result
     ]
 
 
+def test_tool_results_for_calls_that_share_an_id_keep_their_arrival_order() -> None:
+    shared_id_call: Final = {**_weather_call("Paris"), "id": "get_weather"}
+    messages: Final = [
+        {"role": "user", "content": "Weather in Paris, twice?"},
+        {"role": "assistant", "content": None, "tool_calls": [shared_id_call, shared_id_call]},
+        {"role": "tool", "tool_call_id": "get_weather", "content": "18C"},
+        {"role": "tool", "tool_call_id": "get_weather", "content": "19C"},
+    ]
+
+    contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
+
+    assert [part["function_response"]["response"] for part in contents[2]["parts"]] == [
+        {"content": "18C"},
+        {"content": "19C"},
+    ]
+
+
 def test_tool_result_cannot_answer_a_call_from_an_earlier_assistant_turn() -> None:
     messages: Final = [
         {"role": "user", "content": "Weather in Paris?"},
