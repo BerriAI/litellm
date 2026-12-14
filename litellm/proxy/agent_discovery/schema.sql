@@ -119,5 +119,6 @@ $$;
 
 DROP TRIGGER IF EXISTS discovery_sources_changed ON discovery.source;
 CREATE TRIGGER discovery_sources_changed
-AFTER INSERT OR DELETE OR UPDATE OF definition, retired ON discovery.source
+AFTER INSERT OR DELETE OR UPDATE OF definition, retired, revision, needs_refresh,
+    active_scan, published_at, pages, due, last_error, failures ON discovery.source
 FOR EACH ROW EXECUTE FUNCTION discovery.change_generation();
