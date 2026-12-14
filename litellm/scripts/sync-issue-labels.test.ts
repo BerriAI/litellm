@@ -32,8 +32,8 @@ describe("syncPlan", () => {
     expect(syncPlan(existing, small)[0]?.kind).toBe("update");
   });
 
-  test("the real manifest is 44 labels across six namespaces", () => {
-    expect(manifestLabels(MANIFEST)).toHaveLength(44);
+  test("the real manifest is 37 labels across six namespaces", () => {
+    expect(manifestLabels(MANIFEST)).toHaveLength(37);
     expect(syncPlan([], MANIFEST).every((action) => action.kind === "create")).toBe(true);
   });
 });

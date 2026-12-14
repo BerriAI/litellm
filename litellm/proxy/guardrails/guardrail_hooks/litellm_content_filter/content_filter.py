@@ -89,6 +89,8 @@ _StreamItemT = TypeVar("_StreamItemT")
 _JSON_ENTRIES: Final = TypeAdapter(list[object])
 GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
+_STREET_ADDRESS: Final = get_compiled_pattern("street_address")
+_STREET_ADDRESS_MASK: Final = re.compile(f"(?=({_STREET_ADDRESS.pattern}))", _STREET_ADDRESS.flags)
 
 
 WORD_NUMBER_MAP: Final = {
@@ -985,6 +987,10 @@ class ContentFilterGuardrail(CustomGuardrail):
         """Return all match spans for a pattern, applying contextual rules if required."""
 
         regex: Final[Pattern[str]] = pattern_entry["regex"]
+        if regex == _STREET_ADDRESS and pattern_entry["action"] == ContentFilterAction.MASK:
+            # A preceding number's window can end at "St" inside "St Louis Avenue".
+            return [match.span(1) for match in _STREET_ADDRESS_MASK.finditer(text)]
+
         keyword_regex: Final[Pattern[str] | None] = pattern_entry.get("keyword_regex")
         allow_word_numbers: Final[bool] = pattern_entry.get("allow_word_numbers", False)
 

@@ -351,6 +351,14 @@ class TestContentFilterGuardrail:
 
         assert outputs.get("texts") == ["1 " * 168 + "[STREET_ADDRESS_REDACTED]"]
 
+        instructions: Final = "Order 42 " + "word " * 31
+        overlap: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [instructions + "123 St Louis Avenue, suite A"]},
+            request_data={},
+            input_type="request",
+        )
+        assert overlap.get("texts") == ["Order [STREET_ADDRESS_REDACTED], suite A"]
+
     @pytest.mark.asyncio
     async def test_apply_guardrail_street_address_block_on_ordinary_address(self) -> None:
         guardrail: Final = ContentFilterGuardrail(
@@ -375,7 +383,7 @@ class TestContentFilterGuardrail:
         assert "street_address" in str(exc_info.value.detail)
 
     @pytest.mark.asyncio
-    async def test_apply_guardrail_street_name_beyond_the_cap_is_not_blocked_by_the_prebuilt_pattern(self) -> None:
+    async def test_prebuilt_street_pattern_skips_names_past_the_cap(self) -> None:
         guardrail: Final = ContentFilterGuardrail(
             guardrail_name="test-street-cap",
             patterns=[
@@ -386,7 +394,9 @@ class TestContentFilterGuardrail:
         )
         text: Final = "At 7 " + "word " * 33 + "Street we met"
 
-        outputs: Final = await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
+        outputs: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [text]}, request_data={}, input_type="request"
+        )
 
         assert outputs.get("texts") == [text]
 
@@ -398,7 +408,10 @@ class TestContentFilterGuardrail:
                 ContentFilterPattern(
                     pattern_type="regex",
                     name="street_address",
-                    pattern=r"\b\d{1,6}\s+[A-Za-z0-9][A-Za-z0-9\s.'-]*\s+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Way|Court|Ct|Place|Pl|Circle|Cir)\b",
+                    pattern=(
+                        r"\b\d{1,6}\s+[A-Za-z0-9][A-Za-z0-9\s.'-]*\s+"
+                        r"(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Way|Court|Ct|Place|Pl|Circle|Cir)\b"
+                    ),
                     action=ContentFilterAction.BLOCK,
                 )
             ],

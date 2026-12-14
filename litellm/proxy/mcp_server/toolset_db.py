@@ -8,6 +8,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import MCPToolsetRepository
 from litellm.types.mcp_server.mcp_toolset import (
     MCPToolset,
@@ -67,7 +68,7 @@ class MCPToolsetTable(Protocol):
 
 def _toolset_table(prisma_client: PrismaClient, *, use_writer: bool = False) -> MCPToolsetTable:
     """The toolset table actions of the prisma client."""
-    return MCPToolsetRepository(prisma_client, use_writer=use_writer).table
+    return MCPToolsetRepository(prisma_client, use_writer=use_writer or strict_cache_refill()).table
 
 
 def _toolset_from_row(row: MCPToolsetRow) -> MCPToolset:
@@ -110,12 +111,13 @@ async def list_mcp_toolsets(
     *,
     use_writer: bool = False,
 ) -> Sequence[MCPToolset]:
+    strict_writer: Final = use_writer or strict_cache_refill()
     try:
         where: Final[Mapping[str, object]] = {} if toolset_ids is None else {"toolset_id": {"in": toolset_ids}}
-        rows: Final = await _toolset_table(prisma_client, use_writer=use_writer).find_many(where=where)
+        rows: Final = await _toolset_table(prisma_client, use_writer=strict_writer).find_many(where=where)
         return [_toolset_from_row(r) for r in rows]
     except Exception as e:
-        if use_writer:
+        if strict_writer:
             raise
         verbose_proxy_logger.warning("litellm.proxy.mcp_server.toolset_db::list_mcp_toolsets - %s", e)
         return []
