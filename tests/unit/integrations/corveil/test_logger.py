@@ -5,6 +5,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
@@ -17,6 +18,7 @@ from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.integrations.corveil import CorveilLogger
 from litellm.integrations.corveil import logger as corveil_logger
 from litellm.integrations.corveil.conversation import owned_conversation_id
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.integrations.corveil import CorveilSettings
 
@@ -747,6 +749,40 @@ def test_the_callback_name_loads_this_logger() -> None:
     logger: Final = _init_custom_logger_compatible_class("corveil", internal_usage_cache=None, llm_router=None)
 
     assert isinstance(logger, CorveilLogger)
+
+
+def _dashboard_config() -> dict:
+    path: Final = Path(litellm.__file__).parent / "integrations" / "callback_configs.json"
+    return next(config for config in json.loads(path.read_text()) if config["id"] == "corveil")
+
+
+def test_corveil_is_offered_in_the_ui_callback_registry() -> None:
+    from litellm.proxy._types import AllCallbacks
+
+    entry: Final = AllCallbacks().corveil
+
+    assert entry.litellm_callback_name == "corveil"
+    assert entry.ui_callback_name == "Corveil"
+
+
+def test_the_dashboard_dropdown_asks_for_a_secret_key_and_an_optional_url() -> None:
+    entry: Final = _dashboard_config()
+
+    assert entry["displayName"] == "Corveil"
+    assert entry["dynamic_params"]["CORVEIL_API_KEY"]["type"] == "password"
+    assert entry["dynamic_params"]["CORVEIL_API_KEY"]["required"] is True
+    assert entry["dynamic_params"]["CORVEIL_URL"]["required"] is False
+
+
+def test_the_dropdown_fields_are_the_env_vars_the_logger_reads() -> None:
+    assert tuple(_dashboard_config()["dynamic_params"]) == tuple(CustomLogger.get_callback_env_vars("corveil"))
+
+
+def test_the_dropdown_logo_asset_exists() -> None:
+    logo: Final = _dashboard_config()["logo"]
+    asset: Final = Path(litellm.__file__).parent / "ui" / "litellm-dashboard" / "public" / "assets" / "logos" / logo
+
+    assert asset.is_file()
 
 
 def test_litellm_requests_reach_the_conversation(monkeypatch: pytest.MonkeyPatch) -> None:
