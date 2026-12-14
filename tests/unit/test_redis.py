@@ -3528,23 +3528,24 @@ def test_password_refresh_keeps_main_s_rule_that_a_url_password_wins_over_the_pa
     assert redis_kwargs["url"] == "rediss://cache.example.com:6380"
 
 
-def test_password_refresh_re_reads_a_url_held_password_for_a_cluster_too(
-    clean_redis_environment: None, password_read_every_connection: None
+@pytest.mark.parametrize(
+    "url",
+    [_url_with_credentials("url-user"), f"rediss://cache.example.com:6380?password={_URL_PASSWORD}"],
+    ids=["password in the userinfo", "password in the query"],
+)
+def test_password_refresh_does_not_hand_a_cluster_url_s_password_to_the_clients_that_ignore_the_url(
+    clean_redis_environment: None, password_read_every_connection: None, url: str
 ) -> None:
-    """redis-py's cluster client also takes the password out of a url it is given, so main uses the url's password
-    there as well."""
-    with patch.dict(os.environ, {"CACHE_URL": _url_with_credentials("url-user")}):
-        redis_kwargs = merge_redis_kwargs(
-            {
-                "url": "os.environ/CACHE_URL",
-                "startup_nodes": [{"host": "cache.example.com", "port": 6380}],
-                "password_refresh": True,
-            }
-        )
-        credentials = redis_kwargs["credential_provider"].get_credentials()
+    """Only redis-py's sync cluster client reads a url. The async and native cluster clients connect to
+    `startup_nodes` with the `ssl` and `password` settings, so a `rediss://` url's password must not reach them."""
+    cluster = {"url": "os.environ/CACHE_URL", "startup_nodes": [{"host": "cache.example.com", "port": 6380}]}
+    with patch.dict(os.environ, {"CACHE_URL": url}):
+        refreshed = merge_redis_kwargs({**cluster, "password_refresh": True})
+        async_client = get_redis_async_client(**cluster, password_refresh=True)
 
-    assert credentials == ("url-user", _URL_PASSWORD)
-    assert redis_kwargs["url"] == "rediss://cache.example.com:6380"
+        assert refreshed == merge_redis_kwargs(cluster)
+    assert async_client.connection_kwargs.get("credential_provider") is None
+    assert async_client.connection_kwargs.get("password") is None
 
 
 def test_password_refresh_leaves_a_url_without_a_password_as_main_does(clean_redis_environment: None) -> None:

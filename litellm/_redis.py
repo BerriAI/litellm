@@ -714,6 +714,13 @@ def _with_refreshing_password(
     url_username, url_password = _url_credentials(merged)
     username: Final = _setting_text(merged, "username") or url_username
     has_url: Final = _setting_text(merged, "url") is not None
+    if has_url and url_password and merged.get("startup_nodes"):
+        _warn_once(
+            "Redis password_refresh is on, but this Redis Cluster config holds its password in the url, which only "
+            "the sync cluster client reads, so that password stays fixed. Set the `password` setting to have the "
+            "cluster password re-read."
+        )
+        return None
     if has_url and url_password:
         url_secret: Final = _refreshed_secret_name(configured_url, _DEFAULT_URL_SECRET, "Redis url with a password")
         if url_secret is None:
