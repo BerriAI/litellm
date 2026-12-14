@@ -268,6 +268,42 @@ torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"""
             id="reason_already_in_the_message",
         ),
         pytest.param(
+            "lookup failed\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "KeyError: 'deployment'\n\n"
+            "During handling of the above exception, another exception occurred:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 5, in handler\n'
+            "ValueError: no healthy deployment\n\n"
+            "The above exception was the direct cause of the following exception:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 7, in handler\n'
+            "RuntimeError: routing gave up",
+            "lookup failed RuntimeError: routing gave up",
+            id="chained_traceback_keeps_the_final_reason",
+        ),
+        pytest.param(
+            "first failed\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "KeyError: 'deployment'\n"
+            "second failed\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 5, in handler\n'
+            "ValueError: no healthy deployment\n\n"
+            "During handling of the above exception, another exception occurred:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 7, in handler\n'
+            "RuntimeError: routing gave up",
+            "first failed KeyError: 'deployment'",
+            id="later_chain_does_not_replace_the_first_reason",
+        ),
+        pytest.param(
+            "litellm.BadRequestError: invalid request\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "ValueError: invalid",
+            "litellm.BadRequestError: invalid request ValueError: invalid",
+            id="reason_text_inside_the_message_is_still_kept",
+        ),
+        pytest.param(
             "upstream failed Traceback (most recent call last): see the log\nValueError: boom",
             "upstream failed",
             id="marker_line_that_is_not_a_python_traceback",

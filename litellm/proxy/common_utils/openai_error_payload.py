@@ -6,6 +6,7 @@ import json
 import re
 import sys
 from collections.abc import Mapping
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -22,6 +23,7 @@ from litellm.constants import (
     STRINGIFIED_NONE,
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
+from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import error_status_code, http_error_status
 from litellm.llms.openai.common_utils import create_may_already_exist
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, proxy_exception_status_code
@@ -387,7 +389,13 @@ def with_notice_when_the_create_may_exist(
 
 
 def no_retry_headers_for_attribute_errors(exc: BaseException) -> Mapping[str, str]:
-    if any(isinstance(link, AttributeError) for link in exception_chain(exc)):
+    links: Final = tuple(exception_chain(exc))
+    wrapped_links: Final = chain.from_iterable(
+        exception_chain(link.original_exception)
+        for link in links
+        if isinstance(link, MidStreamFallbackError) and link.original_exception is not None
+    )
+    if any(isinstance(link, AttributeError) for link in chain(links, wrapped_links)):
         return MappingProxyType({SHOULD_RETRY_HEADER: "false"})
     return MappingProxyType({})
 

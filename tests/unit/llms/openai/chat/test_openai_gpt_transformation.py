@@ -179,7 +179,7 @@ def test_a_bare_string_content_part_reaches_openai_unchanged(respx_mock: respx.M
         litellm.completion(
             model="gpt-4o-mini",
             messages=copy.deepcopy(_BARE_STRING_PART_MESSAGES),
-            api_key="sk-openai-test",
+            api_key="<API_KEY>",
             max_retries=0,
         )
 

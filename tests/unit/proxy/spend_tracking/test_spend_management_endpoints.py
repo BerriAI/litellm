@@ -4794,7 +4794,7 @@ def test_spend_route_failure_keeps_its_traceback_in_the_proxy_log_only(
     caplog.set_level(logging.ERROR, logger=verbose_proxy_logger.name)
 
     try:
-        response: Final = client.get(route, headers={"Authorization": "Bearer sk-test"})
+        response: Final = client.get(route, headers={"Authorization": "Bearer <API_KEY>"})
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
