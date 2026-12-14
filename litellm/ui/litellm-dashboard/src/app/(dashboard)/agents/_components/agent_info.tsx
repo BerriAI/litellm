@@ -281,6 +281,10 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({
           const editable = !usesDynamicFields || name === "description";
           return hasCard && editable && editOptions.isDirty(name);
         });
+        if (expectedVersion === undefined && Object.hasOwn(cardEdits, "skills")) {
+          toast.error(t("agents.info.toasts.missingSkillVersion"));
+          return;
+        }
         const change = proposalChange(
           {
             agent_name: submitted.agent_name,
@@ -375,11 +379,13 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({
   const renamed = previousName != null && previousName !== agent.agent_name;
   const changedSinceReview =
     revision && agent.updated_at && Date.parse(agent.updated_at) > Date.parse(revision.created_at);
-  const revisionChanged = revision?.out_of_date || renamed || changedSinceReview;
+  const differentVersion =
+    revision && agent.resourceVersion !== undefined && agent.resourceVersion !== revision.made_from;
+  const revisionChanged = revision?.out_of_date || renamed || changedSinceReview || differentVersion;
 
   const startEditing = () => {
     setAppliedDiscoveredSelection(null);
-    setExpectedVersion(revisionChanged ? undefined : revision?.made_from);
+    setExpectedVersion(revision && !revisionChanged ? revision.made_from : agent.resourceVersion);
     if (proposing && revision) {
       const draft = revisionChanged
         ? proposalDraft({ ...revision, out_of_date: true })

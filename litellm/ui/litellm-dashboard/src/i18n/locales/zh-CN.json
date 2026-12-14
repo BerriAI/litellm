@@ -773,6 +773,7 @@
     "info": {
       "toasts": {
         "loadFailed": "加载智能体信息失败",
+        "missingSkillVersion": "更改技能前，请重新加载智能体以确认其版本。",
         "updated": "智能体已更新",
         "updateFailed": "更新智能体失败"
       },

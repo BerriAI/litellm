@@ -652,6 +652,18 @@ describe("AgentInfoView update payload", () => {
       });
     });
 
+    it("does not replace skills if the proxy did not return the version being edited", async () => {
+      const { user } = renderProposer();
+      await openEditor(user);
+      await user.click(screen.getByRole("button", { name: /Skills/ }));
+      fireEvent.change(screen.getByLabelText("Skill Name"), { target: { value: "Help" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("Reload the agent to verify its version before changing skills."),
+      );
+      expect(networking.proposeAgentChangeCall).not.toHaveBeenCalled();
+    });
+
     it("sends just the edited fields and keeps sparse skills when teams load after the agent", async () => {
       const skill = {
         id: "chat",
@@ -668,7 +680,11 @@ describe("AgentInfoView update payload", () => {
         skills: [skill],
         provider: { organization: "Example", url: "https://example.org" },
       };
-      vi.mocked(networking.getAgentInfo).mockResolvedValue({ ...A2A_AGENT, agent_card_params: card } as never);
+      vi.mocked(networking.getAgentInfo).mockResolvedValue({
+        ...A2A_AGENT,
+        agent_card_params: card,
+        resourceVersion: 5,
+      } as never);
       const { user, setTeams } = renderProposer([]);
       await screen.findByRole("tab", { name: "Overview" });
       setTeams([platform]);
@@ -685,6 +701,7 @@ describe("AgentInfoView update payload", () => {
       fireEvent.change(screen.getByLabelText("Skill Name"), { target: { value: "Help" } });
       await user.click(screen.getByRole("button", { name: "Propose Changes" }));
       await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(2));
+      expect(vi.mocked(networking.proposeAgentChangeCall).mock.calls[1][1].expectedVersion).toBe(5);
       const change = vi.mocked(networking.proposeAgentChangeCall).mock.calls[1][1].change;
       expect(networking.getAgentInfo).not.toHaveBeenCalled();
       expect(JSON.parse(JSON.stringify(change))).toStrictEqual({

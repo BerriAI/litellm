@@ -4,7 +4,7 @@ import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { jsonResponse } from "../../../../../tests/test-utils";
-import { proposeAgentChangeCall } from "@/components/networking";
+import { getAgentInfo, proposeAgentChangeCall } from "@/components/networking";
 import { useChangeRequests } from "./useChangeRequests";
 
 const PROPOSAL = {
@@ -56,6 +56,13 @@ describe("useChangeRequests over HTTP", () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(String(url)).toContain("/v1/change_requests?status=proposed");
     expect(init.headers).toMatchObject({ Authorization: "Bearer tok" });
+  });
+
+  it.each([0, 5])("loads the agent and its version %i from the same response", async (version) => {
+    const response = jsonResponse({ agent_id: "agent-1", agent_name: "billing", agent_card_params: {} });
+    response.headers.set("x-litellm-agent-version", String(version));
+    fetchMock.mockResolvedValue(response);
+    expect(await getAgentInfo("tok", "agent-1")).toMatchObject({ agent_name: "billing", resourceVersion: version });
   });
 
   it.each([0, 5])("submits the version used to seed a revision from v%s", async (expectedVersion) => {

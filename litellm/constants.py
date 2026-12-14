@@ -365,7 +365,9 @@ MCP_STDIO_ALLOWED_COMMANDS: Final[frozenset] = frozenset(
 MCP_TOKEN_EXCHANGE_CACHE_MAX_SIZE: Final = get_env_int("MCP_TOKEN_EXCHANGE_CACHE_MAX_SIZE", 500)
 
 SEMANTIC_CACHE_SCOPE_HEADER: Final = "x-litellm-cache-scope"
+AGENT_VERSION_HEADER: Final = "x-litellm-agent-version"
 LITELLM_UI_ALLOW_HEADERS: Final = [
+    AGENT_VERSION_HEADER,
     "x-litellm-semantic-filter",
     "x-litellm-semantic-filter-tools",
     "x-litellm-adaptive-router-model",

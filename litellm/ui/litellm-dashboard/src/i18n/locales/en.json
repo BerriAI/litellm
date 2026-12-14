@@ -1093,6 +1093,7 @@
     "info": {
       "toasts": {
         "loadFailed": "Failed to load agent information",
+        "missingSkillVersion": "Reload the agent to verify its version before changing skills.",
         "updated": "Agent updated successfully",
         "updateFailed": "Failed to update agent",
         "proposed": "Change proposed. An admin will review it before it goes live.",
