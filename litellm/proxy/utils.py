@@ -11793,7 +11793,11 @@ async def get_available_models_for_user(
     )
 
     key_access_group_models: Final = get_team_models(
-        team_models=list(access_group_models.key),
+        team_models=[
+            model
+            for model in access_group_models.key
+            if user_api_key_dict.team_id is not None or model != SpecialModelNames.all_team_models.value
+        ],
         proxy_model_list=proxy_model_list,
         model_access_groups=model_access_groups,
         include_model_access_groups=include_model_access_groups,

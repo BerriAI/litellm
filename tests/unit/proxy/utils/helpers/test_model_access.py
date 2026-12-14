@@ -658,6 +658,49 @@ async def test_get_available_models_for_user_lists_the_models_of_a_tag_inside_an
     assert result == ["tagged-model"]
 
 
+@pytest.mark.asyncio
+async def test_get_available_models_for_user_lists_nothing_for_all_team_models_in_the_access_group_of_a_key_without_a_team(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.models.access_group import LiteLLM_AccessGroupTable
+    from litellm.proxy.auth.auth_checks import cache_access_object
+    from litellm.proxy.utils import ProxyLogging, UserApiKeyCache
+
+    key_hash: Final = hash_token("test-key")
+    user_api_key_cache: Final = UserApiKeyCache()
+    await cache_access_object(
+        access_group_id="ag-1",
+        access_group_table=LiteLLM_AccessGroupTable(
+            access_group_id="ag-1",
+            access_group_name="sentinel-group",
+            access_model_names=["all-team-models"],
+            assigned_key_ids=[key_hash],
+        ),
+        user_api_key_cache=user_api_key_cache,
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "model-a", "litellm_params": {"model": "openai/a", "mock_response": "pong"}},
+            {"model_name": "model-b", "litellm_params": {"model": "openai/b", "mock_response": "pong"}},
+        ]
+    )
+
+    result: Final = await get_available_models_for_user(
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key=key_hash, user_id="user-1", models=["model-a"], access_group_ids=["ag-1"]
+        ),
+        llm_router=router,
+        general_settings={},
+        user_model=None,
+        prisma_client=MagicMock(),
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=user_api_key_cache),
+        user_api_key_cache=user_api_key_cache,
+    )
+    assert result == ["model-a"]
+
+
 def _agent_ceiling(models: frozenset[str] | None):
     from litellm.proxy.agent_endpoints.auth.agent_access_groups import AgentAccessGroupCeiling
 
