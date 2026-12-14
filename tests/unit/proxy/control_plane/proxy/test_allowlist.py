@@ -4,7 +4,7 @@ from typing import Final
 import pytest
 from fastapi import APIRouter, FastAPI, params
 from fastapi.routing import APIRoute
-from starlette.routing import BaseRoute
+from starlette.routing import BaseRoute, Match
 
 from litellm.proxy.auth.route_checks import _SELF_SCOPED_CREDENTIAL_ROUTES
 from litellm.proxy.control_plane.proxy.allowlist import (
@@ -19,7 +19,7 @@ from litellm.proxy.control_plane.proxy.allowlist import (
     route_table,
     unmarked_routes,
 )
-from litellm.proxy.route_metadata import RouteCategory, include_router, route_category
+from litellm.proxy.route_metadata import RouteCategory, category_of, include_router, route_category
 
 
 @pytest.fixture(scope="module")
@@ -189,6 +189,27 @@ def test_a_literal_route_shadows_a_path_parameter_of_another_category() -> None:
 )
 def test_management_routes_the_dataplane_serves_are_allowed(method: str, path: str) -> None:
     assert decide(method, path) == Allowed("/" + path.lstrip("/"))
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/fallback/v1/files"),
+        ("GET", "/fallback/v1/files/file-id"),
+        ("GET", "/fallback/v1/files/file-id/content"),
+        ("DELETE", "/fallback/v1/files/file-id"),
+        ("GET", "/fallback/v1/batches"),
+        ("GET", "/fallback/v1/batches/batch-id"),
+    ],
+)
+def test_an_allowed_fallback_path_shaped_like_a_provider_file_or_batch_route_is_served_by_a_management_route(
+    dataplane_routes: tuple[BaseRoute, ...], method: str, path: str
+) -> None:
+    scope: Final = {"type": "http", "method": method, "path": path}
+    serving: Final = next(route for route in _api_routes(dataplane_routes) if route.matches(scope)[0] is Match.FULL)
+
+    assert decide(method, path) == Allowed(path)
+    assert category_of(serving) is RouteCategory.MANAGEMENT, serving.path
 
 
 @pytest.mark.parametrize(
