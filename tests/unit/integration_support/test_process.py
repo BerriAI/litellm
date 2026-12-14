@@ -143,6 +143,19 @@ def test_pool_limit_for_prisma_refuses_fewer_than_one_prisma_connection(prisma: 
         pool_limit_for_prisma(prisma)
 
 
+@pytest.mark.parametrize(("ledger", "limit"), ((True, 6), (False, 4)))
+def test_worker_configuration_budgets_two_prisma_connections_whether_or_not_the_ledger_is_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ledger: bool, limit: int
+) -> None:
+    monkeypatch.setenv("INTEGRATION_WORKER_ISOLATION", "1")
+    source: Final = tmp_path / "source.yaml"
+    source.write_text(yaml.safe_dump({"general_settings": {"use_spend_logs_ledger": ledger}}))
+    configured: Final = worker_configuration(source, tmp_path / "worker")
+    assert yaml.safe_load(configured.read_text()) == {
+        "general_settings": {"database_connection_pool_limit": limit, "use_spend_logs_ledger": ledger}
+    }
+
+
 @pytest.mark.parametrize("limit", (1, 5, 0, None, "", "bad"))
 def test_worker_configuration_preserves_explicit_pool_limits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, limit: int | str | None
