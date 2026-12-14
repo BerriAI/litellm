@@ -14,7 +14,7 @@ import zlib
 from bisect import bisect_left
 from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from functools import partial
 from itertools import accumulate, chain
 from queue import SimpleQueue
@@ -62,6 +62,7 @@ from litellm.litellm_core_utils.token_counter import (
     offload_token_count,
     openai_tokenizer_encoding,
     pdf_count_budget,
+    shared_pdf_reads,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
@@ -3786,13 +3787,17 @@ def test_a_line_wrapped_base64_pdf_keeps_its_page_price():
     assert _pdf_cost("", wrapped, _as_pdf_file) == _text_cost("", _REVENUE_LINE) + 2 * 1534
 
 
-def _counts_within_pdf_work(pdf_base64: str, max_work: int) -> bool:
+def _counts_pdfs_within_pdf_work(pdfs_base64: Sequence[str], max_work: int) -> bool:
     with pdf_count_budget(max_work):
         try:
-            _count_user_content([_as_pdf_document(pdf_base64)])
+            _count_user_content([_as_pdf_document(pdf_base64) for pdf_base64 in pdfs_base64])
         except PdfCountBudgetExceeded:
             return False
     return True
+
+
+def _counts_within_pdf_work(pdf_base64: str, max_work: int) -> bool:
+    return _counts_pdfs_within_pdf_work((pdf_base64,), max_work)
 
 
 def _least_pdf_work_that_counts(pdf_base64: str) -> int:
@@ -3865,7 +3870,6 @@ def _pdf_with_object_stream(
     body: bytes,
     looked_up: int = 8,
     reads: int = 1,
-    page_keys: bytes = b"",
     size: int = 10,
     xref_padding: int = 0,
     compress_xref: bool = False,
@@ -3882,10 +3886,8 @@ def _pdf_with_object_stream(
         f"<< /Length {len(text)} >>\nstream\n".encode() + text + b"\nendstream",
         (
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
-            f"/Contents [4 0 R{f' {looked_up} 0 R' * reads}] "
-        ).encode()
-        + page_keys
-        + b" >>",
+            f"/Contents [4 0 R{f' {looked_up} 0 R' * reads}] >>"
+        ).encode(),
         f"<< /Type /ObjStm /N {len(index.split()) // 2} /First {len(index)} /Length {len(held)} >>\nstream\n".encode()
         + held
         + b"\nendstream",
@@ -3945,18 +3947,43 @@ def _without_a_usable_startxref(pdf_base64: str, trailing: bytes = b"") -> str:
     return base64.b64encode(before + trailing + b"startxref\n1\n%%EOF\n").decode()
 
 
-@pytest.mark.parametrize(
-    "place, page_reads", [(str, 1), (_without_a_usable_startxref, 3)], ids=["placed", "found_by_a_scan"]
-)
-def test_reads_of_the_pdf_file_past_one_for_each_of_its_bytes_add_to_the_pdf_work_it_needs(
-    place: Callable[[str], str], page_reads: int
-):
-    string_bytes: Final = 20_000
-    extra_work: Final = _least_pdf_work_that_counts(
-        place(_pdf_with_object_stream(b"9 0 ", b"null", 9, page_keys=b"/Note (" + b"a" * string_bytes + b")"))
-    ) - _least_pdf_work_that_counts(place(_pdf_with_object_stream(b"9 0 ", b"null", 9)))
+def _pdf_with_a_note(note_bytes: int, padding: int = 0, line: str = _REVENUE_LINE) -> str:
+    unread_stream: Final = f"<< /Length {padding} >>\nstream\n".encode() + b"%" * padding + b"\nendstream"
+    return _pdf_base64(
+        (line,),
+        xobjects=(unread_stream,),
+        page_resources=f"<< /Font << /F1 3 0 R >> /Note ({'a' * note_bytes}) >>",
+    )
 
-    assert abs(extra_work - (page_reads - 1) * string_bytes) < string_bytes // 10
+
+@pytest.mark.parametrize("place", [str, _without_a_usable_startxref], ids=["placed", "found_by_a_scan"])
+@pytest.mark.parametrize("padding", [0, 1_000_000], ids=["small_file", "large_file"])
+def test_reads_of_the_pdf_file_past_a_share_each_count_gets_add_to_the_pdf_work_it_needs(
+    place: Callable[[str], str], padding: int
+):
+    least: Final = _least_pdf_work_that_counts(place(_pdf_with_a_note(0, padding)))
+
+    assert _counts_within_pdf_work(place(_pdf_with_a_note(20_000, padding)), least + 10_000)
+    assert not _counts_within_pdf_work(place(_pdf_with_a_note(400_000, padding)), least + 100_000)
+
+
+@pytest.mark.parametrize("reads", [nullcontext, shared_pdf_reads], ids=["own_reads", "shared_reads"])
+def test_the_pdfs_in_one_count_share_the_reads_of_the_pdf_file_it_gets_free(
+    reads: Callable[[], AbstractContextManager[None]],
+):
+    pdfs: Final = tuple(_pdf_with_a_note(60_000, line=line) for line in ("first", "second", "third"))
+
+    with reads():
+        assert all(_counts_within_pdf_work(pdf, 10_000) for pdf in pdfs)
+        assert not _counts_pdfs_within_pdf_work(pdfs, 50_000)
+
+
+def test_each_token_in_an_object_stream_adds_to_the_pdf_work_it_needs():
+    tokens: Final = _pdf_with_object_stream(b"9 0 ", b"[" + b"()" * 50_000 + b"]", 9)
+    spaces: Final = _pdf_with_object_stream(b"9 0 ", b"[" + b" " * 100_000 + b"]", 9)
+
+    assert _counts_within_pdf_work(spaces, 110_000)
+    assert not _counts_within_pdf_work(tokens, 200_000)
 
 
 def test_the_pdf_work_a_cross_reference_stream_needs_grows_with_the_entries_it_declares():

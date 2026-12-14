@@ -1903,9 +1903,15 @@ class _PdfPageText:
 
 
 @dataclass(frozen=True, slots=True)
+class _PdfReading:
+    work_left: int
+    free_parse_work: int
+
+
+@dataclass(frozen=True, slots=True)
 class _PdfRead:
     pages: tuple[_PdfPageText, ...] | None
-    work: int
+    reading: _PdfReading | None
 
 
 def _openai_pdf_page_tokens(
@@ -1953,18 +1959,15 @@ class PdfCountBudgetExceeded(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class _PdfReading:
-    work_left: int
-
-
-@dataclass(frozen=True, slots=True)
 class _PdfWidthScan:
     skip: int
     entries: int
 
 
 _pdf_reading: Final[ContextVar[_PdfReading | None]] = ContextVar("pdf_reading", default=None)
-_pdf_reads: Final[ContextVar[Callable[[str, int | None], _PdfRead] | None]] = ContextVar("pdf_reads", default=None)
+_pdf_reads: Final[ContextVar[Callable[[str, _PdfReading | None], _PdfRead] | None]] = ContextVar(
+    "pdf_reads", default=None
+)
 _NO_PDF_RESOURCES: Final[Mapping[str, object]] = MappingProxyType({})
 _PDF_FONT_PROGRAMS: Final = ("/FontFile", "/FontFile3")
 _PDF_FONT_PROGRAM_LENGTHS: Final = ("/Length1", "/Length2", "/Length3")
@@ -1979,6 +1982,9 @@ _PDF_CONTENT_STREAM_WORK: Final = 8
 _PDF_UNJOINED_CONTENT_WORK: Final = 128
 _PDF_SCAN_BYTES_PER_WORK: Final = 64
 _PDF_READS_PER_CHARGE: Final = 256
+_PDF_READ_WORK: Final = 2
+_PDF_FREE_PARSE_WORK: Final = 196_608
+_PDF_OBJECT_STREAM_TOKEN_WORK: Final = 5
 _PDF_XREF_ENTRY_WORK: Final = 16
 _PDF_XREF_ENTRIES_PER_WORK: Final = 4
 _PDF_FILTER_INPUT_BYTES_PER_WORK: Final[Mapping[str, int]] = MappingProxyType(
@@ -2007,8 +2013,9 @@ _PDF_MAX_CID_WIDTH_RANGE: Final = 65_536
 @contextmanager
 def pdf_count_budget(max_work: int) -> Generator[None]:
     """Counts inline PDFs only while reading their text takes at most `max_work` units, one per content, CMap or object
-    stream byte pypdf parses and per read of the file plus more per content token, page, font and form."""
-    token: Final = _pdf_reading.set(_PdfReading(max_work))
+    stream byte pypdf parses plus more per content token, page, font and form, and two per read of the file and five
+    per object stream token past a share of those every count gets free."""
+    token: Final = _pdf_reading.set(_PdfReading(max_work, _PDF_FREE_PARSE_WORK))
     try:
         yield
     finally:
@@ -2035,13 +2042,27 @@ def _spend_pdf_work(units: int) -> bool:
     reading: Final = _pdf_reading.get()
     if reading is None:
         return True
-    _ = _pdf_reading.set(replace(reading, work_left=reading.work_left - units))
+    _ = _pdf_reading.set(_PdfReading(reading.work_left - units, reading.free_parse_work))
     return reading.work_left >= units
 
 
 def _charge_pdf_work(work: Iterable[int]) -> None:
     if not all(map(_spend_pdf_work, work)):
         raise PdfCountBudgetExceeded
+
+
+def _charge_pdf_parse_work(units: int) -> None:
+    reading: Final = _pdf_reading.get()
+    if reading is None:
+        return
+    free: Final = min(units, reading.free_parse_work)
+    _ = _pdf_reading.set(_PdfReading(reading.work_left, reading.free_parse_work - free))
+    _charge_pdf_work((units - free,))
+
+
+def _charge_pdf_object_stream(data: bytes) -> None:
+    if _pdf_reading.get() is not None:
+        _charge_pdf_parse_work(_pdf_tokens(data) * _PDF_OBJECT_STREAM_TOKEN_WORK)
 
 
 def _pdf_object(node: object) -> object:
@@ -2095,13 +2116,21 @@ def _pdf_predicted_row_bytes(parameters: Mapping[str, object] | None) -> int:
 def _pdf_stream_bytes(node: object, bytes_per_work: int = 1, paid_bytes: int = 0) -> bytes:
     if not has_attributes(node, _PdfContent, "get_data"):
         return b""
-    reading: Final = _pdf_reading.get()
-    if reading is not None:
-        _charge_pdf_work((_pdf_filter_work(node, _pdf_decode_limit(reading, bytes_per_work, paid_bytes)),))
-    predictors: Final = _pdf_predictors(node) if reading is not None else ()
+    predictors: Final = _pdf_charged_predictors(node, bytes_per_work, paid_bytes)
     if all(predictor is None for predictor in predictors):
         return _pdf_decoded(node.get_data, bytes_per_work, paid_bytes)
     return _pdf_predicted_bytes(node, predictors)
+
+
+def _pdf_charged_predictors(
+    node: object, bytes_per_work: int, paid_bytes: int
+) -> tuple[Mapping[str, object] | None, ...]:
+    """`_pdf_predictors` of `node` once the work its filters take is charged, and none while no hold is counting."""
+    reading: Final = _pdf_reading.get()
+    if reading is None:
+        return ()
+    _charge_pdf_work((_pdf_filter_work(node, _pdf_decode_limit(reading, bytes_per_work, paid_bytes)),))
+    return _pdf_predictors(node)
 
 
 def _pdf_filter_work(node: object, most: int) -> int:
@@ -2534,8 +2563,19 @@ def _page_text(page: _PdfPage) -> str:
 
 
 def _pdf_page_content(page: _PdfPage) -> bytes:
-    _ = tuple(map(_pdf_stream_bytes, map(_pdf_object, _pdf_page_streams(page))))
+    distinct_streams: Final = {id(stream): stream for stream in map(_pdf_object, _pdf_page_streams(page))}
+    _ = tuple(map(_pdf_page_stream_charged, distinct_streams.values()))
     return _pdf_decoded(lambda: _pdf_content_bytes(page.get_contents()))
+
+
+def _pdf_page_stream_charged(node: object) -> None:
+    """Charges the work `node`'s filters take before pypdf joins it into its page's content, decoding it first only
+    where a predictor's charge needs its length."""
+    if not has_attributes(node, _PdfContent, "get_data"):
+        return
+    predictors: Final = _pdf_charged_predictors(node, 1, 0)
+    if any(predictor is not None for predictor in predictors):
+        _ = _pdf_predicted_bytes(node, predictors)
 
 
 def _pdf_page_streams(page: _PdfPage) -> Sequence[object]:
@@ -2568,14 +2608,13 @@ class _PdfFileBytes(io.BytesIO):
     """An inline PDF's bytes, charging a whole-file scan each time pypdf takes a view of all of them, as it does to
     measure the file and to look for every object its cross-reference table does not place, a unit per four of the
     `xref_entries` pypdf holds each time it seeks to the end, as it does before it looks through all of them for where
-    a stream with an unusable length ends, and a unit per read past one for each byte of the file, a share ordinary
-    files stay well within although pypdf reads their objects a few bytes at a time."""
+    a stream with an unusable length ends, and two units per read, since pypdf reads its objects a few bytes at a time."""
 
     def __init__(self, data: bytes, xref_entries: Callable[[], int]) -> None:
         super().__init__(data)
         self._scan_work: Final = len(data) // _PDF_SCAN_BYTES_PER_WORK + 1
         self._xref_entries: Final = xref_entries
-        self._unpaid_reads = -len(data)
+        self._unpaid_reads = 0
 
     @override
     def getbuffer(self) -> memoryview:
@@ -2592,7 +2631,7 @@ class _PdfFileBytes(io.BytesIO):
     def read(self, size: int | None = -1, /) -> bytes:
         self._unpaid_reads += 1
         if self._unpaid_reads >= _PDF_READS_PER_CHARGE:
-            _charge_pdf_work((self._unpaid_reads,))
+            _charge_pdf_parse_work(self._unpaid_reads * _PDF_READ_WORK)
             self._unpaid_reads = 0
         return super().read(size)
 
@@ -2620,6 +2659,7 @@ def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
                     partial(_pdf_file, base64.b64decode(data_url[len(PDF_DATA_URL_PREFIX) :])),
                     _pdf_stream_bytes,
                     _charge_pdf_work,
+                    _charge_pdf_object_stream,
                 )
             ),
         )
@@ -2659,16 +2699,17 @@ def _inline_pdf_pages(data_url: str, keeps_text: bool) -> tuple[_PdfPageText, ..
     return _pdf_or_none(lambda: tuple(_pdf_page_text(page, keeps_text) for page in _pdf_pages_charged(reader)))
 
 
-def _read_inline_pdf(data_url: str, work_left: int | None) -> _PdfRead:
-    """`_inline_pdf_pages` read with `work_left`, and the work it took, or more than `work_left` past it."""
-    if work_left is None:
-        return _PdfRead(_inline_pdf_pages(data_url, keeps_text=True), 0)
-    with pdf_count_budget(work_left):
-        try:
-            pages: Final = _inline_pdf_pages(data_url, keeps_text=True)
-        except PdfCountBudgetExceeded:
-            return _PdfRead(None, work_left + 1)
-        return _PdfRead(pages, work_left - _pdf_work_left())
+def _read_inline_pdf(data_url: str, reading: _PdfReading | None) -> _PdfRead:
+    """`_inline_pdf_pages` read within `reading`, with the reading it leaves, overspent once its work runs out."""
+    if reading is None:
+        return _PdfRead(_inline_pdf_pages(data_url, keeps_text=True), None)
+    token: Final = _pdf_reading.set(reading)
+    try:
+        return _PdfRead(_inline_pdf_pages(data_url, keeps_text=True), _pdf_reading.get())
+    except PdfCountBudgetExceeded:
+        return _PdfRead(None, replace(reading, work_left=-1))
+    finally:
+        _pdf_reading.reset(token)
 
 
 def _pdf_pages_read(data_url: str) -> tuple[_PdfPageText, ...] | None:
@@ -2676,9 +2717,11 @@ def _pdf_pages_read(data_url: str) -> tuple[_PdfPageText, ...] | None:
     reads: Final = _pdf_reads.get()
     if reads is None:
         return _inline_pdf_pages(data_url, keeps_text=False)
-    reading: Final = _pdf_reading.get()
-    read: Final = reads(data_url, None if reading is None else reading.work_left)
-    _charge_pdf_work((read.work,))
+    read: Final = reads(data_url, _pdf_reading.get())
+    if read.reading is not None:
+        _ = _pdf_reading.set(read.reading)
+    if _pdf_work_left() < 0:
+        raise PdfCountBudgetExceeded
     return read.pages
 
 

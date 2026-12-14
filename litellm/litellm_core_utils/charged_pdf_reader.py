@@ -77,8 +77,9 @@ def _object_stream_overruns(stream: object, data: bytes) -> bool:
 class ChargedPdfReader(PdfReader):  # pyright: ignore[reportUntypedBaseClass]  # pypdf is an optional extra the type-check env lacks
     """A PdfReader that reads the file `open_file` opens, handing it the count of cross-reference entries pypdf holds,
     and hands `charge` each object stream's decoded length before every read from it pypdf has not cached, since pypdf
-    re-reads the stream's whole index for each such read, objects the stream does not hold included, and that refuses a
-    stream whose objects run into each other. Where `xref_entries` is given, it caps the entries pypdf parses, every
+    re-reads the stream's whole index for each such read, objects the stream does not hold included, and that hands
+    `charge_parsing` a stream's decoded bytes before the first, when it and pypdf parse every object in it, and refuses
+    a stream whose objects run into each other. Where `xref_entries` is given, it caps the entries pypdf parses, every
     cross-reference stream is decoded through `decode` before pypdf does and charged a unit per 64 bytes, as zlib
     decodes it, a rebuild past the cap charges past any work limit, as does one still going once the work is spent,
     and each object stream a rebuild finds is decoded and charged first, as is the copy pypdf decodes. A pypdf too old
@@ -93,10 +94,12 @@ class ChargedPdfReader(PdfReader):  # pyright: ignore[reportUntypedBaseClass]  #
         open_file: Callable[[Callable[[], int]], IO[bytes]],
         decode: Callable[[object], bytes],
         charge: Callable[[Iterable[int]], None],
+        charge_parsing: Callable[[bytes], None],
         xref_entries: int | None = None,
     ) -> None:
         self._decode: Final = decode
         self._charge: Final = charge
+        self._charge_parsing: Final = charge_parsing
         self._sound_streams: frozenset[int] = frozenset()
         self._charges: Final = xref_entries is not None
         self._rebuilding: bool = False
@@ -125,6 +128,7 @@ class ChargedPdfReader(PdfReader):  # pyright: ignore[reportUntypedBaseClass]  #
         self._charge((len(data),))
         if number in self._sound_streams:
             return
+        self._charge_parsing(data)
         if _object_stream_overruns(stream, data):
             self._charge((sys.maxsize,))
             raise PdfReadError(f"An object in object stream {number} runs past the start of the next one")
