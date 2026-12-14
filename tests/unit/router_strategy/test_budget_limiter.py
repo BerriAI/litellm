@@ -1008,14 +1008,14 @@ async def test_a_provider_window_opened_before_redis_was_attached_gives_way_to_t
     assert float(await client.get("provider_budget_start_time:openai")) == 1000.0
 
 
+@pytest.mark.parametrize("read_error", [ConnectionError("redis is down"), ValueError("undecodable reply")])
 @pytest.mark.asyncio
 async def test_a_provider_window_is_left_alone_when_the_attached_redis_cannot_be_read(
-    disable_budget_sync: None, monkeypatch: pytest.MonkeyPatch
+    disable_budget_sync: None, monkeypatch: pytest.MonkeyPatch, read_error: Exception
 ) -> None:
     from fakeredis import FakeRedis as FakeSyncRedis
     from fakeredis import FakeServer
     from fakeredis.aioredis import FakeRedis
-    from redis.exceptions import ConnectionError as RedisConnectionError
 
     from litellm.caching.redis_cache import RedisCache
 
@@ -1037,7 +1037,7 @@ async def test_a_provider_window_is_left_alone_when_the_attached_redis_cannot_be
     cache.attach_redis_cache(redis_cache)
 
     async def unreadable(*args: object, **kwargs: object) -> None:
-        raise RedisConnectionError("redis is down")
+        raise read_error
 
     with monkeypatch.context() as down:
         down.setattr(client, "get", unreadable)

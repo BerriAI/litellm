@@ -1021,7 +1021,7 @@ class RouterBudgetLimiting(CustomLogger):
         provider: Final = start_time_key.removeprefix("provider_budget_start_time:")
         try:
             await redis_cache.async_get_cache(start_time_key, raise_on_error=True)
-        except (RedisError, RedisCircuitBreakerOpenError, OSError, asyncio.TimeoutError) as e:
+        except (RedisError, RedisCircuitBreakerOpenError, OSError, asyncio.TimeoutError, ValueError, SyntaxError) as e:
             # An unreadable Redis is not an empty one: keep the local window rather than open a new shared one.
             verbose_router_logger.warning("Provider budget window for %s not read from Redis: %s", provider, e)
             return
