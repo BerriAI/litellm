@@ -74,6 +74,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
     MCPRequestHandler,
+    shares_entitlement_reads,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import (
     ProfileUnavailable,
@@ -1325,6 +1326,7 @@ def _release_proxy_tool_lookup(lookup: asyncio.Task[MCPTool | None]) -> None:
 
 
 @catalog_operation(lambda: global_mcp_server_manager)
+@shares_entitlement_reads
 async def find_mcp_proxy_tool(
     tool_id: str,
     user_api_key_auth: UserAPIKeyAuth,
@@ -1885,6 +1887,7 @@ async def filter_tools_by_key_team_permissions(
 
 
 @catalog_operation(lambda: global_mcp_server_manager)
+@shares_entitlement_reads
 async def _list_mcp_tools(
     user_api_key_auth: UserAPIKeyAuth | None = None,
     mcp_auth_header: str | None = None,
@@ -3196,6 +3199,8 @@ async def call_gateway_native_tool(
     user_api_key_auth: UserAPIKeyAuth,
     raw_headers: Mapping[str, str] | None,
     client_ip: str | None,
+    *,
+    rate_limit_server: MCPServer | None = None,
 ) -> CallToolResult:
     """Run a tool the gateway implements itself through what an upstream tool call goes through: a log entry
     opened before anything runs, the ``pre_mcp_call`` and ``during_mcp_call`` guardrails over the real
@@ -3256,7 +3261,10 @@ async def call_gateway_native_tool(
     }
     try:
         await _enforce_mcp_server_rate_limit(
-            user_api_key_auth, MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http)
+            user_api_key_auth,
+            rate_limit_server
+            if rate_limit_server is not None
+            else MCPServer(server_id=server_name, name=server_name, transport=MCPTransport.http),
         )
         try:
             modified: Final = await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # ProxyLogging returns a bare dict
@@ -3907,6 +3915,28 @@ class _McpDeniedDetail(TypedDict):
     error: ReadOnly[str]
 
 
+async def _append_fallback_artifact_tools(
+    result: ListToolsResult,
+    user_api_key_auth: UserAPIKeyAuth | None,
+    mcp_servers: Sequence[str] | None,
+    params: PaginatedRequestParams,
+) -> ListToolsResult:
+    from litellm.proxy.mcp_server.artifact_tools import (
+        ARTIFACTS_MCP_ID,
+        BuiltinArtifactsServer,
+        artifact_tool_definitions,
+    )
+
+    if isinstance(global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID), BuiltinArtifactsServer):
+        return result
+    native: Final = await artifact_tool_definitions(user_api_key_auth, mcp_servers)
+    if not native:
+        return result
+    names: Final = frozenset(tool.name for tool in native)
+    upstream: Final = (tool for tool in result.tools if tool.name not in names)
+    return result.model_copy(update={"tools": [*(native if params.cursor is None else ()), *upstream]})
+
+
 async def _execute_handle_list_tools(
     context: OperationContext,
     params: PaginatedRequestParams,
@@ -3962,12 +3992,7 @@ async def _execute_handle_list_tools(
         )
         result: Final = await catalog.list(context, ListToolsRequest(params=params))
         assert isinstance(result, ListToolsResult)
-        native: Final = await artifact_tool_definitions(user_api_key_auth, mcp_servers)
-        if not native:
-            return result
-        names: Final = frozenset(tool.name for tool in native)
-        upstream: Final = (tool for tool in result.tools if tool.name not in names)
-        return result.model_copy(update={"tools": [*(native if params.cursor is None else ()), *upstream]})
+        return await _append_fallback_artifact_tools(result, user_api_key_auth, mcp_servers, params)
     except MCPError:
         raise
     except HTTPException as e:

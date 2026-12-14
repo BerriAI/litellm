@@ -20,7 +20,7 @@ interface ArtifactsTableProps {
   onDeleteClick: (artifact: Artifact) => void;
 }
 
-function ArtifactsEmptyState({ isSearching }: { isSearching: boolean }) {
+export function ArtifactsEmptyState({ isSearching }: { isSearching: boolean }) {
   const { t } = useTranslation();
   return (
     <div className="flex flex-col items-center gap-1 py-6">

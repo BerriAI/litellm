@@ -1,7 +1,8 @@
 from typing import Final
 
 import litellm
-from litellm.cost.shared.utils import generic_cost_per_character, generic_cost_per_token, select_cost_metric_for_model
+from litellm.cost.shared.rate_keys import select_cost_metric_for_model
+from litellm.cost.shared.token_cost import generic_cost_per_character, generic_cost_per_token
 from litellm.cost.speech.providers.vertex_ai import vertex_speech_cost
 from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.utils import CallTypesLiteral, Usage

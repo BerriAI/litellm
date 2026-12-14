@@ -19,7 +19,7 @@ import traceback
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, TypeVar, cast, overload
+from typing import Final, Literal, Protocol, TypeAlias, TypeVar, cast, overload
 
 import fastapi
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -152,6 +152,10 @@ if TYPE_CHECKING:
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.proxy_server import PrismaClient
     from litellm.proxy.utils import ProxyLogging
+
+_KeyRow: TypeAlias = "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken"
+_TeamRow: TypeAlias = "LiteLLM_TeamTable | prisma_models.LiteLLM_TeamTable"
+_UserInfoTeamRow: TypeAlias = "TeamListResponseObject | prisma_models.LiteLLM_TeamTable"
 
 router: Final = APIRouter()
 _USER_MODEL_BUDGET_ADAPTER: Final = TypeAdapter(dict[str, float | BudgetConfig])
@@ -843,9 +847,9 @@ async def ui_get_available_role(
 
 
 def get_team_from_list(
-    team_list: list[LiteLLM_TeamTable] | list[TeamListResponseObject] | None,
+    team_list: Sequence[_TeamRow] | None,
     team_id: str,
-) -> LiteLLM_TeamTable | LiteLLM_TeamMembership | None:
+) -> "_TeamRow | LiteLLM_TeamMembership | None":
     if team_list is None:
         return None
 
@@ -936,7 +940,7 @@ class _UserInfoDataClient(Protocol):
         user_id: str | None,
         table_name: Literal["key"],
         query_type: Literal["find_all"],
-    ) -> "Sequence[LiteLLM_VerificationToken] | None": ...
+    ) -> "Sequence[_KeyRow] | None": ...
 
     @overload
     async def get_data(
@@ -945,7 +949,7 @@ class _UserInfoDataClient(Protocol):
         team_id_list: list[str],
         table_name: Literal["team"],
         query_type: Literal["find_all"],
-    ) -> "Sequence[TeamListResponseObject] | None": ...
+    ) -> "Sequence[prisma_models.LiteLLM_TeamTable] | None": ...
 
 
 async def _get_user_info_row(
@@ -958,7 +962,7 @@ async def _get_user_info_row(
 async def _get_user_info_keys(
     prisma_client: "_UserInfoDataClient",
     user_id: str | None,
-) -> "Sequence[LiteLLM_VerificationToken] | None":
+) -> "Sequence[_KeyRow] | None":
     return await prisma_client.get_data(
         user_id=user_id,
         table_name="key",
@@ -971,12 +975,9 @@ async def _get_user_info_teams(
     user_id: str | None,
     user_info: "prisma_models.LiteLLM_UserTable",
     user_api_key_dict: UserAPIKeyAuth,
-) -> tuple[list[TeamListResponseObject], list[TeamListResponseObject] | None]:
+) -> tuple[list[_UserInfoTeamRow], Sequence[_UserInfoTeamRow] | None]:
     """Fetch and merge teams from membership + user.teams field."""
     from litellm.proxy.management_endpoints.team_endpoints import list_team
-
-    team_list: list[TeamListResponseObject] = []
-    team_id_list: list[str] = []
 
     teams_1: Final = await list_team(
         http_request=Request(
@@ -985,12 +986,11 @@ async def _get_user_info_teams(
         user_id=user_id,
         user_api_key_dict=user_api_key_dict,
     )
+    listed_teams: Final = teams_1 if teams_1 is not None and isinstance(teams_1, list) else None
+    team_list: Final[list[_UserInfoTeamRow]] = list(listed_teams) if listed_teams is not None else []
+    team_id_list: Final = [team.team_id for team in team_list]
 
-    if teams_1 is not None and isinstance(teams_1, list):
-        team_list = teams_1
-        team_id_list = [team.team_id for team in teams_1]
-
-    teams_2: Sequence[TeamListResponseObject] | None = None
+    teams_2: Sequence[prisma_models.LiteLLM_TeamTable] | None = None
     target_team_ids: Final = getattr(user_info, "teams", None)
 
     if target_team_ids and isinstance(target_team_ids, list):
@@ -1015,7 +1015,7 @@ async def _get_user_info_teams(
                 team_list.append(team)
                 team_id_list.append(team.team_id)
 
-    return team_list, teams_1
+    return team_list, (team_list if listed_teams is not None else teams_1)
 
 
 _SCIM_DIRECTORY_METADATA_KEYS: Final = SCIM_DIRECTORY_METADATA_KEYS
@@ -1045,7 +1045,7 @@ async def _user_budget_limits_usage(
     )
 
 
-_TeamRowT = TypeVar("_TeamRowT", bound=LiteLLM_TeamTable)
+_TeamRowT = TypeVar("_TeamRowT", bound=BaseModel)
 
 
 def _sanitize_user_info_team(team: _TeamRowT) -> _TeamRowT:
@@ -1058,9 +1058,9 @@ def _sanitize_user_info_team(team: _TeamRowT) -> _TeamRowT:
 def _build_user_info_response(
     user_id: str | None,
     user_info: object,
-    keys: Sequence[LiteLLM_VerificationToken] | None,
-    team_list: list[TeamListResponseObject],
-    teams_1: list[TeamListResponseObject] | None,
+    keys: Sequence[_KeyRow] | None,
+    team_list: list[_UserInfoTeamRow],
+    teams_1: Sequence[_UserInfoTeamRow] | None,
     model_max_budget_usage: dict[str, dict[str, object]] | None = None,
     budget_limits_usage: Mapping[str, Mapping[str, object]] | None = None,
 ) -> UserInfoResponse:
@@ -1438,7 +1438,7 @@ async def _get_admin_user_row(
     row: Final = await prisma_client.get_data(user_id=admin_user_id)
     if row is None:
         return None
-    fields: Final = _ADMIN_USER_ROW_ADAPTER.validate_python(row.model_dump() if isinstance(row, BaseModel) else row)
+    fields: Final = _ADMIN_USER_ROW_ADAPTER.validate_python(row.model_dump())
     budget_limits: Final = _ADMIN_BUDGET_LIMITS_ADAPTER.validate_python(fields.get("budget_limits"))
     usage: Final = await _user_budget_limits_usage(admin_user_id, budget_limits)
     return {
@@ -1500,8 +1500,8 @@ async def _get_user_info_for_proxy_admin(user_api_key_dict: UserAPIKeyAuth):
 
 
 def _process_keys_for_user_info(
-    keys: Sequence[LiteLLM_VerificationToken] | None,
-    all_teams: list[LiteLLM_TeamTable] | list[TeamListResponseObject] | None,
+    keys: Sequence[_KeyRow] | None,
+    all_teams: Sequence[_TeamRow] | None,
 ):
     from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
     from litellm.proxy.proxy_server import general_settings, litellm_master_key_hash
