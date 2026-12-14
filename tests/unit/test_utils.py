@@ -5016,9 +5016,32 @@ def _failing_aresponses(**kwargs: object) -> object:
     return asyncio.run(litellm.aresponses(model="openai/gpt-4o-mini", input="hi", **kwargs))
 
 
+def _failing_completion_sent_to_the_responses_api(**kwargs: object) -> object:
+    return litellm.completion(model="openai/responses/gpt-4o", messages=[{"role": "user", "content": "hi"}], **kwargs)
+
+
+def _failing_acompletion_sent_to_the_responses_api(**kwargs: object) -> object:
+    return asyncio.run(
+        litellm.acompletion(model="openai/responses/gpt-4o", messages=[{"role": "user", "content": "hi"}], **kwargs)
+    )
+
+
+def _failing_text_completion(**kwargs: object) -> object:
+    return litellm.text_completion(model="openai/gpt-4o-mini", prompt="hi", **kwargs)
+
+
 @respx.mock
 @pytest.mark.parametrize(
-    "call", [_failing_completion, _failing_acompletion, _failing_responses, _failing_aresponses]
+    "call",
+    [
+        _failing_completion,
+        _failing_acompletion,
+        _failing_responses,
+        _failing_aresponses,
+        _failing_completion_sent_to_the_responses_api,
+        _failing_acompletion_sent_to_the_responses_api,
+        _failing_text_completion,
+    ],
 )
 def test_failed_call_keeps_global_num_retries_for_the_next_call(
     monkeypatch: pytest.MonkeyPatch, call: Callable[..., object]
@@ -11886,7 +11909,7 @@ def test_pick_cheapest_chat_model_from_llm_provider():
 def test_get_num_retries(num_retries):
     from litellm.utils import _get_wrapper_num_retries
 
-    assert _get_wrapper_num_retries(kwargs={"num_retries": num_retries}, exception=Exception("test")) == (
+    assert _get_wrapper_num_retries(kwargs={"num_retries": num_retries}, exception=Exception("test"), outermost=True) == (
         num_retries,
         {
             "num_retries": num_retries,
