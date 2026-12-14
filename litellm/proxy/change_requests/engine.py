@@ -497,7 +497,7 @@ class ChangeRequests:
             return ()
         by_id: Final = "id = $1" if proposal_id is not None else "$1::text IS NULL"
         by_status: Final = "status = $2" if status is not None else "$2::text IS NULL"
-        audience: Final = _proposal_audience(author, include_team)
+        audience: Final = _proposal_audience(author, include_team, proposal_id)
         rows: Final = await self._db.query_raw(
             f"""SELECT {VERSION_FIELDS}
             FROM "LiteLLM_ResourceVersion" v
@@ -647,18 +647,23 @@ def _validate_change(request: ProposeRequest, live: Version | None) -> Refusal |
     return None
 
 
-def _proposal_audience(author: str | None, include_team: bool) -> str:
+def _proposal_audience(author: str | None, include_team: bool, proposal_id: str | None) -> str:
     if author is None:
         return "$3::text IS NULL"
     if not include_team:
         return "created_by = $3"
-    return """id IN (
+    # OFFSET 0 keeps the indexed team lookup separate in generic list plans. Detail reads start with the proposal ID.
+    team_lookup: Final = "OFFSET 0" if proposal_id is None else ""
+    return f"""id IN (
         SELECT id FROM "LiteLLM_ResourceVersion" WHERE created_by = $3 AND from_proposal
         UNION ALL
-        SELECT r.id FROM "LiteLLM_TeamTable" t JOIN "LiteLLM_ResourceVersion" r
+        SELECT r.id FROM (
+            SELECT team_id FROM "LiteLLM_TeamTable"
+            WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $3::text, 'role', 'admin'))
+            {team_lookup}
+        ) t JOIN "LiteLLM_ResourceVersion" r
           ON t.team_id = r.review_team_id AND t.team_id = r.team_id
         WHERE r.from_proposal AND r.made_from IS NULL
-          AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $3::text, 'role', 'admin'))
     )"""
 
 
