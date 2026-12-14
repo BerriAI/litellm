@@ -476,7 +476,14 @@ def is_bedrock_native_output_rejection(status_code: int, error_text: str) -> boo
     return status_code == 400 and any(rejection in error_text for rejection in _BEDROCK_NATIVE_OUTPUT_REJECTIONS)
 
 
-def warn_bedrock_native_output_rejected(model: str, error_text: str) -> None:
+def warn_bedrock_native_output_rejected(
+    model: str,
+    error_text: str,
+    *,
+    status_code: int = 400,
+    trigger: str = "native_output_fallback",
+    attempt: int = 2,
+) -> None:
     opt_out_advice: Final = (
         " Set `supports_bedrock_native_structured_output: false` in this deployment's model_info to skip the "
         "rejected call."
@@ -484,8 +491,12 @@ def warn_bedrock_native_output_rejected(model: str, error_text: str) -> None:
         else ""
     )
     verbose_logger.warning(
-        "Bedrock rejected native structured output for model=%s, so litellm sent the request again without it.%s",
+        "Bedrock rejected native structured output "
+        "(status=%s, trigger=%s, model=%s, attempt=%s), so litellm sent the request again without it.%s",
+        status_code,
+        trigger,
         model,
+        attempt,
         opt_out_advice,
     )
 
@@ -494,11 +505,21 @@ def is_bedrock_stream_permission_denial(status_code: int, error_text: str) -> bo
     return status_code == 403 and "bedrock:InvokeModelWithResponseStream" in error_text
 
 
-def warn_bedrock_native_output_stream_denied(model: str) -> None:
+def warn_bedrock_native_output_stream_denied(
+    model: str,
+    *,
+    status_code: int = 403,
+    trigger: str = "buffered_stream_fallback",
+    attempt: int = 2,
+) -> None:
     verbose_logger.warning(
-        "Bedrock denied bedrock:InvokeModelWithResponseStream for model=%s, so litellm sent the structured output "
+        "Bedrock denied bedrock:InvokeModelWithResponseStream "
+        "(status=%s, trigger=%s, model=%s, attempt=%s), so litellm sent the structured output "
         "request again as a buffered stream. Allow that action to stream it.",
+        status_code,
+        trigger,
         model,
+        attempt,
     )
 
 
@@ -512,11 +533,21 @@ _TOOLS_ADAPTER: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _TOOL_SPEC_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
-def warn_bedrock_strict_tools_dropped(model: str) -> None:
+def warn_bedrock_strict_tools_dropped(
+    model: str,
+    *,
+    status_code: int = 400,
+    trigger: str = "strict_tools_drop",
+    attempt: int = 2,
+) -> None:
     verbose_logger.warning(
-        "Bedrock rejected the strict tool schemas for model=%s, so litellm sent the request again without `strict` "
+        "Bedrock rejected the strict tool schemas "
+        "(status=%s, trigger=%s, model=%s, attempt=%s), so litellm sent the request again without `strict` "
         "because drop_params is set.",
+        status_code,
+        trigger,
         model,
+        attempt,
     )
 
 
@@ -2310,7 +2341,7 @@ def normalize_bedrock_opus_output_config_effort(model: str, output_config: objec
         return
 
     effort: Final = output_config.get("effort")
-    if effort not in _BEDROCK_OUTPUT_CONFIG_EFFORT_ORDER:
+    if not isinstance(effort, str) or effort not in _BEDROCK_OUTPUT_CONFIG_EFFORT_ORDER:
         return
 
     ceiling: Final = _get_bedrock_output_config_effort_ceiling(model)

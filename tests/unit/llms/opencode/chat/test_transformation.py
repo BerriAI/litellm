@@ -313,6 +313,100 @@ def test_unknown_chat_supported_params_guard(go_catalog: None) -> None:
     assert supported == base
 
 
+_TOOL_RESULT_TURN: Final = (
+    {"role": "user", "content": "Use the GetLiveContext tool for the weather."},
+    {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "GetLiveContext", "arguments": "{}"},
+            }
+        ],
+    },
+    {"role": "tool", "tool_call_id": "call_1", "content": "sunny, 18C"},
+)
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "GetLiveContext",
+        "description": "returns the weather",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+
+def _function_call_output(body: Mapping[str, object]) -> Mapping[str, object]:
+    items: Final = body["input"]
+    assert isinstance(items, list)
+    outputs: Final = tuple(
+        item for item in items if isinstance(item, Mapping) and item.get("type") == "function_call_output"
+    )
+    assert len(outputs) == 1
+    return outputs[0]
+
+
+@pytest.mark.asyncio
+async def test_savant_tool_result_is_a_responses_function_call_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENCODE_GO_API_BASE", raising=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/inference/go/openai/v1/responses"
+        body: Final = TypeAdapter(Mapping[str, object]).validate_json(request.content)
+        output: Final = _function_call_output(body)
+        assert output["call_id"] == "call_1"
+        assert output["output"] == "sunny, 18C"
+        return httpx.Response(200, json=upstream_reply("responses", "subq-savant-1.4-free"))
+
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(side_effect=respond)
+        response: Final = await litellm.acompletion(
+            model="opencode_go/subq-savant-1.4-free",
+            messages=list(_TOOL_RESULT_TURN),
+            tools=[_WEATHER_TOOL],
+            max_tokens=60,
+            api_key="synthetic-go-key",
+        )
+        assert route.called
+        assert response.choices[0].message.content == "hello"
+
+
+@pytest.mark.asyncio
+async def test_uncatalogued_go_model_keeps_tool_results_on_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENCODE_GO_API_BASE", raising=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/chat/completions")
+        body: Final = TypeAdapter(Mapping[str, object]).validate_json(request.content)
+        messages: Final = body["messages"]
+        assert isinstance(messages, list)
+        tool_messages: Final = tuple(
+            message for message in messages if isinstance(message, Mapping) and message.get("role") == "tool"
+        )
+        assert len(tool_messages) == 1
+        assert tool_messages[0]["content"] == "sunny, 18C"
+        assert tool_messages[0]["tool_call_id"] == "call_1"
+        return httpx.Response(200, json=upstream_reply("chat/completions", "not-in-catalog-x"))
+
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(side_effect=respond)
+        response: Final = await litellm.acompletion(
+            model="opencode_go/not-in-catalog-x",
+            messages=list(_TOOL_RESULT_TURN),
+            tools=[_WEATHER_TOOL],
+            max_tokens=60,
+            api_key="synthetic-go-key",
+        )
+        assert route.called
+        assert response.choices[0].message.content == "hello"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("upstream", ["chat/completions", "messages", "responses", "gemini"])
 @pytest.mark.parametrize("ingress", ["chat", "responses", "messages"])
