@@ -1,5 +1,5 @@
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
@@ -151,6 +151,13 @@ def _continuation(provider: Provider, body: Mapping[str, object]) -> object:
     return None if provider == "vertex_ai" and token == "" else token
 
 
+def unique_fields(pairs: Sequence[tuple[str, object]]) -> Mapping[str, object]:
+    result: Final = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate field in discovery response")
+    return result
+
+
 def _check_vertex_name(source: Source, name: str) -> None:
     match: Final = re.fullmatch(r"projects/([^/]+)/locations/([^/]+)/reasoningEngines/([0-9]+)", name)
     if not match or match[2] != source.region:
@@ -180,4 +187,6 @@ def parse(source: Source, cursor: str | None, body: object) -> Page:
     if source.provider == "vertex_ai":
         for agent in page.agents:
             _check_vertex_name(source, agent.external_id)
+        if len({agent.external_id.split("/")[1] for agent in page.agents}) > 1:
+            raise ValueError("mixed Vertex projects")
     return page
