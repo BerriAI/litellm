@@ -381,6 +381,80 @@ describe("ToolsSection utils", () => {
       expect(result[0].called).toBe(true);
       expect(result[0].callData?.arguments).toEqual({ location: "Tokyo" });
     });
+
+    it("should name hosted Responses tools by type and mark tools called from Responses output", () => {
+      const log: Partial<LogEntry> = {
+        request_id: "test-responses-hosted",
+        proxy_server_request: {
+          tools: [
+            { type: "function", name: "exec_command", description: "Run a command" },
+            { type: "function", name: "write_stdin", description: "Write to stdin" },
+            { type: "custom", name: "apply_patch" },
+            { type: "web_search" },
+            { type: "file_search", vector_store_ids: ["vs_1"] },
+          ],
+        },
+        response: {
+          output: [
+            { type: "reasoning", id: "rs_1", summary: [] },
+            { type: "web_search_call", id: "ws_1", status: "completed", action: { type: "search", query: "litellm" } },
+            { type: "function_call", id: "fc_1", call_id: "call_1", name: "exec_command", arguments: '{"cmd": "ls"}' },
+            { type: "custom_tool_call", id: "ctc_1", call_id: "call_2", name: "apply_patch", input: "*** Begin Patch" },
+            { type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] },
+          ],
+        },
+      };
+
+      const result = parseToolsFromLog(log as LogEntry);
+
+      expect(result.map((tool) => [tool.name, tool.called, tool.callData?.id])).toEqual([
+        ["exec_command", true, "call_1"],
+        ["write_stdin", false, undefined],
+        ["apply_patch", true, "call_2"],
+        ["web_search", true, "ws_1"],
+        ["file_search", false, undefined],
+      ]);
+      expect(result[0].callData?.arguments).toEqual({ cmd: "ls" });
+      expect(result[2].callData?.arguments).toEqual({ input: "*** Begin Patch" });
+      expect(result[3].callData?.arguments).toEqual({ type: "search", query: "litellm" });
+    });
+
+    it("should match a versioned hosted tool type to its Responses call and ignore a function sharing the prefix", () => {
+      const tools = [
+        { type: "web_search_preview" },
+        { type: "function", name: "computer" },
+        { type: "computer_use_preview" },
+      ];
+      const logWithOutput = (output: unknown[]): Partial<LogEntry> => ({
+        request_id: "test-responses-prefix",
+        proxy_server_request: { tools },
+        response: { output },
+      });
+
+      const searched = parseToolsFromLog(logWithOutput([{ type: "web_search_call", id: "ws_1" }]) as LogEntry);
+      const functionCalled = parseToolsFromLog(
+        logWithOutput([{ type: "function_call", call_id: "call_1", name: "computer", arguments: "{}" }]) as LogEntry,
+      );
+
+      expect(searched.map((tool) => [tool.name, tool.called])).toEqual([
+        ["web_search_preview", true],
+        ["computer", false],
+        ["computer_use_preview", false],
+      ]);
+      expect(functionCalled.map((tool) => [tool.name, tool.called])).toEqual([
+        ["web_search_preview", false],
+        ["computer", true],
+        ["computer_use_preview", false],
+      ]);
+      const hostedComputerUsed = parseToolsFromLog(
+        logWithOutput([{ type: "computer_call", id: "cu_1", action: { type: "screenshot" } }]) as LogEntry,
+      );
+      expect(hostedComputerUsed.map((tool) => [tool.name, tool.called])).toEqual([
+        ["web_search_preview", false],
+        ["computer", false],
+        ["computer_use_preview", true],
+      ]);
+    });
   });
 
   describe("hasTools", () => {

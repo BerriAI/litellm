@@ -61,6 +61,85 @@ function extractChatMessageToolCalls(message: ChatMessageToolCallFields | undefi
   return [...toolCallList(serverToolCalls), ...toolCallList(clientToolCalls)];
 }
 
+const HOSTED_CALL_SUFFIX = "_call";
+
+interface ResponsesOutputItem {
+  type?: unknown;
+  id?: unknown;
+  call_id?: unknown;
+  name?: unknown;
+  arguments?: unknown;
+  input?: unknown;
+  action?: unknown;
+}
+
+const asString = (value: unknown): string => (typeof value === "string" ? value : "");
+
+function namedResponsesToolCall(item: ResponsesOutputItem, serializedArguments: string): ToolCall {
+  return {
+    id: asString(item.call_id) || asString(item.id),
+    type: "function",
+    function: { name: asString(item.name), arguments: serializedArguments },
+  };
+}
+
+function responsesOutputToolCalls(item: ResponsesOutputItem | null | undefined): ToolCall[] {
+  const type = asString(item?.type);
+  if (!item || !type) return [];
+  if (type === "function_call") return [namedResponsesToolCall(item, asString(item.arguments) || "{}")];
+  if (type === "custom_tool_call") return [namedResponsesToolCall(item, JSON.stringify({ input: item.input ?? "" }))];
+  if (!type.endsWith(HOSTED_CALL_SUFFIX)) return [];
+  return [
+    {
+      id: asString(item.id),
+      type,
+      function: {
+        name: type.slice(0, -HOSTED_CALL_SUFFIX.length),
+        arguments: JSON.stringify(item.action ?? {}),
+      },
+    },
+  ];
+}
+
+function isHostedToolCall(toolCall: ToolCall): boolean {
+  return typeof toolCall.type === "string" && toolCall.type.endsWith(HOSTED_CALL_SUFFIX);
+}
+
+type ToolCallData = NonNullable<ParsedTool["callData"]>;
+
+function callDataByName(toolCalls: ToolCall[]): Map<string, ToolCallData> {
+  return new Map(
+    toolCalls
+      .filter((tc) => tc.function?.name)
+      .map((tc) => [
+        tc.function.name,
+        { id: tc.id, name: tc.function.name, arguments: parseSafeJson(tc.function.arguments || "{}") },
+      ]),
+  );
+}
+
+function extractRealtimeResultToolCalls(results: unknown): ToolCall[] {
+  if (!Array.isArray(results)) return [];
+  const toolCalls: ToolCall[] = [];
+  for (const result of results) {
+    if (result.type === "response.done" && result.response?.output) {
+      for (const item of result.response.output) {
+        if (item.type === "function_call") {
+          toolCalls.push({
+            id: item.call_id || "",
+            type: "function",
+            function: {
+              name: item.name || "",
+              arguments: item.arguments || "{}",
+            },
+          });
+        }
+      }
+    }
+  }
+  return toolCalls;
+}
+
 /**
  * Extract tool calls from response data
  */
@@ -93,34 +172,17 @@ function extractToolCallsFromResponse(log: LogEntry): ToolCall[] {
     }
   }
 
+  if (Array.isArray(responseData.output)) {
+    return responseData.output.flatMap(responsesOutputToolCalls);
+  }
+
   // Realtime API format: response.tool_calls (added by spend tracking for realtime calls)
   if (Array.isArray(responseData.tool_calls)) {
     return responseData.tool_calls;
   }
 
   // Realtime API format: response.results[].response.output[].type === "function_call"
-  if (Array.isArray(responseData.results)) {
-    const toolCalls: ToolCall[] = [];
-    for (const result of responseData.results) {
-      if (result.type === "response.done" && result.response?.output) {
-        for (const item of result.response.output) {
-          if (item.type === "function_call") {
-            toolCalls.push({
-              id: item.call_id || "",
-              type: "function",
-              function: {
-                name: item.name || "",
-                arguments: item.arguments || "{}",
-              },
-            });
-          }
-        }
-      }
-    }
-    if (toolCalls.length > 0) return toolCalls;
-  }
-
-  return [];
+  return extractRealtimeResultToolCalls(responseData.results);
 }
 
 /**
@@ -146,37 +208,29 @@ export function parseToolsFromLog(log: LogEntry): ParsedTool[] {
     return [];
   }
 
-  // Get tool calls from response
   const toolCalls = extractToolCallsFromResponse(log);
-  const calledToolNames = new Set(toolCalls.map((tc: ToolCall) => tc.function?.name).filter(Boolean));
-
-  // Map tool calls by name for quick lookup
-  const toolCallMap = new Map<string, any>();
-  toolCalls.forEach((tc: ToolCall) => {
-    const name = tc.function?.name;
-    if (name) {
-      toolCallMap.set(name, {
-        id: tc.id,
-        name: name,
-        arguments: parseSafeJson(tc.function?.arguments || "{}"),
-      });
-    }
-  });
+  const functionCalls = callDataByName(toolCalls.filter((tc) => !isHostedToolCall(tc)));
+  const hostedCalls = callDataByName(toolCalls.filter(isHostedToolCall));
+  const hostedCallFor = (hostedType: string | undefined): ToolCallData | undefined =>
+    hostedType ? [...hostedCalls.values()].find((call) => hostedType.startsWith(call.name)) : undefined;
 
   // Parse each tool definition
   // Handle both OpenAI format (tool.function.name) and Anthropic format (tool.name + tool.input_schema)
   return requestTools.map((tool: any, index: number) => {
-    const name = tool.function?.name || tool.name || i18n.t("logs.detail.tools.fallbackName", { index: index + 1 });
+    const declaredName = tool.function?.name || tool.name;
+    const hostedType = typeof tool.type === "string" && tool.type !== "function" ? tool.type : undefined;
+    const name = declaredName || hostedType || i18n.t("logs.detail.tools.fallbackName", { index: index + 1 });
     const description = tool.function?.description || tool.description || "";
     const parameters = tool.function?.parameters || tool.input_schema || {};
+    const callData = declaredName ? functionCalls.get(declaredName) : hostedCallFor(hostedType);
 
     return {
       index: index + 1,
       name,
       description,
       parameters,
-      called: calledToolNames.has(name),
-      callData: toolCallMap.get(name),
+      called: callData !== undefined,
+      callData,
     };
   });
 }
