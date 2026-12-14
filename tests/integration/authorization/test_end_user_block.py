@@ -293,7 +293,7 @@ def test_unblock_route_clears_the_stored_blocked_flag(gateway: Gateway, unblock_
         end_user: Final = f"integration-end-user-{uuid.uuid4().hex}"
         bystander: Final = f"integration-end-user-{uuid.uuid4().hex}"
         for user_id in (end_user, bystander):
-            created = gateway.request("POST", "/customer/new", {"user_id": user_id, "max_budget": 100.0})
+            created: Final = gateway.request("POST", "/customer/new", {"user_id": user_id, "max_budget": 100.0})
             assert created.status_code == 200, created.text
             scenario.cleanups.callback(gateway.request, "POST", "/customer/delete", {"user_ids": [user_id]})
         blocked: Final = gateway.request("POST", "/customer/block", {"user_ids": [end_user, bystander]})
