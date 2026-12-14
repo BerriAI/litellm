@@ -840,6 +840,24 @@ async def test_update_budget_serializes_model_max_budget_for_prisma(
     }
 
 
+@pytest.mark.parametrize("field", ["model_max_budget", "model_tpm_limit", "model_rpm_limit"])
+def test_update_budget_clears_a_per_model_field_sent_as_null(
+    client_and_mocks: tuple[TestClient, MagicMock, MagicMock], field: str
+) -> None:
+    from prisma import Json
+
+    client, _, mock_table = client_and_mocks
+    captured: Final = _capture_update_data(mock_table)
+
+    resp: Final = client.post("/budget/update", json={"budget_id": "budget_per_model", field: None})
+
+    assert resp.status_code == 200, resp.text
+    stored: Final = captured[field]
+    assert isinstance(stored, Json), f"a bare None on a Json? column is rejected by the query engine, got {stored!r}"
+    assert stored.data is None
+    assert resp.json()[field] is None
+
+
 @pytest.fixture
 def admin_client(client_and_mocks):
     client, mock_prisma, mock_table = client_and_mocks
