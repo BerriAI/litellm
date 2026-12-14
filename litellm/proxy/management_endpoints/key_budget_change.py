@@ -116,13 +116,20 @@ def _changes_budget_id(data: UpdateKeyRequest, existing: LiteLLM_VerificationTok
 
 
 def _changes_temp_budget(data: UpdateKeyRequest, existing: LiteLLM_VerificationToken) -> bool:
-    """A null temp field is dropped before the metadata write, so only a sent value can change the stored one."""
+    """
+    The temp fields reach stored metadata from the top-level request fields and from `metadata` itself.
+    A null one never raises the budget, so only a sent value that differs from the stored one counts.
+    """
     stored: Final = _STORED_METADATA.validate_python(existing.metadata or {})  # pyright: ignore[reportUnknownMemberType]  # stored metadata is a bare dict
-    return (
-        data.temp_budget_increase is not None and data.temp_budget_increase != stored.get("temp_budget_increase")
-    ) or (
-        data.temp_budget_expiry is not None and data.temp_budget_expiry.isoformat() != stored.get("temp_budget_expiry")
+    nested: Final = _STORED_METADATA.validate_python(data.metadata or {})
+    expiry: Final = None if data.temp_budget_expiry is None else data.temp_budget_expiry.isoformat()
+    sent: Final = (
+        ("temp_budget_increase", data.temp_budget_increase),
+        ("temp_budget_expiry", expiry),
+        ("temp_budget_increase", nested.get("temp_budget_increase")),
+        ("temp_budget_expiry", nested.get("temp_budget_expiry")),
     )
+    return any(value is not None and value != stored.get(field) for field, value in sent)
 
 
 def _budget_duration_change(data: UpdateKeyRequest, existing: LiteLLM_VerificationToken) -> _FieldChange:

@@ -66,6 +66,10 @@ def _key(
 
 _TEMP_EXPIRY: Final = datetime(2099, 1, 1, tzinfo=timezone.utc)
 _TEMP_INCREASE: Final = UpdateKeyRequest(key="sk-1", temp_budget_increase=100.0, temp_budget_expiry=_TEMP_EXPIRY)
+_NESTED_TEMP_INCREASE: Final = UpdateKeyRequest(
+    key="sk-1",
+    metadata={"temp_budget_increase": 100.0, "temp_budget_expiry": _TEMP_EXPIRY.isoformat()},
+)
 _STORED_TEMP_INCREASE: Final[Mapping[str, object]] = MappingProxyType(
     {"temp_budget_increase": 100.0, "temp_budget_expiry": _TEMP_EXPIRY.isoformat()}
 )
@@ -205,6 +209,18 @@ def _window(duration: str, cap: float) -> Mapping[str, object]:
             KeyBudgetAdminOnly(),
         ),
         (_TEMP_INCREASE, _key(max_budget=10.0, metadata=_STORED_TEMP_INCREASE), KeyBudgetUnchanged()),
+        (_NESTED_TEMP_INCREASE, _key(max_budget=10.0), KeyBudgetAdminOnly()),
+        (
+            UpdateKeyRequest(key="sk-1", metadata={"temp_budget_expiry": _TEMP_EXPIRY.isoformat()}),
+            _key(max_budget=10.0),
+            KeyBudgetAdminOnly(),
+        ),
+        (_NESTED_TEMP_INCREASE, _key(max_budget=10.0, metadata=_STORED_TEMP_INCREASE), KeyBudgetUnchanged()),
+        (
+            UpdateKeyRequest(key="sk-1", metadata={"team": "search"}),
+            _key(max_budget=10.0, metadata=_STORED_TEMP_INCREASE),
+            KeyBudgetUnchanged(),
+        ),
         (
             UpdateKeyRequest(key="sk-1", temp_budget_increase=None, temp_budget_expiry=None),
             _key(max_budget=10.0, metadata=_STORED_TEMP_INCREASE),
@@ -348,6 +364,7 @@ async def test_owner_changes_team_key_budget_when_policy_allows(
         ("ceiling", UpdateKeyRequest(key="sk-1", spend=0.0), ["/key/update", "/key/generate"]),
         (None, _TEMP_INCREASE, ["/key/update", "/key/generate"]),
         ("ceiling", _TEMP_INCREASE, ["/key/update", "/key/generate"]),
+        (None, _NESTED_TEMP_INCREASE, ["/key/update", "/key/generate"]),
     ],
 )
 async def test_owner_team_key_budget_change_needs_admin(
