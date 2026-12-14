@@ -34,10 +34,21 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
     parsing and streaming are inherited from the native Anthropic config.
     """
 
-    def __init__(self, cache_control_ttl: bool = False, safeguards: bool = True) -> None:
+    def __init__(
+        self,
+        cache_control_ttl: bool = False,
+        *,
+        thinking_capabilities: frozenset[str] = frozenset(),
+        safeguards: bool = True,
+    ) -> None:
         super().__init__()
         self._cache_control_ttl: Final = cache_control_ttl
+        self._thinking_capabilities: Final = thinking_capabilities
         self._safeguards: Final = safeguards
+
+    @property
+    def _deployment_thinking_capabilities(self) -> frozenset[str]:
+        return self._thinking_capabilities
 
     def is_native_messages_route(self) -> bool:
         return False

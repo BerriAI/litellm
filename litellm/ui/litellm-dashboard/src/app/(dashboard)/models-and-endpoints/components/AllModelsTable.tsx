@@ -9,6 +9,8 @@ import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ModelData } from "@/components/model_dashboard/types";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import {
   DataTable,
   DataTableFilterDrawer,
@@ -19,13 +21,15 @@ import { SearchSelect } from "@/components/shared/SearchSelect";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { ToolbarSeparator } from "@/components/shared/ToolbarSeparator";
-import { cn } from "@/lib/cva.config";
 import i18n from "@/i18n/i18n";
 
 import {
   ACCESS_GROUPS_COLUMN_ID,
+  CREATED_BY_COLUMN_ID,
   getModelsTableColumns,
   MODEL_NAME_COLUMN_ID,
+  MODEL_ID_COLUMN_ID,
+  TEAM_ID_COLUMN_ID,
   STATUS_COLUMN_ID,
 } from "./ModelsTableColumns";
 
@@ -147,6 +151,7 @@ export function AllModelsTable({
   credentialLabels,
 }: AllModelsTableProps) {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   const columns = useMemo(() => {
@@ -224,12 +229,18 @@ export function AllModelsTable({
       filterMode="server"
       columnFilters={columnFilters}
       onColumnFiltersChange={onColumnFiltersChange}
-      defaultColumnVisibility={{ [STATUS_COLUMN_ID]: false }}
+      defaultColumnVisibility={{
+        [STATUS_COLUMN_ID]: false,
+        [MODEL_ID_COLUMN_ID]: false,
+        [CREATED_BY_COLUMN_ID]: false,
+        [TEAM_ID_COLUMN_ID]: false,
+        [ACCESS_GROUPS_COLUMN_ID]: false,
+      }}
       enableColumnResizing
       isLoading={isLoading}
       loadingMessage={t("modelsAndEndpoints.allModelsTable.loading")}
       noDataMessage={<EmptyState />}
-      size="compact"
+      size="default"
       toolbar={(table) => (
         <>
           <DataTableToolbar
@@ -250,16 +261,10 @@ export function AllModelsTable({
                 size="sm"
                 aria-label={t("modelsAndEndpoints.allModelsTable.currentTeam")}
                 data-testid="models-team-select"
-                className="gap-2 bg-secondary"
+                className="max-w-64 gap-2"
               >
-                <span
-                  className={cn(
-                    "size-2 shrink-0 rounded-full",
-                    selectedTeamValue === PERSONAL_TEAM_VALUE ? "bg-info" : "bg-success",
-                  )}
-                />
                 <span className="text-muted-foreground">{t("modelsAndEndpoints.allModelsTable.team")}</span>
-                <span className="truncate font-semibold">{selectedTeamLabel}</span>
+                <span className="truncate font-medium">{selectedTeamLabel}</span>
               </SelectTrigger>
               <SelectContent>
                 {teamOptions.map((option) => (
@@ -295,16 +300,19 @@ export function AllModelsTable({
 
             <ToolbarSeparator className="mx-0.5" />
 
-            <Button
-              variant="outline"
-              size="icon-sm"
-              aria-label={t("modelsAndEndpoints.allModelsTable.modelSettings")}
-              title={t("modelsAndEndpoints.allModelsTable.modelSettings")}
-              data-testid="models-settings-trigger"
-              onClick={onOpenModelSettings}
-            >
-              <Settings />
-            </Button>
+            <ControlPlaneActionTooltip reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}>
+              <Button
+                variant="outline"
+                size="icon-sm"
+                aria-label={t("modelsAndEndpoints.allModelsTable.modelSettings")}
+                title={controlPlane ? undefined : t("modelsAndEndpoints.allModelsTable.modelSettings")}
+                disabled={Boolean(controlPlane)}
+                data-testid="models-settings-trigger"
+                onClick={onOpenModelSettings}
+              >
+                <Settings />
+              </Button>
+            </ControlPlaneActionTooltip>
           </DataTableToolbar>
           <DataTableFilterDrawer
             table={table}

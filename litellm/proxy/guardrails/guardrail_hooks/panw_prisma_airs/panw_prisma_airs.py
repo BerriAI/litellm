@@ -10,7 +10,7 @@ import itertools
 import json
 import os
 import re
-from collections.abc import AsyncGenerator, AsyncIterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterable, Iterable, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias
@@ -329,10 +329,18 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         if super().should_run_guardrail(data, event_type):
             return True
         compat: Final = self._MCP_COMPAT_MAP.get(event_type)
-        if compat is not None:
-            if super().should_run_guardrail(data, compat):
-                return True
-        return False
+        if compat is None:
+            return False
+        if self._attached_to_mcp_server(data, event_type):
+            return self._runs_on_event(data, compat)
+        return super().should_run_guardrail(data, compat)
+
+    def runs_on_mcp_events(self, events: Iterable[GuardrailEventHooks]) -> bool:
+        return any(
+            self._event_hook_is_event_type(event)
+            or (event in self._MCP_COMPAT_MAP and self._event_hook_is_event_type(self._MCP_COMPAT_MAP[event]))
+            for event in events
+        )
 
     def _extract_text_from_messages(self, messages: Sequence[Mapping[str, object]]) -> str:
         """Extract text content from messages array."""

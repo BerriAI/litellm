@@ -787,15 +787,136 @@ async def test_a_failed_order_chain_raises_by_the_error_that_started_it(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_order_chain_appends_no_outcome_message(make_core: MakeCore, host: ScriptedHost) -> None:
-    show_router_debug(host)
+@pytest.mark.parametrize("debug", [True, False], ids=["debug-on", "debug-off"])
+@pytest.mark.parametrize("keep_first", [True, False], ids=["context-window", "later-status"])
+async def test_a_failed_order_chain_reports_both_errors_only_with_debug(
+    make_core: MakeCore, host: ScriptedHost, debug: bool, keep_first: bool
+) -> None:
+    host.set_dynamic(expose_router_debug_in_errors=debug)
     core: Final = build(make_core, model_list=TIERED_A)
-    host.answer("openai/a1", context_window())
+    first: Final = context_window() if keep_first else server_error()
+    host.answer("openai/a1", first)
     host.answer("openai/a2", rate_limit())
 
-    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+    with pytest.raises(litellm.ContextWindowExceededError if keep_first else litellm.RateLimitError) as raised:
         await complete(core)
 
+    assert raised.value.status_code == (400 if keep_first else 429)
+    assert host.deployments_called("acompletion") == ["a1", "a2"]
+    message: Final = str(raised.value)
+    first_marker: Final = "too long" if keep_first else "boom"
+    markers: Final = (
+        first_marker,
+        "LiteLLM: model group 'a'",
+        "Deployment at order 2 in model group 'a' also failed:",
+        "slow down",
+    )
+    expected: Final = list(markers) if debug else [first_marker if keep_first else "slow down"]
+    assert sorted((marker for marker in markers if marker in message), key=message.index) == expected, message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_scoped", [True, False], ids=["request-credentials", "before-provider"])
+async def test_order_diagnostics_do_not_depend_on_deployment_accounting(
+    make_core: MakeCore, host: ScriptedHost, request_scoped: bool
+) -> None:
+    show_router_debug(host)
+    core: Final = build(make_core, model_list=TIERED_A)
+    terminal: Final = (
+        rate_limit(message="terminal failure")
+        if request_scoped
+        else litellm.UnsupportedParamsError(message="terminal failure", llm_provider="openai", model="a")
+    )
+    request: Final = {"api_key": "<API_KEY>"} if request_scoped else {}
+    host.answer("openai/a1", rate_limit(message="first failure"))
+    host.answer("openai/a2", terminal)
+
+    with pytest.raises(type(terminal)) as raised:
+        await complete(core, **request)
+
+    assert raised.value.status_code == terminal.status_code
+    assert [call.model for call in host.calls_to("acompletion")] == ["openai/a1", "openai/a2"]
+    assert str(raised.value).startswith("litellm.RateLimitError: first failure\n\n")
+    assert "Deployment at order 2 in model group 'a' also failed:" in str(raised.value)
+    assert str(raised.value).endswith("terminal failure")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fallbacks", "terminal_label", "terminal_id"),
+    [
+        ([], "Deployment at order 7 in model group 'a' also failed:", "a3"),
+        ([{"a": ["b"]}], "Fallback to model group 'b' also failed:", "b"),
+    ],
+    ids=["later-order", "cross-group-after-orders"],
+)
+async def test_an_exhausted_order_chain_names_the_terminal_hop_without_intermediate_errors(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    fallbacks: list[dict[str, list[str]]],
+    terminal_label: str,
+    terminal_id: str,
+) -> None:
+    show_router_debug(host)
+    models: Final = [*TIERED_A, deployment("a", "a3", order=7)] if not fallbacks else TIERED_A
+    core: Final = build(make_core, model_list=models, fallbacks=fallbacks)
+    host.answer("openai/a1", rate_limit(message="first failure"))
+    host.answer("openai/a2", rate_limit(message="intermediate failure"))
+    host.answer(f"openai/{terminal_id}", rate_limit(message="terminal failure"))
+
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await complete(core)
+
+    assert host.deployments_called("acompletion") == ["a1", "a2", terminal_id]
+    message: Final = str(raised.value)
+    assert message.index("first failure") < message.index(terminal_label) < message.index("terminal failure")
+    assert "intermediate failure" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("orders", [2, 3], ids=["two-orders", "three-orders"])
+async def test_an_exhausted_order_chain_keeps_the_first_attempt_when_retried(
+    make_core: MakeCore, host: ScriptedHost, orders: int
+) -> None:
+    show_router_debug(host)
+    core: Final = build(
+        make_core,
+        model_list=[deployment("a", f"a{order}", order=order) for order in range(1, orders + 1)],
+        num_retries=1,
+        disable_cooldowns=orders == 2,
+    )
+    host.answer("openai/a1", rate_limit(message="first attempt"), rate_limit(message="retry attempt"))
+    if orders == 3:
+        host.answer("openai/a2", rate_limit(message="retry attempt"))
+    host.answer(f"openai/a{orders}", rate_limit(message="terminal attempt"), rate_limit(message="terminal attempt"))
+
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await complete(core)
+
+    assert raised.value.status_code == 429
+    assert host.deployments_called("acompletion") == (["a1", "a1", "a2", "a2"] if orders == 2 else ["a1", "a2", "a3"])
+    terminal_retry_note: Final = " LiteLLM Retried: 1 times, LiteLLM Max Retries: 1" if orders == 2 else ""
+    assert raised.value.message == (
+        "litellm.RateLimitError: first attempt\n\n"
+        "LiteLLM: model group 'a' failed with the error above. "
+        f"Deployment at order {orders} in model group 'a' also failed: litellm.RateLimitError: terminal attempt"
+        f"{terminal_retry_note}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_depth_limited_order_chain_does_not_report_a_later_failure(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    show_router_debug(host)
+    core: Final = build(make_core, model_list=TIERED_A, max_fallbacks=0)
+    host.answer("openai/a1", server_error())
+    host.answer("openai/a2", rate_limit())
+
+    with pytest.raises(litellm.InternalServerError) as raised:
+        await complete(core)
+
+    assert host.deployments_called("acompletion") == ["a1"]
     assert "LiteLLM: model group" not in str(raised.value)
 
 
@@ -821,6 +942,7 @@ async def test_an_unmatched_error_specific_list_reports_the_general_chain_it_fel
 async def test_a_pre_call_context_window_error_is_kept_when_its_order_chain_fails(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
+    show_router_debug(host)
     core: Final = build(
         make_core,
         model_list=[windowed("a", "a1", 1, order=1), windowed("a", "a2", 1, order=2), deployment("b", "b")],
@@ -830,10 +952,11 @@ async def test_a_pre_call_context_window_error_is_kept_when_its_order_chain_fail
     )
     host.answer("openai/b", rate_limit())
 
-    with pytest.raises(litellm.ContextWindowExceededError):
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
         await complete(core)
 
     assert host.deployments_called("acompletion") == ["b"]
+    assert "LiteLLM: model group" not in str(raised.value)
 
 
 @pytest.mark.asyncio

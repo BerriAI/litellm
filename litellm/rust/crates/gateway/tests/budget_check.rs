@@ -3,8 +3,8 @@
 //! budget error before anything reaches the provider. A served call charges the key the cost its
 //! route settled, thinking and web search included, so the key's own calls spend it past its budget,
 //! and so does a streamed call its client drops or its provider cuts short, as Python charges it. A
-//! call to a model the route cannot price goes to Python, which prices it. A key without a budget is
-//! served such a call in Rust.
+//! call to a model the route cannot price goes to Python, which prices it. Beside Python, a web
+//! search needs a search price whoever calls.
 
 mod keys;
 
@@ -58,7 +58,7 @@ async fn provider(content: Value, usage: Value) -> MockServer {
 /// model group named for `model` from a provider that answers `content` and reports `usage` on
 /// every answer.
 struct Gateway {
-    _held: keys::Held,
+    held: keys::Held,
     upstream: MockServer,
     config: Config,
     state: AppState,
@@ -83,7 +83,7 @@ impl Gateway {
         let upstream = provider(content, usage).await;
         let group = model.rsplit_once('/').map_or(model, |(_, name)| name);
         let config = Config::from_yaml(&format!(
-            "model_list:\n  - model_name: {group}\n    litellm_params:\n      model: {model}\n      api_base: {}\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n  database_url: {}\n  disable_budget_reservation: {reservation_disabled}\n",
+            "model_list:\n  - model_name: {group}\n    litellm_params:\n      model: {model}\n      api_base: {}\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n  database_url: {}\n  disable_budget_reservation: {reservation_disabled}\n  pass_through_endpoints: [{{path: /external, target: https://upstream.invalid, include_subpath: true}}]\nsearch_tools: [{{search_tool_name: docs, litellm_params: {{search_provider: tavily}}}}]\n",
             upstream.uri(),
             held.url(),
         ))
@@ -98,7 +98,7 @@ impl Gateway {
             litellm_gateway::Companion::Python,
         ));
         Self {
-            _held: held,
+            held,
             upstream,
             config,
             state,
@@ -236,7 +236,6 @@ fn thinking() -> Value {
 #[case::without_a_budget_on_a_model_the_cost_map_does_not_name(json!({}), UNKNOWN, json!({}))]
 #[case::without_a_budget_asking_for_web_search(json!({}), PRICED, web_search())]
 #[case::with_a_max_budget_on_a_model_without_a_search_price(json!({"max_budget": 10.0, "spend": 9.5}), NO_SEARCH_PRICE, json!({}))]
-#[case::without_a_budget_asking_a_model_without_a_search_price_for_web_search(json!({}), NO_SEARCH_PRICE, web_search())]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_under_its_budget_is_served_in_rust(
     #[case] columns: Value,
@@ -252,10 +251,51 @@ async fn a_key_under_its_budget_is_served_in_rust(
     );
 }
 
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_beside_registrations_record_one_charge(
+    #[values(false, true)] budgeted: bool,
+    #[values(false, true)] search: bool,
+) {
+    let columns = if budgeted {
+        json!({"max_budget": 10})
+    } else {
+        json!({})
+    };
+    let searches = if search { 2 } else { 0 };
+    let gateway = Gateway::start(columns, PRICED, json!({
+        "input_tokens": 3, "output_tokens": 2, "server_tool_use": {"web_search_requests": searches}
+    }), true).await;
+    let prices = json!({gateway.group.as_str(): {
+        "litellm_provider": "anthropic", "mode": "chat",
+        "input_cost_per_token": 0.125, "output_cost_per_token": 0.25,
+        "search_context_cost_per_query": {"search_context_size_medium": 0.5}
+    }});
+    gateway.state.inference.install(
+        litellm_model_catalog::CostMap::read(
+            prices.to_string().as_bytes(),
+            None,
+            litellm_model_catalog::IntegrityLimits::UNCHECKED,
+        )
+        .unwrap(),
+    );
+    let outcome = gateway
+        .send_with(if search { web_search() } else { json!({}) })
+        .await;
+    assert!(matches!(outcome, Outcome::Rust(200, _)), "{outcome:?}");
+    gateway.state.close().await;
+    assert_eq!(
+        gateway.held.recorded_spend().await,
+        vec![0.875 + 0.5 * f64::from(searches)]
+    );
+}
+
 /// A budgeted key's call to a model the Rust route does not price would charge it nothing, so it
 /// goes to Python before anything reaches the provider, whether or not the key is over its budget.
-/// So does a call offering web search to a model whose row has no search price.
+/// So does a call offering web search to a model whose row has no search price, with or without a
+/// budget.
 #[rstest]
+#[case::no_budget_and_no_search_price(json!({}), NO_SEARCH_PRICE, web_search(), "model")]
 #[case::on_a_model_the_cost_map_does_not_name(json!({"max_budget": 10.0, "spend": 9.5}), UNKNOWN, json!({}), "model")]
 #[case::over_its_budget_on_a_model_the_cost_map_does_not_name(
     json!({"max_budget": 10.0, "spend": 12.5}),
@@ -270,7 +310,7 @@ async fn a_key_under_its_budget_is_served_in_rust(
     "model"
 )]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_budgeted_keys_call_the_gateway_cannot_price_goes_to_python(
+async fn a_call_requiring_python_pricing_goes_to_python(
     #[case] columns: Value,
     #[case] model: &str,
     #[case] extra: Value,
