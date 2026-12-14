@@ -25,7 +25,9 @@ from pathlib import Path
 from typing import Final
 
 from packaging.metadata import Metadata
+from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name, parse_wheel_filename
+from packaging.version import Version
 
 MAX_PATH = 260
 MAX_DIRECTORY_PATH = 248
@@ -57,37 +59,37 @@ def _run(cmd: list[str]) -> int:
     return subprocess.call(cmd)
 
 
-def _metadata(wheel: Path) -> Metadata:
-    name, version, _, _ = parse_wheel_filename(wheel.name)
+def _local_wheel(project: str, version: Version | None = None) -> tuple[Path, Metadata] | str:
+    name: Final = project.replace("-", "_")
+    pattern: Final = f"{name}-{version}-*.whl" if version else f"{name}-*.whl"
+    matches: Final = tuple(Path("dist").glob(pattern))
+    if len(matches) != 1:
+        return f"Expected one {pattern} in dist/, found {len(matches)}. Build into an empty directory."
+
+    (wheel,) = matches
+    _, release, _, _ = parse_wheel_filename(wheel.name)
     with zipfile.ZipFile(wheel) as archive:
-        raw: Final = archive.read(f"{name.replace('-', '_')}-{version}.dist-info/METADATA")
-    return Metadata.from_email(raw, validate=False)
+        raw: Final = archive.read(f"{name}-{release}.dist-info/METADATA")
+    metadata: Final = Metadata.from_email(raw, validate=False)
+    if canonicalize_name(metadata.name) != project or str(metadata.version) != str(release):
+        return f"Package metadata does not match {wheel.name}."
+    return wheel, metadata
 
 
 def _local_wheels() -> tuple[Path, ...] | str:
-    dist: Final = Path("dist")
-    sdks: Final = tuple(dist.glob("litellm-*.whl"))
-    if len(sdks) != 1:
-        return f"Expected one litellm SDK wheel in dist/, found {len(sdks)}. Build into an empty directory."
+    sdk: Final = _local_wheel("litellm")
+    if isinstance(sdk, str):
+        return sdk
+    wheel, metadata = sdk
+    expected: Final = Requirement(f"litellm-runtime=={metadata.version}")
+    declared: Final = tuple(req for req in metadata.requires_dist or () if canonicalize_name(req.name) == expected.name)
+    if not declared:
+        return (wheel,)
+    if declared != (expected,):
+        return f"{wheel.name} must require {expected} unconditionally, found {declared}."
 
-    sdk: Final = sdks[0]
-    metadata: Final = _metadata(sdk)
-    version: Final = str(metadata.version)
-    if canonicalize_name(metadata.name) != "litellm" or not sdk.name.startswith(f"litellm-{version}-"):
-        return f"SDK metadata does not match {sdk.name}."
-    pins: Final = tuple(req for req in metadata.requires_dist or () if canonicalize_name(req.name) == "litellm-runtime")
-    if not pins:
-        return (sdk,)
-    if len(pins) != 1 or pins[0].marker is not None or str(pins[0].specifier) != f"=={version}":
-        return f"{sdk.name} must require litellm-runtime=={version} unconditionally, found {pins}."
-
-    runtimes: Final = tuple(dist.glob(f"litellm_runtime-{version}-*.whl"))
-    if len(runtimes) != 1:
-        return f"Expected one local litellm-runtime=={version} wheel in dist/, found {len(runtimes)}."
-    runtime: Final = _metadata(runtimes[0])
-    if canonicalize_name(runtime.name) != "litellm-runtime" or str(runtime.version) != version:
-        return f"Runtime metadata does not match {runtimes[0].name}."
-    return sdk, runtimes[0]
+    runtime: Final = _local_wheel(expected.name, metadata.version)
+    return runtime if isinstance(runtime, str) else (wheel, runtime[0])
 
 
 def main(argv: list[str]) -> int:

@@ -162,6 +162,8 @@ def test_multiple_sdk_versions_require_a_clean_build_directory(dist: Path) -> No
         ">=1.2.3",
         "==1.2.2",
         "==1.2.*",
+        "[proxy]==1.2.3",
+        " @ file:///dist/litellm_runtime-1.2.3-py3-none-any.whl",
         '==1.2.3; sys_platform != "win32"',
         '==1.2.3; extra == "proxy"',
         "==1.2.3\nRequires-Dist: litellm_runtime==1.2.3",
