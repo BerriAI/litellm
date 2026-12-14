@@ -277,10 +277,10 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({
         isDirty: (name: string) => form.getFieldState(name).isDirty,
       };
       if (proposing) {
-        const cardEdits = proposedCardEdits(
-          submitted,
-          (name) => hasCard && (!usesDynamicFields || name === "description") && editOptions.isDirty(name),
-        );
+        const cardEdits = proposedCardEdits(submitted, (name) => {
+          const editable = !usesDynamicFields || name === "description";
+          return hasCard && editable && editOptions.isDirty(name);
+        });
         const change = proposalChange(
           {
             agent_name: submitted.agent_name,
@@ -293,12 +293,13 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({
           toast.info(t("agents.info.toasts.noProposalChanges"));
           return;
         }
-        await proposeAgentChangeCall(accessToken, {
+        const proposal = {
           resourceId: agentId,
           change,
           teamId: submitted.team_id,
           expectedVersion,
-        });
+        };
+        await proposeAgentChangeCall(accessToken, proposal);
         toast.success(t("agents.info.toasts.proposed"));
         form.reset();
         setIsEditing(false);
@@ -395,6 +396,7 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({
   };
 
   const hasCard = Object.keys(agent.agent_card_params ?? {}).length > 0;
+  const showRevisionUrlHint = revision && hasCard && !usesDynamicFields;
   const cardFields = hasCard ? "nameAndDescription" : "name";
 
   if (selectedKey) {
@@ -636,7 +638,7 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({
                                   })
                                 : t("agents.info.settings.proposeHint")}
                             </p>
-                            {revision && hasCard && !usesDynamicFields && (
+                            {showRevisionUrlHint && (
                               <p className="mb-4 text-sm text-muted-foreground">
                                 {t("agents.info.settings.revisionUrlHint")}
                               </p>
