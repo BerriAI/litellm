@@ -208,7 +208,7 @@ def format_fallback_outcome_message(
     return f"{lead} Fallback model group(s) configured: {targets}."
 
 
-def get_litellm_params_sensitive_credential_hash(litellm_params: dict) -> str:
+def get_litellm_params_sensitive_credential_hash(litellm_params: Mapping[str, object]) -> str:
     """
     Hash of the credential params, used for mapping the file id to the right model
     """

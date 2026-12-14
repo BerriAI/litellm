@@ -13,7 +13,7 @@ import threading
 import wave
 import time
 import traceback
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import datetime as datetime_standard_logging, datetime as datetime_unit_test, datetime as dt_object
 from importlib.machinery import ModuleSpec
 from types import MappingProxyType, ModuleType
@@ -33,6 +33,7 @@ import litellm
 from litellm._internal_context import in_post_response_phase
 from litellm._logging import session_id_var, trace_id_var, verbose_logger
 from litellm._service_logger import ServiceLogging
+from litellm.batches.batch_utils import BatchCostUsageResult
 from litellm.caching.caching import DualCache
 from litellm.constants import (
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
@@ -50,7 +51,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
     _extract_response_obj_and_hidden_params,
     _get_status_fields,
-    finished_batch_cost,
+    admit_batch_pricing,
     get_standard_logging_object_payload,
     set_callbacks,
 )
@@ -65,6 +66,7 @@ from litellm.types.llms.openai import ResponseAPIUsage, ResponseCompletedEvent, 
 from litellm.types.utils import (
     CallTypes,
     ImageResponse,
+    LiteLLMBatch,
     LiteLLMRealtimeStreamLoggingObject,
     ModelResponse,
     StandardLoggingHiddenParams,
@@ -1581,8 +1583,8 @@ class TestRetrieveBatchCostPassesModelIdentity:
             )
         )
 
-        first: Final = await finished_batch_cost("finished-batch", price)
-        second: Final = await finished_batch_cost("finished-batch", price)
+        first: Final = await _price_finished_batch("finished-batch", price)
+        second: Final = await _price_finished_batch("finished-batch", price)
 
         assert price.await_count == 1
         assert first == second
@@ -1605,7 +1607,7 @@ class TestRetrieveBatchCostPassesModelIdentity:
             return priced
 
         price: Final = AsyncMock(side_effect=download_and_price)
-        reads: Final = tuple(asyncio.ensure_future(finished_batch_cost("finished-batch", price)) for _ in range(5))
+        reads: Final = tuple(asyncio.ensure_future(_price_finished_batch("finished-batch", price)) for _ in range(5))
         await asyncio.sleep(0)
         reads[0].cancel()
         reads[1].cancel()
@@ -1614,7 +1616,7 @@ class TestRetrieveBatchCostPassesModelIdentity:
 
         assert price.await_count == 1
         assert answered == [priced, priced, priced]
-        assert await finished_batch_cost("finished-batch", price) == priced
+        assert await _price_finished_batch("finished-batch", price) == priced
         assert price.await_count == 1
 
     def test_a_read_on_a_new_event_loop_prices_the_batch_itself_while_a_pricing_is_unfinished_on_an_older_loop(
@@ -1637,11 +1639,11 @@ class TestRetrieveBatchCostPassesModelIdentity:
 
         older_loop: Final = asyncio.new_event_loop()
         unfinished_read: Final = older_loop.create_task(
-            finished_batch_cost("finished-batch", AsyncMock(side_effect=download_and_price))
+            _price_finished_batch("finished-batch", AsyncMock(side_effect=download_and_price))
         )
         older_loop.run_until_complete(asyncio.sleep(0))
         try:
-            assert asyncio.run(finished_batch_cost("finished-batch", AsyncMock(return_value=priced))) == priced
+            assert asyncio.run(_price_finished_batch("finished-batch", AsyncMock(return_value=priced))) == priced
         finally:
             output_downloaded.set()
             older_loop.run_until_complete(unfinished_read)
@@ -1661,9 +1663,9 @@ class TestRetrieveBatchCostPassesModelIdentity:
         price: Final = AsyncMock(side_effect=[RuntimeError("output download failed"), priced])
 
         with pytest.raises(RuntimeError, match="output download failed"):
-            await finished_batch_cost("finished-batch", price)
+            await _price_finished_batch("finished-batch", price)
 
-        assert await finished_batch_cost("finished-batch", price) == priced
+        assert await _price_finished_batch("finished-batch", price) == priced
         assert price.await_count == 2
 
     @pytest.mark.asyncio
@@ -1687,7 +1689,7 @@ class TestRetrieveBatchCostPassesModelIdentity:
 
         price: Final = AsyncMock(side_effect=download_and_price)
         reads: Final = tuple(
-            asyncio.ensure_future(finished_batch_cost(f"finished-batch-{n}", price))
+            asyncio.ensure_future(_price_finished_batch(f"finished-batch-{n}", price))
             for n in range(LOGGING_WORKER_CONCURRENCY + 1)
         )
         for _ in range(5):
@@ -1697,6 +1699,64 @@ class TestRetrieveBatchCostPassesModelIdentity:
         outputs_downloaded.set()
         assert await asyncio.gather(*reads) == [priced] * (LOGGING_WORKER_CONCURRENCY + 1)
         assert price.await_count == LOGGING_WORKER_CONCURRENCY + 1
+
+    @pytest.mark.asyncio
+    async def test_a_batch_still_being_priced_is_shared_after_a_hundred_other_batches_finish_pricing(self) -> None:
+        priced: Final = BatchCostUsageResult(
+            cost=0.5,
+            usage=Usage(prompt_tokens=7, completion_tokens=1, total_tokens=8),
+            models=["fake-regional-batch-model"],
+            successful_requests=1,
+            failed_requests=0,
+        )
+        output_downloaded: Final = asyncio.Event()
+
+        async def download_and_price() -> BatchCostUsageResult:
+            await output_downloaded.wait()
+            return priced
+
+        slow_price: Final = AsyncMock(side_effect=download_and_price)
+        first_read: Final = asyncio.ensure_future(_price_finished_batch("slow-batch", slow_price))
+        await asyncio.sleep(0)
+        for n in range(100):
+            await _price_finished_batch(f"other-batch-{n}", AsyncMock(return_value=priced))
+        second_read: Final = asyncio.ensure_future(_price_finished_batch("slow-batch", slow_price))
+        await asyncio.sleep(0)
+        output_downloaded.set()
+
+        assert await asyncio.gather(first_read, second_read) == [priced, priced]
+        assert slow_price.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_read_that_gives_up_waiting_for_a_pricing_slot_never_downloads_its_batch_output(self) -> None:
+        priced: Final = BatchCostUsageResult(
+            cost=0.5,
+            usage=Usage(prompt_tokens=7, completion_tokens=1, total_tokens=8),
+            models=["fake-regional-batch-model"],
+            successful_requests=1,
+            failed_requests=0,
+        )
+        outputs_downloaded: Final = asyncio.Event()
+
+        async def download_and_price() -> BatchCostUsageResult:
+            await outputs_downloaded.wait()
+            return priced
+
+        price: Final = AsyncMock(side_effect=download_and_price)
+        reads: Final = tuple(
+            asyncio.ensure_future(_price_finished_batch(f"finished-batch-{n}", price))
+            for n in range(LOGGING_WORKER_CONCURRENCY + 1)
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        reads[-1].cancel()
+        outputs_downloaded.set()
+
+        assert await asyncio.gather(*reads[:-1]) == [priced] * LOGGING_WORKER_CONCURRENCY
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert reads[-1].cancelled()
+        assert price.await_count == LOGGING_WORKER_CONCURRENCY
 
     @pytest.mark.asyncio
     async def test_a_finished_batch_that_takes_longer_to_price_than_the_logging_deadline_is_still_billed_once(
@@ -1759,6 +1819,75 @@ class TestRetrieveBatchCostPassesModelIdentity:
         assert recorder.logged.empty()
 
     @pytest.mark.asyncio
+    async def test_a_finished_batch_whose_logging_deadline_passes_after_its_pricing_returned_is_still_billed_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.litellm_core_utils import litellm_logging as logging_module
+
+        _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
+        recorder: Final = _BatchSpendRecorderSlowToPrepareItsFirstLog()
+        monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+        monkeypatch.setattr(
+            logging_module,
+            "handle_completed_batch",
+            AsyncMock(
+                return_value=BatchCostUsageResult(
+                    cost=0.75,
+                    usage=Usage(prompt_tokens=20000, completion_tokens=5000, total_tokens=25000),
+                    models=["fake-regional-batch-model"],
+                    successful_requests=20000,
+                    failed_requests=0,
+                )
+            ),
+        )
+        logging_obj: Final = _batch_read_logging("late-deadline-batch-call", {"vertex_project": "proj-1"})
+        success_callback: Final = asyncio.ensure_future(
+            logging_obj.async_success_handler(result=_finished_batch("late-deadline-batch"))
+        )
+        await recorder.preparing_first_log.wait()
+        success_callback.cancel()
+        await asyncio.wait((success_callback,))
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+
+        assert success_callback.cancelled()
+        assert logged["response_cost"] == 0.75
+        assert recorder.logged.empty()
+
+    @pytest.mark.asyncio
+    async def test_reads_of_one_finished_batch_under_different_credentials_each_price_it_with_their_own(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.litellm_core_utils import litellm_logging as logging_module
+
+        recorder: Final = _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
+        price: Final = AsyncMock(
+            return_value=BatchCostUsageResult(
+                cost=0.5,
+                usage=Usage(prompt_tokens=7, completion_tokens=1, total_tokens=8),
+                models=["fake-regional-batch-model"],
+                successful_requests=1,
+                failed_requests=0,
+            )
+        )
+        monkeypatch.setattr(logging_module, "handle_completed_batch", price)
+
+        async def read_with(credentials: str) -> None:
+            await _batch_read_logging(
+                f"read-with-{credentials}", {"vertex_project": "proj-1", "vertex_credentials": credentials}
+            ).async_success_handler(result=_finished_batch("shared-batch"))
+            await asyncio.wait_for(recorder.logged.get(), timeout=10)
+
+        await read_with("team-a-credentials")
+        await read_with("team-b-credentials")
+        await read_with("team-a-credentials")
+
+        assert [call.kwargs["litellm_params"]["vertex_credentials"] for call in price.call_args_list] == [
+            "team-a-credentials",
+            "team-b-credentials",
+        ]
+
+    @pytest.mark.asyncio
     async def test_a_vertex_batch_of_two_models_retrieved_without_a_model_is_billed_under_no_model(
         self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     ) -> None:
@@ -1805,7 +1934,7 @@ class TestRetrieveBatchCostPassesModelIdentity:
         self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     ) -> None:
         recorder: Final = _use_vertex_batch_test_env(monkeypatch, {})
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
         respx_mock.get("https://api.openai.com/v1/batches/batch_abc123").mock(
             return_value=httpx.Response(
                 200,
@@ -1859,6 +1988,10 @@ class TestRetrieveBatchCostPassesModelIdentity:
         payload: Final = cast(StandardLoggingPayload, logged["standard_logging_object"])
         assert logged["response_cost"] == pytest.approx(_batch_cost(_FAKE_OPENAI_BATCH_MODEL, 7, 1))
         assert payload["model"] == ""
+
+
+async def _price_finished_batch(key: str, price: Callable[[], Awaitable[BatchCostUsageResult]]) -> BatchCostUsageResult:
+    return await asyncio.shield((await admit_batch_pricing(key, price)).priced)
 
 
 _FAKE_REGIONAL_BATCH_MODEL: Final = MappingProxyType(
@@ -1989,6 +2122,50 @@ class _BatchSpendRecorder(CustomLogger):
     ) -> None:
         if kwargs.get("call_type") == CallTypes.aretrieve_batch.value:
             self.logged.put_nowait(kwargs)
+
+
+class _BatchSpendRecorderSlowToPrepareItsFirstLog(_BatchSpendRecorder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.preparing_first_log: asyncio.Event = asyncio.Event()
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        if not self.preparing_first_log.is_set():
+            self.preparing_first_log.set()
+            await asyncio.Event().wait()
+        return kwargs, result
+
+
+def _batch_read_logging(litellm_call_id: str, litellm_params: Mapping[str, object]) -> LitellmLogging:
+    logging_obj: Final = LitellmLogging(
+        model="vertex_ai/fake-regional-batch-model",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=False,
+        call_type="aretrieve_batch",
+        start_time=time.time(),
+        litellm_call_id=litellm_call_id,
+        function_id="f",
+    )
+    logging_obj.custom_llm_provider = "vertex_ai"
+    logging_obj.update_environment_variables(
+        litellm_params={**litellm_params, "vertex_location": "us-central1"}, optional_params={}
+    )
+    return logging_obj
+
+
+def _finished_batch(batch_id: str) -> LiteLLMBatch:
+    return LiteLLMBatch(
+        id=batch_id,
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-in",
+        object="batch",
+        status="completed",
+        output_file_id="file-out",
+    )
 
 
 class TestRetrieveBatchPricesOnlyFinalBatches:

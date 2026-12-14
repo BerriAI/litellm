@@ -19,6 +19,7 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, patch
@@ -248,10 +249,10 @@ def test_output_models_collects_from_successful_only(monkeypatch):
     assert result.models == ["gpt-4o", "claude-3"]
 
 
-def test_output_models_lists_each_model_once_in_the_order_first_seen(monkeypatch):
+def test_output_models_lists_each_model_once_in_the_order_first_seen(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "completion_cost", lambda **kw: 0.0)
-    rows = [_success_row(model=model) for model in ("gpt-4o", "claude-3", "gpt-4o", "claude-3", "gpt-4o")]
-    result = bu._aggregate_batch_cost_usage_models(entries=rows, custom_llm_provider="openai")
+    rows: Final = [_success_row(model=model) for model in ("gpt-4o", "claude-3", "gpt-4o", "claude-3", "gpt-4o")]
+    result: Final = bu._aggregate_batch_cost_usage_models(entries=rows, custom_llm_provider="openai")
     assert result.models == ["gpt-4o", "claude-3"]
 
 
@@ -1293,14 +1294,18 @@ async def test_handle_completed_batch_orchestration(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_pricing_a_finished_batch_leaves_the_event_loop_free_to_serve_other_requests(monkeypatch):
-    async def fake_fetch(batch, custom_llm_provider, litellm_params=None):
+async def test_pricing_a_finished_batch_leaves_the_event_loop_free_to_serve_other_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_fetch(
+        batch: LiteLLMBatch, custom_llm_provider: str, litellm_params: Mapping[str, object] | None = None
+    ) -> bytes:
         return _vertex_jsonl([_success_row(model="gpt-4o", usage=_usage(10, 5))])
 
     pricing_started: Final = threading.Event()
     other_request_served: Final = threading.Event()
 
-    def batch_cost_calculator_that_waits_for_another_request(**kwargs):
+    def batch_cost_calculator_that_waits_for_another_request(**kwargs: object) -> tuple[float, float]:
         pricing_started.set()
         if not other_request_served.wait(timeout=30):
             return 0.0, 0.0
