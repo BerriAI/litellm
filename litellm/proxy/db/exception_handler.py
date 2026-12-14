@@ -144,10 +144,7 @@ def _frame_module_name(frame: _FrameGlobals) -> _PrefixMatchable:
 
 
 def _prisma_error_code(e: Exception) -> str | None:
-    try:
-        import prisma.engine.errors
-    except ImportError:
-        return None
+    import prisma.engine.errors
 
     if isinstance(e, _exception_types(prisma.errors.DataError)):
         code: Final[object] = getattr(e, "code", None)
@@ -406,10 +403,7 @@ class PrismaDBExceptionHandler:
         """True iff Postgres refused the connection because it is starting up, shutting
         down or in crash recovery (SQLSTATE 57P03). The refusal comes before any statement
         runs, so nothing the write carried was applied."""
-        try:
-            import prisma
-        except ImportError:
-            return False
+        import prisma
 
         if not isinstance(e, _exception_types(prisma.errors.PrismaError)):
             return False
@@ -873,15 +867,17 @@ def db_write_never_sent(e: Exception) -> bool:
     """Whether the database could not take the write at all, because the client had no query engine to send it
     to (ClientNotConnectedError, NotConnectedError, ConnectError), it was unreachable (P1001), refusing connections
     (57P03) or full (53300, P2024), so even a non-idempotent write can be sent again."""
+    if isinstance(e, DB_RETRY_SAFE_ERROR_TYPES):
+        return True
     try:
         import prisma.engine.errors
     except ImportError:
-        return isinstance(e, DB_RETRY_SAFE_ERROR_TYPES)
+        return False
 
     unsent_types: Final = _exception_types(
         prisma.errors.ClientNotConnectedError, prisma.engine.errors.NotConnectedError
     )
-    if isinstance(e, (*DB_RETRY_SAFE_ERROR_TYPES, *unsent_types)):
+    if isinstance(e, unsent_types):
         return True
     if PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e):
         return True
