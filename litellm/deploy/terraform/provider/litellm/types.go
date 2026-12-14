@@ -114,8 +114,10 @@ type LiteLLMParams struct {
 	APIBase                        string                 `json:"api_base,omitempty"`
 	APIVersion                     string                 `json:"api_version,omitempty"`
 	Model                          string                 `json:"model"`
-	InputCostPerToken              float64                `json:"input_cost_per_token,omitempty"`
-	OutputCostPerToken             float64                `json:"output_cost_per_token,omitempty"`
+	InputCostPerToken              *float64               `json:"input_cost_per_token,omitempty"`
+	OutputCostPerToken             *float64               `json:"output_cost_per_token,omitempty"`
+	CacheReadInputTokenCost        *float64               `json:"cache_read_input_token_cost,omitempty"`
+	CacheCreationInputTokenCost    *float64               `json:"cache_creation_input_token_cost,omitempty"`
 	InputCostPerPixel              float64                `json:"input_cost_per_pixel,omitempty"`
 	OutputCostPerPixel             float64                `json:"output_cost_per_pixel,omitempty"`
 	InputCostPerSecond             float64                `json:"input_cost_per_second,omitempty"`

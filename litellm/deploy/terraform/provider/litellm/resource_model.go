@@ -141,12 +141,24 @@ func resourceLiteLLMModel() *schema.Resource {
 				}, false),
 			},
 			"input_cost_per_million_tokens": {
-				Type:     schema.TypeFloat,
-				Optional: true,
+				Type:         schema.TypeFloat,
+				Optional:     true,
+				ValidateFunc: validation.FloatAtLeast(0),
 			},
 			"output_cost_per_million_tokens": {
-				Type:     schema.TypeFloat,
-				Optional: true,
+				Type:         schema.TypeFloat,
+				Optional:     true,
+				ValidateFunc: validation.FloatAtLeast(0),
+			},
+			"cache_read_input_cost_per_million_tokens": {
+				Type:         schema.TypeFloat,
+				Optional:     true,
+				ValidateFunc: validation.FloatAtLeast(0),
+			},
+			"cache_creation_input_cost_per_million_tokens": {
+				Type:         schema.TypeFloat,
+				Optional:     true,
+				ValidateFunc: validation.FloatAtLeast(0),
 			},
 			"input_cost_per_pixel": {
 				Type:     schema.TypeFloat,
