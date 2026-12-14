@@ -314,10 +314,10 @@ async def test_langfuse_route_rejects_unusable_basic_credentials_as_unauthentica
 
 
 @pytest.mark.asyncio
-async def test_langfuse_route_authenticates_the_whole_secret_after_the_first_colon(monkeypatch):
+async def test_langfuse_route_still_authenticates_the_secret_when_text_follows_a_second_colon(monkeypatch):
     authenticate: Final = AsyncMock(side_effect=HTTPException(status_code=401))
     monkeypatch.setattr(langfuse_endpoints, "user_api_key_auth", authenticate)
-    credentials: Final = base64.b64encode(b"any-public:virtual:key").decode()
+    credentials: Final = base64.b64encode(b"any-public:virtual-key:extra").decode()
 
     with pytest.raises(HTTPException):
         await langfuse_proxy_route(
@@ -326,4 +326,4 @@ async def test_langfuse_route_authenticates_the_whole_secret_after_the_first_col
             fastapi_response=Response(),
         )
 
-    assert authenticate.call_args.kwargs["api_key"] == "Bearer virtual:key"
+    assert authenticate.call_args.kwargs["api_key"] == "Bearer virtual-key"

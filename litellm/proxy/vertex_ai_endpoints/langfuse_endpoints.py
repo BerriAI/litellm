@@ -161,10 +161,11 @@ def _build_langfuse_proxy_target(
 
 def _secret_key_from_basic_auth(authorization: str) -> str:
     try:
-        decoded: Final = base64.b64decode(authorization.removeprefix("Basic ")).decode("utf-8")
+        decoded: Final = base64.b64decode(authorization.replace("Basic ", "")).decode("utf-8")
     except ValueError:
         return ""
-    return decoded.partition(":")[2]
+    parts: Final = decoded.split(":")
+    return parts[1] if len(parts) > 1 else ""
 
 
 @router.api_route(
