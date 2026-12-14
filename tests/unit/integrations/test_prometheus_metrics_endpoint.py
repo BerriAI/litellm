@@ -13,10 +13,13 @@ import pytest
 from prometheus_client import CollectorRegistry, Gauge
 from prometheus_client.metrics_core import GaugeMetricFamily
 from prometheus_client.registry import Collector
+from starlette.applications import Starlette
+from starlette.testclient import TestClient
 
 from litellm.integrations.prometheus_metrics_endpoint import (
     RESPONSE_CHUNK_SIZE_BYTES,
     make_metrics_asgi_app,
+    mount_metrics_app,
 )
 
 _GATE_TIMEOUT_SECONDS: Final = 10.0
@@ -272,3 +275,16 @@ async def test_a_finishing_render_does_not_evict_another_that_is_still_in_flight
     assert collector.collect_calls == 1, "an unrelated render finishing evicted the render still in flight"
     for response in responses:
         assert b"gated_metric" in response.content
+
+
+@pytest.mark.parametrize("path", ("/metrics", "/metrics/"))
+def test_a_mounted_metrics_app_answers_both_spellings_without_a_redirect(path: str):
+    registry: Final = CollectorRegistry()
+    Gauge("mounted_metric", "mounted", registry=registry).set(3)
+    app: Final = Starlette()
+    mount_metrics_app(app, make_metrics_asgi_app(registry))
+
+    response: Final = TestClient(app, follow_redirects=False).get(path)
+
+    assert response.status_code == 200, f"{path} answered {response.status_code} {dict(response.headers)}"
+    assert "mounted_metric 3.0\n" in response.text
