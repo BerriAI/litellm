@@ -166,3 +166,22 @@ def test_stale_revision_cannot_delete_recreated_source(storage: Store) -> None:
     with pytest.raises(ValueError, match="revision conflict"):
         storage.delete("blue", original["revision"])
     assert storage.sources("blue") == [current]
+
+
+def test_other_installation_cannot_schedule_edit_or_delete(storage: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = Source(provider="vertex_ai", project="example-project", region="us-east1")
+    storage.put("manual", source)
+    storage.reconcile({"managed": source}, uuid4(), 1)
+    monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
+    other = Store.from_env()
+    try:
+        for name in ["manual", "managed"]:
+            with pytest.raises(ValueError, match="source missing, disabled, busy or cooling down"):
+                other.sync(name)
+            with pytest.raises(ValueError, match="source belongs to another configuration owner"):
+                other.put(name, source)
+            with pytest.raises(ValueError, match="source missing or managed by Helm"):
+                other.delete(name)
+    finally:
+        other.close()
+    storage.sync("manual")
