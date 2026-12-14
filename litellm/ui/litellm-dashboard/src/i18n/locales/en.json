@@ -6336,6 +6336,9 @@
         "disableTeamAdminDelete": {
           "label": "Disable team admin delete team user"
         },
+        "showAgentsAndMcp": {
+          "label": "Show Agent Hub and MCP Hub on the public AI Hub"
+        },
         "requireAuthForPublicAIHub": {
           "label": "Require authentication for public AI Hub"
         },
@@ -9054,6 +9057,14 @@
       "perMillion": "/M",
       "modelsDescription": "Find pricing, context, and capabilities.",
       "skillsDescription": "Discover reusable skills for your agents.",
+      "agentsDescription": "Explore agent skills and find their A2A endpoints.",
+      "mcpDescription": "Find MCP servers and connect your clients.",
+      "allSkillTags": "All skill tags",
+      "allTransports": "All transports",
+      "agentCount_one": "{{count}} agent",
+      "agentCount_other": "{{count}} agents",
+      "serverCount_one": "{{count}} MCP server",
+      "serverCount_other": "{{count}} MCP servers",
       "filters": "Filters",
       "clearFilters": "Clear filters",
       "provider": "Provider",

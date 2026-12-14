@@ -360,6 +360,11 @@ class UISettings(LiteLLMBaseModel):
         description="If true, requires authentication for accessing the public AI Hub.",
     )
 
+    show_agents_and_mcp_in_public_ai_hub: StrictBool = Field(
+        default=False,
+        description="Show agents and MCP servers that admins have already published to the AI Hub.",
+    )
+
     allow_public_health_readiness_details: bool = Field(
         default=False,
         description="If true, returns the legacy detailed payload from the unauthenticated /health/readiness endpoint.",
@@ -509,6 +514,7 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
     "allow_lens_self_opt_out",
     "enabled_ui_pages_internal_users",
     "require_auth_for_public_ai_hub",
+    "show_agents_and_mcp_in_public_ai_hub",
     "allow_public_health_readiness_details",
     "forward_client_headers_to_llm_api",
     "forward_llm_provider_auth_headers",

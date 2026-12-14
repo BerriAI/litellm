@@ -1819,6 +1819,7 @@ class TestProxySettingEndpoints:
         data = response.json()
         assert data["values"]["disable_model_add_for_internal_users"] is True
         assert data["values"]["require_auth_for_public_ai_hub"] is True
+        assert data["values"]["show_agents_and_mcp_in_public_ai_hub"] is False
         assert "unexpected_flag" not in data["values"]
         assert (
             "disable_model_add_for_internal_users" in data["field_schema"]["properties"]
@@ -2068,10 +2069,8 @@ class TestProxySettingEndpoints:
         assert "unsupported_flag" not in stored_settings
         assert stored_settings["disable_model_add_for_internal_users"] is False
 
-    def test_update_ui_settings_preserves_public_ai_hub_auth_flag(
-        self, mock_auth, monkeypatch
-    ):
-        """Public AI Hub auth is an existing UI setting and must remain writable."""
+    @pytest.mark.parametrize("setting", ["require_auth_for_public_ai_hub", "show_agents_and_mcp_in_public_ai_hub"])
+    def test_update_ui_settings_persists_public_ai_hub_flag(self, mock_auth, monkeypatch, setting: str):
         from unittest.mock import AsyncMock
 
         from litellm.proxy._types import UserAPIKeyAuth
@@ -2089,7 +2088,7 @@ class TestProxySettingEndpoints:
         mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
 
-        payload = {"require_auth_for_public_ai_hub": True}
+        payload = {setting: True}
 
         try:
             response = client.patch("/update/ui_settings", json=payload)
@@ -2099,11 +2098,11 @@ class TestProxySettingEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "success"
-        assert data["settings"]["require_auth_for_public_ai_hub"] is True
+        assert data["settings"][setting] is True
 
         call_args = mock_prisma.db.litellm_uisettings.upsert.call_args
         stored_settings = json.loads(call_args.kwargs["data"]["create"]["ui_settings"])
-        assert stored_settings["require_auth_for_public_ai_hub"] is True
+        assert stored_settings[setting] is True
 
     def test_update_ui_settings_persists_forward_llm_provider_auth_headers(
         self, mock_auth, monkeypatch

@@ -35,6 +35,7 @@ const buildSettingsResponse = (overrides?: Partial<Record<string, unknown>>) => 
         disable_team_admin_delete_team_user: {
           description: "Disable team admin delete team user",
         },
+        show_agents_and_mcp_in_public_ai_hub: { description: "Show published agents and MCP servers." },
         require_auth_for_public_ai_hub: {
           description: "Require authentication for public AI Hub",
         },
@@ -322,6 +323,18 @@ describe("UISettings", () => {
       expect.objectContaining({ onSuccess: expect.any(Function) }),
     );
     expect(toast.success).toHaveBeenCalledWith("UI settings updated successfully");
+  });
+
+  it("lets admins show the two extra public catalogs independently of authentication", () => {
+    mockUseAuthorized.mockReturnValue({ accessToken: "test-token", userRole: "proxy_admin" });
+    const mutate = vi.fn();
+    mockUseUpdateUISettings.mockReturnValue({ mutate, isPending: false, error: null });
+    render(<UISettings />);
+
+    const toggle = screen.getByRole("switch", { name: "Show Agent Hub and MCP Hub on the public AI Hub" });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(mutate).toHaveBeenCalledWith({ show_agents_and_mcp_in_public_ai_hub: true }, expect.any(Object));
   });
 
   it("should toggle require auth for public AI Hub setting and call update", () => {

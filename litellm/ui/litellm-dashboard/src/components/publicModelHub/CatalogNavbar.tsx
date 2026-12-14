@@ -23,16 +23,19 @@ import {
 } from "@/components/ui/dropdown-menu";
 
 import { catalogTypography } from "./fonts";
+import { DEFAULT_HUB_TABS, type HubTab } from "./useHubUrlState";
 import blueLogo from "./images/litellm-primary-blue.svg";
 
 const SEARCH_SHORTCUTS = "Meta+K Control+K";
 
 export function CatalogNavbar({
   title,
+  tabs = DEFAULT_HUB_TABS,
   search,
   onSearchChange,
 }: {
   title: string;
+  tabs?: readonly HubTab[];
   search: string;
   onSearchChange: (value: string) => void;
 }) {
@@ -95,12 +98,11 @@ export function CatalogNavbar({
           className="flex items-stretch self-stretch gap-[25px] max-[1180px]:gap-5 max-[1000px]:order-3 max-[1000px]:h-11 max-[1000px]:w-full max-[1000px]:gap-7 max-[640px]:h-auto max-[640px]:min-h-11 max-[640px]:flex-wrap max-[640px]:justify-between max-[640px]:gap-x-3 max-[640px]:gap-y-0"
           aria-label={t("publicModelHub.header.title")}
         >
-          <Tabs.Tab value="models" className={navTab}>
-            {t("publicModelHub.catalog.modelHub")}
-          </Tabs.Tab>
-          <Tabs.Tab value="skills" className={navTab}>
-            {t("publicModelHub.catalog.skillsHub")}
-          </Tabs.Tab>
+          {tabs.map((tab) => (
+            <Tabs.Tab key={tab} value={tab} className={navTab}>
+              {t(`aiHub.publicModelHub.tabs.${tab}`)}
+            </Tabs.Tab>
+          ))}
         </Tabs.List>
         <form
           className="ml-auto w-60 min-w-[150px] max-[1000px]:order-2 max-[1000px]:m-0 max-[1000px]:w-full"

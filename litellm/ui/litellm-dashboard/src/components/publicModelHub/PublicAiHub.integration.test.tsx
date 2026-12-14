@@ -21,7 +21,7 @@ const { apiGetMock, realGet, navigation, uiSettings, replaceMock, hubInfo, theme
     current: (..._args: Parameters<typeof apiClient.get>): Promise<unknown> => Promise.reject(new Error("unset")),
   },
   navigation: { params: new URLSearchParams() },
-  uiSettings: { values: {} as Record<string, unknown> },
+  uiSettings: { isLoading: false, values: {} as Record<string, unknown> },
   replaceMock: vi.fn(),
   hubInfo: {
     docs_title: "",
@@ -48,7 +48,7 @@ vi.mock("next/font/google", () => ({
 vi.mock("@/lib/telemetry/uiEvents", () => ({ recordUiEvent: vi.fn() }));
 
 vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
-  useUISettings: () => ({ data: uiSettings, isLoading: false }),
+  useUISettings: () => ({ data: uiSettings, isLoading: uiSettings.isLoading }),
 }));
 
 vi.mock("@/components/networking", async (importOriginal) => {
@@ -124,6 +124,7 @@ const SKILLS: Plugin[] = [
     domain: "Engineering",
     category: "Code review",
     keywords: ["quality"],
+    security_scan_passed: false,
     enabled: true,
     created_at: null,
     updated_at: null,
@@ -139,6 +140,7 @@ const SKILLS: Plugin[] = [
     domain: "Engineering",
     category: "Documentation",
     keywords: ["changelog"],
+    security_scan_passed: false,
     enabled: true,
     created_at: null,
     updated_at: null,
@@ -162,6 +164,18 @@ const OFF_PAGE_MODEL = { model_group: "o1-pro", providers: ["openai"], mode: "ch
 type Query = NonNullable<Parameters<typeof apiClient.get>[1]>;
 
 const respond = (path: string, options?: Query): Promise<unknown> => {
+  if (path === "/public/agent_hub") {
+    return Promise.resolve([
+      { name: "researcher", skills: [{ id: "search", name: "Search", tags: ["research"] }], url: "/a2a/researcher" },
+      { name: "editor", skills: [] },
+    ]);
+  }
+  if (path === "/public/mcp_hub") {
+    return Promise.resolve([
+      { name: "docs", transport: "http", mcp_info: { description: "Team handbook" } },
+      { name: "calendar", transport: "sse" },
+    ]);
+  }
   if (path === SKILL_HUB_PATH) return Promise.resolve({ plugins: SKILLS });
   if (path in FACETS) return Promise.resolve(page(FACETS[path]));
   if (path !== MODEL_HUB_PATH) return Promise.reject(new Error(`Unexpected API read: ${path}`));
@@ -186,6 +200,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   theme.resolvedTheme = undefined;
   testQueryClient.clear();
+  uiSettings.isLoading = false;
   uiSettings.values = {};
   navigation.params = new URLSearchParams();
   document.cookie = "token=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
@@ -288,7 +303,7 @@ describe("PublicAiHub", () => {
     expect(dialog).not.toHaveTextContent("/v1/chat/completions");
   });
 
-  it("shows only Models and Skills without selecting an item or reading retired hubs", async () => {
+  it("shows only Models and Skills without selecting an item or reading optional hubs", async () => {
     const user = userEvent.setup();
     renderWithProviders(<PublicAiHub accessToken={null} />);
 
@@ -309,6 +324,66 @@ describe("PublicAiHub", () => {
     expect(apiGetMock.mock.calls.map(([path]) => path)).not.toEqual(
       expect.arrayContaining([expect.stringMatching(/^\/public\/(?:agent|mcp)_hub$/)]),
     );
+  });
+
+  it("filters published agents and MCP servers, opens their details, and clears selection between tabs", async () => {
+    uiSettings.values = { show_agents_and_mcp_in_public_ai_hub: true };
+    const user = userEvent.setup();
+    const onUrlUpdate = vi.fn();
+    renderWithProviders(<PublicAiHub accessToken={null} />, { onUrlUpdate });
+
+    await user.click(screen.getByRole("tab", { name: "Agent Hub" }));
+    expect(await screen.findByRole("link", { name: /editor/ })).toBeInTheDocument();
+    await user.click(screen.getByRole("checkbox", { name: "research" }));
+    expect(screen.queryByRole("link", { name: /editor/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("link", { name: /researcher/ }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("/a2a/researcher");
+    await waitFor(() =>
+      expect(onUrlUpdate).toHaveBeenLastCalledWith(
+        expect.objectContaining({ queryString: "?tab=agents&open=researcher" }),
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(await screen.findByRole("tab", { name: "MCP Hub" }));
+    expect(await screen.findByRole("link", { name: /calendar/ })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Search MCP servers" }), { target: { value: "handbook" } });
+    expect(screen.queryByRole("link", { name: /calendar/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: /docs/ }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("https://gateway.example.com/docs/mcp");
+  });
+
+  it.each([
+    { tab: "agents", open: "researcher" },
+    { tab: "mcp", open: "docs" },
+  ])("keeps a shared $tab link until UI settings load", async ({ tab, open }) => {
+    uiSettings.isLoading = true;
+    const onUrlUpdate = vi.fn();
+    const { rerender } = renderWithProviders(<PublicAiHub accessToken={null} />, {
+      searchParams: { tab, open },
+      onUrlUpdate,
+      resetUrlUpdateQueueOnMount: false,
+    });
+    expect(await screen.findByRole("link", { name: /gpt-5/ })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(onUrlUpdate).not.toHaveBeenCalled();
+    uiSettings.isLoading = false;
+    uiSettings.values = { show_agents_and_mcp_in_public_ai_hub: true };
+    rerender(<PublicAiHub accessToken={null} />);
+    expect(await screen.findByRole("heading", { name: open })).toBeInTheDocument();
+  });
+
+  it("keeps the enabled catalogs available when Models and Skills fail", async () => {
+    uiSettings.values = { show_agents_and_mcp_in_public_ai_hub: true };
+    apiGetMock.mockImplementation((path: string) =>
+      path === "/public/agent_hub" ? respond(path) : Promise.reject(new Error("Unavailable")),
+    );
+    const user = userEvent.setup();
+    renderWithProviders(<PublicAiHub accessToken={null} />);
+    expect(await screen.findByText("Couldn't load models")).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Agent Hub" }));
+    expect(await screen.findByText("2 agents")).toBeInTheDocument();
+    expect(apiGetMock.mock.calls.map(([path]) => path)).not.toContain("/public/mcp_hub");
   });
 
   it("opens a model from the list and records it in the URL", async () => {
@@ -593,7 +668,7 @@ describe("PublicAiHub", () => {
     );
   });
 
-  it.each(["agents", "mcp"])("immediately discards incompatible selection from a retired %s tab", async (tab) => {
+  it.each(["agents", "mcp"])("immediately discards incompatible selection from a disabled %s tab", async (tab) => {
     const onUrlUpdate = vi.fn();
     renderWithProviders(<PublicAiHub accessToken={null} />, {
       searchParams: { tab, open: "gpt-5", ref: "shared" },
@@ -615,11 +690,13 @@ describe("PublicAiHub", () => {
   });
 
   it.each(["missing", "expired"])("redirects a visitor with a %s session when sign-in is required", async (session) => {
-    uiSettings.values = { require_auth_for_public_ai_hub: true };
+    uiSettings.values = { require_auth_for_public_ai_hub: true, show_agents_and_mcp_in_public_ai_hub: true };
     if (session === "expired") document.cookie = `token=${tokenExpiringIn(-3600)}; path=/`;
-    renderWithProviders(<PublicAiHub accessToken={null} />);
+    renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab: "agents" } });
 
     await waitFor(() => expect(replaceMock).toHaveBeenCalledWith(expect.stringContaining("login")));
+    expect(screen.queryByRole("tab", { name: "Agent Hub" })).not.toBeInTheDocument();
+    expect(apiGetMock.mock.calls.map(([path]) => path)).not.toContain("/public/agent_hub");
   });
 
   it("keeps a signed-in visitor on the hub when the admin requires sign-in", async () => {
@@ -643,7 +720,7 @@ describe("PublicAiHub", () => {
     await user.click(await screen.findByRole("option", { name: "OpenAI" }));
     await user.keyboard("{Escape}");
     await user.click(screen.getByRole("checkbox", { name: "Vision" }));
-    await user.click(screen.getByRole("button", { name: "Chat", exact: true }));
+    await user.click(screen.getByRole("button", { name: "Chat" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Search models" }), { target: { value: "gpt" } });
     await chooseSelectOption(user, screen.getByRole("combobox", { name: "Sort by" }), "Input price");
 
@@ -674,7 +751,7 @@ describe("PublicAiHub", () => {
         expect.objectContaining({ query: expect.objectContaining({ sort: "-input_cost_per_token", q: "gpt" }) }),
       ),
     );
-    await user.click(screen.getByRole("button", { name: "All", exact: true }));
+    await user.click(screen.getByRole("button", { name: "All" }));
 
     await waitFor(() =>
       expect(apiGetMock).toHaveBeenLastCalledWith(
@@ -701,8 +778,8 @@ describe("PublicAiHub", () => {
     );
     expect(screen.getByRole("combobox", { name: "All providers" })).toHaveValue("");
     expect(screen.getByRole("checkbox", { name: "Vision" })).not.toBeChecked();
-    expect(screen.getByRole("button", { name: "Chat", exact: true })).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByRole("button", { name: "All", exact: true })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Chat" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("button", { name: "All" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("combines skill domain and search filters and clears an empty result", async () => {
@@ -765,7 +842,6 @@ describe("PublicAiHub", () => {
     expect(
       within(dialog).getByRole("button", {
         name: "gitlab.com/team/nested/research-tools/-/tree/release-2/plugins/research",
-        exact: true,
       }),
     ).toHaveAttribute("href", "https://gitlab.com/team/nested/research-tools/-/tree/release-2/plugins/research");
     expect(within(dialog).getByText("knowledge")).toBeInTheDocument();

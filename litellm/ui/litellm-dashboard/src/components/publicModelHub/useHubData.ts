@@ -6,8 +6,9 @@ import { useState } from "react";
 import type { ResourceListPage } from "@/app/(dashboard)/hooks/common/useResourceList";
 import type { Plugin } from "@/components/claude_code_plugins/types";
 import { apiClient, getPublicModelHubInfo, getUiConfig } from "@/components/networking";
-import type { ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
+import type { AgentCard, MCPServerData, ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
 
+import type { HubTab } from "./useHubUrlState";
 import { usePublicModelHubFacets } from "./usePublicModelHubFacets";
 import { PUBLIC_MODEL_HUB_PAGE_SIZE, PUBLIC_MODEL_HUB_PATH, usePublicModelHubList } from "./usePublicModelHubList";
 
@@ -25,7 +26,7 @@ const UI_CONFIG_QUERY = {
   retry: false,
 };
 
-export function useHubData() {
+export function useHubData(tab: HubTab) {
   const config = useQuery(UI_CONFIG_QUERY);
   const ready = config.isSuccess || config.isError;
 
@@ -41,6 +42,17 @@ export function useHubData() {
     enabled: ready,
   });
 
+  const agents = useQuery({
+    queryKey: ["publicAiHub", "agents"],
+    queryFn: ({ signal }) => apiClient.get<AgentCard[]>("/public/agent_hub", { signal }),
+    enabled: ready && tab === "agents",
+  });
+  const mcp = useQuery({
+    queryKey: ["publicAiHub", "mcp"],
+    queryFn: ({ signal }) => apiClient.get<MCPServerData[]>("/public/mcp_hub", { signal }),
+    enabled: ready && tab === "mcp",
+  });
+
   const list = usePublicModelHubList(ready);
   const listLoading = !ready || list.isLoading;
   const models = { ...list, isLoading: listLoading && list.rows.length === 0 };
@@ -49,7 +61,7 @@ export function useHubData() {
   const settledTotal = !listLoading && !models.hasActiveQuery && !models.error ? models.rowCount : modelTotal;
   if (settledTotal !== modelTotal) setModelTotal(settledTotal);
 
-  return { info, skills, models, facets, modelTotal: settledTotal };
+  return { info, skills, agents, mcp, models, facets, modelTotal: settledTotal };
 }
 
 export type HubData = ReturnType<typeof useHubData>;

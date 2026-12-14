@@ -452,6 +452,10 @@ export const getPublicAgentHubColumns = (): ColumnDef<AgentCard>[] => [
       </span>
     ),
   },
+  ...getAgentMetadataColumns(),
+];
+
+export const getAgentMetadataColumns = (): ColumnDef<AgentCard>[] => [
   {
     id: "version",
     accessorKey: "version",
@@ -545,6 +549,10 @@ export const getPublicMCPHubColumns = (): ColumnDef<MCPServerData>[] => [
       );
     },
   },
+  ...getMcpMetadataColumns(),
+];
+
+export const getMcpMetadataColumns = (): ColumnDef<MCPServerData>[] => [
   {
     id: "transport",
     accessorKey: "transport",

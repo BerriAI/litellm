@@ -8,12 +8,14 @@ import { getCookie } from "@/utils/cookieUtils";
 import { checkTokenValidity } from "@/utils/jwtUtils";
 import { getLoginUrl } from "@/utils/returnUrlUtils";
 
-export function useRequirePublicHubAuth() {
-  const { data: uiSettings, isLoading } = useUISettings();
-  const requireAuth = !isLoading && uiSettings?.values?.require_auth_for_public_ai_hub === true;
+export function usePublicHubSettings() {
+  const { data, isLoading, isError } = useUISettings();
+  const redirect = data?.values?.require_auth_for_public_ai_hub === true && !checkTokenValidity(getCookie("token"));
   useEffect(() => {
-    if (requireAuth && !checkTokenValidity(getCookie("token"))) {
+    if (redirect) {
       window.location.replace(getUiPageUrl(getLoginUrl(getProxyBaseUrl())));
     }
-  }, [requireAuth]);
+  }, [redirect]);
+  if (isLoading || redirect) return undefined;
+  return !isError && data?.values?.show_agents_and_mcp_in_public_ai_hub === true;
 }

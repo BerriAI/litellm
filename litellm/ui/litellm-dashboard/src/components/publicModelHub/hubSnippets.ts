@@ -74,8 +74,8 @@ export const mcpSnippet = (server: MCPServerData): string => `from fastmcp impor
 
 client = Client({
     "mcpServers": {
-        "${server.name}": {
-            "url": "${mcpEndpoint(server)}",
+        ${JSON.stringify(server.name)}: {
+            "url": ${JSON.stringify(mcpEndpoint(server))},
             "headers": {"x-litellm-api-key": "Bearer your_api_key"},
         }
     }

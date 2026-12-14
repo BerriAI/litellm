@@ -6055,6 +6055,9 @@
         "disableTeamAdminDelete": {
           "label": "禁止团队管理员删除团队成员"
         },
+        "showAgentsAndMcp": {
+          "label": "在公开 AI 中心显示智能体中心和 MCP 中心"
+        },
         "requireAuthForPublicAIHub": {
           "label": "公开 AI 中心需要身份认证"
         },
@@ -8770,6 +8773,14 @@
       "perMillion": "/M",
       "modelsDescription": "查找定价、上下文和功能。",
       "skillsDescription": "为您的智能体发现可复用的技能。",
+      "agentsDescription": "浏览智能体技能并查找对应的 A2A 端点。",
+      "mcpDescription": "查找 MCP 服务器并连接您的客户端。",
+      "allSkillTags": "所有技能标签",
+      "allTransports": "所有传输方式",
+      "agentCount_one": "{{count}} 个智能体",
+      "agentCount_other": "{{count}} 个智能体",
+      "serverCount_one": "{{count}} 个 MCP 服务器",
+      "serverCount_other": "{{count}} 个 MCP 服务器",
       "filters": "筛选条件",
       "clearFilters": "清除筛选",
       "provider": "提供商",
