@@ -153,6 +153,7 @@ else:
 
 
 class ProxyLifespanState(TypedDict):
+    inventory_transport: ReadOnly[NotRequired[httpx.AsyncBaseTransport]]
     tracing_receiver: ReadOnly["TraceReceiver | None"]
     database: ReadOnly["Database | None"]
 
@@ -704,6 +705,7 @@ class LiteLLMRoutes(enum.Enum):
 
     management_routes = (
         [
+            "/v1/agents/discovery/inventory",
             # user
             "/user/new",
             "/management/v1/users/bulk",

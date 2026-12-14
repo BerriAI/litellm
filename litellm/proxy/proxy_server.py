@@ -1804,6 +1804,14 @@ def _forget_prisma_client() -> None:
 async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState, None]:
     with GracefulShutdownManager.capture_sigterm():
         async with AsyncExitStack() as resources, _proxy_lifespan(app, resources) as state:
+            if os.getenv("DISCOVERY_SERVICE_URL"):
+                from litellm.proxy.agent_discovery.reader import inventory_lifespan
+
+                transport: Final = await resources.enter_async_context(inventory_lifespan())
+                if transport is not None:
+                    serving_state: Final[ProxyLifespanState] = {**state, "inventory_transport": transport}
+                    yield serving_state
+                    return
             yield state
 
 

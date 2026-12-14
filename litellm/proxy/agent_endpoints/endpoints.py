@@ -15,7 +15,9 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Annotated, Final, NamedTuple, TypedDict
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from typing_extensions import ReadOnly, Required, assert_never
 
@@ -407,6 +409,85 @@ async def resolve_agent_daily_activity_scope(
         {agent.agent_id: {"agent_name": agent.agent_name} for agent in agent_records}
     )
     return _AgentDailyActivityScope(resolved_agent_ids, agent_metadata)
+
+
+async def _empty_agent_database(client: PrismaClient) -> bool | None:
+    from prisma.errors import PrismaError
+
+    from litellm.repositories.table_repositories import AgentsRepository
+
+    try:
+        table: Final = AgentsRepository(client, use_writer=True).table
+        return await asyncio.wait_for(table.count(take=1), timeout=1) == 0
+    except (PrismaError, OSError, httpx.HTTPError, asyncio.TimeoutError):
+        return None
+
+
+@router.get("/v1/agents/discovery/inventory", include_in_schema=False)
+async def agent_discovery_inventory(
+    request: Request,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    offset: int = Query(0, ge=0, le=9223372036854775807),
+    generation: uuid.UUID | None = None,
+) -> JSONResponse:
+
+    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+    from litellm.proxy.common_utils.admin_ui_utils import is_admin_ui_disabled
+    from litellm.proxy.proxy_server import prisma_client
+
+    if user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY):
+        raise HTTPException(403, "Proxy administrator or read-only administrator required")
+    await check_feature_access_for_user(user_api_key_dict, "agents")
+    endpoint: Final = os.getenv("DISCOVERY_SERVICE_URL")
+    source: Final = os.getenv("DISCOVERY_UI_SOURCE")
+    token: Final = os.getenv("DISCOVERY_VIEW_TOKEN")
+    transport: Final = getattr(request.state, "inventory_transport", None)
+    if is_admin_ui_disabled():
+        raise HTTPException(404, "Admin UI disabled")
+    if not endpoint or not source or not token:
+        raise HTTPException(404, "Agent discovery is not configured")
+    if transport is None:
+        raise HTTPException(503, "Discovery inventory transport unavailable")
+    params: Final = {"source": source, "offset": str(offset)}
+    if generation is not None:
+        params["generation"] = str(generation)
+
+    try:
+        client: Final = get_async_httpx_client(
+            "agent_discovery",
+            params={"timeout": 5.0, "follow_redirects": False, "transport": transport},
+        )
+        response: Final = await client.get(
+            f"{endpoint.rstrip('/')}/v1/discovery/inventory",
+            params=params,
+            headers={"Authorization": f"Bearer {token}"},
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+        from litellm.proxy.agent_discovery.reader import validate_snapshot
+
+        snapshot: Final = validate_snapshot(response.json(), source)
+    except httpx.HTTPStatusError as error:
+        if error.response.status_code == 409:
+            raise HTTPException(
+                409, "Inventory changed, restart at offset zero", headers={"Cache-Control": "no-store"}
+            ) from None
+        if error.response.status_code in (401, 403, 404, 422):
+            raise HTTPException(502, "Check the discovery source and viewer credentials") from None
+        raise HTTPException(503, "Discovery inventory unavailable") from None
+    except (OSError, ValueError, httpx.HTTPError):
+        raise HTTPException(503, "Discovery inventory unavailable") from None
+    registered: Final = len(global_agent_registry.get_agent_list())
+    empty: Final = await _empty_agent_database(prisma_client) if prisma_client is not None and registered == 0 else None
+    return JSONResponse(
+        {
+            "inventory": snapshot,
+            "registered": registered,
+            "database_empty": empty,
+            "database_backed": prisma_client is not None,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get(

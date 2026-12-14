@@ -57,6 +57,8 @@ async def get_ui_config(request: Request, response: Response) -> UiDiscoveryEndp
         and (iap_request or auto_redirect_ui_login_to_sso)
         and request.cookies.get(SSO_FALLBACK_COOKIE) != "1",
         admin_ui_disabled=admin_ui_disabled,
+        agent_discovery_enabled=not admin_ui_disabled
+        and all(os.getenv(key) for key in ("DISCOVERY_SERVICE_URL", "DISCOVERY_UI_SOURCE", "DISCOVERY_VIEW_TOKEN")),
         sso_configured=sso_configured,
         hide_default_credentials_hint=hide_default_credentials_hint,
         is_control_plane=is_control_plane,
