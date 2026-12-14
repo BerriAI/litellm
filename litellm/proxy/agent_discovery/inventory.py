@@ -1,9 +1,10 @@
 import hashlib
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Final, Literal
+from datetime import datetime
+from typing import Final
 from uuid import UUID, uuid4
 
 from psycopg.errors import UniqueViolation
@@ -31,25 +32,43 @@ class _ClaimExpired(Exception):
 
 class Inventory(Store):
     def claim(self) -> Claim | None:
+        skipped: Final = list[str]()
         for _ in range(10):
-            result = self._claim_one()
-            if result is not False:
+            result = self._claim_one(skipped)
+            if not isinstance(result, str):
                 return result
+            skipped.append(result)
         return None
 
-    def _claim_one(self) -> Claim | None | Literal[False]:
+    def _claim_one(self, skipped: Sequence[str]) -> Claim | None | str:
+        """Return the next claim, a contended source name to skip, or None if idle."""
         with self.connection() as conn:
             row: Final = conn.execute(
-                """SELECT * FROM discovery.source WHERE NOT retired AND definition->>'enabled' = 'true'
+                """SELECT *, discovery.scope_key(definition)::text AS scope
+                   FROM discovery.source WHERE name <> ALL(%s) AND NOT retired AND definition->>'enabled' = 'true'
                    AND installation IS NOT DISTINCT FROM %s
                    AND due <= now() AND (lease_until IS NULL OR lease_until <= now())
                    AND NOT EXISTS (SELECT 1 FROM discovery.cooldown
                                    WHERE scope = discovery.scope_key(definition) AND deadline > now())
                    ORDER BY due, name LIMIT 1 FOR UPDATE SKIP LOCKED""",
-                (self._installation,),
+                (skipped, self._installation),
             ).fetchone()
             if not row:
                 return None
+            # A shared lock lets unrelated sources progress during a slow cooldown insert.
+            guard: Final = conn.execute(
+                "SELECT pg_try_advisory_xact_lock_shared(hashtextextended(%s, 0)) AS ready", (row["scope"],)
+            ).fetchone()
+            # A writer might have committed since selection. Read a fresh snapshot under the lock.
+            if (
+                not guard
+                or not guard["ready"]
+                or conn.execute(
+                    "SELECT 1 FROM discovery.cooldown WHERE scope = %s::jsonb AND deadline > clock_timestamp()",
+                    (row["scope"],),
+                ).fetchone()
+            ):
+                return row["name"]
             scan: Final = row["scan"] or uuid4()
             if not row["scan"]:
                 conn.execute("INSERT INTO discovery.run (id, source) VALUES (%s, %s)", (scan, row["name"]))
@@ -65,7 +84,7 @@ class Inventory(Store):
             )
             if failures >= 5:
                 self._finish(conn, claim, "lease_expired", row["pages"])
-                return False
+                return claim.name
             conn.execute(
                 """UPDATE discovery.source SET epoch = epoch + 1, scan = %s, failures = %s, retry_until = NULL,
                    due = now() + interval '30 seconds', lease_until = now() + interval '30 seconds'
@@ -90,7 +109,9 @@ class Inventory(Store):
         return state if consumed.rowcount == 1 else None
 
     @staticmethod
-    def _finish(conn: Connection, claim: Claim, error: str | None, pages: int, retry_seconds: int = 0) -> None:
+    def _finish(
+        conn: Connection, claim: Claim, error: str | None, pages: int, retry_at: datetime | None = None
+    ) -> None:
         conn.execute(
             """UPDATE discovery.run SET status = %s, error = %s, finished_at = now(), pages = %s WHERE id = %s""",
             ("failed" if error else "complete", error, pages, claim.scan),
@@ -99,16 +120,17 @@ class Inventory(Store):
             """UPDATE discovery.source SET active_scan = COALESCE(%s, active_scan),
                published_at = CASE WHEN %s THEN published_at ELSE now() END, needs_refresh = %s,
                pages = 0, continuation = NULL, seen = '{}', failures = %s, last_error = %s,
-               lease_until = NULL, scan = NULL, retry_until = now() + make_interval(secs => %s),
-               due = now() + make_interval(secs => %s) WHERE name = %s""",
+               lease_until = NULL, scan = NULL, retry_until = COALESCE(%s, now()),
+               due = greatest(%s, now() + make_interval(secs => %s)) WHERE name = %s""",
             (
                 None if error else claim.scan,
                 bool(error),
                 bool(error),
-                5 if retry_seconds else 0,
+                5 if retry_at else 0,
                 error,
-                retry_seconds,
-                max(retry_seconds, claim.source.interval_seconds),
+                retry_at,
+                retry_at,
+                claim.source.interval_seconds,
                 claim.name,
             ),
         )
@@ -130,34 +152,54 @@ class Inventory(Store):
         except _ClaimExpired:
             return
 
-    def _record_cooldown(self, claim: Claim, seconds: int) -> bool:
+    def _record_cooldown(self, claim: Claim, seconds: int) -> datetime | None:
         # A provider deadline belongs to the cloud scope. It must survive a late scan rollback.
         with self.connection() as conn:
-            conn.execute("SELECT name FROM discovery.source WHERE name = %s FOR UPDATE", (claim.name,))
+            source: Final = conn.execute(
+                "SELECT discovery.scope_key(definition)::text AS scope FROM discovery.source WHERE name = %s FOR UPDATE",
+                (claim.name,),
+            ).fetchone()
+            if not source:
+                return None
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (source["scope"],))
             saved: Final = conn.execute(
                 """INSERT INTO discovery.cooldown AS c (scope, deadline)
                    SELECT discovery.scope_key(definition), clock_timestamp() + make_interval(secs => %s)
                    FROM discovery.source WHERE name = %s AND scan = %s AND epoch = %s
                      AND installation IS NOT DISTINCT FROM %s AND lease_until > clock_timestamp()
-                   ON CONFLICT (scope) DO UPDATE SET deadline = greatest(c.deadline, excluded.deadline)""",
+                   ON CONFLICT (scope) DO UPDATE SET deadline = greatest(c.deadline, excluded.deadline)
+                   RETURNING deadline""",
                 (seconds, claim.name, claim.scan, claim.epoch, self._installation),
-            )
-            return saved.rowcount == 1
+            ).fetchone()
+            return saved["deadline"] if saved else None
 
-    def fail(self, claim: Claim, error: str, retry_seconds: int | None = None) -> bool:
-        if retry_seconds and not self._record_cooldown(claim, retry_seconds):
+    @staticmethod
+    def _local_deadline(conn: Connection, seconds: int) -> datetime:
+        row: Final = conn.execute(
+            "SELECT clock_timestamp() + make_interval(secs => %s) AS deadline", (seconds,)
+        ).fetchone()
+        if not row or not isinstance(row["deadline"], datetime):
+            raise RuntimeError("missing database clock")
+        return row["deadline"]
+
+    def fail(self, claim: Claim, error: str, retry_seconds: int | None = None, *, shared: bool = True) -> bool:
+        deadline: Final = self._record_cooldown(claim, retry_seconds) if retry_seconds and shared else None
+        if retry_seconds and shared and deadline is None:
             return False
         try:
             with self._claim_transaction(claim) as (conn, state):
                 if not state:
                     return False
-                if retry_seconds is None or claim.failures >= 4:
-                    self._finish(conn, claim, error, state["pages"], retry_seconds or 0)
+                retry_at: Final = (
+                    self._local_deadline(conn, retry_seconds) if retry_seconds and not shared else deadline
+                )
+                if retry_at is None or claim.failures >= 4:
+                    self._finish(conn, claim, error, state["pages"], retry_at)
                 else:
                     conn.execute(
                         """UPDATE discovery.source SET failures = failures + 1, needs_refresh = true, last_error = %s,
-                           retry_until = now() + make_interval(secs => %s), due = now() + make_interval(secs => %s) WHERE name = %s""",
-                        (error, retry_seconds, retry_seconds, claim.name),
+                           retry_until = %s, due = %s WHERE name = %s""",
+                        (error, retry_at, retry_at, claim.name),
                     )
                 return True
         except _ClaimExpired:

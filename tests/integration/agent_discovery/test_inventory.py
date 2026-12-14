@@ -698,3 +698,69 @@ def test_expired_foreign_and_replayed_claims_cannot_add_cooldown(store, monkeypa
     assert not store.fail(current, "throttled", 600)
     with store.connection() as conn:
         assert not conn.execute("SELECT * FROM discovery.cooldown").fetchall()
+
+
+@pytest.mark.parametrize("failures", [0, 4])
+def test_scope_cooldown_serializes_claims_across_installations(store, monkeypatch, failures):
+    import time
+
+    store.put("blue", SOURCE)
+    claim = store.claim()
+    for _ in range(failures):
+        assert store.fail(claim, "throttled", 300)
+        expire(store)
+        claim = store.claim()
+    monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
+    other = Inventory.from_env()
+    try:
+        other.put("alias", SOURCE)
+        other.put("independent", SOURCE.model_copy(update={"project": "other-project"}))
+        with store.connection() as conn:
+            conn.execute("CREATE SEQUENCE discovery.entered")
+            conn.execute("""
+                CREATE FUNCTION discovery.delay_retry() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM nextval('discovery.entered');
+                    PERFORM pg_sleep(1.5);
+                    RETURN NEW;
+                END $$
+            """)
+            conn.execute("""
+                CREATE TRIGGER delay_retry BEFORE INSERT ON discovery.cooldown
+                FOR EACH ROW EXECUTE FUNCTION discovery.delay_retry()
+            """)
+        with ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(store.fail, claim, "throttled", 300)
+            deadline = time.monotonic() + 2
+            with store.connection() as conn:
+                while not conn.execute("SELECT is_called FROM discovery.entered").fetchone()["is_called"]:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.005)
+            healthy = other.claim()
+            assert not pending.done()
+            assert pending.result()
+        with store.connection() as conn:
+            row = conn.execute("""
+                SELECT retry_until = deadline AS same_deadline FROM discovery.source
+                JOIN discovery.cooldown ON scope = discovery.scope_key(definition)
+                WHERE name = 'blue'
+            """).fetchone()
+        assert (healthy.name, row["same_deadline"]) == ("independent", True)
+        assert other.claim() is None
+    finally:
+        with store.connection() as conn:
+            conn.execute("DROP TRIGGER IF EXISTS delay_retry ON discovery.cooldown")
+            conn.execute("DROP FUNCTION IF EXISTS discovery.delay_retry()")
+            conn.execute("DROP SEQUENCE IF EXISTS discovery.entered")
+        other.close()
+
+
+def test_local_failure_does_not_block_an_alias(store):
+    store.put("blue", SOURCE)
+    claim = store.claim()
+    store.put("alias", SOURCE)
+    assert store.fail(claim, "unavailable", 30, shared=False)
+    assert store.claim().name == "alias"
+    assert store.claim() is None
+    with store.connection() as conn:
+        assert not conn.execute("SELECT * FROM discovery.cooldown").fetchall()

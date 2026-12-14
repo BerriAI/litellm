@@ -18,7 +18,7 @@ from litellm.proxy.db.scheduled_job_runs import (
 )
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 
-from .cloud import Throttled
+from .cloud import Retryable, Throttled
 from .contracts import Page, Source
 from .inventory import Inventory
 
@@ -66,7 +66,8 @@ class Batch:
                 self._store.fail(claim, "invalid_page")
             except OSError as error:
                 delay = max(getattr(error, "retry_after", 0), random.randint(5, 10) * 2**claim.failures)
-                self._store.fail(claim, "throttled" if isinstance(error, Throttled) else "unavailable", delay)
+                kind = "throttled" if isinstance(error, Throttled) else "unavailable"
+                self._store.fail(claim, kind, delay, shared=isinstance(error, Retryable))
             else:
                 self._store.commit(claim, page)
         self._store.collect()
