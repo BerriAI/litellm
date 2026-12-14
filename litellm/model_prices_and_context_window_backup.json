@@ -135679,5 +135679,120 @@
         "supports_response_schema": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true
+    },
+    "tokenwatt/qwen/qwen3.8-27b": {
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 6e-08,
+        "litellm_provider": "tokenwatt",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2e-06,
+        "source": "https://www.tokenwatt.io/api.html",
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "tokenwatt/harness-hub/qwen3.8-27b-pi-adapted": {
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 6e-08,
+        "litellm_provider": "tokenwatt",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2e-06,
+        "source": "https://www.tokenwatt.io/api.html",
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "tokenwatt/harness-hub/qwen3.8-27b-opencode-adapted": {
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 6e-08,
+        "litellm_provider": "tokenwatt",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2e-06,
+        "source": "https://www.tokenwatt.io/api.html",
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "tokenwatt/harness-hub/qwen3.8-27b-hermes-adapted": {
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 6e-08,
+        "litellm_provider": "tokenwatt",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 2e-06,
+        "source": "https://www.tokenwatt.io/api.html",
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
+    "tokenwatt/qwen/qwen3.6-35b-a3b": {
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "tokenwatt",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 9e-07,
+        "source": "https://www.tokenwatt.io/api.html",
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_system_messages": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
     }
 }
