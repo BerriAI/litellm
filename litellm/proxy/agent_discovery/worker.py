@@ -83,8 +83,8 @@ class Batch:
 
     def job(self) -> ScheduledJob:
         return ScheduledJob(
-            name="agent_discovery",
-            lock_group="agent_discovery",
+            name=self._store.worker_group,
+            lock_group=self._store.worker_group,
             schedule=lambda: IntervalSchedule(seconds=10),
             lease=lambda: timedelta(seconds=45),
             run=self._start,
@@ -93,9 +93,11 @@ class Batch:
     async def serve(self) -> None:
         runner: Final = ScheduledJobRunner(self.job())
         started: Final = time.monotonic()
+        self._store.last_tick = started
         async with scheduler() as client:
             while True:
                 await runner.tick(client)
                 if time.monotonic() - started > 60 and not await asyncio.to_thread(self._store.ready):
                     raise RuntimeError("discovery scheduler stopped making progress")
+                self._store.last_tick = time.monotonic()
                 await asyncio.sleep(10)

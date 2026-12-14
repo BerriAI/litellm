@@ -131,3 +131,19 @@ def test_restoration_respects_a_newer_disabled_manifest(storage: Store) -> None:
     storage.set_retired("blue", owner, current["revision"], False)
     storage.reconcile({"blue": source}, owner, 5)
     assert storage.sources("blue")[0]["definition"]["enabled"] is False
+
+
+def test_revision_leaves_room_for_retirement_and_restore(storage: Store) -> None:
+    owner = uuid4()
+    desired = {"blue": Source(provider="aws_agentcore", region="us-east-1")}
+    maximum = 2**53 - 1
+    for invalid in (maximum + 1, 2**63 - 1):
+        with pytest.raises(ValueError, match="revision"):
+            storage.reconcile(desired, owner, invalid)
+        assert not storage.sources("blue")
+    storage.reconcile(desired, owner, maximum)
+    storage.set_retired("blue", owner, maximum, True)
+    storage.set_retired("blue", owner, maximum + 1, False)
+    row = storage.sources("blue")[0]
+    assert row["revision"] == maximum + 2
+    assert not row["retired"]
