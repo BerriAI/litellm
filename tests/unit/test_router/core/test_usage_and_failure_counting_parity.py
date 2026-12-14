@@ -34,7 +34,12 @@ from tests.unit.test_router.core.retries_health_helpers import (
     usage_since,
 )
 from tests.unit.test_router.core.scripted_host import Call, deployment, server_error, timeout
-from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts, request_logging
+from tests.unit.test_router.core.streaming_helpers import (
+    chat_stream,
+    collect_texts,
+    collect_texts_sync,
+    request_logging,
+)
 
 USAGE: Final = {"prompt_tokens": 4, "completion_tokens": 8, "total_tokens": 12}
 PER_USER_COPILOT: Final = {
@@ -257,6 +262,68 @@ async def test_a_hop_whose_group_is_cooled_records_its_first_failure(
     _ = await attempt(core, "a", litellm_logging_obj=request_logging())
 
     assert core.health().failures_this_minute("b") == 1
+
+
+async def test_a_retried_stream_that_breaks_is_cooled_down_past_the_first_logged_failure(
+    make_core: MakeCore, host: SharedLoggingHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=1, allowed_fails=0, cooldown_time=60
+    )
+    host.answer("*", fresh(rate_limited), chat_stream("partial", error=rate_limited(), fail_after=1))
+
+    stream: Final = await core.acompletion(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+        model="g", messages=MESSAGES, stream=True, litellm_logging_obj=request_logging()
+    )
+    with pytest.raises(litellm.RateLimitError):
+        await collect_texts(stream)
+    await settle()
+
+    assert sorted(host.deployments_called()) == ["a", "b"]
+    assert sorted(cooled_down(core, ["a", "b"])) == ["a", "b"]
+
+
+def test_a_sync_retried_stream_that_breaks_is_counted_past_the_first_logged_failure(
+    make_core: MakeCore, host: SharedLoggingHost
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=1, allowed_fails=5)
+    host.answer("*", fresh(server_error), chat_stream("partial", error=server_error(), fail_after=1, sync=True))
+
+    stream: Final = core.completion(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+        model="g", messages=MESSAGES, stream=True, litellm_logging_obj=request_logging()
+    )
+    with pytest.raises(litellm.InternalServerError):
+        collect_texts_sync(stream)
+
+    assert len(host.deployments_called()) == 2
+    assert core.health().failures_this_minute("a") + core.health().failures_this_minute("b") == 2
+
+
+async def test_a_stream_stall_past_a_logged_failure_is_neither_counted_nor_cooled(
+    make_core: MakeCore, host: SharedLoggingHost
+) -> None:
+    """A stream stall, a Timeout the router raised from its own mid-stream fallback, is one of the exits
+    the failed fallback hop's cooldown takes, so it is exempt even after a shared logger logged a failure."""
+    stall: Final = timeout()
+    stall.__cause__ = MidStreamFallbackError(
+        message="stalled", model="g", llm_provider="openai", original_exception=timeout()
+    )
+    host.answer("*", chat_stream("partial", error=stall, fail_after=1, logged=True))
+    core: Final = make_core(
+        model_list=[deployment("g", "a"), deployment("g", "b")], num_retries=0, allowed_fails=0, cooldown_time=60
+    )
+    logging_obj: Final = request_logging()
+    logging_obj.model_call_details["has_logged_async_failure"] = True
+
+    stream: Final = await core.acompletion(  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+        model="g", messages=MESSAGES, stream=True, litellm_logging_obj=logging_obj
+    )
+    with pytest.raises(litellm.Timeout):
+        await collect_texts(stream)
+    await settle()
+
+    assert cooled_down(core, ["a", "b"]) == {}
+    assert core.health().failures_this_minute("a") + core.health().failures_this_minute("b") == 0
 
 
 def test_a_sync_failure_counts_no_request(make_core: MakeCore, host: SharedLoggingHost) -> None:
