@@ -8,50 +8,92 @@ from fastapi import HTTPException, status
 from typing_extensions import assert_never
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
+from litellm.models.object_permission import (
+    LiteLLM_ObjectPermissionTable,
+    StoredProfileGrantError,
+)
 from litellm.proxy._types import CommonProxyErrors
 from litellm.proxy.management_helpers.access_group_key_sync import attach_new_key_to_groups
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import requested_grants
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import (
     AmbiguousProfile,
-    GrantError,
     TooManyGrants,
     UnknownProfile,
     UnknownServer,
     UnreachableServer,
     describe_grant_error,
+    describe_stranded_grant,
 )
-from litellm.proxy.management_helpers.object_permission_utils import new_permission_row, validated_new_permission
+from litellm.proxy.management_helpers.object_permission_utils import (
+    ObjectPermissionUpsert,
+    new_permission_row,
+    validated_new_permission,
+)
 from litellm.repositories.mcp_auth_profile_grant_repository import (
     GRANT_LOCK_WAIT,
     GRANT_TX_MARGIN,
+    GrantOwner,
     GrantPermissionChanged,
     GrantsWritten,
     NewOwner,
     NothingWritten,
     OwnerMissing,
     PermissionGrantWrite,
+    RawQueries,
     bounded_lock_wait,
     is_lock_contention,
     write_grants_in,
 )
 from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
-from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest
+from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest, UpdateKeyRequest
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
 
+    from litellm.models.verification_token import LiteLLM_VerificationToken
     from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.utils import KeyWriter, PrismaClient
 
 GRANT_LOCK_BUSY: Final = "Another request is updating data needed for this MCP grant. Retry in a few seconds."
 DUPLICATE_KEY: Final = "A key with this value already exists."
+KEY_CHANGED: Final = "The key changed while this update was running. Retry the request."
+GRANTS_UNREADABLE: Final = (
+    "This key's MCP auth profile grants could not be read. Retry, or send mcp_auth_profiles to replace them."
+)
+_WRITTEN_ELSEWHERE: Final = ("soft_budget", "project_id", "access_group_ids")
+REACH_CHANGE_NOT_YET: Final = (
+    "A key with MCP auth profile grants cannot change its MCP reach together with soft_budget or project_id yet."
+)
+REGENERATE_REACH_CHANGE: Final = (
+    "A key with MCP auth profile grants cannot change its MCP reach on /key/regenerate yet. Change it on /key/update."
+)
+_KEY_OWNER_FIELDS: Final = frozenset({"team_id", "user_id", "agent_id", "organization_id", "access_group_ids"})
+_MCP_REACH_FIELDS: Final = frozenset({"mcp_servers", "mcp_access_groups", "mcp_tool_permissions", "mcp_toolsets"})
+
+
+def _refused(status_code: int, message: str) -> HTTPException:
+    from litellm.proxy.utils import InsertRefused
+
+    return InsertRefused(status_code=status_code, detail={"error": message})
+
+
+def _refuse_grants_with(field: str | None) -> None:
+    if field is not None:
+        raise _refused(status.HTTP_400_BAD_REQUEST, f"mcp_auth_profiles cannot be set together with {field} yet.")
 
 
 def requested_new_key_grants(data: GenerateKeyRequest, caller: UserAPIKeyAuth) -> Mapping[str, str] | None:
     return requested_grants(data.object_permission, caller) or None
+
+
+def requested_key_update_grants(data: UpdateKeyRequest, caller: UserAPIKeyAuth) -> Mapping[str, str] | None:
+    grants: Final = requested_grants(data.object_permission, caller)
+    if grants is not None:
+        _refuse_grants_with(next((name for name in _WRITTEN_ELSEWHERE if name in data.model_fields_set), None))
+    return grants
 
 
 def _config_profiles(server_ids: Iterable[str]) -> Mapping[str, Sequence[MCPAuthProfile]]:
@@ -91,12 +133,157 @@ async def granted_key_writer(
         access_group_ids=access_group_ids,
     )
     intent: Final = PermissionGrantWrite(
-        permission=new_permission_row(fields),
-        grants=grants,
-        reachable=reach,
-        config_profiles=_config_profiles(grants),
+        permission=new_permission_row(fields), grants=grants, reachable=reach, config_profiles=_config_profiles(grants)
     )
     return GrantedKeyWriter(prisma_client, intent, NewOwner(object_permission_id), budget)
+
+
+# Reading the grant through JSON also works before the grant column has been added.
+_REACH_SQL: Final = """
+SELECT jsonb_build_object(
+    'object_permission_id', p.object_permission_id,
+    'mcp_servers', p.mcp_servers,
+    'mcp_access_groups', p.mcp_access_groups,
+    'mcp_toolsets', p.mcp_toolsets,
+    'mcp_tool_permissions', p.mcp_tool_permissions,
+    'mcp_auth_profiles', to_jsonb(p)->'mcp_auth_profiles'
+)::text AS state
+FROM "LiteLLM_ObjectPermissionTable" p WHERE p.object_permission_id = $1"""
+
+
+async def _permission_state(db: RawQueries, permission_id: str | None, *, lock: bool = False) -> str | None:
+    if permission_id is None:
+        return None
+    rows: Final = await db.query_raw(_REACH_SQL + (" FOR UPDATE" if lock else ""), permission_id)
+    if not rows:
+        return None
+    state: Final = optional_str(rows[0].get("state"))
+    if state is None:
+        raise _refused(status.HTTP_409_CONFLICT, KEY_CHANGED)
+    return state
+
+
+def _grant_context(
+    key: "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken",
+) -> Mapping[str, object]:
+    return key.model_dump(include={*_KEY_OWNER_FIELDS, "settings_updated_at"})
+
+
+@dataclass(frozen=True, slots=True)
+class KeyUpdateGuard:
+    permission: ObjectPermissionUpsert | None
+    check_settings: bool = True
+    state: str | None = None
+    missing_permission: bool = False
+
+    def check_key(
+        self, key: "LiteLLM_VerificationToken", locked: "prisma_models.LiteLLM_VerificationToken | None"
+    ) -> None:
+        if locked is None or _grant_context(key) != _grant_context(locked):
+            raise _refused(status.HTTP_409_CONFLICT, KEY_CHANGED)
+
+    async def lock_permission(self, tx: RawQueries, key: "LiteLLM_VerificationToken") -> None:
+        if self.missing_permission:
+            created: Final = await tx.query_raw(
+                'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id) VALUES ($1) '
+                "ON CONFLICT DO NOTHING RETURNING object_permission_id",
+                key.object_permission_id,
+            )
+            if not created:
+                raise _refused(status.HTTP_409_CONFLICT, KEY_CHANGED)
+        elif self.state is not None and self.state != await _permission_state(tx, key.object_permission_id, lock=True):
+            raise _refused(status.HTTP_409_CONFLICT, KEY_CHANGED)
+
+
+@dataclass(frozen=True, slots=True)
+class KeyGrantUpdate:
+    guard: KeyUpdateGuard
+    intent: PermissionGrantWrite
+
+
+async def key_update_grant_write(
+    prisma_client: "PrismaClient",
+    grants: Mapping[str, str] | None,
+    key: "LiteLLM_VerificationToken",
+    sent: Mapping[str, object],
+    permission: ObjectPermissionUpsert | None,
+) -> KeyGrantUpdate | KeyUpdateGuard | None:
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    sends_owner: Final = not _KEY_OWNER_FIELDS.isdisjoint(sent)
+    if grants is None and permission is None and not sends_owner:
+        return None
+    if not grants and key.object_permission_id is None:
+        return KeyUpdateGuard(permission)
+    sent_permission: Final = as_str_mapping(sent.get("object_permission")) or {}
+    current: Final = _grant_context(key)
+    moves: Final = _sends_change(current, sent, _KEY_OWNER_FIELDS)
+    if grants is None and not moves and _MCP_REACH_FIELDS.isdisjoint(sent_permission):
+        return KeyUpdateGuard(permission, check_settings=sends_owner)
+    state: Final = await _permission_state(prisma_client.writer_db, key.object_permission_id)
+    guard: Final = KeyUpdateGuard(
+        permission, state=state, missing_permission=state is None and key.object_permission_id is not None
+    )
+    stored: Final = (
+        LiteLLM_ObjectPermissionTable.model_validate_json(state)
+        if state is not None
+        else LiteLLM_ObjectPermissionTable(object_permission_id=str(uuid4()))
+    )
+    if grants is None:
+        if not stored.mcp_auth_profiles:
+            return guard
+        old_reach: Final = stored.model_dump(include=set(_MCP_REACH_FIELDS))
+        if not moves and not _sends_change(old_reach, sent_permission, _MCP_REACH_FIELDS):
+            return guard
+    owners: Final = key.model_copy(update={field: sent[field] for field in _KEY_OWNER_FIELDS & sent.keys()})
+    reach: Final = await MCPRequestHandler.grant_reach(
+        stored.model_copy(update=sent_permission),
+        team_id=owners.team_id,
+        org_id=optional_str(sent.get("organization_id", current.get("organization_id"))),
+        user_id=owners.user_id,
+        agent_id=owners.agent_id,
+        access_group_ids=owners.access_group_ids or (),
+    )
+    record: Final = {} if permission is None else permission.record
+    selected: Final = grants if grants is not None else stored.mcp_auth_profiles
+    intent: Final = PermissionGrantWrite(
+        permission={field: value for field, value in record.items() if field != "object_permission_id"},
+        grants=grants or {},
+        reachable=reach,
+        config_profiles=_config_profiles(selected if isinstance(selected, Mapping) else ()),
+        keep_stored=grants is None,
+    )
+    return KeyGrantUpdate(guard, intent)
+
+
+def _sends_change(current: Mapping[str, object], sent: Mapping[str, object], fields: frozenset[str]) -> bool:
+    return any(_as_reach(sent[field]) != _as_reach(current.get(field)) for field in fields & sent.keys())
+
+
+async def regenerate_reach_guard(
+    prisma_client: "PrismaClient",
+    key: "LiteLLM_VerificationToken",
+    sent: Mapping[str, object],
+    permission: ObjectPermissionUpsert | None,
+) -> KeyUpdateGuard | None:
+    write: Final = await key_update_grant_write(prisma_client, None, key, sent, permission)
+    if isinstance(write, KeyGrantUpdate):
+        raise _refused(status.HTTP_400_BAD_REQUEST, REGENERATE_REACH_CHANGE)
+    return write
+
+
+def _as_reach(value: object) -> object:
+    by_server: Final = as_str_mapping(value)
+    if by_server is None:
+        return _tool_set(value)
+    return {server: _tool_set(tools) for server, tools in by_server.items()} or None
+
+
+def _tool_set(value: object) -> object:
+    if isinstance(value, (list, tuple)):
+        entries: Final[Sequence[object]] = value
+        return frozenset(entries) or None
+    return value or None
 
 
 class _LockContended(Exception):
@@ -118,6 +305,29 @@ async def grant_transaction(prisma_client: "PrismaClient") -> AsyncGenerator["Pr
         ) from _LockContended()  # the driver's own lock timeout reads as a database outage to an error chain walk
 
 
+async def write_key_grants(
+    tx: "PrismaTransaction", intent: PermissionGrantWrite, owner: GrantOwner | NewOwner
+) -> str | None:
+    written: Final = await write_grants_in(tx, intent, owner)
+    match written:
+        case GrantsWritten(object_permission_id=object_permission_id):
+            return object_permission_id
+        case NothingWritten():
+            return None
+        case UnreachableServer() if intent.keep_stored:
+            raise _refused(status.HTTP_400_BAD_REQUEST, describe_stranded_grant(written))
+        case TooManyGrants() | UnreachableServer() | UnknownServer() | UnknownProfile() | AmbiguousProfile():
+            raise _refused(status.HTTP_400_BAD_REQUEST, describe_grant_error(written))
+        case StoredProfileGrantError():
+            raise _refused(status.HTTP_503_SERVICE_UNAVAILABLE, GRANTS_UNREADABLE)
+        case OwnerMissing():
+            raise _refused(status.HTTP_404_NOT_FOUND, "Key not found.")
+        case GrantPermissionChanged():
+            raise _refused(status.HTTP_409_CONFLICT, KEY_CHANGED)
+        case _:
+            assert_never(written)
+
+
 @dataclass(frozen=True, slots=True)
 class GrantedKeyWriter:
     prisma_client: "PrismaClient"
@@ -130,8 +340,7 @@ class GrantedKeyWriter:
 
         try:
             async with grant_transaction(self.prisma_client) as tx:
-                written: Final = await write_grants_in(tx, self.intent, self.owner)
-                permission_id: Final = _written_permission_id(written)
+                permission_id: Final = await write_key_grants(tx, self.intent, self.owner)
                 if self.budget is not None:
                     await tx.litellm_budgettable.create(data=self.budget)
                 key: Final = await tx.litellm_verificationtoken.create(
@@ -139,33 +348,7 @@ class GrantedKeyWriter:
                     include={"litellm_budget_table": True},
                 )
                 if not await attach_new_key_to_groups(tx, key.token, key.access_group_ids or ()):
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail={"error": "An access group was removed. Retry the request."},
-                    )
+                    raise _refused(status.HTTP_409_CONFLICT, "An access group was removed. Retry the request.")
                 return key
         except UniqueViolationError as error:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": DUPLICATE_KEY}) from error
-
-
-def _written_permission_id(
-    written: GrantsWritten
-    | NothingWritten
-    | GrantError
-    | StoredProfileGrantError
-    | OwnerMissing
-    | GrantPermissionChanged,
-) -> str:
-    match written:
-        case GrantsWritten(object_permission_id=object_permission_id):
-            return object_permission_id
-        case TooManyGrants() | UnreachableServer() | UnknownServer() | UnknownProfile() | AmbiguousProfile():
-            from litellm.proxy.utils import InsertRefused
-
-            raise InsertRefused(
-                status_code=status.HTTP_400_BAD_REQUEST, detail={"error": describe_grant_error(written)}
-            )
-        case NothingWritten() | OwnerMissing() | GrantPermissionChanged() | StoredProfileGrantError():
-            raise AssertionError(f"a new key's grant write returned {type(written).__name__}")
-        case _:
-            assert_never(written)
+            raise _refused(status.HTTP_409_CONFLICT, DUPLICATE_KEY) from error
