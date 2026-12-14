@@ -45,7 +45,10 @@ def _servers(gateway: Gateway, key: str | None = None) -> dict[str, dict[str, ob
     return {server["server_id"]: server for server in response.json()}
 
 
-def test_admin_can_grant_a_server_outside_their_personal_mcp_list(gateway: Gateway, tmp_path: Path) -> None:
+def test_admin_can_grant_a_server_outside_their_personal_mcp_list(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-integration-salt")
     group: Final = f"model-group-{uuid.uuid4().hex}"
     admin_id: Final = f"admin-{uuid.uuid4().hex}"
     config: Final = yaml.safe_load((Path(__file__).resolve().parents[1] / "proxy_config.yaml").read_text())
