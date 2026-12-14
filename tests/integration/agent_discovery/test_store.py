@@ -176,11 +176,11 @@ def test_other_installation_cannot_schedule_edit_or_delete(storage: Store, monke
     other = Store.from_env()
     try:
         for name in ["manual", "managed"]:
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="source missing, disabled, busy or cooling down"):
                 other.sync(name)
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="source belongs to another configuration owner"):
                 other.put(name, source)
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="source missing or managed by Helm"):
                 other.delete(name)
     finally:
         other.close()
