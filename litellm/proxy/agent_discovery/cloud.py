@@ -1,6 +1,7 @@
+import json
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from email.utils import parsedate_to_datetime
 from importlib import import_module
@@ -37,6 +38,13 @@ class _TooLarge(ValueError):
     pass
 
 
+def _unique_fields(pairs: Sequence[tuple[str, object]]) -> Mapping[str, object]:
+    result: Final = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate field in discovery response")
+    return result
+
+
 def _get(url: str, params: Mapping[str, str], token: str) -> object:
     try:
         with httpx.stream(
@@ -60,7 +68,7 @@ def _get(url: str, params: Mapping[str, str], token: str) -> object:
                 if len(payload) + len(chunk) > LIMIT:
                     raise _TooLarge("discovery response too large")
                 payload.extend(chunk)
-            return TypeAdapter(object).validate_json(payload)
+            return json.loads(payload, object_pairs_hook=_unique_fields)
     except httpx.HTTPError:
         raise OSError from None
 
@@ -83,7 +91,12 @@ def _vertex(source: Source, cursor: str | None) -> object:
     from google.auth.transport.requests import Request
 
     credentials, _ = google_auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-    credentials.refresh(Request())
+    try:
+        credentials.refresh(Request())
+    except google_auth.exceptions.RefreshError as error:
+        if error.retryable:
+            raise OSError("identity provider unavailable") from None
+        raise PermissionError("identity provider denied refresh") from None
     url: Final = (
         f"https://{source.region}-aiplatform.googleapis.com/v1/projects/{source.project}"
         f"/locations/{source.region}/reasoningEngines"

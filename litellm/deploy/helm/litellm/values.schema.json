@@ -47,7 +47,14 @@
               "oneOf": [
                 {
                   "properties": { "provider": { "const": "aws_agentcore" }, "region": { "type": "string" }, "project": { "type": "null" }, "account": { "type": "null" } },
-                  "required": ["region"]
+                  "required": ["region"],
+                  "if": { "properties": { "region": { "pattern": "^cn-" } } },
+                  "then": { "properties": { "role_arn": { "pattern": "^arn:aws-cn:" } } },
+                  "else": {
+                    "if": { "properties": { "region": { "pattern": "^us-gov-" } } },
+                    "then": { "properties": { "role_arn": { "pattern": "^arn:aws-us-gov:" } } },
+                    "else": { "properties": { "role_arn": { "pattern": "^arn:aws:" } } }
+                  }
                 },
                 {
                   "properties": { "provider": { "const": "azure_foundry" }, "project": { "type": "string" }, "account": { "type": "string" }, "region": { "type": "null" }, "role_arn": { "type": "null" } },

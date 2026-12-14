@@ -28,6 +28,8 @@ def endpoint() -> Iterator[str]:
             body = b'{"data":[]}'
             if route.path == "/oversized":
                 body += b" " * (2 * 1024 * 1024)
+            if route.path == "/duplicate":
+                body = b'{"data":[{"id":"a"}],"data":[]}'
             if route.path == "/malformed":
                 body = b"bad JSON"
             self.wfile.write(body)
@@ -55,6 +57,7 @@ def test_bearer_and_opaque_continuation_round_trip(endpoint: str) -> None:
         ("500", OSError),
         ("503", OSError),
         ("malformed", ValueError),
+        ("duplicate", ValueError),
         ("oversized", ValueError),
     ],
 )
