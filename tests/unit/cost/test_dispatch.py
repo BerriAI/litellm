@@ -3005,6 +3005,50 @@ def test_cross_provider_deployment_takes_the_discount_of_the_provider_serving_th
     assert cost == pytest.approx((1000 * 2e-6 + 200 * 8e-6) * 0.5)
 
 
+def test_image_generation_cost_takes_the_provider_discount_then_margin(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/discounted-image-model",
+        {"mode": "image_generation", "litellm_provider": "openai", "output_cost_per_image": 0.5},
+    )
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openai": 0.1})
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": 0.2})
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
+        model="discounted-image-model",
+        custom_llm_provider="openai",
+        call_type="image_generation",
+    )
+
+    assert cost == pytest.approx(0.5 * 0.9 * 1.2)
+
+
+def test_video_generation_cost_takes_the_provider_discount_then_margin(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/discounted-video-model",
+        {"mode": "video_generation", "litellm_provider": "openai", "output_cost_per_video_per_second": 0.25},
+    )
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openai": 0.1})
+    monkeypatch.setattr(litellm, "cost_margin_config", {"openai": 0.2})
+
+    cost: Final = completion_cost(
+        completion_response=VideoObject(
+            id="video_1", object="video", status="queued", model="discounted-video-model", usage={"duration_seconds": 4}
+        ),
+        model="discounted-video-model",
+        custom_llm_provider="openai",
+        call_type="create_video",
+    )
+
+    assert cost == pytest.approx(4 * 0.25 * 0.9 * 1.2)
+
+
 @pytest.mark.parametrize("declared_provider", (None, "azure"))
 def test_realtime_session_bills_the_deployment_prices_whatever_provider_it_declares(
     declared_provider: str | None,
