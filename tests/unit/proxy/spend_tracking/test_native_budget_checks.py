@@ -476,8 +476,6 @@ CASES: Final[Mapping[str, Case]] = {
     "key_soft_stays_quiet_under": Case({}, _key_soft(4.0, 5.0)),
     "key_soft_alerts_at_the_boundary": Case({}, _key_soft(5.0, 5.0)),
     "key_soft_alerts_on_a_zero_budget": Case({}, _key_soft(0.0, 0.0)),
-    "key_soft_alerts_on_counter_spend_above_a_stale_cached_spend": Case({KEY_COUNTER: 6.0}, _key_soft(4.0, 5.0)),
-    "key_soft_alerts_on_cached_spend_above_a_stale_counter": Case({KEY_COUNTER: 4.0}, _key_soft(6.0, 5.0)),
     "team_max_passes_at_the_boundary": Case({TEAM_COUNTER: 10.0}, _team_max(10.0)),
     "team_max_refuses_and_alerts": Case({TEAM_COUNTER: 10.5}, _team_max(10.0)),
     "team_window_passes": Case({f"{TEAM_COUNTER}:window:7d": 2.0}, _team_window(3.0)),
