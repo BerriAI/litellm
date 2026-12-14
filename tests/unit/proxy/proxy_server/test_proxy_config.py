@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import functools
 import json
 import logging
@@ -1916,6 +1917,188 @@ async def test_ProxyConfig_get_config_missing_file_raises(monkeypatch):
     pc = ProxyConfig()
     with pytest.raises(Exception, match="Config file not found"):
         await pc.get_config(config_file_path="/no/such/path.yaml")
+
+
+def _luna_entry(model_name: str, extra_params: Mapping[str, object] = MappingProxyType({})) -> Mapping[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "fake-luna-key", **extra_params},
+    }
+
+
+_LUNA_V1: Final = MappingProxyType({"model_list": [_luna_entry("luna-fast"), _luna_entry("luna-old")]})
+_LUNA_V2: Final = MappingProxyType({"model_list": [_luna_entry("luna-fast"), _luna_entry("luna-new")]})
+
+
+class _FakeBucket:
+    def __init__(self, config: Mapping[str, object] | Exception | None) -> None:
+        self.config: Mapping[str, object] | Exception | None = config
+        self.watched_router: litellm.Router | None = None
+        self.model_names_at_each_read: tuple[frozenset[str], ...] = ()
+
+    async def __call__(
+        self, *, bucket_type: str | None, bucket_name: str, object_key: str
+    ) -> Mapping[str, object] | None:
+        if self.watched_router is not None:
+            self.model_names_at_each_read = (*self.model_names_at_each_read, _model_names(self.watched_router))
+        if isinstance(self.config, Exception):
+            raise self.config
+        return None if self.config is None else copy.deepcopy(dict(self.config))
+
+
+def _model_names(router: litellm.Router) -> frozenset[str]:
+    return frozenset(router.registry().names())
+
+
+def _deployments_named(router: litellm.Router, model_name: str) -> tuple[Deployment, ...]:
+    return tuple(
+        deployment
+        for model_id in router.registry().names(kind="ids")
+        if (deployment := router.registry().deployment(model_id)) is not None and deployment.model_name == model_name
+    )
+
+
+def _reload_summaries(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    return tuple(
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Bucket config reload: added=")
+    )
+
+
+async def _boot_from_bucket(monkeypatch: pytest.MonkeyPatch, bucket: _FakeBucket) -> tuple[ProxyConfig, litellm.Router]:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "luna-configs")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "proxy/config.yaml")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_TYPE", "s3")
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(proxy_server, "llm_model_list", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    proxy_config: Final = ProxyConfig(read_bucket_config=bucket)
+    router, model_list, _ = await proxy_config.load_config(router=None, config_file_path="config.yaml")
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    monkeypatch.setattr(proxy_server, "general_settings", {"disable_model_info_refresh": True})
+    return proxy_config, router
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_serves_the_new_model_list_and_leaves_unchanged_models_alone(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm.proxy import proxy_server
+
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    (luna_fast_at_boot,) = _deployments_named(router, "luna-fast")
+    bucket.config = _LUNA_V2
+
+    with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+        await proxy_config.reload_bucket_config_models()
+
+    assert _model_names(router) == {"luna-fast", "luna-new"}
+    (luna_fast_after,) = _deployments_named(router, "luna-fast")
+    assert luna_fast_after.model_info.id == luna_fast_at_boot.model_info.id
+    assert luna_fast_after.litellm_params == luna_fast_at_boot.litellm_params
+    assert _reload_summaries(caplog) == ("Bucket config reload: added=['luna-new'] changed=[] removed=['luna-old']",)
+    assert {deployment["model_name"] for deployment in proxy_server.llm_model_list or []} == {"luna-fast", "luna-new"}
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_swaps_a_model_whose_params_changed_for_its_new_deployment(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    (luna_fast_at_boot,) = _deployments_named(router, "luna-fast")
+    bucket.config = {"model_list": [_luna_entry("luna-fast", {"temperature": 0.2}), _luna_entry("luna-old")]}
+
+    with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    (luna_fast_after,) = _deployments_named(router, "luna-fast")
+    assert luna_fast_after.litellm_params.temperature == 0.2
+    assert router.registry().deployment(str(luna_fast_at_boot.model_info.id)) is None
+    assert _model_names(router) == {"luna-fast", "luna-old"}
+    assert _reload_summaries(caplog) == ("Bucket config reload: added=[] changed=['luna-fast'] removed=[]",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unusable_config",
+    [
+        ConnectionError("bucket unreachable"),
+        None,
+        {"general_settings": {}},
+        {"model_list": [_luna_entry("luna-fast"), _luna_entry("luna-new", {"max_agentic_loops": 0})]},
+        {"model_list": [_luna_entry("luna-fast"), {"model_name": "luna-new", "litellm_params": {"api_key": "k"}}]},
+    ],
+    ids=["read-error", "missing-object", "no-model-list", "invalid-entry", "entry-without-model"],
+)
+async def test_bucket_config_reload_keeps_the_current_models_when_the_bucket_config_is_unusable(
+    monkeypatch: pytest.MonkeyPatch, unusable_config: Mapping[str, object] | Exception | None
+) -> None:
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = unusable_config
+
+    await proxy_config.reload_bucket_config_models()
+    assert _model_names(router) == {"luna-fast", "luna-old"}
+
+    bucket.config = _LUNA_V2
+    await proxy_config.reload_bucket_config_models()
+    assert _model_names(router) == {"luna-fast", "luna-new"}
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_never_removes_deployments_the_config_did_not_add(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.router_api import ChangeSet
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-proxy-config-test-salt")
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    assert proxy_config._add_deployment(db_models=[_db_model("db-luna", "luna-db")]) == 1
+    router.apply(ChangeSet(upsert=[_deployment("runtime-luna", "luna-runtime")]))
+    bucket.config = {"model_list": []}
+
+    await proxy_config.reload_bucket_config_models()
+
+    assert _model_names(router) == {"luna-db", "luna-runtime"}
+
+
+@pytest.mark.asyncio
+async def test_db_model_sync_applies_the_bucket_config_before_reconciling_db_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_config)
+    monkeypatch.setattr(proxy_server, "prefetch_config_params", AsyncMock())
+    monkeypatch.setattr(proxy_server, "get_config_param", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_config, "_init_non_llm_objects_in_db", AsyncMock())
+    monkeypatch.setattr(proxy_config, "get_models_from_db", AsyncMock(return_value=[]))
+    monkeypatch.setattr(litellm, "credential_list", [])
+    fake_prisma: Final = MagicMock()
+    fake_prisma.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
+    bucket.config = {"model_list": [_luna_entry("luna-fast", {"temperature": 0.2}), _luna_entry("luna-new")]}
+    bucket.watched_router = router
+
+    await proxy_config.add_deployment_locked(prisma_client=fake_prisma, proxy_logging_obj=MagicMock())
+
+    assert len(bucket.model_names_at_each_read) >= 2
+    assert all("luna-fast" in names for names in bucket.model_names_at_each_read)
+    assert _model_names(router) == {"luna-fast", "luna-new"}
+    (luna_fast,) = _deployments_named(router, "luna-fast")
+    assert luna_fast.litellm_params.temperature == 0.2
 
 
 # ---------------------------------------------------------------------------

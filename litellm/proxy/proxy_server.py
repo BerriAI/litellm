@@ -2259,6 +2259,17 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     model_info_scheduler: Final = (
         None if model_info_refresh_disabled else scheduler if scheduler is not None else AsyncIOScheduler()
     )
+    bucket_config_scheduler: Final = (
+        AsyncIOScheduler()
+        if prisma_client is None and os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is not None
+        else None
+    )
+    if bucket_config_scheduler is not None:
+        ProxyStartupEvent.schedule_bucket_config_reload(
+            bucket_config_scheduler, seconds=ProxyStartupEvent.config_reload_interval_seconds()
+        )
+        bucket_config_scheduler.start()
+
     if model_info_scheduler is not None:
         model_info_scheduler.add_job(
             traced_background_job("model_info_refresh", ProxyStartupEvent.refresh_model_info),
@@ -2315,6 +2326,8 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                     verbose_proxy_logger.warning("gc.freeze pinned %d startup objects", gc.get_freeze_count())
                     yield state
                 finally:
+                    if bucket_config_scheduler is not None and bucket_config_scheduler.running:
+                        bucket_config_scheduler.shutdown(wait=False)
                     if model_info_scheduler is not None and model_info_scheduler.running:
                         model_info_scheduler.remove_job("refresh_model_info")
                         if model_info_scheduler is not scheduler:
@@ -5423,6 +5436,87 @@ def pin_complexity_router_model_id(model: dict) -> None:  # mutable-ok: out-para
         )
 
 
+def resolve_config_model_env_refs(model: dict[str, object]) -> None:  # mutable-ok: out-param, resolved in place
+    litellm_params: Final = _str_keyed(model.get("litellm_params"))
+    if litellm_params is None:
+        return
+    model["litellm_params"] = {  # rebind-ok: out-param, resolved in place
+        key: (
+            get_secret(value)
+            if isinstance(value, str) and value.startswith("os.environ/") and not holds_secret_pointer(key)
+            else value
+        )
+        for key, value in litellm_params.items()
+    }
+
+
+def prepare_config_models(
+    model_list: Sequence[dict[str, object]],  # mutable-ok: out-param, each entry is prepared in place
+    *,
+    capability_limit: int | None,
+) -> None:
+    validate_auto_router_capability_limits(model_list, limit=capability_limit)
+    for model in model_list:
+        resolve_config_model_env_refs(model)
+        validate_deployment_max_agentic_loops(model)
+        validate_deployment_complexity_router_placement(model)
+        validate_deployment_access_windows(model)
+        pin_complexity_router_model_id(model)
+
+
+def resolve_config_model_plugins(
+    model: dict[str, object],  # mutable-ok: out-param, plugin paths are swapped for instances in place
+    *,
+    config_file_path: str | None,
+) -> None:
+    complexity_router_config: Final = (_str_keyed(model.get("litellm_params")) or {}).get("complexity_router_config")
+    if isinstance(complexity_router_config, dict):
+        resolve_complexity_router_plugins(
+            model_name=str(model.get("model_name", "")),
+            complexity_router_config=complexity_router_config,
+            config_file_path=config_file_path,
+        )
+
+
+def config_model_id(model: Mapping[str, object]) -> str:
+    explicit_id: Final = (_str_keyed(model.get("model_info")) or {}).get("id")
+    if explicit_id is not None:
+        return str(explicit_id)
+    return deployment_id(
+        model_group=str(model.get("model_name", "")),
+        litellm_params=_LITELLM_PARAMS_COPY.validate_python(model.get("litellm_params")),
+    )
+
+
+def config_models_by_id(model_list: Sequence[Mapping[str, object]]) -> Mapping[str, Mapping[str, object]]:
+    return MappingProxyType({config_model_id(model): copy.deepcopy(model) for model in model_list})
+
+
+_CONFIG_MODEL_FIELDS: Final = frozenset({"model_name", "litellm_params", "model_info"})
+_CONFIG_MODEL_LIST: Final = TypeAdapter(list[dict[str, object]])
+
+
+def config_model_deployment(model_id: str, model: Mapping[str, object], *, config_file_path: str | None) -> Deployment:
+    served: Final = copy.deepcopy(dict(model))
+    resolve_config_model_plugins(served, config_file_path=config_file_path)
+    return Deployment(
+        model_name=str(served["model_name"]),
+        litellm_params=LiteLLM_Params.model_validate(served["litellm_params"]),
+        model_info={**(_str_keyed(served.get("model_info")) or {}), "id": model_id},
+        **{key: value for key, value in served.items() if key not in _CONFIG_MODEL_FIELDS},
+    )
+
+
+def _config_model_names(models: Mapping[str, Mapping[str, object]], model_ids: Iterable[str]) -> frozenset[str]:
+    return frozenset(str(models[model_id].get("model_name", "")) for model_id in model_ids)
+
+
+class BucketConfigReader(Protocol):
+    async def __call__(
+        self, *, bucket_type: str | None, bucket_name: str, object_key: str
+    ) -> Mapping[str, object] | None: ...
+
+
 def resolve_classifier_plugin(
     plugin_path: str,
     config_file_path: str | None,
@@ -5862,7 +5956,10 @@ class ProxyConfig:
     Abstraction class on top of config loading/updating logic. Gives us one place to control all config updating logic.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, read_bucket_config: BucketConfigReader = get_config_from_bucket) -> None:
+        self._read_bucket_config: Final = read_bucket_config
+        self._config_models_on_router: Mapping[str, Mapping[str, object]] = MappingProxyType({})
+        self._config_models_file_path: str | None = None
         self.agentcore_caller_token_runtime_arns: frozenset[str] = frozenset()
         self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
         self.config: Mapping[str, object] = MappingProxyType({})
@@ -6553,14 +6650,15 @@ class ProxyConfig:
             if object_key is None:
                 raise Exception("LITELLM_CONFIG_BUCKET_OBJECT_KEY must be set to load the config from a bucket.")
 
-            config = await get_config_from_bucket(
+            bucket_config: Final = await self._read_bucket_config(
                 bucket_type=bucket_type,
                 bucket_name=bucket_name,
                 object_key=object_key,
             )
 
-            if config is None:
+            if bucket_config is None:
                 raise Exception("Unable to load config from given source.")
+            config = dict(bucket_config)
         else:
             # default to file
 
@@ -7486,24 +7584,12 @@ class ProxyConfig:
         model_list: Final = config.get("model_list", None)
         if model_list:
             router_params["model_list"] = model_list
-            validate_auto_router_capability_limits(model_list, limit=_license_check.auto_router_capability_limit())
+            prepare_config_models(model_list, capability_limit=_license_check.auto_router_capability_limit())
+        config_models: Final = config_models_by_id(model_list or ())
+        if model_list:
             print_startup_message("\033[32mLiteLLM: Proxy initialized with Config, Set models:\033[0m")
             for model in model_list:
-                ### LOAD FROM os.environ/ ###
-                for k, v in model["litellm_params"].items():
-                    if isinstance(v, str) and v.startswith("os.environ/") and not holds_secret_pointer(k):
-                        model["litellm_params"][k] = get_secret(v)
-                validate_deployment_max_agentic_loops(model)
-                validate_deployment_complexity_router_placement(model)
-                validate_deployment_access_windows(model)
-                pin_complexity_router_model_id(model)
-                complexity_router_config = model["litellm_params"].get("complexity_router_config")
-                if isinstance(complexity_router_config, dict):
-                    resolve_complexity_router_plugins(
-                        model_name=model.get("model_name", ""),
-                        complexity_router_config=complexity_router_config,
-                        config_file_path=config_file_path,
-                    )
+                resolve_config_model_plugins(model, config_file_path=config_file_path)
                 print_startup_message(f"\033[32m    {model.get('model_name', '')}\033[0m")
                 litellm_model_name = model["litellm_params"]["model"]
                 litellm_model_api_base = model["litellm_params"].get("api_base", None)
@@ -7642,6 +7728,8 @@ class ProxyConfig:
         await self._init_non_llm_configs(config=config, config_file_path=config_file_path)
 
         _bind_general_settings_store(self.settings)
+        self._config_models_on_router = config_models
+        self._config_models_file_path = config_file_path
         return router, router.registry().deployments(), self.settings
 
     async def _init_non_llm_configs(self, config: dict, config_file_path: str | None = None):
@@ -7920,22 +8008,8 @@ class ProxyConfig:
         model_list: Final = config.get("model_list", None)
         if model_list:
             for model in model_list:
-                ### LOAD FROM os.environ/ ###
-                for k, v in model["litellm_params"].items():
-                    if isinstance(v, str) and v.startswith("os.environ/") and not holds_secret_pointer(k):
-                        model["litellm_params"][k] = get_secret(v)
-
-                ## check if they have model-id's ##
-                model_id = model.get("model_info", {}).get("id", None)
-                if model_id is None:
-                    ## else - generate stable id's ##
-                    model_id = deployment_id(
-                        model_group=model["model_name"],
-                        litellm_params=model["litellm_params"],
-                    )
-                else:
-                    model_id = str(model_id)
-                combined_id_list.append(model_id)  # ADD CONFIG MODEL TO COMBINED LIST
+                resolve_config_model_env_refs(model)
+                combined_id_list.append(config_model_id(model))
 
         registry: Final = llm_router.registry()
         router_model_ids: Final = registry.names(kind="ids")
@@ -8865,6 +8939,72 @@ class ProxyConfig:
 
     _get_models_from_db = get_models_from_db
 
+    async def reload_bucket_config_models(self) -> None:
+        async with DB_RECONCILE_LOCK:
+            await self.reload_bucket_config_models_locked()
+
+    async def reload_bucket_config_models_locked(self) -> None:
+        """Makes the router serve the bucket config's current model_list. DB_RECONCILE_LOCK MUST already be held."""
+        global llm_model_list  # noqa: PLW0603  # other modules import this global at call time to see the models
+        bucket_name: Final = os.environ.get("LITELLM_CONFIG_BUCKET_NAME")
+        object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
+        if bucket_name is None or object_key is None or llm_router is None:
+            return
+        try:
+            bucket_config: Final = await self._read_bucket_config(
+                bucket_type=os.environ.get("LITELLM_CONFIG_BUCKET_TYPE"),
+                bucket_name=bucket_name,
+                object_key=object_key,
+            )
+        except Exception as e:  # noqa: BLE001  # any bucket read failure must keep the models being served
+            verbose_proxy_logger.warning(
+                "Bucket config reload: reading %s/%s failed, keeping the current models: %s", bucket_name, object_key, e
+            )
+            return
+        raw_model_list: Final = None if bucket_config is None else bucket_config.get("model_list")
+        if raw_model_list is None:
+            verbose_proxy_logger.warning(
+                "Bucket config reload: %s/%s has no model_list, keeping the current models", bucket_name, object_key
+            )
+            return
+        previous: Final = self._config_models_on_router
+        try:
+            model_list: Final = _CONFIG_MODEL_LIST.validate_python(
+                self._check_for_os_environ_vars(config={"model_list": raw_model_list})["model_list"]
+            )
+            prepare_config_models(model_list, capability_limit=_license_check.auto_router_capability_limit())
+            wanted: Final = config_models_by_id(model_list)
+            upsert_ids: Final = tuple(model_id for model_id, model in wanted.items() if previous.get(model_id) != model)
+            upserts: Final = tuple(
+                config_model_deployment(model_id, wanted[model_id], config_file_path=self._config_models_file_path)
+                for model_id in upsert_ids
+            )
+        except Exception as e:  # noqa: BLE001  # any unusable model_list must keep the models being served
+            verbose_proxy_logger.warning(
+                "Bucket config reload: %s/%s has an invalid model_list, keeping the current models: %s",
+                bucket_name,
+                object_key,
+                e,
+            )
+            return
+        delete_ids: Final = tuple(model_id for model_id in previous if model_id not in wanted)
+        self._config_models_on_router = wanted
+        if not upserts and not delete_ids:
+            return
+        llm_router.apply(ChangeSet(upsert=upserts, delete=delete_ids))
+        llm_model_list = llm_router.registry().deployments()
+        if upserts:
+            ProxyStartupEvent.schedule_model_info_refresh()
+        previous_names: Final = _config_model_names(previous, previous)
+        wanted_names: Final = _config_model_names(wanted, wanted)
+        touched_names: Final = _config_model_names(wanted, upsert_ids) | _config_model_names(previous, delete_ids)
+        verbose_proxy_logger.info(
+            "Bucket config reload: added=%s changed=%s removed=%s",
+            sorted(wanted_names - previous_names),
+            sorted(touched_names & previous_names & wanted_names),
+            sorted(previous_names - wanted_names),
+        )
+
     async def add_deployment(
         self,
         prisma_client: PrismaClient,
@@ -8919,6 +9059,7 @@ class ProxyConfig:
         still_desired_ids: frozenset[str] | None = None
 
         try:
+            await self.reload_bucket_config_models_locked()
             # warm the config cache so the per-param reads below all hit
             await prefetch_config_params(
                 prisma_client,
@@ -11220,6 +11361,29 @@ class ProxyStartupEvent:
             asyncio.create_task(ProxyStartupEvent.refresh_model_info())
 
     @staticmethod
+    def config_reload_interval_seconds() -> int:
+        if isinstance(proxy_config_reload_interval_seconds, int) and proxy_config_reload_interval_seconds > 0:
+            return proxy_config_reload_interval_seconds
+        verbose_proxy_logger.warning(
+            "proxy_config_reload_interval_seconds=%s must be a positive integer; falling back to 30s",
+            proxy_config_reload_interval_seconds,
+        )
+        return 30
+
+    @staticmethod
+    def schedule_bucket_config_reload(job_scheduler: AsyncIOScheduler, *, seconds: int) -> None:
+        if os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is None:
+            return
+        job_scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
+            traced_background_job("bucket_config_reload", proxy_config.reload_bucket_config_models),
+            "interval",
+            seconds=seconds,
+            id="bucket_config_reload_job",
+            replace_existing=True,
+            misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
+        )
+
+    @staticmethod
     def warn_budget_without_db(max_budget: float | None, prisma_client: PrismaClient | None) -> None:
         if prisma_client is not None or not max_budget or max_budget <= 0:
             return
@@ -11836,13 +12000,7 @@ class ProxyStartupEvent:
             except Exception as e:
                 verbose_proxy_logger.debug("Failed to check DB for store_model_in_db: %s", str(e))
 
-        config_reload_interval_seconds = proxy_config_reload_interval_seconds
-        if not isinstance(config_reload_interval_seconds, int) or config_reload_interval_seconds <= 0:
-            verbose_proxy_logger.warning(
-                "proxy_config_reload_interval_seconds=%s must be a positive integer; falling back to 30s",
-                config_reload_interval_seconds,
-            )
-            config_reload_interval_seconds = 30
+        config_reload_interval_seconds: Final = cls.config_reload_interval_seconds()
 
         ### PERIODIC RELOADS (model cost map, anthropic beta headers) ###
         scheduler.add_job(
@@ -11885,6 +12043,7 @@ class ProxyStartupEvent:
             )
 
         if store_model_in_db is not True:
+            cls.schedule_bucket_config_reload(scheduler, seconds=config_reload_interval_seconds)
             await proxy_config.init_mcp_servers_from_db()
             # Without this branch's own refresh, a UI-created search tool never reaches the router:
             # the add_deployment job that carries it in store_model_in_db=True mode is not scheduled.
