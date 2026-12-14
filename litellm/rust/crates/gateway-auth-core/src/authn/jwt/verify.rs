@@ -474,6 +474,13 @@ async fn cached_with_stale_fallback(
         settings.config.public_key_stale_ttl,
     );
     let stale = usable_stale_copy(host, cache_key, ttl, stale_ttl, now).await?;
+    let unreachable_key = format!("{UNREACHABLE_CACHE_KEY_PREFIX}{cache_key}");
+    if let Some(recent_failure) = host.cached_document(&unreachable_key).await? {
+        let error = value::display(&recent_failure);
+        return Ok(stale
+            .map(|(copy, _)| copy)
+            .ok_or(KeyFailure::Unreachable { error }));
+    }
     let refreshing_key = format!("{REFRESHING_CACHE_KEY_PREFIX}{cache_key}");
     let refused_key = format!("{REFUSED_CACHE_KEY_PREFIX}{cache_key}");
     let refresh_window = self::ttl(ttl).min(JWKS_UNREACHABLE_BACKOFF);
@@ -541,7 +548,7 @@ async fn usable_stale_copy(
     })
 }
 
-/// `_refresh_or_record_outage`: one fetch per backoff window while the IdP stays unreachable.
+/// `_refresh_or_record_outage`, once the caller has found no live backoff: an unreachable IdP starts one.
 async fn refresh_or_record_outage(
     host: &impl AuthHost,
     cache_key: &str,
@@ -550,17 +557,11 @@ async fn refresh_or_record_outage(
     stale_ttl: f64,
     now: Timestamp,
 ) -> Lookup<Value> {
-    let unreachable_key = format!("{UNREACHABLE_CACHE_KEY_PREFIX}{cache_key}");
-    if let Some(recent_failure) = host.cached_document(&unreachable_key).await? {
-        return Ok(Err(KeyFailure::Unreachable {
-            error: value::display(&recent_failure),
-        }));
-    }
     let refreshed = match refresh(host, source).await? {
         Ok(refreshed) => refreshed,
         Err(KeyFailure::Unreachable { error }) => {
             host.cache_document(
-                &unreachable_key,
+                &format!("{UNREACHABLE_CACHE_KEY_PREFIX}{cache_key}"),
                 &Value::String(error.clone()),
                 JWKS_UNREACHABLE_BACKOFF,
             )
@@ -1980,6 +1981,36 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 Ok(()),
                 vec![format!("fetch {JWKS}"), format!("fetch {JWKS}")]
             )
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn during_an_outage_backoff_requests_serve_the_stale_copy_without_marking_a_refresh(
+        settings: JwtSettings,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let backoff = (
+            format!("litellm_jwks_unreachable_{keys_key}"),
+            json!(UNREACHABLE),
+        );
+        let host = with_cache(
+            host(&[(JWKS, None)]),
+            &[usable_copy(&keys_key).to_vec(), vec![backoff]].concat(),
+        );
+        let token = rs256(Some("k"), json!({}));
+
+        let first = verify(&host, &token, &settings, AT).await.map(|_| ());
+        let second = verify(&host, &token, &settings, AT).await.map(|_| ());
+
+        assert_eq!(
+            (
+                first,
+                second,
+                fetches(&host),
+                writes(&host, &format!("litellm_jwks_refreshing_{keys_key}"))
+            ),
+            (Ok(()), Ok(()), Vec::new(), Vec::new())
         );
     }
 
