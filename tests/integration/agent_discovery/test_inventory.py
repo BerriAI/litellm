@@ -968,3 +968,43 @@ def test_publish_preserves_session_isolation(store: Inventory) -> None:
         with store.connection() as conn:
             conn.execute("DROP TRIGGER check_publication ON discovery.source")
             conn.execute("DROP FUNCTION discovery.require_serializable()")
+
+
+def test_scope_wait_cannot_erase_an_admitted_response(store: Inventory) -> None:
+    import time
+
+    store.put("blue", SOURCE)
+    claim = store.claim()
+    store.put("alias", SOURCE)
+    with store.connection() as conn:
+        conn.execute(
+            "UPDATE discovery.source SET lease_until = clock_timestamp() + interval '1 second' WHERE name = 'blue'"
+        )
+    with ThreadPoolExecutor(1) as pool:
+        with store.connection() as conn:
+            conn.execute("""
+                SELECT pg_advisory_xact_lock(hashtextextended(discovery.scope_key(definition)::text, 0))
+                FROM discovery.source WHERE name = 'blue'
+            """)
+            pending = pool.submit(store.fail, claim, "throttled", 7200)
+            limit = time.monotonic() + 1
+            while not conn.execute("""
+                SELECT 1 FROM pg_locks
+                WHERE locktype = 'advisory' AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+            """).fetchone():
+                assert time.monotonic() < limit
+                time.sleep(0.005)
+            assert conn.execute("""
+                SELECT 1 FROM discovery.source WHERE name = 'blue' AND lease_until > clock_timestamp()
+            """).fetchone()
+            conn.execute("SELECT pg_sleep_until(lease_until) FROM discovery.source WHERE name = 'blue'")
+        assert not pending.result()
+    with store.connection() as conn:
+        assert conn.execute(
+            """
+            SELECT 1 FROM discovery.source JOIN discovery.cooldown ON scope = discovery.scope_key(definition)
+            WHERE name = 'blue' AND epoch = %s AND scan = %s AND deadline > clock_timestamp() + interval '7100 seconds'
+        """,
+            (claim.epoch, claim.scan),
+        ).fetchone()
+    assert store.claim() is None

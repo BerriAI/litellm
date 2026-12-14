@@ -199,16 +199,24 @@ class Inventory(Store):
             ).fetchone()
             if not source:
                 return None
+            # Admit the provider response under the source lock. Waiting for the scope can outlive
+            # the lease, but cannot change the locked owner. Scan progress needs its own live claim.
+            admitted: Final = conn.execute(
+                """SELECT statement_timestamp() AS observed FROM discovery.source
+                   WHERE name = %s AND scan = %s AND epoch = %s
+                     AND installation IS NOT DISTINCT FROM %s AND lease_until > clock_timestamp()""",
+                (claim.name, claim.scan, claim.epoch, self._installation),
+            ).fetchone()
+            if not admitted:
+                return None
             conn.execute("SET LOCAL lock_timeout = '2s'")
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (source["scope"],))
             saved: Final = conn.execute(
                 """INSERT INTO discovery.cooldown AS c (scope, deadline)
-                   SELECT discovery.scope_key(definition), statement_timestamp() + make_interval(secs => %s)
-                   FROM discovery.source WHERE name = %s AND scan = %s AND epoch = %s
-                     AND installation IS NOT DISTINCT FROM %s AND lease_until > clock_timestamp()
+                   VALUES (%s::jsonb, %s::timestamptz + make_interval(secs => %s))
                    ON CONFLICT (scope) DO UPDATE SET deadline = greatest(c.deadline, excluded.deadline)
-                   RETURNING statement_timestamp() AS observed, deadline""",
-                (seconds, claim.name, claim.scan, claim.epoch, self._installation),
+                   RETURNING %s::timestamptz AS observed, deadline""",
+                (source["scope"], admitted["observed"], seconds, admitted["observed"]),
             ).fetchone()
             return _Retry.from_row(saved) if saved else None
 
