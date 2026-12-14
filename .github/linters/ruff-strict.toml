@@ -17,6 +17,13 @@ external = [
 ]
 
 [lint.per-file-ignores]
+# PLC0414: `from x import y as y` is how these modules keep serving a name that moved to another module.
+"litellm/litellm_core_utils/prompt_templates/factory.py" = ["PLC0414"]
+"litellm/types/decisions.py" = ["PLC0414"]
+"litellm/types/guardrails.py" = ["PLC0414"]
+"litellm/types/llms/openai.py" = ["PLC0414"]
+"litellm/types/router.py" = ["PLC0414"]
+"litellm/types/utils.py" = ["PLC0414"]
 # ANN401 (explicit `Any` disallowed) has no per-line/function-level ignore mechanism
 # in ruff, only file-level. These two files each have a handful of parameters that
 # are genuinely heterogeneous with no fitting concrete type: a response object that
