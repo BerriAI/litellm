@@ -11,12 +11,11 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.object_permission import (
-    DecodedProfileGrants,
     LiteLLM_ObjectPermissionTable,
     StoredProfileGrantError,
+    decode_profile_grants,
 )
 from litellm.proxy._types import CommonProxyErrors
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management_helpers.access_group_key_sync import attach_new_key_to_groups
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import requested_grants
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import (
@@ -46,7 +45,6 @@ from litellm.repositories.mcp_auth_profile_grant_repository import (
     RawQueries,
     bounded_lock_wait,
     is_lock_contention,
-    stored_grants,
     write_grants_in,
 )
 from litellm.types.mcp_server.auth_profile import MCPAuthProfile
@@ -290,35 +288,34 @@ def _tool_set(value: object) -> object:
     return value or None
 
 
-StoredKeyGrants: TypeAlias = Mapping[str, DecodedProfileGrants]
+KeyPermissions: TypeAlias = Mapping[str, Mapping[str, object]]
+_KEY_PERMISSIONS_SQL: Final = """
+SELECT p.*, p.mcp_tool_permissions::text AS encoded_tools
+FROM "LiteLLM_ObjectPermissionTable" p WHERE p.object_permission_id = ANY($1::text[])"""
 
 
-async def _read_key_grants(database: RawQueries, permission_ids: Iterable[str | None]) -> StoredKeyGrants | None:
-    """None means this database predates the grant column. Ordinary key edits still work there."""
-    from prisma.errors import RawQueryError
+def _key_permission(row: Mapping[str, object]) -> tuple[str, Mapping[str, object]]:
+    from prisma.models import LiteLLM_ObjectPermissionTable as PermissionRow
 
-    try:
-        return await stored_grants(database, permission_ids)
-    except RawQueryError as error:
-        if PrismaDBExceptionHandler.postgres_sqlstate(error) != "42703":
-            raise
-        return None
-
-
-# interface-ok: the one read key responses show stored grants from
-async def shown_key_grants(database: RawQueries, object_permission_ids: Iterable[str | None]) -> StoredKeyGrants:
-    """Read only the requested keys' stored choices, even if their servers are gone."""
-    permission_ids: Final = tuple(pid for pid in object_permission_ids if pid)
-    grants: Final = await _read_key_grants(database, permission_ids)
-    if grants is None:
-        return dict.fromkeys(permission_ids, StoredProfileGrantError.UNREADABLE)
-    return grants
+    permission: Final = PermissionRow.model_validate({**row, "mcp_tool_permissions": row["encoded_tools"]})
+    grants: Final = (
+        decode_profile_grants(row[MCP_AUTH_PROFILES_FIELD])
+        if MCP_AUTH_PROFILES_FIELD in row
+        else StoredProfileGrantError.UNREADABLE
+    )
+    return permission.object_permission_id, {
+        "object_permission": permission.model_dump(),
+        **({MCP_AUTH_PROFILES_FIELD: grants} if grants is not None else {}),
+    }
 
 
-def key_with_grants(key: Mapping[str, object], grants: StoredKeyGrants) -> Mapping[str, object]:
-    permission_id: Final = optional_str(key.get("object_permission_id"))
-    shown: Final = grants.get(permission_id) if permission_id else None
-    return key if shown is None else {**key, MCP_AUTH_PROFILES_FIELD: shown}
+async def key_permissions(database: RawQueries, object_permission_ids: Iterable[str | None]) -> KeyPermissions:
+    """Read grants and tool permissions from the same version of each row."""
+    ids: Final = sorted({pid for pid in object_permission_ids if pid})
+    if not ids:
+        return {}
+    rows: Final = await database.query_raw(_KEY_PERMISSIONS_SQL, ids)
+    return dict(_key_permission(row) for row in rows)
 
 
 class _LockContended(Exception):

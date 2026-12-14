@@ -1510,23 +1510,22 @@ async def test_key_info_returns_object_permission(monkeypatch):
         return_value=mock_key_info
     )
 
-    # Mock object permission record
-    mock_object_permission = MagicMock()
-    mock_object_permission.model_dump.return_value = {
-        "object_permission_id": test_object_permission_id,
-        "mcp_access_groups": ["test_group_1", "test_group_2"],
-        "mcp_servers": ["server_1"],
-        "vector_stores": ["vs_1", "vs_2"],
-        "agents": ["agent_1"],
-    }
-    mock_object_permission.dict.return_value = (
-        mock_object_permission.model_dump.return_value
-    )
-
-    # Mock find_unique for object permission lookup
-    mock_prisma_client.db.litellm_objectpermissiontable.find_unique = AsyncMock(
-        return_value=mock_object_permission
-    )
+    mock_prisma_client.db.query_raw.return_value = [
+        {
+            **LiteLLM_ObjectPermissionTable(
+                object_permission_id=test_object_permission_id,
+                mcp_access_groups=["test_group_1", "test_group_2"],
+                mcp_servers=["server_1"],
+                vector_stores=["vs_1", "vs_2"],
+                agents=["agent_1"],
+                mcp_toolsets=[],
+                skills=[],
+                apps=[],
+            ).model_dump(),
+            "encoded_tools": '{"server_1":["lookup"]}',
+            "mcp_auth_profiles": {"server_1": "reader"},
+        }
+    ]
 
     # Create user API key dict
     user_api_key_dict = UserAPIKeyAuth(
@@ -1559,10 +1558,9 @@ async def test_key_info_returns_object_permission(monkeypatch):
     assert obj_perm["vector_stores"] == ["vs_1", "vs_2"]
     assert obj_perm["agents"] == ["agent_1"]
 
-    # Verify the object permission was actually queried from database
-    mock_prisma_client.db.litellm_objectpermissiontable.find_unique.assert_called_once_with(
-        where={"object_permission_id": test_object_permission_id}
-    )
+    assert obj_perm["mcp_tool_permissions"] == {"server_1": ["lookup"]}
+    assert "mcp_auth_profiles" not in obj_perm
+    assert result["info"]["mcp_auth_profiles"] == {"server_1": "reader"}
 
 
 def _stored_key_with_lifetime_spend(token: str, spend: float, total_spend: float) -> LiteLLM_VerificationToken:
@@ -1594,8 +1592,9 @@ async def test_key_info_returns_lifetime_total_spend_next_to_resettable_spend(mo
 @pytest.mark.asyncio
 async def test_list_keys_full_object_returns_lifetime_total_spend():
     mock_prisma_client = AsyncMock()
-    key = _stored_key_with_lifetime_spend(token="hashed_key", spend=0.0, total_spend=3.75)
-    key.object_permission_id = "permission"
+    key: Final = _stored_key_with_lifetime_spend(token="hashed_key", spend=0.0, total_spend=3.75).model_copy(
+        update={"object_permission_id": "permission"}
+    )
     mock_prisma_client.db.litellm_objectpermissiontable.find_unique.return_value = LiteLLM_ObjectPermissionTable(
         object_permission_id="permission"
     )

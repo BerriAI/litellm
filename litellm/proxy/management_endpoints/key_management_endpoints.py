@@ -203,16 +203,15 @@ from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import (
     REACH_CHANGE_NOT_YET,
     GrantedKeyWriter,
     KeyGrantUpdate,
+    KeyPermissions,
     KeyUpdateGuard,
-    StoredKeyGrants,
     grant_transaction,
     granted_key_writer,
+    key_permissions,
     key_update_grant_write,
-    key_with_grants,
     regenerate_reach_guard,
     requested_key_update_grants,
     requested_new_key_grants,
-    shown_key_grants,
     write_key_grants,
 )
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
@@ -6332,13 +6331,11 @@ async def info_key_fn(
         if budget_limits_usage is not None:
             key_info_dict["budget_limits_usage"] = budget_limits_usage
 
-        info: Final = cast(  # cast-ok: attach_object_permission_to_dict returns a bare dict
-            "dict[str, object]", await attach_object_permission_to_dict(key_info_dict, prisma_client)
-        )
-        permission_id: Final = optional_str(info.get("object_permission_id")) if live_key_info is not None else None
-        grants: Final[StoredKeyGrants] = (
-            await shown_key_grants(prisma_client.db, [permission_id]) if permission_id else {}
-        )
+        if live_key_info is None:
+            await attach_object_permission_to_dict(key_info_dict, prisma_client)
+        elif permission_id := optional_str(key_info_dict.get("object_permission_id")):
+            permissions: Final = await key_permissions(prisma_client.db, [permission_id])
+            key_info_dict.update(permissions.get(permission_id, {}))
     except (ProxyException, HTTPException) as e:
         raise handle_exception_on_proxy(e)
     except Exception as e:
@@ -6349,7 +6346,7 @@ async def info_key_fn(
             param=openai_error_param(e),
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
-    return {"key": key, "info": key_with_grants(info, grants)}
+    return {"key": key, "info": key_info_dict}
 
 
 async def _find_deleted_key_info(
@@ -9130,10 +9127,9 @@ async def list_key_helper(
             user_map = {user.user_id: user for user in users}
 
     returns_full_objects: Final = return_full_object is True or bool(expand and "user" in expand)
-    grants: Final[StoredKeyGrants] = (
-        await shown_key_grants(prisma_client.db, (key.object_permission_id for key in keys))
-        if include_mcp_auth_profiles and returns_full_objects and not use_deleted_table
-        else {}
+    read_permissions: Final = include_mcp_auth_profiles and returns_full_objects and not use_deleted_table
+    permissions: Final[KeyPermissions] = (
+        await key_permissions(prisma_client.db, (key.object_permission_id for key in keys)) if read_permissions else {}
     )
 
     # Prepare response
@@ -9146,7 +9142,9 @@ async def list_key_helper(
             # Fallback for Pydantic v1 compatibility
             key_dict = key.dict()  # pyright: ignore[reportDeprecated]  # deliberate pydantic v1 fallback
         # Attach object_permission if object_permission_id is set (only for non-deleted keys)
-        if not use_deleted_table:
+        if read_permissions:
+            key_dict.update(permissions.get(key.object_permission_id or "", {}))
+        elif not use_deleted_table and returns_full_objects:
             key_dict = await attach_object_permission_to_dict(key_dict, prisma_client)
 
         # Include user information if expand includes "user"
@@ -9169,14 +9167,7 @@ async def list_key_helper(
                 # Use deleted key type to preserve deleted_at, deleted_by, etc.
                 key_list.append(LiteLLM_DeletedVerificationToken.model_validate(key_dict))
             else:
-                key_list.append(
-                    UserAPIKeyAuth.model_validate(
-                        key_with_grants(
-                            cast("Mapping[str, object]", key_dict),  # cast-ok: permission helper returns a bare dict
-                            grants,
-                        )
-                    )
-                )
+                key_list.append(UserAPIKeyAuth.model_validate(key_dict))
         else:
             _token = key_dict.get("token")
             key_list.append(cast(str, _token))  # Return only the token

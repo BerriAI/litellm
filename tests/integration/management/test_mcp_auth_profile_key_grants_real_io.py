@@ -4,7 +4,7 @@ import os
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Final
+from typing import Final, LiteralString
 from uuid import uuid4
 
 import psycopg
@@ -1849,3 +1849,57 @@ async def test_a_token_only_key_list_returns_strings_without_reading_grants(prox
         "current_page": 1,
         "total_pages": 1,
     }
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.parametrize("view", ["admin", "self", "full", "expanded"])
+async def test_grants_and_allowed_tools_describe_one_committed_permission(
+    proxy: str, monkeypatch: pytest.MonkeyPatch, view: str
+) -> None:
+    created: Final = await generate_key_fn(
+        _request({**_GRANT, "mcp_tool_permissions": {"tickets": ["read"]}}), _ADMIN, None
+    )
+    token: Final = created.token_id
+    assert token is not None
+    assert proxy_server.prisma_client is not None
+    database: Final = proxy_server.prisma_client.db
+    query_raw: Final = database.query_raw
+    detail: Final = view in ("admin", "self")
+    edited: Final = asyncio.Event()
+
+    def edit() -> None:
+        with psycopg.connect(proxy) as db:
+            db.execute(
+                'UPDATE "LiteLLM_ObjectPermissionTable" p SET mcp_auth_profiles = %s::jsonb, '
+                'mcp_tool_permissions = %s::jsonb FROM "LiteLLM_VerificationToken" k '
+                "WHERE k.token = %s AND k.object_permission_id = p.object_permission_id",
+                ('{"tickets":"Writer"}', '{"tickets":["write"]}', token),
+            )
+        edited.set()
+
+    async def read_during_edit(query: LiteralString, *args: object) -> object:
+        reading: Final = "LiteLLM_ObjectPermissionTable" in query and not edited.is_set()
+        if reading and detail:
+            edit()
+        rows: Final = await query_raw(query, *args)
+        if reading and not detail:
+            edit()
+        return rows
+
+    monkeypatch.setattr(database, "query_raw", read_during_edit)
+
+    async def read() -> object:
+        if detail:
+            caller: Final = _ADMIN if view == "admin" else UserAPIKeyAuth(api_key=token)
+            return await info_key_fn(key=token if view == "admin" else None, user_api_key_dict=caller)
+        listed: Final = await _list(return_full_object=view == "full", expand=["user"] if view == "expanded" else None)
+        return jsonable_encoder(listed)["keys"][0]
+
+    record: Final = _shown_record(await read())
+    assert edited.is_set()
+    permission: Final = record["object_permission"]
+    assert isinstance(permission, Mapping)
+    assert (record["mcp_auth_profiles"], permission["mcp_tool_permissions"]) in (
+        ({"tickets": "Reader"}, {"tickets": ["read"]}),
+        ({"tickets": "Writer"}, {"tickets": ["write"]}),
+    )
