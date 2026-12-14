@@ -15,6 +15,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.responses.streaming_iterator import drain_logging_tasks
 
 
@@ -762,3 +763,143 @@ def test_deployment_cooled_down_emits_every_declared_label(
         _clear_prometheus_registry()
 
     assert labels == expected
+
+
+_PROJECT_LABEL_VALUES: Final = ("proj-id", "proj-alias")
+_LOGGED_PROJECT_LABEL_VALUES: Final = ("other-id", "other-alias")
+_NO_PROJECT_LABEL_VALUES: Final = ("None", "None")
+_PROJECT_METADATA: Final = {"user_api_key_project_id": "other-id", "user_api_key_project_alias": "other-alias"}
+_DEPLOYMENT_FAILURE_METRICS: Final = (
+    "litellm_deployment_failure_responses_total",
+    "litellm_deployment_total_requests_total",
+)
+
+
+@pytest.fixture
+def project_labeled_logger(monkeypatch: pytest.MonkeyPatch) -> Iterator[PrometheusLogger]:
+    monkeypatch.setattr(litellm, "custom_prometheus_metadata_labels", ["project_id", "project_alias"])
+    _clear_prometheus_registry()
+    yield PrometheusLogger()
+    _clear_prometheus_registry()
+
+
+def _project_labels_of(metric_name: str) -> list[tuple[str, str]]:
+    return [(sample.labels["project_id"], sample.labels["project_alias"]) for sample in _metric_samples(metric_name)]
+
+
+def _project_key() -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(token="test-token", project_id="proj-id", project_alias="proj-alias")
+
+
+@pytest.fixture(params=(True, False), ids=("authenticated", "refused before authorization finished"))
+def request_is_authenticated(request: pytest.FixtureRequest) -> Iterator[bool]:
+    authenticated: Final = request.param is True
+    token: Final = REQUEST_AUTH.set(_project_key() if authenticated else None)
+    try:
+        yield authenticated
+    finally:
+        REQUEST_AUTH.reset(token)
+
+
+@pytest.mark.parametrize(
+    "original_exception",
+    [
+        pytest.param(HTTPException(status_code=429, detail="project rpm exceeded"), id="litellm-limiter-429"),
+        pytest.param(
+            litellm.RateLimitError("upstream 429", llm_provider="openai", model="gpt-4o-mini"), id="provider-429"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "request_data",
+    [
+        pytest.param({"standard_logging_object": {"metadata": dict(_PROJECT_METADATA)}}, id="logged payload"),
+        pytest.param({}, id="no logged payload"),
+        pytest.param({"no-log": True}, id="no-log"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_proxy_failure_metrics_label_a_bare_project_alias_from_the_key(
+    project_labeled_logger: PrometheusLogger, request_data: dict[str, object], original_exception: Exception
+):
+    await project_labeled_logger.async_post_call_failure_hook(
+        request_data={"model": "gpt-4o-mini", **request_data},
+        original_exception=original_exception,
+        user_api_key_dict=_project_key(),
+    )
+
+    assert {name: _project_labels_of(name) for name in _FAILURE_HOOK_METRICS} == {
+        name: [_PROJECT_LABEL_VALUES] for name in _FAILURE_HOOK_METRICS
+    }
+
+
+@pytest.mark.parametrize(
+    ("logged_metadata", "params_metadata", "labels_when_refused"),
+    [
+        pytest.param(_PROJECT_METADATA, {}, _LOGGED_PROJECT_LABEL_VALUES, id="logged payload"),
+        pytest.param({}, _PROJECT_METADATA, _NO_PROJECT_LABEL_VALUES, id="litellm_params metadata"),
+        pytest.param(
+            {},
+            {"user_api_key_auth": UserAPIKeyAuth(project_id="other-id")},
+            _NO_PROJECT_LABEL_VALUES,
+            id="key auth object",
+        ),
+    ],
+)
+def test_deployment_failure_metrics_label_a_bare_project_alias(
+    project_labeled_logger: PrometheusLogger,
+    request_is_authenticated: bool,
+    logged_metadata: Mapping[str, object],
+    params_metadata: Mapping[str, object],
+    labels_when_refused: tuple[str, str],
+):
+    project_labeled_logger.set_llm_deployment_failure_metrics(
+        {
+            "model": "gpt-4o-mini",
+            "exception": litellm.RateLimitError("upstream 429", llm_provider="openai", model="gpt-4o-mini"),
+            "standard_logging_object": {"model_id": "model-123", "metadata": dict(logged_metadata)},
+            "litellm_params": {"metadata": dict(params_metadata)},
+        }
+    )
+
+    expected: Final = _PROJECT_LABEL_VALUES if request_is_authenticated else labels_when_refused
+    assert {name: _project_labels_of(name) for name in _DEPLOYMENT_FAILURE_METRICS} == {
+        name: [expected] for name in _DEPLOYMENT_FAILURE_METRICS
+    }
+
+
+@pytest.mark.asyncio
+async def test_llm_api_failure_metric_labels_a_bare_project_alias(
+    project_labeled_logger: PrometheusLogger, request_is_authenticated: bool
+):
+    logged: Final = _standard_logging_payload_with_requester_metadata()
+
+    await project_labeled_logger.async_log_failure_event(
+        kwargs={
+            "model": "gpt-4o-mini",
+            "litellm_params": {"metadata": {}},
+            "standard_logging_object": {**logged, "metadata": {**logged["metadata"], **_PROJECT_METADATA}},
+        },
+        response_obj=None,
+        start_time=None,
+        end_time=None,
+    )
+
+    assert _project_labels_of("litellm_llm_api_failed_requests_metric_total") == [
+        _PROJECT_LABEL_VALUES if request_is_authenticated else _LOGGED_PROJECT_LABEL_VALUES
+    ]
+
+
+@pytest.mark.parametrize(("event", "metric_name"), _FALLBACK_EVENTS)
+@pytest.mark.asyncio
+async def test_fallback_metrics_label_a_bare_project_alias(
+    project_labeled_logger: PrometheusLogger,
+    request_is_authenticated: bool,
+    event: _FallbackEvent,
+    metric_name: str,
+):
+    await _log_fallback(project_labeled_logger, event, {"model": "model-b", "metadata": dict(_PROJECT_METADATA)})
+
+    assert _project_labels_of(metric_name) == [
+        _PROJECT_LABEL_VALUES if request_is_authenticated else _NO_PROJECT_LABEL_VALUES
+    ]
