@@ -27,7 +27,7 @@ def test_runtime_protocol_and_version(protocol: str | None) -> None:
         {**tools, "protocolConfiguration": {"serverProtocol": "MCP"}},
     ]
     if protocol in (None, "changed", "absent", "null"):
-        with pytest.raises(ValueError, match="invalid runtime|runtime changed|unknown agent runtime"):
+        with pytest.raises(ValueError, match=r"invalid runtime|runtime changed|unknown agent runtime"):
             _runtimes(client, "next")
         assert client.get_agent_runtime.call_count == (0 if protocol == "absent" else 1)
         return

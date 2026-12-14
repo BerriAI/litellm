@@ -1,7 +1,7 @@
 import json
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from email.utils import parsedate_to_datetime
 from importlib import import_module
@@ -38,7 +38,7 @@ class _TooLarge(ValueError):
     pass
 
 
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+def _unique_fields(pairs: Sequence[tuple[str, object]]) -> Mapping[str, object]:
     result: Final = dict(pairs)
     if len(result) != len(pairs):
         raise ValueError("duplicate field in discovery response")
