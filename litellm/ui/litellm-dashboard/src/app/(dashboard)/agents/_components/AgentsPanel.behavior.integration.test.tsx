@@ -20,6 +20,7 @@ vi.mock("@/components/networking", async (importOriginal) => ({
   deleteAgentCall: vi.fn().mockResolvedValue({}),
   listChangeRequestsCall: vi.fn().mockResolvedValue(null),
   proposeAgentChangeCall: vi.fn(),
+  withdrawChangeRequestCall: vi.fn(),
   getGuardrailsList: vi.fn(async () => ({ guardrails: [] })),
   decideChangeRequestCall: vi.fn().mockResolvedValue({}),
 }));
@@ -438,6 +439,17 @@ describe("AgentsPanel", () => {
     expect(networking.getAgentsList).not.toHaveBeenCalled();
   });
 
+  it("does not start a health refresh without an access token", async () => {
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken={null} userRole="Admin" />);
+    const toggle = await screen.findByRole("switch");
+    await user.click(toggle);
+
+    expect(toggle).not.toBeChecked();
+    expect(toggle).toBeEnabled();
+    expect(networking.getAgentsList).not.toHaveBeenCalled();
+  });
+
   it("should not show rows fetched with a previous access token after the token changes", async () => {
     const agentFor = (name: string): Agent => ({
       ...refundBot,
@@ -707,6 +719,25 @@ describe("AgentsPanel", () => {
     const own = proposal("two", "refund", "ben");
     const show = () =>
       render(<AgentsPanel accessToken="tok" userRole="Internal User" userId="ben" teams={[reviewer]} />);
+
+    it("keeps the current health filter when a pending withdrawal completes", async () => {
+      const user = userEvent.setup();
+      const withdrawal = Promise.withResolvers<networking.ChangeRequest>();
+      vi.mocked(networking.withdrawChangeRequestCall).mockReturnValueOnce(withdrawal.promise);
+      vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([own]);
+      vi.mocked(networking.getAgentsList).mockImplementation(async (_, healthy) => ({
+        agents: healthy ? [] : [refundBot],
+      }));
+
+      show();
+      await user.click(await screen.findByRole("button", { name: "Withdraw the change to refund" }));
+      await user.click(screen.getByRole("switch"));
+      await waitFor(() => expect(screen.queryByText("refund-bot")).not.toBeInTheDocument());
+      await act(async () => withdrawal.resolve({ ...own, status: "withdrawn" }));
+
+      expect(screen.getByRole("switch")).toBeChecked();
+      expect(screen.queryByText("refund-bot")).not.toBeInTheDocument();
+    });
 
     it("offers only new agents from other members of the team and shows the destination", async () => {
       const user = userEvent.setup();

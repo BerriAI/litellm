@@ -295,6 +295,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
       console.error("Error fetching agents:", error);
       const isCurrentRefresh = activeRefresh.current === refresh;
       if (healthCheck && isCurrentRefresh) {
+        refresh.healthCheck = false;
         setHealthCheckEnabled(false);
         if (agentsList !== null) setHealthyAgents(null);
       }
@@ -304,6 +305,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
   };
 
   const handleHealthCheckToggle = async (checked: boolean) => {
+    if (!accessToken || !activeRefresh.current) return;
     setHealthCheckEnabled(checked);
     if (agentsList !== null) setHealthyAgents(null);
     else if (checked) setHealthyAgents((current) => current ?? []);
@@ -331,9 +333,10 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
   };
 
   const handleSuccess = (saved?: Agent) => {
+    if (!activeRefresh.current) return;
     reloadQueue();
     reloadOwn();
-    return refetchAgents(healthCheckEnabled, undefined, saved);
+    return refetchAgents(activeRefresh.current.healthCheck, undefined, saved);
   };
 
   const handleUpdated = (saved: Agent) => {
