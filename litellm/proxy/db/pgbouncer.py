@@ -575,7 +575,9 @@ class PgBouncerProcess:
             time.sleep(0.1)
         if _port_open(self.port):
             return PgBouncerError(
-                f"{PGBOUNCER_LISTEN_ADDR}:{self.port} is served by another process, not the pgbouncer that was started"
+                f"pgbouncer was not ready within {self.ready_timeout_seconds:g}s: "
+                f"{PGBOUNCER_LISTEN_ADDR}:{self.port} accepts TCP connections, "
+                f"but the expected Unix socket {str(self.socket_path)!r} was not verified"
             )
         return PgBouncerError(
             f"pgbouncer did not start listening on {PGBOUNCER_LISTEN_ADDR}:{self.port} "
