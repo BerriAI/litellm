@@ -1693,7 +1693,11 @@ class RustCore(
         self._hosted.checks = self._checks
         strategies.ensure_affinity = self._checks.ensure_deployment_affinity_callback
         strategies.hand_over_affinity(self._checks.adopt)
-        self._checks.build(config.get("optional_pre_call_checks"), config.get("model_list"))
+        self._checks.build(
+            config.get("optional_pre_call_checks"),
+            config.get("model_list"),
+            defer_provider_budgets=config.defer_provider_budgets and self._cache.redis_cache is None,
+        )
         self._slack_alerting_logger: SlackAlerting | None = initialize_alerting(host, config.get("alerting_config"))  # pyright: ignore[reportArgumentType]  # the argument as passed
         if self._slack_alerting_logger is not None:
             self._checks.slack_alerting_loggers = (self._slack_alerting_logger,)

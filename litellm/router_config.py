@@ -27,6 +27,7 @@ class RouterConfig:
     """The arguments the router was built with, exactly as passed (unset ones are absent)."""
 
     arguments: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
+    defer_provider_budgets: bool = False
 
     def get(self, name: str, default: object = None) -> object:
         return self.arguments.get(name, default)
@@ -81,14 +82,17 @@ def detached(value: object) -> object:
     return value
 
 
-def build_router_config(arguments: Mapping[str, object]) -> RouterConfig:
+def build_router_config(arguments: Mapping[str, object], *, defer_provider_budgets: bool = False) -> RouterConfig:
     """The constructor arguments, detached from the caller's objects: settings are static.
 
     A bool `cooldown_time` is refused: `True` is not a number of seconds, and
     reading it as 1 s or as the default would both be a guess."""
     if isinstance(arguments.get("cooldown_time"), bool):
         raise TypeError("Router cooldown_time must be a number of seconds, not a bool")
-    return RouterConfig(arguments=MappingProxyType({name: detached(value) for name, value in arguments.items()}))
+    return RouterConfig(
+        arguments=MappingProxyType({name: detached(value) for name, value in arguments.items()}),
+        defer_provider_budgets=defer_provider_budgets,
+    )
 
 
 def current_dynamic_config() -> RouterDynamicConfig:

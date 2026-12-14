@@ -166,6 +166,8 @@ class RouterBudgetLimiting(CustomLogger):
         provider_budget_config: dict | None,
         model_list: Sequence[Mapping[str, object]] | None = None,
         clock: Callable[[], float] = time.time,
+        *,
+        defer_provider_budgets: bool = False,
     ):
         self.dual_cache = dual_cache
         self._clock = clock
@@ -179,6 +181,7 @@ class RouterBudgetLimiting(CustomLogger):
         self.provider_budget_config: GenericBudgetConfigType | None = provider_budget_config
         self.deployment_budget_config: Mapping[object, GenericBudgetInfo] | None = None
         self.tag_budget_config: GenericBudgetConfigType | None = None
+        self._provider_budgets_deferred = defer_provider_budgets
         self._init_provider_budgets()
         self._init_deployment_budgets(model_list=model_list)
         self._init_tag_budgets()
@@ -979,14 +982,26 @@ class RouterBudgetLimiting(CustomLogger):
                         budget_limit=config.get("budget_limit"),
                         time_period=config.get("time_period"),
                     )
-                asyncio.create_task(
-                    self._init_provider_budget_in_cache(
-                        provider=provider,
-                        budget_config=self.provider_budget_config[provider],
+                if not self._provider_budgets_deferred:
+                    asyncio.create_task(
+                        self._init_provider_budget_in_cache(
+                            provider=provider,
+                            budget_config=self.provider_budget_config[provider],
+                        )
                     )
-                )
 
             verbose_router_logger.debug("Initalized Provider budget config: %s", self.provider_budget_config)
+
+    async def start_deferred_provider_budgets(self) -> None:
+        if not self._provider_budgets_deferred or not self.provider_budget_config or self._retired:
+            return
+        self._provider_budgets_deferred = False
+        await asyncio.gather(
+            *(
+                self._init_provider_budget_in_cache(provider, config)
+                for provider, config in self.provider_budget_config.items()
+            )
+        )
 
     def _init_deployment_budgets(
         self,

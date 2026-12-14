@@ -180,7 +180,7 @@ class OptionalChecks:
 
     # -- construction ---------------------------------------------------------------------------
 
-    def build(self, checks: object, model_list: object) -> None:
+    def build(self, checks: object, model_list: object, *, defer_provider_budgets: bool = False) -> None:
         """The constructor's checks: a budget appends ``router_budget_limiting`` to the list given (in
         place, as Python does), the list is added, a per-group affinity config adds the affinity
         check, and ``apply_default_settings`` adds the empty default list."""
@@ -194,7 +194,7 @@ class OptionalChecks:
             else:
                 listed = ["router_budget_limiting"]  # rebind-ok: the list Python builds
         if listed is not None:
-            self.add(listed)  # pyright: ignore[reportUnknownArgumentType]  # names as given
+            self.add(listed, defer_provider_budgets=defer_provider_budgets)  # pyright: ignore[reportUnknownArgumentType]  # names as given
         if self.model_group_affinity_config:
             self.ensure_deployment_affinity_callback()
         self.add([])
@@ -349,7 +349,7 @@ class OptionalChecks:
         _move_before_deployment_affinity(self.optional_callbacks, check)
         _move_before_deployment_affinity(_callbacks(self._host), check)
 
-    def add(self, checks: Sequence[object] | None) -> None:
+    def add(self, checks: Sequence[object] | None, *, defer_provider_budgets: bool = False) -> None:
         """``add_optional_pre_call_checks``."""
         if checks is None:
             return
@@ -371,6 +371,7 @@ class OptionalChecks:
                     continue
                 callback = RouterBudgetLimiting(
                     dual_cache=self._cache,
+                    defer_provider_budgets=defer_provider_budgets,
                     provider_budget_config=self.provider_budget_config,  # pyright: ignore[reportArgumentType]  # the argument as passed
                     model_list=self._hosted._core_model_list,  # pyright: ignore[reportPrivateUsage, reportArgumentType]  # the live model_list
                 )

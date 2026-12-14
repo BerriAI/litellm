@@ -2074,6 +2074,11 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             llm_router=llm_router,
         )
 
+    if llm_router is not None:
+        budget_limiter: Final = llm_router.registry().plugins("budget_limiter")
+        if budget_limiter is not None:
+            await budget_limiter.start_deferred_provider_budgets()
+
     ## use_redis_transaction_buffer: fall back to a standalone Redis (REDIS_* env)
     ## when the proxy cache backend is not Redis ##
     transaction_buffer_redis_cache = redis_usage_cache
@@ -7595,7 +7600,8 @@ class ProxyConfig:
                         limiter=lambda: proxy_logging_obj.get_proxy_hook("parallel_request_limiter"),
                     ),
                     auto_router_capability_limit=_license_check.auto_router_capability_limit,
-                )
+                ),
+                defer_provider_budgets=not attach_coordination_redis,
             )
         )
 

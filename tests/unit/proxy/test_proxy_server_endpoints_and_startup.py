@@ -75,6 +75,7 @@ from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.rust_bridge import _rust
 from litellm.rust_bridge._rust import RedisStoreError
 from tests._master_key import MASTER_KEY
+from tests.unit.conftest import RouterRedis
 from tests.unit.proxy.conftest import start_as_fips_build
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
@@ -14654,6 +14655,69 @@ async def test_startup_applies_coordination_redis_saved_in_database():
     assert result.init_kwargs["host"] == "db-host"
     assert fresh_spend_cache.redis_cache is result
     assert fresh_config_cache.redis_cache is result
+
+
+@pytest.fixture
+def provider_budget_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "router_settings:\n  provider_budget_config:\n    openai: {budget_limit: 100, time_period: 1d}\n"
+    )
+    monkeypatch.setenv("CONFIG_FILE_PATH", str(config_file))
+    monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
+    monkeypatch.setattr(proxy_server_module, "llm_router", None)
+    monkeypatch.setattr(proxy_server_module, "scheduler", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("provider_budget_config")
+async def test_provider_budget_waits_for_the_startup_redis(
+    router_redis: RouterRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.vector_stores import fallbacks
+
+    shared, _ = router_redis
+    start: Final = "provider_budget_start_time:openai"
+    spend: Final = "provider_spend:openai:1d"
+    await shared.async_set_cache(key=start, value=1700000000.0)
+    await shared.async_set_cache(key=spend, value=12.5)
+    before_selection: Final[list[tuple[object, object]]] = []
+
+    async def saved_redis() -> dict[str, object]:
+        await asyncio.sleep(0)
+        router: Final = proxy_server_module.llm_router
+        assert router is not None
+        limiter: Final = router.registry().plugins("budget_limiter")
+        assert limiter is not None
+        cache: Final = limiter.dual_cache.in_memory_cache
+        before_selection.append((cache.get_cache(start), cache.get_cache(spend)))
+        return {"url": "redis://router-unit.example:6379/0"}
+
+    monkeypatch.setattr(proxy_server_module, "get_persisted_coordination_redis_settings", saved_redis)
+    monkeypatch.setattr(fallbacks, "vector_store_fallback_cooldowns", DualCache())
+    with _patched_coordination_redis_module_state(
+        spend_cache=DualCache(), config_cache=types.SimpleNamespace(redis_cache=None), redis_cache_class=RedisCache
+    ):
+        async with proxy_server_module.proxy_startup_event(FastAPI()):
+            assert before_selection == [(None, None)]
+            router: Final = proxy_server_module.llm_router
+            assert router is not None
+            limiter: Final = router.registry().plugins("budget_limiter")
+            assert limiter is not None
+            cache: Final = limiter.dual_cache.in_memory_cache
+            assert (cache.get_cache(start), cache.get_cache(spend)) == (1700000000.0, 12.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("provider_budget_config")
+async def test_proxy_starts_provider_budgets_without_redis() -> None:
+    async with proxy_server_module.proxy_startup_event(FastAPI()):
+        router: Final = proxy_server_module.llm_router
+        assert router is not None
+        limiter: Final = router.registry().plugins("budget_limiter")
+        assert limiter is not None
+        assert limiter.dual_cache.redis_cache is None
+        assert limiter.dual_cache.in_memory_cache.get_cache("provider_spend:openai:1d") == 0.0
 
 
 @pytest.mark.asyncio
