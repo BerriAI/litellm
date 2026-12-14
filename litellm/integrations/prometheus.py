@@ -884,7 +884,9 @@ class PrometheusLogger(CustomLogger):
                     # Every push empties the counters and histograms, so the series cap counts one push window
                     _windowed_tracker: Final = self._series_cap_tracker
                     _push_store.call_after_drain(
-                        lambda: _windowed_tracker.forget_metrics(_push_store.windowed_metric_names())
+                        lambda: _windowed_tracker.forget_metrics(
+                            _push_store.windowed_metric_names(), admitted_before=_push_store.window_started_monotonic()
+                        )
                     )
                     # A gauge the push expired gives its slot back now, not at the tracker's next idle check
                     _gauge_ttl: Final = _push_store.gauge_ttl_seconds

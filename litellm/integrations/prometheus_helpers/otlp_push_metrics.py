@@ -27,6 +27,7 @@ from litellm._logging import verbose_logger
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
+    from opentelemetry.sdk.resources import Resource
 
 _PushedKind: TypeAlias = Literal["counter", "gauge", "histogram"]
 _LabelValues: TypeAlias = tuple[str, ...]
@@ -126,6 +127,7 @@ class PushedSeriesStore:
     _expired_gauges: dict[str, list[_LabelValues]] = field(default_factory=dict)  # mutable-ok: emptied by gauges
     _after_drain: list[Callable[[], None]] = field(default_factory=list)  # mutable-ok: filled as metrics are created
     _window_started_at: int = field(default_factory=time.time_ns)
+    _window_started_monotonic: float = field(default_factory=time.monotonic)
 
     def register(self, metric: PushedMetric, after_drain: Callable[[], None] | None = None) -> None:
         with self._lock:
@@ -141,6 +143,11 @@ class PushedSeriesStore:
         """The counters and histograms, whose series are emptied by every drain."""
         with self._lock:
             return frozenset(name for name, metric in self.metrics.items() if metric.kind != "gauge")
+
+    def window_started_monotonic(self) -> float:
+        """When the current push window began, on the clock the series cap stamps its admissions with."""
+        with self._lock:
+            return self._window_started_monotonic
 
     def expired_gauge_labels(self) -> Mapping[str, tuple[_LabelValues, ...]]:
         """The gauge series the last drain expired, readable by an after-drain callback until their gauge takes
@@ -212,6 +219,7 @@ class PushedSeriesStore:
             self._histograms = {}
             started_at: Final = self._window_started_at
             self._window_started_at = time.time_ns()
+            self._window_started_monotonic = time.monotonic()
             if self.gauge_ttl_seconds is not None:
                 self._expire_idle_gauges(now, self.gauge_ttl_seconds)
             gauges: Final = {
@@ -466,7 +474,17 @@ def _worker_instance_id() -> str:
     return f"{socket.gethostname()}:{os.getpid()}"
 
 
-def otlp_metrics_data(drained: DrainedMetrics, metrics: Mapping[str, PushedMetric], instance_id: str) -> MetricsData:
+def _worker_resource(instance_id: str) -> Resource:
+    """Built once per pusher, because the SDK cannot build a resource while the interpreter is shutting down, which
+    is when the last push runs."""
+    from opentelemetry.sdk.resources import SERVICE_INSTANCE_ID, SERVICE_NAME, Resource
+
+    return Resource.create(
+        {SERVICE_NAME: os.environ.get("OTEL_SERVICE_NAME", "litellm"), SERVICE_INSTANCE_ID: instance_id}
+    )
+
+
+def otlp_metrics_data(drained: DrainedMetrics, metrics: Mapping[str, PushedMetric], resource: Resource) -> MetricsData:
     """The OTLP payload for one drain: delta sums and histograms, plus current-value gauges, with the Prometheus
     metric names and label names, on a resource that names this worker."""
     from opentelemetry.sdk.metrics.export import (
@@ -485,7 +503,6 @@ def otlp_metrics_data(drained: DrainedMetrics, metrics: Mapping[str, PushedMetri
     from opentelemetry.sdk.metrics.export import (
         Histogram as OtelHistogram,
     )
-    from opentelemetry.sdk.resources import SERVICE_INSTANCE_ID, SERVICE_NAME, Resource
     from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 
     started: Final = drained.started_at_unix_nano
@@ -544,9 +561,6 @@ def otlp_metrics_data(drained: DrainedMetrics, metrics: Mapping[str, PushedMetri
         )
         for name, series in drained.gauges.items()
     ]
-    resource: Final = Resource.create(
-        {SERVICE_NAME: os.environ.get("OTEL_SERVICE_NAME", "litellm"), SERVICE_INSTANCE_ID: instance_id}
-    )
     return MetricsData(
         resource_metrics=[
             ResourceMetrics(
@@ -622,7 +636,7 @@ class OtlpMetricsPusher:
         self._read_registry_metrics: Final = read_registry_metrics
         self._exporter: Final = exporter
         self._interval_seconds: Final = interval_seconds
-        self._instance_id: Final = instance_id or _worker_instance_id()
+        self._resource: Final = _worker_resource(instance_id or _worker_instance_id())
         self._stopped: Final = threading.Event()
         self._push_lock: Final = threading.Lock()
         self._thread: Final = threading.Thread(target=self._run, name="litellm-otlp-metrics-push", daemon=True)
@@ -649,7 +663,7 @@ class OtlpMetricsPusher:
                 return True
             try:
                 result: Final = self._exporter.export(
-                    otlp_metrics_data(drained, {**read.metrics, **self._store.metrics}, self._instance_id)
+                    otlp_metrics_data(drained, {**read.metrics, **self._store.metrics}, self._resource)
                 )
             except Exception as error:  # noqa: BLE001  # any exporter error drops one window, never the push thread
                 verbose_logger.warning("OTLP metrics push failed, %s series dropped: %s", drained.series_count, error)

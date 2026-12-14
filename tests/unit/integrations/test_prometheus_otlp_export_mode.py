@@ -366,6 +366,33 @@ def test_a_gauge_refreshed_after_the_push_expired_it_keeps_its_series_slot(monke
     assert not tracker.admit_series(gauge, "g", ("d",), limits)
 
 
+def test_a_counter_series_admitted_after_the_push_emptied_the_window_still_counts_toward_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request can add a series between the push emptying the window and the push telling the series cap, and
+    that series is already in the next window, so the cap has to keep counting it."""
+    from litellm.integrations.prometheus_helpers import bounded_prometheus_series_tracker
+    from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker import (
+        BoundedPrometheusSeriesTracker,
+        PrometheusSeriesLimits,
+    )
+
+    now: Final = [1000.0]
+    monkeypatch.setattr(bounded_prometheus_series_tracker.time, "monotonic", lambda: now[0])
+    tracker: Final = BoundedPrometheusSeriesTracker()
+    limits: Final = PrometheusSeriesLimits(max_series=2, ttl_seconds=None, cleanup_interval_seconds=None)
+    counter: Final = Counter("admitted_after_window_emptied", "test", ["key"], registry=CollectorRegistry())
+
+    assert tracker.admit_series(counter, "c", ("pushed",), limits)
+    window_emptied_at: Final = 1001.0
+    now[0] = 1002.0
+    assert tracker.admit_series(counter, "c", ("in-next-window",), limits)
+    tracker.forget_metrics(frozenset({"c"}), admitted_before=window_emptied_at)
+
+    assert tracker.admit_series(counter, "c", ("second",), limits), "the pushed series must give its slot back"
+    assert not tracker.admit_series(counter, "c", ("third",), limits), "the next window must hold only 2 series"
+
+
 def test_a_counter_idle_past_the_gauge_ttl_is_still_pushed(
     monkeypatch: pytest.MonkeyPatch, pushing_logger: PushingLogger
 ) -> None:

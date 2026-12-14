@@ -103,11 +103,15 @@ class BoundedPrometheusSeriesTracker:
         with self.lock:
             self._series.get(metric_name, OrderedDict()).pop(label_values, None)
 
-    def forget_metrics(self, metric_names: frozenset[str]) -> None:
-        """Start these metrics' series counts over, for metrics whose series are emptied on every OTLP push."""
+    def forget_metrics(self, metric_names: frozenset[str], admitted_before: float) -> None:
+        """Start these metrics' series counts over, for metrics whose series are emptied on every OTLP push. A
+        series admitted since the push emptied them is kept, because its value is already in the next push."""
         with self.lock:
             for metric_name in metric_names:
-                self._series.pop(metric_name, None)
+                series = self._series.get(metric_name)
+                if series is not None:
+                    for label_values in [labels for labels, at in series.items() if at < admitted_before]:
+                        del series[label_values]
 
     def forget_expired(
         self, expired: Mapping[str, tuple[tuple[str | None, ...], ...]], idle_for_seconds: float
