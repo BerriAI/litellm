@@ -20953,6 +20953,7 @@
       },
       "createdBy": {
         "definedInConfig": "Defined in config",
+        "enterpriseFeature": "Enterprise feature",
         "unknown": "Unknown",
         "unknownDate": "Unknown date"
       },

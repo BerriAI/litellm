@@ -20561,6 +20561,7 @@
       },
       "createdBy": {
         "definedInConfig": "配置文件中定义",
+        "enterpriseFeature": "企业版功能",
         "unknown": "未知",
         "unknownDate": "日期未知"
       },
