@@ -47,6 +47,24 @@ class _Reader:
 fetch: Final = _Reader().fetch
 
 
+def _retry_output(child: subprocess.Popen[bytes], error: subprocess.TimeoutExpired) -> bytes:
+    copied: Final = error.stdout if isinstance(error.stdout, bytes) else b""
+    if os.name != "posix" or child.stdout is None:
+        return copied
+    if child.stdout.closed:
+        # A timeout waiting for exit can leave all bytes cached in communicate after EOF.
+        return copied or child.communicate(timeout=0)[0]
+    os.set_blocking(child.stdout.fileno(), False)
+    return copied + (child.stdout.read(10) or b"")
+
+
+def _retry(code: int, data: bytes) -> Retryable:
+    if not data.isdigit():
+        raise OSError("invalid discovery reader retry delay")
+    failure: Final = Throttled if code == 4 else Retryable
+    return failure(data.decode("ascii"))
+
+
 def _receive(child: subprocess.Popen[bytes], payload: bytes, deadline: float) -> Page:
     try:
         output, _ = child.communicate(payload, timeout=deadline - time.monotonic())
@@ -58,6 +76,8 @@ def _receive(child: subprocess.Popen[bytes], payload: bytes, deadline: float) ->
                 child.kill()
         try:
             child.wait(timeout=1)
+            if isinstance(error, subprocess.TimeoutExpired) and child.returncode in (4, 5):
+                raise _retry(child.returncode, _retry_output(child, error)) from None
         except subprocess.TimeoutExpired:
             raise TimeoutError("reader cleanup deadline exceeded") from None
         finally:
@@ -67,15 +87,15 @@ def _receive(child: subprocess.Popen[bytes], payload: bytes, deadline: float) ->
         if isinstance(error, subprocess.TimeoutExpired):
             raise TimeoutError("discovery page deadline exceeded") from None
         raise
+    # A completed retry response can still protect aliases when this process resumes late.
+    if child.returncode in (4, 5):
+        raise _retry(child.returncode, output)
     if time.monotonic() >= deadline:
         raise TimeoutError("discovery page deadline exceeded")
     if child.returncode == 2:
         raise PermissionError
     if child.returncode == 3:
         raise ValueError("invalid provider page")
-    if child.returncode in (4, 5):
-        failure: Final = Throttled if child.returncode == 4 else Retryable
-        raise failure(output.decode("ascii"))
     if child.returncode:
         raise OSError("discovery reader failed")
     return Page.model_validate_json(output)
