@@ -30,7 +30,7 @@ from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.realtime.calculator import handle_realtime_stream_cost_calculation
 from litellm.cost.entry import response_cost_calculator
-from litellm.cost.shared.utils import parse_prompt_tokens_details
+from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
@@ -3395,6 +3395,28 @@ def test_rerank_cost_prefers_caller_set_prices_over_the_reported_cost(
     assert _rerank_cost(_provider_usage_rerank({"cost": 0.5}), model, **pricing) == pytest.approx(expected)
 
 
+@pytest.mark.parametrize(
+    ("billed_units", "billed_queries"),
+    [
+        pytest.param({"search_units": 0}, 0, id="reported-zero"),
+        pytest.param({"search_units": 4}, 4, id="reported-four"),
+        pytest.param({"search_units": None}, 1, id="null-count"),
+        pytest.param({}, 1, id="omitted-count"),
+    ],
+)
+def test_rerank_caller_set_output_price_bills_a_reported_zero_search_units_as_no_queries(
+    billed_units: dict[str, int | None], billed_queries: int, _priced_test_reranker: None
+) -> None:
+    output_price: Final = 0.01
+
+    cost: Final = _rerank_cost(
+        RerankResponse(id="rerank-zero-units", results=[], meta={"billed_units": billed_units}),
+        custom_cost_per_token={"input_cost_per_token": 0.0, "output_cost_per_token": output_price},
+    )
+
+    assert cost == pytest.approx(billed_queries * output_price), f"billed_units={billed_units}"
+
+
 @pytest.mark.parametrize("usage", [None, {"search_units": _SEARCH_UNITS}, {"cost": "n/a"}])
 def test_unmapped_rerank_cost_without_a_usable_reported_cost_stays_zero(
     usage: Mapping[str, object] | None, _priced_test_reranker: None
@@ -3828,7 +3850,7 @@ def test_gemini_25_explicit_caching_cost_direct_usage():
     This test reproduces the issue from #11156 where cached tokens should receive
     a 75% discount.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
     from litellm.types.utils import (
         CompletionTokensDetailsWrapper,
         PromptTokensDetailsWrapper,
@@ -3894,7 +3916,7 @@ def test_azure_ai_cache_cost_calculation(_local_model_cost_map):
     will have their cache_creation_input_token_cost and cache_read_input_token_cost
     applied correctly.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
     from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
     # Register a custom azure_ai model with cache pricing
