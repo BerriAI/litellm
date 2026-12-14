@@ -88,6 +88,22 @@ def _label_values(logger: PrometheusLogger, metric_name: str, **overrides: str) 
     return {name: overrides.get(name, f"{name}-value") for name in logger.get_labels_for_metric(metric_name)}
 
 
+@pytest.mark.parametrize("mode", ["otlp", "both"])
+async def test_closing_the_proxy_pushes_the_last_window_and_ends_the_push_thread(
+    pushing_logger: PushingLogger, mode: str
+) -> None:
+    logger, exporter = pushing_logger(mode)
+    name: Final = "litellm_proxy_total_requests_metric"
+    logger.litellm_proxy_total_requests_metric.labels(**_label_values(logger, name)).inc(3)
+    assert logger.otlp_metrics_pusher is not None
+    assert logger.otlp_metrics_pusher.wait_until_stopped(timeout=0) is False, "the logger must start its push thread"
+
+    await logger.async_close_proxy()
+
+    assert [value for push in exporter.pushes for _, value in _points(push, name)] == [3]
+    assert logger.otlp_metrics_pusher.wait_until_stopped(timeout=5)
+
+
 def test_default_mode_creates_no_pusher_and_serves_the_scrape() -> None:
     logger: Final = PrometheusLogger()
     labels: Final = _label_values(logger, "litellm_proxy_total_requests_metric")

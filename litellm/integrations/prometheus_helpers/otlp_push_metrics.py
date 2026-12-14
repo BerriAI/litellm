@@ -653,6 +653,13 @@ class OtlpMetricsPusher:
         self.push()
         self._exporter.shutdown()
 
+    def wait_until_stopped(self, timeout: float) -> bool:
+        """True once the push thread has ended, which it does after ``stop``. False if it never started."""
+        if self._thread.ident is None:
+            return False
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
     def push(self) -> bool:
         from opentelemetry.sdk.metrics.export import MetricExportResult
 

@@ -319,7 +319,39 @@ def test_built_exporter_splits_a_large_push_into_bounded_requests(
     finally:
         exporter.shutdown()
 
-    assert [_data_point_count(request) for request in transport.requests] == [limit, limit, 1]
+    assert [_data_point_count(request) for request in transport.requests] == [2000, 2000, 1]
+
+
+@pytest.mark.parametrize(
+    ("environ", "exporter_module"),
+    [
+        ({}, "opentelemetry.exporter.otlp.proto.http.metric_exporter"),
+        ({"OTEL_EXPORTER_OTLP_PROTOCOL": "grpc"}, "opentelemetry.exporter.otlp.proto.grpc.metric_exporter"),
+        (
+            {"OTEL_EXPORTER_OTLP_PROTOCOL": "grpc", "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL": "http/protobuf"},
+            "opentelemetry.exporter.otlp.proto.http.metric_exporter",
+        ),
+        (
+            {"OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf", "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL": "grpc"},
+            "opentelemetry.exporter.otlp.proto.grpc.metric_exporter",
+        ),
+    ],
+)
+def test_the_standard_protocol_variables_choose_the_exporter_and_the_metrics_one_wins(
+    monkeypatch: pytest.MonkeyPatch, environ: dict[str, str], exporter_module: str
+) -> None:
+    from litellm.integrations.prometheus_helpers import otlp_push_metrics
+
+    for name in ("OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+
+    exporter: Final = otlp_push_metrics.build_otlp_metric_exporter()
+    try:
+        assert type(exporter).__module__ == exporter_module
+    finally:
+        exporter.shutdown()
 
 
 @pytest.mark.parametrize("keeps_prometheus", [False, True])
