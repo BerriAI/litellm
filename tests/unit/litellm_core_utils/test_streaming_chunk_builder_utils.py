@@ -1828,6 +1828,36 @@ def test_get_combined_tool_content_joins_a_tool_name_split_across_deltas_and_kee
     assert [tool_call.custom.name for tool_call in combined[3:]] == [expected_name] * 2
 
 
+def test_get_combined_tool_content_keeps_the_last_name_when_an_upstream_reuses_an_index_for_another_call() -> None:
+    from types import SimpleNamespace
+
+    processor = ChunkProcessor.__new__(ChunkProcessor)
+    names: Final = ("get_weather", "get_local_time")
+
+    def tool_calls_for(position: int, name: str) -> list[dict[str, object] | ChatCompletionDeltaToolCall | object]:
+        return [
+            {"index": 0, "id": f"call_dict_{position}", "function": {"name": name, "arguments": ""}},
+            ChatCompletionDeltaToolCall(index=1, id=f"call_object_{position}", function=Function(name=name)),
+            {"index": 2, "id": f"call_custom_{position}", "custom": {"name": name, "input": ""}},
+            SimpleNamespace(index=3, id=f"call_custom_object_{position}", custom=SimpleNamespace(name=name, input="")),
+        ]
+
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call) for tool_call in (*tool_calls_for(0, names[0]), *tool_calls_for(1, names[1]))
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [tool_call.id for tool_call in combined] == [
+        "call_dict_1",
+        "call_object_1",
+        "call_custom_1",
+        "call_custom_object_1",
+    ]
+    assert [tool_call.function.name for tool_call in combined[:2]] == ["get_local_time"] * 2
+    assert [tool_call.custom.name for tool_call in combined[2:]] == ["get_local_time"] * 2
+
+
 def test_stream_chunk_builder_joins_a_tool_name_split_across_deltas() -> None:
     chunks: Final = (
         _legacy_stream_chunk(

@@ -329,6 +329,13 @@ def _join_name_fragments(fragments: tuple[str, ...]) -> str:
     return fragments[0] if len(set(fragments)) == 1 else "".join(fragments)
 
 
+def _with_tool_call_id(accumulator: _ToolCallAccumulator, tool_call_id: str) -> _ToolCallAccumulator:
+    """Set the id, dropping the name pieces of an earlier call when an upstream reuses its index for another call."""
+    if accumulator.id in (None, tool_call_id):
+        return replace(accumulator, id=tool_call_id)
+    return replace(accumulator, id=tool_call_id, name_fragments=(), custom_name_fragments=())
+
+
 class _ToolCallChunk(TypedDict):
     choices: ReadOnly[Sequence[_ToolCallChoice]]
 
@@ -793,7 +800,7 @@ class ChunkProcessor:
                     # Extract id, type, and function data (handle both dict and object)
                     if isinstance(tool_call, dict):
                         if fragment_id := tool_call.get("id"):
-                            tool_call_map[index] = replace(tool_call_map[index], id=fragment_id)
+                            tool_call_map[index] = _with_tool_call_id(tool_call_map[index], fragment_id)
                         if fragment_type := tool_call.get("type"):
                             tool_call_map[index] = replace(tool_call_map[index], type=fragment_type)
 
@@ -822,7 +829,7 @@ class ChunkProcessor:
                     else:
                         # tool_call is an object
                         if hasattr(tool_call, "id") and tool_call.id:
-                            tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
+                            tool_call_map[index] = _with_tool_call_id(tool_call_map[index], tool_call.id)
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
                         if (
