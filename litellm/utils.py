@@ -11315,6 +11315,7 @@ class ProviderConfigManager:
         if provider == LlmProviders.BESPOKE:
             return litellm.BespokeDecisionsConfig()
         if provider in (
+            LlmProviders.EEVO,
             LlmProviders.EMPIRIOLABS,
             LlmProviders.OPENAI,
             LlmProviders.AZURE,
@@ -11325,6 +11326,7 @@ class ProviderConfigManager:
             LlmProviders.LITELLM_PROXY,
         ):
             configs: Final = {
+                LlmProviders.EEVO: litellm.EevoDecisionsConfig,
                 LlmProviders.EMPIRIOLABS: litellm.EmpirioLabsDecisionsConfig,
                 LlmProviders.OPENAI: litellm.OpenAIDecisionsConfig,
                 LlmProviders.AZURE: litellm.AzureDecisionsConfig,

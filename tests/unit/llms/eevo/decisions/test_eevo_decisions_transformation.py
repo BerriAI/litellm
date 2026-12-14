@@ -1,0 +1,235 @@
+import json
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
+from typing import Final
+
+import pytest
+import respx
+
+import litellm
+from litellm.llms.eevo.decisions.transformation import EevoDecisionsConfig
+from litellm.types.decisions import DecisionsResponse
+
+_EEVO_URL: Final = "https://eevo.io/api/v1/systemone"
+_EU_EEVO_URL: Final = "https://eu.eevo.io/api/v1/systemone"
+_STATE: Final = "A customer was charged twice for one order and asks for the duplicate back."
+_PHOTO_ASSET: Final[Mapping[str, str]] = MappingProxyType({"type": "image", "format": "jpg", "data_base64": "/9j/AA=="})
+_QUESTIONS: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "action": {
+            "type": "choice",
+            "instructions": "What should the agent do?",
+            "criteria": {"refuse": "Refuse the refund", "refund": "Refund the duplicate charge"},
+        },
+        "urgency": {
+            "type": "score",
+            "instructions": "How urgent is the ticket?",
+            "criteria": ["Not urgent", "Urgent", "Critical"],
+        },
+        "damaged": {
+            "type": "noul",
+            "instructions": "The parcel in `photo` is damaged.",
+            "criteria": {
+                "true": {"description": "Torn, crushed or wet", "examples": ["photo_1"]},
+                "false": "Scuffed tape or dust only",
+            },
+        },
+        "label": {"type": "box", "instructions": "the shipping label in `photo`"},
+    }
+)
+_RESPONSE: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "model": "eevo-1.3",
+        "answers": {
+            "action": {
+                "type": "choice",
+                "choice": "refund",
+                "confidence": 0.71,
+                "probabilities": {"refuse": 0.29, "refund": 0.71},
+            },
+            "urgency": {
+                "type": "score",
+                "score": 1,
+                "confidence": 0.58,
+                "legend": {"0": "Not urgent", "1": "Urgent", "2": "Critical"},
+                "probabilities": {"0": 0.31, "1": 0.58, "2": 0.11},
+            },
+            "damaged": {"type": "noul", "noul": 0.04},
+            "label": {
+                "type": "box",
+                "box": {"top": 0.1, "bottom": 0.4, "left": 0.2, "right": 0.6},
+                "confidence": 0.84,
+            },
+        },
+        "usage": {"input_tokens": 412, "output_tokens": 0},
+        "meta": {"orderings": 2},
+    }
+)
+
+
+@pytest.fixture(autouse=True)
+def _httpx_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+@pytest.mark.parametrize(
+    ("environment", "connection"),
+    (
+        ({}, ("https://eevo.io/api", None)),
+        (
+            {"EEVO_API_BASE": "https://eu.eevo.io/api", "EEVO_API_KEY": "environment-key"},
+            ("https://eu.eevo.io/api", "environment-key"),
+        ),
+    ),
+    ids=("global_region_without_a_key", "environment"),
+)
+def test_connection_comes_from_the_environment_before_the_global_region(
+    environment: Mapping[str, str],
+    connection: tuple[str, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("EEVO_API_BASE", raising=False)
+    monkeypatch.delenv("EEVO_API_KEY", raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    assert EevoDecisionsConfig().resolve_connection(None, None) == connection
+
+
+@pytest.mark.parametrize(
+    ("api_base", "url"),
+    (
+        ("https://eevo.io/api", _EEVO_URL),
+        ("https://eevo.io/api/", _EEVO_URL),
+        ("https://eevo.io/api/v1", _EEVO_URL),
+        ("https://eu.eevo.io/api", _EU_EEVO_URL),
+    ),
+)
+def test_requests_go_to_v1_systemone_under_the_api_base(api_base: str, url: str) -> None:
+    assert EevoDecisionsConfig().get_complete_url(api_base=api_base, model="eevo-1") == url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", (True, False), ids=("asystemone", "systemone"))
+async def test_systemone_sends_eevo_the_request_unchanged_and_parses_its_answers(
+    use_async: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EEVO_API_KEY", "environment-key")
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+    kwargs: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": "eevo/eevo-1",
+            "state": {"ticket": _STATE, "photo": "photo_1"},
+            "questions": _QUESTIONS,
+            "assets": {"photo_1": _PHOTO_ASSET},
+        }
+    )
+
+    response: Final = await litellm.asystemone(**kwargs) if use_async else litellm.systemone(**kwargs)
+
+    request: Final = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer environment-key"
+    assert json.loads(request.content) == {
+        "model": "eevo-1",
+        "state": {"ticket": _STATE, "photo": "photo_1"},
+        "questions": _QUESTIONS,
+        "assets": {"photo_1": _PHOTO_ASSET},
+    }
+    assert isinstance(response, DecisionsResponse)
+    answers: Final = {name: answer.model_dump(mode="json") for name, answer in response.answers.items()}
+    assert answers == _RESPONSE["answers"]
+
+
+@pytest.mark.asyncio
+async def test_systemone_books_eevo_spend_from_input_tokens_at_the_mapped_price(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    response: Final = await litellm.asystemone(
+        model="eevo/eevo-1", state=_STATE, questions=_QUESTIONS, api_key="caller-key"
+    )
+
+    price: Final = litellm.model_cost["eevo/eevo-1"]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        412 * float(price["input_cost_per_token"]) + 0 * float(price["output_cost_per_token"])
+    )
+
+
+@pytest.mark.asyncio
+async def test_systemone_images_reach_eevo_as_assets_named_in_the_state(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state=_STATE,
+        questions=_QUESTIONS,
+        images=("data:image/png;base64,iVBO", {"content_type": "image/jpeg", "base64": "/9j/AA=="}),
+        api_key="caller-key",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    png, jpg = body["assets"]
+    assert body["assets"] == {
+        png: {"type": "image", "format": "png", "data_base64": "iVBO"},
+        jpg: {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
+    }
+    assert body["state"] == f"{_STATE}\n\n{png}\n\n{jpg}"
+    assert "images" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "named_state"),
+    (
+        ({"ticket": _STATE}, lambda name: {"ticket": _STATE, "images": name}),
+        ({"ticket": _STATE, "images": 2}, lambda name: {"ticket": _STATE, "images": 2, "images_1": name}),
+        ([_STATE], lambda name: [_STATE, name]),
+    ),
+)
+async def test_systemone_images_with_a_json_state_are_named_in_a_new_state_value(
+    state: object, named_state: Callable[[str], object], respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(json=dict(_RESPONSE))
+
+    await litellm.asystemone(
+        model="eevo/eevo-1",
+        state=state,
+        questions=_QUESTIONS,
+        images=("data:image/png;base64,iVBO",),
+        api_key="caller-key",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    (reference,) = body["assets"]
+    assert body["state"] == named_state(reference)
+    assert "images" not in body
+
+
+@pytest.mark.asyncio
+async def test_decisions_message_images_reach_eevo_as_assets_named_in_the_state(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_EEVO_URL).respond(
+        json={"answers": {"damaged": {"type": "noul", "noul": 0.91}}, "usage": {"input_tokens": 300}}
+    )
+
+    await litellm.adecisions(
+        model="eevo/eevo-1",
+        input=(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "The parcel arrived like this."},
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,/9j/AA=="},
+                ],
+            },
+        ),
+        questions=({"type": "predicate", "name": "damaged", "instructions": "The parcel is damaged."},),
+        api_key="caller-key",
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    (reference,) = body["assets"]
+    assert body["assets"][reference] == {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="}
+    assert body["state"] == f"The parcel arrived like this.\n\n{reference}"
+    assert "images" not in body
