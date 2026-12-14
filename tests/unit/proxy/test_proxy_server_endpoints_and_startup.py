@@ -14,18 +14,20 @@ import time
 import types
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, call, create_autospec, mock_open, patch
+from zoneinfo import ZoneInfo
 
 import fastapi.routing
 import httpx
 import pytest
 import redis
 import redis.asyncio
+import tzlocal
 import yaml
 from fakeredis import FakeRedis, FakeServer
 from fakeredis.aioredis import FakeConnection
@@ -42,6 +44,7 @@ from litellm._logging import turn_on_json, verbose_proxy_logger
 from litellm.caching.caching import RedisCache
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cluster_cache import RedisClusterCache
+from litellm.constants import MONTHLY_SPEND_REPORT_JOB_ID
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.litellm_core_utils.get_model_cost_map import (
     GetModelCostMap,
@@ -1053,6 +1056,73 @@ async def test_initialize_scheduled_jobs_loads_credentials_only_through_add_depl
     finally:
         scheduler.shutdown(wait=False)
 
+
+@contextlib.asynccontextmanager
+async def _proxy_scheduler_on_a_host_in(monkeypatch: pytest.MonkeyPatch, zone: str) -> AsyncIterator[object]:
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setenv("TZ", zone)
+    tzlocal.reload_localzone()
+    mock_proxy_logging = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_config", _mock_scheduled_proxy_config()),
+            patch("litellm.proxy.proxy_server.store_model_in_db", False),
+        ):
+            await ProxyStartupEvent.initialize_scheduled_background_jobs(
+                general_settings={},
+                prisma_client=MagicMock(),
+                proxy_budget_rescheduler_min_time=1,
+                proxy_budget_rescheduler_max_time=2,
+                proxy_batch_write_at=5,
+                proxy_logging_obj=mock_proxy_logging,
+            )
+        yield proxy_server_module.scheduler
+    finally:
+        proxy_server_module.scheduler.shutdown(wait=False)
+        monkeypatch.undo()
+        tzlocal.reload_localzone()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "just_before_the_change",
+    [
+        datetime(2026, 3, 29, 1, 59, 50, tzinfo=ZoneInfo("Europe/Paris")),
+        datetime(2026, 10, 25, 2, 59, 50, tzinfo=ZoneInfo("Europe/Paris")),
+    ],
+    ids=["spring_forward", "fall_back"],
+)
+async def test_background_jobs_on_a_dst_host_sleep_exactly_until_their_next_fire(
+    monkeypatch: pytest.MonkeyPatch, just_before_the_change: datetime
+) -> None:
+    async with _proxy_scheduler_on_a_host_in(monkeypatch, "Europe/Paris") as scheduler:
+        now = just_before_the_change.astimezone(scheduler.timezone)
+        next_fires = {job.id: job.trigger.get_next_fire_time(now, now) for job in scheduler.get_jobs()}
+
+    sleeps = {job_id: fire.astimezone(scheduler.timezone) - now for job_id, fire in next_fires.items() if fire}
+    real_waits = {
+        job_id: fire.astimezone(timezone.utc) - now.astimezone(timezone.utc)
+        for job_id, fire in next_fires.items()
+        if fire
+    }
+    assert sleeps
+    assert sleeps == real_waits
+
+
+@pytest.mark.asyncio
+async def test_monthly_spend_report_still_fires_at_host_midnight_on_the_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    host_zone = ZoneInfo("America/Los_Angeles")
+    async with _proxy_scheduler_on_a_host_in(monkeypatch, "America/Los_Angeles") as scheduler:
+        fire = scheduler.get_job(MONTHLY_SPEND_REPORT_JOB_ID).trigger.get_next_fire_time(
+            None, datetime(2026, 11, 20, tzinfo=host_zone)
+        )
+
+    local_fire = fire.astimezone(host_zone)
+    assert (local_fire.date(), local_fire.hour) == (date(2026, 12, 1), 0)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("proxy_batch_write_at", [10, 60])
