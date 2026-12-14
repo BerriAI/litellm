@@ -94,9 +94,11 @@ def test_bladecp_chat_completion_request():
     body: Final = json.loads(request.content)
     assert route.call_count == 1
     assert request.headers["authorization"] == "Bearer bladecp-test-key"
-    assert body["model"] == _UPSTREAM_MODEL
-    assert body["messages"] == [{"role": "user", "content": "Say hello"}]
-    assert body["max_completion_tokens"] == 64
+    assert body == {
+        "model": _UPSTREAM_MODEL,
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "max_completion_tokens": 64,
+    }
     assert response.choices[0].message.content == "Hello from BladeCP"
     assert response.choices[0].message.reasoning_content == "Say hi"
 
@@ -114,8 +116,11 @@ def test_bladecp_reasoning_effort_reaches_a_model_that_declares_levels():
         )
 
     body: Final = json.loads(route.calls.last.request.content)
-    assert body["model"] == model.removeprefix("bladecp/")
-    assert body["reasoning_effort"] == level
+    assert body == {
+        "model": model.removeprefix("bladecp/"),
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "reasoning_effort": level,
+    }
 
 
 @pytest.mark.asyncio
@@ -138,8 +143,11 @@ async def test_bladecp_thinking_is_dropped_for_a_model_that_takes_no_reasoning_e
 
     body: Final = json.loads(route.calls.last.request.content)
     assert route.call_count == 1
-    assert "reasoning_effort" not in body
-    assert "thinking" not in body
+    assert body == {
+        "model": model.removeprefix("bladecp/"),
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "max_tokens": 2048,
+    }
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
@@ -162,8 +170,7 @@ def test_bladecp_responses_request_is_bridged_to_chat_completions():
 
     body: Final = json.loads(route.calls.last.request.content)
     assert route.call_count == 1
-    assert body["model"] == _UPSTREAM_MODEL
-    assert body["messages"] == [{"role": "user", "content": "Say hello"}]
+    assert body == {"model": _UPSTREAM_MODEL, "messages": [{"role": "user", "content": "Say hello"}]}
     message_items: Final = [item for item in response.output if item.type == "message"]
     assert message_items[0].content[0].text == "Hello from BladeCP"
 
@@ -183,9 +190,11 @@ async def test_bladecp_anthropic_messages_request_is_bridged_to_chat_completions
 
     body: Final = json.loads(route.calls.last.request.content)
     assert route.call_count == 1
-    assert body["model"] == _UPSTREAM_MODEL
-    assert body["messages"] == [{"role": "user", "content": "Say hello"}]
-    assert body["max_tokens"] == 32
+    assert body == {
+        "model": _UPSTREAM_MODEL,
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "max_tokens": 32,
+    }
     assert any(block.get("text") == "Hello from BladeCP" for block in response["content"])
 
 
