@@ -5,7 +5,7 @@ use axum::http::{
     header::{CONTENT_ENCODING, CONTENT_TYPE, USER_AGENT},
     request::Parts,
 };
-use litellm_config::LiteLlmSettings;
+use litellm_config::{LiteLlmSettings, PassThroughEndpoint};
 use litellm_gateway_inference::{client_headers, messages::INCLUDE_COST_HEADER};
 
 use super::{Admit, Reason, Refused, config::messages_only};
@@ -13,6 +13,7 @@ use crate::callbacks::{
     prometheus,
     registration::{self, HostFact},
 };
+use crate::middleware::root_path;
 
 const MESSAGES: &str = "/v1/messages";
 const CALL_ID: &str = "x-litellm-call-id";
@@ -28,10 +29,38 @@ pub(crate) fn is_messages(request: &Parts) -> bool {
 }
 
 pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
-    if !is_messages(request) {
+    let path = request.uri.path();
+    // With `SERVER_ROOT_PATH=/v1`, both apps route `/v1/messages` as `/messages`.
+    let root_path_takes_off_v1 =
+        root_path::Settings::from_environment(&admit.environment).route(path) != path;
+    if !is_messages(request) || root_path_takes_off_v1 {
         return Some(Reason::new(Refused::Route, "unserved_route"));
     }
+    if admit
+        .config
+        .general_settings
+        .pass_through_endpoints
+        .iter()
+        .flatten()
+        .any(overlaps_messages)
+    {
+        return Some(Reason::new(
+            Refused::Settings,
+            "general_settings.pass_through_endpoints",
+        ));
+    }
     messages_only(&admit.config).map(|over| Reason::new(Refused::Settings, over))
+}
+
+/// Python also looks up auth by path alone, before dispatching by method or checking the target.
+fn overlaps_messages(endpoint: &PassThroughEndpoint) -> bool {
+    if endpoint.path.matches(MESSAGES) {
+        return true;
+    }
+    endpoint.include_subpath
+        && MESSAGES.match_indices('/').any(|(slash, _)| {
+            endpoint.path.matches(&MESSAGES[..slash]) || endpoint.path.matches(&MESSAGES[..=slash])
+        })
 }
 
 /// With `use_x_forwarded_for` off, the client's address is the one Python's server resolved, which

@@ -134,6 +134,17 @@ impl Held {
         statements.execute(self.postgres.pool()).await.unwrap();
     }
 
+    pub async fn recorded_spend(&self) -> Vec<f64> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture query over the migrated database"
+        )]
+        sqlx::query_scalar(r#"SELECT spend FROM "LiteLLM_SpendLogs""#)
+            .fetch_all(self.postgres.pool())
+            .await
+            .unwrap()
+    }
+
     /// Every `LiteLLM_UserTable` row, each as an object of its columns.
     pub async fn users(&self) -> Vec<Value> {
         #[expect(
