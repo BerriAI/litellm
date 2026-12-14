@@ -1,5 +1,33 @@
 [
   {
+    "provider": "OMNIROUTER",
+    "provider_display_name": "OmniRouter",
+    "litellm_provider": "omnirouter",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://omnirouter.omniailabg.com/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "omnirouter/deepseek-v4-pro"
+  },
+  {
     "provider": "AIAND",
     "provider_display_name": "ai&",
     "litellm_provider": "aiand",

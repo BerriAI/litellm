@@ -1,4 +1,124 @@
 {
+    "omnirouter/deepseek-v4-flash": {
+        "cache_read_input_token_cost": 8.94761e-09,
+        "input_cost_per_token": 2.6842835e-07,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 8.0528506e-07,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
+    "omnirouter/deepseek-v4-pro": {
+        "cache_read_input_token_cost": 2.684284e-08,
+        "input_cost_per_token": 8.0528506e-07,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 2.41585517e-06,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
+    "omnirouter/deepseek-v4.1-flash": {
+        "cache_read_input_token_cost": 3.2808e-10,
+        "input_cost_per_token": 1.6403955e-07,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 6.5615819e-07,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
+    "omnirouter/doubao-seed-2-1-pro-260628": {
+        "cache_read_input_token_cost": 1.7895223e-07,
+        "input_cost_per_token": 8.9476117e-07,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 4.47380587e-06,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
+    "omnirouter/gemini-4-hydrogen": {
+        "cache_read_input_token_cost": 8.142327e-08,
+        "input_cost_per_token": 1.62846534e-06,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 8.14232668e-06,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
+    "omnirouter/glm-5.3": {
+        "cache_read_input_token_cost": 1.9386492e-07,
+        "input_cost_per_token": 7.7545968e-07,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 2.71410889e-06,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
+    "omnirouter/glm-5.3-flash": {
+        "cache_read_input_token_cost": 2.2294e-10,
+        "input_cost_per_token": 7.754597e-08,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 2.7141089e-07,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
+    "omnirouter/gpt-6.2-astra": {
+        "cache_read_input_token_cost": 4.3425742e-07,
+        "input_cost_per_token": 8.68514846e-06,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 4.342574228e-05,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
+    "omnirouter/gpt-6.2-sol": {
+        "cache_read_input_token_cost": 1.0856436e-07,
+        "input_cost_per_token": 2.17128711e-06,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 1.085643557e-05,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
+    "omnirouter/kimi-k3": {
+        "cache_read_input_token_cost": 2.3860298e-07,
+        "input_cost_per_token": 2.3860298e-06,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 1.193014898e-05,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
+    "omnirouter/kimi-k3.1-pro": {
+        "cache_read_input_token_cost": 1.5509194e-07,
+        "input_cost_per_token": 1.55091937e-06,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 8.1125013e-06,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
+    "omnirouter/qwen4-max": {
+        "cache_read_input_token_cost": 5.2194e-10,
+        "input_cost_per_token": 1.04388804e-06,
+        "litellm_provider": "omnirouter",
+        "max_output_tokens": 32000,
+        "mode": "chat",
+        "output_cost_per_token": 3.13166411e-06,
+        "source": "https://omnirouter.omniailabg.com/api/developer/catalog",
+        "supports_function_calling": true
+    },
     "azure/gpt-realtime-2.1-2026-07-07": {
         "cache_creation_input_audio_token_cost": 4e-07,
         "cache_read_input_audio_token_cost": 4e-07,
