@@ -177,10 +177,4 @@ def _runtimes(client: _AgentCore, cursor: str | None) -> object:
 
 def read_page(source: Source, cursor: str | None) -> Page:
     reader: Final = {"vertex_ai": _vertex, "azure_foundry": _foundry, "aws_agentcore": _agentcore}[source.provider]
-    try:
-        return parse(source, cursor, reader(source, cursor))
-    except (OSError, ValueError):
-        raise
-    except Exception:
-        pass
-    raise OSError("provider unavailable")
+    return parse(source, cursor, reader(source, cursor))
