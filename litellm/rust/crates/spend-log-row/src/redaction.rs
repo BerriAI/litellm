@@ -748,6 +748,7 @@ mod tests {
         );
     }
 
+    // Expected value is perform_redaction(model_call_details=body, result=None) on CPython
     #[test]
     fn guardrail_prompt_text_and_images_are_redacted() {
         let body = parsed(
