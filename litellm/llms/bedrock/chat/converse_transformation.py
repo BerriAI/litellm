@@ -2218,14 +2218,19 @@ class AmazonConverseConfig(BaseConfig):
             return None
         note: Final = ChatCompletionTextObject(type="text", text=f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n")
         last_sent: Final = max(
-            (index for index, block in enumerate(text_blocks) if block["text"].strip()), default=len(text_blocks) - 1
+            (index for index, block in enumerate(text_blocks) if self._has_text_to_send(block)),
+            default=None,
         )
-        body: Final = [
-            note,
-            *text_blocks[:last_sent],
-            {**text_blocks[last_sent], "text": f"{text_blocks[last_sent]['text']}\n\n"},
-            *text_blocks[last_sent + 1 :],
-        ]
+        body: Final = (
+            [note, *text_blocks]
+            if last_sent is None
+            else [
+                note,
+                *text_blocks[:last_sent],
+                {**text_blocks[last_sent], "text": f"{text_blocks[last_sent]['text']}\n\n"},
+                *text_blocks[last_sent + 1 :],
+            ]
+        )
         return ChatCompletionUserMessage(
             role="user",
             content=cast(  # cast-ok: the Bedrock user-turn path reads guarded_text parts, which OpenAI content lacks
@@ -2239,6 +2244,14 @@ class AmazonConverseConfig(BaseConfig):
         return self._system_role_message_as_user(
             cast(ChatCompletionSystemMessage, message)  # cast-ok: the role is checked on the line above
         )
+
+    @staticmethod
+    def _has_text_to_send(block: Mapping[str, object]) -> bool:
+        match block:
+            case {"text": str() as text}:
+                return bool(text.strip())
+            case _:
+                return False
 
     def _converted_text_blocks(
         self, message: ChatCompletionSystemMessage
