@@ -215,9 +215,11 @@ class Inventory(Store):
             with self._claim_transaction(claim) as (conn, state):
                 if not state:
                     return False
-                retry = provider_retry
-                if retry_seconds is not None and retry is None:
-                    retry = self._local_deadline(conn, retry_seconds)
+                retry: Final = (
+                    self._local_deadline(conn, retry_seconds)
+                    if retry_seconds is not None and provider_retry is None
+                    else provider_retry
+                )
                 if retry is None or claim.failures >= 4:
                     self._finish(conn, claim, error, state["pages"], retry if retry_seconds else None)
                 else:
