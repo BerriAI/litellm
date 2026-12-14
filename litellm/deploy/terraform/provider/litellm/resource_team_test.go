@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -175,7 +176,7 @@ func TestTeamBudgetLimitsLifecycle(t *testing.T) {
 		if got := captured["budget_limits"]; !reflect.DeepEqual(got, want) {
 			t.Fatalf("update budget_limits = %#v, want %#v", got, want)
 		}
-		refresh(d, raw, want)
+		refresh(next, raw, want)
 	}
 
 	d := newTeamResourceData(t, config(configured...))
@@ -192,7 +193,9 @@ func TestTeamBudgetLimitsLifecycle(t *testing.T) {
 
 	changed := []interface{}{map[string]interface{}{"budget_duration": "1d", "max_budget": 10.0}, second}
 	update(drifted, config(changed...), changed)
-	update(drifted, config(), []interface{}{})
+	clearedConfig := config()
+	clearedConfig["clear_fields"] = []interface{}{"budget_limits"}
+	update(drifted, clearedConfig, []interface{}{})
 }
 
 func TestTeamCreateSendsConfiguredTeamID(t *testing.T) {
@@ -327,8 +330,9 @@ func TestTeamUpdateClearsRemovedTagsAndSoftBudget(t *testing.T) {
 	priorData.SetId("team-1")
 	prior := priorData.State()
 	config := terraform.NewResourceConfigRaw(map[string]interface{}{
-		"team_alias": "insights",
-		"metadata":   map[string]interface{}{"department": "eng"},
+		"team_alias":   "insights",
+		"metadata":     map[string]interface{}{"department": "eng"},
+		"clear_fields": []interface{}{"soft_budget"},
 	})
 	diff, err := res.Diff(context.Background(), prior, config, nil)
 	if err != nil {
@@ -492,7 +496,10 @@ func TestTeamUpdateClearsRemovedPerModelLimits(t *testing.T) {
 	})
 	priorData.SetId("team-1")
 	prior := priorData.State()
-	config := terraform.NewResourceConfigRaw(map[string]interface{}{"team_alias": "eng"})
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias":   "eng",
+		"clear_fields": []interface{}{"model_rpm_limit", "model_tpm_limit"},
+	})
 	diff, err := res.Diff(context.Background(), prior, config, nil)
 	if err != nil {
 		t.Fatalf("diff failed: %v", err)
@@ -662,7 +669,10 @@ func TestTeamUpdateClearsRemovedTeamMemberModelMaxBudget(t *testing.T) {
 	})
 	priorData.SetId("team-1")
 	prior := priorData.State()
-	config := terraform.NewResourceConfigRaw(map[string]interface{}{"team_alias": "eng"})
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias":   "eng",
+		"clear_fields": []interface{}{"team_member_model_max_budget"},
+	})
 	diff, err := res.Diff(context.Background(), prior, config, nil)
 	if err != nil {
 		t.Fatalf("diff failed: %v", err)
@@ -1052,5 +1062,375 @@ func TestTeamLoggingCallbackConflictsWithLegacyMetadata(t *testing.T) {
 	})
 	if _, err := ResourceLiteLLMTeam().Diff(context.Background(), nil, config, nil); err == nil {
 		t.Error("plan accepted both logging_callback and metadata.logging")
+	}
+}
+
+func teamRawConfigWithNulls(res *schema.Resource, overrides map[string]cty.Value) cty.Value {
+	attrTypes := res.CoreConfigSchema().ImpliedType().AttributeTypes()
+	vals := make(map[string]cty.Value, len(attrTypes))
+	for name, ty := range attrTypes {
+		if v, ok := overrides[name]; ok {
+			vals[name] = v
+		} else {
+			vals[name] = cty.NullVal(ty)
+		}
+	}
+	return cty.ObjectVal(vals)
+}
+
+func TestTeamCreateAndUpdateSendsExplicitZeroLimits(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng",
+			"tpm_limit": 0,
+			"rpm_limit": 0,
+			"max_budget": 0,
+			"soft_budget": 0,
+			"team_member_budget": 0,
+			"team_member_rpm_limit": 0,
+			"team_member_tpm_limit": 0
+		}
+	}`)
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	client := NewClient(srv.URL, "test-key", true)
+	zeroRaw := map[string]interface{}{
+		"team_id":               "team-1",
+		"team_alias":            "eng",
+		"tpm_limit":             0,
+		"rpm_limit":             0,
+		"max_budget":            0.0,
+		"soft_budget":           0.0,
+		"team_member_budget":    0.0,
+		"team_member_rpm_limit": 0,
+		"team_member_tpm_limit": 0,
+	}
+	zeroCty := teamRawConfigWithNulls(res, map[string]cty.Value{
+		"team_id":               cty.StringVal("team-1"),
+		"team_alias":            cty.StringVal("eng"),
+		"tpm_limit":             cty.NumberIntVal(0),
+		"rpm_limit":             cty.NumberIntVal(0),
+		"max_budget":            cty.NumberFloatVal(0),
+		"soft_budget":           cty.NumberFloatVal(0),
+		"team_member_budget":    cty.NumberFloatVal(0),
+		"team_member_rpm_limit": cty.NumberIntVal(0),
+		"team_member_tpm_limit": cty.NumberIntVal(0),
+	})
+
+	diff, err := res.Diff(context.Background(), nil, terraform.NewResourceConfigRaw(zeroRaw), client)
+	if err != nil {
+		t.Fatalf("create diff failed: %v", err)
+	}
+	diff.RawConfig = zeroCty
+	if _, diags := res.Apply(context.Background(), nil, diff, client); diags.HasError() {
+		t.Fatalf("create apply failed: %v", diags)
+	}
+	for _, field := range []string{
+		"tpm_limit", "rpm_limit", "max_budget", "soft_budget",
+		"team_member_budget", "team_member_rpm_limit", "team_member_tpm_limit",
+	} {
+		got, ok := captured[field]
+		if !ok || got != float64(0) {
+			t.Errorf("create payload %s = %v (present=%v), want 0", field, got, ok)
+		}
+	}
+
+	captured = nil
+	priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"team_id":               "team-1",
+		"team_alias":            "eng",
+		"tpm_limit":             1000,
+		"rpm_limit":             10,
+		"max_budget":            50.0,
+		"soft_budget":           25.0,
+		"team_member_budget":    5.0,
+		"team_member_rpm_limit": 10,
+		"team_member_tpm_limit": 200,
+	})
+	priorData.SetId("team-1")
+	updateDiff, err := res.Diff(context.Background(), priorData.State(), terraform.NewResourceConfigRaw(zeroRaw), client)
+	if err != nil {
+		t.Fatalf("update diff failed: %v", err)
+	}
+	updateDiff.RawConfig = zeroCty
+	if _, diags := res.Apply(context.Background(), priorData.State(), updateDiff, client); diags.HasError() {
+		t.Fatalf("update apply failed: %v", diags)
+	}
+	for _, field := range []string{
+		"tpm_limit", "rpm_limit", "max_budget", "soft_budget",
+		"team_member_budget", "team_member_rpm_limit", "team_member_tpm_limit",
+	} {
+		got, ok := captured[field]
+		if !ok || got != float64(0) {
+			t.Errorf("update payload %s = %v (present=%v), want 0", field, got, ok)
+		}
+	}
+}
+
+func TestTeamUpdateClearsLimitsViaClearFields(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng",
+			"tpm_limit": null,
+			"rpm_limit": null,
+			"max_budget": null,
+			"soft_budget": null,
+			"budget_duration": null,
+			"budget_limits": [],
+			"models": [],
+			"team_member_budget": null,
+			"team_member_budget_duration": null,
+			"team_member_rpm_limit": null,
+			"team_member_tpm_limit": null,
+			"team_member_key_duration": "",
+			"model_rpm_limit": {},
+			"model_tpm_limit": {}
+		}
+	}`)
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	client := NewClient(srv.URL, "test-key", true)
+	priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"team_id":                      "team-1",
+		"team_alias":                   "eng",
+		"tpm_limit":                    1000,
+		"rpm_limit":                    10,
+		"max_budget":                   50.0,
+		"soft_budget":                  25.0,
+		"budget_duration":              "30d",
+		"budget_limits":                []interface{}{map[string]interface{}{"budget_duration": "1d", "max_budget": 10.0}},
+		"models":                       []interface{}{"gpt-4o-mini"},
+		"team_member_budget":           5.0,
+		"team_member_budget_duration":  "7d",
+		"team_member_rpm_limit":        10,
+		"team_member_tpm_limit":        200,
+		"team_member_key_duration":     "14d",
+		"team_member_model_max_budget": `{"gpt-4o-mini": {"budget_limit": 5, "time_period": "1d"}}`,
+		"model_rpm_limit":              map[string]interface{}{"gpt-4o-mini": 10},
+		"model_tpm_limit":              map[string]interface{}{"gpt-4o-mini": 500},
+	})
+	priorData.SetId("team-1")
+
+	allClearable := make([]interface{}, len(teamClearableFieldOrder))
+	allClearableCty := make([]cty.Value, len(teamClearableFieldOrder))
+	for i, f := range teamClearableFieldOrder {
+		allClearable[i] = f
+		allClearableCty[i] = cty.StringVal(f)
+	}
+	clearCfg := map[string]interface{}{
+		"team_id":      "team-1",
+		"team_alias":   "eng",
+		"clear_fields": allClearable,
+	}
+	diff, err := res.Diff(context.Background(), priorData.State(), terraform.NewResourceConfigRaw(clearCfg), client)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	diff.RawConfig = teamRawConfigWithNulls(res, map[string]cty.Value{
+		"team_id":      cty.StringVal("team-1"),
+		"team_alias":   cty.StringVal("eng"),
+		"clear_fields": cty.SetVal(allClearableCty),
+	})
+	nextState, diags := res.Apply(context.Background(), priorData.State(), diff, client)
+	if diags.HasError() {
+		t.Fatalf("apply failed: %v", diags)
+	}
+
+	for _, field := range []string{
+		"tpm_limit", "rpm_limit", "max_budget", "soft_budget", "budget_duration",
+		"team_member_budget", "team_member_budget_duration", "team_member_rpm_limit", "team_member_tpm_limit",
+	} {
+		got, ok := captured[field]
+		if !ok || got != nil {
+			t.Errorf("payload %s = %v (present=%v), want explicit null", field, got, ok)
+		}
+	}
+	for _, field := range []string{"budget_limits", "models"} {
+		got, ok := captured[field]
+		if !ok || !reflect.DeepEqual(got, []interface{}{}) {
+			t.Errorf("payload %s = %v (present=%v), want []", field, got, ok)
+		}
+	}
+	for _, field := range []string{"model_rpm_limit", "model_tpm_limit", "team_member_model_max_budget"} {
+		got, ok := captured[field]
+		if !ok || !reflect.DeepEqual(got, map[string]interface{}{}) {
+			t.Errorf("payload %s = %v (present=%v), want {}", field, got, ok)
+		}
+	}
+	if got, ok := captured["team_member_key_duration"]; !ok || got != "" {
+		t.Errorf("payload team_member_key_duration = %v (present=%v), want empty string", got, ok)
+	}
+
+	followUp, err := res.Diff(context.Background(), nextState, terraform.NewResourceConfigRaw(clearCfg), client)
+	if err != nil {
+		t.Fatalf("follow-up diff failed: %v", err)
+	}
+	if followUp != nil && !followUp.Empty() {
+		t.Fatalf("expected empty plan after clear, got %v", followUp)
+	}
+}
+
+func TestTeamOmittedLimitsPreserveUIManagedValuesWithNoDiff(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng-v2",
+			"tpm_limit": 1000,
+			"rpm_limit": 10,
+			"max_budget": 50.0,
+			"soft_budget": 25.0,
+			"budget_duration": "30d",
+			"models": ["gpt-4o-mini"],
+			"model_rpm_limit": {"gpt-4o-mini": 10}
+		}
+	}`)
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	client := NewClient(srv.URL, "test-key", true)
+	priorData := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"team_id":    "team-1",
+		"team_alias": "eng",
+	})
+	priorData.SetId("team-1")
+	if err := resourceLiteLLMTeamRead(priorData, client); err != nil {
+		t.Fatalf("refresh read failed: %v", err)
+	}
+	priorData.Set("team_alias", "eng")
+
+	unchangedDiff, err := res.Diff(context.Background(), priorData.State(), terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_id":    "team-1",
+		"team_alias": "eng",
+	}), client)
+	if err != nil {
+		t.Fatalf("unchanged diff failed: %v", err)
+	}
+	if unchangedDiff != nil && !unchangedDiff.Empty() {
+		t.Fatalf("expected no diff when UI-managed limits are omitted, got %v", unchangedDiff)
+	}
+
+	aliasUpdateCfg := map[string]interface{}{
+		"team_id":    "team-1",
+		"team_alias": "eng-v2",
+	}
+	updateDiff, err := res.Diff(context.Background(), priorData.State(), terraform.NewResourceConfigRaw(aliasUpdateCfg), client)
+	if err != nil {
+		t.Fatalf("alias update diff failed: %v", err)
+	}
+	updateDiff.RawConfig = teamRawConfigWithNulls(res, map[string]cty.Value{
+		"team_id":    cty.StringVal("team-1"),
+		"team_alias": cty.StringVal("eng-v2"),
+	})
+	if _, diags := res.Apply(context.Background(), priorData.State(), updateDiff, client); diags.HasError() {
+		t.Fatalf("alias update apply failed: %v", diags)
+	}
+	for _, field := range []string{
+		"tpm_limit", "rpm_limit", "max_budget", "soft_budget", "budget_duration", "models", "model_rpm_limit",
+	} {
+		if _, present := captured[field]; present {
+			t.Errorf("omitted field %s should not be sent in /team/update payload, got %v", field, captured[field])
+		}
+	}
+}
+
+func TestTeamClearFieldsRejectsUnknownField(t *testing.T) {
+	res := ResourceLiteLLMTeam()
+	diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias":   "eng",
+		"clear_fields": []interface{}{"not_a_real_field"},
+	}))
+	if !diags.HasError() {
+		t.Error("expected validation error for unknown clear_fields entry")
+	}
+}
+
+func TestTeamReadClearsNullLimitsFromState(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{
+		"team_id": "team-1",
+		"team_info": {
+			"team_id": "team-1",
+			"team_alias": "eng",
+			"tpm_limit": null,
+			"rpm_limit": null,
+			"max_budget": null,
+			"budget_duration": null,
+			"models": null,
+			"team_member_budget": null,
+			"team_member_budget_duration": null,
+			"team_member_rpm_limit": null,
+			"team_member_tpm_limit": null,
+			"team_member_key_duration": null,
+			"model_rpm_limit": null,
+			"model_tpm_limit": null
+		}
+	}`)
+	defer srv.Close()
+
+	d := newTeamResourceData(t, map[string]interface{}{
+		"team_alias":                  "eng",
+		"tpm_limit":                   1000,
+		"rpm_limit":                   10,
+		"max_budget":                  50.0,
+		"budget_duration":             "30d",
+		"models":                      []interface{}{"gpt-4o-mini"},
+		"team_member_budget":          5.0,
+		"team_member_budget_duration": "7d",
+		"team_member_rpm_limit":       10,
+		"team_member_tpm_limit":       200,
+		"team_member_key_duration":    "14d",
+		"model_rpm_limit":             map[string]interface{}{"gpt-4o-mini": 10},
+		"model_tpm_limit":             map[string]interface{}{"gpt-4o-mini": 500},
+	})
+	d.SetId("team-1")
+
+	if err := resourceLiteLLMTeamRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if got := d.Get("tpm_limit").(int); got != 0 {
+		t.Errorf("tpm_limit = %d, want 0", got)
+	}
+	if got := d.Get("rpm_limit").(int); got != 0 {
+		t.Errorf("rpm_limit = %d, want 0", got)
+	}
+	if got := d.Get("max_budget").(float64); got != 0 {
+		t.Errorf("max_budget = %v, want 0", got)
+	}
+	if got := d.Get("budget_duration").(string); got != "" {
+		t.Errorf("budget_duration = %q, want empty", got)
+	}
+	if got := d.Get("models").([]interface{}); len(got) != 0 {
+		t.Errorf("models = %v, want empty", got)
+	}
+	if got := d.Get("team_member_budget").(float64); got != 0 {
+		t.Errorf("team_member_budget = %v, want 0", got)
+	}
+	if got := d.Get("team_member_budget_duration").(string); got != "" {
+		t.Errorf("team_member_budget_duration = %q, want empty", got)
+	}
+	if got := d.Get("team_member_rpm_limit").(int); got != 0 {
+		t.Errorf("team_member_rpm_limit = %d, want 0", got)
+	}
+	if got := d.Get("team_member_tpm_limit").(int); got != 0 {
+		t.Errorf("team_member_tpm_limit = %d, want 0", got)
+	}
+	if got := d.Get("team_member_key_duration").(string); got != "" {
+		t.Errorf("team_member_key_duration = %q, want empty", got)
+	}
+	if got := d.Get("model_rpm_limit").(map[string]interface{}); len(got) != 0 {
+		t.Errorf("model_rpm_limit = %v, want empty", got)
+	}
+	if got := d.Get("model_tpm_limit").(map[string]interface{}); len(got) != 0 {
+		t.Errorf("model_tpm_limit = %v, want empty", got)
 	}
 }
