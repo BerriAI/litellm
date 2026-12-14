@@ -101,9 +101,11 @@ class LiteLLMHttpClientSSO(SSOBase):
         unavailable: Final = SSOLoginError(401, "Could not obtain the Microsoft SSO client assertion")
         try:
             assertion: Final = (await asyncio.to_thread(self.assertion_provider)).strip()
-        except Exception:  # noqa: BLE001  # provider errors may include credential details
+        except Exception as exc:  # noqa: BLE001  # provider errors may include credential details
+            verbose_proxy_logger.error("Microsoft SSO client assertion provider failed: raised %s", type(exc).__name__)
             raise unavailable from None
         if not assertion:
+            verbose_proxy_logger.error("Microsoft SSO client assertion provider failed: returned an empty assertion")
             raise unavailable
         return assertion
 

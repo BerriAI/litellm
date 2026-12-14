@@ -9886,6 +9886,45 @@ async def test_rejected_microsoft_client_assertion_logs_entra_error_codes_withou
     assert "workload.jwt" not in caplog.text
 
 
+def _assertion_provider_that_leaks_a_secret() -> str:
+    raise PermissionError("IMDS answered with fake-secret-workload.jwt")
+
+
+@pytest.mark.parametrize(
+    ("assertion_provider", "logged_reason"),
+    [
+        (_assertion_provider_that_leaks_a_secret, "raised PermissionError"),
+        (lambda: " \n", "returned an empty assertion"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_unavailable_microsoft_client_assertion_logs_why_without_the_provider_error(
+    assertion_provider: Callable[[], str],
+    logged_reason: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.proxy.auth.microsoft_sso_credentials import MicrosoftSSOCredential
+
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    caplog.set_level(logging.DEBUG)
+    provider: Final = CustomMicrosoftSSO.with_credential(
+        client_id="sso-app",
+        tenant="tenant",
+        redirect_uri="https://proxy.example.com/sso/callback",
+        credential=MicrosoftSSOCredential(assertion_provider=assertion_provider),
+    )
+
+    with pytest.raises(SSOLoginError) as unavailable:
+        await provider.process_login("abc", _generic_sso_callback_request())
+
+    assert unavailable.value.status_code == 401
+    assert unavailable.value.detail == "Could not obtain the Microsoft SSO client assertion"
+    errors: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    assert errors == [f"Microsoft SSO client assertion provider failed: {logged_reason}"]
+    assert "fake-secret" not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_non_json_userinfo_falls_back_to_id_token_claims():
     """A userinfo endpoint answering with a non-JSON body (ADFS 401, Content-Length 0)
