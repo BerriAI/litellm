@@ -36,6 +36,11 @@ pub enum Unpriced {
     /// cannot price the call
     #[strum(serialize = "advisor")]
     Advisor,
+    /// A server-side fallback chain, whose attempts Anthropic bills each at the rates of the model that ran it
+    /// (<https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback#how-refusals-are-billed>), so one
+    /// row cannot price the call
+    #[strum(serialize = "fallbacks")]
+    FallbackChain,
 }
 
 impl Unpriced {
@@ -43,6 +48,7 @@ impl Unpriced {
     pub fn requested_by(self, request: &Map<String, Value>) -> bool {
         match self {
             Self::Advisor => offers_tool(request, "advisor_"),
+            Self::FallbackChain => request.contains_key("fallbacks"),
         }
     }
 }
@@ -78,12 +84,17 @@ pub(crate) fn meter_usage(
     context: UsageContext,
 ) -> Result<Metered, Unpriced> {
     let iterations = usage.iterations.as_deref().filter(|its| !its.is_empty());
-    if iterations
-        .into_iter()
-        .flatten()
-        .any(|it| it.iteration_type == Recognized::Known(UsageIterationType::AdvisorMessage))
-    {
+    let has = |kind: UsageIterationType| {
+        iterations
+            .into_iter()
+            .flatten()
+            .any(|it| it.iteration_type == Recognized::Known(kind.clone()))
+    };
+    if has(UsageIterationType::AdvisorMessage) {
         return Err(Unpriced::Advisor);
+    }
+    if has(UsageIterationType::FallbackMessage) {
+        return Err(Unpriced::FallbackChain);
     }
     let counts = match iterations {
         Some(iterations) => Counts::from_iterations(iterations),
@@ -283,6 +294,26 @@ mod tests {
                 detect_unpriced(&Map::new()),
             ),
             (Err(Unpriced::Advisor), Some(Unpriced::Advisor), None)
+        );
+    }
+
+    #[rstest]
+    fn a_fallback_chain_is_left_to_the_host_and_named_by_the_request_that_asks_for_one() {
+        let read = usage(json!({
+            "input_tokens": 412,
+            "output_tokens": 264,
+            "iterations": [
+                {"type": "message", "model": "claude-fable-5", "input_tokens": 535, "output_tokens": 0},
+                {"type": "fallback_message", "model": "claude-opus-4-8", "input_tokens": 412, "output_tokens": 264},
+            ],
+        }));
+        let request = json!({"fallbacks": [{"model": "claude-opus-4-8"}]});
+        assert_eq!(
+            (
+                meter_usage(&read, UsageContext::default()),
+                detect_unpriced(request.as_object().unwrap()),
+            ),
+            (Err(Unpriced::FallbackChain), Some(Unpriced::FallbackChain))
         );
     }
 
