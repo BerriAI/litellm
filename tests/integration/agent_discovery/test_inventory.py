@@ -764,3 +764,34 @@ def test_local_failure_does_not_block_an_alias(store):
     assert store.claim() is None
     with store.connection() as conn:
         assert not conn.execute("SELECT * FROM discovery.cooldown").fetchall()
+
+
+@pytest.mark.parametrize("peer_delay", [1200, 7200])
+def test_terminal_retry_does_not_add_the_interval_to_a_peers_deadline(store, monkeypatch, peer_delay):
+    store.put("blue", SOURCE.model_copy(update={"interval_seconds": 3600}))
+    for _ in range(4):
+        assert store.fail(store.claim(), "throttled", 100)
+        expire(store)
+    primary = store.claim()
+    assert primary.failures == 4
+    monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
+    other = Inventory.from_env()
+    try:
+        other.put("alias", SOURCE)
+        peer = other.claim()
+        assert other.fail(peer, "throttled", peer_delay)
+        with store.connection() as conn:
+            before = conn.execute("SELECT clock_timestamp() AS start").fetchone()["start"]
+        assert store.fail(primary, "throttled", 100)
+        with store.connection() as conn:
+            row = conn.execute("""
+                SELECT due, retry_until, deadline, clock_timestamp() AS finish FROM discovery.source
+                JOIN discovery.cooldown ON scope = discovery.scope_key(definition) WHERE name = 'blue'
+            """).fetchone()
+        from datetime import timedelta
+
+        interval = timedelta(seconds=3600)
+        assert row["retry_until"] == row["deadline"]
+        assert max(row["deadline"], before + interval) <= row["due"] <= max(row["deadline"], row["finish"] + interval)
+    finally:
+        other.close()

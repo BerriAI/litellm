@@ -26,6 +26,18 @@ class Claim:
     failures: int
 
 
+@dataclass(frozen=True)
+class _Retry:
+    observed: datetime
+    deadline: datetime
+
+    @classmethod
+    def from_row(cls, row: DictRow) -> "_Retry":
+        if not isinstance(row["observed"], datetime) or not isinstance(row["deadline"], datetime):
+            raise TypeError("unexpected database timestamp")
+        return cls(row["observed"], row["deadline"])
+
+
 class _ClaimExpired(Exception):
     """Abort the entire transaction, including staged rows and the generation pointer."""
 
@@ -114,10 +126,9 @@ class Inventory(Store):
         claim: Claim,
         error: str | None,
         pages: int,
-        retry_at: datetime | None = None,
-        retry_seconds: int = 0,
+        retry: _Retry | None = None,
     ) -> None:
-        # Both deadlines start at the provider failure, even when saving it takes time.
+        # A peer may extend the deadline. The polling interval still starts at this failure.
         conn.execute(
             """UPDATE discovery.run SET status = %s, error = %s, finished_at = now(), pages = %s WHERE id = %s""",
             ("failed" if error else "complete", error, pages, claim.scan),
@@ -127,16 +138,18 @@ class Inventory(Store):
                published_at = CASE WHEN %s THEN published_at ELSE now() END, needs_refresh = %s,
                pages = 0, continuation = NULL, seen = '{}', failures = %s, last_error = %s,
                lease_until = NULL, scan = NULL, retry_until = COALESCE(%s, now()),
-               due = COALESCE(%s::timestamptz, now()) + make_interval(secs => %s) WHERE name = %s""",
+               due = greatest(%s, COALESCE(%s::timestamptz, now()) + make_interval(secs => %s))
+               WHERE name = %s""",
             (
                 None if error else claim.scan,
                 bool(error),
                 bool(error),
-                5 if retry_at else 0,
+                5 if retry else 0,
                 error,
-                retry_at,
-                retry_at,
-                max(0, claim.source.interval_seconds - retry_seconds),
+                retry.deadline if retry else None,
+                retry.deadline if retry else None,
+                retry.observed if retry else None,
+                claim.source.interval_seconds,
                 claim.name,
             ),
         )
@@ -158,7 +171,7 @@ class Inventory(Store):
         except _ClaimExpired:
             return
 
-    def _record_cooldown(self, claim: Claim, seconds: int) -> datetime | None:
+    def _record_cooldown(self, claim: Claim, seconds: int) -> _Retry | None:
         # A provider deadline belongs to the cloud scope. It must survive a late scan rollback.
         with self.connection() as conn:
             source: Final = conn.execute(
@@ -170,42 +183,43 @@ class Inventory(Store):
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (source["scope"],))
             saved: Final = conn.execute(
                 """INSERT INTO discovery.cooldown AS c (scope, deadline)
-                   SELECT discovery.scope_key(definition), clock_timestamp() + make_interval(secs => %s)
+                   SELECT discovery.scope_key(definition), statement_timestamp() + make_interval(secs => %s)
                    FROM discovery.source WHERE name = %s AND scan = %s AND epoch = %s
                      AND installation IS NOT DISTINCT FROM %s AND lease_until > clock_timestamp()
                    ON CONFLICT (scope) DO UPDATE SET deadline = greatest(c.deadline, excluded.deadline)
-                   RETURNING deadline""",
+                   RETURNING statement_timestamp() AS observed, deadline""",
                 (seconds, claim.name, claim.scan, claim.epoch, self._installation),
             ).fetchone()
-            return saved["deadline"] if saved else None
+            return _Retry.from_row(saved) if saved else None
 
     @staticmethod
-    def _local_deadline(conn: Connection, seconds: int) -> datetime:
+    def _local_deadline(conn: Connection, seconds: int) -> _Retry:
         row: Final = conn.execute(
-            "SELECT clock_timestamp() + make_interval(secs => %s) AS deadline", (seconds,)
+            "SELECT statement_timestamp() AS observed, statement_timestamp() + make_interval(secs => %s) AS deadline",
+            (seconds,),
         ).fetchone()
-        if not row or not isinstance(row["deadline"], datetime):
+        if not row:
             raise RuntimeError("missing database clock")
-        return row["deadline"]
+        return _Retry.from_row(row)
 
     def fail(self, claim: Claim, error: str, retry_seconds: int | None = None, *, shared: bool = True) -> bool:
-        deadline: Final = self._record_cooldown(claim, retry_seconds) if retry_seconds and shared else None
-        if retry_seconds and shared and deadline is None:
+        provider_retry: Final = self._record_cooldown(claim, retry_seconds) if retry_seconds and shared else None
+        if retry_seconds and shared and provider_retry is None:
             return False
         try:
             with self._claim_transaction(claim) as (conn, state):
                 if not state:
                     return False
-                retry_at: Final = (
-                    self._local_deadline(conn, retry_seconds) if retry_seconds and not shared else deadline
+                retry: Final = (
+                    self._local_deadline(conn, retry_seconds) if retry_seconds and not shared else provider_retry
                 )
-                if retry_at is None or claim.failures >= 4:
-                    self._finish(conn, claim, error, state["pages"], retry_at, retry_seconds or 0)
+                if retry is None or claim.failures >= 4:
+                    self._finish(conn, claim, error, state["pages"], retry)
                 else:
                     conn.execute(
                         """UPDATE discovery.source SET failures = failures + 1, needs_refresh = true, last_error = %s,
                            retry_until = %s, due = %s WHERE name = %s""",
-                        (error, retry_at, retry_at, claim.name),
+                        (error, retry.deadline, retry.deadline, claim.name),
                     )
                 return True
         except _ClaimExpired:
