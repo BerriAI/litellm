@@ -1450,9 +1450,10 @@ async def test_update_customer_hierarchy_db_enqueues_one_increment_per_level():
     assert aggregated["customer_org_list_transactions"] == {"org-1": 0.25}
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("bucket", ("metadata", "litellm_metadata"))
-async def test_legacy_spend_queue_charges_the_customer_usage_attribution_of_a_request(bucket: str) -> None:
+def test_a_request_is_charged_to_its_customer_usage_attribution_unless_auth_stamped_an_organization(
+    bucket: str,
+) -> None:
     from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
     from litellm.proxy.spend_tracking.customer_cost_margin import charged_customer_hierarchy
     from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
@@ -1461,19 +1462,10 @@ async def test_legacy_spend_queue_charges_the_customer_usage_attribution_of_a_re
         customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1"
     ).model_dump_json()
     request: Final = {"litellm_params": {bucket: {CUSTOMER_USAGE_METADATA_KEY: stamp}}}
-    writer: Final = DBSpendUpdateWriter()
 
-    charged: Final = charged_customer_hierarchy(request, None)
-    await writer._update_customer_hierarchy_db(
-        response_cost=0.25, customer_hierarchy=charged, prisma_client=MagicMock()
+    assert charged_customer_hierarchy(request, None) == CustomerHierarchyIds(
+        customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1"
     )
-
-    queued: Final = await writer.spend_update_queue.flush_all_updates_from_in_memory_queue()
-    assert {(item["entity_type"], item["entity_id"], item["response_cost"]) for item in queued} == {
-        (Litellm_EntityType.CUSTOMER_ORG, "org-1", 0.25),
-        (Litellm_EntityType.CUSTOMER_TEAM, "team-1", 0.25),
-        (Litellm_EntityType.CUSTOMER_MEMBER, "member-1", 0.25),
-    }
     stamped_by_auth: Final = CustomerHierarchyIds(customer_org_id="org-2")
     assert charged_customer_hierarchy(request, stamped_by_auth) is stamped_by_auth
     assert charged_customer_hierarchy(request, CustomerHierarchyIds(app_id="app")) == CustomerHierarchyIds(
@@ -6704,12 +6696,13 @@ _APP_ONLY: Final = CustomerHierarchyIds(app_id="app-1")
         ({}, None, False),
         ({}, _APP_ONLY, False),
         ({}, _CUSTOMER, True),
-        ({"use_spend_logs_ledger": False}, _CUSTOMER, False),
+        ({"use_spend_logs_ledger": False}, None, False),
+        ({"use_spend_logs_ledger": False}, _CUSTOMER, True),
         ({"use_spend_logs_ledger": True}, None, True),
         ({"use_spend_logs_ledger": True}, _CUSTOMER, True),
     ],
 )
-def test_with_the_ledger_unset_only_a_request_charged_to_a_customer_organization_stores_a_delivery(
+def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organization_stores_a_delivery(
     settings: dict[str, bool], charged: CustomerHierarchyIds | None, ledger: bool
 ) -> None:
     capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
