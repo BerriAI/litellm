@@ -42,6 +42,17 @@ BUDGET_COLUMNS: Final = (
 VOLATILE_INFO_FIELDS: Final = frozenset({"created_at", "updated_at", "budget_reset_at"})
 UNLOADED_RELATIONS: Final[dict[str, JsonValue]] = dict.fromkeys(
     (
+        "apps",
+        "app_groups",
+        "app_group_org_budgets",
+        "app_default_tiers",
+        "app_default_members",
+        "app_org_tiers",
+        "app_org_budgets",
+        "app_member_budgets",
+        "app_org_overrides",
+        "app_org_members",
+        "app_member_overrides",
         "customer_organization_defaults",
         "customer_organizations",
         "customer_teams",
@@ -148,12 +159,12 @@ def test_partial_update_keeps_sibling_budget_fields(gateway: Gateway) -> None:
             "created_by": creator,
             "updated_by": creator,
         }
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         before_partial: Final = datetime.now(timezone.utc)
         _update(gateway, {"budget_id": budget_id, "max_budget": 20.0})
         expected["max_budget"] = 20.0
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         _update(
             gateway,
@@ -163,11 +174,11 @@ def test_partial_update_keeps_sibling_budget_fields(gateway: Gateway) -> None:
             },
         )
         expected["model_max_budget"] = {"openai/gpt-4o-mini": {"max_budget": 2.0, "budget_duration": "1d"}}
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         _update(gateway, {"budget_id": budget_id, "soft_budget": None})
         expected["soft_budget"] = None
-        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=30, minutes=5))
+        _assert_budget(gateway, budget_id, expected, created_at, timedelta(days=31, minutes=5))
 
         before_hourly: Final = datetime.now(timezone.utc)
         _update(gateway, {"budget_id": budget_id, "budget_duration": "1h"})

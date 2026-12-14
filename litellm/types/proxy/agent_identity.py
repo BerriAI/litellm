@@ -1,8 +1,9 @@
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Literal, TypeAlias
+from typing import Annotated, Final, Literal, TypeAlias
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -32,15 +33,61 @@ class EntraIdentityConfig(LiteLLMBaseModel):
         return f"https://login.microsoftonline.com/{self.tenant_id}/v2.0"
 
 
+OKTA_CUSTOM_ISSUER_PATTERN: Final = r"^https://[^\s/?#]+/oauth2/[^\s/?#]+$"
+OKTA_ISSUER_PATTERN: Final = r"^https://[^\s/?#]+(/oauth2/[^\s/?#]+)?$"
+
+
+class OktaIdentityConfig(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider: Literal["okta"]
+    issuer: Annotated[str, Field(pattern=OKTA_ISSUER_PATTERN)]
+    client_id: Annotated[str, Field(pattern=r"^\S+$")]
+    workload_principal_id: Annotated[str, Field(pattern=r"^wlp\S+$")] | None = None
+    required_scopes: tuple[Annotated[str, Field(pattern=r"^[\x21\x23-\x5B\x5D-\x7E]+$")], ...] = ()
+
+
+def identity_config_model(value: object) -> type[EntraIdentityConfig] | type[OktaIdentityConfig]:
+    match value:
+        case {"provider": "okta"} | OktaIdentityConfig():
+            return OktaIdentityConfig
+        case _:
+            return EntraIdentityConfig
+
+
+_RAW_OBJECT: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def _strip_null_workload_principal(value: object) -> object:
+    try:
+        mapping: Final = _RAW_OBJECT.validate_python(value)
+    except ValidationError:
+        return value
+    if mapping.get("workload_principal_id") is not None or "workload_principal_id" not in mapping:
+        return mapping
+    return {k: v for k, v in mapping.items() if k != "workload_principal_id"}
+
+
+def _parse_identity(value: object) -> EntraIdentityConfig | OktaIdentityConfig:
+    model: Final = identity_config_model(value)
+    payload: Final = _strip_null_workload_principal(value) if model is EntraIdentityConfig else value
+    return model.model_validate(payload)
+
+
+AgentIdentityConfig: TypeAlias = Annotated[EntraIdentityConfig | OktaIdentityConfig, BeforeValidator(_parse_identity)]
+AGENT_IDENTITY_CONFIG: Final[TypeAdapter[EntraIdentityConfig | OktaIdentityConfig]] = TypeAdapter(AgentIdentityConfig)
+
+
 class AgentIdentityBinding(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     agent_id: str
     active: bool = True
-    provider: Literal["microsoft_entra"]
+    provider: Literal["microsoft_entra", "okta"]
     tenant_id: str
     client_id: str
     service_principal_id: str | None = None
+    workload_principal_id: str | None = None
     issuer: str
     required_roles: tuple[str, ...] = ()
     required_scopes: tuple[str, ...] = ("user_impersonation",)
@@ -63,6 +110,16 @@ class AgentIdentityFailure(LiteLLMBaseModel):
     message: str
 
 
+class AgentStamp(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    agent_id: str
+    binding_revision: str
+
+
+NO_PERSON: Final = AgentIdentityFailure(message="The delegated person has no LiteLLM user")
+
+
 class ManagedAgentContext(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -71,6 +128,7 @@ class ManagedAgentContext(LiteLLMBaseModel):
     mode: Literal["autonomous", "delegated"]
     user_id: str | None = None
     subject_oid: str | None = None
+    actor_chain: tuple[str, ...] = ()
 
 
 class VerifiedHumanSubject(LiteLLMBaseModel):

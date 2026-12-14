@@ -32,9 +32,7 @@ def _messages_sse(
         else {"type": "text", "text": ""}
     )
     delta: Final = (
-        {"type": "input_json_delta", "partial_json": arguments}
-        if tool
-        else {"type": "text_delta", "text": "hello"}
+        {"type": "input_json_delta", "partial_json": arguments} if tool else {"type": "text_delta", "text": "hello"}
     )
     events: Final = (
         {
@@ -97,7 +95,9 @@ async def test_messages_stream_translates_deltas_and_finish_reason(sync: bool, t
 @pytest.mark.parametrize("valid_schema", (True, False, None), ids=("schema", "invalid-tools", "no-tools"))
 async def test_messages_json_stream_uses_request_schema(sync: bool, valid_schema: bool | None) -> None:
     answer: Final = {"city": "Paris"}
-    arguments: Final = json.dumps({"name": "json_tool_call", "parameters": answer}) if valid_schema else json.dumps(answer)
+    arguments: Final = (
+        json.dumps({"name": "json_tool_call", "parameters": answer}) if valid_schema else json.dumps(answer)
+    )
     lines: Final = _messages_sse(True, tool_name="json_tool_call", arguments=arguments)
     schema: Final = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
     tools: Final = [{"name": "json_tool_call", "input_schema": schema}] if valid_schema else "invalid"
@@ -225,6 +225,186 @@ def upstream_reply(route: str, model: str) -> Mapping[str, object]:
         "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hello"}}],
         "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
     }
+
+
+@pytest.fixture
+def reasoning_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "opencode_go/fixture-reasoning",
+        {
+            "litellm_provider": "opencode_go",
+            "mode": "chat",
+            "supported_endpoints": ["/v1/chat/completions"],
+            "supports_reasoning": True,
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort", ("none", "low", "medium", "high"))
+@pytest.mark.parametrize("drop_params", (True, False))
+async def test_chat_reasoning_effort_forwarded_regression(
+    reasoning_catalog: None, effort: str, drop_params: bool
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/chat/completions")
+        assert request.headers["authorization"] == "Bearer synthetic-go-key"
+        assert json.loads(request.content).get("reasoning_effort") == effort
+        return httpx.Response(200, json=upstream_reply("chat/completions", "fixture-reasoning"))
+
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(side_effect=respond)
+        response: Final = await litellm.acompletion(
+            model="opencode_go/fixture-reasoning",
+            messages=[{"role": "user", "content": "hello"}],
+            api_key="synthetic-go-key",
+            reasoning_effort=effort,
+            drop_params=drop_params,
+        )
+        assert route.called
+        assert response.choices[0].message.content == "hello"
+        assert response.choices[0].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", (True, False))
+async def test_unknown_chat_reasoning_effort_guard(drop_params: bool) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/chat/completions")
+        assert "reasoning_effort" not in json.loads(request.content)
+        return httpx.Response(200, json=upstream_reply("chat/completions", "not-in-catalog-x"))
+
+    with respx.mock(using="httpx", assert_all_called=drop_params) as transport:
+        route: Final = transport.post().mock(side_effect=respond)
+        if not drop_params:
+            with pytest.raises(litellm.UnsupportedParamsError, match="reasoning_effort"):
+                await litellm.acompletion(
+                    model="opencode_go/not-in-catalog-x",
+                    messages=[{"role": "user", "content": "hello"}],
+                    api_key="synthetic-go-key",
+                    reasoning_effort="high",
+                    drop_params=False,
+                )
+            assert not route.called
+            return
+        response: Final = await litellm.acompletion(
+            model="opencode_go/not-in-catalog-x",
+            messages=[{"role": "user", "content": "hello"}],
+            api_key="synthetic-go-key",
+            reasoning_effort="high",
+            drop_params=True,
+        )
+        assert route.called
+        assert response.choices[0].message.content == "hello"
+
+
+def test_chat_supported_reasoning_params_regression(reasoning_catalog: None, go_catalog: None) -> None:
+    base: Final = frozenset(litellm.get_supported_openai_params(model="opencode_go/fixture-chat") or ())
+    supported: Final = frozenset(litellm.get_supported_openai_params(model="opencode_go/fixture-reasoning") or ())
+    assert "reasoning_effort" not in base
+    assert supported == base | {"reasoning_effort"}
+
+
+def test_unknown_chat_supported_params_guard(go_catalog: None) -> None:
+    base: Final = frozenset(litellm.get_supported_openai_params(model="opencode_go/fixture-chat") or ())
+    supported: Final = frozenset(litellm.get_supported_openai_params(model="opencode_go/not-in-catalog-x") or ())
+    assert "reasoning_effort" not in supported
+    assert supported == base
+
+
+_TOOL_RESULT_TURN: Final = (
+    {"role": "user", "content": "Use the GetLiveContext tool for the weather."},
+    {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "GetLiveContext", "arguments": "{}"},
+            }
+        ],
+    },
+    {"role": "tool", "tool_call_id": "call_1", "content": "sunny, 18C"},
+)
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "GetLiveContext",
+        "description": "returns the weather",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+
+def _function_call_output(body: Mapping[str, object]) -> Mapping[str, object]:
+    items: Final = body["input"]
+    assert isinstance(items, list)
+    outputs: Final = tuple(
+        item for item in items if isinstance(item, Mapping) and item.get("type") == "function_call_output"
+    )
+    assert len(outputs) == 1
+    return outputs[0]
+
+
+@pytest.mark.asyncio
+async def test_savant_tool_result_is_a_responses_function_call_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENCODE_GO_API_BASE", raising=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/inference/go/openai/v1/responses"
+        body: Final = TypeAdapter(Mapping[str, object]).validate_json(request.content)
+        output: Final = _function_call_output(body)
+        assert output["call_id"] == "call_1"
+        assert output["output"] == "sunny, 18C"
+        return httpx.Response(200, json=upstream_reply("responses", "subq-savant-1.4-free"))
+
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(side_effect=respond)
+        response: Final = await litellm.acompletion(
+            model="opencode_go/subq-savant-1.4-free",
+            messages=list(_TOOL_RESULT_TURN),
+            tools=[_WEATHER_TOOL],
+            max_tokens=60,
+            api_key="synthetic-go-key",
+        )
+        assert route.called
+        assert response.choices[0].message.content == "hello"
+
+
+@pytest.mark.asyncio
+async def test_uncatalogued_go_model_keeps_tool_results_on_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENCODE_GO_API_BASE", raising=False)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/chat/completions")
+        body: Final = TypeAdapter(Mapping[str, object]).validate_json(request.content)
+        messages: Final = body["messages"]
+        assert isinstance(messages, list)
+        tool_messages: Final = tuple(
+            message for message in messages if isinstance(message, Mapping) and message.get("role") == "tool"
+        )
+        assert len(tool_messages) == 1
+        assert tool_messages[0]["content"] == "sunny, 18C"
+        assert tool_messages[0]["tool_call_id"] == "call_1"
+        return httpx.Response(200, json=upstream_reply("chat/completions", "not-in-catalog-x"))
+
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(side_effect=respond)
+        response: Final = await litellm.acompletion(
+            model="opencode_go/not-in-catalog-x",
+            messages=list(_TOOL_RESULT_TURN),
+            tools=[_WEATHER_TOOL],
+            max_tokens=60,
+            api_key="synthetic-go-key",
+        )
+        assert route.called
+        assert response.choices[0].message.content == "hello"
 
 
 @pytest.mark.asyncio
@@ -784,3 +964,30 @@ def test_go_messages_route_carries_prompt_cache_breakpoint_to_cache_control_only
     wire: Final = json.dumps(request)
     assert wire.count('"cache_control"') == cache_marks
     assert "prompt_cache_breakpoint" not in wire
+
+
+@pytest.mark.parametrize(
+    ("messages", "sent_system"),
+    [
+        ([{"role": "user", "content": "hello"}], "Answer in French"),
+        (
+            [{"role": "system", "content": "Answer in German"}, {"role": "user", "content": "hello"}],
+            [{"type": "text", "text": "Answer in German"}],
+        ),
+    ],
+)
+def test_messages_route_sends_a_system_kwarg_unless_a_system_message_sets_the_prompt(
+    go_catalog: None, messages: list[dict[str, str]], sent_system: object
+) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(200, json=upstream_reply("messages", "fixture-messages"))
+        )
+        litellm.completion(
+            model="opencode_go/fixture-messages",
+            api_key="fake-go-key",
+            messages=messages,
+            system="Answer in French",
+        )
+
+    assert json.loads(route.calls.last.request.content)["system"] == sent_system

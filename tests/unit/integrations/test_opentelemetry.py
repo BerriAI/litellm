@@ -5612,6 +5612,29 @@ class TestOpenTelemetrySpanDedupe(unittest.TestCase):
         )
         self.assertEqual(litellm_spans[0].status.status_code, StatusCode.ERROR)
 
+    def test_handle_failure_emits_each_attempt_with_its_destination(self) -> None:
+        from opentelemetry.trace import StatusCode
+
+        from litellm.integrations.opentelemetry import LITELLM_REQUEST_SPAN_NAME
+
+        exporter: Final = InMemorySpanExporter()
+        provider: Final = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        otel: Final = OpenTelemetry(tracer_provider=provider)
+        kwargs: Final = self._build_kwargs(exception=True)
+        start: Final = datetime(2026, 1, 1)
+        for index in range(3):
+            marker: Final = start + timedelta(seconds=index)
+            kwargs["current_attempt_api_call_start_time"] = marker
+            kwargs["standard_logging_object"]["api_base"] = f"https://region-{index}.example:{8443 + index}/v1"
+            otel._handle_failure(kwargs, None, marker, marker + timedelta(milliseconds=500))
+            otel._handle_failure(kwargs, None, marker, marker + timedelta(milliseconds=500))
+        spans: Final = tuple(s for s in exporter.get_finished_spans() if s.name == LITELLM_REQUEST_SPAN_NAME)
+        assert len(spans) == 3
+        assert [s.attributes["server.address"] for s in spans] == [f"region-{i}.example" for i in range(3)]
+        assert [s.attributes["server.port"] for s in spans] == [8443, 8444, 8445]
+        assert all(s.status.status_code is StatusCode.ERROR for s in spans)
+
     def test_create_guardrail_span_dedupes_across_lifecycle_entrypoints(self):
         """``_create_guardrail_span`` is called from post-call-success hook,
         ``_handle_success``, and ``_handle_failure``. A single guardrail
@@ -6527,7 +6550,7 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
             response_obj = json.load(f)
         return kwargs, response_obj
 
-    def _record(self, attributes):
+    def _record(self, attributes, requester_metadata: dict[str, object] | None = None):
         """Run a real success hook with metrics enabled and return the reader."""
         metric_reader = InMemoryMetricReader()
         meter_provider = MeterProvider(metric_readers=[metric_reader])
@@ -6543,13 +6566,15 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
         otel.tracer = tracer_provider.get_tracer(__name__)
 
         kwargs, response_obj = self._load_fixtures()
+        if requester_metadata is not None:
+            kwargs["standard_logging_object"]["metadata"]["requester_metadata"] = requester_metadata
         start = datetime.utcnow()
         end = start + timedelta(seconds=1)
         otel._handle_success(kwargs, response_obj, start, end)
         return metric_reader
 
-    def _keysets(self, reader, metric_name):
-        """Attribute-key sets, one per recorded data point of `metric_name`."""
+    def _attributes(self, reader, metric_name):
+        """Attribute dicts, one per recorded data point of `metric_name`."""
         deadline = time.time() + self.POLL_TIMEOUT
         while time.time() < deadline:
             data = reader.get_metrics_data()
@@ -6558,12 +6583,14 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
                     for sm in rm.scope_metrics:
                         for m in sm.metrics:
                             if m.name == metric_name:
-                                return [
-                                    set(dp.attributes.keys())
-                                    for dp in m.data.data_points
-                                ]
+                                return [dict(dp.attributes) for dp in m.data.data_points]
             time.sleep(self.POLL_INTERVAL)
         return None
+
+    def _keysets(self, reader, metric_name):
+        """Attribute-key sets, one per recorded data point of `metric_name`."""
+        attributes: Final = self._attributes(reader, metric_name)
+        return None if attributes is None else [set(attrs) for attrs in attributes]
 
     def test_exclude_list_strips_high_cardinality_keys_across_metrics(self):
         """The bug: high-cardinality metadata/hidden_params explode metric
@@ -6603,6 +6630,61 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
         self.assertTrue(token_keysets, "token-usage metric was not recorded")
         for keys in token_keysets:
             self.assertEqual(keys - {"gen_ai.token.type"}, allowed)
+
+    def test_include_list_deep_metadata_path_emits_only_that_value(self):
+        """A metadata.<field>.<path> entry stamps the scalar at that path as its own
+        attribute, so a bounded value inside requester_metadata can be kept on
+        metrics without the per-request blob around it. Containers and missing
+        paths are skipped rather than serialized."""
+        include: Final = [
+            "gen_ai.request.model",
+            "metadata.requester_metadata.component",
+            "metadata.requester_metadata.context.platform",
+            "metadata.requester_metadata.context",
+            "metadata.requester_metadata.missing",
+        ]
+        reader: Final = self._record(
+            OTELMetricAttributeFilter(include_list=include),
+            requester_metadata={
+                "component": "gateway",
+                "context": {"platform": "aws", "traceparent": "00-abc-def-01"},
+                "traceparent": "00-abc-def-01",
+            },
+        )
+
+        duration_attributes: Final = self._attributes(reader, self.DURATION_METRIC)
+        self.assertTrue(duration_attributes, "duration metric was not recorded")
+        for attrs in duration_attributes:
+            self.assertEqual(
+                {k: v for k, v in attrs.items() if k != self.RETAINED_LOW_CARDINALITY_KEY},
+                {
+                    "metadata.requester_metadata.component": "gateway",
+                    "metadata.requester_metadata.context.platform": "aws",
+                },
+            )
+            self.assertIn(self.RETAINED_LOW_CARDINALITY_KEY, attrs)
+
+    def test_deep_metadata_path_rejected_in_exclude_list(self):
+        with self.assertRaises(ValueError):
+            OpenTelemetry(
+                config=OpenTelemetryConfig(
+                    exporter="console",
+                    attributes=OTELMetricAttributeFilter(
+                        exclude_list=["metadata.requester_metadata.traceparent"]
+                    ),
+                )
+            )
+
+    def test_deep_path_under_unknown_metadata_field_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            OpenTelemetry(
+                config=OpenTelemetryConfig(
+                    exporter="console",
+                    attributes=OTELMetricAttributeFilter(
+                        include_list=["metadata.does_not_exist.component"]
+                    ),
+                )
+            )
 
     def test_no_filter_preserves_high_cardinality_keys(self):
         """Backward compatibility: with no attributes config, every
@@ -6731,6 +6813,13 @@ class TestOpenTelemetryMetricAttributeFiltering(unittest.TestCase):
                     ),
                 )
             )
+
+    def test_non_string_attribute_name_reports_unknown_name(self):
+        for list_key in ("include_list", "exclude_list"):
+            for bad_name in (123, None):
+                with self.subTest(list_key=list_key, bad_name=bad_name):
+                    with self.assertRaisesRegex(ValueError, r"unknown attribute name\(s\)"):
+                        OpenTelemetry(attributes={list_key: [bad_name]})
 
     def test_dict_attributes_kwarg_path_validates(self):
         """The YAML/kwargs entry point (a plain dict) flows through
@@ -8364,6 +8453,41 @@ async def test_failed_non_chat_span_gets_no_failure_usage_flags(
     attributes: Final = dict(span.attributes or {})
     assert USAGE_PROVIDER_STATUS_ATTRIBUTE not in attributes
     assert ESTIMATED_INPUT_TOKENS_ATTRIBUTE not in attributes
+
+
+@pytest.mark.parametrize(
+    ("api_base", "hostname", "port"),
+    [
+        ("http://127.0.0.1:abc/v1", "127.0.0.1", None),
+        ("http://127.0.0.1:99999/v1", "127.0.0.1", None),
+        ("http://[::1/v1", None, None),
+        ("http://[not-ipv6]/v1", None, None),
+        ("http://127.0.0.1:8080/v1", "127.0.0.1", 8080),
+        ("", None, None),
+    ],
+)
+def test_malformed_destination_preserves_other_span_attributes(
+    in_memory_otel: tuple[OpenTelemetry, InMemorySpanExporter],
+    api_base: str,
+    hostname: str | None,
+    port: int | None,
+) -> None:
+    otel, exporter = in_memory_otel
+    data_dir: Final = Path(__file__).parent / "open_telemetry" / "data"
+    captured: Final = json.loads((data_dir / "captured_kwargs.json").read_text())
+    kwargs: Final = {
+        **captured,
+        "standard_logging_object": {**captured["standard_logging_object"], "api_base": api_base},
+    }
+    response: Final = json.loads((data_dir / "captured_response.json").read_text())
+
+    otel.log_success_event(kwargs, response, _FIXED_START, _FIXED_START + timedelta(seconds=1))
+
+    span: Final = next(span for span in exporter.get_finished_spans() if span.name == LITELLM_REQUEST_SPAN_NAME)
+    attributes: Final = dict(span.attributes or {})
+    assert attributes["gen_ai.request.model"] == captured["model"]
+    assert attributes.get("server.address") == hostname
+    assert attributes.get("server.port") == port
 
 
 def test_successful_span_reports_provider_usage_without_failure_usage_flags(
