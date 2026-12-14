@@ -2215,6 +2215,43 @@ async def test_get_user_info_from_db_user_exists_updates_user(rust_auth_stores: 
         assert user_info == updated_user
 
 
+@pytest.mark.asyncio
+async def test_get_user_info_from_db_keeps_held_teams_ahead_of_newly_joined_ones() -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
+
+    returning_user: Final = LiteLLM_UserTable(user_id="returning-user", user_role="internal_user", teams=["held"])
+    with (
+        patch("litellm.proxy.management_endpoints.ui_sso.get_existing_user_info_from_db", return_value=returning_user),
+        patch(
+            "litellm.proxy.management_endpoints.ui_sso.SSOAuthenticationHandler.upsert_sso_user",
+            return_value=returning_user,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.ui_sso.SSOAuthenticationHandler.add_user_to_teams_from_sso_response",
+            return_value=("new",),
+        ),
+    ):
+        user_info: Final = await get_user_info_from_db(
+            result=CustomOpenID(id="returning-user", email="returning@example.com", provider="generic", team_ids=[]),
+            prisma_client=MagicMock(),
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+            user_email="returning@example.com",
+            user_defined_values={
+                "models": [],
+                "user_id": "returning-user",
+                "user_email": "returning@example.com",
+                "max_budget": None,
+                "user_role": None,
+                "budget_duration": None,
+            },
+        )
+
+    assert user_info is not None
+    assert user_info.teams == ["held", "new"], user_info
+
+
 def _database_outage() -> httpx.ConnectError:
     return httpx.ConnectError("All connection attempts failed")
 
