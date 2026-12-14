@@ -57,7 +57,9 @@ def _receiver() -> Generator[_Receiver]:
 
 
 def _slack(webhook_url: str | None, alert_types: Sequence[AlertType]) -> SlackAlerting:
-    return SlackAlerting(alerting=["slack"], alert_types=list(alert_types), default_webhook_url=webhook_url)
+    return SlackAlerting(
+        alerting=["slack"], alert_types=list(alert_types), default_webhook_url=webhook_url, batch_size=1
+    )
 
 
 async def _propose_and_decide(
@@ -94,7 +96,6 @@ async def test_the_routes_send_their_alerts_through_the_gateways_slack_alerting(
     secret: Final = "fake-credential"
     with _receiver() as receiver:
         slack: Final = _slack(f"http://127.0.0.1:{receiver.server_port}/hook", CHANGE_REQUEST_ALERTS)
-        slack.batch_size = 1
         proposed, decided, written = await _propose_and_decide(monkeypatch, slack, secret, deploy=deploy)
         await slack.flush_queue()
     assert (proposed.status_code, decided.status_code, len(written)) == (200, 200, int(deploy))
@@ -115,6 +116,27 @@ async def test_the_routes_send_their_alerts_through_the_gateways_slack_alerting(
 
 
 @pytest.mark.asyncio
+async def test_each_configured_webhook_receives_both_change_request_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _receiver() as first, _receiver() as second:
+        urls: Final = [f"http://127.0.0.1:{server.server_port}/hook" for server in (first, second)]
+        slack: Final = SlackAlerting(
+            alerting=["slack"],
+            alert_types=list(CHANGE_REQUEST_ALERTS),
+            alert_to_webhook_url={kind: urls for kind in CHANGE_REQUEST_ALERTS},
+            batch_size=1,
+        )
+        proposed, decided, _ = await _propose_and_decide(monkeypatch, slack, "fake-credential")
+        await slack.flush_queue()
+    assert proposed.status_code == decided.status_code == 200
+    for server in (first, second):
+        assert server.bodies.qsize() == 2
+        texts: Final = tuple(_ALERT.validate_json(server.bodies.get_nowait())["text"] for _ in range(2))
+        assert all(proposed.json()["id"] in text for text in texts)
+        assert sum("was proposed by ana" in text for text in texts) == 1
+        assert sum("was deployed by root" in text for text in texts) == 1
+
+
+@pytest.mark.asyncio
 async def test_change_request_alerts_are_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     with _receiver() as receiver:
         slack: Final = _slack(f"http://127.0.0.1:{receiver.server_port}/hook", DEFAULT_ALERT_TYPES)
@@ -131,7 +153,6 @@ async def test_an_alerting_failure_does_not_fail_the_routes(monkeypatch: pytest.
     monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
     webhook: Final = None if missing else f"http://127.0.0.1:{allocate_port()}/hook"
     slack: Final = _slack(webhook, CHANGE_REQUEST_ALERTS)
-    slack.batch_size = 1
     proposed, decided, written = await _propose_and_decide(monkeypatch, slack, "fake-credential")
     assert (proposed.status_code, decided.status_code, len(written)) == (200, 200, 1)
     assert (decided.json()["status"], decided.json()["decided_by"]) == ("deployed", "root")
@@ -141,7 +162,6 @@ async def test_an_alerting_failure_does_not_fail_the_routes(monkeypatch: pytest.
 async def test_the_response_reaches_the_client_before_the_webhook(monkeypatch: pytest.MonkeyPatch) -> None:
     with _receiver() as receiver:
         slack: Final = _slack(f"http://127.0.0.1:{receiver.server_port}/hook", CHANGE_REQUEST_ALERTS)
-        slack.batch_size = 1
         monkeypatch.setattr(proxy_server.proxy_logging_obj, "slack_alerting_instance", slack)
         async with routed_world(monkeypatch) as world:
             team: Final = await world.team([{"user_id": "ana", "role": "user"}])

@@ -686,15 +686,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
                 />
               </p>
               {webhooksReadOnly && <p>{t("loggingAndAlerts.alertTypes.webhooksReadOnly")}</p>}
-              {callbacksLoaded && !alertToWebhooks && (
-                <p>
-                  {[
-                    SLACK_SERVICE.toUpperCase(),
-                    t("loggingSettingsView.disabled"),
-                    t("loggingAndAlerts.page.tabs.alertingSettings"),
-                  ].join(". ")}
-                </p>
-              )}
+              {callbacksLoaded && !alertToWebhooks && <p>{t("loggingAndAlerts.alertTypes.slackDisabled")}</p>}
               <Table>
                 <TableHeader>
                   <TableRow>

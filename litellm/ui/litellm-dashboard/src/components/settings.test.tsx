@@ -156,6 +156,23 @@ describe("Settings", () => {
     expect(screen.getByText(/Edit webhook URLs in the proxy configuration/)).toBeInTheDocument();
   });
 
+  it("does not replace saved alert routes when disabled Slack is absent from callbacks", async () => {
+    const user = userEvent.setup();
+    mockGetCallbacksCall.mockResolvedValue({ callbacks: [], available_callbacks: {}, alerts: [{ name: "email" }] });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const save = await screen.findByRole("button", { name: "Save Changes" });
+    const toggle = screen.getAllByRole("switch")[0];
+    await user.click(toggle);
+    await user.click(save);
+
+    expect(setCallbacksCall).not.toHaveBeenCalled();
+    expect(toggle).toHaveAttribute("aria-disabled", "true");
+    expect(save).toBeDisabled();
+    expect(screen.getByText(/Enable Slack in Alerting Settings/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+  });
+
   it("retries unavailable Slack settings before allowing a save", async () => {
     mockGetCallbacksCall.mockRejectedValueOnce(new Error("Unavailable")).mockResolvedValue({
       callbacks: [],
@@ -653,6 +670,7 @@ describe("Settings", () => {
 
     const webhookInput = document.querySelector('input[name="llm_exceptions"]') as HTMLInputElement;
     expect(webhookInput).not.toBeNull();
+    expect(webhookInput).toBeEnabled();
     fireEvent.change(webhookInput, { target: { value: "https://hooks.example.com/llm-exceptions" } });
 
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
