@@ -41,6 +41,39 @@ describe("transformModelData", () => {
     expect(result.data[0].cleanedLitellmParams).not.toHaveProperty("api_base");
   });
 
+  it("uses database audit metadata when model_info omits it", () => {
+    const rootAudit = { created_by: "creator-1", created_at: "2026-12-14T14:00:00Z" };
+    const nestedAudit = { created_by: "creator-2", created_at: "2026-12-13T12:00:00Z" };
+    const rawData = {
+      data: [
+        {
+          model_name: "db-model",
+          litellm_params: { model: "gpt-4" },
+          model_info: { id: "db-1", db_model: true },
+          ...rootAudit,
+        },
+        {
+          model_name: "db-model-with-audit",
+          litellm_params: { model: "gpt-4" },
+          model_info: { id: "db-2", db_model: true, ...nestedAudit },
+          ...rootAudit,
+        },
+        {
+          model_name: "config-model",
+          litellm_params: { model: "gpt-4" },
+          model_info: { id: "config-1", db_model: false },
+          ...rootAudit,
+        },
+      ],
+    };
+
+    const result = transformModelData(rawData, mockGetProviderFromModel);
+    expect(result.data[0].model_info).toMatchObject(rootAudit);
+    expect(result.data[1].model_info).toMatchObject(nestedAudit);
+    expect(result.data[2].model_info.created_by).toBeUndefined();
+    expect(result.data[2].model_info.created_at).toBeUndefined();
+  });
+
   it("should handle empty data", () => {
     const result = transformModelData({ data: [] }, mockGetProviderFromModel);
     expect(result).toEqual({ data: [] });
