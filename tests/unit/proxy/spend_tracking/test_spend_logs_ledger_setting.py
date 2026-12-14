@@ -34,28 +34,30 @@ _PLAIN_METADATA: Final[Mapping[str, object]] = {"user_api_key": "key", "user_api
         ({"use_spend_logs_ledger": True}, None, True),
         ({"use_spend_logs_ledger": True}, _CUSTOMER, True),
         ({"use_spend_logs_ledger": False}, None, False),
-        ({"use_spend_logs_ledger": False}, _CUSTOMER, False),
+        ({"use_spend_logs_ledger": False}, _CUSTOMER, True),
     ],
 )
-def test_only_customer_requests_use_the_ledger_until_the_setting_is_written(
+def test_only_customer_requests_use_the_ledger_unless_the_setting_is_true(
     settings: Mapping[str, object], customer: CustomerHierarchyIds | None, on_ledger: bool
 ) -> None:
     assert request_uses_spend_logs_ledger(settings, customer) is on_ledger
 
 
 @pytest.mark.parametrize(
-    ("settings", "drains"),
+    ("settings", "stored_a_delivery", "drains"),
     [
-        ({}, True),
-        ({"use_spend_logs_ledger": None}, True),
-        ({"use_spend_logs_ledger": True}, True),
-        ({"use_spend_logs_ledger": False}, False),
+        ({}, False, False),
+        ({"use_spend_logs_ledger": None}, False, False),
+        ({"use_spend_logs_ledger": False}, False, False),
+        ({}, True, True),
+        ({"use_spend_logs_ledger": False}, True, True),
+        ({"use_spend_logs_ledger": True}, False, True),
     ],
 )
-def test_stored_deliveries_are_applied_unless_the_setting_is_false(
-    settings: Mapping[str, object], drains: bool
+def test_stored_deliveries_are_applied_only_once_the_ledger_is_in_use(
+    settings: Mapping[str, object], stored_a_delivery: bool, drains: bool
 ) -> None:
-    assert spend_logs_ledger_drains(settings) is drains
+    assert spend_logs_ledger_drains(settings, stored_a_delivery=stored_a_delivery) is drains
 
 
 @pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
@@ -76,7 +78,8 @@ def test_a_customer_usage_request_is_charged_to_its_attribution(bucket: str) -> 
         ({}, _PLAIN_METADATA, False, None),
         ({}, {**_PLAIN_METADATA, CUSTOMER_USAGE_METADATA_KEY: _STAMP}, True, None),
         ({"use_spend_logs_ledger": True}, _PLAIN_METADATA, True, None),
-        ({"use_spend_logs_ledger": False}, {**_PLAIN_METADATA, CUSTOMER_USAGE_METADATA_KEY: _STAMP}, False, _CUSTOMER),
+        ({"use_spend_logs_ledger": False}, _PLAIN_METADATA, False, None),
+        ({"use_spend_logs_ledger": False}, {**_PLAIN_METADATA, CUSTOMER_USAGE_METADATA_KEY: _STAMP}, True, None),
     ],
 )
 async def test_a_request_is_charged_by_exactly_one_of_the_ledger_and_the_spend_queues(
@@ -124,5 +127,6 @@ async def test_a_request_is_charged_by_exactly_one_of_the_ledger_and_the_spend_q
     (row,) = prisma.spend_log_transactions
     assert ("accounting_delivery_id" in row, queue_charge.await_count) == ((True, 0) if on_ledger else (False, 1))
     assert kwargs["accounting_ledger"] is on_ledger
+    assert writer.stored_a_delivery is on_ledger
     if not on_ledger:
         assert queue_charge.await_args.kwargs["customer_hierarchy"] == queue_customer

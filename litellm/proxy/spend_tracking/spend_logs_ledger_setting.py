@@ -57,18 +57,18 @@ def charged_customer_hierarchy(
     )
 
 
-def spend_logs_ledger_drains(settings: Mapping[str, object]) -> bool:
-    """Stored deliveries are applied unless `use_spend_logs_ledger` is written as false."""
-    return _written_in(settings) is not False
-
-
 def request_uses_spend_logs_ledger(
     settings: Mapping[str, object], charged_customers: CustomerHierarchyIds | None
 ) -> bool:
-    """`use_spend_logs_ledger: true` stores a delivery for every request and `false` for none. Unset, only a
-    request charged to a customer organization stores one, and every other request uses the spend queues."""
-    written: Final = _written_in(settings)
-    return written is True or (written is None and charged_customers is not None)
+    """`use_spend_logs_ledger: true` stores a delivery for every request. Unset or false, only a request charged
+    to a customer organization stores one, and every other request uses the spend queues."""
+    return _written_in(settings) is True or charged_customers is not None
+
+
+def spend_logs_ledger_drains(settings: Mapping[str, object], *, stored_a_delivery: bool) -> bool:
+    """Stored deliveries are applied once `use_spend_logs_ledger` is true or this process has stored one, so a
+    deployment that never uses the ledger never queries the delivery table."""
+    return _written_in(settings) is True or stored_a_delivery
 
 
 __all__ = ["charged_customer_hierarchy", "request_uses_spend_logs_ledger", "spend_logs_ledger_drains"]

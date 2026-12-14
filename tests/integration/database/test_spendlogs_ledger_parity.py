@@ -1000,8 +1000,7 @@ async def test_worker_delivers_under_another_leaders_lock_then_cleans_reports_an
     client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
     await client.db.connect()
     try:
-        reports_before: Final = REGISTRY.get_sample_value("litellm_accounting_batch_seconds_count")
-        assert reports_before is not None
+        reports_before: Final = REGISTRY.get_sample_value("litellm_accounting_batch_seconds_count") or 0.0
         with psycopg.connect(parity_database, autocommit=True) as connection:
             connection.execute(
                 'INSERT INTO "LiteLLM_SpendLogDelivery" '
@@ -1024,7 +1023,7 @@ async def test_worker_delivers_under_another_leaders_lock_then_cleans_reports_an
                 'SELECT request_id, state::text, attempts FROM "LiteLLM_SpendLogDelivery" ORDER BY request_id'
             ).fetchall() == [("expired", "applied", 0), ("fresh", "applied", 0), ("retry", "applied", 1)]
             assert connection.execute('SELECT spend FROM "LiteLLM_UserTable" WHERE user_id=\'user\'').fetchone() == (0.75,)
-        assert REGISTRY.get_sample_value("litellm_accounting_batch_seconds_count") == reports_before
+        assert (REGISTRY.get_sample_value("litellm_accounting_batch_seconds_count") or 0.0) == reports_before
         assert await writer.pod_lock_manager.acquire_lock(cronjob_id="accounting_delivery", allow_reentrant=False) is False
         await other_leader.release_lock(cronjob_id="accounting_delivery")
         await flush_accounting_deliveries(writer, client, proxy_server.proxy_logging_obj)
@@ -1957,10 +1956,23 @@ async def test_customer_budget_reset_is_not_undone_by_an_organization_alias_load
         await client.db.disconnect()
 
 
-@pytest.mark.parametrize("ledger_enabled,state,key_spend", [(False, "pending", 0.0), (True, "applied", 0.25)])
+@pytest.mark.parametrize(
+    "settings,stored_a_delivery,state,key_spend",
+    [
+        ({}, False, "pending", 0.0),
+        ({"use_spend_logs_ledger": False}, False, "pending", 0.0),
+        ({"use_spend_logs_ledger": False}, True, "applied", 0.25),
+        ({"use_spend_logs_ledger": True}, False, "applied", 0.25),
+    ],
+)
 @pytest.mark.asyncio
-async def test_spend_flush_drains_queued_deliveries_only_while_the_ledger_is_enabled(
-    parity_database: str, monkeypatch: pytest.MonkeyPatch, ledger_enabled: bool, state: str, key_spend: float
+async def test_spend_flush_drains_queued_deliveries_only_once_the_ledger_is_in_use(
+    parity_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: dict[str, bool],
+    stored_a_delivery: bool,
+    state: str,
+    key_spend: float,
 ):
     from litellm.proxy.utils import ProxyUpdateSpend
 
@@ -1970,7 +1982,8 @@ async def test_spend_flush_drains_queued_deliveries_only_while_the_ledger_is_ena
         await ProxyUpdateSpend.update_spend_logs(
             0, client, None, proxy_server.proxy_logging_obj, _wire(client.spend_log_transactions)
         )
-        monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": ledger_enabled})
+        monkeypatch.setattr(proxy_server, "general_settings", settings)
+        writer.stored_a_delivery = stored_a_delivery
         await writer.db_update_spend_transaction_handler(client, 0, proxy_server.proxy_logging_obj)
     with psycopg.connect(parity_database) as connection:
         deliveries: Final = connection.execute('SELECT state::text FROM "LiteLLM_SpendLogDelivery"').fetchall()

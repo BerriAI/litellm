@@ -782,6 +782,7 @@ class DBSpendUpdateWriter:
         session_spend_totals: SessionSpendTotals | None = None,
     ):
         self.redis_cache = redis_cache
+        self.stored_a_delivery = False
         self.session_spend_totals: Final = session_spend_totals
         self.accounting_storage_checks = Cadence(accounting_clock)
         self.accounting_delay_alerts = Cadence(accounting_clock)
@@ -886,6 +887,8 @@ class DBSpendUpdateWriter:
 
             if use_ledger:
                 from litellm.accounting.snapshot import build_accounting_payload
+
+                self.stored_a_delivery = True
 
                 if not _is_settle_once_cost_row(payload):
                     payload["accounting_delivery_id"] = uuid.uuid4().hex
@@ -1924,7 +1927,7 @@ class DBSpendUpdateWriter:
         """
         from litellm.proxy.proxy_server import general_settings_view
 
-        if spend_logs_ledger_drains(general_settings_view()):
+        if spend_logs_ledger_drains(general_settings_view(), stored_a_delivery=self.stored_a_delivery):
             from litellm.accounting.worker import flush_accounting_deliveries
 
             try:
