@@ -81,15 +81,17 @@ if TYPE_CHECKING:
 
 router: Final = APIRouter()
 _WRITE_VALUES: Final = TypeAdapter(Mapping[str, object])
-_NULLABLE_JSON_COLUMNS: Final = frozenset({"model_max_budget", "model_tpm_limit", "model_rpm_limit"})
+_MODEL_LIMIT_COLUMNS: Final = frozenset({"model_tpm_limit", "model_rpm_limit"})
 
 
 def _with_json_nulls(data: Mapping[str, object]) -> Mapping[str, object]:
     from prisma import Json
 
-    return {
-        key: Json(None) if value is None and key in _NULLABLE_JSON_COLUMNS else value for key, value in data.items()
-    }
+    def cleared(key: str) -> object:
+        # a JSON null on the budget's model_max_budget shadows the key's own value in the key view's COALESCE
+        return "{}" if key == "model_max_budget" else Json(None) if key in _MODEL_LIMIT_COLUMNS else None
+
+    return {key: cleared(key) if value is None else value for key, value in data.items()}
 
 
 class _BudgetUpdateTx(BudgetLimitsTransaction, Protocol):
@@ -325,7 +327,7 @@ async def update_budget(
     - tpm_limit: Optional[int] - The tokens per minute limit for the budget.
     - rpm_limit: Optional[int] - The requests per minute limit for the budget.
     - tpd_limit: Optional[int] - The tokens per day limit for the budget. Charged by batch submissions instead of tpm_limit/rpm_limit.
-    - model_max_budget: Optional[dict] - Specify max budget for a given model. Null or {} clears it. Example: {"openai/gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d", "tpm_limit": 100000, "rpm_limit": 100000}}
+    - model_max_budget: Optional[dict] - Specify max budget for a given model. Null or {} clears it (stored as {}). Example: {"openai/gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d", "tpm_limit": 100000, "rpm_limit": 100000}}
     - model_tpm_limit: Optional[dict] - Max tokens per minute per model, shared by everything on this budget. Null or {} clears it. Example: {"gpt-4o": 400000}
     - model_rpm_limit: Optional[dict] - Max requests per minute per model, shared by everything on this budget. Null or {} clears it. Example: {"gpt-4o": 200}
     - budget_reset_at: Optional[datetime] - Update the Datetime when the budget was last reset.
