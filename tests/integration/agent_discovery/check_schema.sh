@@ -19,6 +19,27 @@ export PGOPTIONS='-c client_min_messages=warning'
 jobs=()
 for i in {1..4}; do apply schema & jobs+=("$!"); done
 for job in "${jobs[@]}"; do wait "$job"; done
+psql -Xq -v ON_ERROR_STOP=1 <<'SQL'
+BEGIN;
+INSERT INTO discovery.source (name, definition, managed) VALUES ('pending', '{}', false);
+DO $$
+DECLARE
+    before_failure uuid := (SELECT resources FROM discovery.publication);
+BEGIN
+    UPDATE discovery.source SET active_scan = NULL, published_at = NULL, needs_refresh = true,
+        last_error = 'unavailable' WHERE name = 'pending';
+    IF (SELECT resources FROM discovery.publication) IS DISTINCT FROM before_failure THEN
+        RAISE EXCEPTION 'An unpublished failure invalidated resource cursors';
+    END IF;
+    UPDATE discovery.source SET active_scan = gen_random_uuid(), published_at = now(), needs_refresh = false
+        WHERE name = 'pending';
+    IF (SELECT resources FROM discovery.publication) = before_failure THEN
+        RAISE EXCEPTION 'A new publication must invalidate resource cursors';
+    END IF;
+END
+$$;
+ROLLBACK;
+SQL
 value=$(psql -XAtc 'select generation from discovery.publication')
 test -n "$value"
 apply rollback

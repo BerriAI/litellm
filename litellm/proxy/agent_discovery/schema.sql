@@ -128,6 +128,12 @@ ALTER TABLE discovery.publication ADD COLUMN IF NOT EXISTS resources uuid NOT NU
 CREATE OR REPLACE FUNCTION discovery.change_resources()
 RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    IF TG_OP = 'UPDATE' AND
+       (NEW.definition, NEW.retired, NEW.revision, NEW.needs_refresh, NEW.active_scan, NEW.published_at)
+       IS NOT DISTINCT FROM
+       (OLD.definition, OLD.retired, OLD.revision, OLD.needs_refresh, OLD.active_scan, OLD.published_at) THEN
+        RETURN NULL;
+    END IF;
     UPDATE discovery.publication SET resources = gen_random_uuid();
     RETURN NULL;
 END
