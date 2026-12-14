@@ -29,6 +29,7 @@ from litellm.batches.batch_utils import RecordedBatchCost
 from litellm.constants import MAX_FILE_LIST_LIMIT, UNPOLLED_BATCH_STATUSES
 from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils import file_id_codec
+from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
@@ -52,7 +53,7 @@ from litellm.repositories.table_repositories import (
 )
 from litellm.router_api import RoutingContext
 from litellm.types.llms.openai import OpenAIFilesPurpose
-from litellm.types.utils import CallTypes, SpecialEnums
+from litellm.types.utils import CallTypes, EmbeddingResponse, SpecialEnums
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -390,6 +391,24 @@ def encode_batch_response_ids(response, model: str) -> None:
 
 def provider_upload_model_id(custom_llm_provider: str) -> str:
     return f"_provider_upload_{custom_llm_provider}"
+
+
+def with_async_invoke_batch_id(response: object, llm_router: "Router | None") -> object:
+    if not isinstance(response, EmbeddingResponse) or llm_router is None:
+        return response
+    hidden_params: Final = get_hidden_params_dict(response)
+    invocation_arn: Final = hidden_params.get("_invocation_arn")
+    model_id: Final = hidden_params.get("model_id")
+    if not (isinstance(invocation_arn, str) and invocation_arn and isinstance(model_id, str) and model_id):
+        return response
+    deployment: Final = llm_router.registry().deployment(model_id)
+    if deployment is None:
+        return response
+    return response.model_copy(
+        update={
+            "batch_id": encode_file_id_with_model(file_id=invocation_arn, model=deployment.model_name, id_type="batch")
+        }
+    )
 
 
 _GEMINI_FILES_HOST: Final = "generativelanguage.googleapis.com"
