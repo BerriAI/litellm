@@ -166,7 +166,7 @@ def check_customer_request_model_access(
 
 
 async def resolve_customer_request_usage(
-    metadata: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, *, ledger_enabled: bool
+    metadata: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
 ) -> ResolvedCustomerUsage | None:
     from litellm.proxy.proxy_server import prisma_client
 
@@ -184,7 +184,6 @@ async def resolve_customer_request_usage(
         )
         if prisma_client is not None and customer_usage_requested(metadata, key_metadata)
         else None,
-        ledger_enabled=ledger_enabled,
     )
     if isinstance(usage, CustomerUsageFailure):
         raise HTTPException(status_code=customer_usage_http_status(usage.error), detail=usage.error.value)
@@ -3145,12 +3144,7 @@ async def add_litellm_data_to_request(
         data.pop("litellm_metadata", None)
 
     _customer_metadata: Final = customer_usage_fields(_REQUEST_FIELDS.validate_python(data)[_metadata_variable_name])
-    _customer_usage: Final = await resolve_customer_request_usage(
-        _customer_metadata,
-        user_api_key_dict,
-        ledger_enabled=general_settings_view is None
-        or general_settings_view.get("use_spend_logs_ledger", True) is not False,
-    )
+    _customer_usage: Final = await resolve_customer_request_usage(_customer_metadata, user_api_key_dict)
     if _customer_usage is not None:
         data[_metadata_variable_name][CUSTOMER_USAGE_METADATA_KEY] = (  # rebind-ok: data is an out-param
             _customer_usage.attribution.model_dump_json()

@@ -1343,7 +1343,7 @@ class _CustomerPassthroughAuth:
 async def _customer_passthrough_request_auth(
     request: Request, body: Mapping[str, object], auth: UserAPIKeyAuth
 ) -> _CustomerPassthroughAuth:
-    from litellm.proxy.proxy_server import general_settings_view, llm_router
+    from litellm.proxy.proxy_server import llm_router
 
     if request_dispatched_to_pass_through_endpoint(request):
         return _CustomerPassthroughAuth(auth, None)
@@ -1353,7 +1353,6 @@ async def _customer_passthrough_request_auth(
             **customer_usage_fields(body.get("metadata")),
         },
         auth,
-        ledger_enabled=general_settings_view().get("use_spend_logs_ledger", True) is not False,
     )
     request_auth: Final = auth.with_customer_model_scopes(usage.model_scopes) if usage is not None else auth
     _check_customer_passthrough_model_access(request, body, request_auth, llm_router)

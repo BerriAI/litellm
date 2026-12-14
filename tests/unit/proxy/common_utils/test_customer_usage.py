@@ -106,7 +106,7 @@ async def test_resolves_ancestors_without_requiring_redundant_request_ids(
     metadata: Mapping[str, object], expected: CustomerUsageAttribution
 ) -> None:
     actual: Final = await resolve_customer_usage(
-        metadata=metadata, key_metadata={}, administrator=True, database=DATABASE, ledger_enabled=True
+        metadata=metadata, key_metadata={}, administrator=True, database=DATABASE
     )
     assert actual == ResolvedCustomerUsage(expected, ())
 
@@ -137,7 +137,6 @@ async def test_rejects_cross_organization_attribution_and_invalid_identifiers(
         key_metadata=key_metadata,
         administrator=administrator,
         database=DATABASE,
-        ledger_enabled=True,
     )
     assert actual == CustomerUsageFailure(expected)
 
@@ -165,7 +164,6 @@ async def test_non_admin_cannot_distinguish_missing_and_other_organization_ident
         key_metadata=key_metadata,
         administrator=False,
         database=DATABASE,
-        ledger_enabled=True,
     )
     assert actual == CustomerUsageFailure(CustomerUsageError.FORBIDDEN)
 
@@ -178,7 +176,6 @@ async def test_invalid_identifier_types_keep_validation_errors(administrator: bo
         key_metadata={"customer_org_id": "org-1"},
         administrator=administrator,
         database=DATABASE,
-        ledger_enabled=True,
     )
     assert actual == CustomerUsageFailure(CustomerUsageError.INVALID)
 
@@ -190,28 +187,21 @@ async def test_key_binding_tracks_requests_with_no_repeated_customer_metadata() 
         key_metadata={"customer_org_id": "org-1"},
         administrator=False,
         database=DATABASE,
-        ledger_enabled=True,
     )
     assert actual == ResolvedCustomerUsage(CustomerUsageAttribution(customer_org_id="org-1"), ())
 
 
 @pytest.mark.asyncio
-async def test_requires_accounting_before_accepting_a_tracked_request() -> None:
+async def test_requires_a_database_before_accepting_a_tracked_request() -> None:
     actual: Final = await resolve_customer_usage(
-        metadata={"customer_org_id": "org-1"},
-        key_metadata={},
-        administrator=True,
-        database=DATABASE,
-        ledger_enabled=False,
+        metadata={"customer_org_id": "org-1"}, key_metadata={}, administrator=True, database=None
     )
     assert actual == CustomerUsageFailure(CustomerUsageError.UNAVAILABLE)
 
 
 @pytest.mark.asyncio
-async def test_untracked_requests_do_not_require_a_database_or_ledger() -> None:
-    actual: Final = await resolve_customer_usage(
-        metadata={}, key_metadata={}, administrator=False, database=None, ledger_enabled=False
-    )
+async def test_untracked_requests_do_not_require_a_database() -> None:
+    actual: Final = await resolve_customer_usage(metadata={}, key_metadata={}, administrator=False, database=None)
     assert actual is None
 
 
@@ -242,7 +232,6 @@ async def test_resolves_model_scopes_with_member_inheritance_and_override_expiry
         database=_budget_database(
             organization=organization, team=team, template=template, override=override, expires_at=expires_at
         ),
-        ledger_enabled=True,
     )
     assert isinstance(resolved, ResolvedCustomerUsage)
     assert resolved.model_scopes == expected
