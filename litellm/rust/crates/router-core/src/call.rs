@@ -960,8 +960,6 @@ impl<H: RouterHost> Call<'_, H> {
                 .collect::<Vec<_>>()
         };
         let regular_router_owned = request.fallbacks.is_none();
-        // Only an error-specific chain the group matched takes precedence; an unmatched one falls
-        // through to the order tiers and the regular fallbacks.
         let (error_specific_list, error_specific_router_owned) =
             if is_a("ContextWindowExceededError") {
                 (
@@ -976,8 +974,10 @@ impl<H: RouterHost> Call<'_, H> {
             } else {
                 (None, false)
             };
-        let error_specific_targets =
-            error_specific_list.and_then(|list| list.lookup_groups(&lookup, lists.keys));
+        let error_specific_targets = error_specific_list.and_then(|list| {
+            list.lookup_groups(&lookup, lists.keys)
+                .or_else(|| list.blocks_unmatched_error_fallbacks().then(Vec::new))
+        });
         if error_specific_targets.is_none() {
             // A routing group's members, with a priority group's priorities as their order.
             let listing_team = request.listing_team_id.as_deref();

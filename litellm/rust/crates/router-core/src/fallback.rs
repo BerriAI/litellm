@@ -297,6 +297,13 @@ impl Fallbacks {
         results.into_iter().nth(index).map(|found| found.targets)
     }
 
+    pub(crate) fn blocks_unmatched_error_fallbacks(&self) -> bool {
+        self.0.iter().any(|entry| {
+            matches!(entry, Entry::Dict(dict)
+                if dict.len() == 1 && matches!(dict.get("__no_fallback__"), Some(Value::Array(targets)) if targets.is_empty()))
+        })
+    }
+
     /// `_has_fallback_group`'s view: only keyed entries whose targets are names or dicts count.
     pub fn has_keyed_chain(&self, group: &str, keys: &FallbackKeys) -> bool {
         let keyed = Fallbacks(

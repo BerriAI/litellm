@@ -1936,6 +1936,81 @@ async fn a_context_window_error_takes_its_own_chain_only_when_the_group_matches(
     assert_eq!(response.deployment_id, expected);
 }
 
+#[rstest]
+#[case::context_window("context_window_fallbacks", FailureKind::ContextWindowExceeded)]
+#[case::content_policy("content_policy_fallbacks", FailureKind::ContentPolicyViolation)]
+#[tokio::test]
+async fn an_explicit_no_fallback_rule_surfaces_the_original_error(
+    #[case] setting: &str,
+    #[case] kind: FailureKind,
+    #[values(false, true)] tiered: bool,
+) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![failure(kind, 400)]));
+    let hosted = router(
+        tiers(tiered),
+        json!({
+            "num_retries": 0,
+            "fallbacks": [{"primary": ["backup"]}],
+            (setting): [{"__no_fallback__": []}],
+        }),
+        host.clone(),
+    );
+
+    let error = hosted
+        .router
+        .call(&*host, Op::from("acompletion"), request())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.error.attempt().map(|failure| failure.kind),
+        Some(kind)
+    );
+    assert_eq!(host.selected(), ["p1"]);
+}
+
+#[rstest]
+#[case::unrelated_context_window_rule(
+    json!({"context_window_fallbacks": [{"unrelated": []}]}),
+    FailureKind::ContextWindowExceeded,
+    "b1"
+)]
+#[case::unrelated_content_policy_rule(
+    json!({"content_policy_fallbacks": [{"unrelated": []}]}),
+    FailureKind::ContentPolicyViolation,
+    "b1"
+)]
+#[case::generic_failure_with_both_opt_outs(
+    json!({
+        "context_window_fallbacks": [{"__no_fallback__": []}],
+        "content_policy_fallbacks": [{"__no_fallback__": []}],
+    }),
+    FailureKind::BadRequest,
+    "b1"
+)]
+#[case::matching_rule_with_an_opt_out(
+    json!({"content_policy_fallbacks": [{"__no_fallback__": []}, {"primary": ["context"]}]}),
+    FailureKind::ContentPolicyViolation,
+    "c1"
+)]
+#[tokio::test]
+async fn a_no_fallback_rule_keeps_other_fallbacks_available(
+    #[case] mut settings: Value,
+    #[case] kind: FailureKind,
+    #[case] expected: &str,
+) {
+    settings["num_retries"] = json!(0);
+    settings["fallbacks"] = json!([{"primary": ["backup"]}]);
+    let host = Arc::new(ScriptedHost::failing("primary", vec![failure(kind, 400)]));
+    let router = router(tiers(false), settings, host.clone());
+
+    let response = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(response.deployment_id, expected);
+    assert_eq!(host.selected(), ["p1", expected]);
+}
+
 /// A 100 token prompt for `primary`, whose only deployment has a 50 token window.
 #[rstest]
 #[case::by_its_own_chain(json!({"context_window_fallbacks": [{"primary": ["context"]}]}), Ok("c1"))]
