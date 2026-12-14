@@ -242,11 +242,32 @@ func perTokenToPerMillion(perToken float64) float64 {
 	if perToken == 0 {
 		return 0
 	}
-	v, err := strconv.ParseFloat(strconv.FormatFloat(perToken*1e6, 'g', 12, 64), 64)
+	formatted := strconv.FormatFloat(perToken, 'e', -1, 64)
+	mantissa, expStr, ok := strings.Cut(formatted, "e")
+	if !ok {
+		return perToken * 1e6
+	}
+	exp, err := strconv.Atoi(expStr)
+	if err != nil {
+		return perToken * 1e6
+	}
+	v, err := strconv.ParseFloat(fmt.Sprintf("%se%d", mantissa, exp+6), 64)
 	if err != nil {
 		return perToken * 1e6
 	}
 	return v
+}
+
+func tokenCostDiffSuppress(_, oldVal, newVal string, _ *schema.ResourceData) bool {
+	if oldVal == "" || newVal == "" {
+		return false
+	}
+	oldFloat, err1 := strconv.ParseFloat(oldVal, 64)
+	newFloat, err2 := strconv.ParseFloat(newVal, 64)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return oldFloat/1e6 == newFloat/1e6
 }
 
 func removedLiteLLMParams(d *schema.ResourceData) []string {
@@ -390,17 +411,17 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 				removedAdditional[key] = true
 			}
 		}
-		for _, key := range removedLiteLLMParams(d) {
-			if _, sent := litellmParams[key]; !sent {
-				litellmParams[key] = nil
-			}
-		}
 		for _, f := range tokenCostFields {
 			if _, sent := litellmParams[f.paramKey]; sent {
 				continue
 			}
 			if modelStateAttrSet(d, f.schemaAttr) || removedAdditional[f.paramKey] {
 				clearedTokenCostParams = append(clearedTokenCostParams, f.paramKey)
+			}
+		}
+		for _, key := range removedLiteLLMParams(d) {
+			if _, sent := litellmParams[key]; !sent {
+				litellmParams[key] = nil
 			}
 		}
 	}
