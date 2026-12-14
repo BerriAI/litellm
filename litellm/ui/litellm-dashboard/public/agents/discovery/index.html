@@ -5,6 +5,199 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="referrer" content="no-referrer" />
     <title>Agent discovery | LiteLLM</title>
+    <style>
+      :root {
+        color: #16233b;
+        background: #f6f8fc;
+        font:
+          15px/1.55 system-ui,
+          sans-serif;
+        overflow-wrap: anywhere;
+      }
+      body,
+      h1,
+      h2,
+      h3,
+      p,
+      dd {
+        margin: 0;
+      }
+      header,
+      form,
+      .card,
+      section,
+      dialog {
+        background: white;
+        border: 1px solid #dce3ef;
+      }
+      header,
+      nav,
+      .line,
+      .source,
+      .brand,
+      .stats {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        flex-wrap: wrap;
+      }
+      header {
+        padding: 15px 5%;
+      }
+      a,
+      .name {
+        color: #2853bd;
+        font-weight: 600;
+        text-underline-offset: 5px;
+      }
+      main {
+        margin: 36px auto;
+        width: min(91%, 1100px);
+      }
+      form,
+      section,
+      .source,
+      .card,
+      dialog {
+        border-radius: 14px;
+        padding: 22px;
+      }
+      form,
+      dialog {
+        max-width: min(430px, 78vw);
+        color: inherit;
+      }
+      form {
+        margin: 10vh auto;
+      }
+      input,
+      button {
+        padding: 8px 14px;
+        font: inherit;
+        border: 1px solid #cbd5e1;
+        background: white;
+        border-radius: 8px;
+        color: inherit;
+      }
+      button {
+        cursor: pointer;
+      }
+      :focus-visible {
+        outline: 3px solid #406fee;
+        outline-offset: 2px;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      form input,
+      form button,
+      label {
+        display: block;
+        box-sizing: border-box;
+        width: 100%;
+        margin-top: 12px;
+      }
+      .primary,
+      #refresh {
+        color: white;
+        background: #254dcc;
+      }
+      .line {
+        justify-content: space-between;
+      }
+      .source,
+      .stats,
+      footer,
+      section,
+      #issue {
+        margin-top: 22px;
+      }
+      .source {
+        background: #eaf0fb;
+      }
+      .right {
+        margin-left: auto;
+      }
+      .sub,
+      p,
+      footer,
+      small {
+        font-size: 14px;
+        color: #516078;
+      }
+      .sub {
+        display: block;
+      }
+      #note,
+      #issue,
+      .bad {
+        color: #99212e;
+      }
+      .stats {
+        align-items: stretch;
+      }
+      .card {
+        flex: 1 1 180px;
+      }
+      .card strong {
+        display: block;
+        font-size: 26px;
+      }
+      .pill {
+        display: inline-block;
+        padding: 3px 10px;
+        border-radius: 15px;
+        background: #f1f5ff;
+      }
+      .amber {
+        color: #804600;
+        background: #fff4d8;
+      }
+      .good {
+        color: #076543;
+        background: #d6f8ed;
+      }
+      .empty {
+        text-align: center;
+        padding: 48px 0;
+      }
+      .table {
+        overflow-x: auto;
+        padding: 5px;
+        margin: 14px 0;
+      }
+      table {
+        text-align: left;
+        border-collapse: collapse;
+        width: 100%;
+        min-width: 630px;
+      }
+      th,
+      td {
+        border-bottom: 1px solid #e0e6f0;
+        padding: 15px 10px;
+      }
+      td:first-child {
+        max-width: 325px;
+      }
+      .name {
+        padding: 0;
+        border: none;
+        background: transparent;
+        text-align: left;
+      }
+      dialog::backdrop {
+        background: #101f4166;
+      }
+      dt {
+        font-weight: 600;
+        margin-top: 10px;
+      }
+      [hidden] {
+        display: none;
+      }
+    </style>
   </head>
   <body>
     <header>

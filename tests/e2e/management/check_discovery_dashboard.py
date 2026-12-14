@@ -55,7 +55,12 @@ def check(page: Page) -> None:
     index = next(i for i, row in enumerate(inventory.agents) if row.id == expected)
     row = rows.nth(index)
     expect(row.locator(".name")).to_have_text(inventory.agents[index].name)
-    row.get_by_role("button", name="View details").click()
+    page.set_viewport_size({"width": 360, "height": 800})
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert page.locator("#list").evaluate("table => table.scrollWidth > table.clientWidth")
+    trigger = row.get_by_role("button", name="View details")
+    trigger.press("Enter")
+    assert page.locator("#detail").evaluate("dialog => dialog.getBoundingClientRect().right <= innerWidth")
     expect(page.locator("#facts").get_by_text(expected, exact=True)).to_have_count(1)
     absent = (
         snapshot.database_backed
@@ -69,6 +74,7 @@ def check(page: Page) -> None:
     expect(page.locator("#detail-status")).to_have_text("Ungoverned in this database" if absent else "Unknown")
     expect(page.locator("#explain")).to_contain_text("Other gateways" if absent else "local count cannot establish")
     page.get_by_role("button", name="Close", exact=True).click()
+    expect(trigger).to_be_focused()
     page.locator("#lock").click()
     expect(page.locator("#login")).to_be_visible()
     expect(page.locator("#key")).to_have_value("")
