@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from contextlib import closing
@@ -12,7 +13,7 @@ import pytest
 
 from litellm.proxy.agent_discovery.contracts import Source
 from litellm.proxy.agent_discovery.deadline import fetch
-from tests.integration._support.process import stop_root_process
+from tests.integration._support.process import stop_child
 
 
 @pytest.fixture
@@ -60,10 +61,7 @@ def emulator(tmp_path, monkeypatch, unused_tcp_port):
         ):
             yield iam, control
     finally:
-        if not stop_root_process(process):
-            process.kill()
-            process.wait(timeout=5)
-            pytest.fail("Emulator did not stop gracefully")
+        assert stop_child(process, grace_seconds=5) != -signal.SIGKILL, "Emulator did not stop gracefully"
 
 
 def inventory():
