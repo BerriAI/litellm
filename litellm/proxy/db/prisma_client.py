@@ -16,9 +16,10 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
+from litellm._logging import verbose_proxy_logger
+from litellm.secret_managers.main import str_to_bool
 from pydantic import TypeAdapter
 
-from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_url_settings import add_missing_query_params, token_refresh_params_from_url
 from litellm.proxy.db.log_db_metrics import db_io_claimed, record_db_io
@@ -32,18 +33,16 @@ from litellm.proxy.db.token_auth import (
     parse_database_token_expiration,
     parse_iam_endpoint_from_url,
 )
-from litellm.secret_managers.main import str_to_bool
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from types import TracebackType
 
+    from litellm.repositories.prisma_protocols import TableActions
     from prisma import Prisma
     from prisma import models as prisma_models
     from prisma.types import HttpConfig
     from typing_extensions import Self
-
-    from litellm.repositories.prisma_protocols import TableActions
 
     _DEFAULT_TX_MAX_WAIT: Final = timedelta(seconds=2)
     _DEFAULT_TX_TIMEOUT: Final = timedelta(seconds=5)
@@ -1271,8 +1270,9 @@ class PrismaManager:
     @staticmethod
     def _apply_generated_key_alias_unique_index() -> None:
         from litellm_proxy_extras.prisma_toolchain import (
+            PostgresExecutionError,
             prisma_command_timeout,
-            run_prisma,
+            run_postgres_sql,
         )
 
         index_sql: Final = (
@@ -1283,10 +1283,14 @@ class PrismaManager:
         )
         if not index_sql.is_file():
             raise FileNotFoundError(f"Generated key alias index SQL file is missing: {index_sql}")
-        run_prisma(
-            ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(index_sql)],
+        database_url: Final = os.getenv("DATABASE_URL")
+        if database_url is None:
+            raise PostgresExecutionError("DATABASE_URL is required to create the generated key alias index")
+        run_postgres_sql(
+            index_sql.read_text(encoding="utf-8"),
+            database_url=database_url,
+            schema=os.getenv("DATABASE_SCHEMA", "public"),
             timeout=prisma_command_timeout(),
-            env=os.environ.copy(),
         )
 
     @staticmethod
@@ -1327,6 +1331,9 @@ class PrismaManager:
             try:
                 if use_migrate:
                     try:
+                        from litellm_proxy_extras.prisma_toolchain import (
+                            PostgresExecutionError,
+                        )
                         from litellm_proxy_extras.utils import ProxyExtrasDBManager
                     except ImportError as e:
                         verbose_proxy_logger.error("\x1b[1;31mLiteLLM: Failed to import proxy extras. Got %s\x1b[0m", e)
@@ -1341,6 +1348,7 @@ class PrismaManager:
                 else:
                     try:
                         from litellm_proxy_extras.prisma_toolchain import (
+                            PostgresExecutionError,
                             prisma_command_timeout,
                             run_prisma,
                         )
@@ -1373,7 +1381,7 @@ class PrismaManager:
             except subprocess.TimeoutExpired as e:
                 verbose_proxy_logger.warning("Attempt %s timed out after %.0fs", attempt + 1, e.timeout)
                 time.sleep(random.randrange(5, 15))
-            except subprocess.CalledProcessError as e:
+            except (subprocess.CalledProcessError, PostgresExecutionError) as e:
                 attempts_left = 3 - attempt
                 retry_msg = f" Retrying... ({attempts_left} attempts left)" if attempts_left > 0 else ""
                 verbose_proxy_logger.warning("The process failed to execute. Details: %s.%s", e, retry_msg)
