@@ -413,6 +413,16 @@ def _holds(letters: str, runs: frozenset[str], masked_word: str) -> bool:
     return masked_word in letters
 
 
+def _held_count(tokens: tuple[str, ...], masked_word: str) -> int:
+    if masked_word.isascii() and len(masked_word) < _SHORTEST_INNER_MASK:
+        return _ALNUM_RUN.findall(" ".join(tokens).casefold()).count(masked_word)
+    return _letters_and_digits(tokens).count(masked_word)
+
+
+def _unkept(copies: tuple[str, ...], originals: tuple[str, ...], masked: frozenset[str]) -> frozenset[str]:
+    return frozenset(word for word in masked if _held_count(copies, word) > _held_count(originals, word))
+
+
 def _unmasked(copy: str, masked: frozenset[str]) -> str:
     letters: Final = _letters_and_digits((copy,))
     runs: Final = frozenset(_ALNUM_RUN.findall(copy.casefold()))
@@ -475,7 +485,8 @@ def _carried_span(
     if _spelled_alike(copies, originals):
         return _resplit_span(copies, originals, changes, masked)
     if originals == changes:
-        return tuple(_unmasked(copy, masked) for copy in copies)
+        unkept: Final = _unkept(copies, originals, masked)
+        return tuple(_unmasked(copy, unkept) for copy in copies)
     return _merged_into_first(copies, tuple(change for change in changes if change))
 
 

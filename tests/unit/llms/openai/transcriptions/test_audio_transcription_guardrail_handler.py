@@ -1984,6 +1984,54 @@ class TestPIIMaskingScenario:
         assert result.polished_text == masked_polished
 
     @pytest.mark.asyncio
+    async def test_text_keeps_a_word_the_guardrail_kept_in_the_polished_copy_it_returned_alone(self):
+        class PolishedOnlyNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [inputs["texts"][-1].replace("John Smith", "[PERSON]")]}
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            TranscriptionResponse(
+                text="Hi, my name is John Smith. My email is john.smith at example.com. Thanks.",
+                polished_text="Hi, my name is John Smith. My email is john.smith@example.com. Thanks.",
+            ),
+            PolishedOnlyNameMask(guardrail_name="polished_only_name"),
+        )
+
+        assert result.text == "Hi, my name is [PERSON]. My email is john.smith at example.com. Thanks."
+        assert result.polished_text == "Hi, my name is [PERSON]. My email is john.smith@example.com. Thanks."
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("name", "text", "polished"),
+        [
+            (
+                "John Smith",
+                "Hi, my name is John Smith. My email is john.smith at example.com, John. Thanks.",
+                "Hi, my name is John Smith. My email is john.smith@example.com. Thanks.",
+            ),
+            ("Al", "Hi, I'm Al. It went Al fine.", "Hi, I'm Al. It went totally fine."),
+        ],
+    )
+    async def test_text_hides_a_masked_name_it_says_where_the_returned_polished_copy_does_not(
+        self, name: str, text: str, polished: str
+    ):
+        class PolishedOnlyNameMask(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [inputs["texts"][-1].replace(name, "[PERSON]")]}
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            TranscriptionResponse(text=text, polished_text=polished),
+            PolishedOnlyNameMask(guardrail_name="polished_only_name"),
+        )
+
+        assert name.split()[0].casefold() not in re.findall(r"[^\W_]+", result.text.casefold())
+        assert result.polished_text == polished.replace(name, "[PERSON]")
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("segment", "masked_segment"),
         [
