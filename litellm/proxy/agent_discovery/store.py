@@ -22,6 +22,10 @@ _SOURCE_NAME: Final = TypeAdapter[str](Name)
 class Store:
     def __init__(self, url: str) -> None:
         self._url = url
+        owner: Final = os.getenv("DISCOVERY_INSTALLATION")
+        self._installation = UUID(owner) if owner else None
+        self.worker_group = f"agent_discovery_{self._installation}" if self._installation else "agent_discovery"
+        self.last_tick: float | None = None
         self._slots: LifoQueue[Connection | None] = LifoQueue(2)
         self._slots.put(None)
         self._slots.put(None)
@@ -154,8 +158,16 @@ class Store:
                 (name,),
             ).fetchall()
 
-    def put(self, name: str, source: Source) -> DictRow:
+    def put(self, name: str, source: Source, expected_revision: int | None = None) -> DictRow:
         with self.connection() as conn:
+            if (
+                expected_revision is not None
+                and not conn.execute(
+                    "SELECT name FROM discovery.source WHERE name = %s AND revision = %s AND NOT managed FOR UPDATE",
+                    (name, expected_revision),
+                ).fetchone()
+            ):
+                raise ValueError("manual source revision conflict")
             self._put(conn, name, source, False)
             # Keep the row lock until the response has captured this writer's version.
             return self._sources(conn, name, 1, 0)[0]
@@ -168,9 +180,9 @@ class Store:
         definition: Final = Jsonb(source.model_dump())
         conn.execute(
             """INSERT INTO discovery.source(name, definition, managed, installation, revision, config_revision)
-               VALUES (%s,%s,%s,%s,%s,%s)
+               VALUES (%s,%s,%s,%s,CASE WHEN %s THEN %s ELSE nextval('discovery.manual_revision') END,%s)
                ON CONFLICT(name) DO NOTHING""",
-            (name, definition, managed, installation, revision, revision),
+            (name, definition, managed, installation, managed, revision, revision),
         )
         row: Final = conn.execute("SELECT * FROM discovery.source WHERE name = %s FOR UPDATE", (name,)).fetchone()
         if not row or row["managed"] != managed or row["installation"] != installation:
@@ -200,6 +212,7 @@ class Store:
             )
         conn.execute(
             """UPDATE discovery.source SET definition = %s, epoch = epoch + 1, needs_refresh = true,
+                   revision = CASE WHEN managed THEN revision ELSE nextval('discovery.manual_revision') END,
                    due = CASE WHEN failures > 0 THEN greatest(now(), coalesce(retry_until, due)) ELSE now() END,
                    scan = NULL, continuation = NULL, lease_until = NULL, pages = 0,
                    seen = '{}', failures = CASE WHEN coalesce(retry_until, due) > now() THEN failures ELSE 0 END,
@@ -208,7 +221,8 @@ class Store:
         )
 
     def reconcile(self, desired: Mapping[str, Source], installation: UUID, revision: int) -> None:
-        if revision < 1:
+        # Preserve exact Helm values and leave room for lifecycle events in bigint.
+        if not 1 <= revision <= 2**53 - 1:
             raise ValueError("invalid installation or revision")
         with self.connection() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(56290311)")
@@ -230,6 +244,7 @@ class Store:
                        config_revision = coalesce(config_revision, revision),
                        revision = revision + 1, lease_until = NULL
                    WHERE name = %s AND managed AND installation = %s AND revision = %s AND retired <> %s
+                     AND revision < 9223372036854775807
                    RETURNING scan, revision""",
                 (retired, name, installation, expected_revision, retired),
             ).fetchone()
