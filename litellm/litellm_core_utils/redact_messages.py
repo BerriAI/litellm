@@ -20,6 +20,7 @@ from pydantic_core import PydanticSerializationError, to_json, to_jsonable_pytho
 
 import litellm
 from litellm.constants import (
+    CACHE_HIT_MAY_KEEP_PROMPT_FIELDS,
     JSON_MODE_PREAMBLE_TEXT_KEY,
     REDACTED_BY_LITELLM,
     VLLM_PROMPT_DERIVED_FIELDS,
@@ -735,14 +736,28 @@ def _sets_prompt_field_param(params: Mapping[str, object]) -> bool:
     )
 
 
+def asks_for_prompt_derived_fields(params: Mapping[str, object]) -> bool:
+    extra_body: Final = _as_mapping(params.get("extra_body")) or {}
+    return _sets_prompt_field_param(params) or _sets_prompt_field_param(extra_body)
+
+
 def _requests_prompt_derived_fields(model_call_details: Mapping[str, object]) -> bool:
-    optional_params: Final = _as_mapping(model_call_details.get("optional_params")) or {}
-    extra_body: Final = _as_mapping(optional_params.get("extra_body")) or {}
-    return _sets_prompt_field_param(optional_params) or _sets_prompt_field_param(extra_body)
+    return asks_for_prompt_derived_fields(_as_mapping(model_call_details.get("optional_params")) or {})
+
+
+def _cache_hit_may_keep_prompt_derived_fields(model_call_details: Mapping[str, object]) -> bool:
+    litellm_params: Final = _as_mapping(model_call_details.get("litellm_params")) or {}
+    return litellm_params.get(CACHE_HIT_MAY_KEEP_PROMPT_FIELDS) is True
+
+
+def _may_carry_prompt_derived_fields(model_call_details: Mapping[str, object]) -> bool:
+    return _requests_prompt_derived_fields(model_call_details) or _cache_hit_may_keep_prompt_derived_fields(
+        model_call_details
+    )
 
 
 def logged_content_fingerprint(model_call_details: Mapping[str, object], result: object) -> bytes | None:
-    if not _requests_prompt_derived_fields(model_call_details):
+    if not _may_carry_prompt_derived_fields(model_call_details):
         return None
     try:
         return to_json((model_call_details.get("messages"), result), fallback=repr)
