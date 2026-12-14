@@ -2216,7 +2216,7 @@ class AmazonConverseConfig(BaseConfig):
         text_blocks: Final = self._converted_text_blocks(message)
         if not text_blocks:
             return None
-        note: Final = ChatCompletionTextObject(type="text", text=CONVERTED_SYSTEM_NOTE)
+        note: Final = ChatCompletionTextObject(type="text", text=f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n")
         body: Final = [
             note,
             *text_blocks,

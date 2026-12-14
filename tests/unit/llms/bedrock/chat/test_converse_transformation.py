@@ -5295,10 +5295,16 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
         ("system_after_assistant", ()),
         ("system_after_tool_result", ()),
         ("system_after_guarded_assistant", ()),
-        ("system_after_assistant_after_guarded_question", (_BLOCKED_QUESTION, CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
-        ("system_after_tool_result_after_guarded_question", (_BLOCKED_QUESTION, CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
+        (
+            "system_after_assistant_after_guarded_question",
+            (_BLOCKED_QUESTION, f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", _REPLY_RULE),
+        ),
+        (
+            "system_after_tool_result_after_guarded_question",
+            (_BLOCKED_QUESTION, f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", _REPLY_RULE),
+        ),
         ("user_turn", (_REPLY_RULE,)),
-        ("system_after_user_turn", ("Be brief.", CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
+        ("system_after_user_turn", ("Be brief.", f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", _REPLY_RULE)),
     ],
 )
 async def test_trailing_guard_wrap_never_shrinks_the_input_check_to_a_converted_system_turn(
@@ -11048,7 +11054,7 @@ def test_mid_conversation_system_list_content_with_cache_control():
     out_messages, system_blocks = config._transform_system_message(messages)
     assert system_blocks == []
     blocks = out_messages[1]["content"]
-    assert blocks[0]["text"] == CONVERTED_SYSTEM_NOTE
+    assert blocks[0]["text"].strip() == CONVERTED_SYSTEM_NOTE
     assert blocks[1] == {
         "type": "text",
         "text": "keep this",
@@ -14620,3 +14626,30 @@ def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
     assert "foo" not in request.get("additionalModelRequestFields", {}), (
         f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "system_content",
+    [
+        "# Context\nThe user is on the confirmation step.",
+        [{"type": "text", "text": "# Context\nThe user is on the confirmation step."}],
+    ],
+    ids=["string_content", "list_content"],
+)
+def test_mid_conversation_system_text_is_separated_from_the_user_text_it_merges_into(
+    system_content: str | list[dict[str, str]],
+):
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.openai.gpt-6-luna",
+        messages=[
+            {"role": "system", "content": "Call submit_code with exactly what the user typed."},
+            {"role": "assistant", "content": "Please type your confirmation code."},
+            {"role": "user", "content": "QWERTY"},
+            {"role": "system", "content": system_content},
+        ],
+        optional_params={},
+        litellm_params={},
+    )
+    merged_turn_text: Final = "".join(block["text"] for block in request["messages"][-1]["content"])
+    pieces: Final = ("QWERTY", CONVERTED_SYSTEM_NOTE, "# Context\nThe user is on the confirmation step.")
+    assert re.fullmatch(r"\s+".join(map(re.escape, pieces)), merged_turn_text.strip()), merged_turn_text
