@@ -1181,6 +1181,33 @@ def test_public_agent_hub_serializes_http_security_scheme_without_bearer_format(
     assert "bearerFormat" not in scheme
 
 
+def test_public_agent_hub_keeps_the_existing_api_key_location_field():
+    from litellm.types.agents import AgentResponse
+
+    agent = AgentResponse(
+        agent_id="agent-123",
+        agent_name="invoice",
+        agent_card_params={
+            "name": "invoice",
+            "url": "https://example.com/a2a",
+            "securitySchemes": {"key": {"type": "apiKey", "name": "Location", "in_": "header"}},
+        },
+    )
+    app = FastAPI()
+    app.include_router(router)
+    with (
+        patch("litellm.public_agent_groups", ["finance"]),
+        patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as registry,
+    ):
+        registry.get_public_agent_list.return_value = [agent]
+        registry.ids_for_agent.return_value = frozenset({"finance"})
+        response = TestClient(app).get("/public/agent_hub")
+
+    assert response.status_code == 200
+    assert response.json()[0]["securitySchemes"]["key"]["in_"] == "header"
+    assert "in_" in app.openapi()["components"]["schemas"]["APIKeySecurityScheme"]["required"]
+
+
 def test_public_agent_hub_returns_empty_when_no_public_groups():
     app = FastAPI()
     app.include_router(router)

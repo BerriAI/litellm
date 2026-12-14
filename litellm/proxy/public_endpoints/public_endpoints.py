@@ -336,6 +336,7 @@ def _with_legacy_health(row: HubRow, health_checks_map: Mapping[str, Mapping[str
     "/public/agent_hub",
     tags=["[beta] Agents", "public"],
     response_model=list[AgentCard],
+    response_model_by_alias=False,  # Existing hub clients read API key locations as in_.
 )
 async def get_agents(request: Request):
     import litellm

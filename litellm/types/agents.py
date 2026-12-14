@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, StrictInt, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, PrivateAttr, StrictInt, field_validator, with_config
 from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel, LiteLLMPydanticObjectBase
@@ -52,6 +52,8 @@ class SecuritySchemeBase(TypedDict, total=False):
     description: str | None
 
 
+# Keep the public hub schema stable while accepting the A2A spelling on input.
+@with_config(ConfigDict(json_schema_mode_override="validation"))
 class APIKeySecurityScheme(SecuritySchemeBase, total=False):
     """Defines a security scheme using an API key."""
 
@@ -59,7 +61,7 @@ class APIKeySecurityScheme(SecuritySchemeBase, total=False):
     in_: Required[
         Annotated[
             Literal["query", "header", "cookie"],
-            Field(validation_alias=AliasChoices("in", "in_"), serialization_alias="in"),
+            Field(validation_alias=AliasChoices("in_", "in"), serialization_alias="in"),
         ]
     ]
     name: Required[str]
