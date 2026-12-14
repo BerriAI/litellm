@@ -2632,6 +2632,21 @@ def test_transform_request_keeps_only_non_whitespace_system_blocks() -> None:
     assert request["system"] == [{"type": "text", "text": "  Reply in French.  "}]
 
 
+def test_transform_request_keeps_non_string_system_text_for_provider_validation() -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[
+            {"role": "system", "content": [{"type": "text", "text": 123}]},
+            {"role": "user", "content": "Hello"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["system"] == [{"type": "text", "text": 123}]
+
+
 def test_translate_system_message_preserves_valid_content():
     """
     Test that translate_system_message preserves valid system message content.

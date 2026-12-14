@@ -2598,7 +2598,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 elif isinstance(message["content"], list):
                     for _content in message["content"]:
                         text_value = _content.get("text")
-                        if _content.get("type") == "text" and not (isinstance(text_value, str) and text_value.strip()):
+                        is_blank_text = not text_value.strip() if isinstance(text_value, str) else not text_value
+                        if _content.get("type") == "text" and is_blank_text:
                             continue
                         if (
                             self.should_strip_billing_metadata()
