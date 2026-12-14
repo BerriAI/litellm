@@ -7356,7 +7356,7 @@ def test_dispatched_url_model_returns_none_when_completion_model_overrides(
     from litellm.proxy.common_utils.http_parsing_utils import dispatched_url_model
 
     monkeypatch.setattr(litellm, "check_url_model_against_key_models", True)
-    monkeypatch.setattr(proxy_server, "general_settings_view", lambda: {"completion_model": "forced-model"})
+    monkeypatch.setitem(proxy_server.general_settings, "completion_model", "forced-model")
     request: Final = _url_model_request(
         endpoint=proxy_server.chat_completion,
         path_params={"model": "url-model"},
@@ -7469,8 +7469,8 @@ async def test_resolve_per_request_model_group_alias_does_not_reapply_key_aliase
 
     router: Final = Router(
         model_list=[
-            {"model_name": "restricted", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-test-fake"}},
-            {"model_name": "other", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-test-fake"}},
+            {"model_name": "restricted", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}},
+            {"model_name": "other", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}},
         ]
     )
     router_settings: Final[dict[str, object]] = {"model_group_alias": {"entry": "restricted"}}
