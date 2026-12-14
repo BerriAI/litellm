@@ -132,6 +132,7 @@ class BaseRoutingStrategy(ABC):
 
             if len(self.redis_increment_operation_queue) > 0:
                 queued: Final = tuple(self.redis_increment_operation_queue)
+                self.redis_increment_operation_queue = []
                 compressed_queue: Final = tuple(
                     CounterIncrement(
                         counter=counter,
@@ -142,8 +143,6 @@ class BaseRoutingStrategy(ABC):
                 )
 
                 increment_result: Final = await self.usage.increment_remote(compressed_queue)
-
-                self.redis_increment_operation_queue = self.redis_increment_operation_queue[len(queued) :]
 
                 if increment_result is not None:
                     return_result = {op.counter: total for op, total in zip(compressed_queue, increment_result)}
