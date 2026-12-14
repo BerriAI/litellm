@@ -888,10 +888,18 @@ def _every_tool_use_unavailable(
     return {tool_use.id: _unavailable(reason) for tool_use in tool_uses}
 
 
+def _keep_backend_safeguard_results(results: object) -> bool:
+    match results:
+        case None | [{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}]:
+            return False
+        case _:
+            return True
+
+
 async def with_safeguard_results(
     response: AnthropicMessagesResponse, evaluator: SafeguardsEvaluator | None
 ) -> AnthropicMessagesResponse:
-    if evaluator is None or response.get("safeguard_results") is not None:
+    if evaluator is None or _keep_backend_safeguard_results(response.get("safeguard_results")):
         return response
     blocks: Final = tuple(response.get("content") or ())
     cut_off_index: Final = len(blocks) - 1 if response.get("stop_reason") == "max_tokens" else None
@@ -957,7 +965,7 @@ class StreamedSafeguardResults:
         stop_reason: Final = delta.get("stop_reason") if delta is not None else None
         if delta is None or stop_reason is None or self._backend_answered:
             return event
-        if delta.get("safeguard_results") is not None:
+        if _keep_backend_safeguard_results(delta.get("safeguard_results")):
             self._backend_answered = True
             return event
         results: Final = await self._evaluated_once(self._evaluator, stop_reason == "max_tokens")

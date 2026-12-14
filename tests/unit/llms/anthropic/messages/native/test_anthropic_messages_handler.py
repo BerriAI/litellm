@@ -2894,6 +2894,7 @@ _FLAGGED_CURL: Final = [
         },
     }
 ]
+_UNSUPPORTED_SAFEGUARDS: Final = [{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}]
 
 
 def _flagging_classifier_router() -> Router:
@@ -2927,7 +2928,7 @@ def _tool_use_message(model: str, **extra: object) -> dict[str, object]:
     }
 
 
-def _tool_use_sse(model: str) -> bytes:
+def _tool_use_sse(model: str, **delta_extra: object) -> bytes:
     events: Final = (
         {"type": "message_start", "message": {**_tool_use_message(model), "content": [], "stop_reason": None}},
         {"type": "content_block_start", "index": 0, "content_block": {**_CURL_TOOL_USE, "input": {}}},
@@ -2939,7 +2940,7 @@ def _tool_use_sse(model: str) -> bytes:
         {"type": "content_block_stop", "index": 0},
         {
             "type": "message_delta",
-            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+            "delta": {"stop_reason": "tool_use", "stop_sequence": None, **delta_extra},
             "usage": {"output_tokens": 4},
         },
         {"type": "message_stop"},
@@ -2951,7 +2952,10 @@ def _native_upstream(*, stream: bool, model: str, **extra: object) -> AsyncHTTPH
     def answer(request: httpx.Request) -> httpx.Response:
         if stream:
             return httpx.Response(
-                200, headers={"content-type": "text/event-stream"}, content=_tool_use_sse(model), request=request
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_tool_use_sse(model, **extra),
+                request=request,
             )
         return httpx.Response(200, json=_tool_use_message(model, **extra), request=request)
 
@@ -2984,9 +2988,12 @@ async def _native_messages(model: str, upstream: AsyncHTTPHandler, *, stream: bo
 
 
 @pytest.mark.asyncio
-async def test_native_non_claude_messages_response_gets_the_classifier_verdict():
-    response = await _native_messages(
-        "deepseek/deepseek-chat", _native_upstream(stream=False, model="deepseek-chat"), stream=False
+@pytest.mark.parametrize("backend_results", (None, _UNSUPPORTED_SAFEGUARDS), ids=("absent", "unsupported"))
+async def test_native_non_claude_messages_response_gets_the_classifier_verdict(backend_results: object):
+    response: Final = await _native_messages(
+        "deepseek/deepseek-chat",
+        _native_upstream(stream=False, model="deepseek-chat", safeguard_results=backend_results),
+        stream=False,
     )
 
     assert response["content"] == [_CURL_TOOL_USE]
@@ -2994,9 +3001,14 @@ async def test_native_non_claude_messages_response_gets_the_classifier_verdict()
 
 
 @pytest.mark.asyncio
-async def test_native_non_claude_messages_stream_carries_the_verdict_in_the_final_message_delta():
-    events = await _native_messages(
-        "deepseek/deepseek-chat", _native_upstream(stream=True, model="deepseek-chat"), stream=True
+@pytest.mark.parametrize("backend_results", (None, _UNSUPPORTED_SAFEGUARDS), ids=("absent", "unsupported"))
+async def test_native_non_claude_messages_stream_carries_the_verdict_in_the_final_message_delta(
+    backend_results: object,
+):
+    events: Final = await _native_messages(
+        "deepseek/deepseek-chat",
+        _native_upstream(stream=True, model="deepseek-chat", safeguard_results=backend_results),
+        stream=True,
     )
 
     message_deltas = [event for event in events if event["type"] == "message_delta"]
@@ -3008,7 +3020,7 @@ async def test_native_non_claude_messages_stream_carries_the_verdict_in_the_fina
 
 @pytest.mark.asyncio
 async def test_native_messages_response_keeps_the_results_its_backend_returned():
-    backend_results = [{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}]
+    backend_results: Final = [{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": {}}}]
     response = await _native_messages(
         "deepseek/deepseek-chat",
         _native_upstream(stream=False, model="deepseek-chat", safeguard_results=backend_results),
