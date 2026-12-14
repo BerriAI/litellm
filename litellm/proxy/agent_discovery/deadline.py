@@ -67,15 +67,16 @@ def _receive(child: subprocess.Popen[bytes], payload: bytes, deadline: float) ->
         if isinstance(error, subprocess.TimeoutExpired):
             raise TimeoutError("discovery page deadline exceeded") from None
         raise
+    # A completed retry response can still protect aliases when this process resumes late.
+    if child.returncode in (4, 5):
+        failure: Final = Throttled if child.returncode == 4 else Retryable
+        raise failure(output.decode("ascii"))
     if time.monotonic() >= deadline:
         raise TimeoutError("discovery page deadline exceeded")
     if child.returncode == 2:
         raise PermissionError
     if child.returncode == 3:
         raise ValueError("invalid provider page")
-    if child.returncode in (4, 5):
-        failure: Final = Throttled if child.returncode == 4 else Retryable
-        raise failure(output.decode("ascii"))
     if child.returncode:
         raise OSError("discovery reader failed")
     return Page.model_validate_json(output)
