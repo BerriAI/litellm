@@ -342,6 +342,7 @@
         const platform = providers[scan.provider];
         const published = Boolean(scan.active_scan && scan.published_at);
         const scope = [scan.account, scan.project, scan.region].filter(Boolean).join(" · ") || scan.source;
+        const scopeId = JSON.stringify([scan.provider, scan.source, scan.account, scan.project, scan.region]);
         const stale = published && (scan.stale !== false || scan.retired || !scan.enabled || scan.last_error);
         const absent = published && !stale && registered === 0 && database_backed === true && database_empty === true;
         const status = absent ? "Ungoverned in this database" : "Unknown";
@@ -402,7 +403,9 @@
         el("rows").replaceChildren();
         if (
           el("detail").open &&
-          (!published || !scan.agents.some((agent) => agent.id === el("detail").dataset.agent))
+          (!published ||
+            el("detail").dataset.scope !== scopeId ||
+            !scan.agents.some((agent) => agent.id === el("detail").dataset.agent))
         ) {
           el("detail").close();
         }
@@ -423,6 +426,7 @@
             ];
             el("facts").replaceChildren(...facts.flatMap(([label, value]) => [node("dt", label), node("dd", value)]));
             el("detail").dataset.agent = agent.id;
+            el("detail").dataset.scope = scopeId;
             if (!el("detail").open) el("detail").showModal();
           }
           if (el("detail").open && el("detail").dataset.agent === agent.id) show();
@@ -474,11 +478,11 @@
           if (!response.ok) throw Error();
           const snapshot = await response.json();
           if (offset && (snapshot.inventory.total <= offset || lastScan !== snapshot.inventory.active_scan)) {
+            el("detail").close();
             offset = 0;
             setTimeout(load, 0);
             return;
           }
-          if (lastScan !== snapshot.inventory.active_scan) el("detail").close();
           lastScan = snapshot.inventory.active_scan;
           render(snapshot);
           el("login").hidden = el("issue").hidden = true;
