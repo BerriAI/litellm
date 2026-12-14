@@ -4,7 +4,7 @@ import json
 import logging
 import traceback
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from typing import Final, Literal, cast
@@ -1553,20 +1553,37 @@ def test_a_tool_result_that_names_no_call_keeps_its_place_among_reordered_result
     ]
 
 
-def test_tool_results_for_calls_that_share_an_id_keep_their_arrival_order() -> None:
-    shared_id_call: Final = {**_weather_call("Paris"), "id": "get_weather"}
+@pytest.mark.parametrize(
+    ("call_ids", "result_ids"),
+    [
+        pytest.param(("call_a", "call_b", "call_a"), ("call_a", "call_b", "call_a"), id="two calls share an id"),
+        pytest.param(("call_a", "call_a", "call_a"), ("call_a", "call_a", "call_a"), id="every call shares an id"),
+        pytest.param(("call_a", "call_b", "call_c"), ("call_a", "call_a", "call_c"), id="one call answered twice"),
+    ],
+)
+def test_tool_results_whose_ids_repeat_keep_their_arrival_order(
+    call_ids: Sequence[str], result_ids: Sequence[str]
+) -> None:
+    cities: Final = ("Paris", "Rome", "Oslo")
     messages: Final = [
-        {"role": "user", "content": "Weather in Paris, twice?"},
-        {"role": "assistant", "content": None, "tool_calls": [shared_id_call, shared_id_call]},
-        {"role": "tool", "tool_call_id": "get_weather", "content": "18C"},
-        {"role": "tool", "tool_call_id": "get_weather", "content": "19C"},
+        {"role": "user", "content": "Weather in Paris, Rome, and Oslo?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{**_weather_call(city), "id": call_id} for city, call_id in zip(cities, call_ids)],
+        },
+        *(
+            {"role": "tool", "tool_call_id": result_id, "content": content}
+            for result_id, content in zip(result_ids, ("18C", "24C", "2C"))
+        ),
     ]
 
     contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
 
     assert [part["function_response"]["response"] for part in contents[2]["parts"]] == [
         {"content": "18C"},
-        {"content": "19C"},
+        {"content": "24C"},
+        {"content": "2C"},
     ]
 
 

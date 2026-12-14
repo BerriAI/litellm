@@ -33,7 +33,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import is_blank_co
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
     GeminiMediaSource,
-    answered_tool_call_index,
+    answered_tool_call_indexes,
     checked_gemini_video_part,
     convert_to_anthropic_image_obj,
     convert_to_gemini_tool_call_invoke,
@@ -1249,17 +1249,22 @@ def _gemini_blank_last_user_turn(
     return ContentType(role="user", parts=[PartType(text=" ")])
 
 
-def _answered_call_index(tool_result: Mapping[str, object], calling_message: Mapping[str, object] | None) -> int | None:
+def _answered_call_index(
+    tool_result: Mapping[str, object],
+    calling_message: Mapping[str, object] | None,
+    answered: Collection[int | None],
+) -> int | None:
     tool_calls: Final = cast(  # cast-ok: the caller builds this list from typed tool calls
         Sequence[Mapping[str, object]], (calling_message or {}).get("tool_calls") or ()
     )
-    return answered_tool_call_index(tool_result.get("tool_call_id"), tool_calls)
+    indexes: Final = answered_tool_call_indexes(tool_result.get("tool_call_id"), tool_calls)
+    return next((index for index in indexes if index not in answered), None)
 
 
 def _in_tool_call_order(results: Sequence[tuple[int | None, Sequence[PartType]]]) -> Sequence[PartType]:
     """Gemini pairs id-less functionResponse parts with functionCall parts by position.
 
-    A result that names no call keeps the slot it arrived in, the rest fill the other slots in call order.
+    A result that names no unanswered call keeps the slot it arrived in, the rest fill the other slots in call order.
     """
     matched: Final = iter(
         sorted(((index, parts) for index, parts in results if index is not None), key=lambda result: result[0])
@@ -1502,7 +1507,11 @@ def gemini_convert_messages_with_history(
                 )
                 tool_call_responses.append(
                     (
-                        _answered_call_index(messages[msg_i], last_message_with_tool_calls),
+                        _answered_call_index(
+                            messages[msg_i],
+                            last_message_with_tool_calls,
+                            {index for index, _ in tool_call_responses},
+                        ),
                         _part if isinstance(_part, list) else (_part,),
                     )
                 )
