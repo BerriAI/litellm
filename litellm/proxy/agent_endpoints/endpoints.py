@@ -442,7 +442,9 @@ async def agent_discovery_inventory(
     source: Final = os.getenv("DISCOVERY_UI_SOURCE")
     token: Final = os.getenv("DISCOVERY_VIEW_TOKEN")
     transport: Final = getattr(request.state, "inventory_transport", None)
-    if is_admin_ui_disabled() or not endpoint or not source or not token:
+    if is_admin_ui_disabled():
+        raise HTTPException(404, "Admin UI disabled")
+    if not endpoint or not source or not token:
         raise HTTPException(404, "Agent discovery is not configured")
     if transport is None:
         raise HTTPException(503, "Discovery inventory transport unavailable")
