@@ -4,6 +4,7 @@ Unit tests for SambaNova chat message transformation
 
 import asyncio
 import importlib
+from typing import Final
 
 import pytest
 
@@ -110,24 +111,52 @@ class TestSambanovaContentListHandling:
         assert transformed_messages[3]["content"] == "I'm in San Francisco"
 
     @pytest.mark.parametrize("is_async", [False, True])
-    def test_content_list_with_image_reaches_the_request_intact(self, is_async: bool):
-        image_content = [
-            {"type": "text", "text": "What is in this image?"},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}},
-        ]
-        messages = [
+    @pytest.mark.parametrize("image_url", ["data:image/png;base64,aGVsbG8=", {"url": "data:image/png;base64,aGVsbG8="}])
+    def test_user_content_list_of_text_and_images_reaches_the_request(self, is_async: bool, image_url: object):
+        text_part: Final = {"type": "text", "text": "What is in this image?"}
+        messages: Final = [
             {"role": "system", "content": [{"type": "text", "text": "You describe images."}]},
-            {"role": "user", "content": image_content},
+            {"role": "user", "content": [text_part, {"type": "image_url", "image_url": image_url}]},
         ]
 
-        transformed = SambanovaConfig().transform_messages(
+        transformed: Final = SambanovaConfig().transform_messages(
             messages=messages, model="sambanova/gemma-4-31B-it", is_async=is_async
         )
-        transformed_messages = asyncio.run(transformed) if is_async else transformed
+        transformed_messages: Final = asyncio.run(transformed) if is_async else transformed
 
         assert transformed_messages == [
             {"role": "system", "content": "You describe images."},
-            {"role": "user", "content": image_content},
+            {
+                "role": "user",
+                "content": [text_part, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}],
+            },
+        ]
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_other_content_lists_are_still_sent_as_strings(self, is_async: bool):
+        image_part: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}
+        messages: Final = [
+            {"role": "user", "content": [{"text": "untyped "}, {"type": "input_text", "text": "text parts"}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "a chart"}, image_part]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "a clip"},
+                    image_part,
+                    {"type": "input_audio", "input_audio": {"data": "aGVsbG8=", "format": "wav"}},
+                ],
+            },
+        ]
+
+        transformed: Final = SambanovaConfig().transform_messages(
+            messages=messages, model="sambanova/gemma-4-31B-it", is_async=is_async
+        )
+        transformed_messages: Final = asyncio.run(transformed) if is_async else transformed
+
+        assert transformed_messages == [
+            {"role": "user", "content": "untyped text parts"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a chart"},
+            {"role": "user", "content": "a clip"},
         ]
 
 
