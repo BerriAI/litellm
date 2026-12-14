@@ -572,3 +572,23 @@ def test_cross_page_vertex_project_change_discards_the_whole_scan(store):
     assert store.commit(store.claim(), vertex(111, 2, "last"))
     assert store.commit(store.claim(), vertex(111, 3))
     assert sorted(names(store)) == ["2", "3"]
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_partial_rollout_rejects_mixed_staged_vertex_projects(store, empty):
+    store.put("blue", SOURCE)
+    assert store.commit(store.claim(), page("prior"))
+    store.sync("blue")
+    first = store.claim()
+    prefix = "projects/111/locations/us-central1/reasoningEngines/"
+    assert store.commit(first, page(prefix + "1", "next"))
+    # Simulate a page accepted by an older worker that checked only one page at a time.
+    with store.connection() as conn:
+        conn.execute(
+            "INSERT INTO discovery.agent (scan, external_id, name) VALUES (%s, %s, %s)",
+            (first.scan, "projects/222/locations/us-central1/reasoningEngines/2", "foreign"),
+        )
+    terminal = Page(agents=()) if empty else page(prefix + "3")
+    assert not store.commit(store.claim(), terminal)
+    assert names(store) == ["prior"]
+    assert store.runs("blue")[0]["error"] == "invalid_page"

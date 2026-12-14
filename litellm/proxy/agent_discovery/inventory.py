@@ -142,7 +142,21 @@ class Inventory(Store):
     @staticmethod
     def _same_project(conn: Connection, claim: Claim, page: Page) -> bool:
         # The parser has already checked every resource path and project on this page.
-        if claim.source.provider != "vertex_ai" or not claim.cursor or not page.agents:
+        if claim.source.provider != "vertex_ai" or not claim.cursor:
+            return True
+        if not page.cursor:
+            # An older worker may have staged mixed projects. Check the whole scan once.
+            checked: Final = conn.execute(
+                """SELECT min(project) IS NOT DISTINCT FROM max(project) AS consistent
+                   FROM (
+                       SELECT split_part(external_id, '/', 2) COLLATE "C" AS project
+                       FROM discovery.agent WHERE scan = %s
+                       UNION ALL SELECT split_part(%s::text, '/', 2)
+                   ) AS projects""",
+                (claim.scan, page.agents[0].external_id if page.agents else None),
+            ).fetchone()
+            return checked is not None and checked["consistent"] is True
+        if not page.agents:
             return True
         first: Final = conn.execute(
             """SELECT split_part(external_id, '/', 2) = split_part(%s, '/', 2) AS same_project
