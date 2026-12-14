@@ -81,6 +81,7 @@ from litellm.constants import (
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
 from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
 from litellm.integrations.otel.runtime import background_job_span, seed_request_identity
 from litellm.litellm_core_utils.bug_report import (
@@ -248,6 +249,7 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_stream_output_texts,
 )
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.stream_usage_chunks import (
     RecordsPartialStreamUsage,
     partial_usage_recorder,
@@ -384,6 +386,8 @@ from litellm.proxy.v2_proxy_fields import (
     post_call_facts,
     proxy_call_facts,
 )
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.end_user_repository import EndUserRepository
@@ -427,6 +431,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
     from litellm.models.team import LiteLLM_TeamTableCachedObj
+    from litellm.models.verification_token import LiteLLM_VerificationToken
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction, UnwrittenTurns
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
@@ -467,6 +472,7 @@ _VIEW_SETUP_GATE_PROBE_ROWS: Final = TypeAdapter(tuple[Mapping[str, bool], ...])
 _DELEGATED_ATTRIBUTE: Final = TypeAdapter(object)
 _DECODED_JSON: Final = TypeAdapter(object)
 
+_KeyRow: TypeAlias = "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken"
 _ViewSetupOutcome: TypeAlias = Literal["ready", "timed_out"]
 _ViewSetupAttempt: TypeAlias = Literal["ready", "table_missing"] | Exception
 
@@ -728,7 +734,7 @@ class _StreamIteratorHook(Protocol[_T]):
     def __call__(self, *, response: AsyncIterator[_T]) -> AsyncIterator[_T]: ...
 
 
-class _BudgetAlertEmailer(Protocol):
+class BudgetAlertEmailer(Protocol):
     async def budget_alerts(
         self,
         type: Literal[
@@ -1490,7 +1496,10 @@ def _billed_across_attempts(
     )
     attempts: Final = (*failed_attempts, *this_attempt)
     return (
-        BaseTokenUsageProcessor.combine_usage_objects([usage for usage, _ in attempts]),
+        usage_with_service_tier(
+            BaseTokenUsageProcessor.combine_usage_objects([usage for usage, _ in attempts]),
+            served_service_tier(None, attempts[-1][0]) if attempts else None,
+        ),
         sum(response_cost for _, response_cost in attempts),
     )
 
@@ -1756,6 +1765,17 @@ def _routed_attempt_identity(
     )
 
 
+def _final_attempt_identity(
+    litellm_params: Mapping[str, object] | None, deployment_id: str | None
+) -> tuple[str | None, int | None]:
+    client_seen: Final = _client_seen_record(litellm_params)
+    return (
+        _attempt_identity(client_seen)
+        if client_seen is not None
+        else _routed_attempt_identity(litellm_params, deployment_id)
+    )
+
+
 def _billed_earlier_attempts(
     model_call_details: Mapping[str, object],
     litellm_params: Mapping[str, object] | None,
@@ -1773,12 +1793,7 @@ def _billed_earlier_attempts(
     input rate (else the cost map's rate for the record's own ``base_model`` or model, which a
     fallback hop can make a different model). Only the exception class survives on the record, so a
     connect timeout is billed too; any other failure class is not."""
-    client_seen: Final = _client_seen_record(litellm_params)
-    final_identity: Final = (
-        _attempt_identity(client_seen)
-        if client_seen is not None
-        else _routed_attempt_identity(litellm_params, deployment_id)
-    )
+    final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
         _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
         for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity))
@@ -2378,17 +2393,16 @@ def _proxy_only_error_log_fields(
     )
 
 
-def _attribution_to_the_fallback_that_answered_without_an_image(
-    request_data: Mapping[str, object], standard_logging_object: object, client_seen: Mapping[str, object] | None
+def _attribution_to_the_deployment_that_answered(
+    request_data: Mapping[str, object], standard_logging_object: object, answered_id: str | None
 ) -> Mapping[str, object]:
+    logged: Final = _as_str_mapping(standard_logging_object)
+    if answered_id is None or not logged or answered_id == logged.get("model_id"):
+        return _EMPTY_LIFT
     from litellm.proxy.hooks.proxy_track_cost_callback import deployment_attribution
     from litellm.proxy.proxy_server import llm_router
 
-    logged: Final = _as_str_mapping(standard_logging_object)
-    answered_id: Final = None if client_seen is None else _record_deployment_id(client_seen)
-    if llm_router is None or answered_id is None:
-        return _EMPTY_LIFT
-    if not logged or answered_id == logged.get("model_id"):
+    if llm_router is None:
         return _EMPTY_LIFT
     deployment: Final = llm_router.registry().deployment(answered_id)
     if deployment is None:
@@ -2482,11 +2496,15 @@ def _failure_fields_to_lift(
             _logging_obj.cost_allowance_allocation if isinstance(_logging_obj, Logging) else None,
         ),
     )
+    _lifted_cost: Final = None if _usage_to_lift is None else _usage_to_lift[1]
     _attribution: Final = (
-        _attribution_to_the_fallback_that_answered_without_an_image(
-            request_data, _model_call_details.get("standard_logging_object"), _client_seen
+        _attribution_to_the_deployment_that_answered(
+            request_data,
+            _model_call_details.get("standard_logging_object"),
+            _final_attempt_identity(_litellm_params, _deployment_id)[0],
         )
-        if answered_without_an_image
+        if (answered_without_an_image and _client_seen is not None)
+        or (isinstance(_lifted_cost, int | float) and _lifted_cost > 0)
         else _EMPTY_LIFT
     )
     return MappingProxyType({**{key: value for key, value in _entries if value is not None}, **_attribution})
@@ -2767,6 +2785,18 @@ async def run_hook_subscribers(
     _ = kwargs_after(raise_v2_abort(result))
 
 
+def _charged_end_user(user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    return None if litellm.disable_end_user_cost_tracking else user_api_key_dict.end_user_id
+
+
+def _charged_failure_costs(
+    request_data: Mapping[str, object], original_exception: Exception, user_api_key_dict: UserAPIKeyAuth
+) -> tuple[float, ...]:
+    from litellm.proxy.hooks.proxy_track_cost_callback import charged_failure_rows
+
+    return tuple(row.cost for row in charged_failure_rows(request_data, original_exception, user_api_key_dict))
+
+
 class ProxyLogging:
     """
     Logging/Custom Handlers for proxy.
@@ -2808,7 +2838,7 @@ class ProxyLogging:
             alerting=self.alerting,
             internal_usage_cache=self.internal_usage_cache.dual_cache,
         )
-        self.email_logging_instance: _BudgetAlertEmailer | None = None
+        self.email_logging_instance: BudgetAlertEmailer | None = None
         if BaseEmailLogger is not None:
             email_logger_class: Final = _get_email_logger_class()
             if email_logger_class is not None:
@@ -2957,7 +2987,9 @@ class ProxyLogging:
             self.internal_usage_cache.dual_cache.redis_cache = redis_cache
             self.file_usage_cache.dual_cache.redis_cache = redis_cache
             self.message_thread_owner_cache.dual_cache.redis_cache = redis_cache
-            self.db_spend_update_writer.redis_update_buffer.redis_cache = redis_cache
+            self.db_spend_update_writer.redis_update_buffer.buffer = TransactionBufferStore(
+                connect(redis_cache).transaction_buffer()
+            )
             self.db_spend_update_writer.pod_lock_manager.redis_cache = redis_cache
 
     def _add_proxy_hooks(self, llm_router: Router | None = None):
@@ -5319,6 +5351,11 @@ class ProxyLogging:
         # Remove before callbacks iterate — not serialisable
         request_data.pop("litellm_logging_obj", None)
 
+        charged_costs_to_alert: Final = (
+            _charged_failure_costs(_REQUEST_FIELDS.validate_python(request_data), original_exception, user_api_key_dict)
+            if self._alerts_customer_spend(user_api_key_dict)
+            else ()
+        )
         redacted_traceback_str: Final = redact_string(traceback_str) if traceback_str is not None else None
 
         callbacks: Final = litellm.callbacks
@@ -5328,6 +5365,7 @@ class ProxyLogging:
                 await self._post_call_failure_one(
                     run, request_data, user_api_key_dict, redacted_traceback_str, callback, request_data
                 )
+            self._alert_charged_failure_spend(user_api_key_dict, charged_costs_to_alert)
             return run.transformed
         await run_hook_subscribers(
             hook_subscribers(Hook.post_call_failure, callbacks, admit=Admit.every_entry),
@@ -5345,7 +5383,30 @@ class ProxyLogging:
             on_abort=partial(_keep_v2_abort, run),
             call=partial(post_call_facts, request_data, user_api_key_dict, logging_obj),
         )
+        self._alert_charged_failure_spend(user_api_key_dict, charged_costs_to_alert)
         return run.transformed
+
+    def _alerts_customer_spend(self, user_api_key_dict: UserAPIKeyAuth) -> bool:
+        return (
+            "webhook" in (self.slack_alerting_instance.alerting or ())
+            and _charged_end_user(user_api_key_dict) is not None
+            and not ProxyUpdateSpend.disable_spend_updates()
+        )
+
+    def _alert_charged_failure_spend(self, user_api_key_dict: UserAPIKeyAuth, charged_costs: Sequence[float]) -> None:
+        if not charged_costs:
+            return
+        _ = spawn_logging_task(
+            asyncio.get_running_loop(),
+            self.slack_alerting_instance.customer_spend_alert(
+                token=LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
+                key_alias=user_api_key_dict.key_alias,
+                end_user_id=_charged_end_user(user_api_key_dict),
+                response_cost=sum(charged_costs),
+                max_budget=user_api_key_dict.end_user_max_budget,
+            ),
+            task_name="customer spend alert",
+        )
 
     async def _post_call_failure_one(
         self,
@@ -6712,8 +6773,8 @@ class ProxyLogging:
             return False
         _args: Final[tuple[object, ...] | None] = getattr(logging_obj, "_deferred_stream_complete_args", None)
         match _args:
-            case (ModelResponse(), *_) if (held := held_round_spend(logging_obj)) is not None:
-                logging_obj.record_billed_rounds_for_failure(held)
+            case (ModelResponse() as assembled, *_) if (held := held_round_spend(logging_obj)) is not None:
+                logging_obj.record_billed_rounds_for_failure(held, served_service_tier(assembled, None))
             case (ModelResponse() as assembled, True, *_):
                 logging_obj.record_assembled_response_for_failure(assembled, cache_hit=True)
             case (ModelResponse() as assembled, *_) if stream_served_from_cache(stream):
@@ -7720,6 +7781,98 @@ class PrismaClient:
 
             raise e
 
+    @overload
+    async def get_data(
+        self,
+        *,
+        user_id: str | None,
+        table_name: Literal["user"] | None = None,
+        query_type: Literal["find_unique"] = "find_unique",
+    ) -> "prisma_models.LiteLLM_UserTable | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        token: str,
+        table_name: Literal["key"],
+        query_type: Literal["find_unique"] = "find_unique",
+    ) -> _KeyRow: ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["key"],
+        query_type: Literal["find_all"],
+        token: str | list[str] | None = None,
+        user_id: str | None = None,
+        team_id: str | None = None,
+        expires: datetime | None = None,
+        reset_at: datetime | None = None,
+        limit: int | None = None,
+    ) -> "Sequence[_KeyRow] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        key_val: Mapping[str, object],
+        table_name: Literal["user"],
+        query_type: Literal["find_all"],
+    ) -> "Sequence[prisma_models.LiteLLM_UserTable] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["user"],
+        query_type: Literal["find_all"],
+        reset_at: datetime,
+        limit: int | None = None,
+    ) -> "Sequence[prisma_models.LiteLLM_UserTable] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["user"],
+        query_type: Literal["find_all"],
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> Sequence[Mapping[str, object]] | None: ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        team_id: str | None,
+        table_name: Literal["team"],
+        query_type: Literal["find_unique"],
+    ) -> "prisma_models.LiteLLM_TeamTable | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["team"],
+        query_type: Literal["find_all"],
+        team_id_list: Sequence[str] | None = None,
+        user_id: str | None = None,
+        reset_at: datetime | None = None,
+        limit: int | None = None,
+    ) -> "Sequence[prisma_models.LiteLLM_TeamTable] | None": ...
+
+    @overload
+    async def get_data(
+        self,
+        *,
+        table_name: Literal["budget"],
+        query_type: Literal["find_all"],
+        reset_at: datetime,
+        limit: int | None = None,
+    ) -> "Sequence[prisma_models.LiteLLM_BudgetTable] | None": ...
+
     @backoff.on_exception(
         backoff.expo,
         Exception,  # base exception to catch for the backoff
@@ -7745,13 +7898,13 @@ class PrismaClient:
         limit: int | None = None,  # pagination, number of rows to getch when find_all==True
         parent_otel_span: Span | None = None,
         proxy_logging_obj: ProxyLogging | None = None,
-        budget_id_list: list[str] | None = None,
+        budget_id_list: Sequence[str] | None = None,
     ):
         args_passed_in: Final = locals()
         start_time: Final = time.time()
         hashed_token: str | None = None
         try:
-            response: Any = None
+            response: object = None
             if (token is not None and table_name is None) or (table_name is not None and table_name == "key"):
                 # check if plain text or hash
                 if token is not None:
