@@ -6,6 +6,7 @@ import { useDebouncedCallback } from "@tanstack/react-pacer/debouncer";
 import { getRouterSettingsCall } from "../networking";
 import RouterSettingsForm, { RouterSettingsFormValue } from "../router_settings/RouterSettingsForm";
 import { Fallbacks } from "../Settings/RouterSettings/Fallbacks/AddFallbacks";
+import { fallbackTargetModel, restoreFallbackOverrides } from "../Settings/RouterSettings/Fallbacks/mapper";
 import { FallbackSelectionForm } from "../Settings/RouterSettings/Fallbacks/FallbackSelectionForm";
 import { FallbackGroup } from "../Settings/RouterSettings/Fallbacks/FallbackGroupConfig";
 import { fetchAvailableModels, fetchAvailableModelsForTeam, ModelGroup } from "@/components/llm_calls/fetch_models";
@@ -94,17 +95,20 @@ const RouterSettingsAccordion = forwardRef<RouterSettingsAccordionRef, RouterSet
         return {
           id: (index + 1).toString(),
           primaryModel: primaryModel || null,
-          fallbackModels: fallbackModels || [],
+          fallbackModels: (fallbackModels || []).map(fallbackTargetModel),
         };
       });
     };
 
     // Convert groups format to fallbacks format
-    const groupsToFallbacks = (groups: FallbackGroup[]): Fallbacks => {
+    const groupsToFallbacks = (groups: FallbackGroup[], previous: Fallbacks): Fallbacks => {
       return groups
         .filter((g) => g.primaryModel && g.fallbackModels.length > 0)
         .map((g) => ({
-          [g.primaryModel!]: g.fallbackModels,
+          [g.primaryModel!]: restoreFallbackOverrides(
+            g.fallbackModels,
+            previous.find((entry) => g.primaryModel! in entry)?.[g.primaryModel!],
+          ),
         }));
     };
 
@@ -351,7 +355,7 @@ const RouterSettingsAccordion = forwardRef<RouterSettingsAccordionRef, RouterSet
 
     const handleFallbackGroupsChange = (newGroups: FallbackGroup[]): void => {
       setFallbackGroups(newGroups);
-      const newFallbacks = groupsToFallbacks(newGroups);
+      const newFallbacks = groupsToFallbacks(newGroups, fallbacks);
       setFallbacks(newFallbacks);
     };
 

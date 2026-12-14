@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { appendFallbacks, replaceFallbacks } from "./mapper";
+import { appendFallbacks, replaceFallbacks, toEditFallbackGroup } from "./mapper";
 
 describe("fallback replacement lists", () => {
   it("appends groups in draft order without merging an existing primary", () => {
@@ -23,5 +23,17 @@ describe("fallback replacement lists", () => {
       { primary: ["new"] },
     ]);
     expect(replaceFallbacks([], { group })).toEqual([]);
+  });
+
+  it("keeps the overrides of dict targets that survive an edit", () => {
+    const dictTarget = { model: "tuned", reasoning_effort: "none" };
+    const existing = [{ primary: [dictTarget, "plain", "removed"] }];
+
+    expect(toEditFallbackGroup(existing[0]).fallbackModels).toEqual(["tuned", "plain", "removed"]);
+    expect(
+      replaceFallbacks(existing, {
+        group: { id: "edit", primaryModel: "primary", fallbackModels: ["added", "tuned"] },
+      }),
+    ).toEqual([{ primary: ["added", dictTarget] }]);
   });
 });
