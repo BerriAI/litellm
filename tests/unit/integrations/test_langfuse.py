@@ -1968,7 +1968,7 @@ def test_session_header_classifier_survives_non_string_header_keys():
     assert _is_session_header_trace(session, session, {"headers": {7: "numeric key"}}) is False
 
 
-def test_tags_header_reaches_the_trace_ahead_of_the_request_tags_and_object_tags_are_stringified():
+def test_tags_header_reaches_the_trace_ahead_of_the_request_tags_without_repeating_an_object_tag():
     logger, exporter = _steering_logger()
     now: Final = datetime.datetime.now()
 
@@ -1977,7 +1977,7 @@ def test_tags_header_reaches_the_trace_ahead_of_the_request_tags_and_object_tags
             "call_type": "completion",
             "litellm_params": {
                 "metadata": {"tags": ["team:a"]},
-                "proxy_server_request": {"headers": {"langfuse_tags": "org:x, agent:y"}},
+                "proxy_server_request": {"headers": {"langfuse_tags": '["org:x", "agent:y", {"env": "prod"}]'}},
             },
             "standard_logging_object": {"request_tags": ["team:a", {"env": "prod"}, "User-Agent: curl"], "metadata": {}},
             "messages": [{"role": "user", "content": "the-input"}],
@@ -1991,8 +1991,8 @@ def test_tags_header_reaches_the_trace_ahead_of_the_request_tags_and_object_tags
     assert list(_trace_params(_exported_span(logger, exporter))["tags"]) == [
         "org:x",
         "agent:y",
+        '{"env": "prod"}',
         "team:a",
-        "{'env': 'prod'}",
         "User-Agent: curl",
     ]
 
