@@ -26676,48 +26676,53 @@ class TestAutomaticKeyAliasGeneration:
         )
 
     @pytest.mark.asyncio
-    async def test_user_creation_uses_generated_alias_retry_path(self, monkeypatch):
-        from unittest.mock import AsyncMock
+    async def test_user_creation_retries_after_database_alias_conflict_without_reinserting_user(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
 
         from litellm.proxy._types import NewUserRequest
         from litellm.proxy.management_endpoints import key_management_endpoints as key_module
 
         monkeypatch.setattr(litellm, "key_alias_generation", {"enabled": True})
-        generated_aliases = ["dashboard-u12345678-aaaaaa", "dashboard-u12345678-bbbbbb"]
-        monkeypatch.setattr(
-            key_module, "_prepare_key_alias_for_generation", AsyncMock(side_effect=generated_aliases)
-        )
-        conflict = key_module.KeyAliasConflictError(
-            message="concurrent insert conflict",
-            type=key_module.ProxyErrorTypes.bad_request_error,
-            param="key_alias",
-            code=400,
-        )
-        generate = AsyncMock(side_effect=[conflict, {"user_id": "new-user", "token": "sk-test"}])
-        monkeypatch.setattr(key_module, "generate_key_helper_fn", generate)
+        prisma_client: Final = _configure_key_endpoints(monkeypatch, UserApiKeyCache())
+        prisma_client.db.litellm_verificationtoken.find_first = AsyncMock(return_value=None)
 
-        data = NewUserRequest(user_id="new-user", key_alias="dashboard")
-        data_json = data.model_dump(exclude_unset=True)
-        result = await key_module._generate_key_with_alias_retry(
+        class UniqueViolationError(Exception):
+            def __init__(self) -> None:
+                super().__init__("Unique constraint failed")
+                self.meta = {"target": ["key_alias"]}
+
+        prisma_client.insert_data = AsyncMock(
+            side_effect=[
+                SimpleNamespace(models=[]),
+                UniqueViolationError(),
+                SimpleNamespace(token="hashed-token", litellm_budget_table=None, object_permission=None),
+            ]
+        )
+        data: Final = NewUserRequest(user_id="new-user", key_alias="dashboard")
+        data_json: Final = data.model_dump(exclude_unset=True)
+
+        result: Final = await key_module._generate_key_with_alias_retry(
             data=data,
             data_json=data_json,
             actor_user_id="admin-user",
-            prisma_client=object(),
+            prisma_client=prisma_client,
             request_type="user",
             generate_key_kwargs={"actor": None, "llm_router": None, "key_writer": None},
         )
 
+        insert_calls: Final = tuple(prisma_client.insert_data.await_args_list)
+        assert tuple(call.kwargs["table_name"] for call in insert_calls) == ("user", "key", "key")
+        first_key_alias: Final = insert_calls[1].kwargs["data"]["key_alias"]
+        second_key_alias: Final = insert_calls[2].kwargs["data"]["key_alias"]
+        assert first_key_alias != second_key_alias
+        assert insert_calls[1].kwargs["data"]["key_alias_generated"] is True
+        assert insert_calls[2].kwargs["data"]["key_alias_generated"] is True
         assert result["user_id"] == "new-user"
-        assert data.key_alias == generated_aliases[1]
-        assert generate.await_count == 2
-        assert generate.await_args_list[0].kwargs["request_type"] == "user"
-        assert generate.await_args_list[0].kwargs["key_alias"] == generated_aliases[0]
-        assert generate.await_args_list[0].kwargs["key_alias_generated"] is True
-        assert "user_data_already_persisted" not in generate.await_args_list[0].kwargs
-        assert generate.await_args_list[1].kwargs["request_type"] == "user"
-        assert generate.await_args_list[1].kwargs["key_alias"] == generated_aliases[1]
-        assert generate.await_args_list[1].kwargs["key_alias_generated"] is True
-        assert generate.await_args_list[1].kwargs["user_data_already_persisted"] is True
+        assert result["token_id"] == "hashed-token"
+        assert data.key_alias == second_key_alias
+        assert data_json["key_alias"] == second_key_alias
 
     @pytest.mark.asyncio
     async def test_retries_when_database_rejects_concurrent_generated_alias(self, monkeypatch):

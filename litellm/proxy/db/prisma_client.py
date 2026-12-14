@@ -212,6 +212,7 @@ if TYPE_CHECKING:
 
 
 _ENVIRONMENT_VARIABLES_REVISION_MIGRATION: Final = "20261015120000_add_environment_variables_revision_trigger"
+_GENERATED_KEY_ALIAS_INDEX_MIGRATION: Final = "20261213000000_add_unique_generated_key_alias_index"
 
 __all__ = (
     "IAMEndpoint",
@@ -1268,6 +1269,27 @@ class PrismaManager:
             )
 
     @staticmethod
+    def _apply_generated_key_alias_unique_index() -> None:
+        from litellm_proxy_extras.prisma_toolchain import (
+            prisma_command_timeout,
+            run_prisma,
+        )
+
+        index_sql: Final = (
+            importlib.resources.files("litellm_proxy_extras")
+            / "migrations"
+            / _GENERATED_KEY_ALIAS_INDEX_MIGRATION
+            / "db_push.sql"
+        )
+        if not index_sql.is_file():
+            raise FileNotFoundError(f"Generated key alias index SQL file is missing: {index_sql}")
+        run_prisma(
+            ["prisma", "db", "execute", "--schema", "schema.prisma", "--file", str(index_sql)],
+            timeout=prisma_command_timeout(),
+            env=os.environ.copy(),
+        )
+
+    @staticmethod
     def _raise_if_partitioned_spend_logs() -> None:
         """`prisma db push` rewrites a doc-partitioned LiteLLM_SpendLogs
         primary key back to ("request_id"), which Postgres rejects. Fail fast
@@ -1345,6 +1367,7 @@ class PrismaManager:
                         stderr=None,
                     )
                     PrismaManager._apply_environment_variables_revision_trigger()
+                    PrismaManager._apply_generated_key_alias_unique_index()
                     PrismaManager._apply_replica_identity_full_if_requested()
                     return True
             except subprocess.TimeoutExpired as e:
