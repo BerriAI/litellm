@@ -657,6 +657,40 @@ async def test_a_retried_stream_keeps_the_model_group_header(make_core: MakeCore
     assert hidden(stream)["additional_headers"]["x-litellm-model-group"] == served_as
 
 
+async def test_responses_retry_reuses_the_failed_streams_only_slot(make_core: MakeCore, host: ScriptedHost) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), error=cut(original=server_error())), retried_ok())
+    core: Final = make_core(
+        model_list=[deployment("a", "a", max_parallel_requests=1)], num_retries=1, disable_cooldowns=True
+    )
+    stream: Final = await open_stream(core)
+    assert await collect_event_types(stream) == [CREATED, TEXT_DELTA, COMPLETED]
+    assert host.deployments_called() == ["a", "a"]
+
+
+async def test_responses_fallback_releases_the_primary_slot_while_the_backup_streams(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), error=cut()), retried_ok())
+    host.answer("openai/b", fallback_ok())
+    core: Final = build(
+        make_core,
+        model_list=[deployment("a", "a", max_parallel_requests=1), deployment("b", "b")],
+        disable_cooldowns=True,
+    )
+    stream: Final = await open_stream(core)
+    assert isinstance(stream, _Stream)
+    try:
+        assert await anext(stream) is not None
+        assert await collect_event_types(await open_stream(core, disable_fallbacks=True)) == [
+            CREATED,
+            TEXT_DELTA,
+            COMPLETED,
+        ]
+        assert host.deployments_called() == ["a", "b", "a"]
+    finally:
+        await stream.aclose()
+
+
 async def test_the_failed_stream_is_closed_before_the_retry_is_opened(make_core: MakeCore, host: ScriptedHost) -> None:
     opened: list[ScriptedResponsesStream] = []
     closed_when_retry_opens: list[bool] = []

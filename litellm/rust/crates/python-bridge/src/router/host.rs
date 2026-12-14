@@ -291,6 +291,9 @@ pub(crate) enum HostCall {
         model: String,
         fallback_depth: u32,
         retry: u32,
+        excluded_ids: Vec<String>,
+        skipped_ids: Vec<String>,
+        target_order: Option<i64>,
     },
     Cache(CacheCall),
     /// The deployment build's `os.environ/` references: answered with one value per ref.
@@ -966,6 +969,9 @@ impl RouterHost for PythonRouterHost {
             model: pre.name.to_owned(),
             fallback_depth: pre.fallback_depth,
             retry: pre.retry,
+            excluded_ids: pre.excluded_ids.to_vec(),
+            skipped_ids: pre.skipped_ids.to_vec(),
+            target_order: pre.target_order,
         };
         let HostCallResponse::PreRoute(routed) = raised_as_error(call_host(call).await)? else {
             unreachable!("{CHECKED}");

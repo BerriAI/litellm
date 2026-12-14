@@ -1793,7 +1793,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
     ) -> None:
         """Stamp the tier the caller asked for and the tier the provider reports it
         served, so tier usage is segmentable in traces. Both are optional: a caller
-        may not name a tier, and streaming responses carry no served tier.
+        may not name a tier, and a provider may not report the tier it served.
         """
         requested_tier: Final = get_requested_service_tier(standard_logging_payload)
         if requested_tier is not None:

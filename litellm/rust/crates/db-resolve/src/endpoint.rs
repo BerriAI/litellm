@@ -11,7 +11,6 @@ use crate::{
 
 const PRISMA_APPLICATION_NAME: &str = "litellm-prisma";
 const NATIVE_APPLICATION_NAME: &str = "litellm-native";
-const DEFAULT_SCHEMA: &str = "public";
 const DEFAULT_STATEMENT_CACHE_SIZE: usize = 100;
 const STRICT: &str = "strict";
 /// What Prisma's query engine waits for a new connection when nothing sets `connect_timeout`: "Connection
@@ -155,6 +154,7 @@ pub(crate) fn endpoint(
             Some(name) if name != PRISMA_APPLICATION_NAME => name.to_owned(),
             _ => NATIVE_APPLICATION_NAME.to_owned(),
         }),
+        schema: query.get(Key::Schema).map(str::to_owned),
         options,
         statement_cache_capacity,
         pool: PoolLimits {
@@ -205,10 +205,6 @@ fn session_options(
     query: &Query,
     timeouts: &[(&'static str, i64)],
 ) -> (Vec<(String, String)>, Vec<String>) {
-    let search_path = query
-        .get(Key::Schema)
-        .filter(|schema| *schema != DEFAULT_SCHEMA)
-        .map(|schema| ("search_path".to_owned(), format!("\"{schema}\"")));
     let pinned = query.get(Key::Options).unwrap_or_default();
     let (settings, unsent): (Vec<(String, String)>, Vec<String>) = match shlex::split(pinned) {
         Some(tokens) => {
@@ -229,12 +225,7 @@ fn session_options(
         .filter(|timeout| !settings.iter().any(|(name, _)| name.as_str() == timeout.0))
         .map(|(name, milliseconds)| ((*name).to_owned(), milliseconds.to_string()))
         .collect();
-    let options = search_path
-        .into_iter()
-        .chain(settings)
-        .chain(configured)
-        .collect();
-    (options, unsent)
+    (settings.into_iter().chain(configured).collect(), unsent)
 }
 
 fn fold(tokens: &[String]) -> Vec<String> {

@@ -4,9 +4,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, TypeAlias
 
+from litellm.cost.shared.response_usage import served_service_tier
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, served_from_cache
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, BilledRoundsSpend, UncachedPrice
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.responses.mcp.parked_stream_dispatch import (
     DISPATCH_RELEASE,
     PARKED_DISPATCH,
@@ -121,7 +123,9 @@ class _BilledRounds:
             if self.chat_usage is None
             else self.chat_usage
         )
-        return BilledRoundsSpend(usage, self.cost, self.breakdown)
+        return BilledRoundsSpend(
+            usage_with_service_tier(usage, served_service_tier(self.response, usage)), self.cost, self.breakdown
+        )
 
     def with_round(
         self, priced: ResponsesAPIResponse, breakdown: CostBreakdown | None, chat_usage: Usage | None

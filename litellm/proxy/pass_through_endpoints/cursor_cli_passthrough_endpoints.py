@@ -94,7 +94,7 @@ async def cursor_cli_passthrough(
     connection_headers: Final = frozenset(
         name.strip().lower() for name in request.headers.get("connection", "").split(",")
     )
-    filtered: Final = caller_headers_without_litellm_secrets(request, user, _NEVER_FORWARDED | connection_headers)
+    filtered: Final = await caller_headers_without_litellm_secrets(request, user, _NEVER_FORWARDED | connection_headers)
     headers: Final = {name: value for name, value in filtered.items() if not name.startswith("x-pass-")}
     if "authorization" not in headers:
         raise HTTPException(status_code=401, detail="Cursor and LiteLLM credentials must be separate")

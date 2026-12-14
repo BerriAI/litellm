@@ -6,13 +6,17 @@ Common naming + label helpers shared by gateway, backend, ui, and monolith templ
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "litellm.image.tag" -}}
+{{- .Values.image.tag | default .Chart.AppVersion -}}
+{{- end -}}
+
 {{/*
 The one image reference every container in the chart uses. `repository:tag`,
 or `repository:tag@digest` when image.digest is set; the tag falls back to
 the chart appVersion.
 */}}
 {{- define "litellm.image" -}}
-{{- $tag := .Values.image.tag | default .Chart.AppVersion -}}
+{{- $tag := include "litellm.image.tag" . -}}
 {{- if .Values.image.digest -}}
 {{- printf "%s:%s@%s" .Values.image.repository $tag .Values.image.digest -}}
 {{- else -}}
@@ -132,6 +136,10 @@ Secret the chart generates when `masterKey.generate` is true.
 {{- printf "%s-ui" (include "litellm.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "litellm.controlPlane.fullname" -}}
+{{- printf "%s-control-plane" (include "litellm.fullname" . | trunc 49 | trimSuffix "-") -}}
+{{- end -}}
+
 {{- define "litellm.ui.publicOrigin" -}}
 {{- $origin := .Values.ui.publicUrl | trim | trimSuffix "/" -}}
 {{- if not (regexMatch "^https?://[^/\\s]+$" $origin) -}}
@@ -159,6 +167,10 @@ Secret the chart generates when `masterKey.generate` is true.
 {{- define "litellm.commonLabels" -}}
 app.kubernetes.io/name: {{ include "litellm.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.chartLabels" . }}
+{{- end -}}
+
+{{- define "litellm.chartLabels" -}}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- end -}}
@@ -204,6 +216,29 @@ app.kubernetes.io/component: backend
 app.kubernetes.io/name: {{ include "litellm.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: ui
+{{- end -}}
+
+{{- define "litellm.quotedReleaseLabels" -}}
+app.kubernetes.io/name: {{ include "litellm.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
+{{- end -}}
+
+{{- define "litellm.controlPlane.selectorLabels" -}}
+{{ include "litellm.quotedReleaseLabels" . }}
+app.kubernetes.io/component: control-plane
+{{- end -}}
+
+{{- define "litellm.controlPlane.labels" -}}
+{{ include "litellm.controlPlane.selectorLabels" . }}
+{{ include "litellm.chartLabels" . }}
+{{- end -}}
+
+{{- define "litellm.controlPlane.probe" -}}
+{{- if and .tls .probe.httpGet -}}
+{{- toYaml (mergeOverwrite (deepCopy .probe) (dict "httpGet" (dict "scheme" "HTTPS"))) -}}
+{{- else -}}
+{{- toYaml .probe -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
