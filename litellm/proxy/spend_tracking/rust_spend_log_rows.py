@@ -36,7 +36,6 @@ from litellm.litellm_core_utils.secret_redaction import (
     _token_redactor,  # pyright: ignore[reportPrivateUsage]  # the row builder shares the process's compiled token redactor
 )
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsPayload
-from litellm.proxy.common_utils.ai_tool_identity import proxy_request_ai_tool
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
 from litellm.rust_bridge import _rust
@@ -371,7 +370,6 @@ def spend_log_row_input(
             metadata,
         ),
         "call_type": _bounded(call_type),
-        "ai_tool": proxy_request_ai_tool(kwargs),
         "cache_hit": _bounded(kwargs.get("cache_hit", False)),
         "served_from_cache": served_from_cache(response_obj),
         "stores_prompts": stores_prompts,
@@ -482,7 +480,6 @@ def _spend_logs_payload(row: NativeSpendLogRow) -> SpendLogsPayload:
         prompt_tokens=row["prompt_tokens"],
         completion_tokens=row["completion_tokens"],
         request_tags=row["request_tags"],
-        ai_tool=row.get("ai_tool"),
         end_user=row["end_user"],
         api_base=row["api_base"],
         model_group=row["model_group"],
