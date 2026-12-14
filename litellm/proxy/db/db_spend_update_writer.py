@@ -92,7 +92,10 @@ from litellm.proxy.spend_tracking.compression_savings import (
 )
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.proxy.spend_tracking.customer_cache_cost import recorded_customer_cache_cost
-from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
+from litellm.proxy.spend_tracking.customer_cost_margin import (
+    charged_customer_hierarchy,
+    customer_margin_share_of_spend,
+)
 from litellm.proxy.spend_tracking.savings import (
     compute_savings_spend,
     extract_cache_creation_tokens,
@@ -101,7 +104,10 @@ from litellm.proxy.spend_tracking.savings import (
 )
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
+    spend_logs_ledger_drains,
+    spend_logs_ledger_enabled,
+)
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.prisma_protocols import BatchTable
@@ -192,6 +198,17 @@ def _org_member_transaction_key(org_id: str, user_id: str) -> str:
 
 
 ACCOUNTING_LEDGER_KWARG: Final = "accounting_ledger"
+
+
+def request_uses_spend_logs_ledger(
+    settings: Mapping[str, object], charged_customers: CustomerHierarchyIds | None
+) -> bool:
+    """With `use_spend_logs_ledger` unset, only a request charged to a customer organization stores a delivery."""
+    return spend_logs_ledger_enabled(settings) or (
+        spend_logs_ledger_drains(settings)
+        and charged_customers is not None
+        and charged_customers.customer_org_id is not None
+    )
 
 
 def _persistable_api_key(token: str | None, logged_api_key: str) -> str | None:
@@ -939,9 +956,10 @@ class DBSpendUpdateWriter:
         proxy_settings: Final = cast(  # cast-ok: proxy settings use string keys
             Mapping[str, object], general_settings
         )
-        use_ledger: Final = spend_logs_ledger_enabled(proxy_settings)
         request_fields: Final = _SPEND_METADATA_ADAPTER.validate_python(kwargs or {})
         customer_hierarchy: Final = customer_hierarchy_ids_from_request(request_fields)
+        charged_customers: Final = charged_customer_hierarchy(request_fields, customer_hierarchy)
+        use_ledger: Final = request_uses_spend_logs_ledger(proxy_settings, charged_customers)
         if kwargs is not None:
             kwargs[ACCOUNTING_LEDGER_KWARG] = use_ledger  # rebind-ok: spend counters leave ledger windows to the worker
         try:
@@ -1077,7 +1095,7 @@ class DBSpendUpdateWriter:
                         litellm_proxy_budget_name=litellm_proxy_budget_name,
                         payload=payload,
                         request_model_access_groups=get_request_model_access_groups(request_fields),
-                        customer_hierarchy=customer_hierarchy,
+                        customer_hierarchy=charged_customers,
                     ),
                     task_name="spend rollups",
                 )
@@ -2073,9 +2091,9 @@ class DBSpendUpdateWriter:
         else:
             - Regular flow of this method
         """
-        from litellm.proxy.spend_tracking.rust_spend_log_rows import uses_spend_logs_ledger
+        from litellm.proxy.spend_tracking.rust_spend_log_rows import drains_spend_logs_ledger
 
-        if uses_spend_logs_ledger():
+        if drains_spend_logs_ledger():
             from litellm.accounting.worker import flush_accounting_deliveries
 
             try:
