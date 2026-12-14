@@ -45,7 +45,19 @@ export function OutputCard({ message, completionTokens, outputCost }: OutputCard
       >
         <div className="px-4 py-3">
           {message ? (
-            <SimpleMessageBlock label={assistantRoleLabel} content={message.content} toolCalls={message.toolCalls} />
+            <>
+              <SimpleMessageBlock label={assistantRoleLabel} content={message.content} toolCalls={message.toolCalls} />
+              {!!message.citations?.length && (
+                <div className="mt-3 text-xs">
+                  <span className="text-muted-foreground">{t("chat.messages.sources")}</span>
+                  {message.citations.map((citation) => (
+                    <div key={citation} className="wrap-anywhere">
+                      {citation}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
           ) : (
             <span className="text-[13px] text-muted-foreground italic">{t("logs.detail.outputCard.noResponse")}</span>
           )}

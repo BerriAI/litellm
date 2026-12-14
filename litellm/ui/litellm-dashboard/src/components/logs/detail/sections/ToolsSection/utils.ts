@@ -2,6 +2,7 @@
  * Utility functions for parsing and processing tool data from log entries
  */
 
+import { parseWebSearchCall } from "../../prettyMessagesUtils";
 import i18n from "@/i18n/i18n";
 import { LogEntry } from "../../../types";
 import { ParsedTool, ToolDefinition, ToolCall } from "./types";
@@ -64,9 +65,7 @@ function extractChatMessageToolCalls(message: ChatMessageToolCallFields | undefi
 /**
  * Extract tool calls from response data
  */
-function extractToolCallsFromResponse(log: LogEntry): ToolCall[] {
-  const responseData = parseData(log.response);
-
+function extractToolCallsFromResponse(responseData: Record<string, unknown>): ToolCall[] {
   if (!responseData || typeof responseData !== "object") return [];
 
   // OpenAI format: response.choices[0].message.tool_calls
@@ -147,7 +146,8 @@ export function parseToolsFromLog(log: LogEntry): ParsedTool[] {
   }
 
   // Get tool calls from response
-  const toolCalls = extractToolCallsFromResponse(log);
+  const response = parseData(log.response);
+  const toolCalls = extractToolCallsFromResponse(response);
   const calledToolNames = new Set(toolCalls.map((tc: ToolCall) => tc.function?.name).filter(Boolean));
 
   // Map tool calls by name for quick lookup
@@ -163,9 +163,22 @@ export function parseToolsFromLog(log: LogEntry): ParsedTool[] {
     }
   });
 
+  const output: unknown = response?.output;
+  const searches = Array.isArray(output) ? output.flatMap(parseWebSearchCall) : [];
+
   // Parse each tool definition
   // Handle both OpenAI format (tool.function.name) and Anthropic format (tool.name + tool.input_schema)
   return requestTools.map((tool: any, index: number) => {
+    if (tool.type === "web_search" || tool.type === "web_search_preview") {
+      return {
+        index: index + 1,
+        name: tool.type,
+        description: "",
+        parameters: {},
+        called: searches.length > 0,
+        searches,
+      };
+    }
     const name = tool.function?.name || tool.name || i18n.t("logs.detail.tools.fallbackName", { index: index + 1 });
     const description = tool.function?.description || tool.description || "";
     const parameters = tool.function?.parameters || tool.input_schema || {};

@@ -85,14 +85,28 @@ const parseResponseMessage = (payload: ResponsePayload): ParsedMessage | null =>
       };
     }
     case "responses": {
-      const content = payload.output
-        .filter((item): item is UnknownRecord => isRecord(item) && item.type === "message")
+      const messages = payload.output.filter(
+        (item): item is UnknownRecord => isRecord(item) && item.type === "message",
+      );
+      const content = messages
         .map((item) => parseMessageContent(item.content))
         .filter((text) => text.length > 0)
         .join("\n");
-      const toolCalls = payload.output.filter(isResponsesFunctionCall).map(parseResponsesFunctionCall);
+      const toolCalls = payload.output.flatMap(parseResponsesToolCall);
+      const citations = messages
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+        .flatMap((part: unknown) => (isRecord(part) && Array.isArray(part.annotations) ? part.annotations : []))
+        .flatMap((annotation: unknown) => {
+          if (!isRecord(annotation) || annotation.type !== "url_citation" || !asString(annotation.url)) return [];
+          return [`${asString(annotation.title)} ${asString(annotation.url)}`.trim()];
+        });
       if (content.length === 0 && toolCalls.length === 0) return null;
-      return { role: "assistant", content, toolCalls: toolCalls.length > 0 ? toolCalls : undefined };
+      return {
+        role: "assistant",
+        content,
+        citations: [...new Set(citations)],
+        toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+      };
     }
     case "unknown":
       return null;
@@ -112,9 +126,8 @@ const parseChatMessage = (message: unknown): ParsedMessage => {
 const parseResponsesInputItem = (item: unknown): ParsedMessage[] => {
   if (typeof item === "string") return [{ role: "user", content: item }];
   if (!isRecord(item)) return [];
-  if (item.type === "function_call") {
-    return [{ role: "assistant", content: "", toolCalls: [parseResponsesFunctionCall(item)] }];
-  }
+  const toolCalls = parseResponsesToolCall(item);
+  if (toolCalls.length) return [{ role: "assistant", content: "", toolCalls }];
   if (item.type === "function_call_output") {
     return [{ role: "tool", content: parseMessageContent(item.output), toolCallId: asString(item.call_id) }];
   }
@@ -125,8 +138,19 @@ const parseResponsesInputItem = (item: unknown): ParsedMessage[] => {
   return [];
 };
 
-const isResponsesFunctionCall = (item: unknown): item is UnknownRecord =>
-  isRecord(item) && item.type === "function_call";
+export const parseWebSearchCall = (item: unknown): ToolCall[] => {
+  if (!isRecord(item) || item.type !== "web_search_call") return [];
+  const { sources, ...args } = isRecord(item.action) ? item.action : {};
+  const response = {
+    ...(item.status != null && { status: item.status }),
+    ...(sources != null && { sources }),
+    ...(item.output != null && { output: item.output }),
+  };
+  return [{ id: asString(item.id), name: "web_search", arguments: args, response }];
+};
+
+const parseResponsesToolCall = (item: unknown): ToolCall[] =>
+  isRecord(item) && item.type === "function_call" ? [parseResponsesFunctionCall(item)] : parseWebSearchCall(item);
 
 const parseResponsesFunctionCall = (item: UnknownRecord): ToolCall => ({
   id: asString(item.call_id) || asString(item.id),
