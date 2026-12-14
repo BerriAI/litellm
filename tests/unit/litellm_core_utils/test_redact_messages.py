@@ -2384,7 +2384,7 @@ def test_one_callback_opting_out_redacts_a_query_image_only_for_itself() -> None
 
 
 def _rerank_request() -> dict[str, object]:
-    return {"query": SECRET, "documents": [SECRET, {"text": SECRET}], "top_n": 3}
+    return {"query": SECRET, "documents": [SECRET, {"text": SECRET}], "instruction": SECRET, "top_n": 3}
 
 
 def _rerank_details(sent: dict[str, object]) -> dict[str, object]:
@@ -2396,10 +2396,10 @@ def _rerank_details(sent: dict[str, object]) -> dict[str, object]:
     }
 
 
-def test_redaction_removes_a_rerank_query_and_documents_from_every_logged_copy() -> None:
+def test_redaction_removes_rerank_request_content_from_every_logged_copy() -> None:
     sent: Final = _rerank_request()
     details: Final = _rerank_details(sent)
-    redacted_request: Final = {"query": REDACTED_BY_LITELLM, "documents": REDACTED_BY_LITELLM, "top_n": 3}
+    redacted_request: Final = {**dict.fromkeys(("query", "documents", "instruction"), REDACTED_BY_LITELLM), "top_n": 3}
 
     perform_redaction(details, result=None)
 
@@ -2417,6 +2417,17 @@ def test_one_callback_opting_out_redacts_a_rerank_request_only_for_itself() -> N
 
     assert SECRET not in json.dumps(redacted, default=str)
     assert details == _rerank_details(_rerank_request())
+
+
+def test_one_callback_opting_out_does_not_receive_reranked_document_text() -> None:
+    response: Final = litellm.RerankResponse(
+        id="rerank-response", results=[{"index": 0, "relevance_score": 0.9, "document": {"text": SECRET}}]
+    )
+
+    redacted: Final = redacted_response_obj_for_custom_logger(response, TestCustomLogger(message_logging=False))
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert redacted_response_obj_for_custom_logger(response, TestCustomLogger()) is response
 
 
 def test_one_callback_opting_out_redacts_an_image_sent_to_apply_guardrail_only_for_itself() -> None:

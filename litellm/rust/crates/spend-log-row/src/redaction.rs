@@ -738,9 +738,9 @@ mod tests {
 
     // Expected value is perform_redaction(model_call_details=body, result=None) on CPython
     #[rstest]
-    #[case::rerank_query_and_documents(
-        r#"{"model":"m","query":"q","documents":["d",{"text":"d"}],"top_n":3,"extra_body":{"query":"q","k":1}}"#,
-        r#"{"model":"m","query":"redacted-by-litellm","documents":"redacted-by-litellm","top_n":3,"extra_body":{"query":"redacted-by-litellm","k":1},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
+    #[case::rerank_request(
+        r#"{"model":"m","query":"q","documents":["d",{"text":"d"}],"instruction":"i","top_n":3,"extra_body":{"query":"q","k":1}}"#,
+        r#"{"model":"m","query":"redacted-by-litellm","documents":"redacted-by-litellm","instruction":"redacted-by-litellm","top_n":3,"extra_body":{"query":"redacted-by-litellm","k":1},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
     )]
     fn request_content_fields_are_redacted(#[case] body: &str, #[case] expected: &str) {
         assert_eq!(

@@ -6706,29 +6706,32 @@ def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
     forget()
 
 
+_RERANK_CONTENT: Final = MappingProxyType(
+    {"query": "private query", "documents": ["private document"], "instruction": "private instruction"}
+)
+
+
 @pytest.mark.usefixtures("spend_log_writer")
 @pytest.mark.parametrize(
-    "request_headers,stored_query,stored_documents",
+    "request_headers,stored_content",
     [
         pytest.param(
             {"x-litellm-enable-message-redaction": "true"},
-            "redacted-by-litellm",
-            "redacted-by-litellm",
+            dict.fromkeys(_RERANK_CONTENT, "redacted-by-litellm"),
             id="redaction_on",
         ),
-        pytest.param({}, "private query", ["private document"], id="redaction_off"),
+        pytest.param({}, _RERANK_CONTENT, id="redaction_off"),
     ],
 )
-def test_spend_log_stores_a_rerank_query_and_documents_only_while_message_logging_is_on(
+def test_spend_log_stores_rerank_request_content_only_while_message_logging_is_on(
     monkeypatch: pytest.MonkeyPatch,
     request_headers: Mapping[str, str],
-    stored_query: str,
-    stored_documents: object,
+    stored_content: Mapping[str, object],
 ) -> None:
     from litellm.proxy import proxy_server
 
     monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
-    body: Final = {"model": "rerank-model", "query": "private query", "documents": ["private document"], "top_n": 3}
+    body: Final = {"model": "rerank-model", **_RERANK_CONTENT, "top_n": 3}
 
     row: Final = get_logging_payload(
         kwargs={
@@ -6742,7 +6745,7 @@ def test_spend_log_stores_a_rerank_query_and_documents_only_while_message_loggin
     )
 
     stored: Final = json.loads(row["proxy_server_request"])
-    assert (stored["query"], stored["documents"]) == (stored_query, stored_documents)
+    assert {field: stored[field] for field in _RERANK_CONTENT} == dict(stored_content)
     assert (stored["model"], stored["top_n"]) == ("rerank-model", 3)
 
 
