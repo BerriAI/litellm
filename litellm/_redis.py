@@ -716,9 +716,9 @@ def _with_refreshing_password(
     has_url: Final = _setting_text(merged, "url") is not None
     if has_url and url_password and merged.get("startup_nodes"):
         _warn_once(
-            "Redis password_refresh is on, but this Redis Cluster config holds its password in the url, which only "
-            "the sync cluster client reads, so that password stays fixed. Set the `password` setting to have the "
-            "cluster password re-read."
+            "Redis password_refresh is on, but this Redis Cluster config holds a password in its url, which only the "
+            "sync cluster client reads, so no password of this cluster is re-read. Take the password out of the url "
+            "and give it in the `password` setting to have it re-read."
         )
         return None
     if has_url and url_password:
