@@ -12,6 +12,7 @@ config:
       litellm_params: {model: anthropic/claude-haiku-5-5, api_key: provider-key}
       model_info: {team_id: team-b, team_public_model_name: claude, access_groups: [restricted]}
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
     enable_jwt_auth: true
     litellm_jwtauth:

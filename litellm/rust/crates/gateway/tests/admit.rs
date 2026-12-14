@@ -540,6 +540,7 @@ async fn a_cost_map_installed_after_boot_decides_the_next_request() {
       model: anthropic/claude-installed-latest
       api_key: provider-key
 general_settings:
+  use_spend_logs_ledger: true
   master_key: gateway-key
 ",
     )
