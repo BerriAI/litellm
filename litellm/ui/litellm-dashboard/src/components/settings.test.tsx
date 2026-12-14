@@ -170,6 +170,26 @@ describe("Settings", () => {
     expect(setCallbacksCall).not.toHaveBeenCalled();
   });
 
+  it.each([{}, { alerts_to_webhook: null }])(
+    "preserves Slack fallback routing when the map is unavailable %j",
+    async (row) => {
+      mockGetCallbacksCall.mockResolvedValue({
+        callbacks: [],
+        available_callbacks: {},
+        alerts: [{ name: "slack", ...row, active_alerts: ["llm_exceptions", "change_request_proposed"] }],
+      });
+      renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+      fireEvent.click(await screen.findByRole("switch", { checked: true }));
+      fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+      await waitFor(() =>
+        expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
+          general_settings: { alert_types: ["change_request_proposed"] },
+        }),
+      );
+      expect(document.querySelector('input[name="llm_exceptions"]')).toBeDisabled();
+    },
+  );
+
   it("does not replace saved alert routes when disabled Slack is absent from callbacks", async () => {
     const user = userEvent.setup();
     mockGetCallbacksCall.mockResolvedValue({ callbacks: [], available_callbacks: {}, alerts: [{ name: "email" }] });
