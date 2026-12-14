@@ -1083,7 +1083,8 @@ func TestTeamReadExposesUndeclaredMetadataInServerMetadata(t *testing.T) {
 		"team_member_key_duration":"1d",
 		"rpm_limit_type":"guaranteed_throughput",
 		"tpm_limit_type":"best_effort_throughput",
-		"team_member_budget_id":"budget-1"
+		"team_member_budget_id":"budget-1",
+		"secret_manager_settings":{"namespace":"prod"}
 	}}}`)
 	defer srv.Close()
 

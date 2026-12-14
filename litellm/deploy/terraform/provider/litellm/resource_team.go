@@ -809,6 +809,7 @@ var teamFieldsStoredInMetadata = []string{
 	"tpm_limit_type",
 	"prompts",
 	"team_member_budget_id",
+	"secret_manager_settings",
 }
 
 func shouldFallbackTeamPatch(statusCode int) bool {
