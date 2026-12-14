@@ -4,6 +4,9 @@ import i18n from "@/i18n/i18n";
 const TOP_LEVEL: Record<string, ParseKeys> = {
   state: "playground.systemOne.issueLabel.input",
   input: "playground.systemOne.issueLabel.input",
+  images: "playground.systemOne.issueLabel.images",
+  audio: "playground.systemOne.issueLabel.audio",
+  videos: "playground.systemOne.issueLabel.videos",
   model: "playground.systemOne.issueLabel.model",
   questions: "playground.systemOne.issueLabel.questions",
   safety_identifier: "playground.systemOne.issueLabel.safetyIdentifier",

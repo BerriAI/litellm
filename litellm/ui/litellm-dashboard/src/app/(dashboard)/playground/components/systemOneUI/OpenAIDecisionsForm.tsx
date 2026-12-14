@@ -9,10 +9,15 @@ import type { ParseKeys } from "i18next";
 import { useId, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { AddButton, FormFrame, QuestionCardHeader, RemoveButton } from "./DecisionFormControls";
+import { ImageAttachments } from "./MediaAttachments";
+import type { DecisionModelInfo } from "../../llm_calls/system_one";
 import { freeName, removeAt, replaceAt } from "./lib/formPayload";
+import { resolveImageLimits } from "./lib/mediaValidation";
 import {
   readDecisionsForm,
+  readEditableInput,
   retypeDecisionQuestion,
+  writeEditableInput,
   type DecisionsFormPayload,
   type DecisionsFormQuestion,
   type DecisionsQuestionType,
@@ -219,9 +224,16 @@ interface OpenAIDecisionsFormProps {
   onChange: (value: string) => void;
   validation: PayloadValidation<OpenAIDecisionsRequest>;
   onReset: () => void;
+  modelInfo?: DecisionModelInfo;
 }
 
-export default function OpenAIDecisionsForm({ value, onChange, validation, onReset }: OpenAIDecisionsFormProps) {
+export default function OpenAIDecisionsForm({
+  value,
+  onChange,
+  validation,
+  onReset,
+  modelInfo,
+}: OpenAIDecisionsFormProps) {
   const { t } = useTranslation();
   const inputId = useId();
   const safetyId = useId();
@@ -239,27 +251,34 @@ export default function OpenAIDecisionsForm({ value, onChange, validation, onRes
   }
 
   const questions = form.questions ?? [];
+  const editableInput = readEditableInput(form.input);
+  const imageLimits = resolveImageLimits(modelInfo?.providers);
   const write = (next: DecisionsFormPayload) => onChange(JSON.stringify(next, null, 2));
   const writeQuestions = (next: DecisionsFormQuestion[]) => write({ ...form, questions: next });
 
   return (
     <FormFrame validation={validation}>
       <div className="grid gap-1.5">
-        {Array.isArray(form.input) ? (
-          <>
-            <p className="text-sm text-muted-foreground">
-              {t("playground.systemOne.openAIDecisionsForm.inputMessages")}
-            </p>
-          </>
+        {!editableInput.editable ? (
+          <p className="text-sm text-muted-foreground">
+            {t("playground.systemOne.openAIDecisionsForm.inputMessages")}
+          </p>
         ) : (
           <>
             <Label htmlFor={inputId}>{t("playground.systemOne.openAIDecisionsForm.input")}</Label>
             <Textarea
               id={inputId}
               rows={4}
-              value={form.input ?? ""}
+              value={editableInput.text}
               placeholder={t("playground.systemOne.openAIDecisionsForm.inputPlaceholder")}
-              onChange={(event) => write({ ...form, input: event.target.value })}
+              onChange={(event) =>
+                write({ ...form, input: writeEditableInput(event.target.value, editableInput.images) })
+              }
+            />
+            <ImageAttachments
+              images={editableInput.images}
+              limits={imageLimits}
+              onChange={(images) => write({ ...form, input: writeEditableInput(editableInput.text, images) })}
             />
           </>
         )}

@@ -25,14 +25,25 @@ export type PlaygroundDecisionRequest =
   | { endpoint: "/v1/systemone"; payload: PlaygroundRequest }
   | { endpoint: "/v1/decisions"; payload: OpenAIDecisionsRequest };
 
+export interface DecisionModelInfo {
+  model_group: string;
+  providers: string[];
+  supports_vision: boolean;
+  supports_audio_input: boolean;
+  supports_video_input: boolean;
+}
+
+const modelGroupEntryShape = {
+  model_group: z.string(),
+  mode: z.string().nullish(),
+  supported_endpoints: z.array(z.string()).nullish(),
+  providers: z.array(z.string()).nullish(),
+  supports_vision: z.boolean().nullish(),
+  supports_audio_input: z.boolean().nullish(),
+  supports_video_input: z.boolean().nullish(),
+};
 const modelGroupInfoSchema = z.object({
-  data: z.array(
-    z.object({
-      model_group: z.string(),
-      mode: z.string().nullish(),
-      supported_endpoints: z.array(z.string()).nullish(),
-    }),
-  ),
+  data: z.array(z.object(modelGroupEntryShape)),
 });
 
 function proxyClient(customBaseUrl?: string, getDefaultBaseUrl: () => string = getProxyBaseUrl) {
@@ -51,11 +62,11 @@ function authHeaders(accessToken: string): Record<string, string> {
   );
 }
 
-export async function fetchDecisionModels(
+export async function fetchDecisionModelCatalog(
   accessToken: string,
   customBaseUrl?: string,
   signal?: AbortSignal,
-): Promise<string[]> {
+): Promise<DecisionModelInfo[]> {
   const body = await proxyClient(customBaseUrl).get<unknown>("/model_group/info", {
     headers: authHeaders(accessToken),
     signal,
@@ -63,8 +74,23 @@ export async function fetchDecisionModels(
   return modelGroupInfoSchema
     .parse(body)
     .data.filter(isDecisionEntry)
-    .map((group) => group.model_group)
-    .sort((a, b) => a.localeCompare(b));
+    .map((group) => ({
+      model_group: group.model_group,
+      providers: group.providers ?? [],
+      supports_vision: group.supports_vision ?? false,
+      supports_audio_input: group.supports_audio_input ?? false,
+      supports_video_input: group.supports_video_input ?? false,
+    }))
+    .sort((a, b) => a.model_group.localeCompare(b.model_group));
+}
+
+export async function fetchDecisionModels(
+  accessToken: string,
+  customBaseUrl?: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const catalog = await fetchDecisionModelCatalog(accessToken, customBaseUrl, signal);
+  return catalog.map((group) => group.model_group);
 }
 
 async function sendDecisionRequest<T>(

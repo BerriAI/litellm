@@ -354,6 +354,8 @@ pub async fn model_group_info(
                 for field in [
                     "supports_parallel_function_calling",
                     "supports_vision",
+                    "supports_audio_input",
+                    "supports_video_input",
                     "supports_function_calling",
                     "supports_web_search",
                     "supports_url_context",

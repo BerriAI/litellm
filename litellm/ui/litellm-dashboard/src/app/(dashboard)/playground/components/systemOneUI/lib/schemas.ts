@@ -34,12 +34,15 @@ const decisionQuestionSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
-export const decisionsRequestSchema = z.looseObject({
+const decisionsRequestShape = {
   model: z
     .string()
     .refine((value) => value.trim().length > 0, { error: () => i18n.t("playground.systemOne.schemas.modelNonEmpty") })
     .optional(),
   state: decisionsJson,
+  images: z.array(z.string()).nullish(),
+  audio: z.array(z.string()).nullish(),
+  videos: z.array(z.string()).nullish(),
   questions: z.record(z.string().min(1), decisionQuestionSchema).refine(
     (value) => {
       const count = Object.keys(value).length;
@@ -47,7 +50,8 @@ export const decisionsRequestSchema = z.looseObject({
     },
     { error: () => i18n.t("playground.systemOne.schemas.questionCount") },
   ),
-});
+};
+export const decisionsRequestSchema = z.looseObject(decisionsRequestShape);
 
 export type DecisionRequest = z.infer<typeof decisionsRequestSchema>;
 export type PlaygroundRequest = SystemOneRequest | DecisionRequest;
@@ -119,23 +123,26 @@ const questionSchema = z.discriminatedUnion("type", [choiceQuestionSchema, noulQ
   },
 });
 
-export const systemOneRequestSchema = z.looseObject(
-  {
-    model: nonEmptyString("playground.systemOne.schemas.modelNonEmpty").optional(),
-    state: z.unknown().nonoptional({ error: () => i18n.t("playground.systemOne.schemas.stateMissing") }),
-    questions: z
-      .record(z.string(), questionSchema, {
-        error: (iss) =>
-          iss.input === undefined
-            ? i18n.t("playground.systemOne.schemas.questionsMissing")
-            : i18n.t("playground.systemOne.schemas.questionsType"),
-      })
-      .refine((questions) => Object.keys(questions).length > 0, {
-        error: () => i18n.t("playground.systemOne.schemas.questionRequired"),
-      }),
-  },
-  { error: () => i18n.t("playground.systemOne.schemas.payloadType") },
-);
+const systemOneRequestShape = {
+  model: nonEmptyString("playground.systemOne.schemas.modelNonEmpty").optional(),
+  state: z.unknown().nonoptional({ error: () => i18n.t("playground.systemOne.schemas.stateMissing") }),
+  images: z.array(z.string()).nullish(),
+  audio: z.array(z.string()).nullish(),
+  videos: z.array(z.string()).nullish(),
+  questions: z
+    .record(z.string(), questionSchema, {
+      error: (iss) =>
+        iss.input === undefined
+          ? i18n.t("playground.systemOne.schemas.questionsMissing")
+          : i18n.t("playground.systemOne.schemas.questionsType"),
+    })
+    .refine((questions) => Object.keys(questions).length > 0, {
+      error: () => i18n.t("playground.systemOne.schemas.questionRequired"),
+    }),
+};
+export const systemOneRequestSchema = z.looseObject(systemOneRequestShape, {
+  error: () => i18n.t("playground.systemOne.schemas.payloadType"),
+});
 
 const probability = z.number().finite().min(0).max(1);
 const probabilities = z.record(z.string(), probability);

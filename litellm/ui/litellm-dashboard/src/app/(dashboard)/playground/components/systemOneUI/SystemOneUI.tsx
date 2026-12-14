@@ -85,24 +85,25 @@ export default function SystemOneUI({ accessToken, disabledPersonalKeyCreation =
   const [apiKeySource, setApiKeySource] = useState<ApiKeySource>(disabledPersonalKeyCreation ? "custom" : "session");
   const [customApiKey, setCustomApiKey] = useState("");
   const effectiveApiKey = apiKeySource === "session" ? accessToken || "" : customApiKey.trim();
-  const { decisionModels, isLoaded: decisionModelsLoaded } = useDecisionModels(
-    apiKeySource,
-    effectiveApiKey,
-    getCustomProxyBaseUrl(),
-  );
+  const {
+    decisionModels,
+    decisionModelInfo,
+    isLoaded: decisionModelsLoaded,
+  } = useDecisionModels(apiKeySource, effectiveApiKey, getCustomProxyBaseUrl());
   const [endpoint, setEndpoint] = useState<PlaygroundDecisionRequest["endpoint"]>("/v1/systemone");
   const [drafts, setDrafts] = useState<Partial<Record<PlaygroundDecisionRequest["endpoint"], string>>>({});
   const [view, setView] = useState<EditorView>("form");
   const rawPayload = drafts[endpoint] ?? emptyPayload(endpoint, decisionModels[0]);
   const draftModel = drafts[endpoint] === undefined ? decisionModels[0] : payloadModel(rawPayload);
+  const selectedModelInfo = draftModel ? decisionModelInfo[draftModel] : undefined;
   const clearedPayload = emptyPayload(endpoint, draftModel);
   const activeController = useRef<AbortController | null>(null);
   const validated = useMemo(
     () =>
       endpoint === "/v1/decisions"
-        ? ({ endpoint, validation: validateOpenAIDecisionsPayload(rawPayload, t) } as const)
-        : ({ endpoint, validation: validateSystemOnePayload(rawPayload, endpoint, t) } as const),
-    [rawPayload, endpoint, t],
+        ? ({ endpoint, validation: validateOpenAIDecisionsPayload(rawPayload, t, selectedModelInfo) } as const)
+        : ({ endpoint, validation: validateSystemOnePayload(rawPayload, endpoint, t, selectedModelInfo) } as const),
+    [rawPayload, endpoint, t, selectedModelInfo],
   );
   const validation = validated.validation;
 
@@ -309,6 +310,7 @@ export default function SystemOneUI({ accessToken, disabledPersonalKeyCreation =
                   onChange={handlePayloadChange}
                   validation={validated.validation}
                   onReset={handleReset}
+                  modelInfo={selectedModelInfo}
                 />
               ) : (
                 <SystemOneForm
@@ -316,6 +318,7 @@ export default function SystemOneUI({ accessToken, disabledPersonalKeyCreation =
                   onChange={handlePayloadChange}
                   validation={validated.validation}
                   onReset={handleReset}
+                  modelInfo={selectedModelInfo}
                 />
               )}
             </TabsContent>
