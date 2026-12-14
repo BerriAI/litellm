@@ -1535,25 +1535,22 @@ def test_parallel_tool_results_sent_out_of_call_order_reach_gemini_in_call_order
     ]
 
 
-def test_a_tool_result_that_names_no_call_goes_after_the_results_that_do() -> None:
+def test_a_tool_result_that_names_no_call_keeps_its_place_among_reordered_results() -> None:
     messages: Final = [
-        {"role": "user", "content": "Weather in Paris and Rome?"},
-        {"role": "assistant", "content": None, "tool_calls": [_weather_call("Paris"), _weather_call("Rome")]},
-        {"role": "function", "name": "get_weather", "content": "unnamed"},
+        {"role": "user", "content": "Weather in Paris, Rome, and Oslo?"},
+        {"role": "assistant", "content": None, "tool_calls": [_weather_call(c) for c in ("Paris", "Rome", "Oslo")]},
+        {"role": "function", "name": "get_weather", "content": "18C"},
+        {"role": "tool", "tool_call_id": "call_Oslo", "content": "2C"},
         {"role": "tool", "tool_call_id": "call_Rome", "content": "24C"},
-        {"role": "tool", "tool_call_id": "call_Paris", "content": "18C"},
     ]
 
     contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
 
-    assert contents[2] == {
-        "role": "user",
-        "parts": [
-            {"function_response": {"name": "get_weather", "response": {"content": "18C"}}},
-            {"function_response": {"name": "get_weather", "response": {"content": "24C"}}},
-            {"function_response": {"name": "get_weather", "response": {"content": "unnamed"}}},
-        ],
-    }
+    assert [part["function_response"]["response"] for part in contents[2]["parts"]] == [
+        {"content": "18C"},
+        {"content": "24C"},
+        {"content": "2C"},
+    ]
 
 
 def test_tool_result_cannot_answer_a_call_from_an_earlier_assistant_turn() -> None:

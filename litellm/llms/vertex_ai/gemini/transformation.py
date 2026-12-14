@@ -1249,14 +1249,20 @@ def _gemini_blank_last_user_turn(
     return ContentType(role="user", parts=[PartType(text=" ")])
 
 
-def _answered_call_index(tool_result: Mapping[str, object], tool_calls: Sequence[Mapping[str, object]]) -> int | None:
+def _answered_call_index(tool_result: Mapping[str, object], calling_message: Mapping[str, object] | None) -> int | None:
+    tool_calls: Final = cast(  # cast-ok: the caller builds this list from typed tool calls
+        Sequence[Mapping[str, object]], (calling_message or {}).get("tool_calls") or ()
+    )
     return answered_tool_call_index(tool_result.get("tool_call_id"), tool_calls)
 
 
 def _in_tool_call_order(results: Sequence[tuple[int | None, Sequence[PartType]]]) -> Sequence[PartType]:
-    """Gemini pairs id-less functionResponse parts with functionCall parts by position."""
-    ordered: Final = sorted(results, key=lambda result: (result[0] is None, result[0] or 0))
-    return tuple(chain.from_iterable(parts for _, parts in ordered))
+    """Gemini pairs id-less functionResponse parts with functionCall parts by position.
+
+    A result that names no call keeps the slot it arrived in, the rest fill the other slots in call order.
+    """
+    matched: Final = iter(sorted((index, parts) for index, parts in results if index is not None))
+    return tuple(chain.from_iterable(parts if index is None else next(matched)[1] for index, parts in results))
 
 
 def _thought_signature_model(model: str | None, base_model: object) -> str | None:
@@ -1283,7 +1289,6 @@ def gemini_convert_messages_with_history(
     contents: Final[list[ContentType]] = []
 
     last_message_with_tool_calls = None
-    answerable_tool_calls: tuple[ChatCompletionAssistantToolCall, ...] = ()
 
     msg_i = 0
     tool_call_responses: Final[list[tuple[int | None, Sequence[PartType]]]] = []
@@ -1442,7 +1447,6 @@ def gemini_convert_messages_with_history(
                     if assistant_msg.get("tool_calls") or assistant_msg.get("function_call") is not None:
                         turn_tool_calls = (*turn_tool_calls, *(assistant_msg.get("tool_calls") or ()))
                         last_message_with_tool_calls = {**assistant_msg, "tool_calls": list(turn_tool_calls)}
-                        answerable_tool_calls = turn_tool_calls
 
                 ## HANDLE SERVER-SIDE TOOL INVOCATIONS (context circulation)
                 _psf = assistant_msg.get("provider_specific_fields")
@@ -1494,9 +1498,13 @@ def gemini_convert_messages_with_history(
                     vertex_credentials=vertex_credentials,
                     drop_params=drop_params,
                 )
-                answered_call_index = _answered_call_index(messages[msg_i], answerable_tool_calls)
+                tool_call_responses.append(
+                    (
+                        _answered_call_index(messages[msg_i], last_message_with_tool_calls),
+                        _part if isinstance(_part, list) else (_part,),
+                    )
+                )
                 msg_i += 1
-                tool_call_responses.append((answered_call_index, _part if isinstance(_part, list) else (_part,)))
             if msg_i < len(messages) and (messages[msg_i]["role"] not in tool_call_message_roles):
                 if len(tool_call_responses) > 0:
                     contents.append(ContentType(role="user", parts=list(_in_tool_call_order(tool_call_responses))))
