@@ -56,7 +56,7 @@ class Batch:
             if not claim:
                 break
             if time.monotonic() >= deadline:
-                self._store.fail(claim, "unavailable", 5)
+                self._store.defer(claim)
                 break
             try:
                 page = self._fetch(claim.source, claim.cursor)

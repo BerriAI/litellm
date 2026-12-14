@@ -4,6 +4,9 @@ from contextlib import asynccontextmanager
 from typing import Final
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field
+
+from .contracts import Provider
 
 
 class InventoryTransport(httpx.AsyncBaseTransport):
@@ -29,3 +32,38 @@ async def inventory_lifespan() -> AsyncGenerator[InventoryTransport | None, None
     ) as pool:
         # Cached clients may close independently. Only the serving loop owns the pool.
         yield InventoryTransport(pool)
+
+
+class InventoryItem(BaseModel):
+    model_config = ConfigDict(strict=True)
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    version: str | None
+
+
+class InventorySnapshot(BaseModel):
+    model_config = ConfigDict(strict=True)
+    source: str
+    provider: Provider
+    account: str | None
+    project: str | None
+    region: str | None
+    enabled: bool
+    retired: bool
+    stale: bool
+    published_at: str | None
+    active_scan: str | None
+    last_error: str | None
+    scanning: bool
+    failures: int
+    total: int = Field(ge=0)
+    agents: list[InventoryItem] = Field(max_length=25)
+
+
+def validate_snapshot(payload: object, source: str) -> dict[str, object]:
+    snapshot: Final = InventorySnapshot.model_validate(payload)
+    if snapshot.source != source or len(snapshot.agents) > snapshot.total:
+        raise ValueError("invalid discovery inventory")
+    if bool(snapshot.active_scan) != bool(snapshot.published_at) or (not snapshot.active_scan and snapshot.total):
+        raise ValueError("unpublished discovery inventory")
+    return snapshot.model_dump()

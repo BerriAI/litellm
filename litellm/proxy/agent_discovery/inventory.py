@@ -35,7 +35,7 @@ class Inventory(Store):
         with self.connection() as conn:
             row: Final = conn.execute(
                 """SELECT * FROM discovery.source WHERE NOT retired AND definition->>'enabled' = 'true'
-                   AND (NOT managed OR installation = %s)
+                   AND installation IS NOT DISTINCT FROM %s
                    AND due <= now() AND (lease_until IS NULL OR lease_until <= now())
                    AND NOT EXISTS (SELECT 1 FROM discovery.cooldown
                                    WHERE scope = discovery.scope_key(definition) AND deadline > now())
@@ -69,13 +69,14 @@ class Inventory(Store):
             return claim
 
     def _consume(self, conn: Connection, claim: Claim) -> DictRow | None:
-        # Either lock can block past expiry. Check the owner, scan, epoch and clock only after both waits.
+        # All three rows can be locked by concurrent transactions. Check expiry after acquiring them.
         conn.execute("SELECT name FROM discovery.source WHERE name = %s FOR UPDATE", (claim.name,))
+        conn.execute("SELECT id FROM discovery.run WHERE id = %s FOR UPDATE", (claim.scan,))
         conn.execute("SELECT singleton FROM discovery.publication FOR UPDATE")
         return conn.execute(
             """UPDATE discovery.source SET epoch = epoch + 1, lease_until = NULL
                WHERE name = %s AND epoch = %s AND scan = %s AND lease_until > clock_timestamp()
-               AND (NOT managed OR installation = %s)
+               AND installation IS NOT DISTINCT FROM %s
                RETURNING pages, seen""",
             (claim.name, claim.epoch, claim.scan, self._installation),
         ).fetchone()
@@ -103,6 +104,11 @@ class Inventory(Store):
                 claim.name,
             ),
         )
+
+    def defer(self, claim: Claim) -> None:
+        with self.connection() as conn:
+            if self._consume(conn, claim):
+                conn.execute("UPDATE discovery.source SET due = clock_timestamp() WHERE name = %s", (claim.name,))
 
     def fail(self, claim: Claim, error: str, retry_seconds: int | None = None) -> bool:
         with self.connection() as conn:

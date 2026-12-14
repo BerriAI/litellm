@@ -464,7 +464,9 @@ async def agent_discovery_inventory(
             follow_redirects=False,
         )
         response.raise_for_status()
-        snapshot: Final = response.json()
+        from litellm.proxy.agent_discovery.reader import validate_snapshot
+
+        snapshot: Final = validate_snapshot(response.json(), source)
     except httpx.HTTPStatusError as error:
         if error.response.status_code == 409:
             raise HTTPException(
