@@ -8,7 +8,6 @@ config:
   litellm_settings:
     service_callback: prometheus_system
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

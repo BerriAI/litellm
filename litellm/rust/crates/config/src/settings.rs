@@ -344,7 +344,7 @@ impl GeneralSettings {
             None => Ok(default),
         };
         Ok(SpendSettings {
-            accounting: if flag(&self.use_spend_logs_ledger, false, "use_spend_logs_ledger")? {
+            accounting: if flag(&self.use_spend_logs_ledger, true, "use_spend_logs_ledger")? {
                 AccountingMode::Ledger
             } else {
                 AccountingMode::Legacy
@@ -551,26 +551,25 @@ mod tests {
     }
 
     #[rstest]
-    #[case::defaults("{}", Ok((AccountingMode::Legacy, false, true)))]
-    #[case::explicitly_unbuffered("{use_redis_transaction_buffer: false}", Ok((AccountingMode::Legacy, false, true)))]
-    #[case::unbuffered_ledger("{use_spend_logs_ledger: true}", Ok((AccountingMode::Ledger, false, true)))]
-    #[case::explicitly_legacy("{use_spend_logs_ledger: false}", Ok((AccountingMode::Legacy, false, true)))]
-    #[case::unbuffered_without_logs("{disable_spend_logs: true}", Ok((AccountingMode::Legacy, false, false)))]
-    #[case::buffered_legacy("{use_redis_transaction_buffer: true}", Ok((AccountingMode::Legacy, true, true)))]
-    #[case::buffered_ledger(
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: true}",
-        Ok((AccountingMode::Ledger, true, true))
-    )]
-    #[case::buffered_legacy_without_logs(
-        "{use_redis_transaction_buffer: true, disable_spend_logs: true}",
-        Ok((AccountingMode::Legacy, true, false))
+    #[case::defaults("{}", Ok((AccountingMode::Ledger, false, true)))]
+    #[case::explicitly_unbuffered("{use_redis_transaction_buffer: false}", Ok((AccountingMode::Ledger, false, true)))]
+    #[case::unbuffered_legacy("{use_spend_logs_ledger: false}", Ok((AccountingMode::Legacy, false, true)))]
+    #[case::unbuffered_without_logs("{disable_spend_logs: true}", Ok((AccountingMode::Ledger, false, false)))]
+    #[case::buffered_ledger("{use_redis_transaction_buffer: true}", Ok((AccountingMode::Ledger, true, true)))]
+    #[case::buffered_legacy(
+        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: false}",
+        Ok((AccountingMode::Legacy, true, true))
     )]
     #[case::buffered_ledger_without_logs(
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: true, disable_spend_logs: true}",
+        "{use_redis_transaction_buffer: true, disable_spend_logs: true}",
         Ok((AccountingMode::Ledger, true, false))
     )]
+    #[case::buffered_legacy_without_logs(
+        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: false, disable_spend_logs: true}",
+        Ok((AccountingMode::Legacy, true, false))
+    )]
     #[case::quoted_ledger_flag(
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: 'true'}",
+        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: 'false'}",
         Err("use_spend_logs_ledger")
     )]
     #[case::null_log_flag("{disable_spend_logs: null}", Err("disable_spend_logs"))]
@@ -596,10 +595,10 @@ mod tests {
         "{}",
         Some("use_redis_transaction_buffer")
     )]
-    #[case::accounting("{use_spend_logs_ledger: true}", "{}", Some("use_spend_logs_ledger"))]
+    #[case::accounting("{use_spend_logs_ledger: false}", "{}", Some("use_spend_logs_ledger"))]
     #[case::logs("{disable_spend_logs: true}", "{}", Some("disable_spend_logs"))]
     #[case::buffer_before_accounting(
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: true}",
+        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: false}",
         "{}",
         Some("use_redis_transaction_buffer")
     )]

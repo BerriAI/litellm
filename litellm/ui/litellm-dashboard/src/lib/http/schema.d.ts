@@ -34846,10 +34846,9 @@ export interface components {
             use_google_kms?: boolean | null;
             /**
              * Use Spend Logs Ledger
-             * @description Apply request accounting from stored SpendLogs deliveries. Off by default, which keeps the in-memory and Redis spend queues. Set to true to opt in.
-             * @default false
+             * @description Apply request accounting from stored SpendLogs deliveries. Unset, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues. Set to true to use deliveries for every request, or to false for none.
              */
-            use_spend_logs_ledger: boolean;
+            use_spend_logs_ledger?: boolean | null;
             /**
              * Use Spend Logs Partitioning
              * @description If True and LiteLLM_SpendLogs has been converted to a range-partitioned table (litellm/scripts/db/partition_spend_logs.sql), retention cleanup drops expired partitions instead of deleting rows, and pre-creates upcoming partitions. Default is False.

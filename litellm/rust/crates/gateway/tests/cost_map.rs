@@ -55,7 +55,6 @@ impl Rust {
       api_base: {base}
       api_key: provider-key
 general_settings:
-  use_spend_logs_ledger: true
   master_key: gateway-key
 ",
             base = provider.uri()

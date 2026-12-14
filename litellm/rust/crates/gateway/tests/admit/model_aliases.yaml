@@ -16,7 +16,6 @@ config:
         api_key: provider-key
         api_base: https://claude.services.ai.azure.com/anthropic
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

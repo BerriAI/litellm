@@ -19,7 +19,6 @@ config:
     include_cost_in_streaming_usage: true
     request_timeout: 60
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

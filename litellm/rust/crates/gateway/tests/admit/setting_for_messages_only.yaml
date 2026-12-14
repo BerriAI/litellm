@@ -9,7 +9,6 @@ config:
     drop_params: true
     use_chat_completions_url_for_anthropic_messages: true
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

@@ -13,7 +13,6 @@ config:
       host: localhost
       ttl: "600"
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

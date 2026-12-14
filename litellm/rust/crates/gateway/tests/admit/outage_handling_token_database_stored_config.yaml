@@ -8,7 +8,6 @@ config:
         model: anthropic/claude-haiku-5-5
         api_key: provider-key
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
     store_model_in_db: true
     supported_db_objects: [models]

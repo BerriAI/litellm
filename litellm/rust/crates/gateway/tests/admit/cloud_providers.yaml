@@ -94,7 +94,6 @@ config:
       - vertex-claude-backed: [bedrock-nova]
       - bedrock-claude-backed: [cloud-claude-pool]
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:
