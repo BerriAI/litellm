@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -520,8 +521,9 @@ def uses_spend_logs_ledger() -> bool:
 
 def drains_spend_logs_ledger() -> bool:
     from litellm.proxy.proxy_server import general_settings_view
+    from litellm.proxy.rust_forward.mode import served_behind_rust_gateway
 
-    return spend_logs_ledger_drains(general_settings_view())
+    return spend_logs_ledger_drains(general_settings_view(), behind_rust_gateway=served_behind_rust_gateway(os.environ))
 
 
 @lru_cache(maxsize=8)

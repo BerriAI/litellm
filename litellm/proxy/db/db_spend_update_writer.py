@@ -103,7 +103,7 @@ from litellm.proxy.spend_tracking.savings import (
 from litellm.proxy.spend_tracking.session_spend_total import SessionSpendTotals
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
-    spend_logs_ledger_drains,
+    note_spend_logs_delivery_stored,
     spend_logs_ledger_enabled,
 )
 from litellm.redis.stores.auth_cache import AuthObject
@@ -201,11 +201,9 @@ ACCOUNTING_LEDGER_KWARG: Final = "accounting_ledger"
 def request_uses_spend_logs_ledger(
     settings: Mapping[str, object], charged_customers: CustomerHierarchyIds | None
 ) -> bool:
-    """With `use_spend_logs_ledger` unset, only a request charged to a customer organization stores a delivery."""
+    """Unless `use_spend_logs_ledger` is true, only a request charged to a customer organization stores a delivery."""
     return spend_logs_ledger_enabled(settings) or (
-        spend_logs_ledger_drains(settings)
-        and charged_customers is not None
-        and charged_customers.customer_org_id is not None
+        charged_customers is not None and charged_customers.customer_org_id is not None
     )
 
 
@@ -958,6 +956,8 @@ class DBSpendUpdateWriter:
         customer_hierarchy: Final = customer_hierarchy_ids_from_request(request_fields)
         charged_customers: Final = charged_customer_hierarchy(request_fields, customer_hierarchy)
         use_ledger: Final = request_uses_spend_logs_ledger(proxy_settings, charged_customers)
+        if use_ledger:
+            _ = note_spend_logs_delivery_stored()
         if kwargs is not None:
             kwargs[ACCOUNTING_LEDGER_KWARG] = use_ledger  # rebind-ok: spend counters leave ledger windows to the worker
         try:
@@ -1093,7 +1093,7 @@ class DBSpendUpdateWriter:
                         litellm_proxy_budget_name=litellm_proxy_budget_name,
                         payload=payload,
                         request_model_access_groups=get_request_model_access_groups(request_fields),
-                        customer_hierarchy=charged_customers,
+                        customer_hierarchy=customer_hierarchy,
                     ),
                     task_name="spend rollups",
                 )

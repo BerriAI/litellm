@@ -2656,7 +2656,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
 
     use_spend_logs_ledger: bool | None = Field(
         None,
-        description="Apply request accounting from stored SpendLogs deliveries. Unset, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues. Set to true to use deliveries for every request, or to false for none.",
+        description="Apply request accounting from stored SpendLogs deliveries for every request. Unset or false, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues.",
     )
     disable_spend_logs: bool = Field(
         False,
