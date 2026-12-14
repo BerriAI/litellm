@@ -50,6 +50,7 @@ interface Deployment {
 interface AgentRefresh {
   healthCheck: boolean;
   deployments: Map<string, Deployment>;
+  waitForHealth: boolean;
   timer?: number;
 }
 
@@ -218,7 +219,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
 
   useEffect(() => {
     let cancelled = false;
-    const initial: AgentRefresh = { healthCheck: false, deployments: new Map() };
+    const initial: AgentRefresh = { healthCheck: false, deployments: new Map(), waitForHealth: false };
     activeRefresh.current = initial;
     const loadForToken = async () => {
       if (!accessToken) {
@@ -259,12 +260,16 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
     window.clearTimeout(activeRefresh.current.timer);
     const { deployments } = activeRefresh.current;
     if (deployed) deployments.set(deployed.resource_id, { proposal: deployed, attempt: 0, retryAt: 0 });
-    const refresh: AgentRefresh = { healthCheck, deployments };
+    const waitForHealth = healthCheck && (options.waitForHealth ?? activeRefresh.current.waitForHealth);
+    const refresh: AgentRefresh = { healthCheck, deployments, waitForHealth };
     activeRefresh.current = refresh;
 
     const refreshHealth = async (rows: Agent[] | null) => {
       const healthy = await getAgentsList(accessToken, true);
-      if (activeRefresh.current === refresh) setHealthyAgents(filterHealthyAgents(rows, healthy.agents));
+      if (activeRefresh.current === refresh) {
+        refresh.waitForHealth = false;
+        setHealthyAgents(filterHealthyAgents(rows, healthy.agents));
+      }
     };
 
     try {
@@ -284,7 +289,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
       if (rows) {
         setAgentsList(rows);
         setHealthyAgents((current) =>
-          healthCheck && !(options.waitForHealth && current === null) ? filterHealthyAgents(rows, current) : null,
+          healthCheck && !(refresh.waitForHealth && current === null) ? filterHealthyAgents(rows, current) : null,
         );
       }
       if (Number.isFinite(retryIn)) {
@@ -294,7 +299,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
         );
         return;
       }
-      if (healthCheck) await refreshHealth(rows ?? agentsList);
+      if (healthCheck) await refreshHealth(rows);
     } catch (error) {
       console.error("Error fetching agents:", error);
       const isCurrentRefresh = activeRefresh.current === refresh;

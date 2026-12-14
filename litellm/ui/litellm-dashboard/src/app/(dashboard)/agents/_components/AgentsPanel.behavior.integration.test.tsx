@@ -197,6 +197,37 @@ describe("AgentsPanel", () => {
     await act(async () => health.resolve({ agents: [refundBot] }));
   });
 
+  it("keeps loaded agents visible when another refresh replaces the pending health read", async () => {
+    const firstHealth = Promise.withResolvers<{ agents: Agent[] }>();
+    const nextHealth = Promise.withResolvers<{ agents: Agent[] }>();
+    const doomed = { ...refundBot, agent_id: "doomed", agent_name: "doomed-bot" };
+    const other = { ...refundBot, agent_id: "other", agent_name: "other-bot" };
+    vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
+    vi.mocked(networking.getAgentsList)
+      .mockResolvedValueOnce({ agents: [doomed, other] })
+      .mockResolvedValueOnce({ agents: [doomed, other] })
+      .mockReturnValueOnce(firstHealth.promise)
+      .mockResolvedValueOnce({ agents: [other] })
+      .mockReturnValueOnce(nextHealth.promise);
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+    expect(await screen.findByText("other-bot")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("switch"));
+    await waitFor(() => expect(networking.getAgentsList).toHaveBeenLastCalledWith("test-token", true));
+    await user.click(screen.getByTestId("agent-actions-doomed"));
+    await user.click(await screen.findByTestId("agent-action-delete"));
+    await screen.findByText(/are you sure you want to delete agent: doomed-bot\?/i);
+    await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: /^delete$/i }));
+    await waitFor(() => expect(networking.getAgentsList).toHaveBeenLastCalledWith("test-token", true));
+    expect(screen.getByText("other-bot")).toBeInTheDocument();
+
+    await act(async () => {
+      nextHealth.resolve({ agents: [other] });
+      firstHealth.resolve({ agents: [doomed, other] });
+    });
+  });
+
   it("shows the full list after health check is disabled even when its refresh fails", async () => {
     const other = { ...refundBot, agent_id: "agent-2", agent_name: "other-bot" };
     vi.mocked(networking.getAgentsList)
@@ -1112,6 +1143,26 @@ describe("AgentsPanel", () => {
         } finally {
           vi.unstubAllGlobals();
         }
+      });
+
+      it("uses the health result after the last deployment retry fails", async () => {
+        const other = { ...refundBot, agent_id: "other", agent_name: "other-bot" };
+        const { list, decide, user } = await openCreates(1);
+        let fullReads = 0;
+        list.mockImplementation(async (_, healthy) => {
+          if (healthy) return { agents: [refundBot, other] };
+          fullReads += 1;
+          if (fullReads === 1) return { agents: [refundBot] };
+          if (fullReads === 2) return { agents: [refundBot, other] };
+          throw new Error("list unavailable");
+        });
+
+        await user.click(screen.getByRole("switch"));
+        await decide(0);
+        expect(screen.queryByText("other-bot")).not.toBeInTheDocument();
+
+        await advance();
+        expect(screen.getByText("other-bot")).toBeInTheDocument();
       });
 
       it.each(["update", "already visible", "failed create", "rejection"])("reads just once for %s", async (kind) => {
