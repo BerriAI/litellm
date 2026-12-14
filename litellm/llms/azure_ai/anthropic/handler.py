@@ -13,6 +13,7 @@ from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.handler import AnthropicChatCompletion
 from litellm.llms.anthropic.chat.transformation import JsonModeRequest
+from litellm.llms.anthropic.common_utils import supports_per_turn_effort
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -94,6 +95,7 @@ class AzureAnthropicChatCompletion(AnthropicChatCompletion):
                 drop_params=litellm_params.get("drop_params"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # litellm_params is the handler's bare dict
                 model=model,
                 provider=custom_llm_provider,
+                supports_per_turn_effort=supports_per_turn_effort(model, custom_llm_provider, litellm_params),
             )
         )
 

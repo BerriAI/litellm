@@ -43,7 +43,7 @@ def _config_warnings(llm_router: RegistryReader, served_as: Mapping[str, Sequenc
 
 
 def _row_name(row: _HasModels, id_fields: Sequence[str]) -> str:
-    return next((str(value) for field in id_fields if (value := getattr(row, field, None))), "unnamed")
+    return next((str(value) for field in id_fields if (value := attribute_or_none(row, field))), "unnamed")
 
 
 def _row_warnings(

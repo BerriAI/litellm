@@ -26,7 +26,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import KUBERNETES_POD_ROUTING_KEY
+from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, KUBERNETES_POD_ROUTING_KEY
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
@@ -69,6 +69,11 @@ def is_codex_user_agent(user_agent: str) -> bool:
 
 def is_github_copilot_chat_user_agent(user_agent: str) -> bool:
     return user_agent.startswith("GitHubCopilotChat/")
+
+
+def is_opencode_user_agent(user_agent: str) -> bool:
+    """The opencode 1.x user agent is `opencode/<version> ai-sdk/...` and 2.x is `opencode/<channel>/<version>/<client>`"""
+    return user_agent.startswith("opencode/")
 
 
 def qualify_provider_stripped_model(model: str, custom_llm_provider: str) -> str:
@@ -594,6 +599,8 @@ _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
     "ESCALATION": "content_filter",
     "UNEXPECTED_TOOL_CALL": "stop",
     "MISSING_THOUGHT_SIGNATURE": "stop",
+    # Mistral
+    "model_length": "length",
     # Zhipu GLM
     "network_error": "stop",
     "sensitive": "content_filter",
@@ -655,16 +662,30 @@ def add_missing_spend_metadata_to_litellm_metadata(
     Helper to get litellm metadata for spend tracking
 
     PATCH for issue where both `litellm_metadata` and `metadata` are present in the kwargs
-    and user_api_key values are in 'metadata'. The proxy receive stamp rides along for the same
-    reason: a guardrail hook can plant `litellm_metadata` on a chat request after the proxy stamped
-    `metadata`, and the response timing headers anchor on that stamp.
+    and user_api_key values are in 'metadata'. The proxy receive stamp and agent attribution ride
+    along for the same reason: a guardrail hook can plant `litellm_metadata` on a chat request after
+    the proxy stamped `metadata`, and the response timing headers and agent spend read those stamps.
     """
     potential_spend_tracking_metadata_substring: Final = "user_api_key"
+    carried_agent_keys: Final = _agent_attribution_keys_to_carry(litellm_metadata, metadata)
     for key, value in dict(metadata).items():
         carry_receive_stamp = key == "litellm_received_at" and key not in litellm_metadata
-        if potential_spend_tracking_metadata_substring in key or carry_receive_stamp:
+        if potential_spend_tracking_metadata_substring in key or carry_receive_stamp or key in carried_agent_keys:
             litellm_metadata[key] = value
     return litellm_metadata
+
+
+def _agent_attribution_keys_to_carry(
+    litellm_metadata: Mapping[str, object], metadata: Mapping[str, object]
+) -> frozenset[str]:
+    stamped_by_proxy: Final = "user_api_key_auth" in metadata
+    if not stamped_by_proxy:
+        return frozenset()
+    agent_id_is_not_a_caller_label: Final = metadata.get("billing_agent_id") is not None
+    trusted_keys: Final = (
+        key for key in AGENT_ATTRIBUTION_METADATA_KEYS if key != "agent_id" or agent_id_is_not_a_caller_label
+    )
+    return frozenset(key for key in trusted_keys if key not in litellm_metadata)
 
 
 def get_metadata_variable_name_from_kwargs(
@@ -711,6 +732,10 @@ def get_or_create_metadata_bucket(
         metadata_bucket = {}
         request_data[metadata_key] = metadata_bucket
     return metadata_key, metadata_bucket
+
+
+def claude_subscription_covers_cost(usage: "ClaudeSubscriptionUsage | None") -> bool:
+    return usage is not None and not usage["is_overage"] and not litellm.price_subscriptions_at_api_rates
 
 
 def proxy_stamped_used_client_oauth_token(metadata: object, litellm_params: Mapping[str, object] | None) -> object:
@@ -1122,7 +1147,7 @@ def independent_snapshot(
     return {key: _copied_value(key, value) for key, value in sanitized.items()}
 
 
-def filter_exceptions_from_params(data: object, max_depth: int = 20) -> object:
+def filter_exceptions_from_params(data: object, max_depth: int = 20, keep_none: bool = False) -> object:
     """
     Recursively filter out Exception objects and callable objects from dicts/lists.
 
@@ -1134,27 +1159,27 @@ def filter_exceptions_from_params(data: object, max_depth: int = 20) -> object:
     Args:
         data: The data structure to filter (dict, list, or any other type)
         max_depth: Maximum recursion depth to prevent infinite loops
+        keep_none: Keep None values and None list entries instead of dropping them
 
     Returns:
         Filtered data structure with Exception and callable objects removed, or None if the
         entire input was an Exception or callable
     """
-    return _filter_exceptions_from_params(data, max_depth)
+    return _filter_exceptions_from_params(data, max_depth, keep_none)
 
 
-def _filter_exceptions_from_params(data: object, max_depth: int) -> object:
+def _is_unserializable(value: object) -> bool:
+    return (
+        isinstance(value, Exception)
+        or (callable(value) and not isinstance(value, type))
+        or type(value).__name__ in ("Logging", "LiteLLMLoggingObj", "Router")
+    )
+
+
+def _filter_exceptions_from_params(data: object, max_depth: int, keep_none: bool) -> object:
     if max_depth <= 0:
         return data
-
-    # Skip exception objects
-    if isinstance(data, Exception):
-        return None
-    # Skip callable objects (functions, methods, lambdas) but not classes (type objects)
-    if callable(data) and not isinstance(data, type):
-        return None
-    # Skip known non-serializable object types (Logging, Router, etc.)
-    obj_type_name: Final = type(data).__name__
-    if obj_type_name in ["Logging", "LiteLLMLoggingObj", "Router"]:
+    if _is_unserializable(data):
         return None
 
     if isinstance(data, dict):
@@ -1164,8 +1189,8 @@ def _filter_exceptions_from_params(data: object, max_depth: int) -> object:
             if isinstance(v, Exception) or (callable(v) and not isinstance(v, type)):
                 continue
             try:
-                filtered = _filter_exceptions_from_params(v, max_depth - 1)
-                if filtered is not None:
+                filtered = _filter_exceptions_from_params(v, max_depth - 1, keep_none)
+                if filtered is not None or (keep_none and v is None):
                     result[k] = filtered
             except Exception:
                 # Skip values that cause errors during filtering
@@ -1178,8 +1203,8 @@ def _filter_exceptions_from_params(data: object, max_depth: int) -> object:
             if isinstance(item, Exception) or (callable(item) and not isinstance(item, type)):
                 continue
             try:
-                filtered = _filter_exceptions_from_params(item, max_depth - 1)
-                if filtered is not None:
+                filtered = _filter_exceptions_from_params(item, max_depth - 1, keep_none)
+                if filtered is not None or (keep_none and item is None):
                     result_list.append(filtered)
             except Exception:
                 # Skip items that cause errors during filtering
@@ -1244,6 +1269,9 @@ RESPONSE_COST_HEADER: Final = "llm_provider-x-litellm-response-cost"
 _NO_HEADERS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM: Final = "upstream_bills_refusals"
+
+
 class _CarriesHiddenParams(Protocol):
     _hidden_params: dict[str, object]  # mutable-ok: the responses billed here keep hidden params in a plain dict
 
@@ -1300,6 +1328,11 @@ def override_stamped_response_cost(response: _CarriesHiddenParams, cost: float) 
     set_response_cost_in_hidden_params(response, cost)
     hidden_params: Final = response.hidden_params
     hidden_params["response_cost"] = cost
+
+
+def mark_upstream_bills_refusals(response: _CarriesHiddenParams) -> None:
+    hidden_params: Final = response.hidden_params
+    hidden_params[UPSTREAM_BILLS_REFUSALS_HIDDEN_PARAM] = True
 
 
 def chunk_usage(chunk: object) -> object:

@@ -115,6 +115,7 @@ _PAYLOAD_METADATA_KEYS: Final = frozenset(
 _HIDDEN_PARAMS_KEYS: Final = frozenset(
     {
         "litellm_overhead_time_ms",
+        "model_id",
         "upstream_provider",
         "batch_models",
         "batch_successful_requests",

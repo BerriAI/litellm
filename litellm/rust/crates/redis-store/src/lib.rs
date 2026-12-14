@@ -20,6 +20,7 @@ pub mod sensitive_route_pins;
 pub mod spend_counters;
 #[cfg(test)]
 mod test_support;
+pub mod transaction_buffer;
 mod value;
 
 pub use codec::DecodeError;

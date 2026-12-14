@@ -306,6 +306,22 @@ pub struct PostCallFailureInputs {
     pub token_rate_limit_type: Value,
 }
 
+/// The smallest token limit a reservation's output floor is sized against: every token window but
+/// the input and output ones, with the team PTU share read as the raw output it allows.
+pub(crate) fn min_tpm_limit(descriptors: &[Descriptor], ceiling: Option<&Ceiling>) -> Option<i64> {
+    descriptors
+        .iter()
+        .filter(|descriptor| !descriptor.is_io())
+        .filter_map(|descriptor| {
+            let limit = descriptor.limits().tokens_per_unit?;
+            Some(match ceiling {
+                Some(ceiling) if descriptor.key == PTU_TEAM => ceiling.raw_output_token_limit(),
+                _ => limit,
+            })
+        })
+        .min()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Plan {
     pub reserves: bool,
@@ -585,7 +601,7 @@ impl ParallelRequestLimiter {
     }
 
     pub fn with_monotonic(engine: Engine, monotonic: Now) -> Self {
-        let enqueued = EnqueuedTokens::new(Arc::clone(engine.store()), monotonic);
+        let enqueued = EnqueuedTokens::new(Arc::clone(engine.store()), engine.clock(), monotonic);
         Self {
             manifest: manifest(),
             engine,
@@ -1175,26 +1191,25 @@ impl ParallelRequestLimiter {
     }
 
     /// Frees a closed WebSocket's slot and settles its admission reservation by how it closed.
-    /// A socket refused at open, or whose relay failed, relayed nothing and gives back everything.
-    /// One whose turns all finished gives back its token windows but keeps the team PTU estimate,
-    /// since its turns never charge the PTU share. A turn cut before its terminal event charged
-    /// nothing, so its socket keeps every reservation until the windows end. A socket that logs
-    /// as one row under its own call id is settled by that row.
+    /// A socket refused at open, or whose relay failed, relayed nothing, and one whose turns all
+    /// finished already charged each turn's own usage, so each gives back its whole reservation,
+    /// team PTU estimate included. A turn cut before its terminal event charged nothing, so its
+    /// socket keeps every reservation until the windows end. A socket that logs as one row under
+    /// its own call id is settled by that row.
     pub async fn close_socket(&self, state: &LimiterState, close: SocketClose) {
         if close == SocketClose::TurnUnfinished {
             state.stash().mark_reservation_released();
         }
         self.release_on_disconnect(state).await;
         match close {
-            SocketClose::RefusedAtOpen | SocketClose::RelayFailed => {
-                self.refund_socket_reservation(state, true).await;
+            SocketClose::RefusedAtOpen | SocketClose::RelayFailed | SocketClose::TurnsFinished => {
+                self.refund_socket_reservation(state).await;
             }
-            SocketClose::TurnsFinished => self.refund_socket_reservation(state, false).await,
             SocketClose::TurnUnfinished | SocketClose::SettledByItsLog => {}
         }
     }
 
-    async fn refund_socket_reservation(&self, state: &LimiterState, refunds_ptu: bool) {
+    async fn refund_socket_reservation(&self, state: &LimiterState) {
         if !state.stash().owned {
             return;
         }
@@ -1231,7 +1246,7 @@ impl ParallelRequestLimiter {
             } else {
                 Vec::new()
             };
-            let ptu = if refunds_ptu && reserved > 0 {
+            let ptu = if reserved > 0 {
                 self.ptu_failure_ops(&stash, 0, None, stash.ptu_reserved_tokens)
             } else {
                 Vec::new()
@@ -2092,20 +2107,10 @@ impl ParallelRequestLimiter {
         let (descriptors, ceiling) = stash.pre_call.as_ref().map_or((&empty, None), |facts| {
             (&facts.descriptors, facts.ptu_ceiling.as_ref())
         });
-        let tpm_limits: Vec<i64> = descriptors
-            .iter()
-            .filter(|descriptor| !descriptor.is_io())
-            .filter_map(|descriptor| {
-                let limit = descriptor.limits().tokens_per_unit?;
-                Some(match ceiling {
-                    Some(ceiling) if descriptor.key == PTU_TEAM => ceiling.raw_output_token_limit(),
-                    _ => limit,
-                })
-            })
-            .collect();
+        let min_tpm_limit = min_tpm_limit(descriptors, ceiling);
         Plan {
-            reserves: !tpm_limits.is_empty() && self.engine.settings().tpm_reservation_enabled,
-            min_tpm_limit: tpm_limits.iter().min().copied(),
+            reserves: min_tpm_limit.is_some() && self.engine.settings().tpm_reservation_enabled,
+            min_tpm_limit,
             min_otpm_limit: descriptors
                 .iter()
                 .filter(|descriptor| descriptor.is_otpm())

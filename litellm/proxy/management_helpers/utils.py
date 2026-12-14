@@ -8,7 +8,7 @@ from functools import wraps
 from types import MappingProxyType
 from typing import Final, NoReturn, ParamSpec, Protocol, TypeVar
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 from pydantic import BaseModel, TypeAdapter
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing_extensions import LiteralString
@@ -51,7 +51,11 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
 )
-from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time, get_budget_window_reset_fields
+from litellm.proxy.common_utils.timezone_utils import (
+    budget_duration_error,
+    get_budget_reset_time,
+    get_budget_window_reset_fields,
+)
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.utils import PrismaClient, jsonify_object
 from litellm.repositories.budget_repository import BudgetRepository
@@ -200,6 +204,26 @@ async def validate_budget_windows_update(db: object, budget_id: str) -> None:
             status_code=400,
             detail={"error": "Detach non-customer-hierarchy consumers before adding concurrent budget windows."},
         )
+
+
+_UNRELATED_BUDGET_REFERENCES: Final = """SELECT EXISTS (
+    SELECT 1 FROM "LiteLLM_TeamTable" WHERE metadata->>'team_member_budget_id' = $1
+    UNION ALL SELECT 1 FROM "LiteLLM_VerificationToken" WHERE metadata->>'end_user_budget_id' = $1
+    UNION ALL SELECT 1 FROM "LiteLLM_CustomerOrganizationTable" WHERE $1 = ANY(budget_template_ids)
+    UNION ALL SELECT 1 FROM "LiteLLM_Config"
+        WHERE param_name LIKE '%budget_group_ids' AND jsonb_exists(
+            CASE WHEN jsonb_typeof(param_value) = 'string' THEN (param_value #>> '{}')::jsonb ELSE param_value END, $1
+        )
+) AS referenced"""
+
+
+async def budget_is_named_outside_its_relations(db: object, budget_id: str) -> bool:
+    """Whether a default, a budget catalog, or an organization's templates name the budget without a foreign key."""
+    reader: Final = require_attributes(db, _BudgetReferenceReader, "query_raw")
+    rows: Final = _BUDGET_REFERENCE_ROWS.validate_python(
+        await reader.query_raw(_UNRELATED_BUDGET_REFERENCES, budget_id)
+    )
+    return litellm.max_end_user_budget_id == budget_id or any(row.get("referenced") is True for row in rows)
 
 
 def _team_membership_table(prisma_client: PrismaClient, tx: MemberWriteTx | None) -> _PrismaTeamMembershipTable:
@@ -363,7 +387,12 @@ async def handle_budget_for_entity(
         elif _budget_data:
             # Create a new budget with the provided fields
             budget_row: Final = LiteLLM_BudgetTable.model_validate(dict(_budget_data))
-            new_budget_data: Final = prisma_client.jsonify_object(budget_row.model_dump(exclude_none=True))
+            reset: Final = (
+                {"budget_reset_at": get_budget_reset_time(budget_duration=budget_row.budget_duration)}
+                if budget_row.budget_duration is not None and budget_duration_error(budget_row.budget_duration) is None
+                else {}
+            )
+            new_budget_data: Final = prisma_client.jsonify_object({**budget_row.model_dump(exclude_none=True), **reset})
 
             _budget: Final[_PrismaBudgetRecord] = await BudgetRepository(prisma_client).table.create(
                 data={
@@ -869,6 +898,11 @@ class _KeyValuePairs(Protocol):
 
 
 def _response_fields(result: object) -> Mapping[str, object]:
+    if isinstance(result, Response):
+        from litellm.proxy.management_endpoints.common_daily_activity import DailyActivityJSONResponse
+
+        if isinstance(result, DailyActivityJSONResponse):
+            return result.trace_summary
     if has_attributes(result, KeywordArguments, "keys"):
         return dict(result)
     if has_attributes(result, _KeyValuePairs, "__iter__") or has_attributes(result, _KeyValuePairs, "__getitem__"):
