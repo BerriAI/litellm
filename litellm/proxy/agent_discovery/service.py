@@ -18,7 +18,8 @@ def install_worker(db: Inventory) -> None:
     db.install()
     with db.connection() as conn:
         conn.execute("SELECT pg_advisory_xact_lock(56290311)")
-        if conn.execute("""SELECT to_regclass('"LiteLLM_ScheduledJobRun"') AS jobs""").fetchone()["jobs"] is None:
+        row: Final = conn.execute("""SELECT to_regclass('"LiteLLM_ScheduledJobRun"') AS jobs""").fetchone()
+        if row is None or row["jobs"] is None:
             migration: Final = files("litellm_proxy_extras").joinpath(
                 "migrations", "20261105000000_scheduled_job_runs", "migration.sql"
             )
