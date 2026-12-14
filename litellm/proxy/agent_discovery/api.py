@@ -116,6 +116,7 @@ def _sources(app: APIRouter, store: Inventory) -> None:
         return {"queued": name}
 
     app.post("/v1/discovery/sources/{name}/sync", status_code=202)(_sync)
+
     def _runs(name: Name) -> Mapping[str, object]:
         return {"data": store.runs(name)}
 
