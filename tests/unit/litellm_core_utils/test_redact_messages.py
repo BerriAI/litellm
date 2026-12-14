@@ -2396,6 +2396,7 @@ def _provider_rerank_request() -> dict[str, object]:
         "inputs": [{"text": SECRET}],
         "records": [{"id": "0", "content": SECRET}],
         "sources": [{"inlineDocumentSource": {"textDocument": {"text": SECRET}}}],
+        "task": SECRET,
         "top_n": 3,
     }
 
@@ -2437,6 +2438,66 @@ def test_redaction_removes_rerank_query_and_documents_from_every_logged_copy(
         "instruction": REDACTED_BY_LITELLM,
         "top_n": 3,
     }
+
+
+def _details_with_request_copy_in_provider_params() -> dict[str, object]:
+    request_copy: Final = {"proxy_server_request": {"body": {"model": "some-model", **_rerank_request()}}}
+    details: Final = _logged_request_details("arerank", _rerank_request())
+    return {
+        **details,
+        "optional_params": {**_rerank_request(), **request_copy},
+        **request_copy,
+        "query": SECRET,
+        "documents": [SECRET],
+        "input": SECRET,
+        "messages": SECRET,
+    }
+
+
+def test_redaction_covers_the_request_copy_a_rerank_provider_keeps_in_its_params() -> None:
+    details: Final = _details_with_request_copy_in_provider_params()
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+
+
+def test_logger_that_turned_off_message_logging_receives_no_rerank_request_text() -> None:
+    details: Final = _details_with_request_copy_in_provider_params()
+
+    redacted: Final = CustomLogger(
+        turn_off_message_logging=True
+    ).redact_standard_logging_payload_from_model_call_details(details)
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert details == _details_with_request_copy_in_provider_params()
+
+
+def test_opted_out_callback_gets_redacted_rerank_parameters_when_call_type_is_an_excluded_field() -> None:
+    details: Final = _logged_request_details("arerank", _rerank_request())
+    logged_without_call_type: Final = {
+        **details,
+        "standard_logging_object": {"model_parameters": _rerank_request(), "messages": [], "response": {}},
+    }
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        logged_without_call_type, TestCustomLogger(message_logging=False)
+    )
+
+    assert redacted["standard_logging_object"]["model_parameters"] == {
+        "query": REDACTED_BY_LITELLM,
+        "documents": REDACTED_BY_LITELLM,
+        "instruction": REDACTED_BY_LITELLM,
+        "top_n": 3,
+    }
+
+
+def test_redaction_ignores_a_call_type_that_is_not_a_string() -> None:
+    details: Final = {**_logged_request_details("arerank", _rerank_request()), "call_type": ["arerank"]}
+
+    perform_redaction(details, result=None)
+
+    assert details["optional_params"] == _rerank_request()
 
 
 @pytest.mark.parametrize("call_type", ["asearch", "avector_store_search", "aocr"])

@@ -233,7 +233,7 @@ pub(crate) const REDACTED_REQUEST_FIELDS: [&str; 5] = [
 pub(crate) const RERANK_CALL_TYPES: [&str; 2] = ["arerank", "rerank"];
 
 /// `_REDACTED_RERANK_REQUEST_FIELDS` from `redact_messages.py`.
-pub(crate) const REDACTED_RERANK_REQUEST_FIELDS: [&str; 9] = [
+pub(crate) const REDACTED_RERANK_REQUEST_FIELDS: [&str; 10] = [
     "query",
     "queries",
     "documents",
@@ -243,6 +243,7 @@ pub(crate) const REDACTED_RERANK_REQUEST_FIELDS: [&str; 9] = [
     "records",
     "sources",
     "instruction",
+    "task",
 ];
 
 /// `_NESTED_REQUEST_FIELDS` from `redact_messages.py`.

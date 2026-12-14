@@ -136,10 +136,10 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
         "messages": [{"role": "user", "content": REDACTED_BY_LITELLM}],
         "prompt": "",
         "input": "",
-        **_request_field_redactions(model_call_details, call_type),
+        **_logged_param_redactions(model_call_details, call_type),
         **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
         **(
-            {"optional_params": _with_redacted_request_fields(optional_params, call_type)}
+            {"optional_params": {**optional_params, **_logged_param_redactions(optional_params, call_type)}}
             if optional_params is not None
             else {}
         ),
@@ -149,7 +149,7 @@ def _redacted_entries_for_opted_out_logger(model_call_details: Mapping[str, obje
             else {}
         ),
         **(
-            {"standard_logging_object": _redact_standard_logging_object(standard_logging_object)}
+            {"standard_logging_object": _redact_standard_logging_object(standard_logging_object, call_type=call_type)}
             if standard_logging_object is not None
             else {}
         ),
@@ -944,6 +944,7 @@ _REDACTED_RERANK_REQUEST_FIELDS: Final = (
     "records",
     "sources",
     "instruction",
+    "task",
 )
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
 
@@ -966,10 +967,14 @@ def recovered_provider_errors_for_logging(
     return [{**error, "error_message": REDACTED_BY_LITELLM} for error in errors]
 
 
+def _is_rerank(call_type: object) -> bool:
+    return isinstance(call_type, str) and call_type in _RERANK_CALL_TYPES
+
+
 def _request_field_redactions(params: Mapping[str, object], call_type: object = None) -> Mapping[str, object]:
     fields: Final = (
         (*_REDACTED_REQUEST_FIELDS, *_REDACTED_RERANK_REQUEST_FIELDS)
-        if call_type in _RERANK_CALL_TYPES
+        if _is_rerank(call_type)
         else _REDACTED_REQUEST_FIELDS
     )
     return {
@@ -985,6 +990,37 @@ def _request_field_redactions(params: Mapping[str, object], call_type: object = 
 def _with_redacted_request_fields(params: Mapping[str, object], call_type: object = None) -> Mapping[str, object]:
     redactions: Final = _request_field_redactions(params, call_type)
     return {**params, **redactions} if redactions else params
+
+
+def _logged_param_redactions(params: Mapping[str, object], call_type: object) -> Mapping[str, object]:
+    """Request field redactions, plus the proxy request copy some rerank providers keep in their params."""
+    request: Final = _as_mapping(params.get("proxy_server_request")) if _is_rerank(call_type) else None
+    return {
+        **_request_field_redactions(params, call_type),
+        **(
+            {"proxy_server_request": _redacted_proxy_server_request(request, redact_body=True, call_type=call_type)}
+            if request is not None
+            else {}
+        ),
+    }
+
+
+def redacted_rerank_request_entries(model_call_details: Mapping[str, object]) -> Mapping[str, object]:
+    """The entries of a rerank call's model_call_details that carry its request text, redacted."""
+    call_type: Final = model_call_details.get("call_type")
+    if not _is_rerank(call_type):
+        return {}
+    optional_params: Final = _as_mapping(model_call_details.get("optional_params"))
+    return {
+        "messages": [{"role": "user", "content": REDACTED_BY_LITELLM}],
+        "input": "",
+        **_logged_param_redactions(model_call_details, call_type),
+        **(
+            {"optional_params": {**optional_params, **_logged_param_redactions(optional_params, call_type)}}
+            if optional_params is not None
+            else {}
+        ),
+    }
 
 
 def _redacted_responses_api_response(
@@ -1009,7 +1045,7 @@ def redacted_standard_logging_payload(payload: Mapping[str, object]) -> Mapping[
 
 
 def _redact_standard_logging_object(
-    payload: Mapping[str, object], *, redact_shared_fields: bool = True
+    payload: Mapping[str, object], *, redact_shared_fields: bool = True, call_type: object = None
 ) -> dict[str, object]:
     standard_logging_object: Final = copy.deepcopy(without_classifier_audit(payload))
     redacted_str: Final = REDACTED_BY_LITELLM
@@ -1024,7 +1060,7 @@ def _redact_standard_logging_object(
     model_parameters: Final = _as_mapping(standard_logging_object.get("model_parameters"))
     if model_parameters is not None and redact_shared_fields:
         standard_logging_object["model_parameters"] = _with_redacted_request_fields(
-            model_parameters, standard_logging_object.get("call_type")
+            model_parameters, call_type if call_type is not None else standard_logging_object.get("call_type")
         )
     recovered_errors: Final = _redacted_recovered_provider_errors(
         standard_logging_object.get("recovered_provider_errors"), redacted_str
@@ -1188,10 +1224,15 @@ def perform_redaction(
     if redact_streaming_responses:
         model_call_details.update(
             {
-                **_request_field_redactions(model_call_details, request_call_type),
+                **_logged_param_redactions(model_call_details, request_call_type),
                 **({"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}),
                 **(
-                    {"optional_params": _with_redacted_request_fields(optional_params, request_call_type)}
+                    {
+                        "optional_params": {
+                            **optional_params,
+                            **_logged_param_redactions(optional_params, request_call_type),
+                        }
+                    }
                     if optional_params
                     else {}
                 ),
@@ -1201,7 +1242,7 @@ def perform_redaction(
     standard_logging_object: Final = model_call_details.get("standard_logging_object")
     if isinstance(standard_logging_object, Mapping):
         model_call_details["standard_logging_object"] = _redact_standard_logging_object(
-            standard_logging_object, redact_shared_fields=redact_streaming_responses
+            standard_logging_object, redact_shared_fields=redact_streaming_responses, call_type=request_call_type
         )
     redact_vertex_ai_metadata_from_litellm_params(model_call_details)
 

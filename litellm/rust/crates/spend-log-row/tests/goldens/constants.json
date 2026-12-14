@@ -96,7 +96,8 @@
   "inputs",
   "records",
   "sources",
-  "instruction"
+  "instruction",
+  "task"
  ],
  "_NESTED_REQUEST_FIELDS": [
   "extra_body",

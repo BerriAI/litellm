@@ -1030,6 +1030,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         from litellm.litellm_core_utils.classifier_logging import CLASSIFIER_AUDIT_FIELDS
         from litellm.litellm_core_utils.redact_messages import (
             redacted_litellm_params,
+            redacted_rerank_request_entries,
             redacted_standard_logging_payload,
         )
 
@@ -1048,9 +1049,12 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
             if turn_off_message_logging and isinstance(params, Mapping)
             else EMPTY_MAPPING
         )
+        redacted_rerank_request: Final = (
+            redacted_rerank_request_entries(model_call_details) if turn_off_message_logging else EMPTY_MAPPING
+        )
         standard_logging_object: Final = model_call_details.get("standard_logging_object")
         if not isinstance(standard_logging_object, Mapping):
-            return {**model_call_details, **redacted_params}
+            return {**model_call_details, **redacted_rerank_request, **redacted_params}
 
         redacted_standard_logging_object: Final = (
             redacted_standard_logging_payload(standard_logging_object)
@@ -1060,6 +1064,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
         return {
             **model_call_details,
+            **redacted_rerank_request,
             **redacted_params,
             "standard_logging_object": {
                 key: value
