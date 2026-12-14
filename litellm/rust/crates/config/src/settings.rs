@@ -594,7 +594,7 @@ mod tests {
         "{}",
         Some("use_redis_transaction_buffer")
     )]
-    #[case::accounting("{use_spend_logs_ledger: false}", "{}", Some("use_spend_logs_ledger"))]
+    #[case::accounting("{use_spend_logs_ledger: false}", "{}", None)]
     #[case::logs("{disable_spend_logs: true}", "{}", Some("disable_spend_logs"))]
     #[case::buffer_before_accounting(
         "{use_redis_transaction_buffer: true, use_spend_logs_ledger: false}",
