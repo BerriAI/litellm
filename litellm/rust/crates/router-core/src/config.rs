@@ -193,8 +193,8 @@ pub struct RouterConfig {
     pub health_check_staleness_threshold: Option<f64>,
     /// `background_health_check_model_groups`: when set, only these groups are health-filtered.
     pub background_health_check_model_groups: Option<Vec<String>>,
-    /// `enable_weighted_failover`: a failed deployment's group is re-picked without it before
-    /// any cross-group fallback (simple-shuffle only).
+    /// `enable_weighted_failover`: a deployment's failure whose status the retry rule accepts
+    /// re-picks its group without it before any cross-group fallback (simple-shuffle only).
     pub enable_weighted_failover: bool,
     pub enable_cross_model_group_collision_check: bool,
     /// `fallback_on_unsupported_params`; `None` is Python's default, `True`.
