@@ -1429,6 +1429,14 @@ def check_permissions_caller_permission(
 _check_permissions_caller_permission: Final = check_permissions_caller_permission
 
 
+def _resends_stored_permissions(data: UpdateKeyRequest, existing_key_row: LiteLLM_VerificationToken) -> bool:
+    return (
+        "permissions" in data.model_fields_set
+        and data.permissions is not None
+        and data.permissions == (existing_key_row.permissions or {})  # pyright: ignore[reportUnknownMemberType]  # request models declare `permissions` as bare dict
+    )
+
+
 def _check_budget_limits_delegation_ceiling(
     budget_limits: Sequence[BudgetLimitEntry] | None,
     delegation_ceiling: float | None,
@@ -4307,10 +4315,11 @@ async def _validate_update_key_data(
         user_api_key_dict=user_api_key_dict,
     )
     check_allowed_passthrough_routes_caller_permission(data, user_api_key_dict)
-    check_permissions_caller_permission(
-        data=data,
-        user_api_key_dict=user_api_key_dict,
-    )
+    if not _resends_stored_permissions(data, existing_key_row):
+        check_permissions_caller_permission(
+            data=data,
+            user_api_key_dict=user_api_key_dict,
+        )
     check_disable_global_guardrails_caller_permission(
         data.disable_global_guardrails,
         data.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
