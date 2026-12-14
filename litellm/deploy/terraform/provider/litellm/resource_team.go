@@ -1,6 +1,7 @@
 package litellm
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,9 +9,12 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
 
 const (
@@ -28,7 +32,7 @@ func ResourceLiteLLMTeam() *schema.Resource {
 		Read:          resourceLiteLLMTeamRead,
 		Update:        resourceLiteLLMTeamUpdate,
 		Delete:        resourceLiteLLMTeamDelete,
-		CustomizeDiff: validateLoggingCallbackDiff,
+		CustomizeDiff: customizeTeamDiff,
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},
@@ -58,27 +62,52 @@ func ResourceLiteLLMTeam() *schema.Resource {
 			"tpm_limit": {
 				Type:     schema.TypeInt,
 				Optional: true,
+				Computed: true,
 			},
 			"rpm_limit": {
 				Type:     schema.TypeInt,
 				Optional: true,
+				Computed: true,
 			},
 			"max_budget": {
 				Type:     schema.TypeFloat,
 				Optional: true,
+				Computed: true,
 			},
 			"soft_budget": {
 				Type:        schema.TypeFloat,
 				Optional:    true,
+				Computed:    true,
 				Description: "Spend threshold that triggers a soft budget alert without blocking requests",
 			},
 			"budget_duration": {
 				Type:     schema.TypeString,
 				Optional: true,
+				Computed: true,
+			},
+			"budget_limits": {
+				Type:        schema.TypeList,
+				ConfigMode:  schema.SchemaConfigModeAttr,
+				Optional:    true,
+				Computed:    true,
+				Description: "Concurrent team budget windows",
+				Elem: &schema.Resource{
+					Schema: map[string]*schema.Schema{
+						"budget_duration": {
+							Type:     schema.TypeString,
+							Required: true,
+						},
+						"max_budget": {
+							Type:     schema.TypeFloat,
+							Required: true,
+						},
+					},
+				},
 			},
 			"models": {
 				Type:     schema.TypeList,
 				Optional: true,
+				Computed: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
 			},
 			"blocked": {
@@ -121,27 +150,33 @@ func ResourceLiteLLMTeam() *schema.Resource {
 			"team_member_budget": {
 				Type:        schema.TypeFloat,
 				Optional:    true,
+				Computed:    true,
 				Description: "Budget applied to every team member",
 			},
 			"team_member_budget_duration": {
 				Type:     schema.TypeString,
 				Optional: true,
+				Computed: true,
 			},
 			"team_member_rpm_limit": {
 				Type:     schema.TypeInt,
 				Optional: true,
+				Computed: true,
 			},
 			"team_member_tpm_limit": {
 				Type:     schema.TypeInt,
 				Optional: true,
+				Computed: true,
 			},
 			"team_member_key_duration": {
 				Type:     schema.TypeString,
 				Optional: true,
+				Computed: true,
 			},
 			"team_member_model_max_budget": {
 				Type:             schema.TypeString,
 				Optional:         true,
+				Computed:         true,
 				ValidateFunc:     validateTeamMemberModelMaxBudget,
 				DiffSuppressFunc: teamMemberModelMaxBudgetEquivalent,
 				Description:      "JSON string of per-model budgets applied to every team member (e.g. '{\"claude-opus\": {\"budget_limit\": 400, \"time_period\": \"1d\"}}'). Each entry takes budget_limit (or max_budget) and time_period (or budget_duration). Caps match the model name on the request, so behind a router alias the cap must be keyed on the alias, not the model the router picks. Requires a LiteLLM Enterprise license and a proxy that includes https://github.com/BerriAI/litellm/pull/43887; older proxies drop the value, so every plan shows a diff",
@@ -149,12 +184,20 @@ func ResourceLiteLLMTeam() *schema.Resource {
 			"model_rpm_limit": {
 				Type:     schema.TypeMap,
 				Optional: true,
+				Computed: true,
 				Elem:     &schema.Schema{Type: schema.TypeInt},
 			},
 			"model_tpm_limit": {
 				Type:     schema.TypeMap,
 				Optional: true,
+				Computed: true,
 				Elem:     &schema.Schema{Type: schema.TypeInt},
+			},
+			"clear_fields": {
+				Type:        schema.TypeSet,
+				Optional:    true,
+				Elem:        &schema.Schema{Type: schema.TypeString, ValidateFunc: validation.StringInSlice(teamClearableFieldNames(), false)},
+				Description: "Set of team budget, limit, or model fields to explicitly clear on the proxy. Omitting a field without listing it here preserves values managed outside Terraform.",
 			},
 			"allowed_passthrough_routes": {
 				Type:     schema.TypeList,
@@ -238,8 +281,12 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("organization_id", GetStringValue(teamResp.OrganizationID, d.Get("organization_id").(string)))
 
 	metadata, tags, alertEmails := splitTeamMetadata(teamResp.Metadata)
-	if _, declared := d.Get("metadata").(map[string]interface{})["logging"]; !declared {
+	declaredMeta := d.Get("metadata").(map[string]interface{})
+	if _, declared := declaredMeta["logging"]; !declared {
 		delete(metadata, "logging")
+	}
+	if _, declared := declaredMeta["team_member_key_duration"]; !declared {
+		delete(metadata, "team_member_key_duration")
 	}
 	d.Set("metadata", metadata)
 	if err := readLoggingCallbacks(d, teamResp.Metadata); err != nil {
@@ -250,21 +297,36 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 
 	if teamResp.TPMLimit != nil {
 		d.Set("tpm_limit", *teamResp.TPMLimit)
+	} else {
+		d.Set("tpm_limit", nil)
 	}
 	if teamResp.RPMLimit != nil {
 		d.Set("rpm_limit", *teamResp.RPMLimit)
+	} else {
+		d.Set("rpm_limit", nil)
 	}
 	if teamResp.MaxBudget != nil {
 		d.Set("max_budget", *teamResp.MaxBudget)
+	} else {
+		d.Set("max_budget", nil)
 	}
 	d.Set("soft_budget", teamResp.SoftBudget)
-	d.Set("budget_duration", GetStringValue(teamResp.BudgetDuration, d.Get("budget_duration").(string)))
+	d.Set("budget_duration", teamResp.BudgetDuration)
+	budgetLimits := make([]map[string]interface{}, len(teamResp.BudgetLimits))
+	for i, window := range teamResp.BudgetLimits {
+		budgetLimits[i] = map[string]interface{}{
+			"budget_duration": window.BudgetDuration,
+			"max_budget":      window.MaxBudget,
+		}
+	}
+	if err := d.Set("budget_limits", budgetLimits); err != nil {
+		return err
+	}
 
-	// Handle models separately as it's a list
 	if teamResp.Models != nil {
 		d.Set("models", teamResp.Models)
 	} else {
-		d.Set("models", d.Get("models"))
+		d.Set("models", []string{})
 	}
 
 	d.Set("blocked", GetBoolValue(teamResp.Blocked, d.Get("blocked").(bool)))
@@ -278,22 +340,64 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	if teamResp.Prompts != nil {
 		d.Set("prompts", teamResp.Prompts)
 	}
+	var memberBudget *float64
 	if teamResp.TeamMemberBudget != nil {
-		d.Set("team_member_budget", *teamResp.TeamMemberBudget)
+		memberBudget = teamResp.TeamMemberBudget
+	} else if teamResp.TeamMemberBudgetTable != nil {
+		memberBudget = teamResp.TeamMemberBudgetTable.MaxBudget
 	}
-	d.Set("team_member_budget_duration", GetStringValue(teamResp.TeamMemberBudgetDuration, d.Get("team_member_budget_duration").(string)))
+	if memberBudget != nil {
+		d.Set("team_member_budget", *memberBudget)
+	} else {
+		d.Set("team_member_budget", nil)
+	}
+
+	memberBudgetDuration := teamResp.TeamMemberBudgetDuration
+	if memberBudgetDuration == "" && teamResp.TeamMemberBudgetTable != nil {
+		memberBudgetDuration = teamResp.TeamMemberBudgetTable.BudgetDuration
+	}
+	d.Set("team_member_budget_duration", memberBudgetDuration)
+
+	var memberRPMLimit *int
 	if teamResp.TeamMemberRPMLimit != nil {
-		d.Set("team_member_rpm_limit", *teamResp.TeamMemberRPMLimit)
+		memberRPMLimit = teamResp.TeamMemberRPMLimit
+	} else if teamResp.TeamMemberBudgetTable != nil {
+		memberRPMLimit = teamResp.TeamMemberBudgetTable.RPMLimit
 	}
+	if memberRPMLimit != nil {
+		d.Set("team_member_rpm_limit", *memberRPMLimit)
+	} else {
+		d.Set("team_member_rpm_limit", nil)
+	}
+
+	var memberTPMLimit *int
 	if teamResp.TeamMemberTPMLimit != nil {
-		d.Set("team_member_tpm_limit", *teamResp.TeamMemberTPMLimit)
+		memberTPMLimit = teamResp.TeamMemberTPMLimit
+	} else if teamResp.TeamMemberBudgetTable != nil {
+		memberTPMLimit = teamResp.TeamMemberBudgetTable.TPMLimit
 	}
-	d.Set("team_member_key_duration", GetStringValue(teamResp.TeamMemberKeyDuration, d.Get("team_member_key_duration").(string)))
+	if memberTPMLimit != nil {
+		d.Set("team_member_tpm_limit", *memberTPMLimit)
+	} else {
+		d.Set("team_member_tpm_limit", nil)
+	}
+
+	memberKeyDuration := teamResp.TeamMemberKeyDuration
+	if memberKeyDuration == "" {
+		if v, ok := teamResp.Metadata["team_member_key_duration"].(string); ok {
+			memberKeyDuration = v
+		}
+	}
+	d.Set("team_member_key_duration", memberKeyDuration)
 	if v := teamModelLimit(teamResp.ModelRPMLimit, teamResp.Metadata, "model_rpm_limit"); v != nil {
 		d.Set("model_rpm_limit", v)
+	} else {
+		d.Set("model_rpm_limit", map[string]interface{}{})
 	}
 	if v := teamModelLimit(teamResp.ModelTPMLimit, teamResp.Metadata, "model_tpm_limit"); v != nil {
 		d.Set("model_tpm_limit", v)
+	} else {
+		d.Set("model_tpm_limit", map[string]interface{}{})
 	}
 	if teamResp.AllowedPassthroughRoutes != nil {
 		d.Set("allowed_passthrough_routes", teamResp.AllowedPassthroughRoutes)
@@ -344,14 +448,14 @@ func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 			maps.Copy(metadata, current.Metadata)
 		} else {
 			oldDeclared, _ := d.GetChange("metadata")
-			metadata = mergeTeamMetadata(current.Metadata, oldDeclared.(map[string]interface{}), declared)
+			metadata = mergeTeamMetadata(current.Metadata, oldDeclared.(map[string]interface{}), declared, teamData)
 		}
 		if callbacksChanged {
 			for _, field := range []string{
 				"guardrails", "tags", "prompts", "team_member_key_duration", "allowed_passthrough_routes",
 				"model_rpm_limit", "model_tpm_limit",
 			} {
-				if d.HasChange(field) {
+				if _, sending := teamData[field]; sending || d.HasChange(field) {
 					delete(metadata, field)
 				}
 			}
@@ -493,6 +597,97 @@ func resolveTeamID(d *schema.ResourceData) string {
 	return uuid.New().String()
 }
 
+var teamClearableFieldOrder = []string{
+	"budget_duration",
+	"budget_limits",
+	"max_budget",
+	"model_rpm_limit",
+	"model_tpm_limit",
+	"models",
+	"rpm_limit",
+	"soft_budget",
+	"team_member_budget",
+	"team_member_budget_duration",
+	"team_member_key_duration",
+	"team_member_model_max_budget",
+	"team_member_rpm_limit",
+	"team_member_tpm_limit",
+	"tpm_limit",
+}
+
+func teamClearableFieldNames() []string {
+	return slices.Clone(teamClearableFieldOrder)
+}
+
+func teamClearPayloadValue(field string) interface{} {
+	switch field {
+	case "budget_limits", "models":
+		return []interface{}{}
+	case "model_rpm_limit", "model_tpm_limit", "team_member_model_max_budget":
+		return map[string]interface{}{}
+	case "team_member_key_duration":
+		return ""
+	default:
+		return nil
+	}
+}
+
+func teamClearStateValue(field string) interface{} {
+	switch field {
+	case "tpm_limit", "rpm_limit", "team_member_rpm_limit", "team_member_tpm_limit":
+		return 0
+	case "max_budget", "soft_budget", "team_member_budget":
+		return 0.0
+	case "budget_duration", "team_member_budget_duration", "team_member_key_duration", "team_member_model_max_budget":
+		return ""
+	case "budget_limits", "models":
+		return []interface{}{}
+	case "model_rpm_limit", "model_tpm_limit":
+		return map[string]interface{}{}
+	default:
+		return nil
+	}
+}
+
+func teamClearFieldsSet(d *schema.ResourceData) map[string]bool {
+	raw, ok := d.Get("clear_fields").(*schema.Set)
+	if !ok || raw == nil || raw.Len() == 0 {
+		return nil
+	}
+	fields := make(map[string]bool, raw.Len())
+	for _, item := range raw.List() {
+		if name, ok := item.(string); ok {
+			fields[name] = true
+		}
+	}
+	return fields
+}
+
+func customizeTeamDiff(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
+	if err := validateLoggingCallbackDiff(ctx, d, meta); err != nil {
+		return err
+	}
+	clearSet, ok := d.Get("clear_fields").(*schema.Set)
+	if !ok || clearSet == nil || clearSet.Len() == 0 {
+		return nil
+	}
+	rawConfig := d.GetRawConfig()
+	hasRaw := rawConfig != cty.NilVal && !rawConfig.IsNull() && rawConfig.IsKnown()
+	for _, item := range clearSet.List() {
+		field, _ := item.(string)
+		if hasRaw && rawConfig.Type().HasAttribute(field) {
+			attrVal := rawConfig.GetAttr(field)
+			if !attrVal.IsNull() {
+				return fmt.Errorf("cannot configure %q while it is also listed in clear_fields", field)
+			}
+		}
+		if err := d.SetNew(field, teamClearStateValue(field)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func buildTeamData(d *schema.ResourceData, teamID string) map[string]interface{} {
 	teamData := map[string]interface{}{
 		"team_id":    teamID,
@@ -500,38 +695,46 @@ func buildTeamData(d *schema.ResourceData, teamID string) map[string]interface{}
 	}
 
 	for _, key := range []string{
-		"organization_id", "tpm_limit", "rpm_limit", "max_budget", "budget_duration", "models",
-		"blocked", "team_member_permissions", "model_aliases", "guardrails", "prompts",
-		"team_member_budget", "team_member_budget_duration", "team_member_rpm_limit",
-		"team_member_tpm_limit", "team_member_key_duration", "allowed_passthrough_routes",
+		"organization_id", "blocked", "team_member_permissions", "model_aliases",
+		"guardrails", "prompts", "allowed_passthrough_routes",
 	} {
 		if v, ok := d.GetOk(key); ok {
 			teamData[key] = v
 		}
 	}
 
-	for _, key := range []string{"model_rpm_limit", "model_tpm_limit"} {
-		if v, ok := d.GetOk(key); ok || d.HasChange(key) {
+	clearFields := teamClearFieldsSet(d)
+	for _, key := range teamClearableFieldOrder {
+		if clearFields[key] {
+			teamData[key] = teamClearPayloadValue(key)
+			continue
+		}
+		configured, hasRaw := attrConfigured(d, key)
+		if hasRaw {
+			if !configured {
+				continue
+			}
+			if key == "team_member_model_max_budget" {
+				teamData[key] = parseKeyModelMaxBudget(d.Get(key).(string))
+			} else {
+				teamData[key] = d.Get(key)
+			}
+			continue
+		}
+		if key == "team_member_model_max_budget" {
+			memberModelMaxBudget := parseKeyModelMaxBudget(d.Get(key).(string))
+			if len(memberModelMaxBudget) > 0 {
+				teamData[key] = memberModelMaxBudget
+			}
+			continue
+		}
+		if v, ok := d.GetOk(key); ok {
 			teamData[key] = v
 		}
 	}
 
-	if v, ok := d.GetOk("soft_budget"); ok {
-		teamData["soft_budget"] = v
-	} else if d.HasChange("soft_budget") {
-		teamData["soft_budget"] = nil
-	}
-
 	if v, ok := d.GetOk("tags"); ok || d.HasChange("tags") {
 		teamData["tags"] = v
-	}
-
-	// The proxy treats a missing field as "leave unchanged", so an empty map is sent only to clear a value that was set.
-	memberModelMaxBudget := parseKeyModelMaxBudget(d.Get("team_member_model_max_budget").(string))
-	if len(memberModelMaxBudget) > 0 {
-		teamData["team_member_model_max_budget"] = memberModelMaxBudget
-	} else if old, _ := d.GetChange("team_member_model_max_budget"); len(parseKeyModelMaxBudget(old.(string))) > 0 {
-		teamData["team_member_model_max_budget"] = memberModelMaxBudget
 	}
 
 	if metadata := buildTeamMetadata(d); metadata != nil {
@@ -562,12 +765,27 @@ func getTeamInfo(client *Client, teamID string) (*TeamResponse, error) {
 	return &infoResp.TeamInfo, nil
 }
 
-func mergeTeamMetadata(server, oldDeclared, newDeclared map[string]interface{}) map[string]interface{} {
+func teamClearableFieldMap() map[string]bool {
+	m := make(map[string]bool, len(teamClearableFieldOrder))
+	for _, field := range teamClearableFieldOrder {
+		m[field] = true
+	}
+	return m
+}
+
+func mergeTeamMetadata(server, oldDeclared, newDeclared, teamData map[string]interface{}) map[string]interface{} {
 	owned := ResourceLiteLLMTeam().Schema
+	clearable := teamClearableFieldMap()
 	result := make(map[string]interface{}, len(server)+len(newDeclared))
 	for k, v := range server {
-		if _, ok := owned[k]; !ok {
+		if _, isOwned := owned[k]; !isOwned {
 			result[k] = v
+			continue
+		}
+		if clearable[k] {
+			if _, sending := teamData[k]; !sending {
+				result[k] = v
+			}
 		}
 	}
 	for k := range oldDeclared {

@@ -1,4 +1,5 @@
 import base64
+import itertools
 from collections.abc import Mapping, Sequence
 from typing import Final
 
@@ -9,6 +10,7 @@ import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.audio_utils.utils import (
     normalize_transcription_language_to_bcp47,
+    parse_google_duration_seconds,
     process_audio_file,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -18,7 +20,6 @@ from litellm.llms.base_llm.audio_transcription.transformation import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.vertex_ai.audio_transcription.transformation import (
-    SUPPORTED_RESPONSE_FORMATS,
     validate_vertex_transcription_location,
     validate_vertex_transcription_project_id,
 )
@@ -37,6 +38,7 @@ from litellm.types.llms.vertex_ai_gemini_transcription import (
     VertexGeminiTranscriptionPart,
     VertexGeminiTranscriptionRequest,
     VertexGeminiTranscriptionResponse,
+    VertexGeminiTranscriptionResponsePart,
 )
 from litellm.types.utils import (
     FileTypes,
@@ -47,6 +49,7 @@ from litellm.types.utils import (
 
 DEFAULT_GEMINI_TRANSCRIBE_LOCATION: Final = "global"
 AUDIO_MODALITY: Final = "AUDIO"
+SUPPORTED_RESPONSE_FORMATS: Final = ("json", "text", "verbose_json")
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -58,7 +61,7 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
     def get_supported_openai_params(
         self, model: str
     ) -> list[OpenAIAudioTranscriptionOptionalParams]:  # mutable-ok: BaseAudioTranscriptionConfig signature
-        return ["language", "response_format"]
+        return ["language", "response_format", "timestamp_granularities"]
 
     def map_openai_params(
         self,
@@ -170,7 +173,9 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
                 ),
             ),
             generationConfig=VertexGeminiTranscriptionGenerationConfig(
-                audioTranscriptionConfig=_audio_transcription_config(optional_params.get("language"))
+                audioTranscriptionConfig=_audio_transcription_config(
+                    optional_params.get("language"), optional_params.get("timestamp_granularities")
+                )
             ),
         )
         labels: Final = pop_vertex_request_labels(None, dict(litellm_params)) if vertex_request_label_fields() else None
@@ -188,15 +193,20 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
                 message="Received non-JSON response from Vertex AI Gemini transcription",
             )
         parsed: Final = VertexGeminiTranscriptionResponse.model_validate(response_json)
-        texts: Final = tuple(
-            part.text
-            for candidate in parsed.candidates
-            if candidate.content is not None
-            for part in candidate.content.parts
-            if part.text
+        parts: Final = tuple(
+            itertools.chain.from_iterable(
+                candidate.content.parts for candidate in parsed.candidates if candidate.content is not None
+            )
         )
+        texts: Final = tuple(part.text for part in parts if part.text)
         response: Final = TranscriptionResponse(text=" ".join(texts))
         response["task"] = "transcribe"
+        words: Final = tuple(itertools.chain.from_iterable(_part_words(part) for part in parts))
+        if words:
+            response["words"] = list(words)
+            last_word_end: Final = words[-1].get("end")
+            if last_word_end is not None:
+                response["duration"] = last_word_end
         usage: Final = parsed.usageMetadata
         if usage is not None:
             audio_tokens: Final = sum(
@@ -215,7 +225,39 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
         return response
 
 
-def _audio_transcription_config(language: object) -> VertexGeminiTranscriptionAudioConfig:
-    if not isinstance(language, str) or not language:
-        return VertexGeminiTranscriptionAudioConfig()
-    return VertexGeminiTranscriptionAudioConfig(languageCodes=(normalize_transcription_language_to_bcp47(language),))
+def _audio_transcription_config(
+    language: object, timestamp_granularities: object
+) -> VertexGeminiTranscriptionAudioConfig:
+    language_config: Final = (
+        VertexGeminiTranscriptionAudioConfig(languageCodes=(normalize_transcription_language_to_bcp47(language),))
+        if isinstance(language, str) and language
+        else VertexGeminiTranscriptionAudioConfig()
+    )
+    if not isinstance(timestamp_granularities, list) or "word" not in timestamp_granularities:
+        return language_config
+    word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {
+        **language_config,
+        "wordTimestamp": True,
+        "diarization": True,
+    }
+    return word_timestamp_config
+
+
+def _part_words(part: VertexGeminiTranscriptionResponsePart) -> tuple[Mapping[str, str | float], ...]:
+    transcription: Final = part.audioTranscription
+    if transcription is None:
+        return ()
+    return tuple(
+        {
+            key: value
+            for key, value in (
+                ("word", word.word),
+                ("start", parse_google_duration_seconds(word.startOffset)),
+                ("end", parse_google_duration_seconds(word.endOffset)),
+                ("speaker", transcription.speakerLabel),
+            )
+            if value is not None
+        }
+        for word in transcription.words
+        if word.word is not None
+    )

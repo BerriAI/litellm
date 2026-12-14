@@ -21,11 +21,11 @@ use support::{ReceivedRequest, json_response, upstream};
 struct TokenSource(String);
 
 impl GcpTokenSource for TokenSource {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async { Ok(self.0.clone()) })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, litellm_secret_value::SecretValue> {
+    fn fetch_token(&self) -> GcpAuthFuture<'_, litellm_secret_value::SecretValue> {
         Box::pin(async { Ok(litellm_secret_value::SecretValue::new(self.0.clone())) })
     }
 }

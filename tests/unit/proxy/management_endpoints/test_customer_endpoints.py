@@ -1040,6 +1040,8 @@ _EXPECTED_CUSTOMER = {
         "blocked_tools": [],
         "search_tools": [],
         "mcp_tool_search_enabled": None,
+        "mcp_tool_search_ranking": None,
+        "mcp_tool_search_embedding_model": None,
         "skills": None,
         "apps": None,
     },
@@ -1238,6 +1240,42 @@ def test_customer_new_forwards_models_to_db(mock_prisma_client, mock_user_api_ke
 
     assert response.status_code == 200, response.text
     assert mock_prisma_client.db.litellm_endusertable.create.call_args.kwargs["data"]["models"] == ["allowed-model"]
+
+
+def test_customer_new_without_a_license_refuses_model_budget(
+    mock_prisma_client: MagicMock, mock_user_api_key_auth: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+    mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
+    mock_prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=_row({"budget_id": "b1"}))
+
+    response = client.post(
+        "/customer/new",
+        json={"user_id": "c1", "model_max_budget": {"model-spruce": {"budget_limit": 5, "time_period": "1d"}}},
+        headers={"Authorization": "Bearer k"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "enterprise license" in response.text
+    mock_prisma_client.db.litellm_budgettable.create.assert_not_awaited()
+    mock_prisma_client.db.litellm_endusertable.create.assert_not_awaited()
+
+
+def test_customer_new_with_a_license_accepts_model_budget(
+    mock_prisma_client: MagicMock, mock_user_api_key_auth: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    mock_prisma_client.db.litellm_endusertable.create = AsyncMock(return_value=_row(_FULL_DB_ROW))
+    mock_prisma_client.db.litellm_budgettable.create = AsyncMock(return_value=_row({"budget_id": "b1"}))
+
+    response = client.post(
+        "/customer/new",
+        json={"user_id": "c1", "model_max_budget": {"model-spruce": {"budget_limit": 5, "time_period": "1d"}}},
+        headers={"Authorization": "Bearer k"},
+    )
+
+    assert response.status_code == 200, response.text
+    mock_prisma_client.db.litellm_budgettable.create.assert_awaited_once()
 
 
 @pytest.mark.parametrize("bad_duration", ["0s", "-5m"])

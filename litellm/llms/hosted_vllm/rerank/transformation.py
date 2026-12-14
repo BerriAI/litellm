@@ -28,6 +28,7 @@ from litellm.types.rerank import (
     RerankResponseResult,
     RerankTokens,
 )
+from litellm.types.utils import ModelInfo
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -205,10 +206,28 @@ class HostedVLLMRerankConfig(BaseRerankConfig):
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         return HostedVLLMRerankError(message=error_message, status_code=status_code, headers=headers)
 
+    def calculate_rerank_cost(
+        self,
+        model: str,
+        custom_llm_provider: str | None = None,
+        billed_units: RerankBilledUnits | None = None,
+        model_info: ModelInfo | None = None,
+    ) -> tuple[float, float]:
+        price_per_token: Final = model_info.get("input_cost_per_token") if model_info is not None else None
+        total_tokens: Final = billed_units.get("total_tokens") if billed_units is not None else None
+        if not price_per_token or not total_tokens:
+            return super().calculate_rerank_cost(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                billed_units=billed_units,
+                model_info=model_info,
+            )
+        return price_per_token * total_tokens, 0.0
+
     def _transform_response(self, response: dict) -> RerankResponse:
         # Extract usage information
         usage_data: Final = response.get("usage", {})
-        _billed_units: Final = RerankBilledUnits(total_tokens=usage_data.get("total_tokens", 0))
+        _billed_units: Final = RerankBilledUnits(search_units=1, total_tokens=usage_data.get("total_tokens", 0))
         _tokens: Final = RerankTokens(input_tokens=usage_data.get("total_tokens", 0))
         rerank_meta: Final = RerankResponseMeta(billed_units=_billed_units, tokens=_tokens)
 

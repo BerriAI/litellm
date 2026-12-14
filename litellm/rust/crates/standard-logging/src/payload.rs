@@ -2,7 +2,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    Caller, GuardrailStatus, HiddenParams, LoggedErrorInformation, Metadata, Status, wire,
+    CallType, Caller, GuardrailStatus, HiddenParams, LoggedErrorInformation, Metadata, Status, wire,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -28,7 +28,7 @@ pub struct StandardLoggingPayload {
     pub litellm_call_id: Option<String>,
     pub trace_id: String,
     pub session_id: String,
-    pub call_type: String,
+    pub call_type: Option<CallType>,
     pub cache_hit: Option<bool>,
     pub cache_key: Option<String>,
     pub stream: Option<bool>,

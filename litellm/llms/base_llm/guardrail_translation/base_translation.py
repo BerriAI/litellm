@@ -31,8 +31,10 @@ class StreamTransformSink:
     accumulated text per choice (``mutated_text_per_choice``, keyed by
     ``StreamingChoices.index``) and the per-choice trailing holdback the guardrail
     requested (``holdback_per_choice``, from ``stream_holdback_chars``) are
-    reported here instead of in place. Only the OpenAI chat handler populates this
-    today; the hook passes a fresh sink per round and reads it afterwards. A
+    reported here instead of in place. The OpenAI chat handler populates both, and
+    the A2A handler reports the rewritten text of each streamed reply keyed by its
+    position, since an A2A event is sent as soon as it is scanned. The hook passes
+    a fresh sink per round and reads it afterwards. A
     mutable dataclass is deliberate: it is a write-once output parameter for a
     single call, not shared state.
     """
@@ -118,7 +120,7 @@ class BaseTranslation(ABC):
         transformed: Final[dict[str, object]] = {}
         for key, value in user_dict.items():
             # Skip None values and internal fields
-            if value is None or key.startswith("_"):
+            if value is None or key.startswith("_") or key in ("parent_otel_span", "user_api_key_parent_otel_span"):
                 continue
 
             # If key already has the prefix, use as-is, otherwise add prefix
