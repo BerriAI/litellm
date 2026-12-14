@@ -546,7 +546,12 @@ describe("AgentInfoView update payload", () => {
 
   describe("when the team member may only propose", () => {
     const platform = { team_id: "team-1", team_alias: "Platform" } as Team;
-    const renderProposer = (teams: Team[] = [platform], onProposed = vi.fn(), revision?: networking.ChangeRequest) => {
+    const renderProposer = (
+      teams: Team[] = [platform],
+      onProposed = vi.fn(),
+      revision?: networking.ChangeRequest,
+      lastSaved?: React.ComponentProps<typeof AgentInfoView>["lastSaved"],
+    ) => {
       vi.mocked(networking.proposeAgentChangeCall)
         .mockReset()
         .mockResolvedValue({} as never);
@@ -563,6 +568,7 @@ describe("AgentInfoView update payload", () => {
             teams={available}
             onProposed={onProposed}
             revision={revision}
+            lastSaved={lastSaved}
           />
         </QueryClientProvider>
       );
@@ -633,6 +639,33 @@ describe("AgentInfoView update payload", () => {
       await user.click(screen.getByRole("button", { name: "Propose Changes" }));
       await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledOnce());
       expect(proposedChange().change).toStrictEqual({ agent_name: "new-name" });
+    });
+
+    it("keeps the rejected draft when only the timestamp changed", async () => {
+      vi.mocked(networking.getAgentInfo).mockResolvedValue({
+        ...A2A_AGENT,
+        updated_at: "2026-12-01T11:00:00Z",
+        resourceVersion: rejected.made_from,
+      } as never);
+      const { user } = renderProposer([platform], vi.fn(), rejected);
+      await openEditor(user);
+      expect(screen.getByLabelText("Description")).toHaveValue("my saved text");
+    });
+
+    it("keeps the writer version when a local timestamp is newer", async () => {
+      vi.mocked(networking.getAgentInfo).mockResolvedValue({
+        ...A2A_AGENT,
+        updated_at: "2026-12-01T10:00:00Z",
+        resourceVersion: 0,
+      } as never);
+      const local = { ...A2A_AGENT, agent_name: "local", updated_at: "2026-12-01T11:00:00Z" };
+      const { user } = renderProposer([platform], vi.fn(), undefined, local as never);
+      await openEditor(user);
+      expect(screen.getByLabelText("Agent Name")).toHaveValue("my-agent");
+      fireEvent.change(screen.getByLabelText("Description"), { target: { value: "update" } });
+      await user.click(screen.getByRole("button", { name: "Propose Changes" }));
+      await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledOnce());
+      expect(proposedChange().expectedVersion).toBe(0);
     });
 
     it.each([undefined, rejected.made_from])("keeps cost removal at version %s", async (resourceVersion) => {

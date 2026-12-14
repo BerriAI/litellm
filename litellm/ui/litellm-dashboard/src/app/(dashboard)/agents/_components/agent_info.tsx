@@ -159,7 +159,8 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({
       const local = lastSaved?.agent_id === fetched.agent_id ? lastSaved : null;
       const newer =
         local?.updated_at && fetched.updated_at && Date.parse(local.updated_at) > Date.parse(fetched.updated_at);
-      const data = newer && local && !saved ? local : fetched;
+      const unversioned = !saved && fetched.resourceVersion === undefined;
+      const data = unversioned && newer && local ? local : fetched;
       setAgent(data);
 
       // Detect agent type

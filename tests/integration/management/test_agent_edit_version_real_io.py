@@ -5,8 +5,8 @@ import pytest
 from fastapi import FastAPI
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
-from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry, global_agent_registry
-from litellm.proxy.agent_endpoints.endpoints import router
+from litellm.proxy.agent_endpoints import endpoints
+from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from tests.integration._support.database import read_rows
 from tests.integration.management._change_request_routed_world import routed_world
@@ -20,10 +20,25 @@ async def test_an_edit_uses_the_version_of_the_card_returned_by_the_writer(monke
         team: Final = await world.team([{"user_id": "ana", "role": "user"}])
         author: Final = UserAPIKeyAuth(user_id="ana", team_id=team, user_role=LitellmUserRoles.INTERNAL_USER)
         app: Final = FastAPI()
-        app.include_router(router)
+        app.include_router(endpoints.router)
         app.dependency_overrides[user_api_key_auth] = lambda: ADMIN
-        await global_agent_registry.apply_deploy(agent_id, world.client)
+        registry: Final = AgentRegistry()
+        monkeypatch.setattr(endpoints, "AGENT_REGISTRY", registry)
+        await registry.apply_deploy(agent_id, world.client)
+        cached: Final = registry.get_agent_by_id(agent_id)
+        assert cached is not None
+        registry.load_agents_from_config(
+            [
+                {"agent_name": cached.agent_name, "agent_card_params": CARD},
+                {"agent_name": "config-only", "agent_card_params": CARD},
+            ]
+        )
+        configured: Final = registry.get_agent_by_name("config-only")
+        assert configured is not None
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway.example") as api:
+            static: Final = await api.get(f"/v1/agents/{configured.agent_id}")
+            assert static.status_code == 200, static.text
+            assert "x-litellm-agent-version" not in static.headers
             before: Final = await api.get(f"/v1/agents/{agent_id}")
             assert before.status_code == 200, before.text
             assert before.headers.get("x-litellm-agent-version") == "1"
