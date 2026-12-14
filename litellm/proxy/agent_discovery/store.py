@@ -107,7 +107,7 @@ class Store:
     def resource_page(self, limit: int, offset: int, expected: UUID | None) -> tuple[UUID, Sequence[DictRow]]:
         with self.connection() as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            publication: Final = conn.execute("SELECT generation FROM discovery.publication").fetchone()
+            publication: Final = conn.execute("SELECT resources AS generation FROM discovery.publication").fetchone()
             if not publication or (expected is not None and expected != publication["generation"]):
                 raise ValueError("inventory changed")
             rows: Final = conn.execute(
