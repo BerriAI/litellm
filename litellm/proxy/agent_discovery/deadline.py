@@ -34,7 +34,7 @@ class _Reader:
         child: Final = subprocess.Popen(
             # Load only the provider adapter. Importing all of LiteLLM can consume
             # the page deadline before credential acquisition starts.
-            [sys.executable, str(Path(__file__).with_name("_read_page.py"))],
+            [sys.executable, str(Path(__file__).with_name("_read_page.py")), str(os.getpid())],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -52,7 +52,10 @@ def _receive(child: subprocess.Popen[bytes], payload: bytes, deadline: float) ->
         output, _ = child.communicate(payload, timeout=deadline - time.monotonic())
     except BaseException as error:
         with suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
+            if os.name == "posix":
+                os.killpg(child.pid, signal.SIGKILL)
+            else:
+                child.kill()
         try:
             child.wait(timeout=1)
         except subprocess.TimeoutExpired:
@@ -90,7 +93,7 @@ def read_input() -> int:
         return 4
     except OSError:
         return 1
-    sys.stdout.write(page.model_dump_json())
+    sys.stdout.buffer.write(page.model_dump_json().encode("utf-8"))
     return 0
 
 

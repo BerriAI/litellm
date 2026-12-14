@@ -15,7 +15,10 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture
 def store():
-    if os.environ["DISCOVERY_DATABASE_URL"] != "postgresql://discovery_demo@127.0.0.1:56347/discovery_test":
+    if (
+        os.environ["DISCOVERY_DATABASE_URL"]
+        != f"postgresql://discovery_demo@localhost:56347/discovery_test?host={os.environ['PGHOST']}"
+    ):
         raise RuntimeError("Requires the isolated discovery database")
     db = Inventory.from_env()
     with db.connection() as conn:
@@ -25,7 +28,7 @@ def store():
         yield db
     finally:
         with db.connection() as conn:
-            conn.execute("TRUNCATE discovery.source, discovery.cooldown CASCADE")
+            conn.execute("TRUNCATE discovery.installation, discovery.source, discovery.cooldown CASCADE")
         db.close()
 
 
@@ -426,3 +429,29 @@ def test_freshness_only_recovers_on_complete_publication(store):
     with store.connection() as conn:
         conn.execute("UPDATE discovery.source SET published_at = now() - interval '2 hours'")
     assert store.snapshot("blue", 0)["stale"] is True
+
+
+def test_lost_lease_budget_does_not_end_a_batch_with_other_work_due(store: Inventory) -> None:
+    store.put("alpha", SOURCE)
+    assert store.claim().name == "alpha"
+    for _ in range(4):
+        expire(store)
+        assert store.claim().name == "alpha"
+    expire(store)
+    store.put("beta", SOURCE)
+    assert store.claim().name == "beta"
+    assert store.runs("alpha")[0]["error"] == "lease_expired"
+
+
+def test_manual_sync_after_final_retry_honors_cooldown_only(store: Inventory) -> None:
+    store.put("alpha", SOURCE)
+    for _ in range(5):
+        expire(store)
+        assert store.fail(store.claim(), "throttled", 60)
+    with pytest.raises(ValueError, match="cooling down"):
+        store.sync("alpha")
+    with store.connection() as conn:
+        conn.execute("UPDATE discovery.cooldown SET deadline = now()")
+        conn.execute("UPDATE discovery.source SET retry_until = now()")
+    store.sync("alpha")
+    assert store.claim().name == "alpha"

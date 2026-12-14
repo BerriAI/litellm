@@ -8,14 +8,14 @@
 </head>
 <body>
 <header>
- <a class="brand" id="home"><img id="monogram" alt="">LiteLLM</a>
+ <a class="brand" id="home"><img id="monogram" width="32" height="32" alt="">LiteLLM</a>
  <nav aria-label="Agents"><a id="registry">Agent registry</a><a id="discovery" aria-current="page">Discovery</a></nav>
  <button class="right" id="lock" hidden>Lock view</button>
 </header>
 <main>
  <form id="login">
   <h2>Open agent discovery</h2>
-  <p>Use a LiteLLM proxy admin key for <strong id="destination"></strong>. The page keeps it in memory until you lock or close it.</p>
+  <p>Use a proxy admin or read-only admin key for <strong id="destination"></strong>. The page keeps it in memory until you lock or close it.</p>
   <label for="key">Admin key</label><input type="password" id="key" required autocomplete="off" spellcheck="false">
   <button class="primary" id="open" disabled>Open inventory</button><p id="note" role="alert"></p>
  </form>
@@ -26,7 +26,7 @@
   <div id="issue" role="alert" hidden></div>
   <div id="data">
    <div class="source">
-    <span class="icon"><img id="brand" alt=""></span>
+    <span class="icon"><img id="brand" width="32" height="32" alt=""></span>
     <div><h3 id="platform"></h3><div class="sub" id="scope"></div></div>
     <div class="right action"><span class="sub" id="updated"></span><span class="pill" id="health" role="status"></span></div>
    </div>
@@ -106,7 +106,7 @@ function render({inventory: scan, registered, database_backed}) {
     "The local count cannot establish whether this provider ID is governed. Check the authorized registry before granting access.";
   text("platform", platform);
   el("brand").src = new URL("ui/assets/logos/" + icon, root);
-  text("scope", scope + "   ·   " + scan.source);
+  text("scope", scope === scan.source ? scope : scope + "   ·   " + scan.source);
   text("updated", published ? "Last complete scan  " + time(scan.published_at) : "No completed scan");
   const label = scan.retired ? "Retired" : !scan.enabled ? "Paused" : scan.scanning && scan.failures ? "Retrying" : scan.scanning ? "Scanning" : scan.last_error ? "Scan failed" : published ? "Scan complete" : "Waiting for scan";
   const stale = published && (scan.stale !== false || scan.retired || !scan.enabled || scan.last_error);
@@ -120,13 +120,13 @@ function render({inventory: scan, registered, database_backed}) {
     details);
   text("empty-title", published ? "No agents discovered" : "Waiting for a complete scan");
   text("empty-text", published ? "The last complete scan found no agents in " + scope + "." : "Results will appear here after the worker publishes an inventory.");
-  el("empty").hidden = scan.total > 0;
-  el("list").hidden = !scan.total;
-  el("paging").hidden = scan.total <= 25;
+  el("empty").hidden = published && scan.total > 0;
+  el("list").hidden = !published || !scan.total;
+  el("paging").hidden = !published || scan.total <= 25;
   el("prev").disabled = offset === 0;
   el("next").disabled = offset + 25 >= scan.total;
   el("rows").replaceChildren();
-  for (const agent of scan.agents) {
+  for (const agent of published ? scan.agents : []) {
     const row = el("rows").insertRow();
     row.insertCell().textContent = agent.name;
     row.insertCell().textContent = scope;
@@ -140,9 +140,18 @@ async function load() {
   try {
     const url = new URL(await endpoint);
     url.searchParams.set("offset", offset);
+    if (offset && lastScan) url.searchParams.set("generation", lastScan);
     const response = await fetch(url, {headers: {Authorization: "Bearer " + key}, redirect: "error", cache: "no-store"});
+    if (offset && response.status === 409) {
+      offset = 0;
+      el("data").hidden = true;
+      setTimeout(load, 0);
+      return;
+    }
     if ([401,403].includes(response.status)) {
       key = "";
+      offset = 0;
+      lastScan = null;
       el("view").hidden = el("lock").hidden = true;
       el("login").hidden = false;
       text("note","Use a valid proxy admin key with access to agents.");
