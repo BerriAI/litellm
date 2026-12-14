@@ -13,55 +13,57 @@
   },
   "properties": {
     "discovery": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "secretName": { "type": "string", "minLength": 1 },
-        "installation": { "type": "string", "format": "uuid" },
-        "viewerEnabled": { "type": "boolean" },
-        "image": { "type": "string", "minLength": 1 },
-        "sources": {
-          "type": "object",
-          "propertyNames": { "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
-          "additionalProperties": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["provider"],
-            "properties": {
-              "provider": { "enum": ["aws_agentcore", "azure_foundry", "vertex_ai"] },
-              "region": { "type": ["string", "null"], "pattern": "^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$" },
-              "project": { "type": ["string", "null"], "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,63}$" },
-              "account": { "type": ["string", "null"], "pattern": "^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$" },
-              "role_arn": { "type": ["string", "null"], "pattern": "^arn:aws:iam::[0-9]{12}:role/([!-~]{1,510}/)?[A-Za-z0-9+=,.@_-]{1,64}$" },
-              "enabled": { "type": "boolean" },
-              "interval_seconds": { "type": "integer", "minimum": 60, "maximum": 604800 }
-            },
-            "oneOf": [
-              {
-                "properties": { "provider": { "const": "aws_agentcore" }, "region": { "type": "string" }, "project": { "type": "null" }, "account": { "type": "null" } },
-                "required": ["region"]
-              },
-              {
-                "properties": { "provider": { "const": "azure_foundry" }, "project": { "type": "string" }, "account": { "type": "string" }, "region": { "type": "null" }, "role_arn": { "type": "null" } },
-                "required": ["project", "account"]
-              },
-              {
-                "properties": { "provider": { "const": "vertex_ai" }, "region": { "type": "string" }, "project": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$" }, "account": { "type": "null" }, "role_arn": { "type": "null" } },
-                "required": ["region", "project"]
-              }
-            ]
-          }
-        },
-        "serviceAccountAnnotations": { "type": "object" },
-        "azureWorkloadIdentity": { "type": "boolean" },
-        "nodeSelector": { "type": "object" },
-        "tolerations": { "type": "array" },
-        "resources": { "type": "object" }
-      },
-      "if": { "required": ["enabled"], "properties": { "enabled": { "const": true } } },
+      "properties": { "enabled": { "type": "boolean" } },
+      "if": { "type": "object", "required": ["enabled"], "properties": { "enabled": { "const": true } } },
       "then": {
+        "type": "object",
+        "required": ["secretName", "image"],
+        "dependencies": { "sources": ["installation"] },
+        "additionalProperties": false,
         "properties": {
+          "enabled": { "type": "boolean" },
+          "secretName": { "type": "string", "minLength": 1 },
+          "revision": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
+          "automountServiceAccountToken": { "type": "boolean" },
+          "installation": { "type": "string", "pattern": "^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$" },
+          "viewerEnabled": { "type": "boolean" },
+          "image": { "type": "string", "minLength": 1 },
+          "sources": {
+            "type": "object",
+            "propertyNames": { "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$" },
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["provider"],
+              "properties": {
+                "provider": { "enum": ["aws_agentcore", "azure_foundry", "vertex_ai"] },
+                "region": { "type": ["string", "null"], "pattern": "^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$" },
+                "project": { "type": ["string", "null"], "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,63}$" },
+                "account": { "type": ["string", "null"], "pattern": "^[a-zA-Z0-9][a-zA-Z0-9-]{0,61}[a-zA-Z0-9]$" },
+                "role_arn": { "type": ["string", "null"], "pattern": "^arn:aws(-us-gov|-cn)?:iam::[0-9]{12}:role/([!-~]{1,510}/)?[A-Za-z0-9+=,.@_-]{1,64}$" },
+                "enabled": { "type": "boolean" },
+                "interval_seconds": { "type": "integer", "minimum": 60, "maximum": 604800 }
+              },
+              "oneOf": [
+                {
+                  "properties": { "provider": { "const": "aws_agentcore" }, "region": { "type": "string" }, "project": { "type": "null" }, "account": { "type": "null" } },
+                  "required": ["region"]
+                },
+                {
+                  "properties": { "provider": { "const": "azure_foundry" }, "project": { "type": "string" }, "account": { "type": "string" }, "region": { "type": "null" }, "role_arn": { "type": "null" } },
+                  "required": ["project", "account"]
+                },
+                {
+                  "properties": { "provider": { "const": "vertex_ai" }, "region": { "type": "string" }, "project": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$" }, "account": { "type": "null" }, "role_arn": { "type": "null" } },
+                  "required": ["region", "project"]
+                }
+              ]
+            }
+          },
+          "serviceAccountAnnotations": { "type": "object" },
+          "azureWorkloadIdentity": { "type": "boolean" },
+          "nodeSelector": { "type": "object" },
+          "tolerations": { "type": "array" },
           "resources": {
             "type": "object",
             "required": ["limits"],
@@ -73,7 +75,7 @@
                   "^(cpu|memory)$": {
                     "oneOf": [
                       { "type": "number", "exclusiveMinimum": 0 },
-                      { "type": "string", "pattern": "^\\s*[+]?0*([1-9]|[.]0*[1-9])" }
+                      { "type": "string", "pattern": "^[+]?0*([1-9][0-9]*([.][0-9]*)?|[.]0*[1-9][0-9]*)([eE][+-]?[0-9]+|[numkMGTPE]|[KMGTPE]i)?$" }
                     ]
                   }
                 }
