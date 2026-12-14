@@ -10,7 +10,8 @@ import time
 import zlib
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from functools import partial, reduce
 from itertools import chain, takewhile
 from types import MappingProxyType, ModuleType
@@ -23,6 +24,7 @@ import litellm
 from litellm import verbose_logger
 from litellm.caching.caching import InMemoryCache
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, MAX_IMAGE_URL_DOWNLOAD_SIZE_MB
+from litellm.exceptions import ImageFetchError
 from litellm.litellm_core_utils.prompt_templates.common_utils import infer_content_type_from_url_and_content
 from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get, safe_get
 from litellm.types.llms.openai import AllMessageValues
@@ -262,9 +264,6 @@ _CODINGS_NEEDING_A_PACKAGE: Final = frozenset({"br", "zstd"})
 _LZW_CODINGS: Final = frozenset({"compress", "x-compress"})
 _LZW_MAGIC: Final = b"\x1f\x9d"
 _RFC_9659_ZSTD_WINDOW_LOG_MAX: Final = 23
-_MAX_ZSTD_FRAMES: Final = 1024
-# A 4-byte zstd RLE block decodes to a whole 128 KiB block, the most output any input byte can give
-_MAX_ZSTD_BYTES_OUT_PER_BYTE_IN: Final = 1 << 15
 
 
 def _with_body_prefix(response: Response, prefix: bytes) -> Response:
@@ -293,9 +292,6 @@ def _invalid_body(error: Exception) -> httpx.DecodingError:
 class _Decompressor(Protocol):
     @property
     def eof(self) -> bool: ...
-
-    @property
-    def unused_data(self) -> bytes: ...
 
     def decompress(self, data: bytes, max_length: int, /) -> bytes: ...
 
@@ -380,69 +376,29 @@ def _brotli_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | 
     return None if brotli is None else _brotli_layer(brotli)
 
 
-def _zstd_input_slice(limit: int) -> int:
-    return max(1, limit // _MAX_ZSTD_BYTES_OUT_PER_BYTE_IN)
+class _OutputFull(Exception):
+    pass
 
 
 @dataclass(slots=True)
-class _ZstdFrames:
-    start: Callable[[], _Decompressor]
-    invalid: type[Exception]
-    frame: _Decompressor
-    frames: int = 1
+class _CappedOutput:
+    limit: int = 0
+    data: bytearray = field(default_factory=bytearray)
 
-    def _start_next_frame(self) -> None:
-        if self.frames >= _MAX_ZSTD_FRAMES:
-            raise litellm.ImageFetchError(f"Error: The zstd media body has more than {_MAX_ZSTD_FRAMES} frames")
-        self.frames += 1
-        self.frame = self.start()
-
-    def _decode_slice(self, piece: bytes, limit: int) -> tuple[bytes, int]:
-        data: Final = _decompress_within(self.frame, self.invalid, piece, limit)
-        return data, len(piece) - (len(self.frame.unused_data) if self.frame.eof else 0)
-
-    def __call__(self, chunk: bytes, limit: int) -> _Decoded:
-        decoded: Final = bytearray()
-        offset = 0  # rebind-ok: moves past each slice the decoder took
-        while offset < len(chunk) and len(decoded) < limit:
-            if self.frame.eof:
-                self._start_next_frame()
-            data, taken = self._decode_slice(
-                chunk[offset : offset + _zstd_input_slice(limit - len(decoded))], limit - len(decoded)
-            )
-            decoded.extend(data)
-            offset += taken
-        return _Decoded(bytes(decoded), finished=False)
+    def write(self, chunk: bytes) -> int:
+        room: Final = self.limit - len(self.data)
+        self.data.extend(chunk[:room])
+        if len(chunk) >= room:
+            raise _OutputFull
+        return len(chunk)
 
 
-class _UnlimitedDecompressor(Protocol):
-    @property
-    def eof(self) -> bool: ...
-
-    @property
-    def unused_data(self) -> bytes: ...
-
-    def decompress(self, data: bytes, /) -> bytes: ...
-
-
-@dataclass(frozen=True, slots=True)
-class _WithoutOutputLimit:
-    decompressor: _UnlimitedDecompressor
-
-    @property
-    def eof(self) -> bool:
-        return self.decompressor.eof
-
-    @property
-    def unused_data(self) -> bytes:
-        return self.decompressor.unused_data
-
-    def decompress(self, data: bytes, _max_length: int, /) -> bytes:
-        return self.decompressor.decompress(data)
+class _ZstandardWriter(Protocol):
+    def write(self, data: bytes, /) -> int: ...
 
 
 class _ZstandardDecompressor(Protocol):
-    def decompressobj(self) -> _UnlimitedDecompressor: ...
+    def stream_writer(self, writer: _CappedOutput, /) -> _ZstandardWriter: ...
 
 
 @runtime_checkable
@@ -452,18 +408,32 @@ class _Zstandard(Protocol):
     def ZstdDecompressor(self, *, max_window_size: int) -> _ZstandardDecompressor: ...
 
 
-def _zstandard_frame(zstandard: _Zstandard) -> _Decompressor:
-    return _WithoutOutputLimit(
-        zstandard.ZstdDecompressor(max_window_size=1 << _RFC_9659_ZSTD_WINDOW_LOG_MAX).decompressobj()
-    )
+@dataclass(frozen=True, slots=True)
+class _ZstdStream:
+    writer: _ZstandardWriter
+    output: _CappedOutput
+    invalid: type[Exception]
+
+    def __call__(self, chunk: bytes, limit: int) -> _Decoded:
+        self.output.limit = limit
+        self.output.data.clear()
+        try:
+            with suppress(_OutputFull):
+                self.writer.write(chunk)
+        except self.invalid as e:
+            raise _invalid_body(e) from e
+        return _Decoded(bytes(self.output.data), finished=False)
+
+
+def _zstd_stream(zstandard: _Zstandard, _first_chunk: bytes) -> Callable[[bytes, int], _Decoded]:
+    output: Final = _CappedOutput()
+    decompressor: Final = zstandard.ZstdDecompressor(max_window_size=1 << _RFC_9659_ZSTD_WINDOW_LOG_MAX)
+    return _ZstdStream(decompressor.stream_writer(output), output, zstandard.ZstdError)
 
 
 def _zstd_decoders() -> Callable[[bytes], Callable[[bytes, int], _Decoded]] | None:
     zstandard: Final = _imported("zstandard")
-    if not isinstance(zstandard, _Zstandard):
-        return None
-    start: Final = partial(_zstandard_frame, zstandard)
-    return lambda _first_chunk: _ZstdFrames(start, zstandard.ZstdError, start())
+    return partial(_zstd_stream, zstandard) if isinstance(zstandard, _Zstandard) else None
 
 
 def _layer_decoders() -> MappingProxyType[str, Callable[[bytes], Callable[[bytes, int], _Decoded]]]:
@@ -485,24 +455,40 @@ def _layer_decoders() -> MappingProxyType[str, Callable[[bytes], Callable[[bytes
 _LAYER_DECODERS: Final = _layer_decoders()
 
 
+def _lzw_coding(codings: tuple[str, ...], data: bytes) -> str | None:
+    lzw: Final = next((coding for coding in codings if coding in _LZW_CODINGS), None)
+    return lzw if data.startswith(_LZW_MAGIC) else None
+
+
 def _undecodable_coding(codings: tuple[str, ...], first_chunk: bytes) -> str | None:
-    if codings and codings[-1] in _LZW_CODINGS and first_chunk.startswith(_LZW_MAGIC):
-        return codings[-1]
-    return next(
+    return _lzw_coding(codings, first_chunk) or next(
         (coding for coding in codings if coding in _CODINGS_NEEDING_A_PACKAGE and coding not in _LAYER_DECODERS), None
     )
 
 
+def _undecodable(coding: str) -> ImageFetchError:
+    return ImageFetchError(
+        f"Error: The media body is {coding}-encoded, and no {coding} decoder that limits its output is installed"
+    )
+
+
+def _content_labels(response: Response) -> tuple[str, ...]:
+    return tuple(label.lower() for label in response.headers.get_list("content-encoding", split_commas=True))
+
+
 def _content_codings(response: Response, first_chunk: bytes) -> tuple[str, ...]:
-    labels: Final = response.headers.get_list("content-encoding", split_commas=True)
-    codings: Final = tuple(label.lower() for label in labels)
+    codings: Final = _content_labels(response)
     undecodable: Final = _undecodable_coding(codings, first_chunk)
     if undecodable is not None:
-        raise litellm.ImageFetchError(
-            f"Error: The media body is {undecodable}-encoded, "
-            f"and no {undecodable} decoder that limits its output is installed"
-        )
+        raise _undecodable(undecodable)
     return tuple(coding for coding in codings if coding in _LAYER_DECODERS)
+
+
+def _without_lzw_body(response: Response, decoded: bytes) -> bytes:
+    lzw: Final = _lzw_coding(_content_labels(response), decoded)
+    if lzw is not None:
+        raise _undecodable(lzw)
+    return decoded
 
 
 @dataclass(slots=True)
@@ -568,7 +554,7 @@ def _body_within(response: Response, max_bytes: int, deadline: float) -> bytes:
         body.extend(decoded.data)
         if decoded.finished or len(body) >= max_bytes:
             break
-    return _decoded_layers(codings, bytes(body), max_bytes)
+    return _without_lzw_body(response, _decoded_layers(codings, bytes(body), max_bytes))
 
 
 @dataclass(frozen=True, slots=True)
@@ -616,7 +602,7 @@ async def _async_decoded_prefix(response: Response, max_bytes: int) -> bytes:
         body.extend(decoded.data)
         if decoded.finished or len(body) >= max_bytes:
             break
-    return _decoded_layers(codings, bytes(body), max_bytes)
+    return _without_lzw_body(response, _decoded_layers(codings, bytes(body), max_bytes))
 
 
 @dataclass(frozen=True, slots=True)
