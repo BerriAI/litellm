@@ -131,5 +131,5 @@ def mount_metrics_app(app: Starlette, metrics_app: ASGIApp) -> None:
     The mount alone answers the bare path with a 307 to ``/metrics/``, which Prometheus
     scrapers do not follow, so the bare path gets its own route.
     """
-    app.router.routes.append(_ExactPathRoute(METRICS_PATH, _ASGIEndpoint(metrics_app), methods=("GET",)))
+    app.router.routes.append(_ExactPathRoute(METRICS_PATH, _ASGIEndpoint(metrics_app)))
     app.mount(METRICS_PATH, metrics_app)
