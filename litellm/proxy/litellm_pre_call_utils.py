@@ -3366,7 +3366,7 @@ async def add_litellm_data_to_request(
     _customer_usage: Final = await resolve_customer_request_usage(
         _customer_metadata,
         user_api_key_dict,
-        ledger_enabled=general_settings_view is None or spend_logs_ledger_enabled(general_settings_view),
+        ledger_enabled=spend_logs_ledger_enabled(general_settings_view or {}),
     )
     if _customer_usage is not None:
         data[_metadata_variable_name][CUSTOMER_USAGE_METADATA_KEY] = (  # rebind-ok: data is an out-param

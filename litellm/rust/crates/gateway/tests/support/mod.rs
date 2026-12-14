@@ -77,7 +77,7 @@ pub async fn served(
         )
     };
     let config = Config::from_yaml(&format!(
-        "model_list:\n{}{}{}router_settings:\n  model_group_alias: {{sonnet: claude}}\nenvironment_variables:\n  LITELLM_LICENSE: any\ngeneral_settings:\n  master_key: {MASTER_KEY}\n{general_settings}{litellm_settings}",
+        "model_list:\n{}{}{}router_settings:\n  model_group_alias: {{sonnet: claude}}\nenvironment_variables:\n  LITELLM_LICENSE: any\ngeneral_settings:\n  master_key: {MASTER_KEY}\n  use_spend_logs_ledger: true\n{general_settings}{litellm_settings}",
         deployment("claude", &upstream.uri(), ", rpm: 10, tpm: 100000"),
         deployment("gpt", &upstream.uri(), ""),
         deployment("broken", &refusing.uri(), ""),

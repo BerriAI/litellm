@@ -83,7 +83,7 @@ impl Gateway {
         let upstream = provider(content, usage).await;
         let group = model.rsplit_once('/').map_or(model, |(_, name)| name);
         let config = Config::from_yaml(&format!(
-            "model_list:\n  - model_name: {group}\n    litellm_params:\n      model: {model}\n      api_base: {}\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n  database_url: {}\n  disable_budget_reservation: {reservation_disabled}\n",
+            "model_list:\n  - model_name: {group}\n    litellm_params:\n      model: {model}\n      api_base: {}\n      api_key: provider-key\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: gateway-key\n  database_url: {}\n  disable_budget_reservation: {reservation_disabled}\n",
             upstream.uri(),
             held.url(),
         ))
@@ -535,7 +535,7 @@ impl StreamingGateway {
             )
         };
         let config = Config::from_yaml(&format!(
-            "model_list:\n{}{}router_settings:\n  num_retries: 1\ngeneral_settings:\n  master_key: gateway-key\n  database_url: {}\n  disable_budget_reservation: true\n",
+            "model_list:\n{}{}router_settings:\n  num_retries: 1\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: gateway-key\n  database_url: {}\n  disable_budget_reservation: true\n",
             group("claude-haiku-5-5", streaming_provider(streamed).await),
             group(
                 PROBE,

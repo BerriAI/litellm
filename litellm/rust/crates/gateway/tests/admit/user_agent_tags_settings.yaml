@@ -9,6 +9,7 @@ config:
   litellm_settings:
     disable_add_user_agent_to_request_tags: true
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

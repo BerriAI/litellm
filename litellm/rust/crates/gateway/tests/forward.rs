@@ -349,7 +349,7 @@ async fn provider() -> wiremock::MockServer {
 /// `claude` on the provider, and `gpt` on a provider the native route is not compared on.
 fn serving(provider: &wiremock::MockServer, settings: &str) -> String {
     format!(
-        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_base: {base}\n      api_key: provider-key\n    model_info:\n      id: claude-a\n  - model_name: gpt\n    litellm_params:\n      model: openai/gpt-5.5\n      api_base: {base}\n      api_key: provider-key\n    model_info:\n      id: gpt-a\ngeneral_settings:\n  master_key: gateway-key\n{settings}",
+        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_base: {base}\n      api_key: provider-key\n    model_info:\n      id: claude-a\n  - model_name: gpt\n    litellm_params:\n      model: openai/gpt-5.5\n      api_base: {base}\n      api_key: provider-key\n    model_info:\n      id: gpt-a\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: gateway-key\n{settings}",
         base = provider.uri()
     )
 }
@@ -530,7 +530,7 @@ async fn milestone_gateway(python: SocketAddr) -> (SocketAddr, wiremock::MockSer
         )
     };
     let config = format!(
-        "model_list:\n{}{}{}router_settings:\n  routing_strategy: simple-shuffle\n  num_retries: 1\n  fallbacks:\n    - claude-down: [claude]\ngeneral_settings:\n  master_key: gateway-key\n",
+        "model_list:\n{}{}{}router_settings:\n  routing_strategy: simple-shuffle\n  num_retries: 1\n  fallbacks:\n    - claude-down: [claude]\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: gateway-key\n",
         deployment("claude", "claude-a", &provider.uri(), "      rpm: 300\n"),
         deployment("claude", "claude-b", &provider.uri(), "      rpm: 100\n"),
         deployment(

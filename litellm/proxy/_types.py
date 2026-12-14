@@ -2655,8 +2655,8 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         return _validate_rules(value) if value is not None else None
 
     use_spend_logs_ledger: bool = Field(
-        True,
-        description="Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.",
+        False,
+        description="Apply request accounting from stored SpendLogs deliveries. Off by default, which keeps the in-memory and Redis spend queues. Set to true to opt in.",
     )
     disable_spend_logs: bool = Field(
         False,

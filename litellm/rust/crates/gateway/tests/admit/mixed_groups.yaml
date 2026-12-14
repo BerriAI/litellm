@@ -31,6 +31,7 @@ config:
     fallbacks:
       - claude-backed: [claude-tag-routed]
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

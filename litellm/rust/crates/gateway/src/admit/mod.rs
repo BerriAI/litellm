@@ -29,8 +29,8 @@ use crate::{
     host::{self, NativeHost, NativeRows, auth::AuthStore},
     middleware::{body_limit, request_allowlist, root_path},
 };
-use checks::Fields;
 pub use checks::Reason;
+use checks::{Accounting, Fields};
 
 /// Why the gateway does not serve a request the way the Python proxy would.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, strum::IntoStaticStr)]
@@ -97,6 +97,8 @@ pub struct Admit {
     inference: Option<Arc<Gateway>>,
     /// Whether a stored MCP server forwards a caller's header upstream.
     mcp_servers: McpServers,
+    /// The accounting the spend log writer carries out, which a config must ask for to be served.
+    accounting: Accounting,
 }
 
 /// Where the end user a body names is read from.
@@ -187,7 +189,10 @@ impl Admit {
 
     #[cfg(test)]
     pub(crate) fn over(config: &Config, deployed: Vec<Deployed>) -> Self {
-        Self::built(config, crate::boot::unhosted(config), deployed)
+        Self {
+            accounting: Accounting::asked(config),
+            ..Self::built(config, crate::boot::unhosted(config), deployed)
+        }
     }
 
     fn built(config: &Config, router: Router, deployed: Vec<Deployed>) -> Self {
@@ -204,6 +209,7 @@ impl Admit {
             host: NativeHost::default(),
             inference: None,
             mcp_servers: McpServers::default(),
+            accounting: Accounting::Ledger,
         }
     }
 

@@ -10,6 +10,7 @@ config:
     optional_pre_call_checks: [enforce_model_rate_limits, prompt_caching]
     enable_tag_filtering: true
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

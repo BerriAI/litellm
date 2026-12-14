@@ -5,7 +5,7 @@
 use axum::http::request::Parts;
 use litellm_config::{
     Config, Environment, GeneralSettings, LiteLlmSettings, PriorityReservationSettings,
-    RouterSettings,
+    RouterSettings, Value,
     db::switches::{DbObject, SupportedDbObjects},
 };
 
@@ -26,7 +26,35 @@ const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
 const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that the native app honors.
-const HONORED_GENERAL_SETTINGS: [&str; 2] = ["supported_db_objects", "encryption_algorithm"];
+const HONORED_GENERAL_SETTINGS: [&str; 3] = [
+    "supported_db_objects",
+    "encryption_algorithm",
+    USE_SPEND_LOGS_LEDGER,
+];
+const USE_SPEND_LOGS_LEDGER: &str = "use_spend_logs_ledger";
+
+/// How a request's spend is applied. `general_settings.use_spend_logs_ledger` picks it, and only
+/// `true` means the ledger, so an unset key is legacy. The spend log writer only writes ledger
+/// rows, and legacy accounting stays in Python.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::admit) enum Accounting {
+    Ledger,
+    Legacy,
+}
+
+impl Accounting {
+    pub(in crate::admit) fn asked(config: &Config) -> Self {
+        let written = config
+            .general_settings
+            .additional_fields
+            .get(USE_SPEND_LOGS_LEDGER);
+        if written == Some(&Value::Bool(true)) {
+            Self::Ledger
+        } else {
+            Self::Legacy
+        }
+    }
+}
 
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
 /// `reasoning_auto_summary` and `request_timeout` read their variables as Python does, so neither
@@ -54,6 +82,12 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
             return Some(Reason::new(Refused::DbConfigNotLoaded, UI_SETTINGS));
         }
         StoredConfig::Unused | StoredConfig::Loaded(_) => {}
+    }
+    if Accounting::asked(&admit.config) != admit.accounting {
+        return Some(Reason::new(
+            Refused::Settings,
+            format!("general_settings.{USE_SPEND_LOGS_LEDGER}"),
+        ));
     }
     unhonored(&admit.config, &admit.environment)
         .chain(stored_objects(admit))
@@ -558,6 +592,40 @@ mod tests {
 
     fn written(yaml: &str) -> Vec<String> {
         found(&Config::from_yaml(yaml).unwrap())
+    }
+
+    #[rstest]
+    #[case::unset("", Some("general_settings.use_spend_logs_ledger"))]
+    #[case::off(
+        "  use_spend_logs_ledger: false\n",
+        Some("general_settings.use_spend_logs_ledger")
+    )]
+    #[case::on_as_text(
+        "  use_spend_logs_ledger: 'true'\n",
+        Some("general_settings.use_spend_logs_ledger")
+    )]
+    #[case::null(
+        "  use_spend_logs_ledger: null\n",
+        Some("general_settings.use_spend_logs_ledger")
+    )]
+    #[case::on("  use_spend_logs_ledger: true\n", None)]
+    fn only_a_config_that_turns_the_ledger_on_is_served_by_the_ledger_writer(
+        #[case] ledger: &str,
+        #[case] over: Option<&str>,
+    ) {
+        let config = Config::from_yaml(&format!(
+            "general_settings:\n  master_key: gateway-key\n{ledger}"
+        ))
+        .unwrap();
+        let admit = Admit {
+            accounting: Accounting::Ledger,
+            ..Admit::over(&config, vec![])
+        };
+        let (parts, ()) = axum::http::Request::new(()).into_parts();
+        assert_eq!(
+            settings(&admit, &parts),
+            over.map(|over| Reason::new(Refused::Settings, over))
+        );
     }
 
     #[rstest]

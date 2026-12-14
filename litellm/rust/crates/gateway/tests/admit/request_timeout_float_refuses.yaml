@@ -9,6 +9,7 @@ config:
   litellm_settings:
     request_timeout: soon
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

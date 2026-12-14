@@ -13,6 +13,7 @@ config:
       model_limit_borrowing_config:
         borrow_idle_capacity: [key]
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

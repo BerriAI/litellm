@@ -11,6 +11,7 @@ config:
     routing_strategy: least-busy
     enable_health_check_routing: true
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

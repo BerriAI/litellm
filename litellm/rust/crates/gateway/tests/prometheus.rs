@@ -30,7 +30,7 @@ fn config(upstream: &MockServer) -> Config {
 /// The config of one deployment at `upstream`, with `callbacks` and more `general_settings`.
 fn configured(upstream: &MockServer, callbacks: &str, general: &str) -> Config {
     Config::from_yaml(&format!(
-        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: claude-1\nrouter_settings:\n  num_retries: 0\nlitellm_settings:\n  callbacks: {callbacks}\ngeneral_settings:\n  master_key: {MASTER_KEY}\n{general}",
+        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: claude-1\nrouter_settings:\n  num_retries: 0\nlitellm_settings:\n  callbacks: {callbacks}\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: {MASTER_KEY}\n{general}",
         upstream.uri()
     ))
     .unwrap()
@@ -393,7 +393,7 @@ async fn a_scrape_needs_no_key_only_when_the_config_turns_the_auth_off(
 ) {
     let upstream = MockServer::start().await;
     let yaml = format!(
-        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\nlitellm_settings:\n  callbacks: [prometheus]\n  require_auth_for_metrics_endpoint: {require_auth}\ngeneral_settings:\n  master_key: {MASTER_KEY}\n",
+        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\nlitellm_settings:\n  callbacks: [prometheus]\n  require_auth_for_metrics_endpoint: {require_auth}\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: {MASTER_KEY}\n",
         upstream.uri()
     );
     let app = app(&Config::from_yaml(&yaml).unwrap()).await;
@@ -509,7 +509,7 @@ async fn in_front_of_python_a_call_is_recorded_and_the_scrape_is_left_to_python(
 async fn no_metrics_are_served_when_the_config_does_not_list_the_logger() {
     let upstream = MockServer::start().await;
     let config = Config::from_yaml(&format!(
-        "model_list: []\ngeneral_settings:\n  master_key: {MASTER_KEY}\n"
+        "model_list: []\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: {MASTER_KEY}\n"
     ))
     .unwrap();
     let _ = upstream;
@@ -532,7 +532,7 @@ async fn a_call_served_by_a_fallback_is_counted_for_the_group_it_asked_for() {
         .await;
     let backup = answering().await;
     let config = Config::from_yaml(&format!(
-        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: claude-1\n  - model_name: backup\n    litellm_params:\n      model: anthropic/claude-unlisted-8\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: backup-1\nrouter_settings:\n  num_retries: 0\n  fallbacks: [{{claude: [backup]}}]\nlitellm_settings:\n  callbacks: [prometheus]\ngeneral_settings:\n  master_key: {MASTER_KEY}\n",
+        "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: claude-1\n  - model_name: backup\n    litellm_params:\n      model: anthropic/claude-unlisted-8\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: backup-1\nrouter_settings:\n  num_retries: 0\n  fallbacks: [{{claude: [backup]}}]\nlitellm_settings:\n  callbacks: [prometheus]\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: {MASTER_KEY}\n",
         failing.uri(),
         backup.uri()
     ))
@@ -601,7 +601,7 @@ async fn a_scrape_the_allowlists_leave_out_is_refused_before_its_key_is_read(
 #[tokio::test]
 async fn a_scrape_the_config_opens_is_checked_against_no_allowlist(#[case] general: &str) {
     let config = Config::from_yaml(&format!(
-        "model_list: []\nlitellm_settings:\n  callbacks: [prometheus]\n  require_auth_for_metrics_endpoint: false\ngeneral_settings:\n  master_key: {MASTER_KEY}\n{general}"
+        "model_list: []\nlitellm_settings:\n  callbacks: [prometheus]\n  require_auth_for_metrics_endpoint: false\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: {MASTER_KEY}\n{general}"
     ))
     .unwrap();
 

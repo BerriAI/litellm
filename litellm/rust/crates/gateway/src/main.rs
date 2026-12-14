@@ -536,7 +536,7 @@ mod tests {
 
     fn deploying(model: &str) -> String {
         format!(
-            "model_list:\n  - model_name: {model}\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n"
+            "model_list:\n  - model_name: {model}\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: gateway-key\n"
         )
     }
 
@@ -577,12 +577,12 @@ mod tests {
         "settings"
     )]
     #[case::a_config_the_native_app_cannot_be_built_from(
-        "general_settings:\n  coordination_redis:\n    host: coord\n    port: not-a-port\n",
+        "general_settings:\n  use_spend_logs_ledger: true\n  coordination_redis:\n    host: coord\n    port: not-a-port\n",
         StoredConfig::Unused,
         "configuration"
     )]
     #[case::a_stored_config_the_gateway_could_not_read(
-        "general_settings:\n  store_model_in_db: true\n",
+        "general_settings:\n  use_spend_logs_ledger: true\n  store_model_in_db: true\n",
         StoredConfig::Unread,
         "db_config_not_loaded"
     )]
@@ -638,7 +638,7 @@ mod tests {
     ) {
         litellm_gateway::install_crypto_provider();
         let config = Config::from_yaml(
-            "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n  supported_db_objects: [models]\n",
+            "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: gateway-key\n  supported_db_objects: [models]\n",
         )
         .unwrap();
         let NativeState { state, admit, .. } = native_state(
@@ -699,7 +699,7 @@ mod tests {
     async fn answered(front: Front, general: &str, request: Request) -> Option<StatusCode> {
         litellm_gateway::install_crypto_provider();
         let config = Config::from_yaml(&format!(
-            "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\n      api_base: http://127.0.0.1:9\ngeneral_settings:\n  master_key: gateway-key\n{general}"
+            "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_key: provider-key\n      api_base: http://127.0.0.1:9\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: gateway-key\n{general}"
         ))
         .unwrap();
         let environment = Environment::default();

@@ -40,6 +40,7 @@ config:
         db_model: true
         blocked: true
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
     supported_db_objects: [models]
   environment_variables:
