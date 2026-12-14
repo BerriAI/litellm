@@ -16044,6 +16044,7 @@
       },
       "tools": {
         "fallbackName": "Tool {{index}}",
+        "webSearch": "Web search",
         "title": "Tools",
         "summary": "{{provided}} provided, {{called}} called",
         "called": "called",

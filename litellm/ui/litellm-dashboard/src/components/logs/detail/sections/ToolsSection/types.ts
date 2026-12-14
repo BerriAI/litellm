@@ -3,8 +3,11 @@
  */
 
 export interface ToolDefinition {
-  type: string;
-  function: {
+  type?: string;
+  name?: string;
+  description?: string;
+  input_schema?: Record<string, unknown>;
+  function?: {
     name: string;
     description?: string;
     parameters?: Record<string, any>;

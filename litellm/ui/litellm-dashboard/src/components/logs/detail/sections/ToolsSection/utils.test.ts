@@ -78,6 +78,64 @@ describe("ToolsSection utils", () => {
       expect(result[0].name).toBe("search_web");
     });
 
+    it("labels unnamed tools by their request type", () => {
+      const log = {
+        proxy_server_request: JSON.stringify({
+          tools: [
+            { type: "web_search", external_web_access: false },
+            { type: "web_search_preview_2025_03_11" },
+            { type: "web_search_2025_08_26" },
+            { type: "file_search" },
+            {},
+          ],
+        }),
+      } as LogEntry;
+
+      expect(parseToolsFromLog(log).map((tool) => tool.name)).toEqual([
+        "Web search",
+        "Web search",
+        "Web search",
+        "file_search",
+        "Tool 5",
+      ]);
+    });
+
+    it("matches calls by the declared name rather than the display label", () => {
+      const log = {
+        proxy_server_request: JSON.stringify({
+          tools: [{ type: "file_search" }, { type: "function", name: "file_search" }],
+        }),
+        response: JSON.stringify({
+          choices: [{ message: { tool_calls: [{ id: "call_1", function: { name: "file_search" } }] } }],
+        }),
+      } as LogEntry;
+
+      expect(parseToolsFromLog(log).map((tool) => [tool.name, tool.called])).toEqual([
+        ["file_search", false],
+        ["file_search", true],
+      ]);
+    });
+
+    it.each([
+      [
+        { type: "web_search_call", id: "ws_1", status: "completed", action: { type: "search", query: "weather" } },
+        true,
+      ],
+      [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "See weather.gov" }] }, false],
+    ])("uses Responses output to tell whether web search was called (%j)", (item, expectedCalled) => {
+      const log = {
+        proxy_server_request: JSON.stringify({
+          tools: [{ type: "web_search" }, { type: "function", name: "web_search" }],
+        }),
+        response: JSON.stringify({ object: "response", output: [item] }),
+      } as LogEntry;
+
+      expect(parseToolsFromLog(log).map((tool) => [tool.name, tool.called])).toEqual([
+        ["Web search", expectedCalled],
+        ["web_search", false],
+      ]);
+    });
+
     it("should mark tools as called when present in response", () => {
       const log: Partial<LogEntry> = {
         request_id: "test-4",

@@ -15756,6 +15756,7 @@
       },
       "tools": {
         "fallbackName": "工具 {{index}}",
+        "webSearch": "网页搜索",
         "title": "工具",
         "summary": "已提供 {{provided}} 个，已调用 {{called}} 个",
         "called": "已调用",
