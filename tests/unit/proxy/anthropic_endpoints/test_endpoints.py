@@ -1839,3 +1839,15 @@ async def test_messages_request_not_served_from_cache_sends_no_cache_key(
     assert len(cached_proxy.provider.calls) == 2, "a bypassed cache must reach the provider every time"
     assert first[0].get("x-litellm-cache-key") is None
     assert repeat[0].get("x-litellm-cache-key") is None
+
+
+def test_a_request_rejected_before_setup_logs_the_messages_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+) -> None:
+    response: Final = admin_proxy_client.post(
+        "/v1/messages", json={"model": 123, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}
+    )
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", "anthropic_messages")
