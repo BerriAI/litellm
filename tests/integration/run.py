@@ -16,7 +16,7 @@ GROUPS: Final = MappingProxyType(
     {
         "management": ("management", "authorization", "configuration"),
         "accounting": ("pricing", "spend", "caching"),
-        "database": ("database",),
+        "database": ("database", "agent_discovery"),
         "providers": ("providers", "routing", "streaming", "messages_endpoint", "translation"),
         "extensions": ("observability", "compatibility"),
         "mcp": ("mcp",),

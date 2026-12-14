@@ -2,6 +2,7 @@ from typing import Final
 
 OWNED_DIRECTORIES: Final = frozenset(
     {
+        "agent_discovery",
         "management",
         "authorization",
         "database",
