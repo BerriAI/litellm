@@ -41,7 +41,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import reduce
 from itertools import accumulate, chain, pairwise
 from pathlib import Path
@@ -364,12 +364,14 @@ def _git_or_none(repo: Path, *args: str) -> str | None:
 
 def _spell_out_column(statement: str) -> str:
     """Write the optional COLUMN keyword into an ALTER TABLE, so every rule reads one spelling."""
-    if _ALTER_TABLE.match(statement) is None:
+    guarded: Final = _innermost(statement).lstrip()
+    if _ALTER_TABLE.match(guarded) is None:
         return statement
-    return "".join(
+    spelled: Final = "".join(
         part if index % 2 else _BARE_DROP.sub("DROP COLUMN ", _BARE_ADD.sub("ADD COLUMN ", part))
-        for index, part in enumerate(_QUOTED_SPLIT.split(statement))
+        for index, part in enumerate(_QUOTED_SPLIT.split(guarded))
     )
+    return statement[: len(statement) - len(guarded)] + spelled
 
 
 def normalize(statement: str) -> str:
@@ -744,7 +746,7 @@ class _Site:
 def _rule_new_table(site: _Site) -> Finding | None:
     if _CREATE_TABLE.search(site.statement) is not None:
         return site.rate(INFO, "New table. The previous version does not read or write it.")
-    if _TRUNCATE.search(site.statement) is not None:
+    if _TRUNCATE.search(site.statement) is not None or _DROP_TABLE.search(site.statement) is not None:
         return None
     if site.table and site.table in site.context.fresh_tables:
         return site.rate(INFO, "Table is created by this same upgrade, so no old pod reads or writes it yet.")
@@ -754,9 +756,18 @@ def _rule_new_table(site: _Site) -> Finding | None:
 def _rule_drop(site: _Site) -> Finding | None:
     dropped_tables: Final = _DROP_TABLE_LIST.search(site.statement)
     if dropped_tables is not None:
-        if any(site.context.knows_table(table) for table in _identifiers(dropped_tables.group("tables"))):
+        live: Final = frozenset(_identifiers(dropped_tables.group("tables"))) - site.context.fresh_tables
+        if not live:
+            return site.rate(INFO, "Drops a table created by this same upgrade, so no old pod reads or writes it.")
+        if any(site.context.knows_table(table) for table in live):
             return site.rate(
                 BREAKING, "Drops a table the previous version still queries. Old pods keep failing until they are gone."
+            )
+        if _CASCADE.search(site.statement) is not None:
+            return site.rate(
+                UNRATED,
+                "Drops a table the previous version does not know, and `CASCADE` also drops the views that depend "
+                "on it, which this report does not track. Read it before a rolling upgrade.",
             )
         return site.rate(INFO, "Drops a table the previous version does not know.")
     dropped: Final = tuple(match.group("column") for match in _DROP_COLUMN_NAME.finditer(site.statement))
@@ -1002,6 +1013,9 @@ _RATED_CLAUSE: Final = re.compile(
 )
 
 
+UNRATED_CLAUSE_NOTE: Final = "Another clause of this statement has no rule, so read the whole statement."
+
+
 def _strip_parens(text: str) -> str:
     stripped: Final = _INNER_PARENS.sub("", text)
     return stripped if stripped == text else _strip_parens(stripped)
@@ -1066,7 +1080,10 @@ def classify(migration: str, statement: str, context: UpgradeContext) -> Finding
     if new_table is not None:
         return new_table
     findings: Final = tuple(found for rule in RULES if (found := rule(site)) is not None)
-    return min(findings, key=lambda finding: SEVERITY_ORDER.index(finding.severity), default=_rule_rest(site))
+    worst: Final = min(findings, key=lambda finding: SEVERITY_ORDER.index(finding.severity), default=_rule_rest(site))
+    if worst.severity == UNRATED or all(finding.severity != UNRATED for finding in findings):
+        return worst
+    return replace(worst, effect=f"{worst.effect} {UNRATED_CLAUSE_NOTE}")
 
 
 def _adds_not_null_without_default(statement: str) -> bool:

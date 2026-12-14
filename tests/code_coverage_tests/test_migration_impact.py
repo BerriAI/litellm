@@ -902,9 +902,57 @@ def test_type_change_on_a_column_the_old_client_does_not_know_is_informational()
 def test_drop_table_checks_every_table_it_lists(statement: str) -> None:
     assert _classify(statement, schema=_base_schema()).severity == impact.BREAKING
     assert (
-        _classify('DROP TABLE "LiteLLM_TmpTable", "LiteLLM_OtherTmp" CASCADE', schema=_base_schema()).severity
-        == impact.INFO
+        _classify('DROP TABLE "LiteLLM_TmpTable", "LiteLLM_OtherTmp"', schema=_base_schema()).severity == impact.INFO
     )
+
+
+@pytest.mark.parametrize(
+    "statement",
+    (
+        'DROP TABLE "LiteLLM_NewTable", "LiteLLM_BudgetTable"',
+        'DROP TABLE IF EXISTS "LiteLLM_NewTable", "LiteLLM_BudgetTable" CASCADE',
+    ),
+)
+def test_drop_table_led_by_a_table_this_upgrade_created_still_checks_the_rest(statement: str) -> None:
+    fresh = frozenset({"LiteLLM_NewTable"})
+    assert _classify(statement, fresh=fresh, schema=_base_schema()).severity == impact.BREAKING
+    assert _classify('DROP TABLE "LiteLLM_NewTable" CASCADE', fresh=fresh, schema=_base_schema()).severity == impact.INFO
+
+
+def test_cascading_drop_of_a_table_the_old_client_does_not_know_is_unrated() -> None:
+    cascading = _classify('DROP TABLE "LiteLLM_TmpTable", "LiteLLM_OtherTmp" CASCADE', schema=_base_schema())
+    assert cascading.severity == impact.UNRATED, cascading.effect
+    assert "views" in cascading.effect
+
+
+@pytest.mark.parametrize(
+    ("clause", "severity"),
+    (
+        ('DROP "key_name"', "breaking"),
+        ('ADD "required" TEXT NOT NULL', "breaking"),
+        ('ADD "optional" TEXT', "info"),
+    ),
+)
+@pytest.mark.parametrize("guard", ("BEGIN ", "IF EXISTS (SELECT 1) THEN ", "BEGIN IF NOT EXISTS (SELECT 1) THEN "))
+def test_bare_column_clause_behind_a_block_guard_is_rated_like_the_spelled_out_one(
+    guard: str, clause: str, severity: str
+) -> None:
+    statement = f'DO $$ {guard}ALTER TABLE "LiteLLM_VerificationToken" {clause}; END $$;'
+    rated = [
+        impact.classify("20260713230852_guarded", part, _context(schema=_base_schema())).severity
+        for part in impact.split_statements(statement)
+    ]
+    assert min(rated, key=impact.SEVERITY_ORDER.index) == severity, rated
+
+
+def test_an_uncovered_clause_beside_a_rated_one_is_still_called_out() -> None:
+    schema = _base_schema()
+    mixed = _classify(
+        'ALTER TABLE "LiteLLM_VerificationToken" DROP COLUMN "key_name", ENABLE ROW LEVEL SECURITY', schema=schema
+    )
+    covered = _classify('ALTER TABLE "LiteLLM_VerificationToken" DROP COLUMN "key_name"', schema=schema)
+    assert mixed.severity == covered.severity == impact.BREAKING
+    assert mixed.effect == f"{covered.effect} {impact.UNRATED_CLAUSE_NOTE}"
 
 
 def test_set_not_null_on_a_column_added_with_a_default_only_locks() -> None:
