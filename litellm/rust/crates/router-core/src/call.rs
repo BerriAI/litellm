@@ -11,11 +11,11 @@ use serde_json::{Map, Value};
 use tracing::warn;
 
 use crate::{
-    Call, FailureReport, RouterStateSnapshot,
+    Call, FailureReport, RouterCache, RouterStateSnapshot,
     config::Op,
     error::{AttemptError, Error, FailureKind, RaisedBy},
     fallback::{FallbackKeys, FallbackTarget, Fallbacks, fallback_lookup_groups},
-    health::{GroupShape, should_retry_status, team_model_has_alternatives},
+    health::{GroupShape, Health, should_retry_status, team_model_has_alternatives},
     host::{
         Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
         UncountedRetries,
@@ -281,6 +281,56 @@ fn group_members(
         }
     }
     rows
+}
+
+/// `_maybe_run_weighted_failover`'s hop from `failed_id` in `target`'s group: the deployments the
+/// hop excludes, which are those `target` already excluded and `failed_id`, when the group routes
+/// simple-shuffle and keeps a deployment that is neither excluded nor cooling down. The failover
+/// and the stream wrappers' `can_fall_back` both ask this.
+async fn failover_exclusions<C: RouterCache>(
+    health: &Health<'_, C>,
+    snapshot: &RouterStateSnapshot,
+    request: &RouterRequest,
+    target: &Target,
+    failed_id: Option<&str>,
+) -> Option<Vec<String>> {
+    let kind = snapshot
+        .registry
+        .resolve(&target.group, ResolveScope::default())
+        .map_or(ResolveKind::Group, |resolution| resolution.kind);
+    let (strategy, _) = crate::strategy::routing_context(
+        &snapshot.registry,
+        &snapshot.settings.routing_strategy,
+        request.routing_strategy.as_ref(),
+        &kind,
+        &target.group,
+    );
+    if strategy != litellm_router_types::RoutingStrategy::SimpleShuffle {
+        return None;
+    }
+    let failed_id = failed_id?;
+    let mut excluded: Vec<String> = target.failover_excluded.to_vec();
+    if !excluded.iter().any(|id| id == failed_id) {
+        excluded.push(failed_id.to_owned());
+    }
+    let listing_team = request.listing_team_id.as_deref();
+    let members: Vec<_> = group_members(snapshot, &target.group, listing_team)
+        .into_iter()
+        .filter(|d| d.listed_for_team(listing_team))
+        .collect();
+    let skip_batch_only = skips_batch_only(request, &members);
+    let ids: Vec<String> = members
+        .iter()
+        .filter(|d| !skip_batch_only || !d.serves_only_batches())
+        .map(|d| d.id.clone())
+        .collect();
+    let cooling = health
+        .cooling(&ids, !skip_batch_only)
+        .await
+        .unwrap_or_default();
+    ids.iter()
+        .any(|id| !excluded.contains(id) && !cooling.iter().any(|(cooled, _)| cooled == id))
+        .then_some(excluded)
 }
 
 /// What `_maybe_run_weighted_failover` catches and defers to the regular fallbacks:
@@ -851,47 +901,9 @@ impl<H: RouterHost> Call<'_, H> {
         if request.skip_weighted_failover || error.attempt().is_none() {
             return Ok(None);
         }
-        let kind = snapshot
-            .registry
-            .resolve(&target.group, ResolveScope::default())
-            .map_or(ResolveKind::Group, |resolution| resolution.kind);
-        let (strategy, _) = crate::strategy::routing_context(
-            &snapshot.registry,
-            &snapshot.settings.routing_strategy,
-            request.routing_strategy.as_ref(),
-            &kind,
-            &target.group,
-        );
-        if strategy != litellm_router_types::RoutingStrategy::SimpleShuffle {
-            return Ok(None);
-        }
-        let Some(failed_id) = failed_id else {
-            return Ok(None);
-        };
-        let mut excluded: Vec<String> = target.failover_excluded.to_vec();
-        if !excluded.iter().any(|id| id == failed_id) {
-            excluded.push(failed_id.to_owned());
-        }
-        let listing_team = request.listing_team_id.as_deref();
-        let members: Vec<_> = group_members(snapshot, &target.group, listing_team)
-            .into_iter()
-            .filter(|d| d.listed_for_team(listing_team))
-            .collect();
-        let skip_batch_only = skips_batch_only(request, &members);
-        let ids: Vec<String> = members
-            .iter()
-            .filter(|d| !skip_batch_only || !d.serves_only_batches())
-            .map(|d| d.id.clone())
-            .collect();
-        let cooling = self
-            .health()
-            .cooling(&ids, !skip_batch_only)
-            .await
-            .unwrap_or_default();
-        let remaining = ids
-            .iter()
-            .any(|id| !excluded.contains(id) && !cooling.iter().any(|(cooled, _)| cooled == id));
-        Ok(remaining.then(|| Next::Failover(target.group.clone(), excluded.into())))
+        let excluded =
+            failover_exclusions(&self.health(), snapshot, request, target, failed_id).await;
+        Ok(excluded.map(|excluded| Next::Failover(target.group.clone(), excluded.into())))
     }
 
     /// `async_function_with_fallbacks_common_utils` raises before looking for any fallback:

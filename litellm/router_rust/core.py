@@ -338,6 +338,7 @@ if TYPE_CHECKING:
         RouterCoreHandle,
         _CallSteps,  # pyright: ignore[reportPrivateUsage]  # the stub's step shapes
         _FailureReportSteps,  # pyright: ignore[reportPrivateUsage]  # see above
+        _StreamPolicySteps,  # pyright: ignore[reportPrivateUsage]  # see above
         _SuccessReportSteps,  # pyright: ignore[reportPrivateUsage]  # see above
     )
     from litellm.types.router import (
@@ -3341,7 +3342,7 @@ class RustCore(
         )
         return start(op, routing, _document(origin), attempt_failure(failure))
 
-    def stream_policy(
+    async def stream_policy(
         self, request: Mapping[str, object], origin: Mapping[str, object], trigger: BaseException | None
     ) -> Mapping[str, object]:
         routing: Final = _document(
@@ -3353,7 +3354,8 @@ class RustCore(
             }
         )
         kind: Final = None if trigger is None else str(attempt_failure(trigger)["kind"])
-        return self._handle.stream_policy(routing, _document(origin), kind)
+        done: Final = await self._drive_cache_steps(self._handle.stream_policy(routing, _document(origin), kind))
+        return as_str_mapping(done["value"]) or {}
 
     async def recover_stream(
         self,
@@ -3464,7 +3466,7 @@ class RustCore(
                     raise RuntimeError(f"router-core asked for {other!r} while recording an outcome")
 
     async def _drive_cache_steps(
-        self, call: "RouterCall[_FailureReportSteps | _SuccessReportSteps]"
+        self, call: "RouterCall[_FailureReportSteps | _SuccessReportSteps | _StreamPolicySteps]"
     ) -> Mapping[str, object]:
         """``_drive_sync_steps`` answered through the async cache (``report_success``)."""
         outcome: object = None  # rebind-ok: the answer to the last step

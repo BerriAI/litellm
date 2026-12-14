@@ -10,7 +10,7 @@ use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
 use super::{
     RouterCall, attempt_outcome, config, config_error_to_pyerr, document,
-    host::{Finish, PythonRouterHost},
+    host::{Finish, PythonRouterCache, PythonRouterHost},
 };
 
 /// A stream recovery a host wrapper asks for.
@@ -36,33 +36,37 @@ fn kind(kind: Option<&str>) -> PyResult<Option<FailureKind>> {
 }
 
 /// `{"can_retry", "can_fall_back", "refusal_fallback", "context_window_fallback",
-/// "retry_budget": int | None, "policy_applies": bool}`.
-pub(super) fn policy<'py>(
-    py: Python<'py>,
+/// "retry_budget": int | None, "policy_applies": bool}` as the `value` of the `done` step, driven
+/// like `report_failure`: weighted failover's cooldown read is a `cache` step.
+pub(super) fn policy(
     router: &Router,
-    request: &Bound<'py, PyAny>,
-    stream_origin: &Bound<'py, PyAny>,
+    request: &Bound<'_, PyAny>,
+    stream_origin: &Bound<'_, PyAny>,
     failure_kind: Option<&str>,
-) -> PyResult<Bound<'py, PyDict>> {
+) -> PyResult<RouterCall> {
     let request = config::parse_request(document(request)?, None).map_err(config_error_to_pyerr)?;
-    let StreamPolicy {
-        can_retry,
-        can_fall_back,
-        refusal_fallback,
-        context_window_fallback,
-        retry_budget,
-    } = router.stream_policy(&request, &origin(stream_origin)?, kind(failure_kind)?);
-    let dict = PyDict::new(py);
-    dict.set_item("can_retry", can_retry)?;
-    dict.set_item("can_fall_back", can_fall_back)?;
-    dict.set_item("refusal_fallback", refusal_fallback)?;
-    dict.set_item("context_window_fallback", context_window_fallback)?;
-    dict.set_item("retry_budget", retry_budget.map(|(budget, _)| budget))?;
-    dict.set_item(
-        "policy_applies",
-        retry_budget.is_some_and(|(_, applies)| applies),
-    )?;
-    Ok(dict)
+    let stream_origin = origin(stream_origin)?;
+    let failure_kind = kind(failure_kind)?;
+    let router = router.clone();
+    Ok(RouterCall::new(async move {
+        let StreamPolicy {
+            can_retry,
+            can_fall_back,
+            refusal_fallback,
+            context_window_fallback,
+            retry_budget,
+        } = router
+            .stream_policy(&PythonRouterCache, &request, &stream_origin, failure_kind)
+            .await;
+        Ok(Finish::Value(serde_json::json!({
+            "can_retry": can_retry,
+            "can_fall_back": can_fall_back,
+            "refusal_fallback": refusal_fallback,
+            "context_window_fallback": context_window_fallback,
+            "retry_budget": retry_budget.map(|(budget, _)| budget),
+            "policy_applies": retry_budget.is_some_and(|(_, applies)| applies),
+        })))
+    }))
 }
 
 /// A recovery call for a stream from `stream_origin` that failed with `failure`.

@@ -221,20 +221,20 @@ class StreamAttempt:
             "provider_refused_window": self.provider_refused_window,
         }
 
-    def policy(self, trigger: BaseException | None = None) -> Mapping[str, object]:
-        return self.core.stream_policy(self.request, self.origin(), trigger)
+    async def policy(self, trigger: BaseException | None = None) -> Mapping[str, object]:
+        return await self.core.stream_policy(self.request, self.origin(), trigger)
 
-    def can_retry(self) -> bool:
-        return self.policy().get("can_retry") is True
+    async def can_retry(self) -> bool:
+        return (await self.policy()).get("can_retry") is True
 
-    def can_fall_back(self) -> bool:
-        return self.policy().get("can_fall_back") is True
+    async def can_fall_back(self) -> bool:
+        return (await self.policy()).get("can_fall_back") is True
 
-    def refusal_fallback_available(self) -> bool:
-        return self.policy().get("refusal_fallback") is True
+    async def refusal_fallback_available(self) -> bool:
+        return (await self.policy()).get("refusal_fallback") is True
 
-    def retry_budget(self, trigger: BaseException) -> tuple[int, bool]:
-        policy: Final = self.policy(trigger)
+    async def retry_budget(self, trigger: BaseException) -> tuple[int, bool]:
+        policy: Final = await self.policy(trigger)
         budget: Final = policy.get("retry_budget")
         return (budget if isinstance(budget, int) else 0), policy.get("policy_applies") is True
 
@@ -1806,7 +1806,7 @@ def _bridged_stream_failure(source: object) -> Exception | None:
     return failure if isinstance(failure, Exception) else None
 
 
-def _anthropic_recoverable_frame_error(
+async def _anthropic_recoverable_frame_error(
     attempt: StreamAttempt,
     error_event: tuple[str, str, int] | None,
     chunk: object,
@@ -1823,12 +1823,25 @@ def _anthropic_recoverable_frame_error(
     if not _is_retriable_anthropic_status(status_code) or _anthropic_stream_error_is_gateway_verdict(chunk):
         return None
     frame_error: Final = anthropic_error_frame_exception(error_type, message, status_code, model_group)
-    budget, _ = attempt.retry_budget(frame_error)
+    budget, _ = await attempt.retry_budget(frame_error)
     if budget > attempt.attempted_retries:
         return frame_error
-    if attempt.can_fall_back():
+    if await attempt.can_fall_back():
         return frame_error
     return None
+
+
+async def _anthropic_stream_policy(
+    attempt: StreamAttempt, close_source: Callable[[], Awaitable[None]]
+) -> Mapping[str, object]:
+    """The stream's policy, read before the wrapper's own cleanup is in place, so a read that fails or
+    is cancelled closes the source and the pod lease itself."""
+    try:
+        return await attempt.policy()
+    except BaseException:
+        await close_source()
+        await attempt.aclose_pod_lease()
+        raise
 
 
 def _error_line_with_message(line: bytes, message: str) -> bytes:
@@ -1906,7 +1919,7 @@ def wrap_anthropic_stream(
             await aclose_superseded_attempt(source_iterator)
 
     async def stream_with_fallbacks() -> AsyncGenerator[bytes, None]:
-        policy: Final = attempt.policy()
+        policy: Final = await _anthropic_stream_policy(attempt, lambda: close_source(source_iterator))
         has_generated_content = not (  # rebind-ok: set once content is seen, the buffer cap is hit, or nothing can take over
             policy.get("can_retry") is True or policy.get("can_fall_back") is True
         )
@@ -1944,7 +1957,7 @@ def wrap_anthropic_stream(
                 bridged_failure = _bridged_stream_failure(source_iterator) if error_event is not None else None
                 if bridged_failure is not None:
                     attempt.report_failure(bridged_failure)
-                recoverable_frame_error = _anthropic_recoverable_frame_error(
+                recoverable_frame_error = await _anthropic_recoverable_frame_error(
                     attempt, error_event, chunk, has_generated_content, model
                 )
                 refusal_stop_details = (
@@ -1955,7 +1968,7 @@ def wrap_anthropic_stream(
                 if (
                     refusal_stop_details is not None
                     and not replays_a_finished_agentic_turn
-                    and attempt.refusal_fallback_available()
+                    and await attempt.refusal_fallback_available()
                 ):
                     refusal_error = safeguard_refusal_error(model=model, stop_details=refusal_stop_details)
                     raise MidStreamFallbackError(
@@ -2552,7 +2565,7 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
     first_output_timed: Final = deadline is not None and expired is not None
     attempt.take_outcome()
 
-    def background_stream_can_release(item: object) -> bool:
+    async def background_stream_can_release(item: object) -> bool:
         from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 
         if (
@@ -2562,7 +2575,7 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
             return False
         if not _responses_event_announces_background_run(item):
             return False
-        return not attempt.can_fall_back()
+        return not await attempt.can_fall_back()
 
     def is_model_output(item: object) -> bool:
         return source_iterator.started_tool_call or _responses_event_is_model_output(item)
@@ -2584,7 +2597,7 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
                 lambda last: _responses_total_tokens(last, source_iterator),
                 cache_read_tokens=lambda last: _usage_cache_read_tokens(_responses_usage(last, source_iterator)),
             ):
-                if not response_id_exposed and background_stream_can_release(item):
+                if not response_id_exposed and await background_stream_can_release(item):
                     response_id_exposed = True
                 if (
                     not output_started
@@ -2727,7 +2740,7 @@ async def _close_superseded_responses_source(source_iterator: BaseResponsesAPISt
         await aclose_if_supported(source_iterator)
 
 
-def _responses_recovery_may_take_over(
+async def _responses_recovery_may_take_over(
     attempt: StreamAttempt,
     e: MidStreamFallbackError,
     source_iterator: BaseResponsesAPIStreamingIterator,
@@ -2737,7 +2750,7 @@ def _responses_recovery_may_take_over(
         return True
     if output_started and _mid_stream_error_before_output(e):
         return False
-    policy: Final = attempt.policy()
+    policy: Final = await attempt.policy()
     return any(policy.get(flag) is True for flag in ("can_fall_back", "refusal_fallback", "context_window_fallback"))
 
 
@@ -2752,7 +2765,7 @@ async def _responses_recover_stream_error(
     """A Responses stream that broke before any output is retried in its own group, then falls back
     with the newest failure once the retries are spent. The primary's held lifecycle events are dropped
     when a retry or a fallback answers."""
-    if _responses_recovery_may_take_over(attempt, e, source_iterator, output_started):
+    if await _responses_recovery_may_take_over(attempt, e, source_iterator, output_started):
         _hold_primary_partial(wrapper_ref)
     last_error: MidStreamFallbackError = e  # rebind-ok: the newest failure once a retry also failed
     if _responses_stream_retries(attempt, e, source_iterator, output_started):

@@ -1,6 +1,6 @@
 import asyncio
 import threading
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import replace
 from datetime import datetime
 from types import MappingProxyType, SimpleNamespace
@@ -820,7 +820,8 @@ async def test_messages_text_deltas_reach_the_client_as_they_arrive_while_a_retr
         attempted_retries=0,
     )
     try:
-        assert attempt.policy().get("can_retry") is True, attempt.policy()
+        policy: Final = await attempt.policy()
+        assert policy.get("can_retry") is True, policy
         relayed: Final = [(chunk, len(sent_upstream)) async for chunk in wrap_anthropic_stream(attempt, upstream())]
     finally:
         core.retire()
@@ -831,6 +832,46 @@ async def test_messages_text_deltas_reach_the_client_as_they_arrive_while_a_retr
         delta: next(sent for chunk, sent in relayed if delta in chunk) for delta in deltas
     }
     assert sent_when_delta_relayed == {delta: frames.index(delta) + 1 for delta in deltas}, relayed
+
+
+class _PolicyReadFails:
+    async def stream_policy(
+        self, request: Mapping[str, object], origin: Mapping[str, object], trigger: BaseException | None
+    ) -> Mapping[str, object]:
+        raise RuntimeError("cooldown read failed")
+
+
+@pytest.mark.asyncio
+async def test_a_messages_stream_whose_policy_read_fails_closes_its_source_and_frees_its_pod(
+    stream_attempt: StreamAttempt,
+) -> None:
+    store: Final = RouterPodSessionStore()
+    pods: Final = ("first", "second")
+    held: Final = await store.async_reserve("pool", "held", pods, 0, "held")
+    assert isinstance(held, PodReservation)
+    source_closed: Final = anyio.Event()
+
+    class _Source:
+        def __aiter__(self) -> "_Source":
+            return self
+
+        async def __anext__(self) -> bytes:
+            return b'event: message_start\ndata: {"type":"message_start"}\n\n'
+
+        async def aclose(self) -> None:
+            source_closed.set()
+
+    attempt: Final = replace(
+        stream_attempt, core=cast(RustCore, _PolicyReadFails()), pod_lease=PodAttemptLease(store, held)
+    )
+    stream: Final = wrap_anthropic_stream(attempt, _Source())
+    with pytest.raises(RuntimeError, match="cooldown read failed"):
+        await anext(stream)
+    assert source_closed.is_set()
+    after: Final = await store.async_reserve("pool", "after", pods, 0, "after")
+    assert isinstance(after, PodReservation)
+    assert after.ip == held.ip
+
 
 
 _CACHED_USAGE: Final = MappingProxyType(

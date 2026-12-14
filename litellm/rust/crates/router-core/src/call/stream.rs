@@ -11,15 +11,15 @@ use serde::Deserialize;
 
 use super::{
     Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
-    counting, ends_call, fallback_lookup, group_members, refused_by_provider,
+    counting, ends_call, failover_exclusions, fallback_lookup, group_members, refused_by_provider,
     retry_deployment_count,
 };
 use crate::{
-    Call, Router, RouterStateSnapshot,
+    Call, Router, RouterCache, RouterStateSnapshot,
     config::Op,
     error::{AttemptError, Error, FailureKind},
     fallback::FallbackTarget,
-    health::should_retry_status,
+    health::{Health, should_retry_status},
     host::{Attempt, CallError, Raised, RouterEvent, RouterHost, RouterRequest, UncountedRetries},
     retry::RetryStep,
     select::{SelectInputs, skips_batch_only},
@@ -246,9 +246,10 @@ fn has_default_fallbacks(snapshot: &RouterStateSnapshot) -> bool {
 
 impl Router {
     /// What may still take over a stream from `origin` that fails before content, and the retry
-    /// budget for a failure of `kind`.
-    pub fn stream_policy(
+    /// budget for a failure of `kind`. `cache` holds the cooldowns weighted failover reads.
+    pub async fn stream_policy<C: RouterCache>(
         &self,
+        cache: &C,
         request: &RouterRequest,
         origin: &StreamOrigin,
         kind: Option<FailureKind>,
@@ -256,7 +257,8 @@ impl Router {
         let snapshot = self.core.snapshot.load_full();
         StreamPolicy {
             can_retry: stream_can_retry(&snapshot, request, origin),
-            can_fall_back: stream_can_fall_back(&snapshot, request, origin),
+            can_fall_back: stream_can_fall_back(&self.health(cache), &snapshot, request, origin)
+                .await,
             refusal_fallback: refusal_fallback_available(&snapshot, request, origin),
             context_window_fallback: context_window_fallback_available(&snapshot, request, origin),
             retry_budget: kind.map(|kind| stream_retry_budget(&snapshot, request, origin, kind)),
@@ -265,10 +267,15 @@ impl Router {
 
     /// Whether a retry or a fallback could still answer in place of a stream from `origin`, so
     /// its host holds the stream back until it sends content.
-    pub fn may_take_over(&self, request: &RouterRequest, origin: &StreamOrigin) -> bool {
+    pub async fn may_take_over<C: RouterCache>(
+        &self,
+        cache: &C,
+        request: &RouterRequest,
+        origin: &StreamOrigin,
+    ) -> bool {
         let snapshot = self.core.snapshot.load_full();
         stream_can_retry(&snapshot, request, origin)
-            || stream_can_fall_back(&snapshot, request, origin)
+            || stream_can_fall_back(&self.health(cache), &snapshot, request, origin).await
     }
 
     /// The fallback chain for a stream from `origin` that failed with `failure` before content:
@@ -312,8 +319,9 @@ impl Router {
     /// The take-over of a stream from `origin` that failed with `failure` before content
     /// (`_anthropic_recover_stream_error`). `None` when no attempt may answer in the stream's
     /// place: no retry clears the failure, or neither a retry nor a fallback is left.
-    pub fn take_over_stream(
+    pub async fn take_over_stream<C: RouterCache>(
         &self,
+        cache: &C,
         request: &RouterRequest,
         origin: &StreamOrigin,
         failure: &AttemptError,
@@ -324,7 +332,9 @@ impl Router {
         {
             return None;
         }
-        let policy = self.stream_policy(request, origin, Some(failure.kind));
+        let policy = self
+            .stream_policy(cache, request, origin, Some(failure.kind))
+            .await;
         let retries = policy
             .retry_budget
             .is_some_and(|(budget, _)| budget > origin.attempted_retries);
@@ -664,7 +674,8 @@ fn stream_can_retry(
     ceiling > attempted
 }
 
-fn stream_can_fall_back(
+async fn stream_can_fall_back<C: RouterCache>(
+    health: &Health<'_, C>,
     snapshot: &RouterStateSnapshot,
     request: &RouterRequest,
     origin: &StreamOrigin,
@@ -672,7 +683,18 @@ fn stream_can_fall_back(
     if request.disable_fallbacks {
         return false;
     }
-    if snapshot.settings.enable_weighted_failover {
+    if snapshot.settings.enable_weighted_failover
+        && !request.skip_weighted_failover
+        && failover_exclusions(
+            health,
+            snapshot,
+            request,
+            &origin.target,
+            origin.deployment_id.as_deref(),
+        )
+        .await
+        .is_some()
+    {
         return true;
     }
     // `_stream_order_levels`, the levels the fallback walk sees for the group.
