@@ -1,4 +1,5 @@
 import hashlib
+import time
 from dataclasses import dataclass
 from typing import Final, Literal
 from uuid import UUID, uuid4
@@ -34,10 +35,12 @@ class Inventory(Store):
         with self.connection() as conn:
             row: Final = conn.execute(
                 """SELECT * FROM discovery.source WHERE NOT retired AND definition->>'enabled' = 'true'
+                   AND (NOT managed OR installation = %s)
                    AND due <= now() AND (lease_until IS NULL OR lease_until <= now())
                    AND NOT EXISTS (SELECT 1 FROM discovery.cooldown
                                    WHERE scope = discovery.scope_key(definition) AND deadline > now())
-                   ORDER BY due, name LIMIT 1 FOR UPDATE SKIP LOCKED"""
+                   ORDER BY due, name LIMIT 1 FOR UPDATE SKIP LOCKED""",
+                (self._installation,),
             ).fetchone()
             if not row:
                 return None
@@ -65,8 +68,7 @@ class Inventory(Store):
             )
             return claim
 
-    @staticmethod
-    def _consume(conn: Connection, claim: Claim) -> DictRow | None:
+    def _consume(self, conn: Connection, claim: Claim) -> DictRow | None:
         # PostgreSQL can evaluate the lease predicate before waiting on an unchanged row.
         # Lock first so a wait crossing the deadline cannot admit an expired claim.
         conn.execute("SELECT name FROM discovery.source WHERE name = %s FOR UPDATE", (claim.name,))
@@ -74,8 +76,9 @@ class Inventory(Store):
         return conn.execute(
             """UPDATE discovery.source SET epoch = epoch + 1, lease_until = NULL
                WHERE name = %s AND epoch = %s AND scan = %s AND lease_until > clock_timestamp()
+               AND (NOT managed OR installation = %s)
                RETURNING pages, seen""",
-            (claim.name, claim.epoch, claim.scan),
+            (claim.name, claim.epoch, claim.scan, self._installation),
         ).fetchone()
 
     @staticmethod
@@ -145,7 +148,6 @@ class Inventory(Store):
                         )
                 if not digest:
                     self._finish(conn, claim, None, count)
-                    conn.execute("UPDATE discovery.publication SET generation = gen_random_uuid()")
                 else:
                     conn.execute(
                         """UPDATE discovery.source SET continuation = %s, seen = array_append(seen,%s),
@@ -178,16 +180,20 @@ class Inventory(Store):
                        SELECT scope FROM discovery.cooldown WHERE deadline <= now() ORDER BY deadline LIMIT 100)"""
             )
             conn.execute(
-                """INSERT INTO discovery.progress VALUES (true, clock_timestamp())
-                   ON CONFLICT (singleton) DO UPDATE SET completed_at = excluded.completed_at"""
+                """INSERT INTO discovery.worker_progress VALUES (%s, clock_timestamp())
+                   ON CONFLICT (worker_group) DO UPDATE SET completed_at = excluded.completed_at""",
+                (self.worker_group,),
             )
 
     def ready(self) -> bool:
+        if self.last_tick is not None and time.monotonic() - self.last_tick > 60:
+            return False
         with self.connection() as conn:
             return (
                 conn.execute(
-                    """SELECT 1 FROM discovery.progress
-                   WHERE completed_at >= clock_timestamp() - interval '60 seconds'"""
+                    """SELECT 1 FROM discovery.worker_progress WHERE worker_group = %s
+                   AND completed_at >= clock_timestamp() - interval '60 seconds'""",
+                    (self.worker_group,),
                 ).fetchone()
                 is not None
             )
