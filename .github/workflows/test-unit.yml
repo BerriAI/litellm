@@ -266,6 +266,8 @@ jobs:
               tests/unit/llms/test_oss_decision.py
               tests/unit/llms/test_polling_url_origin_match.py
               tests/unit/llms/test_predibase_transformation.py
+              tests/unit/llms/test_sdk_provider_matrix_major_alt.py
+              tests/unit/llms/test_sdk_provider_matrix_tail_a.py
               tests/unit/llms/test_subscription_accounts.py
               tests/unit/llms/a2a
               tests/unit/llms/aiml
@@ -304,6 +306,8 @@ jobs:
 
           - shard: llms-providers-2
             test-path: |-
+              tests/unit/llms/test_sdk_provider_matrix_tail_b.py
+              tests/unit/llms/test_sdk_provider_matrix_tail_c.py
               tests/unit/llms/dashscope
               tests/unit/llms/databricks
               tests/unit/llms/dataforseo
@@ -886,6 +890,7 @@ jobs:
               tests/unit/responses/test_responses_utils.py
               tests/unit/responses/test_responses_websocket_all_providers.py
               tests/unit/responses/test_rust_bridge_websocket.py
+              tests/unit/responses/test_sdk_responses_entrypoint.py
               tests/unit/responses/test_sse_output_recovery.py
               tests/unit/responses/test_streaming_iterator.py
               tests/unit/responses/test_streaming_iterator_error_events.py
