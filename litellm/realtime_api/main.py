@@ -994,6 +994,13 @@ async def live_session_upstream(deployment_params: Mapping[str, object]) -> tupl
     )
 
 
+def _zoom_ai_supports_realtime(model: str) -> bool:
+    model_info: Final = lookup_model_info_for_registration(model, "zoom_ai")
+    if isinstance(model_info, ModelInfoLookupMiss):
+        return model in ZOOM_AI_REALTIME_MODELS
+    return "/v1/realtime" in (model_info.get("supported_endpoints") or ())
+
+
 async def _zoom_ai_realtime(
     websocket: "WebSocket",
     logging_obj: LiteLLMLogging,
@@ -1008,7 +1015,7 @@ async def _zoom_ai_realtime(
     litellm_metadata: Mapping[str, object],
     drop_params: bool,
 ) -> None:
-    if model not in ZOOM_AI_REALTIME_MODELS:
+    if not _zoom_ai_supports_realtime(model):
         unsupported_model: Final = zoom_ai_unsupported_realtime_model_message(model)
         await _refuse_session(
             websocket,
@@ -1544,6 +1551,8 @@ async def realtime_health_check(
             api_base=resolved_api_base or "https://api.x.ai/v1", query_params={"model": model}
         )
     elif custom_llm_provider == "zoom_ai":
+        if not _zoom_ai_supports_realtime(model):
+            raise ValueError(zoom_ai_unsupported_realtime_model_message(model))
         return await ZoomAIRealtime(think_provider=zoom_ai_think_provider(model, resolved_params)).health_check(
             api_base=resolved_api_base,
             api_key=health_check_api_key,

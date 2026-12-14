@@ -98,8 +98,6 @@ def zoom_ai_unsupported_realtime_model_message(model: str) -> str:
 
 def zoom_ai_think_provider(model: str, litellm_params: Mapping[str, object]) -> ZoomAIThinkProvider | None:
     """The deployment's own LLM on voice-agent-byol, or None to let voice-agent run its built-in one"""
-    if model not in ZOOM_AI_REALTIME_MODELS:
-        raise ValueError(zoom_ai_unsupported_realtime_model_message(model))
     if model == ZOOM_AI_VOICE_AGENT_BYOL_MODEL:
         try:
             return ZoomAIThinkProvider.model_validate(litellm_params)
