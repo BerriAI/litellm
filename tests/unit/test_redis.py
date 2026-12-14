@@ -3,7 +3,7 @@ import inspect
 import json
 import os
 import ssl
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -3546,6 +3546,32 @@ def test_password_refresh_does_not_hand_a_cluster_url_s_password_to_the_clients_
     assert async_client.connection_kwargs.get("password") is None
 
 
+@pytest.mark.parametrize(
+    ("url", "tls_setting"),
+    [
+        (f"redis://url-user:{_URL_PASSWORD}@cache.example.com:6380", {}),
+        (_url_with_credentials("url-user"), {"ssl": True}),
+        (_url_with_credentials("url-user"), {"ssl": "true"}),
+    ],
+    ids=["a url without TLS", "a TLS url next to ssl", "a TLS url next to ssl given as text"],
+)
+def test_password_refresh_re_reads_a_cluster_url_password_when_every_client_keeps_the_url_s_transport(
+    clean_redis_environment: None, password_read_every_connection: None, url: str, tls_setting: Mapping[str, object]
+) -> None:
+    with patch.dict(os.environ, {"CACHE_URL": url}):
+        redis_kwargs = merge_redis_kwargs(
+            {
+                "url": "os.environ/CACHE_URL",
+                "startup_nodes": [{"host": "cache.example.com", "port": 6380}],
+                "password_refresh": True,
+                **tls_setting,
+            }
+        )
+        credentials = redis_kwargs["credential_provider"].get_credentials()
+
+    assert credentials == ("url-user", _URL_PASSWORD)
+
+
 def test_password_refresh_warns_once_that_a_cluster_url_password_is_not_re_read(
     clean_redis_environment: None, password_read_every_connection: None, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -3564,7 +3590,7 @@ def test_password_refresh_warns_once_that_a_cluster_url_password_is_not_re_read(
 
     warnings = [record.getMessage() for record in caplog.records if "Redis Cluster" in record.getMessage()]
     assert len(warnings) == 1
-    assert "`password` setting" in warnings[0]
+    assert "`password` setting with `ssl: true`" in warnings[0]
     assert _URL_PASSWORD not in caplog.text
 
 
