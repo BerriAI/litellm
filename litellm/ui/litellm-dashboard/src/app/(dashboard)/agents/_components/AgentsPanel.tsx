@@ -166,7 +166,14 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
             {t("agents.panel.addAgent")}
           </Button>
           {userRole !== "org_admin" && uiConfig?.agent_discovery_enabled && (
-            <a className={buttonVariants({ variant: "link" })} href="./discovery/">
+            <a
+              className={buttonVariants({ variant: "link" })}
+              href={
+                typeof window !== "undefined" && window.location.pathname.endsWith("/agents")
+                  ? "agents/discovery/"
+                  : "./discovery/"
+              }
+            >
               {t("agents.panel.discovery")}
             </a>
           )}

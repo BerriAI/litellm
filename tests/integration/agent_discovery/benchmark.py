@@ -64,21 +64,20 @@ async def compare(api, proxy, pairs):
         print(json.dumps(obs), flush=True)
     p99 = [r[True]["p99_ms"] / r[False]["p99_ms"] - 1 for r in results]
     loss = [1 - r[True]["rps"] / r[False]["rps"] for r in results]
-    passed = pairs >= 10 and upper(p99) < 0.01 and upper(loss) < 0.01
     print(
         json.dumps(
             {
                 "p99_delta": statistics.mean(p99),
-                "p99_upper": upper(p99),
+                "p99_marginal_upper": upper(p99),
                 "throughput_loss": statistics.mean(loss),
-                "loss_upper": upper(loss),
-                "gate": "pass" if passed else "not established",
+                "loss_marginal_upper": upper(loss),
+                "gate": "not established",
+                "scope": "local nonstreaming pilot with separate marginal intervals",
             }
         ),
         flush=True,
     )
-    if not passed:
-        raise SystemExit(2)
+    raise SystemExit(2)
 
 
 async def run(args):

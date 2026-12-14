@@ -52,7 +52,7 @@ th{background:var(--soft);font-size:13px;color:var(--muted);font-weight:600;padd
 td:first-child{max-width:460px;overflow-wrap:anywhere;color:var(--ink);font-weight:600}
 td:last-child{text-align:right}.identity{word-break:break-word}
 .name{font-size:16px;letter-spacing:-.25px;text-align:left;white-space:normal;overflow-wrap:anywhere;color:var(--blue);padding:0;border:0;box-shadow:none;justify-content:flex-start}
-td .sub{display:block;font-size:13px;font-weight:400;margin-top:4px}
+td .sub{display:block;overflow-wrap:anywhere;font-size:13px;font-weight:400;margin-top:4px}
 tbody tr:last-child td{border:0}.paging{padding:11px 18px;border-top:1px solid var(--border)}
 #issue{padding:12px 16px;border-radius:8px;margin:18px 0 0;background:#fff3de;color:#713c00}
 dialog{margin:0 0 0 auto;height:100%;max-height:100%;width:min(520px,100%);border:none;padding:30px;color:var(--ink);box-shadow:-8px 0 40px #1522401c}
@@ -167,9 +167,11 @@ function render({inventory: scan, registered, database_backed, database_empty}) 
   const absent = published && !stale && registered === 0 && database_backed === true && database_empty === true;
   const status = absent ? "Ungoverned in this database" : "Unknown";
   const badge = "pill amber";
+  const registry = database_backed === false ? "This proxy uses an in-memory registry." :
+    database_backed === true ? "This proxy uses a database." : "The registry type is unknown.";
   const details = absent
     ? "The gateway database had no registered agents at the last check. Other gateways and external controls are outside this view."
-    : "The local count cannot establish whether this provider ID is governed. Check the authorized registry before granting access.";
+    : registry + " The local count cannot establish whether this provider ID is governed. Check the authorized registry before granting access.";
   text("risk-label", absent ? status : "Governance unknown");
   text("platform", platform);
   el("brand").src = new URL("ui/assets/logos/" + icon, root);
@@ -191,6 +193,8 @@ function render({inventory: scan, registered, database_backed, database_empty}) 
   el("paging").hidden = !published || scan.total <= 25;
   el("prev").disabled = offset === 0;
   el("next").disabled = offset + 25 >= scan.total;
+  const focused = document.activeElement;
+  const selected = focused?.dataset?.agentId;
   el("rows").replaceChildren();
   if (el("detail").open && (!published || !scan.agents.some(agent => agent.id === el("detail").dataset.agent))) {
     el("detail").close();
@@ -210,11 +214,16 @@ function render({inventory: scan, registered, database_backed, database_empty}) 
     const row = el("rows").insertRow();
     const name = node("button", agent.name, "name");
     const open = node("button","View details");
+    name.dataset.agentId = open.dataset.agentId = agent.id;
     name.onclick = open.onclick = show;
-    row.insertCell().append(name, node("span",platform,"sub"));
+    row.insertCell().append(name, node("span",agent.id,"sub"));
     row.insertCell().textContent = scope;
     row.insertCell().append(node("span",status,badge));
     row.insertCell().append(open);
+    if (selected === agent.id) {
+      const target = focused.classList.contains("name") ? name : open;
+      target.focus({preventScroll: true});
+    }
   }
 }
 async function load() {

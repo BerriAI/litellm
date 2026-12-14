@@ -49,6 +49,24 @@ describe("AgentsPanel", () => {
     }
   });
 
+  it.each(["/ui/agents", "/ui/agents/", "/ui/agents/index.html", "/edge/ui/agents", "/edge/ui/agents/"])(
+    "keeps the dashboard prefix when opening discovery from %s",
+    (path) => {
+      const previous = window.location.href;
+      try {
+        window.history.replaceState(null, "", path);
+        config.agent_discovery_enabled = true;
+        render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+        const link = screen.getByRole("link", { name: "Agent discovery" }) as HTMLAnchorElement;
+        expect(new URL(link.href).pathname).toBe(
+          path.startsWith("/edge/") ? "/edge/ui/agents/discovery/" : "/ui/agents/discovery/",
+        );
+      } finally {
+        window.history.replaceState(null, "", previous);
+      }
+    },
+  );
+
   it("should render the Agents panel title", () => {
     render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
     expect(screen.getByText("Agents")).toBeInTheDocument();
