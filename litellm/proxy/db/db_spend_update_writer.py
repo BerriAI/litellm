@@ -92,7 +92,10 @@ from litellm.proxy.spend_tracking.compression_savings import (
 )
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
 from litellm.proxy.spend_tracking.customer_cache_cost import recorded_customer_cache_cost
-from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
+from litellm.proxy.spend_tracking.customer_cost_margin import (
+    charged_customer_hierarchy,
+    customer_margin_share_of_spend,
+)
 from litellm.proxy.spend_tracking.organization_budget_alerts import record_organization_budget_alerts
 from litellm.proxy.spend_tracking.savings import (
     compute_savings_spend,
@@ -1087,7 +1090,7 @@ class DBSpendUpdateWriter:
                         litellm_proxy_budget_name=litellm_proxy_budget_name,
                         payload=payload,
                         request_model_access_groups=get_request_model_access_groups(request_fields),
-                        customer_hierarchy=customer_hierarchy,
+                        customer_hierarchy=charged_customer_hierarchy(request_fields, customer_hierarchy),
                     ),
                     task_name="spend rollups",
                 )
