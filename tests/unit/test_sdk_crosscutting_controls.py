@@ -1,5 +1,7 @@
 import asyncio
 import json
+import threading
+import time
 from collections.abc import AsyncIterator, Callable
 
 import aiohttp
@@ -39,7 +41,16 @@ def _sent_json(route: respx.Route) -> dict[str, object]:
 @pytest.fixture
 def recorded_sync_sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     sleeps: list[float] = []
-    monkeypatch.setattr("time.sleep", sleeps.append)
+    test_thread = threading.current_thread()
+    real_sleep = time.sleep
+
+    def record(delay: float) -> None:
+        if threading.current_thread() is test_thread:
+            sleeps.append(delay)
+        else:
+            real_sleep(delay)
+
+    monkeypatch.setattr("time.sleep", record)
     return sleeps
 
 

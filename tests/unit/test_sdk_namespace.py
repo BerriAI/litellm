@@ -184,7 +184,7 @@ def test_core_types_and_classes_share_identity_across_exposure_paths() -> None:
     assert litellm.Router is litellm.router.Router
     assert litellm.CustomLogger is litellm.integrations.custom_logger.CustomLogger
     assert litellm.CustomLLM is litellm.llms.custom_llm.CustomLLM
-    assert litellm.Cache is litellm.caching.caching.Cache
+    assert litellm.Cache is importlib.import_module("litellm.caching.caching").Cache
     assert litellm.LlmProviders is litellm.types.utils.LlmProviders
 
 

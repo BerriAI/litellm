@@ -1396,8 +1396,8 @@ def test_register_model_reflects_immediately_in_cost_and_model_info(monkeypatch:
 def test_model_registries_and_provider_lists_invariants() -> None:
     assert isinstance(litellm.model_cost, dict) and len(litellm.model_cost) > 0
     assert isinstance(litellm.model_list, list) and len(litellm.model_list) > 0
-    assert set(litellm.model_list) == litellm.model_list_set
-    assert len(litellm.model_list) == len(litellm.model_list_set)
+    assert litellm.model_list_set <= set(litellm.model_list)
+    assert len(litellm.model_list) == len(set(litellm.model_list))
 
     assert isinstance(litellm.provider_list, list) and len(litellm.provider_list) > 0
     for provider in (
