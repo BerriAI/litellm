@@ -2274,23 +2274,40 @@ class TestOpenTelemetry(unittest.TestCase):
 
         mock_tracer.start_span.assert_not_called()
 
-    @patch.dict(os.environ, {"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": ""})
-    @patch("litellm.turn_off_message_logging", False)
-    def test_maybe_log_raw_request_skips_a_request_that_redacts_its_messages(self) -> None:
-        otel: Final = OpenTelemetry()
-        otel.message_logging = True
-        mock_tracer: Final = MagicMock()
-        otel.get_tracer_to_use_for_request = MagicMock(return_value=mock_tracer)
-        otel._to_ns = MagicMock(return_value=1234567890)
 
-        kwargs: Final = {
-            "litellm_params": {"metadata": {}},
-            "standard_callback_dynamic_params": {"turn_off_message_logging": True},
+@pytest.mark.parametrize(
+    ("dynamic_params", "prompt_is_exported"),
+    [
+        pytest.param({"turn_off_message_logging": True}, False, id="request-redacts"),
+        pytest.param({}, True, id="request-keeps-messages"),
+    ],
+)
+def test_raw_provider_span_is_left_out_for_a_request_that_redacts_its_messages(
+    monkeypatch: pytest.MonkeyPatch, dynamic_params: dict[str, object], prompt_is_exported: bool
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", False)
+    spans: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    otel: Final = OpenTelemetry()
+    otel.message_logging = True
+    otel.tracer = provider.get_tracer(__name__)
+
+    otel._maybe_log_raw_request(
+        {
+            "litellm_params": {"metadata": {}, "custom_llm_provider": "openai"},
+            "standard_callback_dynamic_params": dynamic_params,
             "additional_args": {"complete_input_dict": {"messages": [{"role": "user", "content": "VERMILION-42"}]}},
-        }
-        otel._maybe_log_raw_request(kwargs, {}, datetime.now(), datetime.now(), MagicMock())
+        },
+        {},
+        datetime.now(),
+        datetime.now(),
+        otel.tracer.start_span("litellm_request"),
+    )
 
-        mock_tracer.start_span.assert_not_called()
+    exported: Final = json.dumps([dict(span.attributes or {}) for span in spans.get_finished_spans()], default=str)
+    assert ("VERMILION-42" in exported) is prompt_is_exported
 
 
 class TestOpenTelemetryToNs(unittest.TestCase):
