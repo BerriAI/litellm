@@ -1,4 +1,7 @@
 from datetime import datetime, timezone
+from typing import Final
+
+import pytest
 
 from litellm.proxy._types import LiteLLM_MCPServerTable, LitellmUserRoles
 from litellm.proxy.management_endpoints.mcp_management_endpoints import (
@@ -23,52 +26,35 @@ def _mock_mcp_server(server_id: str = "srv-test-1", **kwargs) -> LiteLLM_MCPServ
     )
 
 
-def test_is_restricted_virtual_key_request_admin_roles():
-    """Route-restricted keys held by admin roles (PROXY_ADMIN, PROXY_ADMIN_VIEW_ONLY)
-    with explicit MCP management routes must NOT be flagged as restricted virtual keys,
-    so they receive non-admin governance metadata rather than the stripped virtual-key view.
-    """
-    admin_viewer = UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
-        allowed_routes=["/v1/mcp/server"],
+@pytest.mark.parametrize("role", (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY))
+@pytest.mark.parametrize(
+    ("allowed_route", "route", "restricted"),
+    (
+        ("/v1/mcp/server", "/v1/mcp/server", False),
+        ("/v1/mcp/server", "/v1/mcp/server/catalog-entry", False),
+        ("mcp_management_routes", "/v1/mcp/server", False),
+        ("mcp_routes", "/v1/mcp/server/catalog-entry", False),
+        ("management_routes", "/v1/mcp/server", False),
+        ("/v1/mcp/server/*", "/v1/mcp/server/catalog-entry", False),
+        ("/v1/mcp/server/*", "/v1/mcp/server", True),
+        ("/v1/mcp/server/{path:path}", "/v1/mcp/server/catalog-entry", True),
+        ("/v1/mcp/sessions", "/v1/mcp/sessions", False),
+        ("/v1/mcp/sessions", "/v1/mcp/server", True),
+        ("/v1/mcp/server/catalog-entry", "/v1/mcp/server/catalog-entry", False),
+        ("/v1/mcp/server/catalog-entry", "/v1/mcp/server", True),
+        ("/v1/mcp/server/other-entry", "/v1/mcp/server/catalog-entry", True),
+        ("/v1/mcp/server/catalog-entry/approve", "/v1/mcp/server/catalog-entry", True),
+    ),
+)
+def test_is_restricted_virtual_key_request_admin_roles(
+    role: LitellmUserRoles, allowed_route: str, route: str, restricted: bool
+) -> None:
+    """Management grants apply only to the matching request."""
+    caller: Final = UserAPIKeyAuth(
+        user_role=role,
+        allowed_routes=["llm_api_routes", allowed_route],
     )
-    assert _is_restricted_virtual_key_request(admin_viewer) is False
-
-    admin_viewer_group = UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
-        allowed_routes=["mcp_management_routes"],
-    )
-    assert _is_restricted_virtual_key_request(admin_viewer_group) is False
-
-    admin_viewer_combined_mcp = UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
-        allowed_routes=["mcp_routes"],
-    )
-    assert _is_restricted_virtual_key_request(admin_viewer_combined_mcp) is False
-
-    admin_viewer_wildcard = UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
-        allowed_routes=["/v1/mcp/server/*"],
-    )
-    assert _is_restricted_virtual_key_request(admin_viewer_wildcard) is False
-
-    admin_viewer_path_param = UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
-        allowed_routes=["/v1/mcp/server/{path:path}"],
-    )
-    assert _is_restricted_virtual_key_request(admin_viewer_path_param) is False
-
-    admin_viewer_sessions = UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
-        allowed_routes=["/v1/mcp/sessions"],
-    )
-    assert _is_restricted_virtual_key_request(admin_viewer_sessions) is False
-
-    proxy_admin_mgmt = UserAPIKeyAuth(
-        user_role=LitellmUserRoles.PROXY_ADMIN,
-        allowed_routes=["/v1/mcp/server"],
-    )
-    assert _is_restricted_virtual_key_request(proxy_admin_mgmt) is False
+    assert _is_restricted_virtual_key_request(caller, route=route) is restricted
 
 
 def test_is_restricted_virtual_key_request_inference_scoped_admin_keys():
@@ -80,25 +66,25 @@ def test_is_restricted_virtual_key_request_inference_scoped_admin_keys():
         user_role=LitellmUserRoles.PROXY_ADMIN,
         allowed_routes=["llm_api_routes"],
     )
-    assert _is_restricted_virtual_key_request(inference_admin_key) is True
+    assert _is_restricted_virtual_key_request(inference_admin_key, route="/v1/mcp/server") is True
 
     mcp_tools_admin_key = UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN,
         allowed_routes=["llm_api_routes", "/v1/mcp/tools"],
     )
-    assert _is_restricted_virtual_key_request(mcp_tools_admin_key) is True
+    assert _is_restricted_virtual_key_request(mcp_tools_admin_key, route="/v1/mcp/server") is True
 
     mcp_tools_only_admin_key = UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN,
         allowed_routes=["/v1/mcp/tools"],
     )
-    assert _is_restricted_virtual_key_request(mcp_tools_only_admin_key) is True
+    assert _is_restricted_virtual_key_request(mcp_tools_only_admin_key, route="/v1/mcp/server") is True
 
     chat_admin_key = UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN,
         allowed_routes=["/chat/completions"],
     )
-    assert _is_restricted_virtual_key_request(chat_admin_key) is True
+    assert _is_restricted_virtual_key_request(chat_admin_key, route="/v1/mcp/server") is True
 
 
 def test_user_is_full_admin_privilege():
@@ -149,18 +135,18 @@ def test_is_restricted_virtual_key_request_non_admin_roles():
         user_role=LitellmUserRoles.INTERNAL_USER,
         allowed_routes=["/v1/mcp/server"],
     )
-    assert _is_restricted_virtual_key_request(client_key) is True
+    assert _is_restricted_virtual_key_request(client_key, route="/v1/mcp/server") is True
 
     unspecified_role = UserAPIKeyAuth(
         allowed_routes=["/v1/mcp/server"],
     )
-    assert _is_restricted_virtual_key_request(unspecified_role) is True
+    assert _is_restricted_virtual_key_request(unspecified_role, route="/v1/mcp/server") is True
 
     unrestricted_key = UserAPIKeyAuth(
         user_role=LitellmUserRoles.INTERNAL_USER,
         allowed_routes=[],
     )
-    assert _is_restricted_virtual_key_request(unrestricted_key) is False
+    assert _is_restricted_virtual_key_request(unrestricted_key, route="/v1/mcp/server") is False
 
 
 def test_admin_viewer_preserves_mcp_info_and_timestamps():
