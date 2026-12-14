@@ -231,6 +231,25 @@ async def test_streaming_chat_combined_refusal_and_finish_reason_is_preserved_as
 
 @pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.asyncio
+async def test_streaming_chat_refusal_also_sent_as_content_streams_once(async_mode: bool):
+    chunks: Final = [
+        _make_chunk(Delta(content="I can't ", refusal="I can't ")),
+        _make_chunk(Delta(content="help with that.", refusal="help with that.")),
+        _make_chunk(Delta(content=None), finish_reason="stop"),
+    ]
+    stream: Final = _AsyncStream(chunks) if async_mode else iter(chunks)
+    wrapper: Final = AnthropicStreamWrapper(completion_stream=stream, model="openai-model")
+
+    events: Final = await _drain_async(wrapper) if async_mode else _drain_sync(wrapper)
+
+    assert "".join(_text_deltas(events)) == "I can't help with that."
+    message_delta: Final = next(event for event in events if event["type"] == "message_delta")
+    assert message_delta["delta"]["stop_reason"] == "refusal"
+    assert message_delta["delta"]["stop_details"]["explanation"] == "I can't help with that."
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
 async def test_streaming_chat_length_takes_precedence_over_refusal(async_mode: bool):
     chunks = [
         _make_chunk(Delta(content=None, refusal="Partial refusal")),
