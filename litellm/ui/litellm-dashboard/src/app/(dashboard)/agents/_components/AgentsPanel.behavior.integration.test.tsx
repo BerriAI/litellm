@@ -300,10 +300,12 @@ describe("AgentsPanel", () => {
   it("uses the health result when the first full refresh fails", async () => {
     const initial = Promise.withResolvers<{ agents: Agent[] }>();
     const other = { ...refundBot, agent_id: "agent-2", agent_name: "other-bot" };
+    const stale = { ...refundBot, agent_name: "old-name" };
+    const removed = { ...refundBot, agent_id: "removed", agent_name: "removed-bot" };
     vi.mocked(networking.getAgentsList)
       .mockReturnValueOnce(initial.promise)
       .mockRejectedValueOnce(new Error("Unavailable"))
-      .mockResolvedValueOnce({ agents: [refundBot] });
+      .mockResolvedValueOnce({ agents: [stale, removed] });
     const user = userEvent.setup();
     render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
 
@@ -317,6 +319,8 @@ describe("AgentsPanel", () => {
     );
     await act(async () => initial.resolve({ agents: [refundBot, other] }));
     expect(await screen.findByText("refund-bot")).toBeInTheDocument();
+    expect(screen.queryByText("old-name")).not.toBeInTheDocument();
+    expect(screen.queryByText("removed-bot")).not.toBeInTheDocument();
     expect(screen.queryByText("other-bot")).not.toBeInTheDocument();
   });
 

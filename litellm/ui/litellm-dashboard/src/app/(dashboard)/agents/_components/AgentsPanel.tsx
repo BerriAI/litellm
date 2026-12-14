@@ -143,7 +143,8 @@ const canProposeForTeam = (proposals: ChangeRequest[] | null, teams?: Team[] | n
   proposals !== null && (teams?.length ?? 0) > 0;
 
 const visibleAgents = (all: Agent[] | null, healthy: Agent[] | null, healthCheck: boolean) =>
-  healthCheck ? healthy ?? all ?? [] : all ?? healthy ?? [];
+  // A late full list supersedes the names and IDs returned by an earlier health fallback.
+  healthCheck && healthy ? filterHealthyAgents(all, healthy) : all ?? healthy ?? [];
 
 const filterHealthyAgents = (rows: Agent[] | null, healthy: Agent[] | null) => {
   if (!healthy) return [];
@@ -256,6 +257,11 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
       activeRefresh.current = null;
     };
   }, [accessToken]);
+
+  const rows = useMemo(
+    () => visibleAgents(agentsList, healthyAgents, healthCheckEnabled),
+    [agentsList, healthyAgents, healthCheckEnabled],
+  );
 
   const refetchAgents = async ({ toggle, deployed, saved, retryRows }: RefreshOptions) => {
     if (!accessToken || !activeRefresh.current) return;
@@ -461,7 +467,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
         />
       ) : (
         <AgentsTable
-          agents={visibleAgents(agentsList, healthyAgents, healthCheckEnabled)}
+          agents={rows}
           isLoading={isLoading}
           isAdmin={isAdmin}
           healthCheckEnabled={healthCheckEnabled}
