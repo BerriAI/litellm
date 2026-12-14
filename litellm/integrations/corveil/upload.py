@@ -137,8 +137,8 @@ def _fitted_body(usage_line: str, lines: Sequence[str], max_bytes: int) -> tuple
     Each pass keeps the opening turn and drops at least the oldest turn after it, so the loop ends once the body
     fits or no more than _MIN_LINES_KEPT turns are left.
     """
-    kept: Sequence[str] = lines
-    truncated = False
+    kept: Sequence[str] = lines  # rebind-ok: loop state, each pass keeps a shorter cut of the turns
+    truncated = False  # rebind-ok: loop state, set once the first cut is made
     while True:
         body = gzip.compress(("\n".join((usage_line, *kept)) + "\n").encode())
         if len(body) <= max_bytes or len(kept) <= _MIN_LINES_KEPT:
