@@ -34,8 +34,8 @@ async def scheduler() -> AsyncGenerator[PrismaClient, None]:
     os.environ["DATABASE_URL"] = url._replace(query=query).geturl()
     os.environ.pop("DATABASE_URL_READ_REPLICA", None)
     client: Final = PrismaClient(os.environ["DATABASE_URL"], ProxyLogging(UserApiKeyCache()))
-    await client.connect()
     try:
+        await client.connect()
         yield client
     finally:
         await client.disconnect()
@@ -92,7 +92,10 @@ class Batch:
 
     async def serve(self) -> None:
         runner: Final = ScheduledJobRunner(self.job())
+        started: Final = time.monotonic()
         async with scheduler() as client:
             while True:
                 await runner.tick(client)
+                if time.monotonic() - started > 60 and not await asyncio.to_thread(self._store.ready):
+                    raise RuntimeError("discovery scheduler stopped making progress")
                 await asyncio.sleep(10)

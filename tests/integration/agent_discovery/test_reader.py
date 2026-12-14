@@ -29,6 +29,7 @@ def test_worker_connection_pool_belongs_to_each_lifespan(monkeypatch):
 
     async def exercise():
         async with inventory_lifespan() as transport:
+            assert transport is not None
             await transport.aclose()
             await transport.handle_async_request(httpx.Request("GET", "http://worker"))
 
@@ -67,3 +68,13 @@ def test_proxy_startup_provides_transport_before_lazy_routes_load(monkeypatch):
 
             app.include_router(router)
             assert client.get("/first-read").json() is enabled
+
+
+def test_invalid_trust_file_disables_only_inventory(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing"))
+
+    async def exercise() -> None:
+        async with inventory_lifespan() as transport:
+            assert transport is None
+
+    asyncio.run(exercise())

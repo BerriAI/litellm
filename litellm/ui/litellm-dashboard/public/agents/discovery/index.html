@@ -66,14 +66,14 @@ footer{margin-top:20px;font-size:14px;color:var(--muted)}
 </head>
 <body>
 <header>
- <a class="brand" id="home"><img id="monogram" alt="">LiteLLM</a>
+ <a class="brand" id="home"><img id="monogram" width="32" height="32" alt="">LiteLLM</a>
  <nav aria-label="Agents"><a id="registry">Agent registry</a><a id="discovery" aria-current="page">Discovery</a></nav>
  <button class="right" id="lock" hidden>Lock view</button>
 </header>
 <main>
  <form id="login">
   <h2>Open agent discovery</h2>
-  <p>Use a LiteLLM proxy admin key for <strong id="destination"></strong>. The page keeps it in memory until you lock or close it.</p>
+  <p>Use a proxy admin or read-only admin key for <strong id="destination"></strong>. The page keeps it in memory until you lock or close it.</p>
   <label for="key">Admin key</label><input type="password" id="key" required autocomplete="off" spellcheck="false">
   <button class="primary" id="open" disabled>Open inventory</button><p id="note" role="alert"></p>
  </form>
@@ -84,7 +84,7 @@ footer{margin-top:20px;font-size:14px;color:var(--muted)}
   <div id="issue" role="alert" hidden></div>
   <div id="data">
    <div class="source">
-    <span class="icon"><img id="brand" alt=""></span>
+    <span class="icon"><img id="brand" width="32" height="32" alt=""></span>
     <div><h3 id="platform"></h3><div class="sub" id="scope"></div></div>
     <div class="right action"><span class="sub" id="updated"></span><span class="pill" id="health" role="status"></span></div>
    </div>
@@ -172,7 +172,7 @@ function render({inventory: scan, registered, database_backed, database_empty}) 
   text("risk-label", absent ? status : "Governance unknown");
   text("platform", platform);
   el("brand").src = new URL("ui/assets/logos/" + icon, root);
-  text("scope", scope + "   ·   " + scan.source);
+  text("scope", scope === scan.source ? scope : scope + "   ·   " + scan.source);
   text("updated", published ? "Last complete scan  " + time(scan.published_at) : "No completed scan");
   const label = scan.retired ? "Retired" : !scan.enabled ? "Paused" : scan.scanning && scan.failures ? "Retrying" : scan.scanning ? "Scanning" : scan.last_error ? "Scan failed" : published ? "Scan complete" : "Waiting for scan";
   text("health", stale ? (label === "Scan complete" ? "Stale inventory" : label + " · Stale inventory") : label);
@@ -185,13 +185,16 @@ function render({inventory: scan, registered, database_backed, database_empty}) 
     details);
   text("empty-title", published ? "No agents discovered" : "Waiting for a complete scan");
   text("empty-text", published ? "The last complete scan found no agents in " + scope + "." : "Results will appear here after the worker publishes an inventory.");
-  el("empty").hidden = scan.total > 0;
-  el("list").hidden = !scan.total;
-  el("paging").hidden = scan.total <= 25;
+  el("empty").hidden = published && scan.total > 0;
+  el("list").hidden = !published || !scan.total;
+  el("paging").hidden = !published || scan.total <= 25;
   el("prev").disabled = offset === 0;
   el("next").disabled = offset + 25 >= scan.total;
   el("rows").replaceChildren();
-  for (const agent of scan.agents) {
+  if (el("detail").open && (!published || !scan.agents.some(agent => agent.id === el("detail").dataset.agent))) {
+    el("detail").close();
+  }
+  for (const agent of published ? scan.agents : []) {
     function show() {
       text("agent-name", agent.name);
       text("detail-status", status);
@@ -199,8 +202,10 @@ function render({inventory: scan, registered, database_backed, database_empty}) 
       text("explain", details);
       const facts = [["Provider", platform], ["Location", scope], ["Resource ID", agent.id], ["Version", agent.version || "—"], ["Source", scan.source], ["Last complete scan", new Date(scan.published_at).toUTCString()]];
       el("facts").replaceChildren(...facts.flatMap(([label, value]) => [node("dt",label),node("dd",value)]));
-      el("detail").showModal();
+      el("detail").dataset.agent = agent.id;
+      if (!el("detail").open) el("detail").showModal();
     }
+    if (el("detail").open && el("detail").dataset.agent === agent.id) show();
     const row = el("rows").insertRow();
     const name = node("button", agent.name, "name");
     const open = node("button","View details");
@@ -212,14 +217,24 @@ function render({inventory: scan, registered, database_backed, database_empty}) 
   }
 }
 async function load() {
-  if (pending || !key || el("detail").open) return;
+  if (pending || !key) return;
   pending = el("refresh").disabled = true;
   try {
     const url = new URL(await endpoint);
     url.searchParams.set("offset", offset);
+    if (offset && lastScan) url.searchParams.set("generation", lastScan);
     const response = await fetch(url, {headers: {Authorization: "Bearer " + key}, redirect: "error", cache: "no-store"});
+    if (!response.ok) el("detail").close();
+    if (offset && response.status === 409) {
+      offset = 0;
+      el("data").hidden = true;
+      setTimeout(load, 0);
+      return;
+    }
     if ([401,403].includes(response.status)) {
       key = "";
+      offset = 0;
+      lastScan = null;
       el("view").hidden = el("lock").hidden = true;
       el("login").hidden = false;
       text("note","Use a valid proxy admin key with access to agents.");
@@ -234,11 +249,13 @@ async function load() {
       setTimeout(load,0);
       return;
     }
+    if (lastScan !== snapshot.inventory.active_scan) el("detail").close();
     lastScan = snapshot.inventory.active_scan;
     render(snapshot);
     el("login").hidden = el("issue").hidden = true;
     el("data").hidden = el("view").hidden = el("lock").hidden = false;
   } catch (error) {
+    el("detail").close();
     const msg = error.message.startsWith("Configure ") ? error.message : "Inventory unavailable. Check the worker connection and retry.";
     el("data").hidden = true;
     text("note", msg);

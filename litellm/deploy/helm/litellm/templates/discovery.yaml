@@ -1,5 +1,5 @@
 {{- $worker := .Values.discovery | default dict -}}
-{{- if $worker.enabled }}
+{{- if and (kindIs "map" $worker) $worker.enabled }}
 {{- $name := printf "%s-discovery" (include "litellm.fullname" . | trunc 53 | trimSuffix "-") }}
 {{- $secret := required "discovery.secretName must contain databaseUrl and adminToken" $worker.secretName }}
 apiVersion: v1
@@ -50,7 +50,7 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ $name }}
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ $worker.automountServiceAccountToken | default false }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -69,7 +69,7 @@ spec:
       {{- end }}
       containers:
         - name: discovery
-          image: {{ $worker.image | default (include "litellm.image" .) | quote }}
+          image: {{ required "discovery.image must include the worker dependencies" $worker.image | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["python", "-m", "litellm.proxy.agent_discovery"]
           ports:
@@ -119,7 +119,7 @@ spec:
             {{- end }}
             {{- if hasKey $worker "sources" }}
             - name: DISCOVERY_REVISION
-              value: {{ .Release.Revision | quote }}
+              value: {{ $worker.revision | default .Release.Revision | quote }}
             - name: LITELLM_DISCOVERY_SOURCES
               value: {{ $worker.sources | mustToJson | quote }}
             {{- end }}

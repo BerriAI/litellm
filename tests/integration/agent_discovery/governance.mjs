@@ -34,7 +34,7 @@ for (const database_backed of [true, false, undefined]) {
         });
         render({inventory, registered, database_backed, database_empty});
         const known = database_backed === true && database_empty === true && registered === 0 && state === "complete";
-        assert.equal(cells[1], known ? "Ungoverned in this database" : "Unknown");
+        assert.equal(cells[1], state === "pending" ? undefined : known ? "Ungoverned in this database" : "Unknown");
         checked++;
       }
     }

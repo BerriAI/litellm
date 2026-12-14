@@ -11,14 +11,15 @@ else
 fi
 export NO_PROXY="${NO_PROXY:-},127.0.0.1,localhost"
 export PATH="$(python -c 'import pgserver,pathlib;print(pathlib.Path(pgserver.__file__).parent/"pginstall/bin")'):$PATH"
-export PGUSER=discovery_demo PGPORT=56347 PGHOST=127.0.0.1 PGDATABASE=discovery_test
+export PGUSER=discovery_demo PGPORT=56347 PGDATABASE=discovery_test
 export DISCOVERY_TEST_DB=disposable DISABLE_SCHEMA_UPDATE=true LITELLM_LOCAL_MODEL_COST_MAP=True
-export DISCOVERY_DATABASE_URL="postgresql://$PGUSER@$PGHOST:$PGPORT/$PGDATABASE"
 export LITELLM_MASTER_KEY="sk-$(python -c 'import secrets;print(secrets.token_hex(24))')"
 for tool in initdb pg_ctl psql curl; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
-temp=$(mktemp -d)
+temp=$(mktemp -d /tmp/shrey-a2a-demo-db.XXXXXXXX)
+export PGHOST="$temp"
+export DISCOVERY_DATABASE_URL="postgresql://$PGUSER@localhost:$PGPORT/$PGDATABASE?host=$PGHOST"
 children=()
 cleanup() {
     for pid in "${children[@]}"; do kill "$pid" 2>/dev/null || true; done
@@ -32,16 +33,14 @@ trap cleanup EXIT
 export CONFIG_FILE_PATH="$temp/config.yaml" DISCOVERY_TEST_PAUSE="$temp/pause"
 python - <<'PY'
 import socket
-for port in [4872, 4873, 4874, 56347]:
+for port in [4872, 4873, 4874]:
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", port))
 PY
-initdb -D "$temp/db" -U "$PGUSER" -A trust -E UTF8 --no-locale >/dev/null
-echo "unix_socket_directories = ''" >> "$temp/db/postgresql.conf"
-pg_ctl -D "$temp/db" -o "-p $PGPORT -h $PGHOST -F" -l "$temp/pg.log" start >/dev/null
+initdb -D "$temp/db" -U "$PGUSER" --auth-local=trust --auth-host=reject -E UTF8 --no-locale >/dev/null
+pg_ctl -D "$temp/db" -o "-p $PGPORT -k $PGHOST -c listen_addresses='' -F" -l "$temp/pg.log" start >/dev/null
 createdb "$PGDATABASE"
-psql -1 -v ON_ERROR_STOP=1 -q -f "$root/litellm/proxy-extras/litellm_proxy_extras/migrations/20261105000000_scheduled_job_runs/migration.sql"
 cd "$temp"
 if [[ "${1:-}" == --suite ]]; then
     python -m pytest --noconftest -q "$root/tests/unit/proxy/agent_endpoints/test_discovery_contracts.py" "$here"
