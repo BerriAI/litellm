@@ -44,28 +44,31 @@ class _ClaimExpired(Exception):
 
 class Inventory(Store):
     def claim(self) -> Claim | None:
-        skipped: Final = list[str]()
-        for _ in range(10):
-            result = self._claim_one(skipped)
-            if not isinstance(result, str):
-                return result
-            skipped.append(result)
-        return None
+        return self._claim_excluding(())
+
+    def _claim_excluding(self, skipped: tuple[str, ...]) -> Claim | None:
+        if len(skipped) >= 10:
+            return None
+        result: Final = self._claim_one(skipped)
+        if isinstance(result, str):
+            return self._claim_excluding((*skipped, result))
+        return result
 
     def _claim_one(self, skipped: Sequence[str]) -> Claim | None | str:
-        """Return the next claim, a contended source name to skip, or None if idle."""
+        """Return the next claim, a scope to skip for this pass, or None if idle."""
         with self.connection() as conn:
             # The scope recheck needs a new snapshot even if the database defaults to repeatable read.
             conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             row: Final = conn.execute(
                 """SELECT *, discovery.scope_key(definition)::text AS scope
-                   FROM discovery.source WHERE name <> ALL(%s) AND NOT retired AND definition->>'enabled' = 'true'
+                   FROM discovery.source WHERE discovery.scope_key(definition)::text <> ALL(%s)
+                   AND NOT retired AND definition->>'enabled' = 'true'
                    AND installation IS NOT DISTINCT FROM %s
                    AND due <= now() AND (lease_until IS NULL OR lease_until <= now())
                    AND NOT EXISTS (SELECT 1 FROM discovery.cooldown
                                    WHERE scope = discovery.scope_key(definition) AND deadline > now())
                    ORDER BY due, name LIMIT 1 FOR UPDATE SKIP LOCKED""",
-                (skipped, self._installation),
+                (list(skipped), self._installation),
             ).fetchone()
             if not row:
                 return None
@@ -82,7 +85,7 @@ class Inventory(Store):
                     (row["scope"],),
                 ).fetchone()
             ):
-                return row["name"]
+                return str(row["scope"])
             scan: Final = row["scan"] or uuid4()
             if not row["scan"]:
                 conn.execute("INSERT INTO discovery.run (id, source) VALUES (%s, %s)", (scan, row["name"]))
@@ -98,9 +101,10 @@ class Inventory(Store):
             )
             if failures >= 5:
                 self._finish(conn, claim, "lease_expired", row["pages"])
-                return claim.name
+                return str(row["scope"])
             conn.execute(
                 """UPDATE discovery.source SET epoch = epoch + 1, scan = %s, failures = %s, retry_until = NULL,
+                   needs_refresh = needs_refresh OR lease_until IS NOT NULL,
                    due = now() + interval '30 seconds', lease_until = now() + interval '30 seconds'
                    WHERE name = %s""",
                 (scan, failures, row["name"]),
@@ -130,7 +134,7 @@ class Inventory(Store):
         pages: int,
         retry: _Retry | None = None,
     ) -> None:
-        # A peer may extend the deadline. The polling interval still starts at this failure.
+        # Consumption clears lease_until. Recovery leaves it set, so a delayed poll starts at the lost lease.
         conn.execute(
             """UPDATE discovery.run SET status = %s, error = %s, finished_at = now(), pages = %s WHERE id = %s""",
             ("failed" if error else "complete", error, pages, claim.scan),
@@ -140,7 +144,7 @@ class Inventory(Store):
                published_at = CASE WHEN %s THEN published_at ELSE now() END, needs_refresh = %s,
                pages = 0, continuation = NULL, seen = '{}', failures = %s, last_error = %s,
                lease_until = NULL, scan = NULL, retry_until = COALESCE(%s, now()),
-               due = greatest(%s, COALESCE(%s::timestamptz, now()) + make_interval(secs => %s))
+               due = greatest(%s, COALESCE(%s::timestamptz, lease_until, now()) + make_interval(secs => %s))
                WHERE name = %s""",
             (
                 None if error else claim.scan,
@@ -157,9 +161,12 @@ class Inventory(Store):
         )
 
     @contextmanager
-    def _claim_transaction(self, claim: Claim) -> Generator[tuple[Connection, DictRow | None], None, None]:
+    def _claim_transaction(
+        self, claim: Claim, *, recording_failure: bool = False
+    ) -> Generator[tuple[Connection, DictRow | None], None, None]:
         with self.connection() as conn:
-            conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            if recording_failure:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             state: Final = self._consume(conn, claim)
             yield conn, state
             # Even a rejection can wait for locks. Recheck before committing any claim outcome.
@@ -212,7 +219,7 @@ class Inventory(Store):
         if retry_seconds and shared and provider_retry is None:
             return False
         try:
-            with self._claim_transaction(claim) as (conn, state):
+            with self._claim_transaction(claim, recording_failure=True) as (conn, state):
                 if not state:
                     return False
                 retry: Final = (

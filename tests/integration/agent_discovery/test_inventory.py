@@ -635,7 +635,7 @@ def test_expiry_during_rejection_preserves_claim_for_recovery(store, failure):
     assert store.commit(retry, page(prefix + "2"))
 
 
-def test_provider_cooldown_survives_expiry_during_a_slow_write(store):
+def test_provider_cooldown_survives_expiry_during_a_slow_write(store: Inventory) -> None:
     store.put("blue", SOURCE)
     assert store.commit(store.claim(), page("prior"))
     store.sync("blue")
@@ -681,7 +681,9 @@ def test_provider_cooldown_survives_expiry_during_a_slow_write(store):
     assert store.claim().name in {"blue", "alias"}
 
 
-def test_expired_foreign_and_replayed_claims_cannot_add_cooldown(store, monkeypatch):
+def test_expired_foreign_and_replayed_claims_cannot_add_cooldown(
+    store: Inventory, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store.put("blue", SOURCE)
     claim = store.claim()
     monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
@@ -701,15 +703,16 @@ def test_expired_foreign_and_replayed_claims_cannot_add_cooldown(store, monkeypa
 
 
 @pytest.mark.parametrize("failures", [0, 4])
-def test_scope_cooldown_serializes_claims_across_installations(store, monkeypatch, failures):
+def test_scope_cooldown_serializes_claims_across_installations(
+    store: Inventory, monkeypatch: pytest.MonkeyPatch, failures: int
+) -> None:
     import time
 
     store.put("blue", SOURCE)
-    claim = store.claim()
     for _ in range(failures):
-        assert store.fail(claim, "throttled", 300)
+        assert store.fail(store.claim(), "throttled", 300)
         expire(store)
-        claim = store.claim()
+    claim = store.claim()
     monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
     other = Inventory.from_env()
     try:
@@ -755,7 +758,7 @@ def test_scope_cooldown_serializes_claims_across_installations(store, monkeypatc
         other.close()
 
 
-def test_local_failure_does_not_block_an_alias(store):
+def test_local_failure_does_not_block_an_alias(store: Inventory) -> None:
     store.put("blue", SOURCE)
     claim = store.claim()
     store.put("alias", SOURCE)
@@ -767,7 +770,9 @@ def test_local_failure_does_not_block_an_alias(store):
 
 
 @pytest.mark.parametrize("peer_delay", [1200, 7200])
-def test_terminal_retry_does_not_add_the_interval_to_a_peers_deadline(store, monkeypatch, peer_delay):
+def test_terminal_retry_does_not_add_the_interval_to_a_peers_deadline(
+    store: Inventory, monkeypatch: pytest.MonkeyPatch, peer_delay: int
+) -> None:
     store.put("blue", SOURCE.model_copy(update={"interval_seconds": 3600}))
     for _ in range(4):
         assert store.fail(store.claim(), "throttled", 100)
@@ -798,7 +803,7 @@ def test_terminal_retry_does_not_add_the_interval_to_a_peers_deadline(store, mon
 
 
 @pytest.mark.parametrize("isolation", ["read committed", "repeatable read", "serializable"])
-def test_claim_sees_cooldown_committed_during_selection(store, isolation):
+def test_claim_sees_cooldown_committed_during_selection(store: Inventory, isolation: str) -> None:
     import time
 
     store.put("alias", SOURCE)
@@ -832,7 +837,7 @@ def test_claim_sees_cooldown_committed_during_selection(store, isolation):
         other.close()
 
 
-def test_explicit_zero_retries_the_same_scan_immediately(store):
+def test_explicit_zero_retries_the_same_scan_immediately(store: Inventory) -> None:
     store.put("blue", SOURCE)
     first = store.claim()
     assert store.fail(first, "unavailable", 0)
@@ -843,7 +848,9 @@ def test_explicit_zero_retries_the_same_scan_immediately(store):
 
 
 @pytest.mark.parametrize("isolation", ["read committed", "repeatable read"])
-def test_concurrent_provider_response_keeps_the_longer_deadline(store, monkeypatch, isolation):
+def test_concurrent_provider_response_keeps_the_longer_deadline(
+    store: Inventory, monkeypatch: pytest.MonkeyPatch, isolation: str
+) -> None:
     import time
 
     store.put("blue", SOURCE)
@@ -891,3 +898,73 @@ def test_concurrent_provider_response_keeps_the_longer_deadline(store, monkeypat
             conn.execute("DROP FUNCTION IF EXISTS discovery.stall_first()")
             conn.execute("DROP SEQUENCE IF EXISTS discovery.first_insert")
         peer.close()
+
+
+def test_expired_refresh_stays_stale_until_success(store: Inventory) -> None:
+    store.put("blue", SOURCE)
+    assert store.commit(store.claim(), page("prior"))
+    store.sync("blue")
+    assert store.claim()
+    expire(store)
+    assert store.snapshot("blue", 0)["stale"] is True
+    assert store.resources()[0]["stale"] is True
+    retry = store.claim()
+    assert store.snapshot("blue", 0)["stale"] is True
+    assert store.commit(retry, page("next"))
+    assert store.snapshot("blue", 0)["stale"] is False
+
+
+def test_fifth_expiry_anchors_poll_at_lease_end(store: Inventory) -> None:
+    store.put("blue", SOURCE)
+    for _ in range(4):
+        assert store.fail(store.claim(), "throttled", 300)
+        expire(store)
+    assert store.claim().failures == 4
+    with store.connection() as conn:
+        lease = conn.execute("""
+            UPDATE discovery.source SET due = now(), lease_until = now() - interval '20 minutes'
+            RETURNING lease_until + interval '1 hour' AS expected
+        """).fetchone()
+    assert store.claim() is None
+    assert store.sources("blue")[0]["due"] == lease["expected"]
+
+
+def test_busy_scope_does_not_hide_later_project(store: Inventory) -> None:
+    for index in range(10):
+        store.put(f"alias-{index}", SOURCE)
+    store.put("later", SOURCE.model_copy(update={"project": "other-project"}))
+    with store.connection() as conn:
+        conn.execute("""
+            SELECT pg_advisory_xact_lock(hashtextextended(discovery.scope_key(definition)::text, 0))
+            FROM discovery.source WHERE name = 'alias-0'
+        """)
+        healthy = store.claim()
+        assert healthy is not None and healthy.name == "later"
+    assert store.claim().name.startswith("alias-")
+
+
+def test_publish_preserves_session_isolation(store: Inventory) -> None:
+    store.put("blue", SOURCE)
+    claim = store.claim()
+    with store.connection() as conn:
+        conn.execute("SET default_transaction_isolation = 'serializable'")
+        conn.execute("""
+            CREATE FUNCTION discovery.require_serializable() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF current_setting('transaction_isolation') <> 'serializable' THEN
+                    RAISE EXCEPTION 'unexpected transaction isolation';
+                END IF;
+                RETURN NEW;
+            END $$
+        """)
+        conn.execute("""
+            CREATE TRIGGER check_publication BEFORE UPDATE OF active_scan ON discovery.source
+            FOR EACH ROW EXECUTE FUNCTION discovery.require_serializable()
+        """)
+    try:
+        assert store.commit(claim, page("one"))
+        assert names(store) == ["one"]
+    finally:
+        with store.connection() as conn:
+            conn.execute("DROP TRIGGER check_publication ON discovery.source")
+            conn.execute("DROP FUNCTION discovery.require_serializable()")

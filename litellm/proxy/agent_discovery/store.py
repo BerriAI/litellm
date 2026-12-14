@@ -131,6 +131,7 @@ class Store:
                 """SELECT s.name AS source, s.definition->>'provider' AS provider,
                        s.definition->>'account' AS account, a.scan,
                           (s.needs_refresh OR s.retired OR s.definition->>'enabled' <> 'true'
+                           OR COALESCE(s.lease_until <= statement_timestamp(), false)
                            OR s.published_at + make_interval(secs => (s.definition->>'interval_seconds')::int)
                               <= statement_timestamp()) AS stale,
                           a.external_id, a.name, a.version
@@ -151,6 +152,7 @@ class Store:
                        (s.definition->>'enabled')::boolean AS enabled, s.retired,
                        (s.active_scan IS NOT NULL AND (
                            s.needs_refresh OR s.retired OR s.definition->>'enabled' <> 'true'
+                           OR COALESCE(s.lease_until <= statement_timestamp(), false)
                            OR s.published_at + make_interval(secs => (s.definition->>'interval_seconds')::int)
                               <= statement_timestamp()
                        )) AS stale,
