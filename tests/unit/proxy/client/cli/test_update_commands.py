@@ -35,6 +35,7 @@ from litellm.proxy.client.cli.commands.update import (
     write_state,
 )
 
+pytestmark: Final = pytest.mark.skipif(sys.platform == "win32", reason="lite only upgrades itself on macOS and Linux")
 NOW: Final = 1_800_000_000.0
 UNPINNED: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"] }]\n'
 PINNED: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"], specifier = "==1.110.0" }]\n'
