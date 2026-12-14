@@ -1803,7 +1803,7 @@ def test_get_combined_tool_content_joins_a_tool_name_split_across_deltas_and_kee
     from itertools import chain
     from types import SimpleNamespace
 
-    processor = ChunkProcessor.__new__(ChunkProcessor)
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     ids: Final = ("call_dict", "call_dict_fn", "call_object", "call_custom", "call_custom_object")
 
     def tool_calls_for(name: str, *, first: bool) -> list[dict[str, object] | ChatCompletionDeltaToolCall | object]:
@@ -1831,7 +1831,7 @@ def test_get_combined_tool_content_joins_a_tool_name_split_across_deltas_and_kee
 def test_get_combined_tool_content_keeps_the_last_name_when_an_upstream_reuses_an_index_for_another_call() -> None:
     from types import SimpleNamespace
 
-    processor = ChunkProcessor.__new__(ChunkProcessor)
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     names: Final = ("get_weather", "get_local_time")
 
     def tool_calls_for(position: int, name: str) -> list[dict[str, object] | ChatCompletionDeltaToolCall | object]:
@@ -1859,7 +1859,7 @@ def test_get_combined_tool_content_keeps_the_last_name_when_an_upstream_reuses_a
 
 
 def test_get_combined_tool_content_keeps_the_name_when_a_later_delta_changes_the_id_without_a_name() -> None:
-    processor = ChunkProcessor.__new__(ChunkProcessor)
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     chunks: Final = [
         _tool_call_delta_chunk(tool_call)
         for tool_call in (
@@ -1876,7 +1876,7 @@ def test_get_combined_tool_content_keeps_the_name_when_a_later_delta_changes_the
 
 
 def test_get_combined_tool_content_keeps_a_call_whose_upstream_sends_a_numeric_id() -> None:
-    processor = ChunkProcessor.__new__(ChunkProcessor)
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     chunks: Final = [
         _tool_call_delta_chunk({"index": 0, "id": 123, "function": {"name": "get_weather", "arguments": "{}"}}),
     ]
@@ -1887,7 +1887,7 @@ def test_get_combined_tool_content_keeps_a_call_whose_upstream_sends_a_numeric_i
 
 
 def test_get_combined_tool_content_returns_the_later_kind_of_call_when_an_upstream_reuses_an_index() -> None:
-    processor = ChunkProcessor.__new__(ChunkProcessor)
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     chunks: Final = [
         _tool_call_delta_chunk(tool_call)
         for tool_call in (
