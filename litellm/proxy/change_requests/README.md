@@ -85,7 +85,21 @@ general_settings:
   enable_change_requests: true
 ```
 
-For optional team delegation, add `change_request_approvers: [team_admin]` under the same section.
+### Optional team delegation
+
+Leave delegation off while preparing the database. The reviewer queue searches the membership JSON on each team. A limit of 100 proposals bounds the response size but does not bound the number of teams scanned.
+
+Before enabling delegation on a large installation, have the database operator check for an equivalent valid GIN index in the proxy schema. If none exists, rehearse this build on a production-sized copy. Run it outside a transaction with the proxy schema on the search path. Allow for extra disk, WAL, replication lag and team update cost. This optional index is operator-managed. The standard migration does not create it.
+
+```sql
+CREATE INDEX CONCURRENTLY "LiteLLM_TeamTable_review_members_gin"
+ON "LiteLLM_TeamTable" USING gin (members_with_roles jsonb_path_ops);
+ANALYZE "LiteLLM_TeamTable";
+```
+
+Check the definition and `indisvalid` in the PostgreSQL catalog after the build and after any schema push. An interrupted build can leave an invalid index. Resolve that with the database operator before retrying. Verify the list and detail plans with `EXPLAIN (ANALYZE, BUFFERS)`, including prepared statements and a reviewer who manages many teams. On PostgreSQL 12 and later, compare custom and generic plans. Confirm acceptable query latency and write cost before adding `change_request_approvers: [team_admin]` under `general_settings`. If the lookup becomes expensive, turn off delegation first. Leave the index in place until the operator confirms it is safe to remove.
+
+Before enabling review, test the proxy with the writer unavailable. Ordinary team lookups with a configured replica can use it on a lost connection while review is off. These fallback results do not populate the team cache. Explicit writer reads, strict cache refills and review-enabled lookups with a configured replica still require the writer.
 
 To stop accepting proposals, disable the flag across the fleet. This does not undo deployed versions or stop direct writes. Freeze writes if consistency is in doubt. Preserve the history table and storage guard. Do not run an older schema push or resume mixed-version writes. Reconcile the live configuration with the last deployment and verify worker refresh before reopening writes.
 
