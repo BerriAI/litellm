@@ -378,10 +378,11 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({
   const previousName = revision?.live_config?.agent_name;
   const renamed = previousName != null && previousName !== agent.agent_name;
   const changedSinceReview =
-    revision && agent.updated_at && Date.parse(agent.updated_at) > Date.parse(revision.created_at);
-  const differentVersion =
-    revision && agent.resourceVersion !== undefined && agent.resourceVersion !== revision.made_from;
-  const revisionChanged = revision?.out_of_date || renamed || changedSinceReview || differentVersion;
+    revision &&
+    (agent.resourceVersion === undefined
+      ? agent.updated_at && Date.parse(agent.updated_at) > Date.parse(revision.created_at)
+      : agent.resourceVersion !== revision.made_from);
+  const revisionChanged = revision?.out_of_date || renamed || changedSinceReview;
 
   const startEditing = () => {
     setAppliedDiscoveredSelection(null);

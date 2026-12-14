@@ -635,7 +635,12 @@ describe("AgentInfoView update payload", () => {
       expect(proposedChange().change).toStrictEqual({ agent_name: "new-name" });
     });
 
-    it("recovers a requested cost removal from an unchanged rejected edit", async () => {
+    it.each([undefined, rejected.made_from])("keeps cost removal at version %s", async (resourceVersion) => {
+      vi.mocked(networking.getAgentInfo).mockResolvedValue({
+        ...A2A_AGENT,
+        resourceVersion,
+        updated_at: resourceVersion === undefined ? undefined : "2026-12-01T11:00:00Z",
+      } as never);
       const revision = {
         ...rejected,
         config: { ...rejected.config, litellm_params: { model: A2A_AGENT.litellm_params.model } },

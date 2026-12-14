@@ -807,11 +807,8 @@ async def get_agent_by_id(
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
     try:
-        cached: Final = AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
-        versioned: Final = change_requests_enabled() and (
-            cached is None or not AGENT_REGISTRY.has_config_agent_name(cached.agent_name)
-        )
-        agent = None if versioned else cached
+        versioned: Final = change_requests_enabled() and not AGENT_REGISTRY.is_config_agent(agent_id)
+        agent = None if versioned else AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
         if agent is None:
             agent_row: Final = await agents_table(prisma_client, use_writer=versioned).find_unique(
                 where={"agent_id": agent_id},
