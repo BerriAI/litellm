@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Agent discovery | LiteLLM</title>
+</head>
+<body>
+<header>
+ <a class="brand" id="home"><img id="monogram" alt="">LiteLLM</a>
+ <nav aria-label="Agents"><a id="registry">Agent registry</a><a id="discovery" aria-current="page">Discovery</a></nav>
+ <button class="right" id="lock" hidden>Lock view</button>
+</header>
+<main>
+ <form id="login">
+  <h2>Open agent discovery</h2>
+  <p>Use a LiteLLM proxy admin key for <strong id="destination"></strong>. The page keeps it in memory until you lock or close it.</p>
+  <label for="key">Admin key</label><input type="password" id="key" required autocomplete="off" spellcheck="false">
+  <button class="primary" id="open" disabled>Open inventory</button><p id="note" role="alert"></p>
+ </form>
+ <div id="view" hidden>
+  <div class="line"><div><h1>Agent discovery</h1><p>Compare the last cloud inventory with the agents registered on this proxy.</p></div>
+   <button id="refresh"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 10a9 9 0 1 0-2 8M21 3v7h-7"/></svg>Refresh</button>
+  </div>
+  <div id="issue" role="alert" hidden></div>
+  <div id="data">
+   <div class="source">
+    <span class="icon"><img id="brand" alt=""></span>
+    <div><h3 id="platform"></h3><div class="sub" id="scope"></div></div>
+    <div class="right action"><span class="sub" id="updated"></span><span class="pill" id="health" role="status"></span></div>
+   </div>
+   <div class="stats">
+    <div class="card"><span>Discovered</span><strong id="total"></strong></div>
+    <div class="card"><span>Governance unknown</span><strong id="risk"></strong></div>
+    <div class="card"><span>Local registry entries</span><strong id="routes"></strong></div>
+   </div>
+   <section>
+    <div class="line heading"><h2>Discovered agents</h2><small id="summary"></small></div>
+    <div class="empty" id="empty">
+     <svg width="33" height="33" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><circle cx="13" cy="13" r="9"/><path d="M20 20l8 8M9 13h8m-4-4v8"/></svg>
+     <h2 id="empty-title"></h2><p id="empty-text"></p>
+    </div>
+    <div id="list" class="table" hidden>
+     <table><thead><tr><th>Agent name</th><th>Region / project</th><th>Governance</th><th>Resource ID</th></tr></thead><tbody id="rows"></tbody></table>
+    </div>
+    <div class="line paging" id="paging" hidden><button id="prev">Previous</button><button id="next">Next</button></div>
+   </section>
+   <footer id="help"></footer>
+  </div>
+ </div>
+</main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const providers = {
+  aws_agentcore: ["Amazon Bedrock AgentCore", "aws.svg"],
+  azure_foundry: ["Azure AI Foundry", "azure_ai_foundry.png"],
+  vertex_ai: ["Google Vertex AI", "google.svg"]
+};
+let key = "", offset = 0, pending = false, lastScan = null;
+const root = new URL(location.pathname.replace(/ui\/agents\/discovery\/?(?:index\.html)?$/, ""), location.origin);
+el("home").href = new URL("ui/", root);
+el("monogram").src = new URL("ui/assets/logos/litellm_monogram.svg", root);
+el("registry").href = new URL("ui/agents/", root);
+el("discovery").href = new URL("ui/agents/discovery/", root);
+async function configure() {
+  const config = new URL("ui/litellm-runtime-config.json", root);
+  let backend = root;
+  try {
+    const result = await fetch(config, {cache: "no-store", redirect: "error"});
+    if (result.ok && result.headers.get("content-type")?.includes("application/json")) {
+      const {backend_url} = await result.json();
+      if (backend_url) {
+        backend = new URL(backend_url.replace(/\/+$/, "") + "/");
+        if (backend.username || backend.password || backend.search || backend.hash ||
+            (backend.origin !== location.origin && backend.protocol !== "https:")) throw Error();
+      }
+    } else if (!result.ok && result.status !== 404) throw Error();
+    text("destination", backend.href);
+    el("open").disabled = false;
+    return new URL("v1/agents/discovery/inventory", backend);
+  } catch {
+    text("note", "Cannot load the gateway address. Check the dashboard configuration.");
+    return null;
+  }
+}
+const endpoint = configure();
+function text(id, value) {
+  el(id).textContent = value;
+}
+function node(tag, value, cls = "") {
+  const child = document.createElement(tag);
+  child.className = cls;
+  child.textContent = value;
+  return child;
+}
+const time = stamp => new Date(stamp).toISOString().slice(0, 19).replace("T", " ") + " UTC";
+function render({inventory: scan, registered, database_backed}) {
+  const [platform, icon] = providers[scan.provider];
+  const published = Boolean(scan.active_scan && scan.published_at);
+  const scope = [scan.account, scan.project, scan.region].filter(Boolean).join(" · ") || scan.source;
+  const status = "Unknown";
+  const badge = "pill amber";
+  const details = (database_backed ? "This proxy uses a database. " : "This proxy uses an in-memory registry. ") +
+    "The local count cannot establish whether this provider ID is governed. Check the authorized registry before granting access.";
+  text("platform", platform);
+  el("brand").src = new URL("ui/assets/logos/" + icon, root);
+  text("scope", scope + "   ·   " + scan.source);
+  text("updated", published ? "Last complete scan  " + time(scan.published_at) : "No completed scan");
+  const label = scan.retired ? "Retired" : !scan.enabled ? "Paused" : scan.scanning && scan.failures ? "Retrying" : scan.scanning ? "Scanning" : scan.last_error ? "Scan failed" : published ? "Scan complete" : "Waiting for scan";
+  const stale = published && (scan.stale !== false || scan.retired || !scan.enabled || scan.last_error);
+  text("health", stale ? label + " · Stale inventory" : label);
+  el("health").className = "pill " + (label === "Scan complete" ? "good" : label === "Scan failed" ? "bad" : "");
+  text("total", published ? scan.total : "—");
+  text("risk", published ? scan.total : "—");
+  text("routes", registered);
+  text("summary", published && scan.agents.length ? (offset + 1) + "–" + (offset + scan.agents.length) + " of " + scan.total : "");
+  text("help", scan.last_error ? "The last scan failed. " + (published ? "Showing the last complete inventory." : "No results are available.") :
+    details);
+  text("empty-title", published ? "No agents discovered" : "Waiting for a complete scan");
+  text("empty-text", published ? "The last complete scan found no agents in " + scope + "." : "Results will appear here after the worker publishes an inventory.");
+  el("empty").hidden = scan.total > 0;
+  el("list").hidden = !scan.total;
+  el("paging").hidden = scan.total <= 25;
+  el("prev").disabled = offset === 0;
+  el("next").disabled = offset + 25 >= scan.total;
+  el("rows").replaceChildren();
+  for (const agent of scan.agents) {
+    const row = el("rows").insertRow();
+    row.insertCell().textContent = agent.name;
+    row.insertCell().textContent = scope;
+    row.insertCell().textContent = status;
+    row.insertCell().textContent = agent.id;
+  }
+}
+async function load() {
+  if (pending || !key) return;
+  pending = el("refresh").disabled = true;
+  try {
+    const url = new URL(await endpoint);
+    url.searchParams.set("offset", offset);
+    const response = await fetch(url, {headers: {Authorization: "Bearer " + key}, redirect: "error", cache: "no-store"});
+    if ([401,403].includes(response.status)) {
+      key = "";
+      el("view").hidden = el("lock").hidden = true;
+      el("login").hidden = false;
+      text("note","Use a valid proxy admin key with access to agents.");
+      return;
+    }
+    if (response.status === 404) throw Error("Configure the discovery service and source on the proxy.");
+    if (response.status === 502) throw Error("Configure a valid discovery source and viewer token on the proxy.");
+    if (!response.ok) throw Error();
+    const snapshot = await response.json();
+    if (offset && (snapshot.inventory.total <= offset || lastScan !== snapshot.inventory.active_scan)) {
+      offset = 0;
+      setTimeout(load,0);
+      return;
+    }
+    lastScan = snapshot.inventory.active_scan;
+    render(snapshot);
+    el("login").hidden = el("issue").hidden = true;
+    el("data").hidden = el("view").hidden = el("lock").hidden = false;
+  } catch (error) {
+    const msg = error.message.startsWith("Configure ") ? error.message : "Inventory unavailable. Check the worker connection and retry.";
+    el("data").hidden = true;
+    text("note", msg);
+    text("issue", msg);
+    el("issue").hidden = false;
+  } finally {
+    pending = el("refresh").disabled = false;
+  }
+}
+el("login").onsubmit = event => {
+  event.preventDefault();
+  if (pending || el("open").disabled) return;
+  key = el("key").value.trim();
+  el("key").value = "";
+  load();
+};
+el("lock").onclick = () => location.reload();
+el("prev").onclick = () => { if (!pending) { offset -= 25; load(); }};
+el("next").onclick = () => { if (!pending) { offset += 25; load(); }};
+el("refresh").onclick = load;
+setInterval(() => { if (!document.hidden && el("login").hidden) load(); }, 10000);
+</script>
+</body>
+</html>
