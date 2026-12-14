@@ -52,7 +52,10 @@ async def compare(api, proxy, pairs):
     for pair in range(pairs):
         obs = {}
         for active in (False, True) if pair % 2 == 0 else (True, False):
-            response = await api.put(SOURCE, json={**DEFINITION, "enabled": active})
+            current = (await api.get(SOURCE)).raise_for_status().json()
+            response = await api.put(
+                SOURCE, params={"expected_revision": current["revision"]}, json={**DEFINITION, "enabled": active}
+            )
             before = response.raise_for_status().json()["active_scan"]
             if active and response.json()["published_at"] is not None:
                 sync = await api.post(SOURCE + "/sync")
