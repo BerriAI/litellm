@@ -114,6 +114,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
 from litellm.proxy.litellm_pre_call_utils import reject_url_valued_destination
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.parked_stream_dispatch import IN_FLIGHT_ROUND
+from litellm.responses.streaming_iterator import OutlivesItsConsumer
 from litellm.router import Router
 from litellm.router_config import build_router_config
 from litellm.router_python_host import python_host
@@ -8543,6 +8544,8 @@ class TestCancelOnDisconnect:
         request: Request,
         *,
         process_in_python: bool = False,
+        route_type: str = "acompletion",
+        stream: bool = False,
     ) -> object:
         from litellm.proxy._types import UserAPIKeyAuth
 
@@ -8553,7 +8556,9 @@ class TestCancelOnDisconnect:
         logging_obj.cost_breakdown = None
         logging_obj.finalized_cost = None
 
-        processor = ProxyBaseLLMRequestProcessing(data={"model": "fake-model", "litellm_logging_obj": logging_obj})
+        processor = ProxyBaseLLMRequestProcessing(
+            data={"model": "fake-model", "litellm_logging_obj": logging_obj, "stream": stream}
+        )
 
         proxy_logging_obj = MagicMock(spec=ProxyLogging)
         proxy_logging_obj.during_call_hook = AsyncMock(return_value=None)
@@ -8577,7 +8582,7 @@ class TestCancelOnDisconnect:
             request=request,
             fastapi_response=Response(),
             user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
-            route_type="acompletion",
+            route_type=route_type,
             proxy_logging_obj=proxy_logging_obj,
             general_settings=general_settings,
             proxy_config=MagicMock(spec=ProxyConfig),
@@ -8598,13 +8603,79 @@ class TestCancelOnDisconnect:
 
         result = await self._drive_base_process_llm_request(
             monkeypatch,
-            general_settings={},
+            general_settings={"cancel_on_disconnect": False},
             llm_call=llm_call,
             request=self._request([{"type": "http.disconnect"}]),
         )
 
         assert result is model_response
         assert not upstream_cancelled.is_set()
+
+    async def test_disconnect_cancels_upstream_by_default(self, monkeypatch):
+        upstream_cancelled = asyncio.Event()
+
+        async def llm_call():
+            try:
+                await asyncio.sleep(5)
+                return litellm.ModelResponse()
+            except asyncio.CancelledError:
+                upstream_cancelled.set()
+                raise
+
+        with pytest.raises(HTTPException) as exc_info:
+            await self._drive_base_process_llm_request(
+                monkeypatch,
+                general_settings={},
+                llm_call=llm_call,
+                request=self._request([{"type": "http.disconnect"}]),
+            )
+
+        assert exc_info.value.status_code == 499
+        assert upstream_cancelled.is_set()
+
+    @pytest.mark.parametrize(
+        ("general_settings", "drains"),
+        (({}, True), ({"cancel_on_disconnect": False}, True), ({"cancel_on_disconnect": True}, False)),
+    )
+    async def test_responses_stream_is_kept_open_for_disconnect_drain_unless_cancel_is_set_to_true(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: dict[str, object], drains: bool
+    ) -> None:
+        stream: Final = MagicMock(spec=OutlivesItsConsumer)
+
+        async def llm_call() -> object:
+            return stream
+
+        await self._drive_base_process_llm_request(
+            monkeypatch,
+            general_settings=general_settings,
+            llm_call=llm_call,
+            request=self._request([]),
+            process_in_python=True,
+            route_type="aresponses",
+        )
+
+        assert stream.outlive_consumer_until_settled.called is drains
+
+    async def test_default_does_not_cancel_a_responses_stream_before_it_is_returned(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stream: Final = MagicMock(spec=OutlivesItsConsumer)
+
+        async def llm_call() -> object:
+            await asyncio.sleep(0.05)
+            return stream
+
+        await self._drive_base_process_llm_request(
+            monkeypatch,
+            general_settings={},
+            llm_call=llm_call,
+            request=self._request([{"type": "http.disconnect"}]),
+            process_in_python=True,
+            route_type="aresponses",
+            stream=True,
+        )
+
+        stream.outlive_consumer_until_settled.assert_called_once_with()
 
     async def test_disconnect_cancels_upstream_when_flag_enabled(self, monkeypatch):
         upstream_cancelled = asyncio.Event()
