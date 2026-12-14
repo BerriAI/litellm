@@ -23,6 +23,7 @@ from litellm.images.streaming import (
     image_stream_requested,
     is_completed_image_event,
 )
+from litellm.litellm_core_utils.core_helpers import http_error_status
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_str_from_messages,
 )
@@ -350,12 +351,12 @@ async def image_generation(
             request_data=data,
             dispatched_call_type=CallTypes.aimage_generation.value,
         )
+        log_llm_api_exception(e, litellm_call_id)
         failure: Final = replacement if replacement is not None else e
-        log_llm_api_exception(failure, litellm_call_id)
         failure_headers: Final = failed_call_headers(
             litellm_call_id, failure_row_response_cost(_REQUEST_FIELDS.validate_python(data))
         )
-        if isinstance(failure, ProxyException):
+        if isinstance(failure, ProxyException) and http_error_status(failure.code) is not None:
             failure.headers = under_caller_headers(relayable_headers(failure.headers or {}), failure_headers)
             raise failure
         if isinstance(failure, HTTPException):

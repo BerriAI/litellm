@@ -1370,7 +1370,10 @@ class _FailureHookReplacement(CustomLogger):
     (pytest.param(_send_generation, id="generations"), pytest.param(_send_edit, id="edits")),
 )
 def test_image_request_honours_post_call_failure_hook_http_exception(
-    monkeypatch: pytest.MonkeyPatch, send: Callable[[TestClient], httpx.Response]
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    propagating_proxy_logger: None,
+    send: Callable[[TestClient], httpx.Response],
 ) -> None:
     replacement: Final = HTTPException(
         status_code=418,
@@ -1380,7 +1383,7 @@ def test_image_request_honours_post_call_failure_hook_http_exception(
     monkeypatch.setattr(litellm, "callbacks", [_FailureHookReplacement(replacement)])
     client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
     try:
-        with client:
+        with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"), client:
             response: Final = send(client)
     finally:
         ProxyLogging._callback_capabilities_cache.clear()
@@ -1389,6 +1392,9 @@ def test_image_request_honours_post_call_failure_hook_http_exception(
     assert response.headers.get("x-hook-rewritten") == "1"
     assert "x-litellm-call-id" in response.headers
     assert "rewritten by failure hook" in response.text
+    logged: Final = next(r.getMessage() for r in caplog.records if "Exception occured" in r.getMessage())
+    assert "primary failed" in logged
+    assert "rewritten by failure hook" not in logged
 
 
 class _PreCallProxyException(CustomLogger):
@@ -1433,6 +1439,24 @@ def test_image_generation_preserves_raised_proxy_exception_fields(monkeypatch: p
     error: Final = response.json()["error"]
     assert error["message"] == "proxy rewritten"
     assert error["provider_specific_fields"] == {"moderation_stage": "input"}
+
+
+def test_image_generation_answers_a_raised_proxy_exception_without_a_status_as_openai_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raised_error: Final = ProxyException(message="hook failed", type="internal_error", param=None)
+    monkeypatch.setattr(litellm, "callbacks", [_PreCallProxyException(raised_error)])
+    client, _ = _image_generation_client(monkeypatch, UserAPIKeyAuth(api_key="test-key"))
+    try:
+        with client:
+            response: Final = _send_generation(client)
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == 500, response.text
+    error: Final = response.json()["error"]
+    assert (error["message"], error["code"]) == ("hook failed", "500")
+    assert "x-litellm-call-id" in response.headers
 
 
 @pytest.mark.parametrize(
