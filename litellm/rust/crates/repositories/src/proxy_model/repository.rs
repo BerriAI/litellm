@@ -4,6 +4,7 @@ use litellm_db::Call;
 
 use super::queries::{self, ProxyModel};
 use crate::Database;
+use crate::database::DefaultSchema;
 
 const FIND_PROXY_MODELS: Call = Call {
     call_type: "find_many",
@@ -28,7 +29,11 @@ impl ProxyModelRepository {
         self.database
             .run(FIND_PROXY_MODELS, || async {
                 let mut session = self.database.writer_preferred_session().await?;
-                queries::find_proxy_models(session.executor()).await
+                session
+                    .query(DefaultSchema::Public, async |db| {
+                        queries::find_proxy_models(db).await
+                    })
+                    .await
             })
             .await
     }

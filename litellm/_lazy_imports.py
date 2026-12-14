@@ -49,6 +49,12 @@ def get_messages_reach_token_count() -> "Callable[..., bool]":
 _get_messages_reach_token_count = get_messages_reach_token_count
 
 
+def get_message_has_media() -> "Callable[[object], bool]":
+    from litellm.litellm_core_utils.token_counter import message_has_media
+
+    return message_has_media
+
+
 _NOT_LOADED: Final = object()
 _LAZY_ATTRIBUTE: Final = TypeAdapter(object)
 
