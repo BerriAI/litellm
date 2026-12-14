@@ -194,7 +194,7 @@ async def test_a_transcription_intent_gets_an_invalid_request_error_and_close_10
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["whisper", "zoom-scribe-en"])
+@pytest.mark.parametrize("model", ["whisper", "zoom-scribe-en", "Voice-Agent-BYOL", "zoom_ai/voice-agent-byol"])
 async def test_a_zoom_model_other_than_voice_agent_gets_an_invalid_request_error_before_a_zoom_session_opens(
     model: str,
 ) -> None:
@@ -233,7 +233,7 @@ async def test_a_zoom_model_other_than_voice_agent_gets_an_invalid_request_error
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["whisper", "voice-agent-v2"])
+@pytest.mark.parametrize("model", ["whisper", "voice-agent-v2", "Voice-Agent", "zoom_ai/voice-agent"])
 async def test_the_health_check_refuses_a_zoom_model_other_than_voice_agent_without_opening_zoom(model: str) -> None:
     voice_agent: Final = _FakeVoiceAgent()
 
