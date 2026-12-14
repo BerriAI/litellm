@@ -130,12 +130,15 @@ from litellm.proxy.auth.auth_utils import (
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import (
+    OPENAI_LATE_SSE_FRAMING,
+    LateSseFraming,
     ProxyBaseLLMRequestProcessing,
     log_llm_api_exception,
     open_sse_before_first_byte,
     refuse_s3_media_the_key_may_not_read,
     resolve_litellm_call_id,
 )
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.customer_usage import (
     CUSTOMER_USAGE_METADATA_KEY,
@@ -2703,6 +2706,7 @@ def _apply_key_team_project_controls(
 
 
 _METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
+_OBJECT_LIST: Final = TypeAdapter(list[object])
 
 
 def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> dict[str, object]:
@@ -2730,7 +2734,25 @@ def _update_metadata_with_tags_in_header(request: Request, metadata: dict) -> di
             tags_to_add=tags_to_add,
         )
 
-    restored_metadata: Final = _METADATA_ADAPTER.validate_python(metadata)
+    ai_tool_tags: Final[object] = getattr(getattr(request, "state", None), "litellm_ai_tool_budget_tags", ())
+    merged_metadata: Final = _METADATA_ADAPTER.validate_python(metadata)
+    merged_tags: Final = merged_metadata.get("tags")
+    verified_tags: Final = _OBJECT_LIST.validate_python(ai_tool_tags if isinstance(ai_tool_tags, tuple) else [])
+    restored_metadata: Final[dict[str, object]] = (  # mutable-ok: legacy enrichment writes this dict
+        {
+            **merged_metadata,
+            "tags": [
+                *(
+                    tag
+                    for tag in _OBJECT_LIST.validate_python(merged_tags if isinstance(merged_tags, list) else [])
+                    if not is_system_tag(tag)
+                ),
+                *verified_tags,
+            ],
+        }
+        if isinstance(merged_tags, list) or verified_tags
+        else merged_metadata
+    )
     request_data: Final[dict[str, object]] = {  # mutable-ok: legacy enrichment writes this wrapper
         "metadata": restored_metadata
     }
@@ -2827,6 +2849,7 @@ def create_pass_through_route(
     upstream_request_filter: UpstreamRequestFilter = _unfiltered_request,
     operation: GenAIOperation | None = None,
     keep_target_query: bool = False,
+    late_sse_framing: LateSseFraming = OPENAI_LATE_SSE_FRAMING,
 ):
     # check if target is an adapter.py or a url
     from litellm._uuid import uuid
@@ -2992,6 +3015,7 @@ def create_pass_through_route(
             return await open_sse_before_first_byte(
                 _relay(),
                 ping_interval_seconds=(litellm.sse_keepalive_ping_interval_seconds if is_stream else None),
+                late_framing=late_sse_framing,
             )
 
     setattr(endpoint_func, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)

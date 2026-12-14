@@ -2075,7 +2075,7 @@ async def _preflight_failure_request_data(
     from litellm.proxy.litellm_pre_call_utils import (
         _drop_client_session_metadata,  # pyright: ignore[reportPrivateUsage]  # share the post-body rule for proxy-set session keys
         get_chain_id_from_headers,
-        key_and_team_logging_fields,
+        refused_request_logging_fields,
     )
     from litellm.proxy.proxy_server import proxy_config
     from litellm.proxy.utils import (
@@ -2095,7 +2095,7 @@ async def _preflight_failure_request_data(
         **({"metadata": _preflight_failure_trace_metadata(request, body, chain_id)} if chain_id else {}),
         "litellm_call_id": resolve_litellm_call_id(request.headers.get("x-litellm-call-id")),
         "call_type": call_type,
-        **key_and_team_logging_fields(user_api_key_dict=cached_key, proxy_config=proxy_config),
+        **refused_request_logging_fields(user_api_key_dict=cached_key, proxy_config=proxy_config),
     }
 
 
@@ -3351,6 +3351,13 @@ async def run_centralized_common_checks(
             request_data=tag_target,
             user_api_key_dict=user_api_key_auth_obj,
         )
+    await LiteLLMProxyRequestSetup.apply_ai_tool_budget_tags_pre_auth(
+        request=request,
+        request_data=request_data,
+        user_api_key_dict=user_api_key_auth_obj,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+    )
 
     bind_admission_counter_keys(user_api_key_auth_obj, end_user_id=end_user_id)
     bind_committed_admission_counters(user_api_key_auth_obj, end_user_id=end_user_id)
