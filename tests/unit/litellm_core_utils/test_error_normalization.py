@@ -325,8 +325,17 @@ def test_exceeded_without_a_following_budget_on_the_same_line_is_not_budget(mess
             ),
             "400_INVALID_REQUEST",
         ),
+        (
+            litellm.BadRequestError(
+                "AnthropicException - model: claude-Overloaded",
+                llm_provider="anthropic",
+                model="c",
+                response=httpx.Response(status_code=499, request=httpx.Request("POST", "https://example.invalid")),
+            ),
+            "400_INVALID_REQUEST",
+        ),
     ],
-    ids=["400-overloaded", "404-overloaded", "400-connection-reset", "400-timed-out"],
+    ids=["400-overloaded", "404-overloaded", "400-connection-reset", "400-timed-out", "499-overloaded"],
 )
 def test_a_4xx_whose_text_names_a_provider_failure_keeps_the_code_of_its_class(exc: Exception, expected: str) -> None:
     assert StandardLoggingPayloadSetup.get_error_information(exc)["normalized_error"] == expected

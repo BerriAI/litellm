@@ -768,11 +768,32 @@ mod tests {
         ),
         NormalizedError::InvalidRequest
     )]
+    #[case::client_closed_naming_overloaded(
+        provider(
+            ExceptionClass::BadRequest,
+            "499",
+            "litellm.BadRequestError: AnthropicException - model: claude-Overloaded"
+        ),
+        NormalizedError::InvalidRequest
+    )]
     fn a_4xx_whose_text_names_a_provider_failure_keeps_the_code_of_its_class(
         #[case] exception: LoggedException,
         #[case] expected: NormalizedError,
     ) {
         assert_eq!(exception.normalized_error(), expected);
+    }
+
+    #[rstest]
+    fn a_4xx_whose_text_names_a_request_bucket_keeps_that_bucket() {
+        let exception = provider(
+            ExceptionClass::BadRequest,
+            "400",
+            "litellm.BadRequestError: missing required parameter: messages",
+        );
+        assert_eq!(
+            exception.normalized_error(),
+            NormalizedError::MissingRequiredParameter
+        );
     }
 
     #[rstest]
