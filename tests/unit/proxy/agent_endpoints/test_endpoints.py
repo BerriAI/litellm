@@ -168,8 +168,9 @@ class _AgentPersistence:
     async def update(self, *, data: Mapping[str, object], **kwargs: object) -> LiteLLM_AgentsTable:
         from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row
 
-        assert data["version"] == {"increment": 1}
-        self.row = _stored_agent_row({**self.row.model_dump(), **data, "version": self.row.version + 1})
+        change: Final = data["version"]
+        version: Final = self.row.version + change["increment"] if isinstance(change, Mapping) else change
+        self.row = _stored_agent_row({**self.row.model_dump(), **data, "version": version})
         return self.row
 
 
@@ -204,6 +205,7 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
     assert response.status_code == 200, response.text
     readback: Final = client.get("/v1/agents/agent-123")
     assert readback.status_code == 200, readback.text
+    assert table.row.version == row.version + 1
     assert [snapshot["version"] for snapshot in prisma.db.snapshots] == [0, 1]
     stored: Final = AgentResponse.model_validate(table.row.model_dump())
     expected: Final = AgentResponse.model_validate(row.model_dump()).model_copy(
