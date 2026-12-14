@@ -723,17 +723,29 @@ def _verbatim_changes(sent_texts: tuple[str, ...], window: tuple[str, ...]) -> i
     return sum((Counter(_tokens(text)) - Counter(_tokens(copy))).total() for text, copy in zip(sent_texts, window))
 
 
+def _masks(window: tuple[Mapping[str, int], ...]) -> int:
+    return sum(copy.get(_MASK_TOKEN, 0) for copy in window)
+
+
 def _windowed_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...] | None:
     sent: Final = tuple(map(_masked_counts, sent_texts))
     returned: Final = tuple(map(_masked_counts, returned_texts))
     size: Final = len(sent_texts)
     starts: Final = (0, len(returned_texts) - size)
     fitting: Final = tuple(
-        returned_texts[start : start + size]
+        start
         for start in starts
         if _fits(sent, returned[start : start + size], returned[:start] + returned[start + size :])
     )
-    return min(fitting, key=lambda window: _verbatim_changes(sent_texts, window), default=None)
+    best: Final = min(
+        fitting,
+        key=lambda start: (
+            -_masks(returned[start : start + size]),
+            _verbatim_changes(sent_texts, returned_texts[start : start + size]),
+        ),
+        default=None,
+    )
+    return None if best is None else returned_texts[best : best + size]
 
 
 def _written_indexes(returned_texts: tuple[str, ...], source: int) -> range:

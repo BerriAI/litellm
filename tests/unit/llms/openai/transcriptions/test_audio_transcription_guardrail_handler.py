@@ -803,6 +803,36 @@ class TestPIIMaskingScenario:
         assert [word["word"] for word in result.words] == [word.replace("Dana", "[PERSON]") for word in spoken]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("masked_first", [True, False])
+    async def test_masked_copies_win_over_the_originals_the_guardrail_also_returns(self, masked_first: bool):
+        class NameMaskReturningOriginals(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                masked = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
+                return {"texts": [*masked, *inputs["texts"]] if masked_first else [*inputs["texts"], *masked]}
+
+        first = " Hi team, this is Dana with the budget."
+        second = " Any questions? Thanks."
+        spoken = [word.strip(",.?") for word in f"{first}{second}".split()]
+        response = TranscriptionResponse(
+            text=f"{first}{second}".strip(),
+            segments=[
+                {"id": 0, "start": 0.0, "end": 3.0, "text": first},
+                {"id": 1, "start": 3.0, "end": 5.0, "text": second},
+            ],
+            words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, NameMaskReturningOriginals(guardrail_name="name_mask_returning_originals")
+        )
+
+        assert result.text == f"{first}{second}".strip().replace("Dana", "[PERSON]")
+        assert [segment["text"] for segment in result.segments] == [first.replace("Dana", "[PERSON]"), second]
+        assert [word["word"] for word in result.words] == [word.replace("Dana", "[PERSON]") for word in spoken]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("note_first", [False, True])
     async def test_a_bracketed_note_beside_every_masked_copy_lands_in_no_field(self, note_first: bool):
         note = "[Reviewed by policy]"
