@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 import shutil
 import subprocess
@@ -145,6 +146,32 @@ def test_password_refresh_keeps_a_cluster_rediss_url_password_off_the_plaintext_
 
     assert "Authentication required" in answer, (
         "a node that speaks no TLS accepted the async cluster client, so the rediss:// url's password crossed a "
+        f"connection without TLS; the node answered {answer!r}"
+    )
+    assert _auth_commands_received(node) == auth_commands_before, (
+        "the node received an AUTH command over a connection without TLS"
+    )
+
+
+def test_password_refresh_keeps_an_environment_only_cluster_rediss_url_password_off_the_plaintext_async_client(
+    plaintext_cluster_node: PlaintextClusterNode, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node: Final = plaintext_cluster_node
+    monkeypatch.setenv("REDIS_URL", f"rediss://:{node.password}@{HOST}:{node.port}")
+    monkeypatch.setenv("REDIS_CLUSTER_NODES", json.dumps([{"host": HOST, "port": node.port}]))
+    monkeypatch.setenv("REDIS_PASSWORD_REFRESH", "true")
+    assert _requires_its_password(node), "the node must refuse commands until it is given this test's password"
+    auth_commands_before: Final = _auth_commands_received(node)
+
+    with asyncio.Runner() as loop:
+        client: Final = get_redis_async_client(health_check_interval=0, socket_timeout=5, socket_connect_timeout=5)
+        try:
+            answer: Final = loop.run(_ping_answer(client))
+        finally:
+            loop.run(client.aclose())
+
+    assert "Authentication required" in answer, (
+        "a node that speaks no TLS accepted the async cluster client, so the REDIS_URL password crossed a "
         f"connection without TLS; the node answered {answer!r}"
     )
     assert _auth_commands_received(node) == auth_commands_before, (
