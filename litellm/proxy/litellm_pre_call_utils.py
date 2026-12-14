@@ -1867,6 +1867,14 @@ def _key_disabled_callbacks_fields(user_api_key_dict: UserAPIKeyAuth) -> Mapping
     return MappingProxyType({})
 
 
+def _redacts_no_log_request(request: object) -> bool:
+    return (
+        litellm.no_log_mode == "redact"
+        and not litellm.global_disable_no_log_param
+        and (as_str_mapping(request) or {}).get("no-log") is True
+    )
+
+
 _get_dynamic_logging_metadata: Final = get_dynamic_logging_metadata
 
 
@@ -3640,7 +3648,10 @@ async def add_litellm_data_to_request(
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
-    _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    _redacts_no_log: Final = _redacts_no_log_request(_DECODED_JSON.validate_python(data))
+    _allow_client_message_redaction_opt_out = (
+        not _redacts_no_log and _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    )
     for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
             continue
@@ -4130,6 +4141,7 @@ async def add_litellm_data_to_request(
         {
             **key_and_team_logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=proxy_config),
             **_response_cache_fields(_DECODED_JSON.validate_python(data), user_api_key_dict),
+            **({"no-log": False, "turn_off_message_logging": True} if _redacts_no_log else {}),
         }
     )
 

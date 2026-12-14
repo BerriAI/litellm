@@ -2374,6 +2374,58 @@ async def test_async_post_call_failure_hook_propagates_trace_id_from_logging_obj
         assert call_kwargs.get("litellm_trace_id") == "trace-id-from-logging-obj"
 
 
+@pytest.mark.parametrize(
+    ("request_fields", "code_word_is_stored"),
+    [
+        pytest.param({"turn_off_message_logging": True}, False, id="request-redacts"),
+        pytest.param({"turn_off_message_logging": "true"}, False, id="request-redacts-as-text"),
+        pytest.param(
+            {
+                "turn_off_message_logging": True,
+                "standard_callback_dynamic_params": {"turn_off_message_logging": False},
+            },
+            False,
+            id="request-redacts-over-a-caller-sent-choice",
+        ),
+        pytest.param({"turn_off_message_logging": False}, True, id="request-keeps-messages"),
+        pytest.param({"turn_off_message_logging": "False"}, True, id="request-keeps-messages-as-text"),
+        pytest.param({}, True, id="request-says-nothing"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_failure_spend_row_drops_the_prompt_when_the_request_turned_redaction_on(
+    monkeypatch: pytest.MonkeyPatch, request_fields: dict[str, object], code_word_is_stored: bool
+):
+    monkeypatch.setenv("STORE_PROMPTS_IN_SPEND_LOGS", "true")
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter)
+    writer.update_database = AsyncMock()
+    prompt: Final = "The code word is VERMILION-42. Reply OK."
+    messages: Final = [{"role": "user", "content": prompt}]
+
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data={
+            "model": "gpt-5.6",
+            "messages": messages,
+            "metadata": {},
+            "proxy_server_request": {
+                "url": "http://localhost/v1/chat/completions",
+                "body": {"model": "gpt-5.6", "messages": messages, "temperature": 7},
+            },
+            **request_fields,
+        },
+        original_exception=Exception("temperature must be at most 2"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+
+    row: Final = get_logging_payload(
+        kwargs=writer.update_database.call_args.kwargs["kwargs"],
+        response_obj={},
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+    assert ("VERMILION-42" in json.dumps(row, default=str)) is code_word_is_stored
+
+
 @pytest.mark.asyncio
 async def test_enrich_failure_metadata_with_team_alias():
     """

@@ -100,6 +100,7 @@ from litellm.proxy.utils import (
     BilledFailedAttempt,
     ProxyUpdateSpend,
 )
+from litellm.secret_managers.main import str_to_bool
 from litellm.types.proxy.auth.customer_hierarchy import (
     customer_budget_scopes_from_request,
     customer_hierarchy_ids_from_request,
@@ -344,6 +345,13 @@ def _redaction_opt_in_lifted_from_litellm_metadata(
     return {"headers": opt_in_headers} if opt_in_headers else {}
 
 
+def _redaction_the_request_turned_on(request_fields: ObjectMapping) -> ObjectMapping:
+    flag: Final = request_fields.get("turn_off_message_logging")
+    if flag is True or (isinstance(flag, str) and str_to_bool(flag) is True):
+        return {"standard_callback_dynamic_params": {"turn_off_message_logging": True}}
+    return {}
+
+
 def _proxy_spend_writer() -> DBSpendUpdateWriter:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
@@ -406,21 +414,20 @@ def _failure_spend_rows(
     """One ``(response_cost, kwargs)`` per spend row a failure writes: the final attempt under the
     request id, then every earlier attempt the provider also billed under its own row.
     """
+    request: Final[Mapping[str, object]] = {**request_data, **_redaction_the_request_turned_on(request_data)}
     final_row: Final[Mapping[str, object]] = (
-        request_data
+        request
         if late_guardrails_snapshot is None
-        else {**request_data, "standard_logging_object": late_guardrails_snapshot}
+        else {**request, "standard_logging_object": late_guardrails_snapshot}
     )
     return (
         (final_cost, final_row),
         *(
             (
                 attempt.response_cost,
-                _attempt_spend_row_kwargs(
-                    request_data, attempt, position, _attempt_deployment(attempt, deployment_lookup)
-                ),
+                _attempt_spend_row_kwargs(request, attempt, position, _attempt_deployment(attempt, deployment_lookup)),
             )
-            for position, attempt in enumerate(_billed_failed_attempts(request_data))
+            for position, attempt in enumerate(_billed_failed_attempts(request))
         ),
     )
 
