@@ -38,7 +38,12 @@ class _Database:
         self.litellm_retiredagentidentity = MagicMock()
         self.litellm_objectpermissiontable = MagicMock()
         self.query_raw = AsyncMock(return_value=[{"token": token} for token in tokens])
-        self.execute_raw = AsyncMock(return_value=1)
+        self.execute_raw = AsyncMock(side_effect=self._execute)
+
+    async def _execute(self, query: str, *args: object) -> int:
+        if query.startswith('DELETE FROM "LiteLLM_VerificationToken"'):
+            self.query_raw.return_value = []
+        return 1
 
     @property
     def snapshots(self) -> tuple[Mapping[str, object], ...]:

@@ -128,7 +128,7 @@ def test_update_agent_success(mock_prisma_client, mock_user_api_key_auth, monkey
 
     mock_registry = MagicMock()
     mock_registry.update_agent_in_db = AsyncMock(return_value=_sample_agent_response(agent_id="agent-123"))
-    mock_registry.publish_write = AsyncMock()
+    mock_registry.apply_deploy = AsyncMock()
     monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", mock_registry)
 
     response = client.put(
@@ -612,7 +612,7 @@ class TestAgentRBACProxyAdmin:
         self.admin_client = _make_app_with_role(LitellmUserRoles.PROXY_ADMIN)
         self.mock_registry = MagicMock()
         self.mock_registry.has_config_agent_name.return_value = False
-        self.mock_registry.publish_write = AsyncMock()
+        self.mock_registry.apply_deploy = AsyncMock()
         monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", self.mock_registry)
 
     def test_should_allow_admin_to_create_agent(self, monkeypatch):
@@ -794,7 +794,7 @@ class TestAgentProtocolVersionValidation:
         self.admin_client = _make_app_with_role(LitellmUserRoles.PROXY_ADMIN)
         self.mock_registry = MagicMock()
         self.mock_registry.has_config_agent_name.return_value = False
-        self.mock_registry.publish_write = AsyncMock()
+        self.mock_registry.apply_deploy = AsyncMock()
         monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", self.mock_registry)
 
     def _create_agent_with_protocol_version(self, protocol_version: str):

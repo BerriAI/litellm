@@ -933,22 +933,6 @@ class AgentRegistry:
         self.agent_list = [agent for agent in self.agent_list if agent.agent_name != agent_name]
         self.db_agent_names = self.db_agent_names.difference((agent_name,))
 
-    async def publish_write(
-        self, before: AgentResponse | None, written: AgentResponse, prisma_client: PrismaClient
-    ) -> None:
-        """An empty cache cannot distinguish a cold write from a subsequent deletion."""
-        async with AGENT_RECONCILE_LOCK:
-            if (
-                before is not None
-                and self.get_agent_by_id(written.agent_id) is before
-                and self.get_agent_by_name(written.agent_name) is before
-            ):
-                self.deregister_agent(written.agent_name)
-                self.db_agent_names = self.db_agent_names.union((written.agent_name,))
-                self.register_agent(written)
-                return
-        await self.apply_deploy(written.agent_id, prisma_client)
-
     def _evict_by_id(self, agent_id: str) -> None:
         # A peer may have renamed the agent and its old name may now belong to someone else.
         removed: Final = {agent.agent_name for agent in self.agent_list if agent.agent_id == agent_id}
@@ -1273,6 +1257,9 @@ class AgentRegistry:
                     agent_id,
                     list(locked_tokens),
                 )
+                # Never take new key locks after the agent lock. Roll back and retry in key order.
+                if await tx.query_raw(_MANAGED_AGENT_KEYS + " LIMIT 1", agent_id):
+                    raise HTTPException(status_code=409, detail="Agent keys changed concurrently. Retry the request.")
             await record_agent_version(version_transaction(tx), existing, None, deleted_by, deploy)
             deleted_agent: Final = await tx.litellm_agentstable.delete(where=where)
             if deleted_agent is None:

@@ -706,7 +706,7 @@ async def create_agent(
         reject_legacy_identity(request.get("litellm_params"))
 
         agent_name: Final = request["agent_name"]
-        existing_agent: Final = await check_create_name(AGENT_REGISTRY, prisma_client, agent_name)
+        _ = await check_create_name(AGENT_REGISTRY, prisma_client, agent_name)
 
         # Apply the LiteLLM-fronting merge only when the admin actually
         # provided an agent card. Plain chat/LLM agents register without
@@ -739,7 +739,7 @@ async def create_agent(
 
         # Also register in memory
         try:
-            await AGENT_REGISTRY.publish_write(existing_agent, result, prisma_client)
+            await AGENT_REGISTRY.apply_deploy(agent_id, prisma_client)
             verbose_proxy_logger.info("Successfully registered agent '%s' (ID: %s) in memory", agent_name, agent_id)
         except Exception as reg_error:
             verbose_proxy_logger.warning(
@@ -927,7 +927,6 @@ async def update_agent(
             )
             agent_to_update = {**request, "agent_card_params": merged_card}
 
-        cached: Final = AGENT_REGISTRY.get_agent_by_id(agent_id)
         result: Final = await AGENT_REGISTRY.update_agent_in_db(
             agent_id=agent_id,
             agent=agent_to_update,
@@ -935,7 +934,7 @@ async def update_agent(
             updated_by=updated_by,
         )
 
-        await AGENT_REGISTRY.publish_write(cached, result, prisma_client)
+        await AGENT_REGISTRY.apply_deploy(agent_id, prisma_client)
 
         verbose_proxy_logger.info(
             "Successfully updated agent '%s' (ID: %s) in memory", existing_agent.get("agent_name"), agent_id
@@ -1037,7 +1036,6 @@ async def patch_agent(
             )
             patch_payload = {**request, "agent_card_params": merged_card}
 
-        cached: Final = AGENT_REGISTRY.get_agent_by_id(agent_id)
         result: Final = await AGENT_REGISTRY.patch_agent_in_db(
             agent_id=agent_id,
             agent=patch_payload,
@@ -1045,7 +1043,7 @@ async def patch_agent(
             updated_by=updated_by,
         )
 
-        await AGENT_REGISTRY.publish_write(cached, result, prisma_client)
+        await AGENT_REGISTRY.apply_deploy(agent_id, prisma_client)
 
         verbose_proxy_logger.info(
             "Successfully updated agent '%s' (ID: %s) in memory", existing_agent.get("agent_name"), agent_id

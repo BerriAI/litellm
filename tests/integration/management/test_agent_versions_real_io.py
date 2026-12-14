@@ -875,3 +875,76 @@ async def test_group_removal_and_delete_record_agents_from_a_newer_release(
     if legacy:
         assert original == {**detached, "access_group_ids": [group.access_group_id]}
     assert rows[2]["config"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_key_added_during_retirement_leaves_the_managed_agent_intact_for_retry() -> None:
+    name: Final = f"agent-retiring-{uuid.uuid4().hex}"
+    registry: Final = AgentRegistry()
+    async with connected_proxy_prisma(os.environ["DATABASE_URL"]) as client:
+        created: Final = await registry.add_agent_to_db(_agent(name), client, created_by="ana")
+        write_rows('UPDATE "LiteLLM_AgentsTable" SET identity_managed = true WHERE agent_id = %s', (created.agent_id,))
+        with psycopg.connect(os.environ["DATABASE_URL"]) as writer:
+            _ = writer.execute('LOCK TABLE "LiteLLM_RetiredAgent" IN ACCESS EXCLUSIVE MODE')
+            delete: Final = asyncio.create_task(
+                registry.delete_agent_from_db(created.agent_id, client, deleted_by="dee")
+            )
+            await _until_a_query_waits_on(writer.info.backend_pid)
+            _ = writer.execute(
+                'INSERT INTO "LiteLLM_VerificationToken" (token, agent_id, updated_at) VALUES (%s, %s, now())',
+                (name, created.agent_id),
+            )
+        with pytest.raises(HTTPException) as conflict:
+            await delete
+        assert conflict.value.status_code == 409
+        assert _versions(created.agent_id) == [(1, None, "deployed", "ana", "ana", (name, None))]
+        assert (
+            read_rows(
+                'SELECT original_agent_id FROM "LiteLLM_RetiredAgent" WHERE original_agent_id = %s', (created.agent_id,)
+            )
+            == []
+        )
+        await registry.delete_agent_from_db(created.agent_id, client, deleted_by="dee")
+        assert read_rows('SELECT token FROM "LiteLLM_VerificationToken" WHERE agent_id = %s', (created.agent_id,)) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [False, True])
+async def test_late_admin_response_cannot_publish_over_a_newer_worker_commit(
+    monkeypatch: pytest.MonkeyPatch, delete: bool
+) -> None:
+    from fastapi import Request
+
+    from litellm.proxy.agent_endpoints import endpoints
+    from litellm.proxy.utils import PrismaClient
+    from litellm.types.agents import AgentResponse, PatchAgentRequest
+
+    registry: Final = AgentRegistry()
+    other: Final = AgentRegistry()
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="ana")
+    request: Final = Request({"type": "http", "method": "PATCH", "path": "/v1/agents", "headers": []})
+    async with connected_proxy_prisma(os.environ["DATABASE_URL"]) as client:
+        monkeypatch.setattr(proxy_server, "prisma_client", client)
+        monkeypatch.setattr(endpoints, "AGENT_REGISTRY", registry)
+        created: Final = await registry.add_agent_to_db(_agent(str(uuid.uuid4())), client, created_by="ana")
+        await registry.apply_deploy(created.agent_id, client)
+        original: Final = registry.patch_agent_in_db
+
+        async def commit_both(
+            agent_id: str, agent: PatchAgentRequest, prisma_client: PrismaClient, updated_by: str
+        ) -> AgentResponse:
+            first: Final = await original(agent_id, agent, prisma_client, updated_by)
+            if delete:
+                await other.delete_agent_from_db(agent_id, prisma_client, deleted_by="ben")
+            else:
+                await other.patch_agent_in_db(agent_id, {"tpm_limit": 42}, prisma_client, "ben")
+            return first
+
+        monkeypatch.setattr(registry, "patch_agent_in_db", commit_both)
+        response: Final = await endpoints.patch_agent(created.agent_id, {"tpm_limit": 7}, request, admin)
+        assert response.tpm_limit == 7
+        cached: Final = registry.get_agent_by_id(created.agent_id)
+        if delete:
+            assert cached is None
+        else:
+            assert cached is not None and cached.tpm_limit == 42
