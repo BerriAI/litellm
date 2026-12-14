@@ -776,7 +776,9 @@ def worker_configuration(config: Path, directory: Path, inherited: Mapping[str, 
     configured: Final = {
         **settings,
         "general_settings": {
-            "database_connection_pool_limit": pool_limit_for_prisma(2),
+            "database_connection_pool_limit": pool_limit_for_prisma(
+                2, rust_spend_log_writer=general.get("use_spend_logs_ledger") is True
+            ),
             **CONFIGURATION.validate_python(general),
         },
     }
