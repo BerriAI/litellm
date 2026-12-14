@@ -10,7 +10,6 @@ config:
       model_info:
         access_groups: [haiku]
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
 
 keys:

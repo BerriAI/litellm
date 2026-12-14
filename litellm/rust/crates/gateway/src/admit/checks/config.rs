@@ -323,7 +323,7 @@ fn general(
         store_model_in_db: _,
         disable_error_logs,
         use_redis_transaction_buffer,
-        use_spend_logs_ledger: _,
+        use_spend_logs_ledger,
         disable_spend_logs,
         store_prompts_in_spend_logs,
         maximum_spend_logs_retention_period: _,
@@ -401,7 +401,11 @@ fn general(
     .chain(
         set!(
             "general_settings.",
-            [disable_spend_logs, use_redis_transaction_buffer]
+            [
+                disable_spend_logs,
+                use_redis_transaction_buffer,
+                use_spend_logs_ledger
+            ]
         )
         .filter(move |_| !buffered),
     )
@@ -685,20 +689,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::messages("/v1/messages", "  use_spend_logs_ledger: true", true)]
-    #[case::alias("/messages", "  use_spend_logs_ledger: true", true)]
-    #[case::other_endpoint("/v1/responses", "  use_spend_logs_ledger: true", false)]
-    #[case::unsupported_ledger_value("/v1/messages", "  use_spend_logs_ledger: 'true'", false)]
-    #[case::unsupported_log_value(
-        "/v1/messages",
-        "  use_spend_logs_ledger: true\n  disable_spend_logs: null",
-        false
-    )]
-    #[case::other_setting(
-        "/v1/messages",
-        "  use_spend_logs_ledger: true\n  custom_auth: my.auth",
-        false
-    )]
+    #[case::messages("/v1/messages", "", true)]
+    #[case::alias("/messages", "", true)]
+    #[case::other_endpoint("/v1/responses", "", false)]
+    #[case::unsupported_ledger_value("/v1/messages", "  use_spend_logs_ledger: 'false'", false)]
+    #[case::unsupported_log_value("/v1/messages", "  disable_spend_logs: null", false)]
+    #[case::other_setting("/v1/messages", "  custom_auth: my.auth", false)]
     fn buffered_accounting_only_admits_messages_the_writer_can_handle(
         #[case] path: &str,
         #[case] extra: &str,
@@ -721,33 +717,28 @@ mod tests {
 
     #[rstest]
     #[case::unread_ledger_flag(
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: 'true'}",
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: true}",
+        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: 'false'}",
+        "{use_redis_transaction_buffer: true}",
         "general_settings.use_spend_logs_ledger"
     )]
     #[case::buffer_the_writer_lacks(
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: true}",
-        "{use_spend_logs_ledger: true}",
+        "{use_redis_transaction_buffer: true}",
+        "{}",
         "general_settings.use_redis_transaction_buffer"
     )]
     #[case::legacy_with_a_buffer(
         "{use_redis_transaction_buffer: true, use_spend_logs_ledger: false}",
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: true}",
+        "{use_redis_transaction_buffer: true}",
         "general_settings.use_spend_logs_ledger"
     )]
     #[case::legacy_without_a_buffer(
         "{use_spend_logs_ledger: false}",
-        "{use_spend_logs_ledger: true}",
-        "general_settings.use_spend_logs_ledger"
-    )]
-    #[case::unset_ledger_flag(
         "{}",
-        "{use_spend_logs_ledger: true}",
         "general_settings.use_spend_logs_ledger"
     )]
     #[case::logs_turned_off_by_a_reload(
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: true, disable_spend_logs: true}",
-        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: true}",
+        "{use_redis_transaction_buffer: true, disable_spend_logs: true}",
+        "{use_redis_transaction_buffer: true}",
         "general_settings.disable_spend_logs"
     )]
     fn a_spend_setting_the_writer_does_not_carry_out_is_refused_by_its_own_key(

@@ -52,7 +52,6 @@ config:
       - claude-then-gpt: [gpt]
       - claude-then-mixed: [mixed]
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

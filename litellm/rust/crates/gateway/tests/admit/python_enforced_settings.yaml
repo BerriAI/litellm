@@ -9,7 +9,6 @@ config:
   litellm_settings:
     store_audit_logs: true
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
     maximum_spend_logs_retention_period: 30d
     maximum_spend_logs_retention_interval: 1d

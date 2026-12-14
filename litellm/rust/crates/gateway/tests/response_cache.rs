@@ -93,7 +93,7 @@ async fn sent_twice_to(
         })
         .collect();
     let config = Config::from_yaml(&format!(
-        "model_list:\n{model_list}general_settings:\n  use_spend_logs_ledger: true\n  master_key: sk-master\nlitellm_settings:\n  cache: true\n  cache_params:\n      type: redis\n      namespace: {NAMESPACE}\n      ttl: 600\n{connection}{cache_settings}"
+        "model_list:\n{model_list}general_settings:\n  master_key: sk-master\nlitellm_settings:\n  cache: true\n  cache_params:\n      type: redis\n      namespace: {NAMESPACE}\n      ttl: 600\n{connection}{cache_settings}"
     ))
     .unwrap();
     let state = AppState::build(&config, &Environment::default())

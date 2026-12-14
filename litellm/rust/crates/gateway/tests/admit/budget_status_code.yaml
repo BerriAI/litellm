@@ -9,7 +9,6 @@ config:
   litellm_settings:
     budget_exceeded_status_code: 400
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:

@@ -12,7 +12,6 @@ config:
     default_internal_user_params:
       user_role: internal_user_viewer
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
     enable_jwt_auth: true
     litellm_jwtauth:

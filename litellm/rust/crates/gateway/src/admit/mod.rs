@@ -262,7 +262,7 @@ impl Admit {
             mcp_servers: McpServers::default(),
             companion: Companion::Alone,
             services: None,
-            spend: config.general_settings.spend().unwrap_or_default(),
+            spend: litellm_config::SpendSettings::default(),
         }
     }
 
@@ -897,7 +897,7 @@ mod tests {
             .mount(&upstream)
             .await;
         let served = format!(
-            "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_base: {}\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n  use_spend_logs_ledger: true\n",
+            "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-haiku-5-5\n      api_base: {}\n      api_key: provider-key\ngeneral_settings:\n  master_key: gateway-key\n",
             upstream.uri()
         );
         let served = Config::from_yaml(&served).unwrap();

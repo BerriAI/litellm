@@ -62,7 +62,7 @@ async fn the_setting_or_the_calls_header_puts_the_cost_on_an_admitted_messages_s
         .unwrap();
     });
     let config = Config::from_yaml(&format!(
-        "model_list:\n  - model_name: public/model\n    litellm_params:\n      model: anthropic/test-model\n      api_key: test-key\n      api_base: \"{api_base}\"\ngeneral_settings:\n  use_spend_logs_ledger: true\n  master_key: sk-master\n{litellm_settings}"
+        "model_list:\n  - model_name: public/model\n    litellm_params:\n      model: anthropic/test-model\n      api_key: test-key\n      api_base: \"{api_base}\"\ngeneral_settings:\n  master_key: sk-master\n{litellm_settings}"
     ))
     .unwrap();
     let state = AppState::build(&config, &Environment::default())

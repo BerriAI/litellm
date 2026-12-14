@@ -19,7 +19,6 @@ config:
     model_group_alias:
       sonnet: claude
   general_settings:
-    use_spend_logs_ledger: true
     master_key: gateway-key
     enable_jwt_auth: true
     litellm_jwtauth:

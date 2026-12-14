@@ -37,7 +37,10 @@ from litellm.proxy.db.db_spend_update_writer import (
     DBSpendUpdateWriter,
     _spend_tables_left_to_send,
     _SpendTableName,
+    request_uses_spend_logs_ledger,
 )
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
+from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
@@ -6716,3 +6719,26 @@ async def test_a_row_without_a_caller_session_or_cost_adds_nothing(litellm_param
 
     assert await totals.read("hashed-key", "cc-session-1") is None
     assert await totals.read("hashed-key", "minted-1") is None
+
+
+_CUSTOMER: Final = CustomerHierarchyIds(customer_org_id="org-1")
+_APP_ONLY: Final = CustomerHierarchyIds(app_id="app-1")
+
+
+@pytest.mark.parametrize(
+    ("settings", "charged", "ledger"),
+    [
+        ({}, None, False),
+        ({}, _APP_ONLY, False),
+        ({}, _CUSTOMER, True),
+        ({"use_spend_logs_ledger": False}, _CUSTOMER, False),
+        ({"use_spend_logs_ledger": True}, None, True),
+        ({"use_spend_logs_ledger": True}, _CUSTOMER, True),
+    ],
+)
+def test_with_the_ledger_unset_only_a_request_charged_to_a_customer_organization_stores_a_delivery(
+    settings: dict[str, bool], charged: CustomerHierarchyIds | None, ledger: bool
+) -> None:
+    capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
+
+    assert request_uses_spend_logs_ledger(settings, charged) is ledger
