@@ -63,12 +63,14 @@ pub(in crate::admit) fn end_user_id(fields: &Map<String, Value>) -> Option<&str>
     Some(named.trim_matches(isspace)).filter(|end_user_id| !end_user_id.is_empty())
 }
 
-/// Any other `metadata` is in a shape the proxy rewrites before the provider sees it.
+/// Any other `metadata` is in a shape the proxy rewrites before the provider sees it. A `user_id`
+/// holding a NUL is one too: PostgreSQL stores no NUL in text, so the proxy strips it from what it
+/// writes, and a spend batch that carried it would fail for every caller in the batch.
 fn is_a_user_id(metadata: &Value) -> bool {
     metadata.as_object().is_some_and(|fields| {
-        fields
-            .iter()
-            .all(|(key, value)| key == "user_id" && value.is_string())
+        fields.iter().all(|(key, value)| {
+            key == "user_id" && value.as_str().is_some_and(|id| !id.contains('\0'))
+        })
     })
 }
 
@@ -120,6 +122,7 @@ mod tests {
         "metadata"
     )]
     #[case::metadata_beyond_the_user_id(r#","metadata":{"user_id":"u","trace":"t"}"#, "metadata")]
+    #[case::a_user_id_holding_a_nul(r#","metadata":{"user_id":"eu\u00001"}"#, "metadata")]
     #[case::metadata_as_text(r#","metadata":"{\"user_id\":\"u\"}""#, "metadata")]
     #[case::the_advisor(
         r#","tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5"}]"#,
