@@ -7,7 +7,8 @@ license = "MIT"
 
 [build-system]
 requires = ["maturin==1.15.0"]
-build-backend = "maturin"
+build-backend = "build_backend"
+backend-path = ["."]
 
 [tool.maturin]
 manifest-path = "../../rust/crates/gateway/Cargo.toml"

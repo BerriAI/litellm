@@ -51,22 +51,19 @@ jobs:
         with:
           version: "0.13.10"
       - uses: ./.github/actions/cache-cargo-build
-      - name: Build the core wheel and source distribution
-        run: >-
-          uv run --no-project --with coverage==7.14.0 python -m coverage run --rcfile=/dev/null
-          --branch --include="*/litellm/scripts/build_core_distribution.py"
-          litellm/scripts/build_core_distribution.py --out-dir dist/core
-      - name: Build the SDK and runtime wheels from their source distributions
+      - name: Build every project the way the release workflow does
         run: |
           uv build --out-dir dist/core
-          uv build --package litellm-runtime --out-dir dist/core
+          uv build litellm/packaging/litellm-core --out-dir dist/core
+          uv build litellm/packaging/litellm-runtime --out-dir dist/core
+          uv build litellm/packaging/litellm-proxy --sdist --out-dir dist/proxy-source
       - name: Verify metadata, resources, and independent source rebuild
         env:
           CORE_DISTRIBUTION_DIR: ${{ github.workspace }}/dist/core
         run: >-
           uv run --no-project --with pytest==9.0.3 --with pytest-cov==5.0.0 --with coverage==7.14.0 --with 'tomli==2.4.1; python_version < "3.11"'
           python -m coverage run --rcfile=/dev/null --append --branch
-          --include="*/litellm/scripts/build_core_distribution.py"
+          --include="*/litellm/packaging/staging.py"
           -m pytest tests/base_sdk_tests/test_core_distribution.py tests/base_sdk_tests/test_runtime_distribution.py -v
       - name: Verify isolated core installations
         run: |

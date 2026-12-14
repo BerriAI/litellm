@@ -104,7 +104,7 @@ Install both wheels in a fresh environment.
 
 ```shell
 uv build --package litellm-runtime --out-dir dist/runtime
-python litellm/scripts/build_core_distribution.py --out-dir dist/core
+uv build litellm/packaging/litellm-core --out-dir dist/core
 python -m pip install dist/runtime/litellm_runtime-*.whl dist/core/litellm_core-*.whl
 ```
 
