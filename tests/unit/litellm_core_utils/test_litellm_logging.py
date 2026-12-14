@@ -87,6 +87,7 @@ from litellm.litellm_core_utils.litellm_logging import (
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.anthropic.messages.native.handler import anthropic_messages as python_anthropic_messages
 from litellm.llms.base_llm.ocr.transformation import OCRUsageInfo
@@ -5399,6 +5400,7 @@ async def test_a_call_a_raw_logging_only_scan_makes_logs_redacted_under_per_requ
     assert "raw prompt" in judged
     assert logged
     assert "raw prompt" not in json.dumps(logged, default=str)
+    assert all(should_redact_message_logging(dict(nested_call)) for nested_call in logged)
 
     _ = await litellm.acompletion(
         model="gpt-4o-mini", mock_response="ok", messages=[{"role": "user", "content": "unredacted later call"}]

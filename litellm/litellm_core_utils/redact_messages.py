@@ -109,6 +109,10 @@ def redacting_every_call() -> Generator[None]:
         _redacts_every_call.reset(token)
 
 
+def redacts_every_call() -> bool:
+    return _redacts_every_call.get()
+
+
 def _opted_out_of_message_logging(custom_logger: CustomLogger) -> bool:
     return hasattr(custom_logger, "message_logging") and custom_logger.message_logging is not True
 
@@ -1241,8 +1245,6 @@ def should_redact_message_logging(model_call_details: dict) -> bool:
     2. Headers (litellm-disable-message-redaction / litellm-enable-message-redaction)
     3. Global setting (litellm.turn_off_message_logging)
     """
-    if _redacts_every_call.get():
-        return True
     litellm_params: Final = model_call_details.get("litellm_params", {})
 
     metadata_field: Final = get_metadata_variable_name_from_kwargs(litellm_params)

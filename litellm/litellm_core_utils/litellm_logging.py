@@ -216,6 +216,7 @@ from litellm.litellm_core_utils.redact_messages import (
     redacted_response_obj_for_custom_logger,
     redacted_standard_logging_payload,
     redacting_every_call,
+    redacts_every_call,
     should_redact_message_logging,
 )
 from litellm.litellm_core_utils.served_output_texts import (
@@ -1525,8 +1526,13 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         ## DYNAMIC LANGFUSE / GCS / logging callback KEYS ##
+        requested_dynamic_params: Final = self.initialize_standard_callback_dynamic_params(kwargs)
         self.standard_callback_dynamic_params: StandardCallbackDynamicParams = (
-            self.initialize_standard_callback_dynamic_params(kwargs)
+            cast(  # cast-ok: the same params with one supported key set
+                StandardCallbackDynamicParams, {**requested_dynamic_params, "turn_off_message_logging": True}
+            )
+            if redacts_every_call()
+            else requested_dynamic_params
         )
         self._trusted_callback_vars: tuple[tuple[str, str], ...] = get_trusted_callback_params(kwargs)
 
