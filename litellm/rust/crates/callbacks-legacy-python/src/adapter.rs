@@ -77,9 +77,25 @@ pub struct LegacyLogging {
 fn retry_reason(reason: &RetryReason) -> Value {
     match reason {
         RetryReason::ThinkingSignature => serde_json::json!({"kind": "thinking_signature"}),
+        RetryReason::ToolUseIdRename => serde_json::json!({"kind": "tool_use_id_rename"}),
         RetryReason::StrictTools { dropped } => {
             serde_json::json!({"kind": "strict_tools", "dropped": dropped})
         }
+    }
+}
+
+fn recovered_error_value(
+    error: Option<&litellm_host::interceptors::RecoveredProviderError>,
+) -> Value {
+    match error {
+        Some(err) => serde_json::json!({
+            "attempt": err.attempt,
+            "status_code": err.status_code,
+            "trigger": err.trigger,
+            "error_type": err.error_type,
+            "error_message": err.error_message,
+        }),
+        None => Value::Null,
     }
 }
 
@@ -902,6 +918,7 @@ impl LegacyLogging {
             return Ok(HookStep::Ready(()));
         };
         let reasons: Vec<Value> = retry.reasons.iter().map(retry_reason).collect();
+        let recovered_error = recovered_error_value(retry.recovered_error.as_ref());
         let retried = Logging::RetriedRequest.call(
             py,
             (
@@ -909,6 +926,7 @@ impl LegacyLogging {
                 request.body.bind(py),
                 to_py(py, &retry.body)?,
                 to_py(py, &reasons)?,
+                to_py(py, &recovered_error)?,
             ),
         )?;
         let now = epoch_seconds();
@@ -1804,6 +1822,7 @@ assert logger._route_prices is False, 'result_ready clears an earlier hop'
                 secret_fields: Vec::new(),
                 api_key: None,
                 host_transport: false,
+                prompt_cache: Default::default(),
             };
             let wire = WireRequest {
                 url: "https://provider.invalid/v1/messages".into(),
@@ -1819,6 +1838,13 @@ assert logger._route_prices is False, 'result_ready clears an earlier hop'
                     RetryReason::StrictTools { dropped: 2 },
                 ],
                 body: json!({"messages": [{"role": "user", "content": "hi"}]}),
+                recovered_error: Some(litellm_host::interceptors::RecoveredProviderError {
+                    attempt: 1,
+                    status_code: 400,
+                    trigger: "thinking_strip,strict_tools_drop".to_owned(),
+                    error_type: Some("invalid_request_error".to_owned()),
+                    error_message: "Invalid signature".to_owned(),
+                }),
             };
 
             let step = logging
@@ -1835,10 +1861,11 @@ assert logger._route_prices is False, 'result_ready clears an earlier hop'
                 py,
                 &locals,
                 c"
-[(logged, body, reasons)] = [value for name, value in logger.calls if name == 'retried_request']
+[(logged, body, reasons, recovered_error)] = [value for name, value in logger.calls if name == 'retried_request']
 assert logged is logger.pre['complete_input_dict'], logged
 assert body == {'messages': [{'role': 'user', 'content': 'hi'}]}, body
 assert reasons == [{'kind': 'thinking_signature'}, {'kind': 'strict_tools', 'dropped': 2}], reasons
+assert recovered_error == {'attempt': 1, 'status_code': 400, 'trigger': 'thinking_strip,strict_tools_drop', 'error_type': 'invalid_request_error', 'error_message': 'Invalid signature'}, recovered_error
 ",
             );
         });
@@ -1886,6 +1913,7 @@ assert reasons == [{'kind': 'thinking_signature'}, {'kind': 'strict_tools', 'dro
                 secret_fields: secret_fields.iter().map(|name| name.to_string()).collect(),
                 api_key: Some(SecretValue::new("route-key")),
                 host_transport: false,
+                prompt_cache: Default::default(),
             };
             let wire = WireRequest {
                 url: "https://provider.invalid/ocr".into(),
@@ -1938,6 +1966,7 @@ assert reasons == [{'kind': 'thinking_signature'}, {'kind': 'strict_tools', 'dro
             secret_fields: vec![],
             api_key: Some(SecretValue::new("route-key")),
             host_transport: false,
+            prompt_cache: Default::default(),
         }
     }
 
