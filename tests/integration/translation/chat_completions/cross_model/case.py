@@ -103,6 +103,16 @@ MID: Final[tuple[AgentCases, ...]] = (
         anthropic.CLAUDE_OPUS_5_5_AGENT_STREAMING_TEST_CASE,
     ),
     (
+        azure_ai.CLAUDE_OPUS_5_5_AGENT_TEST_CASE,
+        azure_ai.CLAUDE_OPUS_5_5_AGENT_FOLLOWUP_TEST_CASE,
+        azure_ai.CLAUDE_OPUS_5_5_AGENT_STREAMING_TEST_CASE,
+    ),
+    (
+        azure_ai.CLAUDE_SONNET_5_5_AGENT_TEST_CASE,
+        azure_ai.CLAUDE_SONNET_5_5_AGENT_FOLLOWUP_TEST_CASE,
+        azure_ai.CLAUDE_SONNET_5_5_AGENT_STREAMING_TEST_CASE,
+    ),
+    (
         anthropic.CLAUDE_OPUS_5_TEST_CASE,
         anthropic.CLAUDE_OPUS_5_AGENT_FOLLOWUP_TEST_CASE,
         anthropic.CLAUDE_OPUS_5_AGENT_STREAMING_TEST_CASE,
