@@ -21,8 +21,9 @@ from prometheus_client.exposition import choose_encoder, gzip_accepted
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
-from starlette.routing import Route
+from starlette.routing import Match, Route, get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
+from typing_extensions import override
 
 RESPONSE_CHUNK_SIZE_BYTES: Final = 64 * 1024
 METRICS_PATH: Final = "/metrics"
@@ -113,11 +114,22 @@ class _ASGIEndpoint:
         await self.app(scope, receive, send)
 
 
+class _ExactPathRoute(Route):
+    """Starlette's path regex ends in ``$``, which also matches before a trailing newline, a path the metrics auth
+    middleware does not recognize."""
+
+    @override
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        if get_route_path(scope) != self.path:
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
 def mount_metrics_app(app: Starlette, metrics_app: ASGIApp) -> None:
     """Serve ``metrics_app`` on ``/metrics`` and everything under ``/metrics/``.
 
     The mount alone answers the bare path with a 307 to ``/metrics/``, which Prometheus
     scrapers do not follow, so the bare path gets its own route.
     """
-    app.router.routes.append(Route(METRICS_PATH, _ASGIEndpoint(metrics_app)))
+    app.router.routes.append(_ExactPathRoute(METRICS_PATH, _ASGIEndpoint(metrics_app)))
     app.mount(METRICS_PATH, metrics_app)

@@ -16,11 +16,14 @@ from prometheus_client.registry import Collector
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
+import litellm
 from litellm.integrations.prometheus_metrics_endpoint import (
     RESPONSE_CHUNK_SIZE_BYTES,
     make_metrics_asgi_app,
     mount_metrics_app,
 )
+from litellm.proxy.middleware import prometheus_auth_middleware
+from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
 
 _GATE_TIMEOUT_SECONDS: Final = 10.0
 _SECOND_SCRAPE_SETTLE_SECONDS: Final = 0.2
@@ -288,3 +291,24 @@ def test_a_mounted_metrics_app_answers_both_spellings_without_a_redirect(path: s
 
     assert response.status_code == 200, f"{path} answered {response.status_code} {dict(response.headers)}"
     assert "mounted_metric 3.0\n" in response.text
+
+
+@pytest.mark.parametrize("path", ("/metrics", "/metrics/", "/metrics%0A", "/metrics/%0A"))
+def test_no_spelling_of_the_metrics_path_serves_metrics_past_the_auth_middleware(
+    path: str, monkeypatch: pytest.MonkeyPatch
+):
+    async def reject(**_: object) -> None:
+        raise PermissionError("no key")
+
+    monkeypatch.setattr(litellm, "require_auth_for_metrics_endpoint", True)
+    monkeypatch.setattr(prometheus_auth_middleware, "user_api_key_auth", reject)
+    registry: Final = CollectorRegistry()
+    Gauge("guarded_metric", "guarded", registry=registry).set(3)
+    app: Final = Starlette()
+    mount_metrics_app(app, make_metrics_asgi_app(registry))
+    app.add_middleware(PrometheusAuthMiddleware)
+
+    response: Final = TestClient(app, follow_redirects=False).get(path)
+
+    assert response.status_code in (401, 404), f"{path} answered {response.status_code}"
+    assert "guarded_metric" not in response.text
