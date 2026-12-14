@@ -159,40 +159,38 @@ export const proposedCardEdits = (values: AgentFormValues, isDirty: (name: strin
   };
 };
 
-export const proposedParamEdits = (values: AgentFormValues, isDirty: (name: string) => boolean) => {
-  const edits: Record<string, unknown> = {};
-  if (isDirty("model")) edits.model = values.model || null;
-  for (const { name } of AGENT_FORM_CONFIG.cost.fields) {
-    if (!isDirty(name)) continue;
-    const value = String(values[name] ?? "").trim();
-    // Keep invalid input for proxy validation. JSON would serialize NaN as a clear.
-    const costValue = Number(value);
-    if (value === "") edits[name] = null;
-    else edits[name] = Number.isFinite(costValue) ? costValue : value;
-  }
-  return edits;
+const proposedCost = (input: unknown) => {
+  const value = String(input ?? "").trim();
+  if (!value) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : value;
 };
 
-const mapA2AEdit = (values: AgentFormValues, agent: Agent, isDirty: (name: string) => boolean) => {
+export const proposedParamEdits = (values: AgentFormValues, isDirty: (name: string) => boolean) => ({
+  ...(isDirty("model") && { model: values.model || null }),
+  ...Object.fromEntries(
+    AGENT_FORM_CONFIG.cost.fields
+      .filter(({ name }) => isDirty(name))
+      .map(({ name }) => [name, proposedCost(values[name])]),
+  ),
+});
+
+const mapA2AEdit = (values: AgentFormValues, agent: Agent, isDirty: (name: string) => boolean): AgentRequestPayload => {
   const payload: AgentRequestPayload = buildAgentDataFromForm(values, agent);
+  const { litellm_params: submitted, ...other } = payload;
   const { litellm, cost } = AGENT_FORM_CONFIG;
-  const changes = [...litellm.fields, ...cost.fields].filter(({ name }) => name in values && isDirty(name));
+  const changed = [...litellm.fields, ...cost.fields]
+    .map(({ name }) => name)
+    .filter((name) => name in values && isDirty(name));
   const saved = agent.litellm_params ?? {};
 
-  // PATCH replaces the whole parameter object, including options outside the form.
-  if (!changes.length) {
-    const complete = Object.keys(saved).every((key) => Object.hasOwn(payload.litellm_params ?? {}, key));
-    if (!complete) delete payload.litellm_params;
-    return payload;
+  if (!changed.length) {
+    return Object.keys(saved).every((key) => Object.hasOwn(submitted ?? {}, key)) ? payload : other;
   }
 
-  const params: Record<string, unknown> = { ...saved };
-  for (const { name } of changes) {
-    const value = payload.litellm_params?.[name];
-    if (value === undefined) delete params[name];
-    else params[name] = value;
-  }
-  return { ...payload, litellm_params: params };
+  const retained = Object.entries(saved).filter(([name]) => !changed.includes(name));
+  const edits = changed.filter((name) => submitted?.[name] !== undefined).map((name) => [name, submitted?.[name]]);
+  return { ...other, litellm_params: Object.fromEntries([...retained, ...edits]) };
 };
 
 export const mapAgentEdit = (
