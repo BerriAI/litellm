@@ -736,7 +736,6 @@ mod tests {
         );
     }
 
-    // Expected value is perform_redaction(model_call_details=body, result=None) on CPython
     #[rstest]
     #[case::rerank_request(
         r#"{"model":"m","query":"q","documents":["d",{"text":"d"}],"instruction":"i","top_n":3,"extra_body":{"query":"q","k":1}}"#,
@@ -749,7 +748,6 @@ mod tests {
         );
     }
 
-    // Expected value is perform_redaction(model_call_details=body, result=None) on CPython
     #[test]
     fn guardrail_prompt_text_and_images_are_redacted() {
         let body = parsed(
