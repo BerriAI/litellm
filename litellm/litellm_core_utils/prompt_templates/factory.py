@@ -1334,14 +1334,19 @@ def _tool_call_id_prefix(tool_call_id: object) -> str | None:
     return tool_call_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] if isinstance(tool_call_id, str) else None
 
 
-def _called_tool_name(tool_call_id: str, tool_calls: Sequence[Mapping[str, object]]) -> str | None:
-    exact_matches: Final = tuple(call for call in tool_calls if call.get("id") == tool_call_id)
+def answered_tool_call_index(tool_call_id: object, tool_calls: Sequence[Mapping[str, object]]) -> int | None:
+    exact_matches: Final = tuple(index for index, call in enumerate(tool_calls) if call.get("id") == tool_call_id)
     prefix: Final = _tool_call_id_prefix(tool_call_id)
     prefix_matches: Final = tuple(
-        call for call in tool_calls if prefix and _tool_call_id_prefix(call.get("id")) == prefix
+        index for index, call in enumerate(tool_calls) if prefix and _tool_call_id_prefix(call.get("id")) == prefix
     )
     matches: Final = exact_matches or (prefix_matches if len(prefix_matches) == 1 else ())
-    function: Final = matches[0].get("function") if matches else None
+    return matches[0] if matches else None
+
+
+def _called_tool_name(tool_call_id: str, tool_calls: Sequence[Mapping[str, object]]) -> str | None:
+    index: Final = answered_tool_call_index(tool_call_id, tool_calls)
+    function: Final = tool_calls[index].get("function") if index is not None else None
     name: Final = function.get("name") if isinstance(function, Mapping) else None
     return name if isinstance(name, str) else None
 

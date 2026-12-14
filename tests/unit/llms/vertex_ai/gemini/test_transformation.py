@@ -1507,6 +1507,55 @@ def test_tool_results_answer_calls_from_every_assistant_message_merged_into_one_
     assert [response.get("id") for response in responses] == [call["function_call"].get("id") for call in calls]
 
 
+def _weather_call(city: str) -> dict[str, object]:
+    return {
+        "id": f"call_{city}",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+    }
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-3.8-flash"])
+def test_parallel_tool_results_sent_out_of_call_order_reach_gemini_in_call_order(model: str) -> None:
+    messages: Final = [
+        {"role": "user", "content": "Weather in Paris, Rome, and Oslo?"},
+        {"role": "assistant", "content": None, "tool_calls": [_weather_call(c) for c in ("Paris", "Rome", "Oslo")]},
+        {"role": "tool", "tool_call_id": "call_Oslo", "content": "2C"},
+        {"role": "tool", "tool_call_id": "call_Paris", "content": "18C"},
+        {"role": "tool", "tool_call_id": "call_Rome", "content": "24C"},
+    ]
+
+    contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model=model)
+
+    assert [part["function_call"]["args"]["city"] for part in contents[1]["parts"]] == ["Paris", "Rome", "Oslo"]
+    assert [part["function_response"]["response"] for part in contents[2]["parts"]] == [
+        {"content": "18C"},
+        {"content": "24C"},
+        {"content": "2C"},
+    ]
+
+
+def test_a_tool_result_that_names_no_call_goes_after_the_results_that_do() -> None:
+    messages: Final = [
+        {"role": "user", "content": "Weather in Paris and Rome?"},
+        {"role": "assistant", "content": None, "tool_calls": [_weather_call("Paris"), _weather_call("Rome")]},
+        {"role": "function", "name": "get_weather", "content": "unnamed"},
+        {"role": "tool", "tool_call_id": "call_Rome", "content": "24C"},
+        {"role": "tool", "tool_call_id": "call_Paris", "content": "18C"},
+    ]
+
+    contents: Final = transformation.gemini_convert_messages_with_history(messages=messages, model="gemini-2.5-flash")
+
+    assert contents[2] == {
+        "role": "user",
+        "parts": [
+            {"function_response": {"name": "get_weather", "response": {"content": "18C"}}},
+            {"function_response": {"name": "get_weather", "response": {"content": "24C"}}},
+            {"function_response": {"name": "get_weather", "response": {"content": "unnamed"}}},
+        ],
+    }
+
+
 def test_tool_result_cannot_answer_a_call_from_an_earlier_assistant_turn() -> None:
     messages: Final = [
         {"role": "user", "content": "Weather in Paris?"},
@@ -1588,9 +1637,10 @@ def test_gemini_conversion_sends_speech_metadata_to_a_tts_model_missing_from_the
 
 
 def test_gemini_conversion_drops_speech_metadata_for_a_tts_model_missing_from_the_cost_map_with_drop_params() -> None:
-    assert _convert_speech_text(
-        {"style": "Whisper"}, model="gemini-speech-style-unlisted-tts", drop_params=True
-    ) == _text_part()
+    assert (
+        _convert_speech_text({"style": "Whisper"}, model="gemini-speech-style-unlisted-tts", drop_params=True)
+        == _text_part()
+    )
 
 
 def test_gemini_conversion_reads_the_speech_metadata_flag_of_the_calling_provider(

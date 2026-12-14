@@ -9,6 +9,7 @@ import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 from urllib.parse import quote
@@ -32,6 +33,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import is_blank_co
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
     GeminiMediaSource,
+    answered_tool_call_index,
     checked_gemini_video_part,
     convert_to_anthropic_image_obj,
     convert_to_gemini_tool_call_invoke,
@@ -1247,6 +1249,16 @@ def _gemini_blank_last_user_turn(
     return ContentType(role="user", parts=[PartType(text=" ")])
 
 
+def _answered_call_index(tool_result: Mapping[str, object], tool_calls: Sequence[Mapping[str, object]]) -> int | None:
+    return answered_tool_call_index(tool_result.get("tool_call_id"), tool_calls)
+
+
+def _in_tool_call_order(results: Sequence[tuple[int | None, Sequence[PartType]]]) -> Sequence[PartType]:
+    """Gemini pairs id-less functionResponse parts with functionCall parts by position."""
+    ordered: Final = sorted(results, key=lambda result: (result[0] is None, result[0] or 0))
+    return tuple(chain.from_iterable(parts for _, parts in ordered))
+
+
 def _thought_signature_model(model: str | None, base_model: object) -> str | None:
     if model is None or not model.split("/")[-1].isdigit() or not isinstance(base_model, str):
         return model
@@ -1271,9 +1283,10 @@ def gemini_convert_messages_with_history(
     contents: Final[list[ContentType]] = []
 
     last_message_with_tool_calls = None
+    answerable_tool_calls: tuple[ChatCompletionAssistantToolCall, ...] = ()
 
     msg_i = 0
-    tool_call_responses: list[PartType] = []
+    tool_call_responses: Final[list[tuple[int | None, Sequence[PartType]]]] = []
     vertex_credentials = None
     request_settings: Final = cast(Mapping[str, object], litellm_params or {})  # cast-ok: untyped shared signature
     drop_params: Final = drops_unsupported_params(request_settings.get("drop_params"))
@@ -1429,6 +1442,7 @@ def gemini_convert_messages_with_history(
                     if assistant_msg.get("tool_calls") or assistant_msg.get("function_call") is not None:
                         turn_tool_calls = (*turn_tool_calls, *(assistant_msg.get("tool_calls") or ()))
                         last_message_with_tool_calls = {**assistant_msg, "tool_calls": list(turn_tool_calls)}
+                        answerable_tool_calls = turn_tool_calls
 
                 ## HANDLE SERVER-SIDE TOOL INVOCATIONS (context circulation)
                 _psf = assistant_msg.get("provider_specific_fields")
@@ -1480,23 +1494,20 @@ def gemini_convert_messages_with_history(
                     vertex_credentials=vertex_credentials,
                     drop_params=drop_params,
                 )
+                answered_call_index = _answered_call_index(messages[msg_i], answerable_tool_calls)
                 msg_i += 1
-                # Handle both single part and list of parts (for Computer Use with images)
-                if isinstance(_part, list):
-                    tool_call_responses.extend(_part)
-                else:
-                    tool_call_responses.append(_part)
+                tool_call_responses.append((answered_call_index, _part if isinstance(_part, list) else (_part,)))
             if msg_i < len(messages) and (messages[msg_i]["role"] not in tool_call_message_roles):
                 if len(tool_call_responses) > 0:
-                    contents.append(ContentType(role="user", parts=tool_call_responses))
-                    tool_call_responses = []
+                    contents.append(ContentType(role="user", parts=list(_in_tool_call_order(tool_call_responses))))
+                    tool_call_responses.clear()
 
             if msg_i == init_msg_i:  # prevent infinite loops
                 raise Exception(
                     f"Invalid Message passed in - {messages[msg_i]}. File an issue https://github.com/BerriAI/litellm/issues"
                 )
         if len(tool_call_responses) > 0:
-            contents.append(ContentType(role="user", parts=tool_call_responses))
+            contents.append(ContentType(role="user", parts=list(_in_tool_call_order(tool_call_responses))))
 
         if len(contents) == 0:
             verbose_logger.warning("""
