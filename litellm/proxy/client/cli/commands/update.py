@@ -30,13 +30,15 @@ BACKGROUND_MODULE: Final = "litellm.proxy.client.cli.commands.update"
 UPGRADE_LOCK_NAME: Final = "upgrade.lock"
 UNPINNED_REQUIREMENT_KEYS: Final = frozenset(("name", "extras"))
 MANUAL_UPGRADE_HINT: Final = (
-    "Upgrade it the way you installed it, for example `uv tool install --force 'litellm[cli]'`, "
-    "`brew upgrade lite` or `pip install --upgrade 'litellm[cli]'`"
+    "Upgrade it the way you installed it, for example `brew upgrade lite` or `pip install --upgrade 'litellm[cli]'`"
 )
-MANUAL_UPGRADE_HELP: Final = (
+UV_TOOL_UPGRADE_HINT: Final = "Upgrade it with `uv tool upgrade litellm`, which keeps its extras and any version pin"
+NOT_SELF_UPGRADING: Final = (
     "lite only upgrades itself on macOS and Linux when it was installed as an unpinned `litellm[cli]` uv tool, "
-    "and this install is not one. "
-    f"{MANUAL_UPGRADE_HINT}, or reinstall with "
+    "and this install is not one"
+)
+REINSTALL_HINT: Final = (
+    "or reinstall with "
     "`curl -fsSL https://raw.githubusercontent.com/BerriAI/litellm/main/litellm/scripts/install-cli.sh | sh`"
 )
 
@@ -147,6 +149,18 @@ def is_pinned_uv_tool(receipt: str) -> bool:
     return any(
         not frozenset(requirement) <= UNPINNED_REQUIREMENT_KEYS for requirement in _litellm_requirements(receipt)
     )
+
+
+def manual_upgrade_hint(prefix: Path) -> str:
+    """How to upgrade an install lite does not upgrade itself. A uv tool keeps its extras and pin through
+    `uv tool upgrade`, which reinstalling `litellm[cli]` would drop"""
+    return UV_TOOL_UPGRADE_HINT if uv_receipt(prefix) else MANUAL_UPGRADE_HINT
+
+
+def manual_upgrade_help(prefix: Path) -> str:
+    if uv_receipt(prefix):
+        return f"{NOT_SELF_UPGRADING}. {UV_TOOL_UPGRADE_HINT}"
+    return f"{NOT_SELF_UPGRADING}. {MANUAL_UPGRADE_HINT}, {REINSTALL_HINT}"
 
 
 def upgrade_command(
@@ -264,7 +278,9 @@ def notify_and_schedule_update(
     newer: Final = newer_version(installed, state.latest_version)
     if newer is not None:
         how: Final = (
-            "Run `lite update` to upgrade" if upgrade_command(prefix, which) is not None else MANUAL_UPGRADE_HINT
+            "Run `lite update` to upgrade"
+            if upgrade_command(prefix, which) is not None
+            else manual_upgrade_hint(prefix)
         )
         notify(f"lite {newer} is available (you have {installed}). {how}.")
     _start_daily_check(state, state_path, now, spawn)
@@ -314,7 +330,7 @@ def update() -> None:
     prefix: Final = Path(sys.prefix)
     command: Final = upgrade_command(prefix)
     if command is None:
-        raise click.ClickException(MANUAL_UPGRADE_HELP)
+        raise click.ClickException(manual_upgrade_help(prefix))
     state_dir: Final = update_state_path().parent
     ensure_private_dir(state_dir)
     try:

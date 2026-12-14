@@ -40,6 +40,7 @@ UNPINNED: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"] 
 PINNED: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"], specifier = "==1.110.0" }]\n'
 GIT: Final = '[tool]\nrequirements = [{ name = "litellm", git = "https://github.com/BerriAI/litellm.git?rev=main" }]\n'
 EDITABLE: Final = '[tool]\nrequirements = [{ name = "litellm", editable = "/src/litellm" }]\n'
+PROXY: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["proxy"] }]\n'
 UV: Final = "/opt/uv/bin/uv"
 UPGRADE: Final = (UV, "tool", "upgrade", "litellm")
 
@@ -399,13 +400,28 @@ def test_a_known_newer_release_is_announced_on_every_interactive_launch(tmp_path
     assert notices == ["lite 1.111.0 is available (you have 1.110.0). Run `lite update` to upgrade."]
 
 
-@pytest.mark.parametrize("receipt", [None, '[tool]\nrequirements = [{ name = "litellm", extras = ["proxy"] }]\n'])
-def test_an_install_lite_update_cannot_upgrade_is_told_how_to_upgrade_instead(tmp_path: Path, receipt: str | None):
+def test_an_install_lite_update_cannot_upgrade_is_told_how_to_upgrade_instead(tmp_path: Path):
     state_path: Final = tmp_path / "update_check.json"
     write_state(state_path, UpdateState(checked_at=NOW, latest_version="1.111.0"))
-    notices: Final = _launch(state_path, receipt=receipt)[1]
+    notices: Final = _launch(state_path, receipt=None)[1]
     assert notices == [f"lite 1.111.0 is available (you have 1.110.0). {MANUAL_UPGRADE_HINT}."]
     assert "lite update" not in notices[0]
+
+
+def test_a_uv_tool_with_other_extras_is_told_to_upgrade_with_uv_and_never_to_reinstall_without_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    state_path: Final = tmp_path / "update_check.json"
+    write_state(state_path, UpdateState(checked_at=NOW, latest_version="1.111.0"))
+    notices: Final = _launch(state_path, receipt=PROXY)[1]
+    monkeypatch.setattr("sys.prefix", str(tmp_path))
+    refusal: Final = CliRunner().invoke(cli, ["update"])
+    assert len(notices) == 1
+    assert refusal.exit_code == 1
+    assert "`uv tool upgrade litellm`" in notices[0]
+    assert "`uv tool upgrade litellm`" in refusal.output
+    assert "'litellm[cli]'" not in notices[0] + refusal.output
+    assert "install-cli.sh" not in refusal.output
 
 
 def test_offline_mode_gets_no_notice_and_no_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

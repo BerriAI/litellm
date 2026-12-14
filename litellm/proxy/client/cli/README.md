@@ -51,15 +51,15 @@ Hidden commands drop out of both `lite --help` and the interactive shell's "Avai
 
 ### Updates
 
-`lite update` upgrades lite to the latest release when it was installed as an unpinned `litellm[cli]` uv tool, which is how the install script installs it. Any other install is told how to upgrade instead
+`lite update` upgrades lite to the latest release when it was installed as an unpinned `litellm[cli]` uv tool, which is how the install script installs it. Any other install is told how to upgrade instead, and a uv tool with other extras, such as `litellm[proxy]`, is told to run `uv tool upgrade litellm`, which keeps them. Releases from before `lite update` existed never upgrade themselves, so they need one manual upgrade, for example by running the install script again
 
-Once a day, the first `lite` launch from a terminal, or the first `lite auth print-token` call Claude Code makes as its key helper, asks pypi.org for the latest release in the background and upgrades such an install when a newer one is out. A launch from a terminal also says when a newer release is available. To keep the notice but stop the background upgrade:
+Once a day, the first `lite` launch from a terminal, or the first `lite auth print-token` call, which Claude Code makes as its key helper and a script can make too, asks pypi.org for the latest release in the background. Every install that is not pinned makes this check, and an unpinned `litellm[cli]` uv tool also upgrades itself when a newer release is out. A launch from a terminal also says when a newer release is available. To keep the notice but stop the background upgrade:
 
 ```bash
 lite config set auto_update false
 ```
 
-Launches with `CI` set or `LITELLM_OFFLINE_MODE=true`, and uv installs pinned to a version, git, url or path, never check and never show the notice
+Launches with `CI` set or `LITELLM_OFFLINE_MODE=true`, and uv installs pinned to a version, git, url or path, never check and never show the notice, so `LITELLM_OFFLINE_MODE=true` is how a machine stops the daily pypi.org request
 
 ## Global Options
 
