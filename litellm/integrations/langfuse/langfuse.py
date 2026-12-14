@@ -531,7 +531,7 @@ class LangFuseLogger:
             else:
                 verbose_logger.debug("Found Langfuse `%s` in request header", trace_param_key)
             if trace_param_key != "tags":
-                metadata[trace_param_key] = value
+                metadata[trace_param_key] = value  # rebind-ok: other callbacks and later attempts read these keys
 
         return {**metadata, **header_metadata}
 
