@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast, get_args
 import httpx
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.types.generic_litellm_params import GenericLiteLLMParams
 from litellm.types.llms.openai import (
     ResponseInputParam,
     ResponsesAPIOptionalRequestParams,
@@ -13,7 +14,6 @@ from litellm.types.llms.openai import (
     ResponsesAPIStreamingResponse,
 )
 from litellm.types.responses.main import *
-from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
 if TYPE_CHECKING:

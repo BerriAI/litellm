@@ -33,6 +33,10 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
 import litellm
+from litellm._providers import BoundProviders
+from litellm._providers import (
+    provider_attribute as __getattr__,  # noqa: F401  # serves the provider names this module used to import
+)
 from litellm.constants import (
     EMPTY_MAPPING,
     LITELLM_MAX_STREAMING_DURATION_SECONDS,
@@ -47,6 +51,7 @@ from litellm.exceptions import (
     RateLimitError,
 )
 from litellm.litellm_core_utils.asyncify import run_async_function
+from litellm.litellm_core_utils.azure_model_router import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
     attribute_or_none,
@@ -81,14 +86,9 @@ from litellm.litellm_core_utils.socket_logging import (
     track_socket_logging,
 )
 from litellm.litellm_core_utils.thread_pool_executor import executor
-from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
-from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
-from litellm.responses.litellm_completion_transformation.transformation import (
-    LiteLLMCompletionResponsesConfig,
-)
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils
 from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.llms.openai import (
@@ -110,6 +110,11 @@ from litellm.types.responses.streaming_websocket import (
 )
 from litellm.types.utils import CallTypes, ModelResponse
 from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
+
+if TYPE_CHECKING:
+    from litellm import _providers
+else:
+    _providers = BoundProviders(__name__)  # rebind-ok: type checkers read the import above instead
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler
@@ -2193,7 +2198,7 @@ def _estimate_usage_from_text(
     generated_reasoning: str = "",
     use_default_image_token_count: bool = False,
 ) -> ResponseAPIUsage:
-    messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
+    messages: Final = _providers.LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(  # pyright: ignore[reportUnknownMemberType]  # the transformer's signature is partially untyped
         input=request_input,  # pyright: ignore[reportArgumentType]  # the raw Responses API input is a str or ResponseInputParam list, matching the helper's declared union
         responses_api_request=dict(responses_api_request),
         only_since_compaction=True,
@@ -3012,7 +3017,7 @@ def _ws_event_error(event: Mapping[str, object]) -> object:
 
 
 def _replayable_input_items(items: Sequence[object], model: str, custom_llm_provider: str | None) -> object:
-    sendable_items: Final = [item for item in items if not is_gemini_web_search_call(item)]
+    sendable_items: Final = [item for item in items if not _providers.is_gemini_web_search_call(item)]
     return replayable_responses_input(
         responses_input_without_foreign_thought_signatures(
             ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(sendable_items)),

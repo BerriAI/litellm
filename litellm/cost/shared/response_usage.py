@@ -7,12 +7,14 @@ from typing_extensions import TypedDict, assert_never
 
 import litellm
 from litellm import verbose_logger
+from litellm._lazy_imports import resolve_lazy_attribute
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE as _ATTRIBUTE_VALUE
 from litellm.cost.shared.constants import SupportsGet as _SupportsGet
 from litellm.cost.shared.constants import SupportsGetWithDefault as _SupportsGetWithDefault
 from litellm.cost.shared.usage import InteractionsUsageObjectTransformation, TranscriptionUsageObjectTransformation
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
+from litellm.litellm_core_utils.loaded_types import is_instance_of_loaded
 from litellm.litellm_core_utils.service_tier_utils import GEMINI_TRAFFIC_TYPE_SERVICE_TIERS
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.rust_bridge._rust import billable_service_tier
@@ -25,7 +27,6 @@ from litellm.types.decisions import (
     OpenAIDecisionUsage,
 )
 from litellm.types.extraction import ExtractionResponse, ExtractionUsage
-from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
@@ -57,8 +58,8 @@ def get_response_model(completion_response: object) -> str | None:
     if completion_response is None:
         return None
 
-    if isinstance(completion_response, InteractionsAPIResponse):
-        return completion_response.model or completion_response.agent
+    if is_instance_of_loaded(completion_response, "litellm.types.interactions.generated", "InteractionsAPIResponse"):
+        return getattr(completion_response, "model", None) or getattr(completion_response, "agent", None)
     if isinstance(completion_response, BaseModel):
         return getattr(completion_response, "model", None)
     elif isinstance(completion_response, dict):
@@ -367,3 +368,7 @@ _infer_call_type = infer_call_type
 
 def attribute_value(obj: object, name: str) -> object:
     return _ATTRIBUTE_VALUE.validate_python(getattr(obj, name))
+
+
+def __getattr__(name: str) -> object:
+    return resolve_lazy_attribute(__name__, name)

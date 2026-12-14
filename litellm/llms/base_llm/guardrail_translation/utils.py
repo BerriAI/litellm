@@ -15,6 +15,8 @@ from typing import (
 from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.llms.base_llm.guardrail_translation.stream_items import stream_item_field as stream_item_field
+from litellm.llms.base_llm.guardrail_translation.stream_items import stream_item_items as stream_item_items
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
@@ -156,13 +158,6 @@ def blocked_responses_api_usage(original_response: object) -> ResponseAPIUsage:
     )
 
 
-def stream_item_field(item: object, field: str) -> object | None:
-    fields: Final = _dict_or_none(item)
-    if fields is not None:
-        return fields.get(field)
-    return getattr(item, field, None)
-
-
 MessageTextSlot: TypeAlias = tuple[int, int | None] | tuple[int, int, Literal["style"]]
 
 
@@ -273,11 +268,6 @@ def choice_refusal(choice: object) -> str | None:
 def stream_item_fingerprint(item: object) -> str:
     plain: Final = item.model_dump() if isinstance(item, BaseModel) else item
     return json.dumps(plain, sort_keys=True, default=str)
-
-
-def stream_item_items(item: object, field: str) -> tuple[object, ...]:
-    value: Final = stream_item_field(item, field)
-    return tuple(value) if isinstance(value, (list, tuple)) else ()
 
 
 def blocked_chat_stream_usage(original_response: object) -> tuple[int, int]:

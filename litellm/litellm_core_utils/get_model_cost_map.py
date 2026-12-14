@@ -310,11 +310,14 @@ def _rows_with_rules_set(installed: RustInstalled) -> dict[str, dict[str, object
 def adopt_model_cost_map(new_model_cost_map: dict) -> int:  # mutable-ok: main's signature, the dict goes live
     """Publishes the table, then writes router rows and kept registrations onto it."""
     import litellm
-    from litellm import utils
 
     model_cost_table.publish(new_model_cost_map)
     litellm.install_known_models(new_model_cost_map)
-    utils.reapply_runtime_model_cost_registrations()
+    reapply_registrations: Final = getattr(
+        sys.modules.get("litellm.utils"), "reapply_runtime_model_cost_registrations", None
+    )
+    if callable(reapply_registrations):
+        reapply_registrations()
     return len(new_model_cost_map)
 
 

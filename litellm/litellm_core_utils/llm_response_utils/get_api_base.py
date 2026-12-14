@@ -5,13 +5,13 @@ from typing_extensions import TypedDict
 import litellm
 from litellm import verbose_logger
 from litellm.exceptions import BadRequestError
+from litellm.types.generic_litellm_params import LiteLLM_Params
 
 from ...litellm_core_utils.core_helpers import json_contains, keyword_arguments
 from ...litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     get_llm_provider,
 )
-from ...types.router import LiteLLM_Params
 
 
 class _LiteLLMParamsFields(TypedDict, total=False, extra_items=object):
