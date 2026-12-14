@@ -2582,8 +2582,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 system_prompt_indices.append(idx)
                 system_message_block = ChatCompletionSystemMessage(**message)
                 if isinstance(system_message_block["content"], str):
-                    # Skip empty text blocks - Anthropic API raises errors for empty text
-                    if not system_message_block["content"]:
+                    if not system_message_block["content"].strip():
                         continue
                     if self.should_strip_billing_metadata() and system_message_block["content"].startswith(
                         ANTHROPIC_BILLING_METADATA_PREFIX
@@ -2598,9 +2597,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     anthropic_system_message_list.append(anthropic_system_message_content)
                 elif isinstance(message["content"], list):
                     for _content in message["content"]:
-                        # Skip empty text blocks - Anthropic API raises errors for empty text
                         text_value = _content.get("text")
-                        if _content.get("type") == "text" and not text_value:
+                        if _content.get("type") == "text" and not (isinstance(text_value, str) and text_value.strip()):
                             continue
                         if (
                             self.should_strip_billing_metadata()
