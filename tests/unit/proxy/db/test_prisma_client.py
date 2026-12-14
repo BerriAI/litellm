@@ -8,13 +8,15 @@ import sys
 import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
+from importlib.machinery import ModuleSpec
+from types import ModuleType
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 import time_machine
-from litellm._logging import verbose_proxy_logger
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.prisma_client import (
     PrismaManager,
     PrismaWrapper,
@@ -27,8 +29,16 @@ from litellm.proxy.db.prisma_client import (
 @pytest.fixture(autouse=True)
 def mock_prisma_binary():
     """Mock prisma.Prisma to avoid requiring generated Prisma binaries for unit tests."""
-    mock_module = MagicMock()
-    with patch.dict(sys.modules, {"prisma": mock_module}):
+    import prisma as installed_prisma
+
+    mock_module = ModuleType("prisma")
+    mock_module.__spec__ = ModuleSpec("prisma", loader=None, is_package=True)
+    mock_module.__path__ = list(installed_prisma.__path__)
+    setattr(mock_module, "Prisma", MagicMock())
+    mock_types_module = ModuleType("prisma.types")
+    mock_types_module.__spec__ = ModuleSpec("prisma.types", loader=None)
+    setattr(mock_types_module, "DatasourceOverride", MagicMock())
+    with patch.dict(sys.modules, {"prisma": mock_module, "prisma.types": mock_types_module}):
         yield mock_module
 
 
@@ -219,6 +229,7 @@ def fake_postgres_connection(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     import psycopg
 
     connection_context = MagicMock()
+    connection_context.__enter__.return_value.execute.return_value.fetchone.return_value = None
     monkeypatch.setenv("DATABASE_URL", "postgresql://localhost/litellm")
     monkeypatch.setattr(psycopg, "connect", MagicMock(return_value=connection_context))
     return connection_context
@@ -232,7 +243,9 @@ def test_run_postgres_sql_uses_autocommit_and_prisma_connection_options():
         run_postgres_sql(
             "CREATE UNIQUE INDEX CONCURRENTLY generated_alias_idx ON tokens (key_alias)",
             database_url=(
-                "postgresql://localhost/litellm?schema=tenant&connection_limit=5&pool_timeout=10&sslmode=require"
+                "postgresql://localhost/litellm?schema=tenant&connection_limit=5&pool_timeout=10"
+                "&max_idle_connection_lifetime=300&sslmode=require"
+                "&options=-c%20statement_timeout%3D600000%20-c%20lock_timeout%3D10000"
             ),
             schema="fallback",
             timeout=45.0,
@@ -242,10 +255,12 @@ def test_run_postgres_sql_uses_autocommit_and_prisma_connection_options():
     assert mock_connect.call_args.kwargs["host"] == "localhost"
     assert mock_connect.call_args.kwargs["dbname"] == "litellm"
     assert mock_connect.call_args.kwargs["sslmode"] == "require"
+    assert mock_connect.call_args.kwargs["options"] == ("-c statement_timeout=600000 -c lock_timeout=10000")
     assert mock_connect.call_args.kwargs["connect_timeout"] == "10"
     assert "schema" not in mock_connect.call_args.kwargs
     assert "connection_limit" not in mock_connect.call_args.kwargs
     assert "pool_timeout" not in mock_connect.call_args.kwargs
+    assert "max_idle_connection_lifetime" not in mock_connect.call_args.kwargs
     execute_calls = connection.execute.call_args_list
     assert len(execute_calls) == 4
     assert execute_calls[0].args[0].as_string(None) == 'SET search_path TO "tenant"'
@@ -303,6 +318,50 @@ def test_run_postgres_sql_wraps_psycopg_errors():
             schema="public",
             timeout=45.0,
         )
+
+
+def test_run_postgres_sql_recovers_an_invalid_concurrent_index():
+    from litellm_proxy_extras.prisma_toolchain import run_postgres_sql
+
+    with patch("psycopg.connect") as mock_connect:
+        connection = mock_connect.return_value.__enter__.return_value
+        connection.execute.return_value.fetchone.return_value = (False,)
+        run_postgres_sql(
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS generated_alias_idx ON tokens (key_alias)",
+            database_url="postgresql://localhost/litellm?schema=tenant",
+            schema="public",
+            timeout=45.0,
+            recover_invalid_index="generated_alias_idx",
+        )
+
+    execute_calls = connection.execute.call_args_list
+    assert execute_calls[3].args[0].strip().startswith("SELECT pg_index.indisvalid")
+    assert execute_calls[3].args[1] == ("tenant", "generated_alias_idx")
+    assert execute_calls[4].args[0].as_string(None) == (
+        'DROP INDEX CONCURRENTLY IF EXISTS "tenant"."generated_alias_idx"'
+    )
+    assert execute_calls[5].args == (
+        "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS generated_alias_idx ON tokens (key_alias)",
+    )
+
+
+def test_run_postgres_sql_keeps_a_valid_existing_index():
+    from litellm_proxy_extras.prisma_toolchain import run_postgres_sql
+
+    with patch("psycopg.connect") as mock_connect:
+        connection = mock_connect.return_value.__enter__.return_value
+        connection.execute.return_value.fetchone.return_value = (True,)
+        run_postgres_sql(
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS generated_alias_idx ON tokens (key_alias)",
+            database_url="postgresql://localhost/litellm",
+            schema="public",
+            timeout=45.0,
+            recover_invalid_index="generated_alias_idx",
+        )
+
+    execute_calls = connection.execute.call_args_list
+    assert len(execute_calls) == 5
+    assert execute_calls[-1].args[0].startswith("CREATE UNIQUE INDEX CONCURRENTLY")
 
 
 def test_db_push_applies_replica_identity_full_when_requested(
@@ -539,10 +598,14 @@ async def test_respawned_worker_connecting_logs_no_expired_token_warning(
     monkeypatch.setenv("DATABASE_URL", _db_url_with_token(_entra_jwt(-60)))
     wrapper: Final = _azure_wrapper(_entra_jwt(3600))
     wrapper._original_prisma.is_connected = Mock(return_value=False)
+    wrapper._original_prisma.connect = AsyncMock()
     _record_db_url_at_connect(wrapper)
     client.db = wrapper
 
-    with _capturing_proxy_logs(caplog, logging.WARNING):
+    with (
+        patch("litellm.proxy.db.prisma_engine.initialize_query_engine"),
+        _capturing_proxy_logs(caplog, logging.WARNING),
+    ):
         await client.connect()
         await asyncio.sleep(0)
 
@@ -882,7 +945,9 @@ def test_db_push_retries_when_generated_alias_index_creation_fails(
 
     connect_calls: list[dict[str, object]] = []
 
-    def fail_once(**kwargs: object) -> MagicMock:
+    def fail_once(*args: object, **kwargs: object) -> MagicMock:
+        if args:
+            return fake_postgres_connection
         connect_calls.append(kwargs)
         if len(connect_calls) == 1:
             raise psycopg.OperationalError("connection failed")
@@ -890,6 +955,7 @@ def test_db_push_retries_when_generated_alias_index_creation_fails(
 
     monkeypatch.setattr(psycopg, "connect", fail_once)
     monkeypatch.setattr("litellm.proxy.db.prisma_client.time.sleep", lambda _: None)
+    monkeypatch.setenv("LITELLM_PRISMA_COMMAND_TIMEOUT", "10")
 
     assert PrismaManager.setup_database(use_migrate=False) is True
     assert len(connect_calls) == 2

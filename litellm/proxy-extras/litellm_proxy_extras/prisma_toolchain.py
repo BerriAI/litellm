@@ -48,7 +48,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Final
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from litellm_proxy_extras._logging import logger
 
@@ -109,6 +109,7 @@ def run_postgres_sql(
     database_url: str,
     schema: str,
     timeout: float,
+    recover_invalid_index: str | None = None,
 ) -> None:
     """Run SQL on an autocommit connection so CREATE INDEX CONCURRENTLY can execute."""
     import psycopg
@@ -129,6 +130,7 @@ def run_postgres_sql(
         prisma_parameters: Final = frozenset(
             {
                 "connection_limit",
+                "max_idle_connection_lifetime",
                 "pgbouncer",
                 "pool_timeout",
                 "schema",
@@ -159,7 +161,7 @@ def run_postgres_sql(
                 parsed_url.scheme,
                 parsed_url.netloc,
                 parsed_url.path,
-                urlencode(connection_parameters),
+                urlencode(connection_parameters, quote_via=quote),
                 parsed_url.fragment,
             )
         )
@@ -176,9 +178,29 @@ def run_postgres_sql(
                 "SELECT set_config('statement_timeout', %s, false)",
                 (f"{timeout}s",),
             )
+            if recover_invalid_index is not None:
+                index_status: Final = connection.execute(
+                    """
+                    SELECT pg_index.indisvalid
+                    FROM pg_catalog.pg_class AS index_class
+                    JOIN pg_catalog.pg_namespace AS index_namespace
+                        ON index_namespace.oid = index_class.relnamespace
+                    JOIN pg_catalog.pg_index
+                        ON pg_index.indexrelid = index_class.oid
+                    WHERE index_namespace.nspname = %s
+                        AND index_class.relname = %s
+                    """,
+                    (url_schema, recover_invalid_index),
+                ).fetchone()
+                if index_status is not None and index_status[0] is False:
+                    connection.execute(
+                        sql.SQL("DROP INDEX CONCURRENTLY IF EXISTS {}").format(
+                            sql.Identifier(url_schema, recover_invalid_index)
+                        )
+                    )
             connection.execute(statement)
     except psycopg.Error as error:
-        raise PostgresExecutionError("PostgreSQL migration SQL execution failed") from error
+        raise PostgresExecutionError(f"PostgreSQL migration SQL execution failed: {error}") from error
 
 
 def prisma_command_timeout() -> float:

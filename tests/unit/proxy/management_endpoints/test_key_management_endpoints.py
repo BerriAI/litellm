@@ -26679,6 +26679,7 @@ class TestAutomaticKeyAliasGeneration:
     async def test_user_creation_retries_after_database_alias_conflict_without_reinserting_user(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from copy import deepcopy
         from types import SimpleNamespace
 
         from litellm.proxy._types import NewUserRequest
@@ -26693,13 +26694,17 @@ class TestAutomaticKeyAliasGeneration:
                 super().__init__("Unique constraint failed")
                 self.meta = {"target": ["key_alias"]}
 
-        prisma_client.insert_data = AsyncMock(
-            side_effect=[
-                SimpleNamespace(models=[]),
-                UniqueViolationError(),
-                SimpleNamespace(token="hashed-token", litellm_budget_table=None, object_permission=None),
-            ]
-        )
+        inserted_rows: list[tuple[str, dict[str, object]]] = []
+
+        async def insert_data(*, data: Mapping[str, object], table_name: str, **kwargs: object) -> SimpleNamespace:
+            inserted_rows.append((table_name, deepcopy(dict(data))))
+            if table_name == "user":
+                return SimpleNamespace(models=[])
+            if sum(name == "key" for name, _ in inserted_rows) == 1:
+                raise UniqueViolationError()
+            return SimpleNamespace(token="hashed-token", litellm_budget_table=None, object_permission=None)
+
+        prisma_client.insert_data = AsyncMock(side_effect=insert_data)
         data: Final = NewUserRequest(user_id="new-user", key_alias="dashboard")
         data_json: Final = data.model_dump(exclude_unset=True)
 
@@ -26712,13 +26717,14 @@ class TestAutomaticKeyAliasGeneration:
             generate_key_kwargs={"actor": None, "llm_router": None, "key_writer": None},
         )
 
-        insert_calls: Final = tuple(prisma_client.insert_data.await_args_list)
-        assert tuple(call.kwargs["table_name"] for call in insert_calls) == ("user", "key", "key")
-        first_key_alias: Final = insert_calls[1].kwargs["data"]["key_alias"]
-        second_key_alias: Final = insert_calls[2].kwargs["data"]["key_alias"]
+        assert tuple(name for name, _ in inserted_rows) == ("user", "key", "key")
+        first_key_data: Final = inserted_rows[1][1]
+        second_key_data: Final = inserted_rows[2][1]
+        first_key_alias: Final = first_key_data["key_alias"]
+        second_key_alias: Final = second_key_data["key_alias"]
         assert first_key_alias != second_key_alias
-        assert insert_calls[1].kwargs["data"]["key_alias_generated"] is True
-        assert insert_calls[2].kwargs["data"]["key_alias_generated"] is True
+        assert first_key_data["key_alias_generated"] is True
+        assert second_key_data["key_alias_generated"] is True
         assert result["user_id"] == "new-user"
         assert result["token_id"] == "hashed-token"
         assert data.key_alias == second_key_alias

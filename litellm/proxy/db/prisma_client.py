@@ -16,10 +16,9 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final, Protocol, TypeVar
 
-from litellm._logging import verbose_proxy_logger
-from litellm.secret_managers.main import str_to_bool
 from pydantic import TypeAdapter
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_url_settings import add_missing_query_params, token_refresh_params_from_url
 from litellm.proxy.db.log_db_metrics import db_io_claimed, record_db_io
@@ -33,16 +32,18 @@ from litellm.proxy.db.token_auth import (
     parse_database_token_expiration,
     parse_iam_endpoint_from_url,
 )
+from litellm.secret_managers.main import str_to_bool
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from types import TracebackType
 
-    from litellm.repositories.prisma_protocols import TableActions
     from prisma import Prisma
     from prisma import models as prisma_models
     from prisma.types import HttpConfig
     from typing_extensions import Self
+
+    from litellm.repositories.prisma_protocols import TableActions
 
     _DEFAULT_TX_MAX_WAIT: Final = timedelta(seconds=2)
     _DEFAULT_TX_TIMEOUT: Final = timedelta(seconds=5)
@@ -212,6 +213,7 @@ if TYPE_CHECKING:
 
 _ENVIRONMENT_VARIABLES_REVISION_MIGRATION: Final = "20261015120000_add_environment_variables_revision_trigger"
 _GENERATED_KEY_ALIAS_INDEX_MIGRATION: Final = "20261213000000_add_unique_generated_key_alias_index"
+_GENERATED_KEY_ALIAS_INDEX_NAME: Final = "LiteLLM_VerificationToken_generated_key_alias_key"
 
 __all__ = (
     "IAMEndpoint",
@@ -1291,6 +1293,7 @@ class PrismaManager:
             database_url=database_url,
             schema=os.getenv("DATABASE_SCHEMA", "public"),
             timeout=prisma_command_timeout(),
+            recover_invalid_index=_GENERATED_KEY_ALIAS_INDEX_NAME,
         )
 
     @staticmethod
