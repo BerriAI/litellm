@@ -37,9 +37,12 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
+from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param, relayed_provider_specific_fields
+from litellm.proxy.common_utils.responses_stream_errors import responses_failure_error
 from litellm.responses.streaming_iterator import (
     _ERROR_CODE_HTTP_STATUS,
     BaseResponsesAPIStreamingIterator,
@@ -47,6 +50,7 @@ from litellm.responses.streaming_iterator import (
     ResponsesWebSocketStreaming,
     SyncResponsesAPIStreamingIterator,
     _status_code_for_error_fields,
+    map_stream_error_to_exception,
 )
 from litellm.utils import ProviderConfigManager
 from litellm.types.utils import StandardLoggingPayload
@@ -1137,3 +1141,102 @@ async def test_untyped_mid_stream_error_chunk_raises_the_upstream_error(provider
     assert "The server had an error while processing your request" in str(exc_info.value.original_exception)
     assert exc_info.value.status_code >= 500
     assert exc_info.value.generated_content == "partial "
+
+
+_MANTLE_TEXT_DELTA: Final = {
+    "type": "response.output_text.delta",
+    "item_id": "msg_1",
+    "output_index": 0,
+    "content_index": 0,
+    "delta": "Searching ",
+    "sequence_number": 1,
+}
+_MANTLE_ACCESS_DENIED_ERROR_EVENT: Final = {
+    "type": "error",
+    "sequence_number": 2,
+    "error": {
+        "code": "access_denied",
+        "message": "Access denied.",
+        "param": None,
+        "type": "permission_denied_error",
+    },
+}
+_MANTLE_FAILED_RESPONSE: Final = {
+    "id": "resp_mantle",
+    "object": "response",
+    "created_at": 1790000000,
+    "status": "failed",
+    "model": "openai.gpt-6.2-sol",
+    "output": [],
+}
+_MANTLE_ACCESS_DENIED_FAILED_EVENT: Final = {
+    "type": "response.failed",
+    "sequence_number": 3,
+    "response": {**_MANTLE_FAILED_RESPONSE, "error": {"code": "access_denied", "message": "Access denied."}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "denial",
+    (
+        _MANTLE_ACCESS_DENIED_ERROR_EVENT,
+        {
+            **_MANTLE_ACCESS_DENIED_ERROR_EVENT,
+            "error": {"message": "Access denied.", "type": "permission_denied_error"},
+        },
+        _MANTLE_ACCESS_DENIED_FAILED_EVENT,
+    ),
+    ids=("error", "error type only", "response.failed"),
+)
+async def test_mantle_mid_stream_access_denied_raises_the_403_the_non_streamed_call_raises(
+    denial: Mapping[str, object],
+) -> None:
+    iterator: Final = _real_config_iterator("bedrock_mantle", "openai.gpt-6.2-sol", (_MANTLE_TEXT_DELTA, denial))
+    stream: Final = aiter(iterator)
+    assert (await anext(stream)).type == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        await anext(stream)
+    assert exc_info.value.status_code == 403
+    assert not isinstance(exc_info.value, MidStreamFallbackError)
+    assert "Access denied." in str(exc_info.value)
+
+
+@pytest.mark.parametrize("status_code", (400, 401, 403, 404, 408, 429, 500, 503))
+def test_reading_back_the_proxys_own_failure_error_keeps_its_http_status(status_code: int) -> None:
+    upstream_failure: Final = mapped_stream_exception(
+        BaseLLMException(status_code=status_code, message=f"upstream returned {status_code}"), "gpt-5", "openai", None
+    )
+    read_back: Final = map_stream_error_to_exception(responses_failure_error(upstream_failure), "gpt-5", "openai")
+    read_status: Final = getattr(read_back, "status_code", None)
+    assert isinstance(read_status, int)
+    assert (read_status == status_code) if status_code < 500 else (read_status >= 500), read_back
+
+
+_REQUEST_TIMEOUT_ERROR: Final = {"code": "request_timeout", "message": "The upstream call took too long."}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "timeout_event",
+    (
+        {"type": "error", "sequence_number": 2, "error": _REQUEST_TIMEOUT_ERROR},
+        {
+            "type": "response.failed",
+            "sequence_number": 2,
+            "response": {**_MANTLE_FAILED_RESPONSE, "error": _REQUEST_TIMEOUT_ERROR},
+        },
+    ),
+    ids=("error", "response.failed"),
+)
+async def test_mid_stream_request_timeout_stays_retriable_as_a_408_timeout(timeout_event: Mapping[str, object]) -> None:
+    iterator: Final = _real_config_iterator("bedrock_mantle", "openai.gpt-6.2-sol", (_MANTLE_TEXT_DELTA, timeout_event))
+    stream: Final = aiter(iterator)
+    assert (await anext(stream)).type == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA
+
+    with pytest.raises(MidStreamFallbackError) as exc_info:
+        await anext(stream)
+    assert type(exc_info.value.original_exception) is litellm.Timeout
+    assert exc_info.value.original_exception.status_code == 408
+    assert exc_info.value.status_code == 408

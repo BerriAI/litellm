@@ -111,7 +111,11 @@ from litellm.types.responses.streaming_websocket import (
     ResponsesWsTurnTokenReserver,
 )
 from litellm.types.utils import CallTypes, ModelResponse
-from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
+from litellm.utils import (
+    async_post_call_success_deployment_hook,
+    responses_input_without_foreign_thought_signatures,
+    should_retry,
+)
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler
@@ -330,6 +334,12 @@ _ERROR_CODE_HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType(
         "image_file_not_found": 400,
         "invalid_request_error": 400,
         "invalid_api_key": 401,
+        "authentication_error": 401,
+        "permission_error": 403,
+        "permission_denied_error": 403,
+        "access_denied": 403,
+        "not_found_error": 404,
+        "request_timeout": 408,
         "context_length_exceeded": 400,
         "content_policy_violation": 400,
         "cyber_policy": 400,
@@ -442,7 +452,7 @@ def _mid_stream_fallback_eligible(mapped_exception: Exception) -> bool:
     if isinstance(mapped_exception, litellm.ContentPolicyViolationError):
         return True
     status_code: Final = getattr(mapped_exception, "status_code", None)
-    return not isinstance(status_code, int) or status_code >= 500 or status_code == 429
+    return not isinstance(status_code, int) or should_retry(status_code)
 
 
 PRE_OUTPUT_LIFECYCLE_EVENT_TYPES: Final = frozenset({"response.created", "response.in_progress", "response.queued"})
