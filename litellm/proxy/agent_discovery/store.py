@@ -1,5 +1,5 @@
 import os
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from queue import Empty, LifoQueue
@@ -195,3 +195,79 @@ class Store:
                    last_error = CASE WHEN failures > 0 AND coalesce(retry_until, due) > now() THEN last_error END WHERE name = %s""",
             (definition, name),
         )
+
+    def reconcile(self, desired: Mapping[str, Source], installation: UUID, revision: int) -> None:
+        if revision < 1:
+            raise ValueError("invalid installation or revision")
+        with self.connection() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(56290311)")
+            for name, source in sorted(desired.items()):
+                self._put(conn, name, source, True, installation, revision)
+
+    def set_retired(self, name: str, installation: UUID, expected_revision: int, retired: bool) -> None:
+        with self.connection() as conn:
+            row: Final = conn.execute(
+                """UPDATE discovery.source SET retired = %s, epoch = epoch + 1, needs_refresh = true,
+                       config_revision = coalesce(config_revision, revision),
+                       revision = revision + 1, lease_until = NULL
+                   WHERE name = %s AND managed AND installation = %s AND revision = %s AND retired <> %s
+                   RETURNING scan, revision""",
+                (retired, name, installation, expected_revision, retired),
+            ).fetchone()
+            if not row:
+                raise ValueError("source ownership, state or revision conflict")
+            if row["scan"]:
+                conn.execute(
+                    "UPDATE discovery.run SET status = 'cancelled', finished_at = now() WHERE id = %s",
+                    (row["scan"],),
+                )
+                conn.execute(
+                    """UPDATE discovery.source SET scan = NULL, continuation = NULL, pages = 0, seen = '{}'
+                       WHERE name = %s""",
+                    (name,),
+                )
+            conn.execute(
+                """INSERT INTO discovery.lifecycle(source, installation, revision, retired)
+                   VALUES (%s, %s, %s, %s)""",
+                (name, installation, row["revision"], retired),
+            )
+
+    @staticmethod
+    def _remove(conn: Connection, name: str) -> None:
+        # Hold the source lock until commit but keep each cleanup statement small.
+        while True:
+            runs = conn.execute("SELECT id FROM discovery.run WHERE source = %s LIMIT 100", (name,)).fetchall()
+            if not runs:
+                break
+            run_ids = [row["id"] for row in runs]
+            while True:
+                deleted = conn.execute(
+                    """DELETE FROM discovery.agent WHERE (scan, external_id) IN (
+                           SELECT scan, external_id FROM discovery.agent
+                           WHERE scan = ANY(%s::uuid[]) LIMIT 1000)""",
+                    (run_ids,),
+                )
+                if deleted.rowcount < 1000:
+                    break
+            conn.execute("DELETE FROM discovery.run WHERE id = ANY(%s::uuid[])", (run_ids,))
+        conn.execute("DELETE FROM discovery.source WHERE name = %s", (name,))
+
+    def delete(self, name: str) -> None:
+        with self.connection() as conn:
+            if not conn.execute(
+                "SELECT name FROM discovery.source WHERE name = %s AND NOT managed FOR UPDATE", (name,)
+            ).fetchone():
+                raise ValueError("source missing or managed by Helm")
+            self._remove(conn, name)
+            conn.execute("UPDATE discovery.publication SET generation = gen_random_uuid()")
+
+    def sync(self, name: str) -> None:
+        with self.connection() as conn:
+            if not conn.execute(
+                """UPDATE discovery.source SET due = now() WHERE name = %s AND definition->>'enabled' = 'true'
+                   AND NOT retired AND scan IS NULL AND (failures = 0 OR due <= now())
+                   AND NOT EXISTS (SELECT 1 FROM discovery.cooldown
+                                   WHERE scope = discovery.scope_key(definition) AND deadline > now())""",
+                (name,),
+            ).rowcount:
+                raise ValueError("source missing, disabled, busy or cooling down")
