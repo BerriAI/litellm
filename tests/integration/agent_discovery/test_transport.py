@@ -1,4 +1,5 @@
 import secrets
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
@@ -12,9 +13,9 @@ TOKEN = secrets.token_hex(20)
 
 
 @pytest.fixture(scope="module")
-def endpoint():
+def endpoint() -> Iterator[str]:
     class Listing(BaseHTTPRequestHandler):
-        def do_GET(self):
+        def do_GET(self) -> None:
             route = urlsplit(self.path)
             if self.headers.get("Authorization") != f"Bearer {TOKEN}" or parse_qs(route.query) != {"after": ["+/="]}:
                 self.send_error(400)
@@ -41,7 +42,7 @@ def endpoint():
             thread.join()
 
 
-def test_bearer_and_opaque_continuation_round_trip(endpoint):
+def test_bearer_and_opaque_continuation_round_trip(endpoint: str) -> None:
     assert _get(endpoint + "200", {"after": "+/="}, TOKEN) == {"data": []}
 
 
@@ -57,19 +58,19 @@ def test_bearer_and_opaque_continuation_round_trip(endpoint):
         ("oversized", ValueError),
     ],
 )
-def test_failed_reads_are_never_empty_inventories(endpoint, route, error):
+def test_failed_reads_are_never_empty_inventories(endpoint: str, route: str, error: type[Exception]) -> None:
     with pytest.raises(error):
         _get(endpoint + route, {"after": "+/="}, TOKEN)
 
 
-def test_throttle_preserves_retry_after(endpoint):
+def test_throttle_preserves_retry_after(endpoint: str) -> None:
     with pytest.raises(Throttled) as ex:
         _get(endpoint + "429", {"after": "+/="}, TOKEN)
     assert ex.value.retry_after == 42
 
 
 @pytest.mark.parametrize("cursor", [None, "continue"])
-def test_empty_vertex_page_preserves_continuation(cursor):
+def test_empty_vertex_page_preserves_continuation(cursor: str | None) -> None:
     source = Source(provider="vertex_ai", project="demo-cloud", region="us-central1")
     page = parse(source, None, {"nextPageToken": cursor} if cursor else {})
     assert page.agents == ()
@@ -77,7 +78,7 @@ def test_empty_vertex_page_preserves_continuation(cursor):
 
 
 @pytest.mark.parametrize("body", [{"error": {}}, {"reasoningEngines": None}, {"other": []}])
-def test_invalid_vertex_payload_cannot_clear_previous_inventory(body):
+def test_invalid_vertex_payload_cannot_clear_previous_inventory(body: object) -> None:
     source = Source(provider="vertex_ai", project="demo-cloud", region="us-central1")
     with pytest.raises(ValueError, match=r"invalid listing"):
         parse(source, None, body)

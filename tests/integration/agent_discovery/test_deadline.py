@@ -50,3 +50,21 @@ def client(*args, **kwargs): return Client()
 """)
         page = deadline.fetch(Source(provider="aws_agentcore", region="us-east-1"), None)
         assert page.agents == () and page.cursor is None
+
+
+def test_non_ascii_provider_output_survives_ascii_worker_locale(tmp_path, monkeypatch):
+    from litellm.proxy.agent_discovery.deadline import fetch
+
+    (tmp_path / "boto3.py").write_text("""
+class Client:
+    def list_agent_runtimes(self, **kwargs):
+        return {"agentRuntimes": [{"agentRuntimeId": "demo-abcdefghij", "agentRuntimeVersion": "1", "agentRuntimeName": "Café"}]}
+    def get_agent_runtime(self, **kwargs):
+        return {**kwargs, "protocolConfiguration": {"serverProtocol": "HTTP"}}
+    def close(self): pass
+def client(*args, **kwargs): return Client()
+""")
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path), *sys.path]))
+    page = fetch(Source(provider="aws_agentcore", region="us-east-1"), None)
+    assert [a.name for a in page.agents] == ["Café"]
