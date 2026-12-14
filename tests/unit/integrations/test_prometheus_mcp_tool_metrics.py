@@ -8,10 +8,13 @@ Run with:
     uv run pytest tests/unit/integrations/test_prometheus_mcp_tool_metrics.py -v
 """
 
-from typing import get_args
+import datetime
+from typing import Final, get_args
 from unittest.mock import MagicMock
 
 import pytest
+from prometheus_client import REGISTRY
+from prometheus_client.samples import Sample
 
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.types.integrations.prometheus import (
@@ -25,6 +28,7 @@ from litellm.types.integrations.prometheus import (
 MCP_METRICS = (
     "litellm_mcp_tool_calls_total",
     "litellm_mcp_tool_call_spend_metric",
+    "litellm_mcp_tool_call_failures_total",
 )
 
 
@@ -270,6 +274,102 @@ class TestIncrementMCPToolCallMetrics:
         labels_passed = logger.litellm_mcp_tool_calls_total.labels.call_args
         assert labels_passed.kwargs["mcp_tool_name"] == "standalone_tool"
         assert labels_passed.kwargs["mcp_server_name"] is None
+
+
+def _clear_prometheus_registry() -> None:
+    for collector in list(REGISTRY._collector_to_names.keys()):  # pyright: ignore[reportPrivateUsage]  # the client keeps no public list
+        REGISTRY.unregister(collector)
+
+
+def _tool_samples(metric_name: str) -> list[Sample]:
+    return [sample for metric in REGISTRY.collect() for sample in metric.samples if sample.name == metric_name]
+
+
+def _tool_counts(metric_name: str) -> dict[tuple[str, str], float]:
+    return {
+        (sample.labels["mcp_server_name"], sample.labels["mcp_tool_name"]): sample.value
+        for sample in _tool_samples(metric_name)
+    }
+
+
+def _logged_call(mcp_tool_call_metadata: dict[str, object] | None, status: str) -> dict[str, object]:
+    payload: Final = _make_payload(response_cost=0.0)
+    return {
+        **payload,
+        "id": "call-1",
+        "call_type": "call_mcp_tool",
+        "status": status,
+        "startTime": 1.0,
+        "endTime": 2.0,
+        "completionStartTime": 2.0,
+        "end_user": None,
+        "cache_hit": False,
+        "response": {},
+        "model_parameters": {},
+        "hidden_params": {"litellm_overhead_time_ms": None, "additional_headers": None},
+        "metadata": {**payload["metadata"], "mcp_tool_call_metadata": mcp_tool_call_metadata},
+    }
+
+
+def _tool_call_metadata(server: str, tool: str) -> dict[str, object]:
+    return {"name": tool, "mcp_server_name": server, "namespaced_tool_name": f"{server}/{tool}", "arguments": {}}
+
+
+async def _log_failed_call(logger: PrometheusLogger, mcp_tool_call_metadata: dict[str, object] | None) -> None:
+    now: Final = datetime.datetime(2026, 12, 13, 11, 0, 0)
+    kwargs: Final = {
+        "model": "MCP: slack-conversations_replies",
+        "litellm_params": {"metadata": {}},
+        "standard_logging_object": _logged_call(mcp_tool_call_metadata, "failure"),
+        "exception": Exception("channel_not_found"),
+        "stream": False,
+        "start_time": now,
+        "end_time": now,
+    }
+    await logger.async_log_failure_event(kwargs, None, now, now)
+
+
+async def _log_successful_call(logger: PrometheusLogger, mcp_tool_call_metadata: dict[str, object]) -> None:
+    now: Final = datetime.datetime(2026, 12, 13, 11, 0, 0)
+    kwargs: Final = {
+        "model": "MCP: slack-conversations_history",
+        "litellm_params": {"metadata": {}},
+        "standard_logging_object": _logged_call(mcp_tool_call_metadata, "success"),
+        "stream": False,
+        "start_time": now,
+        "api_call_start_time": now,
+        "completion_start_time": now,
+        "end_time": now,
+    }
+    await logger.async_log_success_event(kwargs, None, now, now)
+
+
+@pytest.fixture
+def prometheus_logger():
+    _clear_prometheus_registry()
+    yield PrometheusLogger()
+    _clear_prometheus_registry()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_tool_call_counts_as_a_call_and_a_failure_of_its_tool(prometheus_logger):
+    await _log_failed_call(prometheus_logger, _tool_call_metadata("slack", "conversations_replies"))
+    await _log_failed_call(prometheus_logger, _tool_call_metadata("slack", "conversations_replies"))
+    await _log_successful_call(prometheus_logger, _tool_call_metadata("slack", "conversations_history"))
+
+    assert _tool_counts("litellm_mcp_tool_call_failures_total") == {("slack", "conversations_replies"): 2.0}
+    assert _tool_counts("litellm_mcp_tool_calls_total") == {
+        ("slack", "conversations_replies"): 2.0,
+        ("slack", "conversations_history"): 1.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_failed_call_that_is_no_tool_call_counts_no_tool_metric(prometheus_logger):
+    await _log_failed_call(prometheus_logger, None)
+
+    assert _tool_samples("litellm_mcp_tool_call_failures_total") == []
+    assert _tool_samples("litellm_mcp_tool_calls_total") == []
 
 
 if __name__ == "__main__":
