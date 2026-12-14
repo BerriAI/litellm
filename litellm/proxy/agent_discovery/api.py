@@ -84,7 +84,7 @@ def _sources(app: APIRouter, store: Inventory) -> None:
     def _configure(
         name: Name, definition: Source, expected_revision: int | None = Query(None, ge=0)
     ) -> Mapping[str, object]:
-        return store.put(name, definition, expected_revision)
+        return store.put(name, definition, expected_revision, create_only=expected_revision is None)
 
     app.put("/v1/discovery/sources/{name}")(_configure)
 

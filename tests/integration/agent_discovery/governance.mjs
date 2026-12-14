@@ -30,7 +30,7 @@ for (const database_backed of [true, false, undefined]) {
           active_scan: state === "pending" ? null : "scan", published_at: "2026-01-01T00:00:00Z",
         };
         const render = runInNewContext(source + "\nrender", {
-          document: {activeElement: active}, el, root: "https://example.org/", URL, providers: {vertex_ai:["Vertex", "v.svg"]},
+          document: {activeElement: active}, el, root: "https://example.org/", URL, providers: {vertex_ai: "Vertex"},
           time: String, text: (id, value) => {el(id).textContent = value},
           offset: 0, node: (tag, value) => ({value, dataset: {}, focus() {focused = value}}),
         });

@@ -114,16 +114,19 @@ class Store:
             return generation, self._sources(conn, None, limit, offset)
 
     @staticmethod
-    def _generation(conn: Connection, expected: UUID | None) -> UUID:
+    def _generation(conn: Connection, expected: UUID | None, resources: bool = False) -> UUID:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        publication: Final = conn.execute("SELECT generation FROM discovery.publication").fetchone()
+        publication: Final = conn.execute(
+            "SELECT CASE WHEN %s THEN resources ELSE generation END AS generation FROM discovery.publication",
+            (resources,),
+        ).fetchone()
         if not publication or (expected is not None and expected != publication["generation"]):
             raise ValueError("inventory changed")
         return publication["generation"]
 
     def resource_page(self, limit: int, offset: int, expected: UUID | None) -> tuple[UUID, Sequence[DictRow]]:
         with self.connection() as conn:
-            generation: Final = self._generation(conn, expected)
+            generation: Final = self._generation(conn, expected, resources=True)
             rows: Final = conn.execute(
                 """SELECT s.name AS source, s.definition->>'provider' AS provider,
                        s.definition->>'account' AS account, a.scan,
@@ -168,7 +171,9 @@ class Store:
                 (name,),
             ).fetchall()
 
-    def put(self, name: str, source: Source, expected_revision: int | None = None) -> DictRow:
+    def put(
+        self, name: str, source: Source, expected_revision: int | None = None, *, create_only: bool = False
+    ) -> DictRow:
         with self.connection() as conn:
             if (
                 expected_revision is not None
@@ -178,13 +183,20 @@ class Store:
                 ).fetchone()
             ):
                 raise ValueError("manual source revision conflict")
-            self._put(conn, name, source, False)
+            self._put(conn, name, source, False, self._installation, create_only=create_only)
             # Keep the row lock until the response has captured this writer's version.
             return self._sources(conn, name, 1, 0)[0]
 
     @staticmethod
     def _put(
-        conn: Connection, name: str, source: Source, managed: bool, installation: UUID | None = None, revision: int = 0
+        conn: Connection,
+        name: str,
+        source: Source,
+        managed: bool,
+        installation: UUID | None = None,
+        revision: int = 0,
+        *,
+        create_only: bool = False,
     ) -> None:
         _SOURCE_NAME.validate_python(name)
         definition: Final = Jsonb(source.model_dump())
@@ -215,6 +227,8 @@ class Store:
                 )
         if previous == source:
             return
+        if create_only:
+            raise ValueError("expected_revision required to replace this source")
         if row["scan"]:
             conn.execute(
                 "UPDATE discovery.run SET status = 'cancelled', finished_at = now() WHERE id = %s",
@@ -299,7 +313,8 @@ class Store:
     def delete(self, name: str, expected_revision: int | None = None) -> None:
         with self.connection() as conn:
             row: Final = conn.execute(
-                "SELECT revision FROM discovery.source WHERE name = %s AND NOT managed FOR UPDATE", (name,)
+                "SELECT revision FROM discovery.source WHERE name = %s AND NOT managed AND installation IS NOT DISTINCT FROM %s FOR UPDATE",
+                (name, self._installation),
             ).fetchone()
             if row is None:
                 raise ValueError("source missing or managed by Helm")
@@ -310,10 +325,10 @@ class Store:
     def sync(self, name: str) -> None:
         with self.connection() as conn:
             if not conn.execute(
-                """UPDATE discovery.source SET due = now() WHERE name = %s AND definition->>'enabled' = 'true'
+                """UPDATE discovery.source SET due = now() WHERE name = %s AND installation IS NOT DISTINCT FROM %s AND definition->>'enabled' = 'true'
                    AND NOT retired AND scan IS NULL AND (failures = 0 OR coalesce(retry_until, due) <= now())
                    AND NOT EXISTS (SELECT 1 FROM discovery.cooldown
                                    WHERE scope = discovery.scope_key(definition) AND deadline > now())""",
-                (name,),
+                (name, self._installation),
             ).rowcount:
                 raise ValueError("source missing, disabled, busy or cooling down")

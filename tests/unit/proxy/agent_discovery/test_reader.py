@@ -78,3 +78,38 @@ def test_invalid_trust_file_disables_only_inventory(tmp_path, monkeypatch) -> No
             assert transport is None
 
     asyncio.run(exercise())
+
+
+def test_worker_payload_matches_requested_source() -> None:
+    import pytest
+
+    from litellm.proxy.agent_discovery.reader import validate_snapshot
+
+    valid = dict(
+        source="demo",
+        provider="vertex_ai",
+        region="us-east1",
+        account=None,
+        project="demo-project",
+        stale=False,
+        retired=False,
+        enabled=True,
+        total=0,
+        active_scan=None,
+        published_at=None,
+        scanning=False,
+        failures=0,
+        last_error=None,
+        agents=[],
+    )
+    assert validate_snapshot(valid, "demo") == valid
+    for invalid in (
+        None,
+        {},
+        {**valid, "total": -1},
+        {**valid, "source": "other"},
+        {**valid, "enabled": 1},
+        {**valid, "agents": [{}]},
+    ):
+        with pytest.raises(ValueError, match=r"validation error|invalid discovery inventory"):
+            validate_snapshot(invalid, "demo")
