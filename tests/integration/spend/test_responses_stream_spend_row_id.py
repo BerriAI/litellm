@@ -186,7 +186,7 @@ def _daily_requests_for_key(gateway: Gateway, key: str, count: int) -> int:
 
 def _charges_filed_under(gateway: Gateway, request_id: str) -> int:
     (row,) = gateway.rows(
-        'SELECT COUNT(*)::int AS charges FROM "LiteLLM_SpendLogDelivery" WHERE request_id=%s', (request_id,)
+        'SELECT COUNT(*)::int AS charges FROM "LiteLLM_SpendLedger" WHERE request_id=%s', (request_id,)
     )
     return int(str(row["charges"]))
 

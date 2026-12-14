@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.repositories import rust_database
 from litellm.repositories.accounting_delivery_repository import LedgerDatabase, LedgerTransaction
+from litellm.repositories.spend_ledger_repository import INSERT_LEDGER_ROWS_SQL
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustSpendLogRepository
 
@@ -115,24 +116,10 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
             }
             for row in rows
         )
-        inserted_deliveries: Final = await transaction.query_raw(
-            'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch, next_attempt_at, created_at) '
-            "SELECT delivery_id, request_id, accounting_payload, is_batch, NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC' "
-            "FROM jsonb_to_recordset($1::jsonb) "
-            "AS inputs(delivery_id text, request_id text, accounting_payload jsonb, is_batch boolean) "
-            "ON CONFLICT (delivery_id) DO NOTHING RETURNING delivery_id",
-            safe_dumps(payloads, non_finite_as_null=True),
+        inserted: Final = await transaction.query_raw(
+            INSERT_LEDGER_ROWS_SQL, safe_dumps(payloads, non_finite_as_null=True)
         )
-        accepted_ids: Final = frozenset(str(row["delivery_id"]) for row in inserted_deliveries)
-        charged_by_legacy: Final = await SpendLogsRepository._jobs_charged_by_legacy(
-            transaction,
-            tuple(_delivery_id(row) for row in rows if _settles_once(row) and _delivery_id(row) in accepted_ids),
-        )
-        if charged_by_legacy:
-            await transaction.execute_raw(
-                'DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = ANY($1::text[])', list(charged_by_legacy)
-            )
-        accepted: Final = accepted_ids - charged_by_legacy
+        accepted: Final = frozenset(str(row["delivery_id"]) for row in inserted)
         local_rows: Final = tuple(
             {key: value for key, value in row.items() if key not in _ACCOUNTING_ONLY_FIELDS}
             for row in rows
@@ -150,21 +137,11 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
                     await transaction.query_raw(*spend_log_insert_statement(group))
         return len(accepted)
 
-    @staticmethod
-    async def _jobs_charged_by_legacy(transaction: LedgerTransaction, cost_row_ids: Sequence[str]) -> frozenset[str]:
-        """Batches and videos a pre-ledger poll already charged through their SpendLogs cost row."""
-        if not cost_row_ids:
-            return frozenset()
-        rows: Final = await transaction.query_raw(
-            'SELECT DISTINCT request_id FROM "LiteLLM_SpendLogs" WHERE request_id = ANY($1::text[]) '
-            "AND status = 'success' AND spend > 0",
-            list(cost_row_ids),
-        )
-        return frozenset(str(row["request_id"]) for row in rows)
-
     async def has_delivery(self, delivery_id: str) -> bool:
         database: Final = require_attributes(self._connected_client(), _RawQueryWriterClientView, "writer_db").writer_db
         rows: Final = await database.query_raw(
-            'SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = $1', delivery_id
+            'SELECT 1 WHERE EXISTS (SELECT 1 FROM "LiteLLM_SpendLedger" WHERE delivery_id = $1) '
+            'OR EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = $1)',
+            delivery_id,
         )
         return bool(rows)

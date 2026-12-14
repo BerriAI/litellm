@@ -89,12 +89,21 @@ _OPEN_WINDOW_SPEND_SQL: Final = (
     "WHERE \"LiteLLM_BudgetWindowSpend\".window_start <= ($5::timestamptz AT TIME ZONE 'UTC')"
 )
 
-_HAS_DELIVERY: Final = 'EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" delivery WHERE delivery.request_id = "LiteLLM_SpendLogs".request_id)'
+_HAS_DELIVERY: Final = (
+    '(EXISTS (SELECT 1 FROM "LiteLLM_SpendLedger" ledger WHERE ledger.request_id = "LiteLLM_SpendLogs".request_id) '
+    'OR EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" delivery '
+    'WHERE delivery.request_id = "LiteLLM_SpendLogs".request_id))'
+)
 
 _SETTLED_SPEND_LOG_FILTER: Final = (
     ' AND NOT EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" delivery '
     'WHERE delivery.request_id = "LiteLLM_SpendLogs".request_id '
     "AND delivery.state IN ('pending', 'parked'))"
+    ' AND NOT EXISTS (SELECT 1 FROM "LiteLLM_SpendLedger" ledger '
+    'WHERE ledger.request_id = "LiteLLM_SpendLogs".request_id AND (ledger.txid, ledger.seq) > '
+    '(SELECT COALESCE(MAX(mark.txid), 0), COALESCE(MAX(mark.seq), 0) FROM "LiteLLM_SpendLedgerWatermark" mark))'
+    ' AND NOT EXISTS (SELECT 1 FROM "LiteLLM_SpendLedgerDeadLetter" dead '
+    'WHERE dead.request_id = "LiteLLM_SpendLogs".request_id AND dead.resolved_at IS NULL)'
 )
 
 _SEED_FROM_SPEND_LOGS_KEY_SQL: Final = (

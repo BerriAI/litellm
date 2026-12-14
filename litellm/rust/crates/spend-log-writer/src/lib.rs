@@ -1,6 +1,6 @@
 //! Shared spend accounting for the Python proxy and Rust gateway.
 //!
-//! [`ledger`] writes spend logs and pending deliveries together in Postgres.
+//! [`ledger`] writes spend logs and spend ledger rows together in Postgres.
 //!
 //! The byte-bounded queue holds typed [`QueuedSpendLog`] entries. The Rust callback queues a
 //! [`SpendLogRow`](litellm_spend_log_row::SpendLogRow) directly, and Python rows are parsed on
