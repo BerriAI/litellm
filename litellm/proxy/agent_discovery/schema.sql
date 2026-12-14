@@ -122,3 +122,18 @@ CREATE TRIGGER discovery_sources_changed
 AFTER INSERT OR DELETE OR UPDATE OF definition, retired, revision, needs_refresh,
     active_scan, published_at, pages, due, last_error, failures ON discovery.source
 FOR EACH ROW EXECUTE FUNCTION discovery.change_generation();
+
+ALTER TABLE discovery.publication ADD COLUMN IF NOT EXISTS resources uuid NOT NULL DEFAULT gen_random_uuid();
+
+CREATE OR REPLACE FUNCTION discovery.change_resources()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE discovery.publication SET resources = gen_random_uuid();
+    RETURN NULL;
+END
+$$;
+
+DROP TRIGGER IF EXISTS discovery_resources_changed ON discovery.source;
+CREATE TRIGGER discovery_resources_changed
+AFTER INSERT OR DELETE OR UPDATE OF definition, retired, revision, needs_refresh, active_scan, published_at
+ON discovery.source FOR EACH ROW EXECUTE FUNCTION discovery.change_resources();
