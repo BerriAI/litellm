@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from prometheus_client import REGISTRY
 
+from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.proxy._types import UserAPIKeyAuth
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +31,37 @@ def cleanup_prometheus_registry():
             REGISTRY.unregister(collector)
         except Exception:
             pass
+
+
+def _sql_matches(where, row):
+    """Evaluate a Prisma `where` the way PostgreSQL does, where `team_id <> 'x'` is not true for a NULL team_id.
+
+    Prisma documents that `not` leaves out NULL rows unless NULL is matched separately
+    (https://www.prisma.io/docs/orm/reference/prisma-client-reference#not, read 2026-12-14).
+    """
+    results = []
+    for field, condition in where.items():
+        if field == "OR":
+            results.append(any(_sql_matches(branch, row) for branch in condition))
+        elif field == "AND":
+            results.append(all(_sql_matches(branch, row) for branch in condition))
+        elif isinstance(condition, dict):
+            assert list(condition) == ["not"], f"unsupported operator in {where}"
+            results.append(row[field] is not None and row[field] != condition["not"])
+        else:
+            results.append(row[field] == condition)
+    return all(results)
+
+
+class _KeyTable:
+    def __init__(self, rows):
+        self._rows = rows
+
+    async def find_many(self, where, **_):
+        return [UserAPIKeyAuth(**row) for row in self._rows if _sql_matches(where, row)]
+
+    async def count(self, where):
+        return len(await self.find_many(where))
 
 
 @pytest.fixture
@@ -169,6 +202,36 @@ class TestPrometheusUserTeamCountMetrics:
         prometheus_logger._initialize_team_budget_metrics.assert_called_once()
         prometheus_logger._initialize_api_key_budget_metrics.assert_called_once()
         prometheus_logger._initialize_user_and_team_count_metrics.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_initialize_api_key_budget_metrics_emits_keys_without_a_team(self, prometheus_logger):
+        from litellm.proxy import proxy_server
+
+        rows = [
+            {"token": "hash-no-team", "key_alias": "no-team", "team_id": None, "spend": 25.0, "max_budget": 100.0},
+            {"token": "hash-team", "key_alias": "team", "team_id": "team-a", "spend": 10.0, "max_budget": 50.0},
+            {
+                "token": "hash-ui-session",
+                "key_alias": "ui-session",
+                "team_id": UI_SESSION_TOKEN_TEAM_ID,
+                "spend": 0.0,
+                "max_budget": 5.0,
+            },
+        ]
+        prisma = MagicMock()
+        prisma.db.litellm_verificationtoken = _KeyTable(rows)
+
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await prometheus_logger._initialize_api_key_budget_metrics()
+
+        remaining_budget_by_alias = {
+            row["key_alias"]: REGISTRY.get_sample_value(
+                "litellm_remaining_api_key_budget_metric",
+                {"hashed_api_key": row["token"], "api_key_alias": row["key_alias"]},
+            )
+            for row in rows
+        }
+        assert remaining_budget_by_alias == {"no-team": 75.0, "team": 40.0, "ui-session": None}
 
     def test_active_users_metric_initialized(self, prometheus_logger):
         """litellm_active_users gauge must exist alongside litellm_total_users."""
