@@ -1605,6 +1605,28 @@ async def test_a_regenerate_that_changes_the_reach_of_a_key_without_grants_is_wr
 
 @pytest.mark.asyncio(loop_scope=_LOOP)
 @pytest.mark.usefixtures("profiles_in_use")
+async def test_rotation_waits_for_grace_storage_past_the_default_transaction_timeout(
+    proxy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    token: Final = await _key()
+    request: Final = RegenerateKeyRequest.model_validate(
+        {"object_permission": {"mcp_servers": ["wiki"]}, "grace_period": "1h"}
+    )
+    with psycopg.connect(proxy) as db:
+        db.execute('LOCK TABLE "LiteLLM_DeprecatedVerificationToken" IN ACCESS EXCLUSIVE MODE')
+        rotation: Final = asyncio.create_task(regenerate_key_fn(key=token, data=request, user_api_key_dict=_ADMIN))
+        await asyncio.to_thread(eventually, lambda: _lock_waiters(proxy), lambda waiting: waiting > 0)
+        await asyncio.sleep(7)  # Hold the lock beyond Prisma's five-second transaction deadline.
+
+    regenerated: Final = await rotation
+    assert regenerated is not None
+    assert (_stored(proxy, token), _stored(proxy, regenerated.token_id)) == (None, (None, ["wiki"]))
+    assert _rotation_records(proxy, token) == (1, regenerated.token_id)
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("profiles_in_use")
 async def test_rotation_with_a_permission_edit_still_succeeds_when_grace_storage_fails(
     proxy: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -136,6 +136,7 @@ from litellm.proxy.common_utils.timezone_utils import (
     keeps_budget_reset,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
+from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.master_key_migration import reencrypt_auth_profile_secrets, reencrypt_stored_values
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
@@ -265,7 +266,7 @@ from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
-from litellm.repositories.mcp_auth_profile_grant_repository import GrantOwner
+from litellm.repositories.mcp_auth_profile_grant_repository import GRANT_LOCK_WAIT, GRANT_TX_MARGIN, GrantOwner
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -3519,7 +3520,13 @@ async def _write_key_update(
         return await VerificationTokenRepository(prisma_client).table.update(
             where={"token": hashed_token}, data=data, include=include
         )
-    async with prisma_client.tx() as tx_ctx:
+    # Budget one Prisma request for grace storage in addition to the guarded write.
+    transaction: Final = (
+        prisma_client.tx(timeout=GRANT_LOCK_WAIT + GRANT_TX_MARGIN + timedelta(seconds=30))
+        if guard is not None and persist_rotation is not None
+        else prisma_client.tx()
+    )
+    async with transaction as tx_ctx:
         tx: Final = cast("_KeyUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
         if guard is not None:
             await guard.lock_permission(tx, existing_key_row)
@@ -7402,32 +7409,36 @@ async def _insert_deprecated_key(
     if grace_seconds <= 0:
         return
 
-    if tx is not None:
-        await tx.execute_raw("SAVEPOINT rotation_grace")
     try:
         revoke_at: Final = datetime.now(timezone.utc) + timedelta(seconds=grace_seconds)
-        await _deprecated_verification_token_table(prisma_client, tx).upsert(
-            where={"token": old_token_hash},
-            data={
-                "create": {
-                    "token": old_token_hash,
-                    "active_token_id": new_token_hash,
-                    "revoke_at": revoke_at,
-                },
-                "update": {
-                    "active_token_id": new_token_hash,
-                    "revoke_at": revoke_at,
-                },
-            },
-        )
+        async with db_span("upsert", "LiteLLM_DeprecatedVerificationToken", operation="upsert"):
+            if tx is not None:
+                await tx.execute_raw("SAVEPOINT rotation_grace")
+            try:
+                await _deprecated_verification_token_table(prisma_client, tx).upsert(
+                    where={"token": old_token_hash},
+                    data={
+                        "create": {
+                            "token": old_token_hash,
+                            "active_token_id": new_token_hash,
+                            "revoke_at": revoke_at,
+                        },
+                        "update": {
+                            "active_token_id": new_token_hash,
+                            "revoke_at": revoke_at,
+                        },
+                    },
+                )
+            except Exception:
+                if tx is not None:
+                    await tx.execute_raw("ROLLBACK TO SAVEPOINT rotation_grace")
+                raise
         verbose_proxy_logger.debug(
             "Deprecated key retained for %s (revoke_at: %s)",
             grace_period_value,
             revoke_at,
         )
     except Exception as deprecated_err:
-        if tx is not None:
-            await tx.execute_raw("ROLLBACK TO SAVEPOINT rotation_grace")
         verbose_proxy_logger.warning(
             "Failed to insert deprecated key for grace period: %s",
             deprecated_err,
