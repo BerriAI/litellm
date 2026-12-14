@@ -464,6 +464,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     ".llms.litellm_proxy.responses.transformation",
                     "LiteLLMProxyResponsesAPIConfig",
                 ),
+                "LiteLLMProxyAnthropicMessagesConfig": (
+                    ".llms.litellm_proxy.messages.transformation",
+                    "LiteLLMProxyAnthropicMessagesConfig",
+                ),
                 "HostedVLLMResponsesAPIConfig": (
                     ".llms.hosted_vllm.responses.transformation",
                     "HostedVLLMResponsesAPIConfig",

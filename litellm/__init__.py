@@ -2191,6 +2191,9 @@ if TYPE_CHECKING:
     from .llms.litellm_proxy.responses.transformation import (
         LiteLLMProxyResponsesAPIConfig as LiteLLMProxyResponsesAPIConfig,
     )
+    from .llms.litellm_proxy.messages.transformation import (
+        LiteLLMProxyAnthropicMessagesConfig as LiteLLMProxyAnthropicMessagesConfig,
+    )
     from .llms.volcengine.responses.transformation import (
         VolcEngineResponsesAPIConfig as VolcEngineResponsesAPIConfig,
     )

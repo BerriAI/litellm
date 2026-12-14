@@ -11365,6 +11365,10 @@ class ProviderConfigManager:
             from litellm.llms.opencode.messages.transformation import OpenCodeGoMessagesConfig
 
             return OpenCodeGoMessagesConfig() if go_endpoint(model) == "/v1/messages" else None
+        if provider == LlmProviders.LITELLM_PROXY:
+            from litellm.llms.litellm_proxy.messages.transformation import LiteLLMProxyAnthropicMessagesConfig
+
+            return LiteLLMProxyAnthropicMessagesConfig()
         model_lower: Final = model.lower()
         if litellm.LlmProviders.ANTHROPIC == provider:
             return litellm.AnthropicMessagesConfig()
