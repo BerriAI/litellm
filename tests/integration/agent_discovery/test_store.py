@@ -1,4 +1,7 @@
 import os
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from uuid import uuid4
 
 import pytest
@@ -8,10 +11,13 @@ from litellm.proxy.agent_discovery.store import Store
 
 
 @pytest.fixture
-def storage():
+def storage() -> Iterator[Store]:
     if os.environ.get("DISCOVERY_TEST_DB") != "disposable":
         pytest.skip("requires the isolated database in check_db.sh")
-    if os.environ["DISCOVERY_DATABASE_URL"] != "postgresql://discovery_demo@127.0.0.1:56347/discovery_test":
+    if (
+        os.environ["DISCOVERY_DATABASE_URL"]
+        != f"postgresql://discovery_demo@localhost:56347/discovery_test?host={os.environ['PGHOST']}"
+    ):
         raise RuntimeError("Requires the isolated discovery database")
     db = Store.from_env()
     db.install()
@@ -19,11 +25,11 @@ def storage():
         yield db
     finally:
         with db.connection() as conn:
-            conn.execute("TRUNCATE discovery.source CASCADE")
+            conn.execute("TRUNCATE discovery.installation, discovery.source CASCADE")
         db.close()
 
 
-def test_source_write_returns_its_own_definition(storage):
+def test_source_write_returns_its_own_definition(storage: Store) -> None:
     source = Source(provider="vertex_ai", project="example-project", region="us-east1")
     saved = storage.put("blue", source)
     later = storage.put("blue", source.model_copy(update={"interval_seconds": 120}))
@@ -32,7 +38,22 @@ def test_source_write_returns_its_own_definition(storage):
     assert later["definition"]["interval_seconds"] == 120
 
 
-def test_conflicting_installation_rolls_back_entire_reconciliation(storage):
+def test_concurrent_writers_receive_their_own_result(storage: Store) -> None:
+    source = Source(provider="aws_agentcore", region="us-east-1")
+    barrier = Barrier(4, timeout=10)
+
+    def write(actor: int) -> None:
+        for step in range(16):
+            expected = source.model_copy(update={"interval_seconds": 60 + 4 * step + actor})
+            barrier.wait()
+            assert storage.put("blue", expected)["definition"] == expected.model_dump()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tuple(pool.map(write, range(4)))
+    assert len(storage.sources()) == 1
+
+
+def test_conflicting_installation_rolls_back_entire_reconciliation(storage: Store) -> None:
     source = Source(provider="vertex_ai", project="example-project", region="us-east1")
     owner = uuid4()
     storage.reconcile({"beta": source}, owner, 3)
@@ -49,7 +70,7 @@ def test_conflicting_installation_rolls_back_entire_reconciliation(storage):
     assert not storage.sources("beta")[0]["retired"]
 
 
-def test_restarted_manifest_cannot_resurrect_a_retirement_or_block_another_source(storage):
+def test_restarted_manifest_cannot_resurrect_a_retirement_or_block_another_source(storage: Store) -> None:
     source = Source(provider="vertex_ai", project="example-project", region="us-east1")
     owner = uuid4()
     storage.reconcile({"beta": source}, owner, 1)
@@ -65,7 +86,7 @@ def test_restarted_manifest_cannot_resurrect_a_retirement_or_block_another_sourc
     assert not storage.sources("beta")[0]["retired"]
 
 
-def test_helm_revision_is_independent_of_retirement_and_recovery(storage):
+def test_helm_revision_is_independent_of_retirement_and_recovery(storage: Store) -> None:
     owner = uuid4()
     source = Source(provider="vertex_ai", project="example-project", region="us-east1")
     storage.reconcile({"beta": source}, owner, 3)
@@ -84,3 +105,29 @@ def test_helm_revision_is_independent_of_retirement_and_recovery(storage):
     assert storage.sources("beta")[0] == current
     with pytest.raises(ValueError, match=r"conflicting source revision"):
         storage.reconcile({"beta": source}, owner, 5)
+
+
+def test_older_manifest_cannot_add_a_source_after_a_partial_rollout(storage: Store) -> None:
+    owner = uuid4()
+    source = Source(provider="aws_agentcore", region="us-east-1")
+    storage.reconcile({"blue": source}, owner, 3)
+    storage.reconcile({}, owner, 5)
+    storage.reconcile({"green": source}, owner, 4)
+    assert [row["name"] for row in storage.sources()] == ["blue"]
+    storage.reconcile({"green": source}, uuid4(), 1)
+    assert [row["name"] for row in storage.sources()] == ["blue", "green"]
+
+
+def test_restoration_respects_a_newer_disabled_manifest(storage: Store) -> None:
+    owner = uuid4()
+    source = Source(provider="aws_agentcore", region="us-east-1")
+    storage.reconcile({"blue": source}, owner, 1)
+    storage.set_retired("blue", owner, 1, True)
+    storage.reconcile({"blue": source.model_copy(update={"enabled": False})}, owner, 10)
+    current = storage.sources("blue")[0]
+    assert current["retired"]
+    with pytest.raises(ValueError, match="revision conflict"):
+        storage.set_retired("blue", owner, 2, False)
+    storage.set_retired("blue", owner, current["revision"], False)
+    storage.reconcile({"blue": source}, owner, 5)
+    assert storage.sources("blue")[0]["definition"]["enabled"] is False

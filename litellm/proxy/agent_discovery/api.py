@@ -59,9 +59,17 @@ def create_app(store: Inventory, token: str, view_token: str | None = None) -> F
 
 def _sources(app: APIRouter, store: Inventory) -> None:
     def _sources(
-        limit: int = Query(100, ge=1, le=100), offset: int = Query(0, ge=0, le=9223372036854775807)
+        limit: int = Query(100, ge=1, le=100),
+        offset: int = Query(0, ge=0, le=9223372036854775807),
+        generation: UUID | None = None,
     ) -> Mapping[str, object]:
-        return {"data": store.sources(limit=limit, offset=offset)}
+        if offset and generation is None:
+            raise HTTPException(409, "restart source traversal at offset zero")
+        try:
+            current, rows = store.source_page(limit, offset, generation if offset else None)
+        except ValueError:
+            raise HTTPException(409, "sources changed, restart at offset zero") from None
+        return {"data": rows, "generation": current}
 
     app.get("/v1/discovery/sources")(_sources)
 
@@ -82,7 +90,11 @@ def _sources(app: APIRouter, store: Inventory) -> None:
         installation: Final = os.getenv("DISCOVERY_INSTALLATION")
         if not installation:
             raise HTTPException(409, "installation required")
-        store.set_retired(name, UUID(installation), expected_revision, retired)
+        try:
+            owner: Final = UUID(installation)
+        except ValueError:
+            raise HTTPException(503, "invalid installation configuration") from None
+        store.set_retired(name, owner, expected_revision, retired)
         return {"retired": retired, "revision": expected_revision + 1}
 
     app.put("/v1/discovery/sources/{name}/retirement")(_retirement)
@@ -114,7 +126,7 @@ def _resources(app: APIRouter, store: Inventory) -> None:
         if offset and generation is None:
             raise HTTPException(409, "restart inventory traversal at offset zero")
         try:
-            current, rows = store.resource_page(limit, offset, generation)
+            current, rows = store.resource_page(limit, offset, generation if offset else None)
         except ValueError:
             raise HTTPException(409, "inventory changed, restart at offset zero") from None
         return {"data": rows, "generation": current}
@@ -127,12 +139,15 @@ def _viewer(api: FastAPI, store: Inventory, view_token: str) -> None:
         source: Name,
         authorization: Annotated[str | None, Header()] = None,
         offset: int = Query(0, ge=0, le=9223372036854775807),
+        generation: UUID | None = None,
     ) -> JSONResponse:
         if not secrets.compare_digest((authorization or "").encode(), f"Bearer {view_token}".encode()):
             raise HTTPException(401, "discovery viewer required")
         data: Final = store.snapshot(source, offset)
         if data is None:
             raise HTTPException(404, "unknown discovery source")
+        if offset and (generation is None or generation != data["active_scan"]):
+            raise HTTPException(409, "inventory changed, restart at offset zero")
         return JSONResponse(jsonable_encoder(data), headers={"Cache-Control": "no-store"})
 
     api.get("/v1/discovery/inventory")(_inventory)
