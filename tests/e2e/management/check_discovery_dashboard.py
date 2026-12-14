@@ -64,7 +64,10 @@ def check(page: Page) -> None:
     expect(dialog).to_be_visible()
     assert dialog.evaluate("""dialog => {
         const bounds = dialog.getBoundingClientRect();
-        return bounds.left >= 0 && bounds.right <= innerWidth && dialog.scrollWidth <= dialog.clientWidth;
+        const scrollable = ["auto", "scroll"].includes(getComputedStyle(dialog).overflowY);
+        return bounds.left >= 0 && bounds.right <= innerWidth &&
+            dialog.scrollWidth <= dialog.clientWidth &&
+            (dialog.scrollHeight <= dialog.clientHeight || scrollable);
     }""")
     title = dialog.locator("#agent-name")
     expect(title).to_have_text(inventory.agents[index].name)
