@@ -216,3 +216,39 @@ def test_password_refresh_still_re_reads_a_cluster_password_given_in_the_passwor
     assert before_rotation == PONG, f"the node answered {before_rotation!r} to the configured password"
     assert dropped_connections > 0, "the client held no connection to drop, so it never had to authenticate again"
     assert after_rotation == PONG, f"the node answered {after_rotation!r} after its password was rotated"
+
+
+def test_password_refresh_still_re_reads_a_cluster_password_held_in_a_url_without_tls(
+    plaintext_cluster_node: PlaintextClusterNode, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node: Final = plaintext_cluster_node
+    url_variable: Final = f"CLUSTER_CACHE_URL_{uuid.uuid4().hex.upper()}"
+    rotated_password: Final = secrets.token_hex(16)
+    monkeypatch.setenv(url_variable, f"redis://:{node.password}@{HOST}:{node.port}")
+    assert _requires_its_password(node), "the node must refuse commands until it is given this test's password"
+
+    with asyncio.Runner() as loop:
+        client: Final = get_redis_async_client(
+            url=f"os.environ/{url_variable}",
+            startup_nodes=[{"host": HOST, "port": node.port}],
+            password_refresh=True,
+            socket_timeout=5,
+            socket_connect_timeout=5,
+        )
+        try:
+            before_rotation: Final = loop.run(_ping_answer(client))
+            monkeypatch.setenv(url_variable, f"redis://:{rotated_password}@{HOST}:{node.port}")
+            node.admin.config_set("requirepass", rotated_password)
+            dropped_connections: Final = node.admin.client_kill_filter(user="default", skipme=True)
+            after_rotation: Final = eventually(
+                lambda: loop.run(_ping_answer(client)),
+                lambda reply: reply == PONG,
+                seconds=30,
+                return_last_on_timeout=True,
+            )
+        finally:
+            loop.run(client.aclose())
+
+    assert before_rotation == PONG, f"the node answered {before_rotation!r} to the url's password"
+    assert dropped_connections > 0, "the client held no connection to drop, so it never had to authenticate again"
+    assert after_rotation == PONG, f"the node answered {after_rotation!r} after its password was rotated"
