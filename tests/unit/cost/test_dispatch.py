@@ -3016,14 +3016,48 @@ def test_image_generation_cost_takes_the_provider_discount_then_margin(
     monkeypatch.setattr(litellm, "cost_discount_config", {"openai": 0.1})
     monkeypatch.setattr(litellm, "cost_margin_config", {"openai": 0.2})
 
+    logger: Final = Logging(
+        model="discounted-image-model",
+        messages=[],
+        stream=False,
+        call_type="image_generation",
+        start_time=datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="image-discount-test",
+        function_id="image-discount-test",
+    )
+
     cost: Final = completion_cost(
         completion_response=ImageResponse(data=[ImageObject(url="https://example.com/img.png")]),
         model="discounted-image-model",
         custom_llm_provider="openai",
         call_type="image_generation",
+        litellm_logging_obj=logger,
     )
 
     assert cost == pytest.approx(0.5 * 0.9 * 1.2)
+
+    breakdown: Final = logger.cost_breakdown
+    assert breakdown is not None
+    assert {
+        field: breakdown.get(field)
+        for field in (
+            "total_cost",
+            "original_cost",
+            "discount_percent",
+            "discount_amount",
+            "margin_percent",
+            "margin_total_amount",
+        )
+    } == pytest.approx(
+        {
+            "total_cost": cost,
+            "original_cost": 0.5,
+            "discount_percent": 0.1,
+            "discount_amount": 0.5 * 0.1,
+            "margin_percent": 0.2,
+            "margin_total_amount": 0.5 * 0.9 * 0.2,
+        }
+    )
 
 
 def test_video_generation_cost_takes_the_provider_discount_then_margin(
@@ -3037,6 +3071,16 @@ def test_video_generation_cost_takes_the_provider_discount_then_margin(
     monkeypatch.setattr(litellm, "cost_discount_config", {"openai": 0.1})
     monkeypatch.setattr(litellm, "cost_margin_config", {"openai": 0.2})
 
+    logger: Final = Logging(
+        model="discounted-video-model",
+        messages=[],
+        stream=False,
+        call_type="create_video",
+        start_time=datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="video-discount-test",
+        function_id="video-discount-test",
+    )
+
     cost: Final = completion_cost(
         completion_response=VideoObject(
             id="video_1", object="video", status="queued", model="discounted-video-model", usage={"duration_seconds": 4}
@@ -3044,9 +3088,33 @@ def test_video_generation_cost_takes_the_provider_discount_then_margin(
         model="discounted-video-model",
         custom_llm_provider="openai",
         call_type="create_video",
+        litellm_logging_obj=logger,
     )
 
     assert cost == pytest.approx(4 * 0.25 * 0.9 * 1.2)
+
+    breakdown: Final = logger.cost_breakdown
+    assert breakdown is not None
+    assert {
+        field: breakdown.get(field)
+        for field in (
+            "total_cost",
+            "original_cost",
+            "discount_percent",
+            "discount_amount",
+            "margin_percent",
+            "margin_total_amount",
+        )
+    } == pytest.approx(
+        {
+            "total_cost": cost,
+            "original_cost": 4 * 0.25,
+            "discount_percent": 0.1,
+            "discount_amount": 4 * 0.25 * 0.1,
+            "margin_percent": 0.2,
+            "margin_total_amount": 4 * 0.25 * 0.9 * 0.2,
+        }
+    )
 
 
 @pytest.mark.parametrize("declared_provider", (None, "azure"))
