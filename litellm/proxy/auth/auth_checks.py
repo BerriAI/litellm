@@ -49,6 +49,7 @@ from litellm.cost.shared.pricing_bridge import rate_card
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.tool_fields import DropPolicy
 from litellm.llms.base_llm.managed_resources.utils import (
@@ -192,6 +193,7 @@ from litellm.types.proxy.agent_identity import AgentStamp
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentTypedDict
+from litellm.types.utils import ModelInfoBase, is_server_derived_pricing_key
 from litellm.utils import get_utc_datetime
 from litellm.vector_stores.vector_store_registry import listed_vector_store_ids, vector_store_ids_in_tool
 
@@ -829,7 +831,13 @@ def _is_positive_cost(value: object) -> bool:
 
 
 def _is_cost_key(key: str) -> bool:
-    return "cost_per" in key or "_token_cost" in key
+    if "cost_per" not in key and "_token_cost" not in key:
+        return False
+    return (
+        key in ModelInfoBase.__annotations__
+        or is_server_derived_pricing_key(key)
+        or key in GetModelCostMap.loaded_model_cost_map_fields()
+    )
 
 
 def _has_nested_positive_cost(value: object) -> bool:
@@ -892,7 +900,7 @@ def _entry_has_priced_metric(
 
 
 def _entry_declares_price(entry: Mapping[str, object]) -> bool:
-    return any("cost_per" in key or key == "tiered_pricing" for key in entry)
+    return any(_is_cost_key(key) or key == "tiered_pricing" for key in entry)
 
 
 def _model_group_has_pricing(model: str, llm_router: "Router") -> bool:

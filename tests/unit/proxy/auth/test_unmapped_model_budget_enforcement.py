@@ -836,6 +836,7 @@ class TestUnmappedModelBudgetEnforcement:
                         "input_cost_per_token": 0.0,
                         "output_cost_per_token": 0.0,
                         "input_cost_per_image": 0.0,
+                        "estimated_cost_per_month": 25,
                         "tiered_pricing": [],
                     },
                 }
