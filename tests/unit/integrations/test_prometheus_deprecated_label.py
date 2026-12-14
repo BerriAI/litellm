@@ -15,7 +15,7 @@ from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.proxy import proxy_server
 from litellm.proxy.common_utils.model_deprecation import is_model_deprecated
 from litellm.router_api import ChangeSet
-from litellm.rust_bridge._native import NativeInstalled, NativeModelCostMap
+from litellm.rust_bridge._rust import ModelCostMap, RustInstalled
 from litellm.types.integrations.prometheus import DEFINED_PROMETHEUS_METRICS, PrometheusMetricLabels
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.router import Deployment
@@ -100,12 +100,12 @@ def test_deployment_date_controls_label(override: str | None, expected: str) -> 
 def test_override_beats_catalog(
     monkeypatch: pytest.MonkeyPatch, override: str, catalog_date: str, expected: str
 ) -> None:
-    catalog: Final = NativeModelCostMap.bundled(min_model_count=0, max_shrink_ratio=0)
+    catalog: Final = ModelCostMap.from_bundled(min_model_count=0, max_shrink_ratio=0.0)
     monkeypatch.setattr(get_model_cost_map, "model_cost_inputs", catalog)
     installed: Final = catalog.install(
         json.dumps({"openai/deprecated-label-synthetic": {"deprecation_date": catalog_date}}).encode()
     )
-    assert isinstance(installed, NativeInstalled)
+    assert isinstance(installed, RustInstalled)
     assert (
         GetModelCostMap.loaded_model_cost_map()["openai/deprecated-label-synthetic"]["deprecation_date"] == catalog_date
     )
@@ -115,14 +115,14 @@ def test_override_beats_catalog(
 
 
 def test_cached_missing_date_tracks_catalog_reload(monkeypatch: pytest.MonkeyPatch) -> None:
-    catalog: Final = NativeModelCostMap.bundled(min_model_count=0, max_shrink_ratio=0)
+    catalog: Final = ModelCostMap.from_bundled(min_model_count=0, max_shrink_ratio=0.0)
     monkeypatch.setattr(get_model_cost_map, "model_cost_inputs", catalog)
     deployment: Final = _deployment("catalog-reload", None).to_json(exclude_none=True)
     assert _deployment_deprecation_date(deployment) is None
     installed: Final = catalog.install(
         json.dumps({"openai/deprecated-label-synthetic": {"deprecation_date": "2000-01-01"}}).encode()
     )
-    assert isinstance(installed, NativeInstalled)
+    assert isinstance(installed, RustInstalled)
     monkeypatch.setattr(litellm, "model_cost", installed.rows)
     assert _deployment_deprecation_date(deployment) == date(2000, 1, 1)
 
