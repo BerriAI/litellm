@@ -25,7 +25,7 @@ class Claim:
 class Inventory(Store):
     def claim(self) -> Claim | None:
         for _ in range(10):
-            result: Final = self._claim_one()
+            result = self._claim_one()
             if result is not False:
                 return result
         return None
