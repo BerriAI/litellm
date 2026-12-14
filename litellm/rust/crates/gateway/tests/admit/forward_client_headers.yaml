@@ -8,6 +8,7 @@ config:
   litellm_settings:
     drop_params: true
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
     forward_client_headers_to_llm_api: true
 

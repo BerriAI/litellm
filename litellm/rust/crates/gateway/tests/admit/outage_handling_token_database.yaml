@@ -10,6 +10,7 @@ config:
         model: anthropic/claude-haiku-5-5
         api_key: provider-key
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
     allow_requests_on_db_unavailable: true
   environment_variables:

@@ -32,6 +32,7 @@ config:
     fallbacks:
       - haiku-then-unpriced: [unpriced]
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
     disable_budget_reservation: true
 

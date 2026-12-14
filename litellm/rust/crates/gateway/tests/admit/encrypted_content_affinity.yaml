@@ -32,6 +32,7 @@ config:
   router_settings:
     optional_pre_call_checks: [encrypted_content_affinity]
   general_settings:
+    use_spend_logs_ledger: true
     master_key: gateway-key
 
 requests:
