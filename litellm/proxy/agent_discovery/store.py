@@ -3,6 +3,7 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from queue import Empty, LifoQueue
+from threading import Lock
 from typing import Final, TypeAlias
 from uuid import UUID
 
@@ -25,6 +26,7 @@ class Store:
         self._slots.put(None)
         self._slots.put(None)
         self._closed = False
+        self._shutdown = Lock()
 
     @classmethod
     def from_env(cls) -> Self:
@@ -32,12 +34,16 @@ class Store:
 
     @contextmanager
     def connection(self) -> Generator[Connection, None, None]:
+        if self._closed:
+            raise psycopg.OperationalError("discovery database closed")
         try:
             slot: Final = self._slots.get(timeout=2)
         except Empty as exc:
             raise psycopg.OperationalError("discovery database busy") from exc
         try:
             if self._closed:
+                if slot is not None:
+                    slot.close()
                 raise psycopg.OperationalError("discovery database closed")
             conn: Final = (
                 slot
@@ -61,13 +67,15 @@ class Store:
             conn.close()
             raise
         finally:
-            if self._closed:
-                conn.close()
-            self._slots.put(None if conn.closed else conn)
+            with self._shutdown:
+                if self._closed:
+                    conn.close()
+                self._slots.put(None if conn.closed else conn)
             self._slots.task_done()
 
     def close(self) -> None:
-        self._closed = True
+        with self._shutdown:
+            self._closed = True
         while True:
             try:
                 conn = self._slots.get_nowait()
@@ -79,7 +87,6 @@ class Store:
 
     def install(self) -> None:
         with self.connection() as conn:
-            conn.execute("SELECT pg_advisory_xact_lock(56290311)")
             conn.execute(Path(__file__).with_name("schema.sql").read_bytes())
 
     def sources(self, name: str | None = None, *, limit: int = 100, offset: int = 0) -> Sequence[DictRow]:
@@ -106,6 +113,9 @@ class Store:
             rows: Final = conn.execute(
                 """SELECT s.name AS source, s.definition->>'provider' AS provider,
                        s.definition->>'account' AS account, a.scan,
+                          (s.needs_refresh OR s.retired OR s.definition->>'enabled' <> 'true'
+                           OR s.published_at + make_interval(secs => (s.definition->>'interval_seconds')::int)
+                              <= statement_timestamp()) AS stale,
                           a.external_id, a.name, a.version
                    FROM discovery.source s JOIN discovery.agent a ON a.scan = s.active_scan
                    ORDER BY s.name, a.external_id LIMIT %s OFFSET %s""",
@@ -165,21 +175,9 @@ class Store:
         row: Final = conn.execute("SELECT * FROM discovery.source WHERE name = %s FOR UPDATE", (name,)).fetchone()
         if not row or row["managed"] != managed or row["installation"] != installation:
             raise ValueError("source belongs to another configuration owner")
-        config_revision: Final = row["config_revision"] if row["config_revision"] is not None else row["revision"]
-        if managed and (row["retired"] or revision < config_revision):
-            return
         previous: Final = Source.model_validate(row["definition"])
         if previous.scope() != source.scope():
             raise ValueError("use a new name for a different cloud scope")
-        if managed:
-            if revision == config_revision and previous != source:
-                raise ValueError("conflicting source revision")
-            if revision > config_revision:
-                conn.execute(
-                    """UPDATE discovery.source SET config_revision = %s,
-                           revision = greatest(revision + 1, %s) WHERE name = %s""",
-                    (revision, revision, name),
-                )
         if previous == source:
             return
         if row["scan"]:

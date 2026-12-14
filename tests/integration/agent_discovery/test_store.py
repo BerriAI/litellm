@@ -1,4 +1,7 @@
 import os
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -7,10 +10,13 @@ from litellm.proxy.agent_discovery.store import Store
 
 
 @pytest.fixture
-def storage():
+def storage() -> Iterator[Store]:
     if os.environ.get("DISCOVERY_TEST_DB") != "disposable":
         pytest.skip("requires the isolated database in check_db.sh")
-    if os.environ["DISCOVERY_DATABASE_URL"] != "postgresql://discovery_demo@127.0.0.1:56347/discovery_test":
+    if (
+        os.environ["DISCOVERY_DATABASE_URL"]
+        != f"postgresql://discovery_demo@localhost:56347/discovery_test?host={os.environ['PGHOST']}"
+    ):
         raise RuntimeError("Requires the isolated discovery database")
     db = Store.from_env()
     db.install()
@@ -18,14 +24,29 @@ def storage():
         yield db
     finally:
         with db.connection() as conn:
-            conn.execute("TRUNCATE discovery.source CASCADE")
+            conn.execute("TRUNCATE discovery.installation, discovery.source CASCADE")
         db.close()
 
 
-def test_source_write_returns_its_own_definition(storage):
+def test_source_write_returns_its_own_definition(storage: Store) -> None:
     source = Source(provider="vertex_ai", project="example-project", region="us-east1")
     saved = storage.put("blue", source)
     later = storage.put("blue", source.model_copy(update={"interval_seconds": 120}))
     assert storage.sources("blue") == [later]
     assert saved["definition"] == source.model_dump()
     assert later["definition"]["interval_seconds"] == 120
+
+
+def test_concurrent_writers_receive_their_own_result(storage: Store) -> None:
+    source = Source(provider="aws_agentcore", region="us-east-1")
+    barrier = Barrier(4, timeout=10)
+
+    def write(actor: int) -> None:
+        for step in range(16):
+            expected = source.model_copy(update={"interval_seconds": 60 + 4 * step + actor})
+            barrier.wait()
+            assert storage.put("blue", expected)["definition"] == expected.model_dump()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tuple(pool.map(write, range(4)))
+    assert len(storage.sources()) == 1
