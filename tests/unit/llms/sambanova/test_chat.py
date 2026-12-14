@@ -138,6 +138,8 @@ class TestSambanovaContentListHandling:
         messages: Final = [
             {"role": "user", "content": [{"text": "untyped "}, {"type": "input_text", "text": "text parts"}]},
             {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "a chart"}, image_part]},
+            {"role": "user", "content": [{"type": "text", "text": "no url"}, image_part, {"type": "image_url"}]},
+            {"role": "user", "content": [{"type": "text", "text": "null url"}, {"type": "image_url", "image_url": None}]},
             {
                 "role": "user",
                 "content": [
@@ -156,6 +158,8 @@ class TestSambanovaContentListHandling:
         assert transformed_messages == [
             {"role": "user", "content": "untyped text parts"},
             {"role": "tool", "tool_call_id": "call_1", "content": "a chart"},
+            {"role": "user", "content": "no url"},
+            {"role": "user", "content": "null url"},
             {"role": "user", "content": "a clip"},
         ]
 

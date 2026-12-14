@@ -131,7 +131,10 @@ class SambanovaConfig(OpenAIGPTConfig):
         return text_and_image_messages
 
     def _with_image_parts_kept(self, message: AllMessageValues, flattened: AllMessageValues) -> AllMessageValues:
-        part_types: Final = {part.get("type") for part in self._user_content_parts(message) or ()}
+        parts: Final = self._user_content_parts(message) or ()
+        part_types: Final = {part.get("type") for part in parts}
         if "image_url" not in part_types or part_types - {"text", "image_url"}:
+            return flattened
+        if not all(part.get("image_url") for part in parts if part.get("type") == "image_url"):
             return flattened
         return self._user_message_for_openai(message)
