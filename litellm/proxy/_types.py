@@ -509,6 +509,7 @@ class LiteLLMRoutes(enum.Enum):
     )
 
     litellm_native_routes = [
+        "/soniox",
         "/rag/ingest",
         "/v1/rag/ingest",
         "/rag/query",

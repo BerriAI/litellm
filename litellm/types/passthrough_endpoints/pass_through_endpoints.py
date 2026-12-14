@@ -4,7 +4,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Final, Literal, Protocol, TypeAlias
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
@@ -105,6 +105,34 @@ class WebSocketSessionMeter(Protocol):
     def measure(self, client_text: str) -> int: ...
 
     def price(self, total: int) -> WebSocketSessionUsage: ...
+
+
+class ConfiguredWebSocketSession(Protocol):
+    @property
+    def max_client_message_bytes(self) -> int | None: ...
+
+    @property
+    def deadline(self) -> float | None: ...
+
+    @property
+    def initial_message(self) -> SecretStr: ...
+
+    @property
+    def upstream_authorization(self) -> SecretStr: ...
+
+    @property
+    def provider_error(self) -> int | None: ...
+
+    @property
+    def finished(self) -> bool: ...
+
+    def started(self) -> None: ...
+
+    def stopped(self) -> None: ...
+
+    def received(self, frame: str | bytes) -> None: ...
+
+    def usage(self) -> WebSocketSessionUsage: ...
 
 
 class PassThroughGuardrailSettings(LiteLLMPydanticObjectBase):

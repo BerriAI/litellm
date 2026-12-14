@@ -65,6 +65,12 @@ def max_request_size_bytes(
     return _mb_to_bytes(effective_max_request_size_mb(scope, configured, route_limits))
 
 
+def websocket_message_exceeds_limit(message: str | bytes, max_bytes: int | None) -> bool:
+    return max_bytes is not None and (
+        len(message) > max_bytes or (isinstance(message, str) and len(message.encode("utf-8")) > max_bytes)
+    )
+
+
 class RequestSizeLimitMiddleware:
     """
     Reject oversized requests before downstream auth/routes parse the body.

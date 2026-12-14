@@ -147,7 +147,9 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
     CustomerIdentityHeaderNames,
     customer_identity_from_request,
+    resolve_bound_customer_team_or_member,
     resolve_customer_hierarchy,
+    resolve_key_bound_customer_hierarchy,
 )
 from litellm.proxy.auth.customer_provisioning import registration_refusal, resolve_registered_customer
 from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY
@@ -190,13 +192,17 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     resolve_realtime_route_model,
     rewrite_request_model,
     safe_get_request_headers,
+    safe_get_request_parsed_body,
     safe_get_request_query_params,
     safe_set_request_parsed_body,
 )
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
 from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
+    FIXED_MODEL_WEBSOCKET_SCOPE_KEY,
+    WEBSOCKET_API_KEY_SUBPROTOCOL_PREFIX,
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    is_fixed_model_websocket,
     realtime_request_body,
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -321,7 +327,6 @@ _CLAUDE_MODEL_ROUTES: Final = frozenset(
 _FetchedT = TypeVar("_FetchedT")
 _CLAUDE_MODEL_NORMALIZED: Final = "litellm.claude_model_normalized"
 _GENERAL_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
-_KEY_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -1012,7 +1017,7 @@ async def _is_within_every_model_budget(
     return True
 
 
-async def _is_fallback_model_authorized(
+async def is_key_context_model_authorized(
     model: str,
     valid_token: UserAPIKeyAuth,
     llm_model_list: Sequence[object] | None,
@@ -1337,7 +1342,7 @@ async def _try_team_member_model_budget_fallback(
                 ),
             ):
                 continue
-            if not await _is_fallback_model_authorized(
+            if not await is_key_context_model_authorized(
                 model=fallback_model,
                 valid_token=valid_token,
                 llm_model_list=llm_model_list,
@@ -1429,7 +1434,7 @@ async def check_key_model_budget_with_fallback(
         )
         if fallback_model is None:
             raise e
-        if not await _is_fallback_model_authorized(
+        if not await is_key_context_model_authorized(
             model=fallback_model,
             valid_token=valid_token,
             llm_model_list=llm_model_list,
@@ -1620,13 +1625,73 @@ def _has_required_baggage_tag_mapping() -> bool:
     )
 
 
+async def _validate_websocket_admission(
+    request: Request, authorized: UserAPIKeyAuth, model: str, *, fixed_model: bool
+) -> None:
+    from litellm.proxy.spend_tracking.budget_reservation import release_or_invalidate_budget_reservation
+
+    if fixed_model and not authorized.api_key:
+        await release_or_invalidate_budget_reservation(authorized.budget_reservation)
+        raise HTTPException(403, "This WebSocket requires an authenticated key")
+    if fixed_model and _websocket_model_was_remapped(request, authorized, model):
+        await release_or_invalidate_budget_reservation(authorized.budget_reservation)
+        raise HTTPException(403, "This WebSocket serves a fixed model and cannot use an alias or fallback")
+    if _has_required_baggage_tag_mapping():
+        await release_or_invalidate_budget_reservation(authorized.budget_reservation)
+        raise HTTPException(403, "Required baggage tag mappings need HTTP inference, WebSocket inference is disabled")
+
+
+def _websocket_model_was_remapped(request: Request, authorized: UserAPIKeyAuth, model: str) -> bool:
+    from litellm.proxy.proxy_server import llm_router
+
+    authorized_body: Final = safe_get_request_parsed_body(request) or {}
+    if authorized_body.get("model") != model:
+        return True
+    aliases: Final = (
+        key_model_aliases_for_auth_check(authorized),
+        team_model_aliases_for_auth_check(authorized),
+        litellm.model_alias_map,
+        None if llm_router is None else llm_router.registry().aliases(),
+    )
+    return any(alias is not None and model in alias for alias in aliases)
+
+
 async def user_api_key_auth_websocket_for_model(
-    websocket: WebSocket, model: str, *, close_on_auth_error: bool = True
+    websocket: WebSocket, model: str, *, close_on_auth_error: bool = True, fixed_model: bool = False
 ) -> UserAPIKeyAuth:
+    auth, _ = await user_api_key_auth_websocket_with_model(
+        websocket, model, close_on_auth_error=close_on_auth_error, fixed_model=fixed_model
+    )
+    return auth
+
+
+def _websocket_authorization(websocket: WebSocket, request: Request, custom_key_header: str | None) -> str | None:
+    if custom_key_header is not None and custom_key_header in request.headers:
+        # Match the HTTP auth builder's precedence and bearer parsing.
+        return f"Bearer {get_api_key_from_custom_header(request, custom_key_header)}"
+    litellm_key: Final = request.headers.get(SpecialHeaders.custom_litellm_api_key.value)
+    if litellm_key is not None and is_fixed_model_websocket(request) and get_request_route(request) == "/soniox":
+        return f"Bearer {_get_bearer_token_or_received_api_key(litellm_key)}"
+    return websocket.headers.get("authorization")
+
+
+async def user_api_key_auth_websocket_with_model(
+    websocket: WebSocket,
+    model: str,
+    *,
+    close_on_auth_error: bool = True,
+    fixed_model: bool = False,
+    custom_key_header: str | None = None,
+    select_default: Callable[[UserAPIKeyAuth], Awaitable[str]] | None = None,
+) -> tuple[UserAPIKeyAuth, str]:
     from litellm.proxy.proxy_server import general_settings_view
 
     ws_scope: Final = websocket.scope or {}
-    scope_headers: Final = list(ws_scope.get("headers") or [])
+    scope_headers: Final = [
+        (name, value)
+        for name, value in (ws_scope.get("headers") or [])
+        if not (fixed_model and name.lower() == b"content-type")
+    ] + ([(b"content-type", b"application/json")] if fixed_model else [])
     # ``get_request_route`` falls back to ``request.url.path`` when
     # ``scope["path"]`` is absent. On WebSockets that fallback reads
     # ``websocket.url``, which Starlette reconstructs from the (poisonable)
@@ -1634,27 +1699,24 @@ async def user_api_key_auth_websocket_for_model(
     # never reaches the fallback.
     synthetic_scope: Final[dict[str, object]] = {
         "type": "http",
+        # DPoP verifies the HTTP upgrade method. Route checks read the WebSocket marker.
         "method": "GET",
+        "scheme": "https" if ws_scope.get("scheme") in ("https", "wss") else "http",
+        FIXED_MODEL_WEBSOCKET_SCOPE_KEY: fixed_model,
         "query_string": ws_scope.get("query_string", b""),
         "headers": scope_headers,
         "path": ws_scope.get("path", ""),
         "client": ws_scope.get("client"),
         "state": ws_scope.setdefault("state", {}),
     }
-    for key in ("root_path", "app_root_path", "scheme", "server", "client"):
+    for key in ("root_path", "app_root_path", "server"):
         if key in ws_scope:
             synthetic_scope[key] = ws_scope[key]
     request: Final = Request(scope=synthetic_scope)
 
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
 
-    async def return_body():
-        return realtime_request_body(model)
-
-    request.body = return_body
-
-    authorization: Final = websocket.headers.get("authorization")
-    # If no Authorization header, try the api-key header
+    authorization: Final = _websocket_authorization(websocket, request, custom_key_header)
     settings: Final = general_settings_view()
     if (
         not is_mcp_auth_route(get_request_route(request))
@@ -1683,11 +1745,21 @@ async def user_api_key_auth_websocket_for_model(
     # Call user_api_key_auth with the extracted API key
     # Note: You'll need to modify this to work with WebSocket context if needed
     try:
-        authorized: Final = await user_api_key_auth(request=request, api_key=f"Bearer {api_key}")
-        if _has_required_baggage_tag_mapping():
-            raise HTTPException(
-                403, "Required baggage tag mappings need HTTP inference, WebSocket inference is disabled"
-            )
+        credential: Final = f"Bearer {api_key}"
+        selected: Final = (
+            await select_default(await _websocket_identity(request, credential))
+            if not model and select_default is not None
+            else model
+        )
+
+        async def return_body() -> bytes:
+            return realtime_request_body(selected)
+
+        request.body = return_body
+        if fixed_model:
+            safe_set_request_parsed_body(request=request, parsed_body={"model": selected})
+        authorized: Final = await user_api_key_auth(request=request, api_key=credential)
+        await _validate_websocket_admission(request, authorized, selected, fixed_model=fixed_model)
     except Exception as e:
         if not close_on_auth_error:
             raise
@@ -1697,7 +1769,29 @@ async def user_api_key_auth_websocket_for_model(
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         raise HTTPException(status_code=403, detail=str(e))
     else:
-        return authorized
+        return authorized, selected
+
+
+async def _websocket_identity(request: Request, credential: str) -> UserAPIKeyAuth:
+    # Select using the verified identity. Normal auth still runs with the selected model so
+    # the builder's per-model budgets and the later reservation see the same model.
+    identity_request: Final = Request(scope={**request.scope, "state": {}})
+    identity_request._url = request.url  # pyright: ignore[reportPrivateUsage]  # match the synthetic request
+    request_data: Final[dict[str, object]] = {"model": ""}  # mutable-ok: the builder rewrites it in place
+    rewrite_request_model(request_data, identity_request, "")
+    identity: Final = await user_api_key_auth_builder(
+        request=identity_request,
+        api_key=credential,
+        azure_api_key_header=None,
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data=request_data,
+        defer_team_checks=True,
+    )
+    if not identity.api_key:
+        raise HTTPException(403, "This WebSocket requires an authenticated key")
+    return identity
 
 
 def _reject_disallowed_iap_origin(request: Request, settings: Mapping[str, object]) -> None:
@@ -1719,12 +1813,11 @@ def _reject_disallowed_iap_origin(request: Request, settings: Mapping[str, objec
 
 
 def _websocket_subprotocol_api_key(protocols: str) -> str | None:
-    prefix: Final = "openai-insecure-api-key."
     return next(
         (
-            protocol.removeprefix(prefix)
+            protocol.removeprefix(WEBSOCKET_API_KEY_SUBPROTOCOL_PREFIX)
             for protocol in map(str.strip, protocols.split(","))
-            if protocol.startswith(prefix)
+            if protocol.startswith(WEBSOCKET_API_KEY_SUBPROTOCOL_PREFIX)
         ),
         None,
     )
@@ -2500,7 +2593,10 @@ async def user_api_key_auth_builder(
                     route=route,
                     defer_team_checks=defer_team_checks,
                 )
-            pass_through_endpoints: Final[list[dict] | None] = general_settings.get("pass_through_endpoints", None)
+            fixed_model_websocket: Final = is_fixed_model_websocket(request)
+            pass_through_endpoints: Final[list[dict] | None] = (
+                None if fixed_model_websocket else general_settings.get("pass_through_endpoints")
+            )
             ## CHECK IF X-LITELM-API-KEY IS PASSED IN - supercedes Authorization header
             api_key, passed_in_key = get_api_key(
                 custom_litellm_key_header=custom_litellm_key_header,
@@ -2587,6 +2683,7 @@ async def user_api_key_auth_builder(
         if outcome.is_denied:
             denied_key = outcome.denied_key  # rebind-ok: see above
             auth_denial.raise_denial(outcome)
+        _reject_unauthenticated_fixed_model_websocket(fixed_model_websocket, outcome)
         authenticated: Final = await auth_identity.project(outcome, rust_host)
         _set_iap_authenticated(
             request,
@@ -2622,6 +2719,11 @@ async def user_api_key_auth_builder(
 
 
 _user_api_key_auth_builder: Final = user_api_key_auth_builder
+
+
+def _reject_unauthenticated_fixed_model_websocket(fixed_model_websocket: bool, outcome: "RustAuthOutcome") -> None:
+    if fixed_model_websocket and isinstance(outcome.identity, RustIdentity.NoMasterKey):
+        raise HTTPException(403, "This WebSocket requires proxy authentication")
 
 
 def _impersonation_actor_is_master_key(outcome: "RustAuthOutcome", api_key: str, master_key: str | None) -> bool | None:
@@ -3045,7 +3147,7 @@ async def run_centralized_common_checks(
     # admin-only. The "auth" flag on the endpoint config is the
     # contract; honor it.
     pass_through_endpoints: Final = general_settings.get("pass_through_endpoints", None)
-    if not force_virtual_key_checks and pass_through_endpoints is not None:
+    if not force_virtual_key_checks and not is_fixed_model_websocket(request) and pass_through_endpoints is not None:
         for endpoint in pass_through_endpoints:
             if isinstance(endpoint, dict) and endpoint.get("path", "") == route and endpoint.get("auth") is not True:
                 return
@@ -3350,6 +3452,11 @@ async def run_centralized_common_checks(
             request=request,
             request_data=tag_target,
             user_api_key_dict=user_api_key_auth_obj,
+            passthrough_key_header=(
+                (as_str_mapping(general_settings) or {}).get("litellm_key_header_name") or ""
+                if route == "/soniox" and is_fixed_model_websocket(request)
+                else None
+            ),
         )
     await LiteLLMProxyRequestSetup.apply_ai_tool_budget_tags_pre_auth(
         request=request,
@@ -3713,6 +3820,107 @@ async def _authorize_authenticated_request(
     return (recovered or billing_auth) if billing_auth is not user_api_key_auth_obj else recovered
 
 
+async def _authorize_customer_request(
+    user_api_key_auth_obj: UserAPIKeyAuth,
+    request: Request,
+    request_data: Mapping[str, object],
+    route: str,
+    general_settings: Mapping[str, object],
+) -> None:
+    from litellm.proxy.proxy_server import (
+        litellm_jwtauth,
+        llm_router,
+        prisma_client,
+        user_api_key_cache,
+    )
+
+    request_headers: Final = _REQUEST_HEADERS_ADAPTER.validate_python(safe_get_request_headers(request))
+    customer_header_names: Final = CustomerIdentityHeaderNames.from_settings(general_settings)
+    fixed_websocket: Final = is_fixed_model_websocket(request)
+    key_metadata: Final = as_str_mapping(attribute_or_none(user_api_key_auth_obj, "metadata")) or {}
+    has_ws_customer_binding: Final = fixed_websocket and (
+        key_metadata.get("customer_team_id") is not None or key_metadata.get("customer_member_id") is not None
+    )
+    customer_identity: Final = customer_identity_from_request(
+        request_headers,
+        user_api_key_auth_obj.jwt_claims,
+        litellm_jwtauth,
+        names=customer_header_names,
+        allow_team_only=has_ws_customer_binding,
+    )
+    user_api_key_auth_obj.customer_hierarchy = None  # rebind-ok: request state, never inherited from a cached key
+    received_at: Final = getattr(getattr(request, "state", None), "litellm_received_at", None)
+    user_api_key_auth_obj.customer_hierarchy_started_at = (  # rebind-ok: server request clock, never a cached key or caller field
+        received_at if isinstance(received_at, datetime) else datetime.now(timezone.utc)
+    )
+    has_customer: Final = customer_identity is not None and not RustAuth.is_public_route(route, core.proxy_settings())
+    if has_customer or RouteChecks.runs_inference_checks(route):
+        request_model: Final = get_model_from_request_context(
+            request_data, route, request, llm_router, team_id=user_api_key_auth_obj.team_id
+        )
+        try:
+            if has_ws_customer_binding:
+                bound: Final = await resolve_bound_customer_team_or_member(
+                    customer_identity,
+                    key_metadata,
+                    prisma_client,
+                    user_api_key_cache,
+                    llm_router,
+                    request_model,
+                    route,
+                    member_header=customer_header_names.member_id,
+                )
+                user_api_key_auth_obj.customer_hierarchy = bound  # rebind-ok: request state
+            elif customer_identity is not None and has_customer:
+                with tracer.trace("litellm.proxy.auth.resolve_customer_hierarchy"):  # pyright: ignore[reportUnknownMemberType]  # tracer is the untyped proxy tracer
+                    hierarchy: Final = await resolve_registered_customer(
+                        customer_identity,
+                        partial(registration_refusal, prisma_client, user_api_key_auth_obj, request, route),
+                        lambda register, register_organization: resolve_customer_hierarchy(
+                            identity=customer_identity,
+                            prisma_client=prisma_client,
+                            user_api_key_cache=user_api_key_cache,
+                            llm_router=llm_router,
+                            request_model=request_model,
+                            route=route,
+                            key_metadata=key_metadata,
+                            register=register,
+                            register_organization=register_organization,
+                            header_names=customer_header_names,
+                        ),
+                        header_names=customer_header_names,
+                    )
+                user_api_key_auth_obj.customer_hierarchy = hierarchy  # rebind-ok: request state
+            admitted_hierarchy: Final = (
+                await resolve_key_bound_customer_hierarchy(
+                    user_api_key_auth_obj.customer_hierarchy,
+                    key_metadata,
+                    prisma_client,
+                    llm_router,
+                    request_model,
+                    route,
+                    member_header=customer_header_names.member_id,
+                )
+                if fixed_websocket
+                else user_api_key_auth_obj.customer_hierarchy
+            )
+            if admitted_hierarchy is not None or RouteChecks.runs_inference_checks(route):
+                app_hierarchy: Final = await resolve_app_hierarchy(
+                    admitted_hierarchy,
+                    request_headers,
+                    key_metadata,
+                    prisma_client,
+                    llm_router,
+                    request_model,
+                    route,
+                    user_api_key_auth_obj,
+                )
+                user_api_key_auth_obj.customer_hierarchy = app_hierarchy  # rebind-ok: request auth state
+        except CustomerBudgetExceededError as error:
+            user_api_key_auth_obj.customer_hierarchy = error.customer_hierarchy  # rebind-ok: request state
+            raise
+
+
 async def _authorize_authenticated_request_checks(
     user_api_key_auth_obj: UserAPIKeyAuth,
     request: Request,
@@ -3738,75 +3946,19 @@ async def _authorize_authenticated_request_checks(
         from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
         from litellm.proxy.proxy_server import (
             general_settings,
-            litellm_jwtauth,
             llm_model_list,  # pyright: ignore[reportUnknownVariableType]  # proxy global has untyped deployment entries
             llm_router,
             prisma_client,
-            user_api_key_cache,
             user_model,
         )
 
-        request_headers: Final = _REQUEST_HEADERS_ADAPTER.validate_python(safe_get_request_headers(request))
-        customer_header_names: Final = CustomerIdentityHeaderNames.from_settings(
+        await _authorize_customer_request(
+            user_api_key_auth_obj,
+            request,
+            request_data,
+            route,
             cast("Mapping[str, object]", general_settings),  # cast-ok: proxy settings are a string-keyed dict
         )
-        customer_identity: Final = customer_identity_from_request(
-            request_headers,
-            user_api_key_auth_obj.jwt_claims,
-            litellm_jwtauth,
-            names=customer_header_names,
-        )
-        user_api_key_auth_obj.customer_hierarchy = None  # rebind-ok: request state, never inherited from a cached key
-        received_at: Final = getattr(getattr(request, "state", None), "litellm_received_at", None)
-        user_api_key_auth_obj.customer_hierarchy_started_at = (  # rebind-ok: server request clock, never a cached key or caller field
-            received_at if isinstance(received_at, datetime) else datetime.now(timezone.utc)
-        )
-        has_customer: Final = customer_identity is not None and not RustAuth.is_public_route(
-            route, core.proxy_settings()
-        )
-        if has_customer or RouteChecks.runs_inference_checks(route):
-            key_metadata: Final = _KEY_METADATA_ADAPTER.validate_python(
-                getattr(user_api_key_auth_obj, "metadata", None) or {}
-            )
-            request_model: Final = get_model_from_request_context(
-                request_data, route, request, llm_router, team_id=user_api_key_auth_obj.team_id
-            )
-            try:
-                if customer_identity is not None and has_customer:
-                    with tracer.trace("litellm.proxy.auth.resolve_customer_hierarchy"):  # pyright: ignore[reportUnknownMemberType]  # tracer is the untyped proxy tracer
-                        hierarchy: Final = await resolve_registered_customer(
-                            customer_identity,
-                            partial(registration_refusal, prisma_client, user_api_key_auth_obj, request, route),
-                            lambda register, register_organization: resolve_customer_hierarchy(
-                                identity=customer_identity,
-                                prisma_client=prisma_client,
-                                user_api_key_cache=user_api_key_cache,
-                                llm_router=llm_router,
-                                request_model=request_model,
-                                route=route,
-                                key_metadata=key_metadata,
-                                register=register,
-                                register_organization=register_organization,
-                                header_names=customer_header_names,
-                            ),
-                            header_names=customer_header_names,
-                        )
-                    user_api_key_auth_obj.customer_hierarchy = hierarchy  # rebind-ok: request state
-                if user_api_key_auth_obj.customer_hierarchy is not None or RouteChecks.runs_inference_checks(route):
-                    app_hierarchy: Final = await resolve_app_hierarchy(
-                        user_api_key_auth_obj.customer_hierarchy,
-                        request_headers,
-                        key_metadata,
-                        prisma_client,
-                        llm_router,
-                        request_model,
-                        route,
-                        user_api_key_auth_obj,
-                    )
-                    user_api_key_auth_obj.customer_hierarchy = app_hierarchy  # rebind-ok: request auth state
-            except CustomerBudgetExceededError as error:
-                user_api_key_auth_obj.customer_hierarchy = error.customer_hierarchy  # rebind-ok: request state
-                raise
 
         grants: Final = await access_group_ids_for_identity(user_api_key_auth_obj)
         user_api_key_auth_obj.apply_access_group_rule_grants(grants)

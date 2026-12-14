@@ -3212,6 +3212,25 @@ async def test_websocket_inference_is_allowed_when_no_baggage_mapping_is_require
     assert messages == []
 
 
+@pytest.mark.asyncio
+async def test_fixed_websocket_passes_its_server_model_to_auth():
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket_for_model
+    from litellm.proxy.common_utils.http_parsing_utils import read_raw_json_body, safe_get_request_parsed_body
+
+    authorized: Final = UserAPIKeyAuth(api_key="qa-key")
+    websocket: Final = _qa_websocket([])
+    websocket.scope["headers"].append((b"content-type", b"application/x-www-form-urlencoded"))
+    with patch(
+        "litellm.proxy.auth.user_api_key_auth.user_api_key_auth", new=AsyncMock(return_value=authorized)
+    ) as http_auth:
+        result: Final = await user_api_key_auth_websocket_for_model(websocket, "qa-model", fixed_model=True)
+
+    assert result is authorized
+    request: Final = http_auth.await_args.kwargs["request"]
+    assert safe_get_request_parsed_body(request) == {"model": "qa-model"}
+    assert await read_raw_json_body(request) == await request.body()
+
+
 async def _auth_then_serve_chat(monkeypatch, general_settings, body, headers):
     import copy
 
