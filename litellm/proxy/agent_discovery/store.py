@@ -1,5 +1,5 @@
 import os
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from queue import Empty, LifoQueue
@@ -22,6 +22,10 @@ _SOURCE_NAME: Final = TypeAdapter[str](Name)
 class Store:
     def __init__(self, url: str) -> None:
         self._url = url
+        owner: Final = os.getenv("DISCOVERY_INSTALLATION")
+        self._installation = UUID(owner) if owner else None
+        self.worker_group = f"agent_discovery_{self._installation}" if self._installation else "agent_discovery"
+        self.last_tick: float | None = None
         self._slots: LifoQueue[Connection | None] = LifoQueue(2)
         self._slots.put(None)
         self._slots.put(None)
@@ -154,15 +158,32 @@ class Store:
                 (name,),
             ).fetchall()
 
-    def put(self, name: str, source: Source) -> DictRow:
+    def put(
+        self, name: str, source: Source, expected_revision: int | None = None, *, create_only: bool = False
+    ) -> DictRow:
         with self.connection() as conn:
-            self._put(conn, name, source, False)
+            if (
+                expected_revision is not None
+                and not conn.execute(
+                    "SELECT name FROM discovery.source WHERE name = %s AND revision = %s AND NOT managed FOR UPDATE",
+                    (name, expected_revision),
+                ).fetchone()
+            ):
+                raise ValueError("manual source revision conflict")
+            self._put(conn, name, source, False, self._installation, create_only=create_only)
             # Keep the row lock until the response has captured this writer's version.
             return self._sources(conn, name, 1, 0)[0]
 
     @staticmethod
     def _put(
-        conn: Connection, name: str, source: Source, managed: bool, installation: UUID | None = None, revision: int = 0
+        conn: Connection,
+        name: str,
+        source: Source,
+        managed: bool,
+        installation: UUID | None = None,
+        revision: int = 0,
+        *,
+        create_only: bool = False,
     ) -> None:
         _SOURCE_NAME.validate_python(name)
         definition: Final = Jsonb(source.model_dump())
@@ -175,11 +196,26 @@ class Store:
         row: Final = conn.execute("SELECT * FROM discovery.source WHERE name = %s FOR UPDATE", (name,)).fetchone()
         if not row or row["managed"] != managed or row["installation"] != installation:
             raise ValueError("source belongs to another configuration owner")
+        config_revision: Final = int(row["config_revision"] if row["config_revision"] is not None else row["revision"])
+        if managed and revision < config_revision:
+            return
         previous: Final = Source.model_validate(row["definition"])
         if previous.scope() != source.scope():
             raise ValueError("use a new name for a different cloud scope")
+        if managed:
+            if revision == config_revision and previous != source:
+                raise ValueError("conflicting source revision")
+            if revision > config_revision:
+                conn.execute(
+                    """UPDATE discovery.source SET config_revision = %s,
+                           revision = CASE WHEN retired AND definition = %s THEN revision
+                               ELSE greatest(revision + 1, %s) END WHERE name = %s""",
+                    (revision, definition, revision, name),
+                )
         if previous == source:
             return
+        if create_only:
+            raise ValueError("expected_revision required to replace this source")
         if row["scan"]:
             conn.execute(
                 "UPDATE discovery.run SET status = 'cancelled', finished_at = now() WHERE id = %s",
@@ -194,3 +230,92 @@ class Store:
                    last_error = CASE WHEN failures > 0 AND coalesce(retry_until, due) > now() THEN last_error END WHERE name = %s""",
             (definition, name),
         )
+
+    def reconcile(self, desired: Mapping[str, Source], installation: UUID, revision: int) -> None:
+        # Preserve exact Helm values and leave room for lifecycle events in bigint.
+        if not 1 <= revision <= 2**53 - 1:
+            raise ValueError("invalid installation or revision")
+        with self.connection() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(56290311)")
+            accepted: Final = conn.execute(
+                """INSERT INTO discovery.installation(id, revision) VALUES (%s, %s)
+                   ON CONFLICT(id) DO UPDATE SET revision = excluded.revision
+                   WHERE discovery.installation.revision <= excluded.revision RETURNING id""",
+                (installation, revision),
+            ).fetchone()
+            if not accepted:
+                return
+            for name, source in sorted(desired.items()):
+                self._put(conn, name, source, True, installation, revision)
+
+    def set_retired(self, name: str, installation: UUID, expected_revision: int, retired: bool) -> None:
+        with self.connection() as conn:
+            row: Final = conn.execute(
+                """UPDATE discovery.source SET retired = %s, epoch = epoch + 1, needs_refresh = true,
+                       config_revision = coalesce(config_revision, revision),
+                       revision = revision + 1, lease_until = NULL
+                   WHERE name = %s AND managed AND installation = %s AND revision = %s AND retired <> %s
+                     AND revision < 9223372036854775807
+                   RETURNING scan, revision""",
+                (retired, name, installation, expected_revision, retired),
+            ).fetchone()
+            if not row:
+                raise ValueError("source ownership, state or revision conflict")
+            if row["scan"]:
+                conn.execute(
+                    "UPDATE discovery.run SET status = 'cancelled', finished_at = now() WHERE id = %s",
+                    (row["scan"],),
+                )
+                conn.execute(
+                    """UPDATE discovery.source SET scan = NULL, continuation = NULL, pages = 0, seen = '{}'
+                       WHERE name = %s""",
+                    (name,),
+                )
+            conn.execute(
+                """INSERT INTO discovery.lifecycle(source, installation, revision, retired)
+                   VALUES (%s, %s, %s, %s)""",
+                (name, installation, row["revision"], retired),
+            )
+
+    @staticmethod
+    def _remove(conn: Connection, name: str) -> None:
+        # Hold the source lock until commit but keep each cleanup statement small.
+        while True:
+            runs = conn.execute("SELECT id FROM discovery.run WHERE source = %s LIMIT 100", (name,)).fetchall()
+            if not runs:
+                break
+            run_ids = [row["id"] for row in runs]
+            while True:
+                deleted = conn.execute(
+                    """DELETE FROM discovery.agent WHERE (scan, external_id) IN (
+                           SELECT scan, external_id FROM discovery.agent
+                           WHERE scan = ANY(%s::uuid[]) LIMIT 1000)""",
+                    (run_ids,),
+                )
+                if deleted.rowcount < 1000:
+                    break
+            conn.execute("DELETE FROM discovery.run WHERE id = ANY(%s::uuid[])", (run_ids,))
+        conn.execute("DELETE FROM discovery.source WHERE name = %s", (name,))
+
+    def delete(self, name: str, expected_revision: int | None = None) -> None:
+        with self.connection() as conn:
+            row: Final = conn.execute(
+                "SELECT revision FROM discovery.source WHERE name = %s AND NOT managed AND installation IS NOT DISTINCT FROM %s FOR UPDATE",
+                (name, self._installation),
+            ).fetchone()
+            if row is None:
+                raise ValueError("source missing or managed by Helm")
+            if expected_revision is not None and row["revision"] != expected_revision:
+                raise ValueError("manual source revision conflict")
+            self._remove(conn, name)
+
+    def sync(self, name: str) -> None:
+        with self.connection() as conn:
+            if not conn.execute(
+                """UPDATE discovery.source SET due = now() WHERE name = %s AND installation IS NOT DISTINCT FROM %s AND definition->>'enabled' = 'true'
+                   AND NOT retired AND scan IS NULL AND (failures = 0 OR coalesce(retry_until, due) <= now())
+                   AND NOT EXISTS (SELECT 1 FROM discovery.cooldown
+                                   WHERE scope = discovery.scope_key(definition) AND deadline > now())""",
+                (name, self._installation),
+            ).rowcount:
+                raise ValueError("source missing, disabled, busy or cooling down")
