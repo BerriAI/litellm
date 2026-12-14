@@ -82,3 +82,11 @@ def test_invalid_vertex_payload_cannot_clear_previous_inventory(body: object) ->
     source = Source(provider="vertex_ai", project="demo-cloud", region="us-central1")
     with pytest.raises(ValueError, match=r"invalid listing"):
         parse(source, None, body)
+
+
+@pytest.mark.parametrize("status", [408, 503])
+def test_transient_failure_preserves_retry_after(endpoint: str, status: int) -> None:
+    with pytest.raises(OSError) as caught:
+        _get(endpoint + str(status), {"after": "+/="}, TOKEN)
+    assert not isinstance(caught.value, Throttled)
+    assert getattr(caught.value, "retry_after", None) == 42

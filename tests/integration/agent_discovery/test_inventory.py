@@ -14,7 +14,8 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture
-def store():
+def store(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("DISCOVERY_INSTALLATION", str(OWNER))
     if (
         os.environ["DISCOVERY_DATABASE_URL"]
         != f"postgresql://discovery_demo@localhost:56347/discovery_test?host={os.environ['PGHOST']}"
@@ -343,12 +344,21 @@ def test_omission_preserves_published_inventory_and_history(store, desired):
     assert (store.snapshot("beta", 0), store.runs("beta")) == before
 
 
-def test_installation_revision_and_retirement_fence(store):
+def test_installation_revision_and_retirement_fence(store, monkeypatch: pytest.MonkeyPatch):
     other = uuid4()
     store.reconcile({"beta": SOURCE}, OWNER, 3)
     store.reconcile({"gamma": SOURCE}, other, 1)
     assert store.commit(store.claim(), page("beta"))
-    assert store.commit(store.claim(), page("gamma"))
+    assert store.claim() is None
+    monkeypatch.setenv("DISCOVERY_INSTALLATION", str(other))
+    second = Inventory.from_env()
+    try:
+        claim = second.claim()
+        assert claim.name == "gamma"
+        assert not store.commit(claim, page("wrong"))
+        assert second.commit(claim, page("gamma"))
+    finally:
+        second.close()
     store.sync("beta")
     late = store.claim()
     with pytest.raises(ValueError, match=r"configuration owner"):
@@ -455,3 +465,18 @@ def test_manual_sync_after_final_retry_honors_cooldown_only(store: Inventory) ->
         conn.execute("UPDATE discovery.source SET retry_until = now()")
     store.sync("alpha")
     assert store.claim().name == "alpha"
+
+
+def test_readiness_is_scoped_to_installation_and_local_tick(store, monkeypatch: pytest.MonkeyPatch):
+    store.collect()
+    assert store.ready()
+    monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
+    other = Inventory.from_env()
+    try:
+        assert not other.ready()
+        other.collect()
+        assert other.ready()
+        other.last_tick = -61.0
+        assert not other.ready()
+    finally:
+        other.close()
