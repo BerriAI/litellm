@@ -2,6 +2,7 @@
 ## Helper utilities for token counting
 import base64
 import io
+import logging
 import math
 import re
 import struct
@@ -1985,6 +1986,7 @@ _PDF_READS_PER_CHARGE: Final = 256
 _PDF_READ_WORK: Final = 2
 _PDF_FREE_PARSE_WORK: Final = 196_608
 _PDF_OBJECT_STREAM_TOKEN_WORK: Final = 5
+_PDF_WARNING_WORK: Final = 8
 _PDF_XREF_ENTRY_WORK: Final = 16
 _PDF_XREF_ENTRIES_PER_WORK: Final = 4
 _PDF_FILTER_INPUT_BYTES_PER_WORK: Final[Mapping[str, int]] = MappingProxyType(
@@ -2013,8 +2015,9 @@ _PDF_MAX_CID_WIDTH_RANGE: Final = 65_536
 @contextmanager
 def pdf_count_budget(max_work: int) -> Generator[None]:
     """Counts inline PDFs only while reading their text takes at most `max_work` units, one per content, CMap or object
-    stream byte pypdf parses plus more per content token, page, font and form, and two per read of the file and five
-    per object stream token past a share of those every count gets free."""
+    stream byte pypdf parses plus more per content token, page, font and form, warning pypdf logs and entry it copies
+    into a page, and two per read of the file and five per object stream token past a share of those every count gets
+    free."""
     token: Final = _pdf_reading.set(_PdfReading(max_work, _PDF_FREE_PARSE_WORK))
     try:
         yield
@@ -2058,6 +2061,21 @@ def _charge_pdf_parse_work(units: int) -> None:
     free: Final = min(units, reading.free_parse_work)
     _ = _pdf_reading.set(_PdfReading(reading.work_left, reading.free_parse_work - free))
     _charge_pdf_work((units - free,))
+
+
+class _PdfWarningCharge(logging.Filter):
+    """Charges each record pypdf logs while it reads a PDF inside `pdf_count_budget` and drops it there, since a
+    malformed PDF makes pypdf log a warning per token it cannot parse."""
+
+    @override
+    def filter(self, record: logging.LogRecord) -> bool:
+        if _pdf_reading.get() is None:
+            return True
+        _charge_pdf_work((_PDF_WARNING_WORK,))
+        return False
+
+
+_PDF_WARNING_CHARGE: Final = _PdfWarningCharge()
 
 
 def _charge_pdf_object_stream(data: bytes) -> None:
@@ -2646,10 +2664,11 @@ def _inline_pdf_reader(data_url: str) -> "_PdfReader | None":
     ):
         return None
     try:
-        from litellm.litellm_core_utils.charged_pdf_reader import ChargedPdfReader
+        from litellm.litellm_core_utils.charged_pdf_reader import ChargedPdfReader, filter_pypdf_logs
     except ImportError:
         verbose_logger.debug("pypdf is not installed, so the PDF document is priced like one image")
         return None
+    filter_pypdf_logs(_PDF_WARNING_CHARGE)
     return _pdf_or_none(
         lambda: cast(  # cast-ok: pypdf's PdfReader satisfies _PdfReader, typed only where pypdf is installed
             _PdfReader,

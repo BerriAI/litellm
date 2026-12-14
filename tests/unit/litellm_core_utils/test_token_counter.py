@@ -3865,6 +3865,43 @@ def test_the_pdf_work_an_entry_pypdf_looks_up_across_the_file_needs_grows_with_t
     assert lookup_work(100_000) > lookup_work(0) + 10_000
 
 
+def _pdf_with_noted_tokens(token: str, times: int = 2_000) -> str:
+    return _pdf_base64((_REVENUE_LINE,), page_resources=f"<< /Font << /F1 3 0 R >> /Note [{f' {token}' * times}] >>")
+
+
+@pytest.mark.parametrize(
+    ("repaired", "clean"), [("-", "0"), ("1.2.3", "1.234"), ("(\\q)", "(qq)")], ids=["number", "real", "string"]
+)
+def test_each_token_pypdf_repairs_adds_to_the_pdf_work_it_needs(repaired: str, clean: str):
+    assert _least_pdf_work_that_counts(_pdf_with_noted_tokens(repaired)) >= 2_000 + _least_pdf_work_that_counts(
+        _pdf_with_noted_tokens(clean)
+    )
+    assert _pdf_cost("", _pdf_with_noted_tokens(repaired)) == _pdf_cost("", _pdf_with_noted_tokens(clean))
+
+
+def test_pypdf_warnings_while_counting_with_no_pdf_work_limit_are_still_logged(caplog: pytest.LogCaptureFixture):
+    caplog.set_level("WARNING", logger="pypdf")
+
+    _ = _pdf_cost("", _pdf_with_noted_tokens("-", times=3))
+
+    assert _pypdf_warnings(caplog) == ["NumberObject(b'-') invalid; use 0 instead"] * 3
+
+
+def _pdf_reaching_a_page(times: int, entries: int) -> str:
+    page_entries: Final = "".join(f" /E{entry} 0" for entry in range(entries))
+    return _pdf_base64((_REVENUE_LINE,), page_resources=f"<< /Font << /F1 3 0 R >> >>{page_entries}", kids=(0,) * times)
+
+
+def test_each_entry_of_a_page_adds_to_the_pdf_work_each_time_the_page_tree_reaches_it():
+    def work_of_20_more_reaches(entries: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_reaching_a_page(40, entries)) - _least_pdf_work_that_counts(
+            _pdf_reaching_a_page(20, entries)
+        )
+
+    assert work_of_20_more_reaches(500) >= work_of_20_more_reaches(0) + 20 * 500
+    assert _pdf_cost("", _pdf_reaching_a_page(20, 500)) == _pdf_cost("", _pdf_reaching_a_page(20, 0))
+
+
 def _pdf_with_object_stream(
     index: bytes,
     body: bytes,
