@@ -1,20 +1,25 @@
 import asyncio
 import dataclasses
 import gc
-from collections.abc import AsyncIterator, Iterator
-from typing import Final
+import uuid
+from collections.abc import AsyncIterator, Iterator, Mapping
+from typing import Final, cast  # noqa: TID251  # narrows the untyped Messages entry to its stream shape
 
 import httpx
 import pytest
+from pydantic import TypeAdapter
 
 import litellm
+from litellm.types.utils import ModelResponse, Usage
 from tests.test_litellm_rust.messages.data import MESSAGES_EVENTS, MESSAGES_RESPONSE, call
-from tests.test_litellm_rust.support.callback_recorder import RecordingLogger, drain_logging
+from tests.test_litellm_rust.support.callback_recorder import HookEvent, RecordingLogger, drain_logging
 from tests.test_litellm_rust.support.isolation import rebound
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec, relaxed
 from tests.test_litellm_rust.support.routing import assert_served_natively
 
 pytestmark = pytest.mark.requires_rust_extension
+
+_OBJECT: Final = TypeAdapter(dict[str, object])
 
 STREAM: Final = ResponseSpec(body=None, events=MESSAGES_EVENTS)
 _STARTED: Final = {
@@ -33,6 +38,90 @@ _FINAL_USAGE_IN_LAST_DELTA: Final = ResponseSpec(
 @pytest.fixture
 def server(server: RecordingServer) -> Iterator[RecordingServer]:
     yield from relaxed(server)
+
+
+_CACHED_START: Final = {
+    "input_tokens": 621,
+    "output_tokens": 1,
+    "cache_creation_input_tokens": 300,
+    "cache_read_input_tokens": 7000,
+}
+
+
+def _ending_on(final_usage: Mapping[str, object]) -> ResponseSpec:
+    _, block_start, block_delta, block_stop, (_, delta), stop = MESSAGES_EVENTS
+    message: Final = {**_STARTED, "usage": _CACHED_START}
+    return ResponseSpec(
+        body=None,
+        events=(
+            ("message_start", {"type": "message_start", "message": message}),
+            block_start,
+            block_delta,
+            block_stop,
+            ("message_delta", {**_OBJECT.validate_python(delta), "usage": final_usage}),
+            stop,
+        ),
+    )
+
+
+async def _streamed(server: RecordingServer, final_usage: Mapping[str, object]) -> None:
+    server.enqueue(_ending_on(final_usage))
+    stream: Final = cast(  # cast-ok: a streamed Messages answer yields SSE bytes
+        AsyncIterator[bytes], await call(server, stream=True, litellm_call_id=str(uuid.uuid4()))
+    )
+    _ = [chunk async for chunk in stream]
+
+
+def _usage(event: HookEvent) -> Usage:
+    assert isinstance(event.response, ModelResponse)
+    usage: Final = cast(object, getattr(event.response, "usage"))  # cast-ok: the logged response's usage, checked below
+    assert isinstance(usage, Usage)
+    return usage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "final_usage",
+    [
+        pytest.param(
+            {
+                "input_tokens": None,
+                "output_tokens": 20,
+                "cache_creation_input_tokens": None,
+                "cache_read_input_tokens": None,
+            },
+            id="null",
+        ),
+        pytest.param(
+            {"input_tokens": 0, "output_tokens": 20, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+            id="zero",
+        ),
+        pytest.param(
+            {
+                "input_tokens": 621,
+                "output_tokens": 20,
+                "cache_creation_input_tokens": None,
+                "cache_read_input_tokens": None,
+            },
+            id="input_restated_with_null_cache_counts",
+        ),
+        pytest.param({"input_tokens": 621, "output_tokens": 20, "cache_read_input_tokens": 0}, id="partly_restated"),
+    ],
+)
+async def test_stream_logs_the_usage_it_is_billed_at_whatever_its_final_event_restates(
+    server: RecordingServer, final_usage: Mapping[str, object]
+) -> None:
+    recorder: Final = RecordingLogger()
+    with rebound(litellm, "callbacks", [recorder]):
+        await _streamed(server, {**_CACHED_START, "output_tokens": 20})
+        await _streamed(server, final_usage)
+        restated_event, logged_event = await recorder.wait_for_async("async_log_success_event", count=2)
+    restated: Final = _usage(restated_event)
+
+    assert _usage(logged_event).model_dump(exclude_none=True) == restated.model_dump(exclude_none=True)
+    assert restated.prompt_tokens_details is not None
+    assert restated.prompt_tokens_details.cached_tokens == _CACHED_START["cache_read_input_tokens"]
+    assert_served_natively(server, count=2)
 
 
 @pytest.mark.asyncio

@@ -121,18 +121,30 @@ def _stamp_provider_response_headers(response: ModelResponse, logging_obj: LiteL
     )
 
 
+def _counts(usage: Usage) -> Mapping[str, object]:
+    return _JSON_OBJECT.validate_python(usage.model_dump(exclude_none=True, exclude={"cost"}))
+
+
 def _with_route_usage(response: ModelResponse, logging_obj: LiteLLMLoggingObj, speed: str | None) -> ModelResponse:
     route_usage: Final = logging_obj.route_usage
     if not isinstance(route_usage, Mapping):
         return response
     message: Final = getattr(next(iter(response.choices), None), "message", None)
     reasoning: Final = getattr(message, "reasoning_content", None)
-    usage: Final = AnthropicConfig().calculate_usage(
+    billed: Final = AnthropicConfig().calculate_usage(
         usage_object=route_usage,
         reasoning_content=reasoning if isinstance(reasoning, str) else None,
         speed=speed,
     )
-    return response.model_copy(update={"usage": usage})
+    assembled: Final = getattr(response, "usage", None)
+    if not isinstance(assembled, Usage):
+        return response.model_copy(update={"usage": billed})
+    if _counts(assembled) == _counts(billed):
+        return response
+    injected_cost: Final = getattr(assembled, "cost", None)
+    return response.model_copy(
+        update={"usage": billed if injected_cost is None else billed.model_copy(update={"cost": injected_cost})}
+    )
 
 
 def _stamp_reported_stream_cost(

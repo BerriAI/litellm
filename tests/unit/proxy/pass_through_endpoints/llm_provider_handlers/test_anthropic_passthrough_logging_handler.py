@@ -3681,7 +3681,7 @@ def test_a_route_priced_stream_logs_the_usage_the_route_priced_whatever_its_fina
         _sse({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
         _sse({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello there"}}),
         _sse({"type": "content_block_stop", "index": 0}),
-        _sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": final_usage}),
+        _sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {**final_usage, "cost": 0.0421}}),
         _sse({"type": "message_stop"}),
     ]
 
@@ -3699,7 +3699,9 @@ def test_a_route_priced_stream_logs_the_usage_the_route_priced_whatever_its_fina
     logged: Final = result["result"]
     assert isinstance(logged, ModelResponse)
     usage: Final = cast(Usage, getattr(logged, "usage"))
-    assert usage == AnthropicConfig().calculate_usage(usage_object=route_usage, reasoning_content=None)
+    assert usage == AnthropicConfig().calculate_usage(usage_object=route_usage, reasoning_content=None).model_copy(
+        update={"cost": 0.0421}
+    )
     assert usage.prompt_tokens == 7921
     assert result["kwargs"]["response_cost"] == 0.0421
 
