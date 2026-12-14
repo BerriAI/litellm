@@ -458,7 +458,7 @@ enum Source<'a> {
 
 /// `_cached_with_stale_fallback` and `_refresh_or_serve_stale`. A copy taken more than
 /// `public_key_ttl + public_key_stale_ttl` ago is never served, whatever its cache expiry says.
-/// It is also served while another request's refresh is running, unless the last refresh was refused.
+/// It is also served while another request's refresh is running, unless a refresh was refused since it was taken.
 async fn cached_with_stale_fallback(
     host: &impl AuthHost,
     cache_key: &str,
@@ -477,9 +477,18 @@ async fn cached_with_stale_fallback(
     let refreshing_key = format!("{REFRESHING_CACHE_KEY_PREFIX}{cache_key}");
     let refused_key = format!("{REFUSED_CACHE_KEY_PREFIX}{cache_key}");
     let refresh_window = self::ttl(ttl).min(JWKS_UNREACHABLE_BACKOFF);
-    let refused =
-        stale.is_some() && host.cached_document(&refused_key).await? == Some(Value::Bool(true));
-    let graced = stale.as_ref().filter(|_| !refused);
+    let refused_at = match stale {
+        Some(_) => host.cached_document(&refused_key).await?,
+        None => None,
+    };
+    let graced = stale
+        .as_ref()
+        .filter(|(_, written_at)| {
+            refused_at
+                .as_ref()
+                .is_none_or(|refused_at| refused_at.as_f64().is_some_and(|at| at < *written_at))
+        })
+        .map(|(copy, _)| copy);
     if let Some(stale) = graced {
         if host.cached_document(&refreshing_key).await? == Some(Value::Bool(true)) {
             return Ok(Ok(stale.clone()));
@@ -488,25 +497,22 @@ async fn cached_with_stale_fallback(
             .await?;
     }
     let refreshed = refresh_or_record_outage(host, cache_key, source, ttl, stale_ttl, now).await;
-    let succeeded = matches!(refreshed, Ok(Ok(_)));
-    if graced.is_some() && !succeeded {
+    if graced.is_some() && !matches!(refreshed, Ok(Ok(_))) {
         host.cache_document(&refreshing_key, &Value::Bool(false), refresh_window)
             .await?;
         if !matches!(refreshed, Ok(Err(KeyFailure::Unreachable { .. }))) {
-            host.cache_document(&refused_key, &Value::Bool(true), self::ttl(ttl + stale_ttl))
-                .await?;
+            host.cache_document(
+                &refused_key,
+                &json!(epoch_seconds(now)),
+                self::ttl(ttl + stale_ttl),
+            )
+            .await?;
         }
     }
-    if succeeded && (refused || (stale.is_none() && stale_ttl > 0.0)) {
-        host.cache_document(
-            &refused_key,
-            &Value::Bool(false),
-            self::ttl(ttl + stale_ttl),
-        )
-        .await?;
-    }
     Ok(match refreshed? {
-        Err(KeyFailure::Unreachable { error }) => stale.ok_or(KeyFailure::Unreachable { error }),
+        Err(KeyFailure::Unreachable { error }) => stale
+            .map(|(copy, _)| copy)
+            .ok_or(KeyFailure::Unreachable { error }),
         refreshed => refreshed,
     })
 }
@@ -517,7 +523,7 @@ async fn usable_stale_copy(
     ttl: f64,
     stale_ttl: f64,
     now: Timestamp,
-) -> Result<Option<Value>, Error> {
+) -> Result<Option<(Value, f64)>, Error> {
     if stale_ttl <= 0.0 {
         return Ok(None);
     }
@@ -527,12 +533,10 @@ async fn usable_stale_copy(
     let written_at = host
         .cached_document(&format!("{STALE_WRITTEN_AT_CACHE_KEY_PREFIX}{cache_key}"))
         .await?;
-    let age = written_at
-        .as_ref()
-        .and_then(Value::as_f64)
-        .map(|written_at| epoch_seconds(now) - written_at);
-    Ok(match (stale, age) {
-        (Some(stale), Some(age)) if age <= ttl + stale_ttl => Some(stale),
+    Ok(match (stale, written_at.as_ref().and_then(Value::as_f64)) {
+        (Some(stale), Some(written_at)) if epoch_seconds(now) - written_at <= ttl + stale_ttl => {
+            Some((stale, written_at))
+        }
         _ => None,
     })
 }
@@ -1661,7 +1665,6 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 format!("set {discovery_key} 600"),
                 format!("set litellm_stale_{discovery_key} 4200"),
                 format!("set litellm_stale_written_at_{discovery_key} 4200"),
-                format!("set litellm_jwks_refused_{discovery_key} 4200"),
                 format!("get {keys_key}"),
                 format!("get litellm_stale_{keys_key}"),
                 format!("get litellm_stale_written_at_{keys_key}"),
@@ -1670,7 +1673,6 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
                 format!("set {keys_key} 600"),
                 format!("set litellm_stale_{keys_key} 4200"),
                 format!("set litellm_stale_written_at_{keys_key} 4200"),
-                format!("set litellm_jwks_refused_{keys_key} 4200"),
             ]
         );
         let cache = host.json_cache.lock().unwrap();
@@ -1927,7 +1929,10 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     #[tokio::test]
     async fn a_refresh_that_succeeds_after_a_refusal_restores_the_grace(settings: JwtSettings) {
         let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
-        let refused = (format!("litellm_jwks_refused_{keys_key}"), json!(true));
+        let refused = (
+            format!("litellm_jwks_refused_{keys_key}"),
+            json!(NOW - 100.0),
+        );
         let host = with_cache(
             host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]),
             &[usable_copy(&keys_key).to_vec(), vec![refused]].concat(),
@@ -2003,7 +2008,10 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
     #[tokio::test]
     async fn an_outage_after_a_refusal_still_serves_the_stale_copy(settings: JwtSettings) {
         let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
-        let refused = (format!("litellm_jwks_refused_{keys_key}"), json!(true));
+        let refused = (
+            format!("litellm_jwks_refused_{keys_key}"),
+            json!(NOW - 100.0),
+        );
         let host = with_cache(
             host(&[(JWKS, None)]),
             &[usable_copy(&keys_key).to_vec(), vec![refused]].concat(),
@@ -2016,11 +2024,16 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
 
     #[rstest]
     #[tokio::test]
-    async fn a_cold_refresh_that_succeeds_clears_an_earlier_refusal(settings: JwtSettings) {
+    async fn a_cold_refresh_that_succeeds_restores_the_grace_after_an_earlier_refusal(
+        settings: JwtSettings,
+    ) {
         let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
         let host = with_cache(
             host(&[(JWKS, jwks(&[rsa_jwk("k", RSA_A_N)]))]),
-            &[(format!("litellm_jwks_refused_{keys_key}"), json!(true))],
+            &[(
+                format!("litellm_jwks_refused_{keys_key}"),
+                json!(NOW - 5000.0),
+            )],
         );
         let token = rs256(Some("k"), json!({}));
 
@@ -2036,6 +2049,36 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             (cold, during_refresh, fetches(&host)),
             (Ok(()), Ok(()), vec![format!("fetch {JWKS}")])
         );
+    }
+
+    #[rstest]
+    #[case::refused_before_the_copy_was_taken(NOW - 800.0, true)]
+    #[case::refused_with_the_copy(NOW - 700.0, false)]
+    #[case::refused_after_the_copy_was_taken(NOW - 600.0, false)]
+    #[tokio::test]
+    async fn a_running_refresh_serves_only_a_stale_copy_taken_after_the_last_refusal(
+        settings: JwtSettings,
+        #[case] refused_at: f64,
+        #[case] served: bool,
+    ) {
+        let keys_key = format!("litellm_jwt_auth_keys_{JWKS}");
+        let markers = [
+            (
+                format!("litellm_jwks_refused_{keys_key}"),
+                json!(refused_at),
+            ),
+            (format!("litellm_jwks_refreshing_{keys_key}"), json!(true)),
+        ];
+        let host = with_cache(host(&[]), &[usable_copy(&keys_key), markers].concat());
+
+        let verified = verify(&host, &rs256(Some("k"), json!({})), &settings, AT).await;
+
+        let expected = if served {
+            (Ok(()), Vec::new())
+        } else {
+            (Err(Error::HostFailed), vec![format!("fetch {JWKS}")])
+        };
+        assert_eq!((verified.map(|_| ()), fetches(&host)), expected);
     }
 
     #[rstest]
