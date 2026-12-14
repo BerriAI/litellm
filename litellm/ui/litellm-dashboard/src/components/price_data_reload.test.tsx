@@ -20,8 +20,22 @@ vi.mock("./networking", () => ({
   scheduleModelCostMapReload: vi.fn(),
 }));
 
-const unscheduledStatus = { scheduled: false, interval_hours: null, last_run: null, next_run: null };
+const unscheduledStatus = {
+  scheduled: false,
+  interval_hours: null,
+  interval_minutes: null,
+  last_run: null,
+  next_run: null,
+};
 const scheduledStatus = {
+  scheduled: true,
+  interval_hours: 6,
+  interval_minutes: null,
+  last_run: null,
+  next_run: "2026-01-21T00:00:00Z",
+};
+const scheduledInMinutesStatus = { ...scheduledStatus, interval_hours: 1, interval_minutes: 15 };
+const statusFromAServerWithoutMinutes = {
   scheduled: true,
   interval_hours: 6,
   last_run: null,
@@ -272,6 +286,40 @@ describe("PriceDataReload", () => {
     await waitFor(() => expect(getModelCostMapReloadStatus).toHaveBeenCalledTimes(2));
     expect(screen.getByText("No periodic reload scheduled")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Set Up Periodic Reload/ })).toBeInTheDocument();
+  });
+
+  it.each([
+    { schedule: "an hours schedule", status: scheduledStatus, badge: "Scheduled every 6 hours" },
+    { schedule: "a minutes schedule", status: scheduledInMinutesStatus, badge: "Scheduled every 15 minutes" },
+    {
+      schedule: "an hours schedule from a server without interval_minutes",
+      status: statusFromAServerWithoutMinutes,
+      badge: "Scheduled every 6 hours",
+    },
+  ])("names the unit of $schedule", async ({ status, badge }) => {
+    vi.mocked(getModelCostMapReloadStatus).mockResolvedValue(status);
+    render(<PriceDataReload accessToken="sk-test" />);
+    expect(await screen.findByText(badge)).toBeInTheDocument();
+  });
+
+  it("shows a schedule set in hours after cancelling one in minutes when the status reads after them fail", async () => {
+    const user = userEvent.setup();
+    vi.mocked(getModelCostMapReloadStatus)
+      .mockResolvedValueOnce(scheduledInMinutesStatus)
+      .mockRejectedValue(new Error("Failed to get model cost map reload status: ReadTimeout"));
+    vi.mocked(cancelModelCostMapReload).mockResolvedValue({ status: "success" } as never);
+    vi.mocked(scheduleModelCostMapReload).mockResolvedValue({ status: "success" } as never);
+    render(<PriceDataReload accessToken="sk-test" />);
+
+    await user.click(await screen.findByRole("button", { name: /Cancel Periodic Reload/ }));
+    await user.click(await screen.findByRole("button", { name: /Set Up Periodic Reload/ }));
+    fireEvent.change(screen.getByRole("spinbutton", { name: "Reload interval in hours" }), {
+      target: { value: "12" },
+    });
+    await user.click(screen.getByRole("button", { name: "Schedule" }));
+
+    await waitFor(() => expect(getModelCostMapReloadStatus).toHaveBeenCalledTimes(3));
+    expect(screen.getByText("Scheduled every 12 hours")).toBeInTheDocument();
   });
 
   it("shows the proxy's reason when cancelling a periodic reload fails", async () => {

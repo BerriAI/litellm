@@ -1,4 +1,5 @@
-from datetime import datetime, timezone
+import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -129,14 +130,35 @@ def test_parse_ignores_legacy_json_force_reload():
     assert schedule == ReloadSchedule(interval_hours=6, reload_revision=0, last_run_at=None)
 
 
+def test_parse_reads_interval_minutes_beside_hours():
+    """An interval written in minutes reads back in minutes, and a row with hours alone reads as it did
+    before minutes existed"""
+    assert parse_reload_schedule(_row(param_value={"interval_minutes": 15})) == ReloadSchedule(interval_minutes=15)
+    assert parse_reload_schedule(_row(param_value='{"interval_minutes": 15}')).interval_minutes == 15
+    assert parse_reload_schedule(_row(param_value={"interval_hours": 1})) == ReloadSchedule(interval_hours=1)
+
+
 def test_status_reports_persisted_last_run_and_next_run():
     status = reload_schedule_status(ReloadSchedule(interval_hours=6, last_run_at=LAST_RUN))
 
     assert status == {
         "scheduled": True,
         "interval_hours": 6,
+        "interval_minutes": None,
         "last_run": "2024-01-01T06:00:00+00:00",
         "next_run": "2024-01-01T12:00:00+00:00",
+    }
+
+
+def test_status_reports_an_interval_in_minutes():
+    status = reload_schedule_status(ReloadSchedule(interval_hours=1, interval_minutes=15, last_run_at=LAST_RUN))
+
+    assert status == {
+        "scheduled": True,
+        "interval_hours": 1,
+        "interval_minutes": 15,
+        "last_run": "2024-01-01T06:00:00+00:00",
+        "next_run": "2024-01-01T06:15:00+00:00",
     }
 
 
@@ -145,6 +167,7 @@ def test_status_without_interval_is_not_scheduled():
     assert reload_schedule_status(ReloadSchedule(last_run_at=LAST_RUN)) == {
         "scheduled": False,
         "interval_hours": None,
+        "interval_minutes": None,
         "last_run": "2024-01-01T06:00:00+00:00",
         "next_run": None,
     }
@@ -179,6 +202,30 @@ def test_pod_reload_is_due(schedule, pod_applied_revision, pod_data_loaded_at, e
             schedule=schedule,
             pod_applied_revision=pod_applied_revision,
             pod_data_loaded_at=pod_data_loaded_at,
+            current_time=NOW,
+            description="test",
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "interval, data_age, expected",
+    [
+        ({"interval_hours": 1, "interval_minutes": 15}, timedelta(minutes=16), True),
+        ({"interval_hours": 1, "interval_minutes": 15}, timedelta(minutes=14), False),
+        ({"interval_hours": 1}, timedelta(minutes=60), True),
+        ({"interval_hours": 1}, timedelta(minutes=59), False),
+        ({"interval_hours": 24000000000, "interval_minutes": 1439999999999}, timedelta(days=36500), False),
+        ({"interval_hours": 23999999999}, timedelta(days=36500), False),
+    ],
+)
+def test_pod_reload_is_due_compares_data_age_with_the_interval(interval, data_age, expected):
+    assert (
+        pod_reload_is_due(
+            schedule=ReloadSchedule(**interval, last_run_at=LAST_RUN),
+            pod_applied_revision=0,
+            pod_data_loaded_at=NOW - data_age,
             current_time=NOW,
             description="test",
         )
@@ -281,6 +328,42 @@ async def test_write_reload_interval_touches_only_param_value():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interval, stored",
+    [
+        ({"interval_minutes": 15}, {"interval_hours": 1, "interval_minutes": 15}),
+        ({"interval_minutes": 90}, {"interval_hours": 2, "interval_minutes": 90}),
+        ({"interval_hours": 1}, {"interval_hours": 1}),
+    ],
+)
+async def test_write_reload_interval_stores_whole_hours_beside_minutes(interval, stored):
+    """A pod from before minutes existed reads only ``interval_hours``: whole hours beside the minutes keep
+    it on a schedule, rounded up to whole hours, where minutes alone would read to it as no schedule"""
+    table = _FakeConfigTable()
+    prisma_client = _fake_prisma(table)
+
+    assert await write_reload_interval(prisma_client, "model_cost_map_reload_config", **interval) == stored
+
+    assert json.loads(table._rows["model_cost_map_reload_config"].param_value) == stored
+    assert await read_reload_schedule(prisma_client, "model_cost_map_reload_config") == ReloadSchedule(**stored)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minutes", [1, 59, 60, 61, 1439, 1441])
+async def test_whole_hours_stored_beside_minutes_are_the_fewest_that_cover_them(minutes):
+    """The hours a pod without minutes reloads by never fall short of the minutes, so it reloads no more often
+    than asked, and round up no further than the next whole hour"""
+    prisma_client = _fake_prisma(_FakeConfigTable())
+
+    await write_reload_interval(prisma_client, "model_cost_map_reload_config", interval_minutes=minutes)
+
+    schedule = await read_reload_schedule(prisma_client, "model_cost_map_reload_config")
+    assert schedule is not None
+    assert schedule.interval_hours is not None
+    assert (schedule.interval_hours - 1) * 60 < minutes <= schedule.interval_hours * 60
+
+
+@pytest.mark.asyncio
 async def test_record_reload_run_updates_last_run_without_creating_or_bumping():
     """update_many so a schedule deleted mid-poll stays deleted, and the untouched revision
     keeps fanning the request out to pods that have not applied it"""
@@ -336,6 +419,7 @@ async def test_cancelling_a_schedule_stops_it_while_keeping_the_recorded_run():
     assert status == {
         "scheduled": False,
         "interval_hours": None,
+        "interval_minutes": None,
         "last_run": "2024-01-01T06:00:00+00:00",
         "next_run": None,
     }
