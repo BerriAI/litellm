@@ -4998,6 +4998,49 @@ async def test_num_retries_per_request_reads_request_retry_count_async(
         assert (await litellm.acompletion(**kwargs)).choices[0].message.content == "ok"
 
 
+def _failing_completion(**kwargs: object) -> object:
+    return litellm.completion(model="openai/gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], **kwargs)
+
+
+def _failing_acompletion(**kwargs: object) -> object:
+    return asyncio.run(
+        litellm.acompletion(model="openai/gpt-4o-mini", messages=[{"role": "user", "content": "hi"}], **kwargs)
+    )
+
+
+def _failing_responses(**kwargs: object) -> object:
+    return litellm.responses(model="openai/gpt-4o-mini", input="hi", **kwargs)
+
+
+def _failing_aresponses(**kwargs: object) -> object:
+    return asyncio.run(litellm.aresponses(model="openai/gpt-4o-mini", input="hi", **kwargs))
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "call", [_failing_completion, _failing_acompletion, _failing_responses, _failing_aresponses]
+)
+def test_failed_call_keeps_global_num_retries_for_the_next_call(
+    monkeypatch: pytest.MonkeyPatch, call: Callable[..., object]
+) -> None:
+    monkeypatch.setattr(litellm, "num_retries", 2)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx.post(url__regex=r"https://retries\.test/v1/(chat/completions|responses)").respond(
+        status_code=500, json={"error": {"message": "boom", "type": "server_error"}}
+    )
+
+    requests_per_call: Final[list[int]] = []
+    for _ in range(2):
+        seen_before = upstream.call_count
+        with pytest.raises(litellm.InternalServerError):
+            call(api_base="https://retries.test/v1", api_key="unused", max_retries=0)
+        requests_per_call.append(upstream.call_count - seen_before)
+
+    assert requests_per_call == [3, 3], f"each failing call should make 1 attempt plus 2 retries, got {requests_per_call}"
+    assert litellm.num_retries == 2
+
+
 class TestValidateAndFixThinkingParam:
     """Tests for validate_and_fix_thinking_param."""
 
