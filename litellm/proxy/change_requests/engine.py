@@ -136,14 +136,15 @@ class ChangeRequests:
         team_id: Final = request.team_id or caller.team_id
         if caller.user_id is None or team_id is None:
             return Refusal(status_code=403, detail="Proposing a change needs a key that belongs to a user on a team")
-        if caller.team_id not in (team_id, UI_TEAM_ID):
-            return Refusal(
-                status_code=403, detail="Only a dashboard session can propose for a team other than its key's"
-            )
+        can_select_team: Final = caller.team_id == UI_TEAM_ID or (
+            caller.team_id is None and caller.impersonated_by is not None
+        )
+        if not can_select_team and caller.team_id != team_id:
+            return Refusal(status_code=403, detail="A key can only propose for its own team")
         if team_id == UI_TEAM_ID or _INVALID_TEXT.search(team_id):
             return Refusal(status_code=400, detail="Pick a team to propose for")
         team: Final = await self._team_lookup(team_id)
-        if team is None and caller.team_id != UI_TEAM_ID:
+        if team is None and not can_select_team:
             return Refusal(status_code=400, detail="Pick a team to propose for")
         if team is None or not is_team_member(caller, team):
             return Refusal(status_code=403, detail="Proposing a change needs a key whose user is on the team")
