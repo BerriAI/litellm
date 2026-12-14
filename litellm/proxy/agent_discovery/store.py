@@ -175,7 +175,7 @@ class Store:
         row: Final = conn.execute("SELECT * FROM discovery.source WHERE name = %s FOR UPDATE", (name,)).fetchone()
         if not row or row["managed"] != managed or row["installation"] != installation:
             raise ValueError("source belongs to another configuration owner")
-        config_revision: Final = row["config_revision"] if row["config_revision"] is not None else row["revision"]
+        config_revision: Final = int(row["config_revision"] if row["config_revision"] is not None else row["revision"])
         if managed and revision < config_revision:
             return
         previous: Final = Source.model_validate(row["definition"])
@@ -255,12 +255,12 @@ class Store:
     def _remove(conn: Connection, name: str) -> None:
         # Hold the source lock until commit but keep each cleanup statement small.
         while True:
-            runs: Final = conn.execute("SELECT id FROM discovery.run WHERE source = %s LIMIT 100", (name,)).fetchall()
+            runs = conn.execute("SELECT id FROM discovery.run WHERE source = %s LIMIT 100", (name,)).fetchall()
             if not runs:
                 break
-            run_ids: Final = [row["id"] for row in runs]
+            run_ids = [row["id"] for row in runs]
             while True:
-                deleted: Final = conn.execute(
+                deleted = conn.execute(
                     """DELETE FROM discovery.agent WHERE (scan, external_id) IN (
                            SELECT scan, external_id FROM discovery.agent
                            WHERE scan = ANY(%s::uuid[]) LIMIT 1000)""",
