@@ -5,8 +5,9 @@ import { useState } from "react";
 
 import type { ResourceListPage } from "@/app/(dashboard)/hooks/common/useResourceList";
 import type { Plugin } from "@/components/claude_code_plugins/types";
+import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import { apiClient, getPublicModelHubInfo, getUiConfig } from "@/components/networking";
-import type { ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
+import type { AgentCard, MCPServerData, ModelGroupInfo } from "@/components/PublicModelHubTableColumns";
 
 import { usePublicModelHubFacets } from "./usePublicModelHubFacets";
 import { PUBLIC_MODEL_HUB_PAGE_SIZE, PUBLIC_MODEL_HUB_PATH, usePublicModelHubList } from "./usePublicModelHubList";
@@ -18,6 +19,8 @@ export interface HubInfo {
   useful_links: Record<string, string | { url: string; index?: number }>;
 }
 
+const asArray = <T>(data: unknown): T[] => (Array.isArray(data) ? (data as T[]) : []);
+
 const UI_CONFIG_QUERY = {
   queryKey: ["publicAiHub", "uiConfig"],
   queryFn: () => getUiConfig(),
@@ -28,11 +31,25 @@ const UI_CONFIG_QUERY = {
 export function useHubData() {
   const config = useQuery(UI_CONFIG_QUERY);
   const ready = config.isSuccess || config.isError;
+  const settings = useUISettings();
+  const showAgentsAndMcp = settings.isLoading
+    ? undefined
+    : settings.data?.values?.show_agents_and_mcp_on_public_ai_hub === true;
 
   const info = useQuery<HubInfo>({
     queryKey: ["publicAiHub", "info"],
     queryFn: () => getPublicModelHubInfo(),
     enabled: ready,
+  });
+  const agents = useQuery<AgentCard[]>({
+    queryKey: ["publicAiHub", "agents"],
+    queryFn: async ({ signal }) => asArray<AgentCard>(await apiClient.get("/public/agent_hub", { signal })),
+    enabled: ready && showAgentsAndMcp === true,
+  });
+  const mcp = useQuery<MCPServerData[]>({
+    queryKey: ["publicAiHub", "mcp"],
+    queryFn: async ({ signal }) => asArray<MCPServerData>(await apiClient.get("/public/mcp_hub", { signal })),
+    enabled: ready && showAgentsAndMcp === true,
   });
   const skills = useQuery<Plugin[]>({
     queryKey: ["publicAiHub", "skills"],
@@ -49,7 +66,7 @@ export function useHubData() {
   const settledTotal = !listLoading && !models.hasActiveQuery && !models.error ? models.rowCount : modelTotal;
   if (settledTotal !== modelTotal) setModelTotal(settledTotal);
 
-  return { info, skills, models, facets, modelTotal: settledTotal };
+  return { info, agents, mcp, skills, models, facets, modelTotal: settledTotal, showAgentsAndMcp };
 }
 
 export type HubData = ReturnType<typeof useHubData>;

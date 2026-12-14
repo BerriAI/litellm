@@ -353,6 +353,19 @@ describe("UISettings", () => {
     expect(toast.success).toHaveBeenCalledWith("UI settings updated successfully");
   });
 
+  it("turns on Agent Hub and MCP Hub for the public AI Hub", () => {
+    const mutateMock = vi.fn();
+    mockUseUpdateUISettings.mockReturnValue({ mutate: mutateMock, isPending: false, error: null });
+
+    render(<UISettings />);
+
+    const toggle = screen.getByRole("switch", { name: "Show Agent Hub and MCP Hub on public AI Hub" });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+
+    expect(mutateMock).toHaveBeenCalledWith({ show_agents_and_mcp_on_public_ai_hub: true }, expect.any(Object));
+  });
+
   it("should turn on UI Theme image uploads through the UI settings update", () => {
     const mutateMock = vi.fn();
     mockUseUpdateUISettings.mockReturnValue({ mutate: mutateMock, isPending: false, error: null });

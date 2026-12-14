@@ -10,7 +10,7 @@ import { HubHeader, type HubStatus } from "./HubHeader";
 import { CatalogNavbar } from "./CatalogNavbar";
 import { HubNotEnabled } from "./HubEmpty";
 import { ModelsPane } from "./ModelsPane";
-import { SkillsPane } from "./ResourcePanes";
+import { AgentsPane, McpPane, SkillsPane } from "./ResourcePanes";
 import { type HubData, useHubData } from "./useHubData";
 import { type HubTab, useHubUrlState } from "./useHubUrlState";
 import { useRequirePublicHubAuth } from "./useRequirePublicHubAuth";
@@ -27,7 +27,7 @@ function PublicAiHubContent() {
   useRequirePublicHubAuth();
   const hub = useHubData();
   const status = hubStatus(hub);
-  const { tab, setTab, open, setOpen } = useHubUrlState();
+  const { tab, setTab, open, setOpen } = useHubUrlState(hub.showAgentsAndMcp);
   const paneProps = { selected: open, onSelect: setOpen };
   return (
     <Tabs
@@ -42,6 +42,7 @@ function PublicAiHubContent() {
           if (tab !== "models") setTab("models");
           hub.models.onSearchChange(value);
         }}
+        showAgentsAndMcp={hub.showAgentsAndMcp}
       />
       <main className="mx-auto w-full max-w-(--page-width) px-(--page-gutter) pb-12 max-[760px]:pb-7">
         <HubHeader info={hub.info.data} status={status} tab={tab} />
@@ -51,6 +52,24 @@ function PublicAiHubContent() {
           <>
             <TabsContent value="models">
               <ModelsPane hub={hub} {...paneProps} />
+            </TabsContent>
+            <TabsContent value="agents">
+              <AgentsPane
+                rows={hub.agents.data}
+                loading={hub.agents.isPending}
+                error={hub.agents.isError}
+                onRetry={() => void hub.agents.refetch()}
+                {...paneProps}
+              />
+            </TabsContent>
+            <TabsContent value="mcp">
+              <McpPane
+                rows={hub.mcp.data}
+                loading={hub.mcp.isPending}
+                error={hub.mcp.isError}
+                onRetry={() => void hub.mcp.refetch()}
+                {...paneProps}
+              />
             </TabsContent>
             <TabsContent value="skills">
               <SkillsPane

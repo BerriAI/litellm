@@ -25,6 +25,13 @@ import type { HubInfo } from "./useHubData";
 
 export type HubStatus = "loading" | "operational" | "degraded" | "unavailable";
 
+const HERO = {
+  models: { title: "publicModelHub.catalog.modelHub", description: "publicModelHub.catalog.modelsDescription" },
+  agents: { title: "publicModelHub.catalog.agentHub", description: "publicModelHub.catalog.agentsDescription" },
+  mcp: { title: "publicModelHub.catalog.mcpHub", description: "publicModelHub.catalog.mcpDescription" },
+  skills: { title: "publicModelHub.catalog.skillsHub", description: "publicModelHub.catalog.skillsDescription" },
+} as const satisfies Record<HubTab, object>;
+
 function LinksMenu({ info }: { info: HubInfo | undefined }) {
   const { t } = useTranslation();
   const links = usefulLinkList(info?.useful_links);
@@ -94,18 +101,13 @@ export function HubHeader({ info, status, tab }: { info: HubInfo | undefined; st
     >
       <div className="min-w-0 max-[640px]:relative max-[640px]:z-raised">
         <h1 className="mt-0 mb-5 font-[family-name:var(--font-catalog-display),sans-serif] text-[96px] leading-[0.9] font-semibold tracking-[-2px] uppercase catalog-narrow:min-[800px]:text-[81px] max-[800px]:text-[68px] max-[640px]:text-[clamp(52px,10.6vw,68px)] max-[640px]:tracking-[-1px]">
-          {t(tab === "skills" ? "publicModelHub.catalog.skillsHub" : "publicModelHub.catalog.modelHub")}
+          {t(HERO[tab].title)}
         </h1>
         <p
           data-slot="catalog-description"
           className="m-0 max-w-[520px] text-[17px] tracking-[-0.3px] max-[800px]:text-sm max-[640px]:max-w-80"
         >
-          {info?.custom_docs_description ||
-            t(
-              tab === "skills"
-                ? "publicModelHub.catalog.skillsDescription"
-                : "publicModelHub.catalog.modelsDescription",
-            )}
+          {info?.custom_docs_description || t(HERO[tab].description)}
         </p>
         {status !== "unavailable" && (
           <Collapsible className="mt-[22px] text-[13px]">

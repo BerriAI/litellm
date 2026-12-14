@@ -83,6 +83,8 @@ test.describe("AI Hub (internal admin view)", () => {
 });
 
 test.describe("Public model hub (/ui/model_hub_table)", () => {
+  test.describe.configure({ mode: "default" });
+
   test("shows the Model Hub and Skills Hub catalogs", async ({ page }) => {
     await page.goto("/ui/model_hub_table");
     await dismissFeedbackPopup(page);
@@ -170,6 +172,42 @@ test.describe("Public model hub (/ui/model_hub_table)", () => {
       ).toHaveAttribute("aria-selected", "true");
       await expect(page).toHaveURL(/model_hub_table\?key=preserved$/);
       await expect(page.getByRole("dialog")).toHaveCount(0);
+    }
+  });
+
+  test("shows Agent Hub and MCP Hub once an admin turns them on", async ({
+    page,
+    request,
+  }) => {
+    const show = async (shown: boolean) => {
+      const saved = await request.patch("/update/ui_settings", {
+        headers: { Authorization: `Bearer ${masterKey()}` },
+        data: { show_agents_and_mcp_on_public_ai_hub: shown },
+      });
+      expect(saved.ok(), `UI setting update failed (${saved.status()})`).toBe(
+        true,
+      );
+    };
+    await show(true);
+    try {
+      await page.goto("/ui/model_hub_table?tab=agents");
+      await dismissFeedbackPopup(page);
+      await expect(page.getByRole("tab")).toHaveText([
+        "Model Hub",
+        "Agent Hub",
+        "MCP Hub",
+        "Skills Hub",
+      ]);
+      await expect(
+        page.getByRole("textbox", { name: "Search agents", exact: true }),
+      ).toBeVisible();
+      await page.getByRole("tab", { name: "MCP Hub", exact: true }).click();
+      await expect(
+        page.getByRole("textbox", { name: "Search MCP servers", exact: true }),
+      ).toBeVisible();
+      await expect(page).toHaveURL(/tab=mcp$/);
+    } finally {
+      await show(false);
     }
   });
 });

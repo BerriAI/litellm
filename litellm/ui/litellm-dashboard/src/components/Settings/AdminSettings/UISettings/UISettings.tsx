@@ -75,6 +75,7 @@ export default function UISettings() {
   const property = schema?.properties?.disable_model_add_for_internal_users;
   const disableTeamAdminDeleteProperty = schema?.properties?.disable_team_admin_delete_team_user;
   const requireAuthForPublicAIHubProperty = schema?.properties?.require_auth_for_public_ai_hub;
+  const showAgentsAndMcpProperty = schema?.properties?.show_agents_and_mcp_on_public_ai_hub;
   const forwardClientHeadersProperty = schema?.properties?.forward_client_headers_to_llm_api;
   const forwardLLMProviderAuthHeadersProperty = schema?.properties?.forward_llm_provider_auth_headers;
   const enableChatUIProperty = schema?.properties?.enable_chat_ui;
@@ -216,6 +217,20 @@ export default function UISettings() {
   const handleToggleRequireAuthForPublicAIHub = (checked: boolean) => {
     updateSettings(
       { require_auth_for_public_ai_hub: checked },
+      {
+        onSuccess: () => {
+          toast.success(t("adminPanel.uiSettings.toasts.updated"));
+        },
+        onError: (error) => {
+          toast.fromError(error);
+        },
+      },
+    );
+  };
+
+  const handleToggleShowAgentsAndMcpOnPublicAIHub = (checked: boolean) => {
+    updateSettings(
+      { show_agents_and_mcp_on_public_ai_hub: checked },
       {
         onSuccess: () => {
           toast.success(t("adminPanel.uiSettings.toasts.updated"));
@@ -521,6 +536,17 @@ export default function UISettings() {
               description={
                 requireAuthForPublicAIHubProperty?.description && term(requireAuthForPublicAIHubProperty.description)
               }
+            />
+            <SettingRow
+              checked={Boolean(values.show_agents_and_mcp_on_public_ai_hub)}
+              disabled={isUpdating}
+              onCheckedChange={handleToggleShowAgentsAndMcpOnPublicAIHub}
+              ariaLabel={term(
+                showAgentsAndMcpProperty?.description ??
+                  t("adminPanel.uiSettings.settings.showAgentsAndMcpOnPublicAIHub.label"),
+              )}
+              label={term(t("adminPanel.uiSettings.settings.showAgentsAndMcpOnPublicAIHub.label"))}
+              description={showAgentsAndMcpProperty?.description && term(showAgentsAndMcpProperty.description)}
             />
             <SettingRow
               checked={Boolean(values.forward_client_headers_to_llm_api)}

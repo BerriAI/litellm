@@ -31,10 +31,12 @@ export function CatalogNavbar({
   title,
   search,
   onSearchChange,
+  showAgentsAndMcp = false,
 }: {
   title: string;
   search: string;
   onSearchChange: (value: string) => void;
+  showAgentsAndMcp?: boolean;
 }) {
   const { t } = useTranslation();
   const { label: themeLabel, toggleTheme } = useThemeToggle();
@@ -98,6 +100,16 @@ export function CatalogNavbar({
           <Tabs.Tab value="models" className={navTab}>
             {t("publicModelHub.catalog.modelHub")}
           </Tabs.Tab>
+          {showAgentsAndMcp && (
+            <>
+              <Tabs.Tab value="agents" className={navTab}>
+                {t("publicModelHub.catalog.agentHub")}
+              </Tabs.Tab>
+              <Tabs.Tab value="mcp" className={navTab}>
+                {t("publicModelHub.catalog.mcpHub")}
+              </Tabs.Tab>
+            </>
+          )}
           <Tabs.Tab value="skills" className={navTab}>
             {t("publicModelHub.catalog.skillsHub")}
           </Tabs.Tab>

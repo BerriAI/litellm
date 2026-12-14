@@ -2105,6 +2105,39 @@ class TestProxySettingEndpoints:
         stored_settings = json.loads(call_args.kwargs["data"]["create"]["ui_settings"])
         assert stored_settings["require_auth_for_public_ai_hub"] is True
 
+    def test_public_ai_hub_agents_and_mcp_are_off_until_an_admin_turns_them_on(
+        self, mock_auth, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+        app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+            user_id="test-user-123",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+        monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+        mock_prisma = _ui_settings_prisma()
+        mock_prisma.db.litellm_uisettings.upsert = AsyncMock()
+        mock_prisma.db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
+
+        try:
+            before = client.get("/get/ui_settings")
+            response = client.patch(
+                "/update/ui_settings",
+                json={"show_agents_and_mcp_on_public_ai_hub": True},
+            )
+        finally:
+            app.dependency_overrides.clear()
+
+        assert before.json()["values"]["show_agents_and_mcp_on_public_ai_hub"] is False
+        assert response.status_code == 200
+        call_args = mock_prisma.db.litellm_uisettings.upsert.call_args
+        stored_settings = json.loads(call_args.kwargs["data"]["create"]["ui_settings"])
+        assert stored_settings["show_agents_and_mcp_on_public_ai_hub"] is True
+
     def test_update_ui_settings_persists_forward_llm_provider_auth_headers(
         self, mock_auth, monkeypatch
     ):

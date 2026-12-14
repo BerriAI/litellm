@@ -6058,6 +6058,9 @@
         "requireAuthForPublicAIHub": {
           "label": "公开 AI 中心需要身份认证"
         },
+        "showAgentsAndMcpOnPublicAIHub": {
+          "label": "在公开 AI 中心显示智能体中心和 MCP 中心"
+        },
         "forwardClientHeaders": {
           "label": "向 LLM API 转发客户端请求头",
           "description": "将客户端请求头（Authorization、anthropic-beta 及 x-* 自定义请求头）转发到上游 LLM。使用 Claude Code Max 订阅时可转发 OAuth 令牌，也可向提供商传递自定义或追踪请求头。此开关与 BYOK 相互独立，请仅启用所需功能。"
@@ -8762,6 +8765,8 @@
     "catalog": {
       "modelHub": "模型中心",
       "skillsHub": "技能中心",
+      "agentHub": "智能体中心",
+      "mcpHub": "MCP 中心",
       "eyebrow": "LiteLLM 目录",
       "quickStart": "LiteLLM 快速入门",
       "moreNavigation": "更多导航",
@@ -8770,6 +8775,8 @@
       "perMillion": "/M",
       "modelsDescription": "查找定价、上下文和功能。",
       "skillsDescription": "为您的智能体发现可复用的技能。",
+      "agentsDescription": "查找可通过此网关调用的智能体。",
+      "mcpDescription": "查找可通过此网关连接的 MCP 服务器。",
       "filters": "筛选条件",
       "clearFilters": "清除筛选",
       "provider": "提供商",
@@ -8804,7 +8811,16 @@
       "clearAll": "清除全部",
       "loadingSkills": "正在加载技能…",
       "skillCount_one": "{{count}} 个技能",
-      "skillCount_other": "{{count}} 个技能"
+      "skillCount_other": "{{count}} 个技能",
+      "agent": "智能体",
+      "mcpServer": "MCP 服务器",
+      "allSkillTags": "全部技能标签",
+      "allTransports": "全部传输方式",
+      "loading": "正在加载{{noun}}…",
+      "agentCount_one": "{{count}} 个智能体",
+      "agentCount_other": "{{count}} 个智能体",
+      "mcpServerCount_one": "{{count}} 个 MCP 服务器",
+      "mcpServerCount_other": "{{count}} 个 MCP 服务器"
     },
     "modelHubPage": {
       "loading": "加载中…"

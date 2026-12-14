@@ -6339,6 +6339,9 @@
         "requireAuthForPublicAIHub": {
           "label": "Require authentication for public AI Hub"
         },
+        "showAgentsAndMcpOnPublicAIHub": {
+          "label": "Show Agent Hub and MCP Hub on public AI Hub"
+        },
         "forwardClientHeaders": {
           "label": "Forward client headers to LLM API",
           "description": "Forwards client headers (Authorization, anthropic-beta, and x-* custom headers) to the upstream LLM. Enable for Claude Code with a Max subscription (forwards the OAuth token) or to pass custom/tracing headers through to the provider. Independent of the BYOK toggle — enable only the one(s) you need."
@@ -9046,6 +9049,8 @@
     "catalog": {
       "modelHub": "Model Hub",
       "skillsHub": "Skills Hub",
+      "agentHub": "Agent Hub",
+      "mcpHub": "MCP Hub",
       "eyebrow": "The LiteLLM catalog",
       "quickStart": "Quick start with LiteLLM",
       "moreNavigation": "More navigation",
@@ -9054,6 +9059,8 @@
       "perMillion": "/M",
       "modelsDescription": "Find pricing, context, and capabilities.",
       "skillsDescription": "Discover reusable skills for your agents.",
+      "agentsDescription": "Find agents you can call through this gateway.",
+      "mcpDescription": "Find MCP servers you can connect to through this gateway.",
       "filters": "Filters",
       "clearFilters": "Clear filters",
       "provider": "Provider",
@@ -9088,7 +9095,16 @@
       "clearAll": "Clear all",
       "loadingSkills": "Loading skills…",
       "skillCount_one": "{{count}} skill",
-      "skillCount_other": "{{count}} skills"
+      "skillCount_other": "{{count}} skills",
+      "agent": "Agent",
+      "mcpServer": "MCP server",
+      "allSkillTags": "All skill tags",
+      "allTransports": "All transports",
+      "loading": "Loading {{noun}}…",
+      "agentCount_one": "{{count}} agent",
+      "agentCount_other": "{{count}} agents",
+      "mcpServerCount_one": "{{count}} MCP server",
+      "mcpServerCount_other": "{{count}} MCP servers"
     },
     "modelHubPage": {
       "loading": "Loading..."
