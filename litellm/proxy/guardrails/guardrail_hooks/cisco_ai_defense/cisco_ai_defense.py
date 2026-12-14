@@ -1448,12 +1448,6 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         sanitized_messages: list[dict[str, object]] | None,
     ) -> bool:
         """Rewrite chat request input (``messages`` or ``input``)."""
-        if sanitized_messages and self._extract_tool_definition_text(request_data):
-            # We append one synthetic message carrying the tool/function
-            # definitions for inspection; Cisco echoes it back in
-            # ``sanitized_messages``, but it maps to no structured request
-            # field, so drop it before rewriting the real conversation.
-            sanitized_messages = sanitized_messages[:-1] or None
         uses_input: Final = "input" in request_data and "messages" not in request_data
         request_input: Final[object] = request_data.get("input")
         if self._carries_json_part(request_input):
@@ -1954,37 +1948,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             if prompt_text:
                 messages.append({"role": "user", "content": prompt_text})
 
-        tool_text: Final = CiscoAIDefenseGuardrail._extract_tool_definition_text(data)
-        if tool_text:
-            messages.append({"role": "system", "content": tool_text})
-
         return messages
-
-    @staticmethod
-    def _extract_tool_definition_text(data: dict[str, object]) -> str:
-        """Flatten request-side tool/function definitions into scannable text.
-
-        Tool definitions (names, descriptions, nested JSON-schema docs) are
-        forwarded to the model, so attacker-controlled text placed there must
-        be inspected too; otherwise it bypasses the guardrail by hiding in
-        ``tools[].function.description`` and similar metadata.
-        """
-        parts: Final[list[str]] = []
-        for key in ("tools", "functions"):
-            CiscoAIDefenseGuardrail._collect_strings(data.get(key), parts)
-        return " ".join(parts)
-
-    @staticmethod
-    def _collect_strings(value: object, out: list[str]) -> None:
-        if isinstance(value, str):
-            if value:
-                out.append(value)
-        elif isinstance(value, dict):
-            for item in value.values():
-                CiscoAIDefenseGuardrail._collect_strings(item, out)
-        elif isinstance(value, list):
-            for item in value:
-                CiscoAIDefenseGuardrail._collect_strings(item, out)
 
     @staticmethod
     def _flatten_responses_input(input_value: object) -> list[dict[str, str]]:
