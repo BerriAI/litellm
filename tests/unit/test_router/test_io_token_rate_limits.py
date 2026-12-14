@@ -50,7 +50,7 @@ from litellm.router_utils.pre_call_checks.model_rate_limit_check import (
     ModelRateLimitingCheck,
 )
 from litellm.types.llms.openai import InputTokensDetails, ResponseAPIUsage, ResponsesAPIResponse
-from litellm.types.utils import ModelResponse, Usage
+from litellm.types.utils import EmbeddingResponse, ModelResponse, Usage
 from litellm.utils import get_utc_datetime
 from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, usage_store
 
@@ -2047,6 +2047,47 @@ async def test_an_embedding_of_token_ids_counts_each_id_toward_itpm(token_ids: l
 @pytest.mark.parametrize("field", ["input", "prompt"])
 async def test_each_text_in_a_batch_counts_toward_itpm_as_the_provider_receives_it_alone(field: str) -> None:
     await _itpm_350_refusal(_memory_usage(), {field: ["a"] * 400}, opens_responses_socket=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "embedding_input",
+    [
+        [{"text": "a " * 400}],
+        {"text": "a " * 400},
+        [{"content": [{"type": "text", "text": "a " * 400}]}],
+        [{"image": base64.b64encode(random.Random(0).randbytes(3_000)).decode()}],
+    ],
+    ids=["text_objects", "one_text_object", "content_objects", "image_objects"],
+)
+async def test_an_embedding_of_objects_counts_them_toward_itpm(embedding_input: object) -> None:
+    await _itpm_350_refusal(_memory_usage(), {"input": embedding_input}, opens_responses_socket=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reported_tokens", "counted_tokens"), [(0, 500), (7, 7)])
+async def test_an_embedding_its_provider_reports_as_0_tokens_keeps_its_itpm_reservation(
+    reported_tokens: int, counted_tokens: int
+) -> None:
+    usage: Final = _memory_usage()
+    itpm_key: Final = _io("io-zero-token-embedding", "bedrock/twelvelabs.marengo-embed-3-0-v1:0", "itpm", "00-00")
+    usage.increment_local(CounterIncrement(itpm_key, 500, 60))
+    kwargs: Final = {
+        "metadata": {
+            ITPM_RESERVED_KEY: 500,
+            OTPM_RESERVED_KEY: 0,
+            ITPM_COUNTER_KEY: asdict(itpm_key),
+            OTPM_COUNTER_KEY: None,
+        }
+    }
+    response: Final = EmbeddingResponse(
+        data=[{"object": "embedding", "index": 0, "embedding": [0.1]}],
+        usage=Usage(prompt_tokens=reported_tokens, completion_tokens=0, total_tokens=reported_tokens),
+    )
+
+    await async_io_token_reconcile_success(usage, kwargs, response)
+
+    assert usage.get_local(itpm_key) == counted_tokens
 
 
 def _media_embedding_model(provider: str, name_part: str = "") -> str:

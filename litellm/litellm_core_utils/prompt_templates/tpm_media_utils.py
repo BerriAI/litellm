@@ -222,6 +222,11 @@ def _is_media_instance(value: object) -> bool:
     return part is not None and "type" not in part and not EMBEDDING_MEDIA_KINDS.isdisjoint(part)
 
 
+def is_embedding_instance(value: object) -> bool:
+    part: Final = as_str_mapping(value)
+    return part is not None and "type" not in part and "role" not in part
+
+
 def embedding_input_type(request: Mapping[str, object] | None) -> str | None:
     input_type: Final = (request.get("inputType") or request.get("input_type")) if request is not None else None
     return input_type if isinstance(input_type, str) else None

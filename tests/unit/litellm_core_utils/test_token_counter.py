@@ -4115,6 +4115,17 @@ def test_image_estimate_depends_on_dimensions_and_not_compressed_payload_size(co
     assert estimate_image_tokens("gpt-6-astra", data) == estimate_image_tokens("gpt-6-astra", _png_data_url(1024, 1024))
 
 
+def _jpeg_data_url(exif_bytes: int) -> str:
+    output: Final = io.BytesIO()
+    Image.new("RGB", (1280, 960)).save(output, format="JPEG", exif=b"Exif\x00\x00" + bytes(exif_bytes))
+    return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode()
+
+
+@pytest.mark.parametrize("model", ["gpt-6-astra", "jina_ai/jina-clip-v2"])
+def test_a_jpeg_s_size_is_read_past_camera_metadata_larger_than_its_header_window(model: str) -> None:
+    assert estimate_image_tokens(model, _jpeg_data_url(60_000)) == estimate_image_tokens(model, _jpeg_data_url(0))
+
+
 def test_image_estimate_bounds_header_decoding_for_large_inline_payloads() -> None:
     header: Final = base64.b64decode(_png_data_url(1024, 1024).split(",", 1)[1])
     data: Final = "data:image/png;base64," + base64.b64encode(header + b"\0" * 4_000_000).decode()

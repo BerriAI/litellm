@@ -45,7 +45,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     OTPM_COUNTER_KEY,
     OTPM_RESERVED_KEY,
 )
-from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_type
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_type, is_embedding_instance
 from litellm.litellm_core_utils.token_counter import (
     count_pretokenized_input,
     deployment_openai_model,
@@ -201,6 +201,17 @@ def _tokenizer_and_served_models(deployment: object) -> tuple[str, str]:
     return deployment_openai_model(deployment) or served, served
 
 
+def _countable_texts(text: object) -> tuple[str, ...] | None:
+    items: Final = as_object_list(text)
+    if items is None:
+        return (str(text),) if is_embedding_instance(text) else None
+    return tuple(item if isinstance(item, str) else str(item) for item in items if _is_countable_item(item))
+
+
+def _is_countable_item(item: object) -> bool:
+    return isinstance(item, str) or is_embedding_instance(item)
+
+
 def _estimate_input_tokens(
     request_kwargs: Mapping[str, Any] | None, deployment: Mapping[str, object], model: str = ""
 ) -> int:
@@ -221,11 +232,11 @@ def _estimate_input_tokens(
             partial(deployment_backend_models, (deployment,)),
             input_type=embedding_input_type(request_kwargs),
         )
-        texts: Final = as_object_list(text)
+        texts: Final = _countable_texts(text)
         text_tokens: Final = (
             int(token_counter(model=model, messages=request_kwargs.get("messages"), text=text))
             if texts is None
-            else sum(int(token_counter(model=model, text=item)) for item in texts if isinstance(item, str))
+            else sum(int(token_counter(model=model, text=item)) for item in texts)
         )
         return max(0, text_tokens + media_tokens)
     return 0
@@ -487,6 +498,8 @@ def _resolve_reconcile_usage_tokens(
     usage: Final = _openai_shaped_usage(_extract_response_usage(response_obj))
     if _usage_is_present(usage):
         prompt_tokens, completion_tokens, cached_tokens = _get_usage_tokens(usage)
+        if isinstance(response_obj, litellm.EmbeddingResponse) and not prompt_tokens:
+            return 0, 0, False
         return max(0, prompt_tokens - cached_tokens), completion_tokens, True
 
     if isinstance(kwargs, dict):
