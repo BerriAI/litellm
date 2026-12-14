@@ -205,6 +205,7 @@ impl CallPricing {
             service_tier,
             data_residency: self.identity.data_residency.clone(),
             output_tokens: None,
+            usage: None,
         })
     }
 
@@ -583,8 +584,13 @@ impl StreamWatch {
                     self.response_model.clone(),
                 )
             })?;
+        let usage = match serde_json::to_value(&usage) {
+            Ok(Value::Object(fields)) => Some(fields),
+            _ => None,
+        };
         Some(PricedCost {
             output_tokens,
+            usage,
             ..priced
         })
     }
@@ -1301,7 +1307,7 @@ mod tests {
         #[case] last: Value,
         #[case] ends_on: Value,
     ) {
-        let billed_as_a_body = priced(opus(false).message(&body(text(), ends_on)));
+        let billed_as_a_body = priced(opus(false).message(&body(text(), ends_on.clone())));
         let frames: Vec<Result<Bytes, Error>> = [
             json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": MODEL, "content": [], "stop_reason": null, "stop_sequence": null, "usage": started()}}),
             json!({"type": "content_block_start", "index": 0, "content_block": text()}),
@@ -1327,12 +1333,20 @@ mod tests {
                 event["usage"]["cost"].as_f64()
             })
             .collect();
+        let settled = meter.settled_cost();
         assert_eq!(
             (
-                meter.settled_cost().map(|priced| priced.receipt.total),
+                settled.map(|priced| priced.receipt.total),
+                settled
+                    .and_then(|priced| priced.usage.clone())
+                    .map(Value::Object),
                 told
             ),
-            (Some(billed_as_a_body), vec![billed_as_a_body])
+            (
+                Some(billed_as_a_body),
+                Some(ends_on),
+                vec![billed_as_a_body]
+            )
         );
     }
 

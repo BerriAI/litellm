@@ -122,6 +122,7 @@ mod tests {
             service_tier: None,
             data_residency: None,
             output_tokens,
+            usage: None,
         });
         Cost::Metered(meter)
     }

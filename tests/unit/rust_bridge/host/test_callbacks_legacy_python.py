@@ -642,7 +642,7 @@ def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repr
     )
     logger: Final = _routed_messages_logger()
 
-    legacy.record_route_cost(logger, receipt, None, None, None)
+    legacy.record_route_cost(logger, receipt, None, None, None, None)
 
     def repriced(**_kwargs: object) -> float:
         raise AssertionError("a route-priced call was priced again")

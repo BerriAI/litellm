@@ -945,6 +945,7 @@ mod tests {
             service_tier: None,
             data_residency: None,
             output_tokens: None,
+            usage: None,
         }))
     }
 
