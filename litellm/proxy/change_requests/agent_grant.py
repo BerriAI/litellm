@@ -82,7 +82,9 @@ def team_restricts_agents(permission: _AgentGrants | None, access_group_ids: Seq
 async def grant_agent_to_restricted_team(
     tx: GrantTransaction, team_id: str, agent_id: str, proposal_id: str, reviewer: str | None = None
 ) -> TeamGrantCacheKeys | Refusal | None:
-    """Extend an existing team scope. Starting one could remove other agents from individually scoped keys."""
+    """Under default deny a first grant is necessary, but must not shrink an existing key's access."""
+    from litellm.proxy.agent_endpoints.auth.agent_permission_handler import agent_access_default_deny
+
     if not await tx.query_raw(LOCK_PROPOSING_TEAM, team_id, proposal_id, reviewer):
         if reviewer is not None:
             return Refusal(status_code=403, detail="The reviewer no longer administers the proposing team")
@@ -94,7 +96,23 @@ async def grant_agent_to_restricted_team(
         return Refusal(status_code=400, detail=f"Team {team_id} no longer exists")
     permission: Final = team.object_permission
     if not team_restricts_agents(permission, team.access_group_ids):
-        return None
+        if not agent_access_default_deny():
+            return None
+        # The first team scope becomes a ceiling for every individually scoped key.
+        if await tx.query_raw(
+            """
+            SELECT 1 FROM "LiteLLM_VerificationToken" k
+            LEFT JOIN "LiteLLM_ObjectPermissionTable" p ON p.object_permission_id = k.object_permission_id
+            WHERE k.team_id = $1 AND (cardinality(k.access_group_ids) > 0
+                OR cardinality(p.agents) > 0 OR cardinality(p.agent_access_groups) > 0)
+            LIMIT 1
+            """,
+            team_id,
+        ):
+            return Refusal(
+                status_code=409,
+                detail="Set team agent grants that preserve the existing key restrictions before deploying.",
+            )
     if permission is None:
         await tx.litellm_teamtable.update(
             where={"team_id": team_id}, data={"object_permission": {"create": {"agents": [agent_id]}}}

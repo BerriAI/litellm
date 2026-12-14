@@ -5,8 +5,10 @@ import pytest
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
+from litellm.proxy.change_requests.types import Refusal
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from tests.integration.management._change_request_world import isolated_world
+from tests.integration._support.database import write_rows
+from tests.integration.management._change_request_world import agent_rows, isolated_world, team_agents, versions_of
 
 
 @pytest.mark.asyncio
@@ -55,3 +57,40 @@ async def test_a_peer_with_the_previous_team_grant_can_serve_the_first_request_a
     assert before is False
     assert after is True
     assert limited_access is False
+
+
+@pytest.mark.asyncio
+async def test_default_deny_allows_the_first_agent_only_for_its_receiving_team(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"enable_change_requests": True, "agent_access_default_deny": True}
+    )
+    async with isolated_world(monkeypatch) as world:
+        team: Final = await world.team()
+        member: Final = UserAPIKeyAuth(user_id="ana", team_id=team)
+        outsider: Final = UserAPIKeyAuth(user_id="ben", team_id=await world.team())
+        proposal: Final = await world.propose_create(team)
+        assert not await AgentRequestHandler.is_agent_allowed(proposal.resource_id, member)
+        await world.deployed(proposal)
+        assert await AgentRequestHandler.is_agent_allowed(proposal.resource_id, member)
+        assert not await AgentRequestHandler.is_agent_allowed(proposal.resource_id, outsider)
+
+
+@pytest.mark.asyncio
+async def test_default_deny_does_not_narrow_a_previously_scoped_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"enable_change_requests": True, "agent_access_default_deny": True}
+    )
+    async with isolated_world(monkeypatch) as world:
+        team: Final = await world.team()
+        proposal: Final = await world.propose_create(team)
+        write_rows(
+            'INSERT INTO "LiteLLM_VerificationToken" (token, team_id, access_group_ids, updated_at) '
+            "VALUES (%s, %s, ARRAY['existing-group'], now())",
+            (proposal.id, team),
+        )
+        world.cleanup.callback(write_rows, 'DELETE FROM "LiteLLM_VerificationToken" WHERE token = %s', (proposal.id,))
+        result: Final = await world.deploy(proposal)
+        assert isinstance(result, Refusal) and result.status_code == 409
+        assert agent_rows(proposal.resource_id) == []
+        assert team_agents(team) is None
+        assert versions_of(proposal.resource_id) == [(None, "proposed", None, "ana", None, True)]
