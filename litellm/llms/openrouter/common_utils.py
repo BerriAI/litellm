@@ -18,6 +18,7 @@ from litellm.types.llms.openai import AllMessageValues
 
 _DEFAULT_API_BASE: Final = "https://openrouter.ai/api/v1"
 _CHAT_CATALOG_ROUTE: Final = "models/user"
+_EVERY_OUTPUT_MODALITY: Final[Mapping[str, str]] = MappingProxyType({"output_modalities": "all"})
 _CHAT_COMPLETIONS_PATH: Final = "/chat/completions"
 _BATCH_ONLY_SUFFIX: Final = ":batch"
 _CATALOG_TIMEOUT: Final = httpx.Timeout(10.0)
@@ -140,7 +141,10 @@ class OpenRouterModelInfo(BaseLLMModelInfo):
             headers={}, model="", messages=(), optional_params={}, litellm_params={}, api_key=resolved_key
         )
         response: Final = litellm.module_level_client.get(  # pyright: ignore[reportUnknownMemberType]  # legacy HTTP wrapper has untyped query parameters
-            url=_chat_catalog_url(self.get_api_base(api_base)), headers=headers, timeout=_CATALOG_TIMEOUT
+            url=_chat_catalog_url(self.get_api_base(api_base)),
+            params=_EVERY_OUTPUT_MODALITY,
+            headers=headers,
+            timeout=_CATALOG_TIMEOUT,
         )
         response.raise_for_status()
         return [

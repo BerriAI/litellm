@@ -72,6 +72,22 @@ def test_get_models_lists_only_the_chat_catalog_under_openrouter_keeping_the_org
         assert [call.request.url.path for call in respx_mock.calls] == ["/api/v1/models/user"]
 
 
+def test_get_models_asks_for_every_output_modality_so_image_and_speech_models_are_listed():
+    with respx.mock() as respx_mock:
+        respx_mock.get(f"{DEFAULT_BASE}/models/user", params={"output_modalities": "all"}).mock(
+            return_value=_catalog("openai/gpt-5.4-mini", "bytedance-seed/seedream-5-5", "speechify/simba-3.5")
+        )
+
+        assert OpenRouterModelInfo().get_models(api_key="sk-or-test") == [
+            "openrouter/openai/gpt-5.4-mini",
+            "openrouter/bytedance-seed/seedream-5-5",
+            "openrouter/speechify/simba-3.5",
+        ]
+        assert [str(call.request.url) for call in respx_mock.calls] == [
+            f"{DEFAULT_BASE}/models/user?output_modalities=all"
+        ]
+
+
 @respx.mock
 def test_get_models_drops_batch_only_ids_and_keeps_every_other_variant():
     respx.get(f"{DEFAULT_BASE}/models/user").mock(
