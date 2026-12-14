@@ -37,9 +37,11 @@ from litellm._logging import verbose_proxy_logger
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
 from litellm.caching.dual_cache import DualCache
 from litellm.constants import (
+    AGENT_ATTRIBUTION_METADATA_KEYS,
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
 )
@@ -49,6 +51,7 @@ from litellm.integrations.custom_guardrail import (
     guardrail_request_data_with_streaming,
     without_server_streaming_classification,
 )
+from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.core_helpers import (
     UPSTREAM_USAGE_COST,
     as_str_mapping,
@@ -2329,14 +2332,9 @@ _UNTRUSTED_TURN_FIELDS: Final = frozenset(
     (*_UNTRUSTED_ROOT_CONTROL_FIELDS, "standard_callback_dynamic_params", "litellm_params")
 )
 _SOCKET_ATTRIBUTION_METADATA_FIELDS: Final = (
-    "agent_id",
-    "actor_agent_id",
-    "target_agent_id",
-    "billing_agent_id",
-    "agent_execution_mode",
-    "verified_human_user_id",
-    "agent_actor_chain",
+    *AGENT_ATTRIBUTION_METADATA_KEYS,
     "session_id",
+    SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
 )
@@ -2879,6 +2877,7 @@ async def _responses_websocket_session(
         "method": "POST",
         "path": "/v1/responses",
         "headers": headers_list,
+        "client": websocket.scope.get("client"),
     }
     request: Final = Request(scope=scope)
     request._url = websocket.url  # pyright: ignore[reportPrivateUsage]  # Starlette WebSocket URL storage
@@ -2998,6 +2997,7 @@ async def _responses_websocket_session(
         try:
             failure_row: Final = await relay_and_bill_failure()
         finally:
+            _ = release_in_background(socket_logging.give_back_unclaimed())
             await proxy_logging_obj.arelease_responses_websocket_slot(
                 user_api_key_dict,
                 "turn_unfinished"
