@@ -101,7 +101,10 @@ def _vertex(source: Source, cursor: str | None) -> object:
         f"/locations/{source.region}/reasoningEngines"
     )
     params: Final = {"pageSize": "100", **({"pageToken": cursor} if cursor else {})}
-    return _get(url, params, credentials.token)
+    try:
+        return _get(url, params, credentials.token)
+    except _TooLarge:
+        return _get(url, {**params, "pageSize": "1"}, credentials.token)
 
 
 def _credentials(source: Source, config: object) -> Mapping[str, str]:
