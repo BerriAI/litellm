@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { type UseQueryResult, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
 import type { ResourceListPage } from "@/app/(dashboard)/hooks/common/useResourceList";
@@ -32,9 +32,15 @@ export function useHubData() {
   const config = useQuery(UI_CONFIG_QUERY);
   const ready = config.isSuccess || config.isError;
   const settings = useUISettings();
-  const showAgentsAndMcp = settings.isLoading
-    ? undefined
-    : settings.data?.values?.show_agents_and_mcp_on_public_ai_hub === true;
+  const neverRead = settings.isPending && settings.fetchStatus === "idle";
+  const showAgentsAndMcp =
+    settings.data || neverRead ? settings.data?.values?.show_agents_and_mcp_on_public_ai_hub === true : undefined;
+  const gated = <T>(list: UseQueryResult<T[]>) => ({
+    rows: list.data,
+    loading: list.isPending && !settings.isLoadingError,
+    error: list.isError || settings.isLoadingError,
+    onRetry: () => void (settings.isLoadingError ? settings : list).refetch(),
+  });
 
   const info = useQuery<HubInfo>({
     queryKey: ["publicAiHub", "info"],
@@ -66,7 +72,16 @@ export function useHubData() {
   const settledTotal = !listLoading && !models.hasActiveQuery && !models.error ? models.rowCount : modelTotal;
   if (settledTotal !== modelTotal) setModelTotal(settledTotal);
 
-  return { info, agents, mcp, skills, models, facets, modelTotal: settledTotal, showAgentsAndMcp };
+  return {
+    info,
+    agents: gated(agents),
+    mcp: gated(mcp),
+    skills,
+    models,
+    facets,
+    modelTotal: settledTotal,
+    showAgentsAndMcp,
+  };
 }
 
 export type HubData = ReturnType<typeof useHubData>;

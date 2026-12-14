@@ -21,7 +21,11 @@ const { apiGetMock, realGet, navigation, uiSettings, replaceMock, hubInfo, theme
     current: (..._args: Parameters<typeof apiClient.get>): Promise<unknown> => Promise.reject(new Error("unset")),
   },
   navigation: { params: new URLSearchParams() },
-  uiSettings: { values: {} as Record<string, unknown>, isLoading: false },
+  uiSettings: {
+    values: {} as Record<string, unknown>,
+    state: "loaded" as "loaded" | "fetching" | "paused" | "failed" | "unread",
+    refetch: vi.fn(),
+  },
   replaceMock: vi.fn(),
   hubInfo: {
     docs_title: "",
@@ -48,7 +52,14 @@ vi.mock("next/font/google", () => ({
 vi.mock("@/lib/telemetry/uiEvents", () => ({ recordUiEvent: vi.fn() }));
 
 vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
-  useUISettings: () => ({ data: uiSettings, isLoading: uiSettings.isLoading }),
+  useUISettings: () => ({
+    data: uiSettings.state === "loaded" ? uiSettings : undefined,
+    isLoading: uiSettings.state === "fetching",
+    isPending: uiSettings.state !== "loaded" && uiSettings.state !== "failed",
+    fetchStatus: uiSettings.state === "fetching" || uiSettings.state === "paused" ? uiSettings.state : "idle",
+    isLoadingError: uiSettings.state === "failed",
+    refetch: uiSettings.refetch,
+  }),
 }));
 
 vi.mock("@/components/networking", async (importOriginal) => {
@@ -236,7 +247,7 @@ beforeEach(() => {
   theme.resolvedTheme = undefined;
   testQueryClient.clear();
   uiSettings.values = {};
-  uiSettings.isLoading = false;
+  uiSettings.state = "loaded";
   navigation.params = new URLSearchParams();
   document.cookie = "token=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
   respondWithModels();
@@ -711,6 +722,10 @@ describe("PublicAiHub", () => {
     expect(within(dialog).getByRole("textbox", { name: "Endpoint" })).toHaveValue(AGENTS[0].url);
     expect(within(dialog).getByText("Convert currency")).toBeInTheDocument();
     expect(within(dialog).getByText("Step 2: Call the agent")).toBeInTheDocument();
+    expect(within(dialog).getByText(/httpx_client = httpx\.AsyncClient\(/)).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/ClientFactory\(ClientConfig\(httpx_client=httpx_client\)\)\.create\(card\)/),
+    ).toBeInTheDocument();
     await waitFor(() =>
       expect(onUrlUpdate).toHaveBeenLastCalledWith(
         expect.objectContaining({ queryString: "?tab=agents&open=currency-converter" }),
@@ -757,8 +772,8 @@ describe("PublicAiHub", () => {
     );
   });
 
-  it("keeps a shared agent link while the admin setting is still loading", async () => {
-    uiSettings.isLoading = true;
+  it.each(["fetching", "paused"] as const)("holds a shared agent link while the admin setting is %s", async (state) => {
+    uiSettings.state = state;
     uiSettings.values = SHOW_AGENTS_AND_MCP;
     const onUrlUpdate = vi.fn();
     const view = renderWithProviders(<PublicAiHub accessToken={null} />, {
@@ -766,29 +781,79 @@ describe("PublicAiHub", () => {
       onUrlUpdate,
     });
 
-    expect(await screen.findByRole("link", { name: /claude-sonnet-4-5/ })).toBeInTheDocument();
+    await waitFor(() => expect(apiGetMock).toHaveBeenCalledWith(SKILL_HUB_PATH, expect.anything()));
+    expect(apiGetMock).not.toHaveBeenCalledWith(AGENT_HUB_PATH, expect.anything());
+    expect(screen.getByRole("textbox", { name: "Search agents" })).toBeInTheDocument();
     expect(screen.getAllByRole("tab")).toHaveLength(2);
-    expect(onUrlUpdate).not.toHaveBeenCalled();
-    uiSettings.isLoading = false;
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    uiSettings.state = "loaded";
     view.rerender(<PublicAiHub accessToken={null} />);
 
     expect(await screen.findByRole("heading", { level: 2, name: "incident-triage" })).toBeInTheDocument();
     expect(onUrlUpdate).not.toHaveBeenCalled();
   });
 
-  it("opens a model chosen from a shared agent link while the admin setting is still loading", async () => {
-    uiSettings.isLoading = true;
+  it("stays on Model Hub when a visitor searches models before the admin setting loads", async () => {
+    uiSettings.state = "fetching";
+    uiSettings.values = SHOW_AGENTS_AND_MCP;
+    const view = renderWithProviders(<PublicAiHub accessToken={null} />, { searchParams: { tab: "agents" } });
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search models" }), { target: { value: "claude" } });
+    expect(await screen.findByRole("link", { name: /claude-sonnet/ })).toBeInTheDocument();
+    uiSettings.state = "loaded";
+    view.rerender(<PublicAiHub accessToken={null} />);
+
+    expect(screen.getAllByRole("tab")).toHaveLength(4);
+    expect(screen.getByRole("tab", { name: "Model Hub" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("offers a retry on a shared agent link when the admin setting cannot be read", async () => {
+    uiSettings.state = "failed";
+    uiSettings.values = SHOW_AGENTS_AND_MCP;
     const onUrlUpdate = vi.fn();
     const user = userEvent.setup();
-    renderWithProviders(<PublicAiHub accessToken={null} />, {
-      searchParams: { tab: "agents", open: "incident-triage" },
+    const view = renderWithProviders(<PublicAiHub accessToken={null} />, {
+      searchParams: { tab: "agents" },
       onUrlUpdate,
     });
+    uiSettings.refetch.mockImplementationOnce(() => {
+      uiSettings.state = "loaded";
+      view.rerender(<PublicAiHub accessToken={null} />);
+    });
 
-    await user.click(await screen.findByRole("link", { name: /gpt-5/ }));
+    await user.click(await screen.findByRole("button", { name: "Retry" }));
 
-    expect(await screen.findByRole("heading", { level: 2, name: "gpt-5" })).toBeInTheDocument();
-    expect(onUrlUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ queryString: "?open=gpt-5" }));
+    expect(await screen.findByRole("link", { name: /incident-triage/ })).toBeInTheDocument();
+    expect(screen.getAllByRole("tab")).toHaveLength(4);
+    expect(onUrlUpdate).not.toHaveBeenCalled();
+  });
+
+  it("retires an old agent link where settings are never read", async () => {
+    uiSettings.state = "unread";
+    const onUrlUpdate = vi.fn();
+    renderWithProviders(<PublicAiHub accessToken={null} />, {
+      searchParams: { tab: "agents", open: "incident-triage", ref: "shared" },
+      onUrlUpdate,
+      resetUrlUpdateQueueOnMount: false,
+    });
+
+    await waitFor(() =>
+      expect(onUrlUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ queryString: "?ref=shared" })),
+    );
+    expect(screen.getByRole("tab", { name: "Model Hub" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("keeps Agent Hub open when models and skills cannot load", async () => {
+    uiSettings.values = SHOW_AGENTS_AND_MCP;
+    const user = userEvent.setup();
+    apiGetMock.mockImplementation((path: string, options?: Query) =>
+      path === AGENT_HUB_PATH || path === MCP_HUB_PATH ? respond(path, options) : Promise.reject(new Error("HTTP 500")),
+    );
+    renderWithProviders(<PublicAiHub accessToken={null} />);
+
+    expect(await screen.findByText("Couldn't load models")).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Agent Hub" }));
+    expect(await screen.findByRole("link", { name: /incident-triage/ })).toBeInTheDocument();
   });
 
   it.each(["missing", "expired"])("redirects a visitor with a %s session when sign-in is required", async (session) => {

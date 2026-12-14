@@ -17,9 +17,13 @@ import { useRequirePublicHubAuth } from "./useRequirePublicHubAuth";
 import { catalogTypography } from "./fonts";
 
 const hubStatus = (hub: HubData): HubStatus => {
-  if (hub.models.error && hub.skills.isError) return "unavailable";
-  if (hub.models.isLoading || hub.skills.isPending) return "loading";
-  return hub.models.error || hub.skills.isError ? "degraded" : "operational";
+  const lists = [
+    { loading: hub.skills.isPending, error: hub.skills.isError },
+    ...(hub.showAgentsAndMcp ? [hub.agents, hub.mcp] : []),
+  ];
+  if (hub.models.error && lists.every((list) => list.error)) return "unavailable";
+  if (hub.models.isLoading || lists.some((list) => list.loading)) return "loading";
+  return hub.models.error || lists.some((list) => list.error) ? "degraded" : "operational";
 };
 
 function PublicAiHubContent() {
@@ -54,22 +58,10 @@ function PublicAiHubContent() {
               <ModelsPane hub={hub} {...paneProps} />
             </TabsContent>
             <TabsContent value="agents">
-              <AgentsPane
-                rows={hub.agents.data}
-                loading={hub.agents.isPending}
-                error={hub.agents.isError}
-                onRetry={() => void hub.agents.refetch()}
-                {...paneProps}
-              />
+              <AgentsPane {...hub.agents} {...paneProps} />
             </TabsContent>
             <TabsContent value="mcp">
-              <McpPane
-                rows={hub.mcp.data}
-                loading={hub.mcp.isPending}
-                error={hub.mcp.isError}
-                onRetry={() => void hub.mcp.refetch()}
-                {...paneProps}
-              />
+              <McpPane {...hub.mcp} {...paneProps} />
             </TabsContent>
             <TabsContent value="skills">
               <SkillsPane

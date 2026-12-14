@@ -366,6 +366,23 @@ describe("UISettings", () => {
     expect(mutateMock).toHaveBeenCalledWith({ show_agents_and_mcp_on_public_ai_hub: true }, expect.any(Object));
   });
 
+  it("keeps a configuration-owned Agent Hub and MCP Hub switch read-only", () => {
+    mockUseUISettings.mockReturnValue(
+      buildSettingsResponse({
+        data: {
+          values: { show_agents_and_mcp_on_public_ai_hub: true },
+          source: { show_agents_and_mcp_on_public_ai_hub: "config" },
+        },
+      }),
+    );
+    render(<UISettings />);
+
+    const toggle = screen.getByRole("switch", { name: "Show Agent Hub and MCP Hub on public AI Hub" });
+    expect(toggle).toBeChecked();
+    expect(toggle).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText("Managed by the deployment configuration.")).toBeInTheDocument();
+  });
+
   it("should turn on UI Theme image uploads through the UI settings update", () => {
     const mutateMock = vi.fn();
     mockUseUpdateUISettings.mockReturnValue({ mutate: mutateMock, isPending: false, error: null });

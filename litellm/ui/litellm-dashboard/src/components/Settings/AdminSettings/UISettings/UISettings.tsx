@@ -94,6 +94,7 @@ export default function UISettings() {
   const usageRange = getUsageTimeRangeOption(values.usage_default_time_range).settingValue;
   const usageRangeConfigOwned = data?.source?.usage_default_time_range === "config";
   const ariaConfigOwned = data?.source?.disable_aria === "config";
+  const showAgentsAndMcpConfigOwned = data?.source?.show_agents_and_mcp_on_public_ai_hub === "config";
   const ariaAccessConfigOwned = data?.source?.aria_internal_user_access === "config";
   const moyaiUrl = (values.moyai_url as string | undefined) ?? null;
   const isMoyaiEnabled = values.enable_moyai_ui !== false;
@@ -539,7 +540,7 @@ export default function UISettings() {
             />
             <SettingRow
               checked={Boolean(values.show_agents_and_mcp_on_public_ai_hub)}
-              disabled={isUpdating}
+              disabled={isUpdating || showAgentsAndMcpConfigOwned}
               onCheckedChange={handleToggleShowAgentsAndMcpOnPublicAIHub}
               ariaLabel={term(
                 showAgentsAndMcpProperty?.description ??
@@ -548,6 +549,11 @@ export default function UISettings() {
               label={term(t("adminPanel.uiSettings.settings.showAgentsAndMcpOnPublicAIHub.label"))}
               description={showAgentsAndMcpProperty?.description && term(showAgentsAndMcpProperty.description)}
             />
+            {showAgentsAndMcpConfigOwned && (
+              <p className="ml-8 text-sm text-muted-foreground">
+                {t("adminPanel.uiSettings.settings.disableAria.managedByConfig")}
+              </p>
+            )}
             <SettingRow
               checked={Boolean(values.forward_client_headers_to_llm_api)}
               disabled={isUpdating}

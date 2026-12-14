@@ -17,16 +17,13 @@ const serializeOpen = createSerializer(OPEN_PARAM);
 export function useHubUrlState(showAgentsAndMcp: boolean | undefined) {
   const [state, setState] = useQueryStates(HUB_PARAMS);
   const page = routeSegmentForPathname(usePathname() ?? "") || "home";
-  const hidden = (state.tab === "agents" || state.tab === "mcp") && !showAgentsAndMcp;
-  const retired = hidden && showAgentsAndMcp === false;
-  const tab: HubTab = hidden ? "models" : state.tab;
+  const withheld = (state.tab === "agents" || state.tab === "mcp") && !showAgentsAndMcp;
+  const retired = withheld && showAgentsAndMcp === false;
+  const tab: HubTab = retired ? "models" : state.tab;
   useEffect(() => {
     if (retired) void setState({ tab: null, open: null });
   }, [retired, setState]);
-  const setOpen = useCallback(
-    (key: string | null) => void setState(hidden ? { tab: null, open: key } : { open: key }),
-    [hidden, setState],
-  );
+  const setOpen = useCallback((key: string | null) => void setState({ open: key }), [setState]);
   const setTab = useCallback(
     (next: HubTab) => {
       void recordUiEvent({ page, action: "click", target: `tab=${next}` });
@@ -34,7 +31,7 @@ export function useHubUrlState(showAgentsAndMcp: boolean | undefined) {
     },
     [page, setState],
   );
-  return { tab, setTab, open: hidden ? null : state.open || null, setOpen };
+  return { tab, setTab, open: withheld ? null : state.open || null, setOpen };
 }
 
 export function useOpenHref() {

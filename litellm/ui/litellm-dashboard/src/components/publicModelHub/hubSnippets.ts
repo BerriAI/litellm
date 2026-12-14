@@ -72,26 +72,30 @@ export const curlSnippet = (model: ModelGroupInfo): string | null => {
 export const agentSnippets = (agent: AgentCard): { title: string; code: string }[] => [
   {
     title: i18n.t("publicModelHub.snippets.retrieveAgentCard"),
-    code: `from a2a.client import A2ACardResolver
+    code: `import httpx
+from a2a.client import A2ACardResolver
 
+httpx_client = httpx.AsyncClient(headers={"Authorization": "Bearer your_api_key"}, timeout=60.0)
 resolver = A2ACardResolver(httpx_client=httpx_client, base_url="${agent.url}")
 card = await resolver.get_agent_card()`,
   },
   {
     title: i18n.t("publicModelHub.snippets.callAgent"),
-    code: `from a2a.client import A2AClient
-from a2a.types import MessageSendParams, SendMessageRequest
+    code: `from uuid import uuid4
 
-client = A2AClient(httpx_client=httpx_client, agent_card=card)
+from a2a.client import ClientConfig, ClientFactory
+from a2a.types import Message, Part, Role, SendMessageRequest
+
+client = ClientFactory(ClientConfig(httpx_client=httpx_client)).create(card)
 request = SendMessageRequest(
-    id=str(uuid4()),
-    params=MessageSendParams(message={
-        "role": "user",
-        "parts": [{"kind": "text", "text": "how much is 10 USD in INR?"}],
-        "messageId": uuid4().hex,
-    }),
+    message=Message(
+        role=Role.ROLE_USER,
+        parts=[Part(text="how much is 10 USD in INR?")],
+        message_id=uuid4().hex,
+    )
 )
-response = await client.send_message(request)`,
+async for event in client.send_message(request):
+    print(event)`,
   },
 ];
 
