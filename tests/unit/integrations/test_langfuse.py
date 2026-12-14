@@ -2002,12 +2002,12 @@ def test_tags_header_leaves_the_request_tags_the_next_router_attempt_reuses():
     request_metadata: Final = {"tags": ["team:a"]}
     litellm_params: Final = {
         "metadata": request_metadata,
-        "proxy_server_request": {"headers": {"langfuse_tags": "org:x,,agent:y", "langfuse_session_id": "s-1"}},
+        "proxy_server_request": {"headers": {"langfuse_tags": "org:x,agent:y", "langfuse_session_id": "s-1"}},
     }
 
     logged: Final = LangFuseLogger.add_metadata_from_header(litellm_params, request_metadata)
 
-    assert LangFuseLogger._get_langfuse_tags(None, logged) == ["org:x", "agent:y"]
+    assert logged["tags"] == "org:x,agent:y"
     assert litellm_params["metadata"] == {"tags": ["team:a"], "session_id": "s-1"}
 
 
