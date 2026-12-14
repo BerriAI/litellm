@@ -147,6 +147,7 @@ def test_messages_uses_the_outage_fallback_for_an_issued_key_on_its_first_reques
                     "proxy_batch_write_at": 2,
                     "database_url": "os.environ/DATABASE_URL",
                     "master_key": "os.environ/LITELLM_MASTER_KEY",
+                    "use_spend_logs_ledger": True,
                 },
             },
             tmp_path,

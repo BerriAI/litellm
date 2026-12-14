@@ -1444,6 +1444,38 @@ async def test_update_customer_hierarchy_db_enqueues_one_increment_per_level():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bucket", ("metadata", "litellm_metadata"))
+async def test_legacy_spend_queue_charges_the_customer_usage_attribution_of_a_request(bucket: str) -> None:
+    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+    from litellm.proxy.spend_tracking.customer_cost_margin import charged_customer_hierarchy
+    from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
+
+    stamp: Final = CustomerUsageAttribution(
+        customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1"
+    ).model_dump_json()
+    request: Final = {"litellm_params": {bucket: {CUSTOMER_USAGE_METADATA_KEY: stamp}}}
+    writer: Final = DBSpendUpdateWriter()
+
+    charged: Final = charged_customer_hierarchy(request, None)
+    await writer._update_customer_hierarchy_db(
+        response_cost=0.25, customer_hierarchy=charged, prisma_client=MagicMock()
+    )
+
+    queued: Final = await writer.spend_update_queue.flush_all_updates_from_in_memory_queue()
+    assert {(item["entity_type"], item["entity_id"], item["response_cost"]) for item in queued} == {
+        (Litellm_EntityType.CUSTOMER_ORG, "org-1", 0.25),
+        (Litellm_EntityType.CUSTOMER_TEAM, "team-1", 0.25),
+        (Litellm_EntityType.CUSTOMER_MEMBER, "member-1", 0.25),
+    }
+    stamped_by_auth: Final = CustomerHierarchyIds(customer_org_id="org-2")
+    assert charged_customer_hierarchy(request, stamped_by_auth) is stamped_by_auth
+    assert charged_customer_hierarchy(request, CustomerHierarchyIds(app_id="app")) == CustomerHierarchyIds(
+        customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1", app_id="app"
+    )
+    assert charged_customer_hierarchy({"litellm_params": {bucket: {}}}, None) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("app_group_id", (None, "group"))
 async def test_app_spend_flush_updates_global_and_composite_app_rows(app_group_id: str | None) -> None:
     from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
