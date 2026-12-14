@@ -339,8 +339,13 @@ class CallInfo(LiteLLMPydanticObjectBase):
     team_id: str | None = None
     team_alias: str | None = None
     organization_id: str | None = None
+    organization_alias: str | None = Field(default=None, exclude=True)
+    budget_reset_at: dt | None = Field(default=None, exclude=True)
+    project_id: str | None = None
     user_email: str | None = None
     key_alias: str | None = None
+    tag: str | None = None
+    model_access_group: str | None = None
     projected_exceeded_date: str | None = None
     projected_spend: float | None = None
     event_group: Litellm_EntityType

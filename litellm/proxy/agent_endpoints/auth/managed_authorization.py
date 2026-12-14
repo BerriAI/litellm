@@ -7,7 +7,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
 from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failure
-from litellm.rust_bridge._native import auth_managed_agent_route_allowed, auth_managed_route
+from litellm.rust_bridge._rust import auth_managed_agent_route_allowed, auth_managed_route
 from litellm.types.agents import AgentResponse
 from litellm.types.proxy.agent_identity import AgentIdentityFailure, ManagedAgentContext
 
@@ -147,7 +147,7 @@ def actor_admission_failure(
     return None
 
 
-_INVOCATION_COST: Final = TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)])
+_INVOCATION_COST: Final[TypeAdapter[float]] = TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)])
 
 
 def invocation_target(route: str, body: Mapping[str, object]) -> str | None:

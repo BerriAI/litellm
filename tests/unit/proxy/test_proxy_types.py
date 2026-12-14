@@ -136,15 +136,13 @@ def test_key_request_router_settings_keeps_enable_tag_filtering():
     assert dumped["num_retries"] == 2
 
 
-def test_update_key_request_requires_key_or_key_alias():
-    """``/key/update`` can be addressed by ``key`` or by ``key_alias``;
-    a request with neither has no way to identify the target key and must
-    fail validation before hitting the endpoint."""
+def test_update_key_request_requires_a_selector():
+    """A request without a key, alias, or fleet key ID fails validation before hitting the endpoint."""
     import pydantic
 
     from litellm.proxy._types import UpdateKeyRequest
 
-    with pytest.raises(pydantic.ValidationError, match="either key or key_alias must be provided"):
+    with pytest.raises(pydantic.ValidationError, match="one of key, key_alias, or fleet_key_id must be provided"):
         UpdateKeyRequest(max_budget=10.0)
 
     by_key = UpdateKeyRequest(key="sk-9876")

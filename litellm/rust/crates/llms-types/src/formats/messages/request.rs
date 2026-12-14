@@ -76,7 +76,11 @@ pub struct ContentBlock {
         deserialize_with = "crate::recognized::null_or_known"
     )]
     pub block_type: Option<Recognized<ContentBlockType>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::recognized::non_null"
+    )]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
@@ -124,7 +128,7 @@ impl ContentBlock {
     }
 
     pub fn known_type(&self) -> Option<&ContentBlockType> {
-        self.block_type.as_ref().and_then(Recognized::known)
+        self.block_type.as_ref().and_then(Recognized::as_known)
     }
 
     pub fn is_type(&self, block_type: ContentBlockType) -> bool {
@@ -132,19 +136,39 @@ impl ContentBlock {
     }
 }
 
+/// How long a prompt cache entry lives, shortest first, so a prompt's breakpoints may only
+/// shorten along it.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, PartialOrd, Ord, strum::VariantArray)]
+pub enum CacheTtl {
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+}
+
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Default)]
 pub struct CacheControl {
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub cache_type: Option<String>,
+    #[serde(
+        rename = "type",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::recognized::present"
+    )]
+    pub cache_type: Option<Recognized<String>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::recognized::null_or_known"
+        deserialize_with = "crate::recognized::present"
     )]
-    pub ttl: Option<Recognized<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scope: Option<String>,
+    pub ttl: Option<Recognized<CacheTtl>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    pub scope: Option<Option<String>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -345,10 +369,12 @@ pub enum ThinkingConfig {
     Enabled(EnabledThinking),
     Adaptive(AdaptiveThinking),
     Disabled(DisabledThinking),
+    #[serde(rename = "between_tools")]
+    BetweenTools(DisabledThinking),
 }
 
 impl ThinkingConfig {
-    pub fn enabled(budget_tokens: u64) -> Self {
+    pub fn with_budget(budget_tokens: u64) -> Self {
         Self::Enabled(EnabledThinking {
             budget_tokens: Some(Recognized::Known(budget_tokens)),
             ..EnabledThinking::default()
@@ -450,7 +476,7 @@ pub struct MessagesOptionalParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache_control: Option<Value>,
+    pub cache_control: Option<Recognized<CacheControl>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safeguards: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -994,6 +1020,27 @@ mod tests {
     }
 
     #[rstest]
+    #[case::null(json!(null))]
+    #[case::number(json!(5))]
+    #[case::object(json!({"value": "hi"}))]
+    fn a_message_whose_block_text_is_not_a_string_stays_as_sent(#[case] text: Value) {
+        let message = json!({"role": "user", "content": [{"type": "text", "text": text}]});
+        assert!(
+            serde_json::from_value::<ContentBlock>(json!({"type": "text", "text": text})).is_err()
+        );
+        assert_eq!(
+            serde_json::from_value::<Recognized<Message>>(message.clone()).unwrap(),
+            Recognized::Unrecognized(message)
+        );
+    }
+
+    #[rstest]
+    fn a_block_without_text_still_parses() {
+        let block: ContentBlock = serde_json::from_value(json!({"type": "text"})).unwrap();
+        assert_eq!(block.text, None);
+    }
+
+    #[rstest]
     #[case::same_type(json!({"type": "tool_use"}), ContentBlockType::ToolUse, true)]
     #[case::other_type(json!({"type": "tool_result"}), ContentBlockType::ToolUse, false)]
     #[case::unknown_type(json!({"type": "future_tool"}), ContentBlockType::ToolUse, false)]
@@ -1051,6 +1098,25 @@ mod tests {
         assert_eq!(block.content.as_ref(), wire.get("content"));
         assert_eq!(block.extra.get("source"), wire.get("source"));
         assert_eq!(serde_json::to_value(block).unwrap(), wire);
+    }
+
+    #[rstest]
+    fn cache_control_round_trip_preserves_an_explicit_null_type() {
+        let wire = json!({"cache_control": {"type": null}});
+        assert_eq!(round_trip::<MessagesOptionalParams>(&wire), wire);
+    }
+
+    #[rstest]
+    fn cache_control_round_trip_preserves_explicit_null_members() {
+        let wire = json!({
+            "cache_control": {
+                "type": null,
+                "ttl": null,
+                "scope": null,
+                "future_member": null
+            }
+        });
+        assert_eq!(round_trip::<MessagesOptionalParams>(&wire), wire);
     }
 
     fn sent_system(system: Value) -> Result<Option<Recognized<SystemPrompt>>, serde_json::Error> {

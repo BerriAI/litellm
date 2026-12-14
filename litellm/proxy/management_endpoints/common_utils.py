@@ -1,6 +1,6 @@
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Optional, Union
 
@@ -62,6 +62,7 @@ from litellm.proxy._types import (  # re-exported
     UserAPIKeyAuth,
     user_api_key_has_admin_view,
 )
+from litellm.proxy.auth.route_checks import is_proxy_credential_pass_through_route
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management.teams.authz import is_team_admin
@@ -221,7 +222,8 @@ def require_caller_user_id_for_non_admin(
     return user_api_key_dict.user_id
 
 
-_ROUTE_LIST: Final = TypeAdapter(list[str] | None)
+_ROUTE_LIST: Final[TypeAdapter[list[str] | None]] = TypeAdapter(list[str] | None)
+_METADATA_VALUE: Final[TypeAdapter[object]] = TypeAdapter(object)
 
 
 def _passthrough_routes_permission_error(field: str, entity: str) -> HTTPException:
@@ -309,6 +311,60 @@ def _metadata_changes_denied_routes(data: BaseModel, metadata: object, existing_
     return metadata is None and "metadata" in data.model_fields_set and existing_denied is not None
 
 
+_OPTED_OUT_GLOBAL_GUARDRAILS_FIELD: Final = "opted_out_global_guardrails"
+
+
+_OPT_OUT_NAMES: Final = TypeAdapter(list[object])
+
+
+def _opt_out_names(metadata: Mapping[str, object] | None) -> tuple[object, ...]:
+    if metadata is None:
+        return ()
+    try:
+        return tuple(_OPT_OUT_NAMES.validate_python(metadata.get(_OPTED_OUT_GLOBAL_GUARDRAILS_FIELD)))
+    except ValidationError:
+        return ()
+
+
+def _adds_opted_out_global_guardrails(
+    metadata: Mapping[str, object] | None, existing_metadata: Mapping[str, object] | None
+) -> bool:
+    stored: Final = _opt_out_names(existing_metadata)
+    return any(name not in stored for name in _opt_out_names(metadata))
+
+
+def opted_out_global_guardrails_denial(
+    metadata: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    *,
+    entity: str = "key",
+    existing_metadata: Mapping[str, object] | None = None,
+) -> str | None:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN.value:
+        return None
+    if general_settings_view().get("allow_non_admin_guardrail_opt_outs") is True:
+        return None
+    if _adds_opted_out_global_guardrails(metadata, existing_metadata):
+        return f"Only proxy admins can set `{_OPTED_OUT_GLOBAL_GUARDRAILS_FIELD}` on a {entity}."
+    return None
+
+
+def check_opted_out_global_guardrails_caller_permission(
+    metadata: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    *,
+    entity: str = "key",
+    existing_metadata: Mapping[str, object] | None = None,
+) -> None:
+    denial: Final = opted_out_global_guardrails_denial(
+        metadata, user_api_key_dict, entity=entity, existing_metadata=existing_metadata
+    )
+    if denial is not None:
+        raise HTTPException(status_code=403, detail={"error": denial})
+
+
 def check_disable_global_guardrails_caller_permission(
     disable_global_guardrails: bool | None,
     metadata: Mapping[str, object] | None,
@@ -327,13 +383,13 @@ def check_disable_global_guardrails_caller_permission(
     requested: Final = bool(disable_global_guardrails) or (
         metadata is not None and bool(metadata.get("disable_global_guardrails"))
     )
-    if not requested:
-        return
-    if existing_metadata is not None and existing_metadata.get("disable_global_guardrails") is True:
-        return
-    raise HTTPException(
-        status_code=403,
-        detail={"error": f"Only proxy admins can set `disable_global_guardrails` on a {entity}."},
+    if requested and not (existing_metadata is not None and existing_metadata.get("disable_global_guardrails") is True):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": f"Only proxy admins can set `disable_global_guardrails` on a {entity}."},
+        )
+    check_opted_out_global_guardrails_caller_permission(
+        metadata, user_api_key_dict, entity=entity, existing_metadata=existing_metadata
     )
 
 
@@ -591,6 +647,36 @@ async def admin_can_invite_user(
         return False
 
 
+def _proxy_credential_route(route: str) -> str | None:
+    normalized: Final = route.rstrip("/")
+    return normalized if is_proxy_credential_pass_through_route(normalized) else None
+
+
+def _passthrough_route_grants(value: object) -> Sequence[str] | None:
+    try:
+        return _ROUTE_LIST.validate_python(value, strict=True)
+    except ValidationError:
+        return None
+
+
+def _requires_premium_user(field_name: str, value: object) -> bool:
+    if field_name not in LiteLLM_ManagementEndpoint_MetadataFields_Premium or not value:
+        return False
+    if field_name != "allowed_passthrough_routes":
+        return True
+    routes: Final = _passthrough_route_grants(value)
+    return routes is None or not all(_proxy_credential_route(route) for route in routes)
+
+
+def _stored_metadata_value(field_name: str, value: object) -> object:
+    if field_name != "allowed_passthrough_routes":
+        return value
+    routes: Final = _passthrough_route_grants(value)
+    if routes is None:
+        return value
+    return [_proxy_credential_route(route) or route for route in routes]
+
+
 def set_object_metadata_field(
     object_data: Union[
         LiteLLM_TeamTable,
@@ -611,11 +697,11 @@ def set_object_metadata_field(
         field_name: Name of the metadata field to set
         value: Value to set for the field
     """
-    if field_name in LiteLLM_ManagementEndpoint_MetadataFields_Premium and value:
+    if _requires_premium_user(field_name, value):
         premium_user_check(field_name)
 
     object_data.metadata = object_data.metadata or {}
-    object_data.metadata[field_name] = value
+    object_data.metadata[field_name] = _stored_metadata_value(field_name, value)
 
 
 _set_object_metadata_field: Final = set_object_metadata_field
@@ -635,6 +721,8 @@ _TEAM_MEMBER_BUDGET_LIMIT_FIELDS: Final = (
 )
 
 
+_TEMP_BUDGET_FIELDS: Final = frozenset({"temp_budget_increase", "temp_budget_expiry"})
+_BUDGET_CAP_FIELDS: Final = frozenset({"max_budget", "rollover_max_budget"})
 _BUDGET_COLUMNS: Final = TypeAdapter(dict[str, object])
 
 MEMBER_BUDGET_PATCH_FIELDS: Final = MappingProxyType(
@@ -674,6 +762,16 @@ def member_budget_patch(source: BaseModel) -> Mapping[str, object]:
         for request_field, column in MEMBER_BUDGET_PATCH_FIELDS.items()
         if request_field in provided
     }
+
+
+def _follows_live_default_cap(default_budget: Mapping[str, object]) -> bool:
+    cap: Final = default_budget.get("max_budget")
+    return (
+        isinstance(cap, (int, float))
+        and not isinstance(cap, bool)
+        and cap > 0
+        and default_budget.get("rollover_max_budget") is None
+    )
 
 
 def _is_set_budget_value(value: object) -> bool:
@@ -789,6 +887,12 @@ async def upsert_budget_and_membership(
     if is_shared_default and all(source.get(field) == value for field, value in effective_patch.items()):
         return
 
+    inherits_team_default_cap: Final = (
+        team_default_budget_id is not None
+        and existing_budget_id == team_default_budget_id
+        and frozenset(effective_patch) <= _TEMP_BUDGET_FIELDS
+        and _follows_live_default_cap(source)
+    )
     create_data: Final[dict[str, object]] = {  # mutable-ok: Prisma create payloads are dict-shaped
         "created_by": user_api_key_dict.user_id or "",
         "updated_by": user_api_key_dict.user_id or "",
@@ -803,6 +907,7 @@ async def upsert_budget_and_membership(
                     or source.get("budget_id") != team_default_budget_id
                 )
                 and _is_set_budget_value(source.get(f))
+                and not (inherits_team_default_cap and f in _BUDGET_CAP_FIELDS)
             }
         ),
         **write_data,
@@ -859,17 +964,17 @@ def _update_metadata_field(updated_kv: dict, field_name: str) -> None:
         updated_kv: The key-value dict being used for the update
         field_name: Name of the metadata field being updated
     """
-    if field_name in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
-        # The UI sends falsy defaults (False, [], {}) even when the user has not
-        # enabled any enterprise feature (see #20304, #30285); require a license
-        # only for a truthy value. The falsy value is still persisted below so a
-        # previously-set field can be cleared.
-        if updated_kv.get(field_name):
-            premium_user_check()
+    # The UI sends falsy defaults (False, [], {}) even when the user has not
+    # enabled any enterprise feature (see #20304, #30285); require a license
+    # only for a truthy value. The falsy value is still persisted below so a
+    # previously-set field can be cleared.
+    value: Final = _METADATA_VALUE.validate_python(updated_kv.get(field_name))
+    if _requires_premium_user(field_name, value):
+        premium_user_check()
 
-    if field_name in updated_kv and updated_kv[field_name] is not None:
-        # remove field from updated_kv
-        _value: Final = updated_kv.pop(field_name)
+    if value is not None:
+        _ = updated_kv.pop(field_name)
+        _value: Final = _stored_metadata_value(field_name, value)
         if "metadata" in updated_kv and updated_kv["metadata"] is not None:
             updated_kv["metadata"][field_name] = _value
         else:
