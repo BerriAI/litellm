@@ -1052,21 +1052,21 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         if not isinstance(standard_logging_object, Mapping):
             return {**model_call_details, **redacted_params}
 
-        # Make a copy of just the standard_logging_object to avoid modifying the original
-        standard_logging_object_copy: Final = {
-            key: value
-            for key, value in standard_logging_object.items()
-            if key not in (excluded_fields or ()) and not (turn_off_message_logging and key in CLASSIFIER_AUDIT_FIELDS)
-        }
+        redacted_standard_logging_object: Final = (
+            redacted_standard_logging_payload(standard_logging_object)
+            if turn_off_message_logging and not self.redacts_messages_itself()
+            else standard_logging_object
+        )
 
         return {
             **model_call_details,
             **redacted_params,
-            "standard_logging_object": (
-                redacted_standard_logging_payload(standard_logging_object_copy)
-                if turn_off_message_logging and not self.redacts_messages_itself()
-                else standard_logging_object_copy
-            ),
+            "standard_logging_object": {
+                key: value
+                for key, value in redacted_standard_logging_object.items()
+                if key not in (excluded_fields or ())
+                and not (turn_off_message_logging and key in CLASSIFIER_AUDIT_FIELDS)
+            },
         }
 
     async def get_proxy_server_request_from_cold_storage_with_object_key(

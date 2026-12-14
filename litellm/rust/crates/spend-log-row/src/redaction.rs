@@ -352,7 +352,6 @@ fn redacted_model_response(response: &Value) -> Value {
     without_bedrock_matched_text(&without_vertex_metadata(&with_choices))
 }
 
-/// Whether `call_type` is one of `_RERANK_CALL_TYPES`.
 fn is_rerank(call_type: &Value) -> bool {
     matches!(call_type, Value::Str(kind) if RERANK_CALL_TYPES.contains(&kind.as_str()))
 }
