@@ -1,4 +1,5 @@
 import time
+from typing import Final
 
 import httpx
 import pytest
@@ -365,6 +366,14 @@ def test_exceeded_without_a_following_budget_on_the_same_line_is_not_budget(mess
 )
 def test_a_4xx_whose_text_names_a_provider_failure_keeps_the_code_of_its_class(exc: Exception, expected: str) -> None:
     assert StandardLoggingPayloadSetup.get_error_information(exc)["normalized_error"] == expected
+
+
+def test_a_4xx_known_only_by_its_response_status_is_not_an_overload() -> None:
+    overloaded_499: Final = httpx.HTTPStatusError(
+        "Overloaded", request=_RESPONSE.request, response=httpx.Response(499, request=_RESPONSE.request)
+    )
+    info: Final = StandardLoggingPayloadSetup.get_error_information(overloaded_499)
+    assert (info["error_code"], info["normalized_error"]) == ("499", "UNCLASSIFIED")
 
 
 @pytest.mark.parametrize(
