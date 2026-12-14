@@ -18,7 +18,8 @@ longer signal it.
 
 - Configure MCP client metadata forwarding and OAuth identity binding on servers. Read both settings through the MCP server data sources, and configure MCP tool-search ranking and embedding models on keys and teams.
 - Bind agents to an Okta or Microsoft Entra identity and read the binding through the agent data sources.
-- Attach an existing budget to an organization and configure its per-model budgets.
+- Attach an existing budget to an organization, configure its per-model budgets, and set `max_budget_alert_emails` for spend threshold alerts on `litellm_organization` and its data source.
+- Clear `max_parallel_requests` on `litellm_user` updates when the attribute is removed from configuration.
 - Set shared batch enqueued-token pools on model deployments and per-model allocations on teams and projects.
 - Override Lens collection on keys or inherit the team default.
 - Configure per-key IP allowlists (`allowed_ips`) on `litellm_key` and read them through the `litellm_key` and `litellm_keys` data sources.

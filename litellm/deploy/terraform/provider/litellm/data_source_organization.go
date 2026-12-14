@@ -65,6 +65,11 @@ func dataSourceLiteLLMOrganization() *schema.Resource {
 				Computed: true,
 				Elem:     &schema.Schema{Type: schema.TypeString},
 			},
+			"max_budget_alert_emails": {
+				Type:        schema.TypeString,
+				Computed:    true,
+				Description: "JSON object mapping whole-number budget percentages (1 to 100) to recipient email lists for organization spend threshold alerts.",
+			},
 			"max_budget": {
 				Type:     schema.TypeFloat,
 				Computed: true,
@@ -134,13 +139,10 @@ func organizationSetDetail(d *schema.ResourceData, org organizationDetail) {
 	d.Set("models", org.Models)
 	d.Set("spend", org.Spend)
 
-	metadata := map[string]string{}
-	for k, v := range org.Metadata {
-		if s, ok := v.(string); ok {
-			metadata[k] = s
-		}
+	d.Set("metadata", organizationStringMetadata(org.Metadata))
+	if alertEmails, err := encodeOrganizationMaxBudgetAlertEmails(org.Metadata[organizationMaxBudgetAlertEmailsKey]); err == nil {
+		d.Set(organizationMaxBudgetAlertEmailsKey, alertEmails)
 	}
-	d.Set("metadata", metadata)
 
 	if org.Budget != nil {
 		if org.Budget.MaxBudget != nil {

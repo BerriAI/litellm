@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
 
 func userInfoBody(userID string, info map[string]interface{}) []byte {
@@ -208,6 +209,55 @@ func TestResourceUserUpdate_SendsPayload(t *testing.T) {
 	}
 	if _, ok := updatePayload["auto_create_key"]; ok {
 		t.Errorf("auto_create_key must not be sent on update, got %v", updatePayload["auto_create_key"])
+	}
+}
+
+func TestResourceUserUpdate_ClearsMaxParallelRequestsWithNull(t *testing.T) {
+	var updatePayload map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/update":
+			if err := json.NewDecoder(r.Body).Decode(&updatePayload); err != nil {
+				t.Fatalf("failed to decode update payload: %v", err)
+			}
+			w.Write([]byte(`{"user_id": "u-8"}`))
+		case "/user/info":
+			w.Write(userInfoBody("u-8", map[string]interface{}{
+				"user_role":             "internal_user",
+				"max_parallel_requests": nil,
+			}))
+		default:
+			t.Errorf("unexpected request to %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	state := &terraform.InstanceState{
+		ID: "u-8",
+		Attributes: map[string]string{
+			"user_role":             "internal_user",
+			"max_parallel_requests": "5",
+		},
+	}
+	diff := &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"max_parallel_requests": {Old: "5", New: "0"},
+		},
+	}
+	d, err := schema.InternalMap(resourceLiteLLMUser().Schema).Data(state, diff)
+	if err != nil {
+		t.Fatalf("failed to build resource data: %v", err)
+	}
+	if err := resourceLiteLLMUserUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	val, present := updatePayload["max_parallel_requests"]
+	if !present || val != nil {
+		t.Fatalf("expected max_parallel_requests=null in update payload, got present=%v val=%#v", present, val)
+	}
+	if got := d.Get("max_parallel_requests").(int); got != 0 {
+		t.Fatalf("expected max_parallel_requests to be cleared in state, got %d", got)
 	}
 }
 

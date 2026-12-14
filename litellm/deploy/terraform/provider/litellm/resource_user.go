@@ -276,6 +276,8 @@ func setUserStateFromInfo(d *schema.ResourceData, info map[string]interface{}) {
 	for _, key := range []string{"tpm_limit", "rpm_limit", "max_parallel_requests"} {
 		if v, ok := info[key].(float64); ok {
 			d.Set(key, int(v))
+		} else if key == "max_parallel_requests" {
+			d.Set(key, 0)
 		}
 	}
 	for _, key := range []string{"teams", "models"} {
@@ -298,6 +300,11 @@ func resourceLiteLLMUserUpdate(d *schema.ResourceData, m interface{}) error {
 
 	userData := buildUserData(d)
 	userData["user_id"] = d.Id()
+	if d.HasChange("max_parallel_requests") {
+		if _, ok := d.GetOk("max_parallel_requests"); !ok {
+			userData["max_parallel_requests"] = nil
+		}
+	}
 
 	log.Printf("[DEBUG] Update user request payload: %+v", userData)
 
