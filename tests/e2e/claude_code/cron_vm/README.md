@@ -40,10 +40,10 @@ than as a GitHub Action or on a dedicated VM. Trade-offs:
    `--filter=blob:none` clone, so only the checked-out tag's blobs are
    fetched), `git checkout --force <tag>`, then `uv sync --frozen
    --no-install-project` against a uv-managed CPython 3.12 followed by
-   `uv pip install --no-build litellm==<version>`, so the proxy under
-   test is the published PyPI wheel (what users install) rather than a
-   source build: the tag builds a Rust extension through maturin, and
-   the image ships no C or Rust toolchain. Then **shims the test suite**:
+   a wheel-only installation of the published SDK. For tags that pin
+   `litellm-runtime`, the sync also skips the local runtime and the
+   install fetches the matching runtime wheel. The image ships no C
+   or Rust toolchain. Then **shims the test suite**:
    `tests/e2e/` in the worktree is replaced by the image's copy of this
    whole tree, so the cron always runs *today's* tests against the
    latest stable proxy, and pytest runs with `--confcutdir` pointed at

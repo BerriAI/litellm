@@ -299,11 +299,19 @@ lint-rust-clippy:
 test-rust-extension:
 	@temporary=$$(mktemp -d) && \
 	trap 'rm -rf "$$temporary"' EXIT HUP INT TERM && \
+	if [ -n "$$RUNTIME_WHEEL" ]; then \
+		runtime="$$RUNTIME_WHEEL"; \
+	else \
+		$(UV) build --package litellm-runtime --python 3.12 --wheel --out-dir "$$temporary/runtime" || exit 1; \
+		set -- "$$temporary"/runtime/litellm_runtime-*.whl; \
+		[ "$$#" -eq 1 ] && runtime="$$1"; \
+	fi && \
 	$(UV) build --python 3.12 --wheel --out-dir "$$temporary/wheels" && \
 	set -- "$$temporary"/wheels/*.whl && \
 	[ "$$#" -eq 1 ] && \
-	UV_PROJECT_ENVIRONMENT="$$temporary/venv" $(UV) sync --python 3.12 --frozen --no-install-project --all-groups --all-extras && \
-	$(UV) pip install --python "$$temporary/venv/bin/python" --no-deps "$$1" && \
+	UV_PROJECT_ENVIRONMENT="$$temporary/venv" $(UV) sync --python 3.12 --frozen --no-install-project --no-install-package litellm-runtime --all-groups --all-extras && \
+	$(UV) pip install --python "$$temporary/venv/bin/python" --no-deps "$$1" "$$runtime" && \
+	LITELLM_LOCAL_MODEL_COST_MAP=True "$$temporary/venv/bin/python" -I tests/base_sdk_tests/check_base_sdk_install.py --profile native && \
 	"$$temporary/venv/bin/python" -I -m mypy.stubtest \
 		--mypy-config-file tests/unit/rust_bridge/stubtest.ini \
 		litellm.rust_bridge._rust && \

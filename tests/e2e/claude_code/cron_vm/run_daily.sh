@@ -302,18 +302,19 @@ fi
 # actually serve. `--group proxy-dev` brings in pytest and the rest of
 # what tests/e2e/claude_code/ needs. `--python` pins the venv to
 # ${CRON_PYTHON_VERSION}; the first run after a version bump recreates
-# the venv from scratch (a one-time cold sync). `--no-install-project`
-# leaves litellm itself out: the tag builds a Rust extension through
-# maturin, which needs a C and Rust toolchain the image does not carry,
-# so the published PyPI wheel (what users install) goes in right after,
-# and every later `uv run` passes `--no-sync` so uv never tries to put
-# the source build back.
+# the venv from scratch (a one-time cold sync).
 export UV_PYTHON_INSTALL_DIR="${WORKTREE}/.uv-python"
-log "uv sync --frozen --group proxy-dev --extra proxy --no-install-project --python ${CRON_PYTHON_VERSION} (uv ${PINNED_UV_VERSION:-system})"
-(cd "${WORKTREE}" && "${WORKTREE_UV}" sync --frozen --group proxy-dev --extra proxy --no-install-project --python "${CRON_PYTHON_VERSION}")
 LITELLM_WHEEL_VERSION="${LITELLM_VERSION#v}"
-log "installing the published litellm==${LITELLM_WHEEL_VERSION} wheel from PyPI"
-"${WORKTREE_UV}" pip install --python "${WORKTREE}/.venv/bin/python" --no-deps --no-build "litellm==${LITELLM_WHEEL_VERSION}"
+sync_args=(--frozen --group proxy-dev --extra proxy --no-install-project --python "${CRON_PYTHON_VERSION}")
+wheels=("litellm==${LITELLM_WHEEL_VERSION}")
+if grep -q '"litellm-runtime==' "${WORKTREE}/pyproject.toml"; then
+  sync_args+=(--no-install-package litellm-runtime)
+  wheels+=("litellm-runtime==${LITELLM_WHEEL_VERSION}")
+fi
+log "uv sync ${sync_args[*]} (uv ${PINNED_UV_VERSION:-system})"
+(cd "${WORKTREE}" && "${WORKTREE_UV}" sync "${sync_args[@]}")
+log "installing published wheels from PyPI for ${wheels[*]}"
+"${WORKTREE_UV}" pip install --python "${WORKTREE}/.venv/bin/python" --no-deps --no-build "${wheels[@]}"
 
 PROXY_CONFIG="${WORKTREE}/tests/e2e/claude_code/test_config.yaml"
 [[ -f "${PROXY_CONFIG}" ]] || die "proxy config not found at ${PROXY_CONFIG} (shim incomplete?)"

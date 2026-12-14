@@ -1,9 +1,9 @@
 name: "Cache the Rust build"
 description: >-
-  Cache the Cargo registry and target directory the root package's build needs,
+  Cache the Cargo registry and target directory the runtime package's build needs,
   so only the first job on a given Cargo.lock compiles the bridge from scratch.
 
-  litellm builds through maturin, which compiles litellm/rust/crates/python-bridge
+  litellm-runtime builds through maturin, which compiles litellm/rust/crates/python-bridge
   in the dev profile for editable installs. `uv sync` therefore pays a full build
   in every job that installs the workspace. Nothing caught it, because the uv cache
   holds wheels uv downloads rather than wheels it builds, and a path dependency

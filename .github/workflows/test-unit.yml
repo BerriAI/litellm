@@ -1150,9 +1150,7 @@ jobs:
           if [ -z "$RUST_BRIDGE_ARTIFACT" ]; then
             .github/scripts/uv_sync_with_retries.sh --frozen --group ci --group proxy-dev --extra google --extra proxy --extra semantic-router --extra switchyard --extra saml --extra extra_proxy --extra proxy-runtime --extra utils
           else
-            .github/scripts/uv_sync_with_retries.sh --frozen --group ci --group proxy-dev --extra google --extra proxy --extra semantic-router --extra switchyard --extra saml --extra extra_proxy --extra proxy-runtime --extra utils --no-install-project --no-install-package litellm-proxy
-            uv pip install --no-deps --python .venv/bin/python rust-bridge-dist/*.whl
-            cp rust-bridge-dist/litellm/rust_bridge/_rust.abi3.so litellm/rust_bridge/_rust.abi3.so
+            .github/scripts/ci/sync_with_rust_bridge.sh --gateway --frozen --group ci --group proxy-dev --extra google --extra proxy --extra semantic-router --extra switchyard --extra saml --extra extra_proxy --extra proxy-runtime --extra utils
             uv run --no-sync python -c "import importlib.metadata; import litellm.rust_bridge._rust; print(importlib.metadata.version('litellm'))"
           fi
           uv run --no-sync python -c 'import os, sys; print(sys.version); assert f"{sys.version_info.major}.{sys.version_info.minor}" == os.environ["UV_PYTHON"]'
@@ -1331,9 +1329,7 @@ jobs:
       - name: Install dependencies
         timeout-minutes: 5
         run: |
-          .github/scripts/uv_sync_with_retries.sh --frozen --group proxy-dev --group e2e-dev --extra proxy --no-install-project --no-install-package litellm-proxy
-          uv pip install --no-deps --python .venv/bin/python rust-bridge-dist/*.whl
-          cp rust-bridge-dist/litellm/rust_bridge/_rust.abi3.so litellm/rust_bridge/_rust.abi3.so
+          .github/scripts/ci/sync_with_rust_bridge.sh --gateway --frozen --group proxy-dev --group e2e-dev --extra proxy
 
       - name: Cache Prisma binaries
         timeout-minutes: 3
@@ -1570,7 +1566,7 @@ jobs:
       - name: Install dependencies
         run: |
           .github/scripts/uv_sync_with_retries.sh --frozen --group dev --group proxy-dev --extra proxy --no-install-workspace
-          cp rust-bridge-dist/litellm/rust_bridge/_rust.* litellm/rust_bridge/
+          uv pip install --no-deps --python .venv/bin/python rust-bridge-dist/litellm_runtime-*.whl
 
       - name: Run the compatibility checks against each OpenAI SDK version
         run: |
@@ -1659,9 +1655,7 @@ jobs:
           if [ -z "$RUST_BRIDGE_ARTIFACT" ]; then
             .github/scripts/uv_sync_with_retries.sh --frozen --group ci --group proxy-dev --extra google --extra proxy --extra semantic-router --extra switchyard --extra saml --extra extra_proxy --extra proxy-runtime --extra utils
           else
-            .github/scripts/uv_sync_with_retries.sh --frozen --group ci --group proxy-dev --extra google --extra proxy --extra semantic-router --extra switchyard --extra saml --extra extra_proxy --extra proxy-runtime --extra utils --no-install-project --no-install-package litellm-proxy
-            uv pip install --no-deps --python .venv/bin/python rust-bridge-dist/*.whl
-            cp rust-bridge-dist/litellm/rust_bridge/_rust.abi3.so litellm/rust_bridge/_rust.abi3.so
+            .github/scripts/ci/sync_with_rust_bridge.sh --gateway --frozen --group ci --group proxy-dev --extra google --extra proxy --extra semantic-router --extra switchyard --extra saml --extra extra_proxy --extra proxy-runtime --extra utils
           fi
           uv pip install --python .venv/bin/python "redis==${REDIS_PY_VERSION:?}"
           uv run --no-sync python -c 'import os, redis; assert redis.__version__ == os.environ["REDIS_PY_VERSION"], redis.__version__'
