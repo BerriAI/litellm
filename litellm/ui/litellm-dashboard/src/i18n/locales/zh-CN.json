@@ -13225,7 +13225,7 @@
       },
       "categoryConfiguration": {
         "title": "拦截主题",
-        "subtitle": "选择要通过关键词和语义分析拦截的主题",
+        "subtitle": "选择要拦截的主题。每个主题是一组关键词和短语，按原文匹配，无法识别改写或翻译后的内容",
         "placeholder": "选择内容分类",
         "noMatches": "没有匹配的分类",
         "add": "添加",
