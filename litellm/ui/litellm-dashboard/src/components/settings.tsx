@@ -439,7 +439,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
   const callbacksLoaded = !isLoadingCallbacks && !callbacksLoadFailed;
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     const fetchCallbacks = async () => {
       if (!accessToken || !userRole || !userID) {
         setIsLoadingCallbacks(false);
@@ -450,7 +450,7 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
       setAlertToWebhooks(undefined);
       try {
         const data = await getCallbacksCall(accessToken, userID, userRole);
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         const slack = data.alerts?.find((alert: { name: string }) => alert.name === SLACK_SERVICE);
         setCallbacks(data.callbacks);
         setAllCallbacks(data.available_callbacks);
@@ -459,16 +459,15 @@ const Settings: React.FC<SettingsPageProps> = ({ accessToken, userRole, userID, 
         setAlertToWebhooks(slack ? slack.alerts_to_webhook ?? {} : undefined);
         setAlerts(data.alerts ?? []);
       } catch (error) {
-        if (!cancelled) setCallbacksLoadFailed(true);
-        if (!cancelled) toast.fromError(error);
+        if (controller.signal.aborted) return;
+        setCallbacksLoadFailed(true);
+        toast.fromError(error);
       } finally {
-        if (!cancelled) setIsLoadingCallbacks(false);
+        if (!controller.signal.aborted) setIsLoadingCallbacks(false);
       }
     };
     void fetchCallbacks();
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [accessToken, userRole, userID, setSlackValue, loadAttempt]);
 
   // Shared handler for callback form submission

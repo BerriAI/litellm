@@ -199,7 +199,7 @@ async def test_slack_digest_includes_each_proposal_and_its_own_outcome(monkeypat
             default_webhook_url=f"http://127.0.0.1:{receiver.server_port}/hook",
             alert_type_config={kind.value: {"digest": True, "digest_interval": 0} for kind in CHANGE_REQUEST_ALERTS},
         )
-        slack.periodic_started = True
+        slack.periodic_started = True  # mutable-ok: suppress the background timer so only the test flushes the digest
         first, deployed, _ = await _propose_and_decide(monkeypatch, slack, "fake-credential")
         second, rejected, _ = await _propose_and_decide(monkeypatch, slack, "fake-credential", deploy=False)
         await slack._flush_digest_buckets()  # pyright: ignore[reportPrivateUsage]  # advance the digest without waiting for the periodic worker
