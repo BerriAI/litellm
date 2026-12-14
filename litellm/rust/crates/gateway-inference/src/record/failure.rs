@@ -226,7 +226,7 @@ fn error_frame_body(data: &str) -> String {
 }
 
 /// `ProxyErrorTypes.get_model_access_error_type_for_object` for the list that refused.
-fn denied_type(list: DeniedList) -> &'static str {
+pub(crate) fn denied_type(list: DeniedList) -> &'static str {
     match list {
         DeniedList::Key => "key_model_access_denied",
         DeniedList::Team => "team_model_access_denied",

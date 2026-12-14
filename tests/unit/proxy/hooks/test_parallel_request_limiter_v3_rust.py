@@ -86,9 +86,14 @@ from litellm.redis.stores.rate_limits import (
     RateLimitScope,
     RateLimitStore,
 )
-from litellm.responses.streaming_iterator import _record_usage_for_failure
+from litellm.responses.streaming_iterator import (
+    ResponsesWsTokenLimits,
+    _record_usage_for_failure,
+    with_token_limit_checks,
+)
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.extraction import ExtractionResponse
+from litellm.types.responses.streaming_websocket import ResponsesWsTurnHistory
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.mcp import MCPPreCallRequestObject, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -918,6 +923,39 @@ async def test_unconverted_mcp_request_keeps_its_reservation() -> None:
     assert stash is not None
     assert stash.reserved_tokens == 16
     assert _local(handler, _counter("api_key", caller.api_key)) == 16
+
+
+@pytest.mark.asyncio
+async def test_a_rest_mcp_tool_request_and_its_tool_call_spend_one_request_of_the_keys_rpm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.proxy.mcp_server.utils import build_synthetic_mcp_request
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(litellm, "callbacks", [handler])
+    caller: Final = UserAPIKeyAuth(api_key=hash_token("rest-mcp-rpm"), rpm_limit=2)
+
+    await ProxyBaseLLMRequestProcessing(
+        data={"name": "add", "arguments": {"a": 1}, "server_id": "math"}
+    ).common_processing_pre_call_logic(
+        request=build_synthetic_mcp_request(path="/mcp-rest/tools/call"),
+        general_settings={},
+        user_api_key_dict=caller,
+        proxy_logging_obj=logger,
+        proxy_config=ProxyConfig(),
+        route_type="call_mcp_tool",
+        skip_guardrails=True,
+    )
+    await logger.pre_call_hook(
+        user_api_key_dict=caller,
+        data=logger.convert_mcp_to_llm_format(MCPPreCallRequestObject(tool_name="add", arguments={"a": 1}), {}),
+        call_type="call_mcp_tool",
+    )
+
+    assert _local(handler, _counter("api_key", caller.api_key, "requests")) == 1
 
 
 @pytest.mark.asyncio
@@ -3365,6 +3403,30 @@ async def test_the_socket_turn_check_ignores_request_limits_and_charges_nothing_
 
     assert _tokens_counted(handler, "api_key", api_key) == tokens_after_open
 
+
+
+@pytest.mark.asyncio
+async def test_a_socket_on_a_key_with_an_output_estimate_admits_a_turn_while_the_last_is_unsettled_v3() -> None:
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    api_key: Final = hash_token("socket-output-estimate")
+    key: Final = UserAPIKeyAuth(api_key=api_key, tpm_limit=20000, metadata={"default_estimated_output_tokens": 8000})
+    await handler.async_pre_call_hook(
+        user_api_key_dict=key,
+        cache=local_cache,
+        data={"model": "gpt-5.4", "litellm_call_id": "socket-open"},
+        call_type=CallTypes.aresponses_websocket.value,
+    )
+    admit: Final = with_token_limit_checks(
+        None, ResponsesWsTokenLimits((handler,), key, "gpt-5.4"), ResponsesWsTurnHistory()
+    )
+    assert admit is not None
+    hundred_token_turn: Final = {"input": "x" * 400}
+
+    _ = await admit(hundred_token_turn)
+    _ = await admit(hundred_token_turn)
+
+    assert _tokens_counted(handler, "api_key", api_key) == 1 + 2 * (100 + 8000)
 
 _REALTIME_MODEL: Final = "gpt-realtime"
 
@@ -6825,6 +6887,19 @@ async def test_fail_closed_socket_turn_check_refuses_with_503_when_redis_counter
 
 
 @pytest.mark.asyncio
+async def test_fail_closed_socket_turn_reservation_refuses_with_503_when_redis_counters_are_unreachable():
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("fail-closed-socket-turn-reservation"), tpm_limit=1000)
+    get_or_create_request_stash().owner_litellm_call_id = "responses-websocket-open"
+
+    with pytest.raises(ServiceUnavailableError) as exc:
+        await _handler_with_unreachable_redis(fail_closed=True).reserve_token_limits_for_turn(
+            user_api_key_dict=auth, requested_model="gpt-5.4", turn={"input": "hi"}, history=ResponsesWsTurnHistory()
+        )
+    assert exc.value.status_code == 503
+    assert "fail_closed_rate_limit_enforcement" in str(exc.value)
+
+
+@pytest.mark.asyncio
 async def test_fail_closed_rate_limit_enforcement_is_read_from_general_settings(monkeypatch):
     from litellm.proxy import proxy_server
 
@@ -8546,18 +8621,13 @@ async def test_a_closed_responses_websocket_gives_back_its_slot_and_tpm_reservat
     cache: Final = DualCache()
     handler, proxy_logging_obj = _responses_websocket_limiter(cache)
     api_key: Final = hash_token("sk-responses-websocket-close")
-    auth: Final = UserAPIKeyAuth(
-        api_key=api_key,
-        tpm_limit=100,
-        max_parallel_requests=1,
-        metadata={"default_estimated_output_tokens": 60},
-    )
+    auth: Final = UserAPIKeyAuth(api_key=api_key, tpm_limit=1, max_parallel_requests=1)
     tokens_key: Final = _counter("api_key", api_key)
     parallel_key: Final = RateLimitScope("api_key", api_key).gauge
 
     await _admit_responses_websocket(handler, cache, auth, "first-socket")
     reserved: Final = int(_local(handler, tokens_key) or 0)
-    assert 2 * reserved > 100
+    assert 2 * reserved > 1
     assert _gauge_in_flight(handler, _local(handler, parallel_key)) == 1
 
     async with _background_work_awaited():

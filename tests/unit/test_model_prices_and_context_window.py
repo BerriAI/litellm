@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator, Mapping
+from datetime import date
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -13,13 +14,20 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 import litellm
 from litellm.cost.entry import completion_cost
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-from litellm.types.utils import CompletionTokensDetailsWrapper, PromptTokensDetailsWrapper, SearchFreeRequests, Usage
+from litellm.types.utils import (
+    CacheCreationTokenDetails,
+    CompletionTokensDetailsWrapper,
+    PromptTokensDetailsWrapper,
+    SearchFreeRequests,
+    Usage,
+)
 from litellm.utils import ProviderConfigManager
 
 REPO_ROOT = Path(__file__).parents[2]
@@ -32,6 +40,25 @@ CostMap = Mapping[str, Mapping[str, JsonValue]]
 @pytest.fixture(scope="module")
 def prices() -> dict:
     return json.loads(PRICES_PATH.read_text())
+
+
+@pytest.mark.parametrize("context_tier", ("", "_above_200k_tokens"))
+def test_perplexity_grok_cache_writes_cost_the_same_as_uncached_input(prices: CostMap, context_tier: str) -> None:
+    row: Final = prices["perplexity/xai/grok-4.7"]
+
+    assert row[f"cache_creation_input_token_cost{context_tier}"] == row[f"input_cost_per_token{context_tier}"]
+
+
+@pytest.mark.parametrize("retired_model", ("deepseek-v4-flash", "deepseek-v4-flash-vision-exp"))
+def test_retired_deepseek_flash_names_point_to_the_live_model(prices: CostMap, retired_model: str) -> None:
+    bare: Final = _ShutdownRow.model_validate(prices[retired_model])
+    qualified: Final = _ShutdownRow.model_validate(prices[f"deepseek/{retired_model}"])
+    assert bare.deprecation_date is not None
+    assert date.fromisoformat(bare.deprecation_date).isoformat() == qualified.deprecation_date
+    assert bare.successor_model is not None
+    assert qualified.successor_model == f"deepseek/{bare.successor_model}"
+    assert _ShutdownRow.model_validate(prices[bare.successor_model]).deprecation_date is None
+    assert _ShutdownRow.model_validate(prices[qualified.successor_model]).deprecation_date is None
 
 
 @pytest.mark.parametrize(
@@ -60,6 +87,8 @@ def test_provider_model_info_resolves_in_its_published_mode(
     (
         ("openai/Qwen/Qwen3-ASR-1.7B", "audio_transcription", ("/v1/audio/transcriptions", "/v1/chat/completions")),
         ("fireworks_ai/accounts/fireworks/models/rune", "decisions", ("/v1/systemone",)),
+        ("fal_ai/alibaba/happy-wan/prime/text-to-video", "video_generation", ("/v1/videos",)),
+        ("fal_ai/alibaba/happy-wan/prime/image-to-video", "video_generation", ("/v1/videos",)),
         ("gemini/gemini-4-live", "realtime", ("/v1/realtime",)),
         ("gemini/gemini-4-live-translate", "realtime", ("/v1/realtime",)),
     ),
@@ -133,6 +162,14 @@ def test_azure_audio_snapshot_capabilities_match_declared_modalities(model: str,
     info: Final = litellm.get_model_info(model)
     assert (info["supports_audio_input"], info["supports_audio_output"]) == expected
     assert (litellm.supports_audio_input(model), litellm.supports_audio_output(model)) == expected
+
+
+@pytest.mark.parametrize("model", ("gpt-realtime-2.1", "gpt-realtime-2.1-mini"))
+def test_openai_realtime_vision_matches_declared_input_modalities(model: str, prices: CostMap) -> None:
+    entry: Final = prices[model]
+    input_modalities: Final = entry["supported_modalities"]
+    assert isinstance(input_modalities, list)
+    assert entry.get("supports_vision", False) == ("image" in input_modalities)
 
 
 class _CopilotEndpointRow(BaseModel):
@@ -268,9 +305,7 @@ def test_regional_catalog_rows_price_the_requested_service_tier(
         service_tier=service_tier,
         prompt_tokens=1,
         completion_tokens=1,
-    ) == pytest.approx(
-        (row[f"input_cost_per_token_{service_tier}"], row[f"output_cost_per_token_{service_tier}"])
-    )
+    ) == pytest.approx((row[f"input_cost_per_token_{service_tier}"], row[f"output_cost_per_token_{service_tier}"]))
 
 
 @pytest.mark.parametrize("tokens", (0, 1))
@@ -359,6 +394,26 @@ def test_zerogpu_rows_have_an_output_limit_that_fits_the_context_window(path: Pa
     )
     assert rows, f"No ZeroGPU rows found in {path}"
     assert tuple(key for key, row in rows.items() if row.max_output_tokens > row.max_input_tokens) == ()
+
+
+class _TokenCountFraming(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    token_count_framing: int | None = None
+    token_count_tool_framing: int | None = None
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_xai_latest_aliases_carry_the_token_count_framing_of_the_model_they_name(path: Path) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    framing: Final = MappingProxyType(
+        {key: _TokenCountFraming.model_validate(value) for key, value in prices.items() if key.startswith("xai/")}
+    )
+    aliases: Final = tuple(key for key in framing if key.endswith("-latest") and key.removesuffix("-latest") in framing)
+    assert aliases, f"No xAI -latest aliases found in {path}"
+    assert {alias: framing[alias] for alias in aliases} == {
+        alias: framing[alias.removesuffix("-latest")] for alias in aliases
+    }
 
 
 def test_github_copilot_rows_resolve_through_get_model_info() -> None:
@@ -992,6 +1047,10 @@ DEEPSEEK_OFF_PEAK_WINDOWS: Final = (
     {"hours_utc": "00:00-00:00", "weekdays": [6, 7]},
 )
 DEEPSEEK_HALVED_RATES: Final = ("input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost")
+OPENCODE_GO_DEEPSEEK_PRICED_ROWS: Final = (
+    "opencode_go/deepseek-v4.1-flash",
+    "opencode_go/deepseek-v4-pro",
+)
 TENCENT_TOKENHUB_DEEPSEEK_PRICED_ROWS: Final = (
     "tencent/deepseek-v4-pro-0813",
     "tencent/deepseek-v4.1-flash",
@@ -1041,6 +1100,49 @@ def test_deepseek_rows_bill_half_rate_outside_weekday_peak_hours(path: Path):
     }
     assert drifted == {}
     assert all(name in rows for name in DEEPSEEK_PRICED_ROWS)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_opencode_go_deepseek_rows_bill_half_rate_outside_weekday_peak_hours(path: Path):
+    """OpenCode Go lists the peak rate and halves it outside 01:00-04:00 and 06:00-10:00 UTC
+    Monday to Friday (opencode.ai/console/go#pricing, read 2026-12-10)."""
+    rows: Mapping[str, object] = json.loads(path.read_text())
+    drifted: Final = {
+        name: deepseek_off_peak_drift(entry)
+        for name in OPENCODE_GO_DEEPSEEK_PRICED_ROWS
+        if isinstance(entry := rows.get(name), dict) and deepseek_off_peak_drift(entry) is not None
+    }
+    assert drifted == {}
+    assert all(name in rows for name in OPENCODE_GO_DEEPSEEK_PRICED_ROWS)
+
+
+@pytest.mark.parametrize(("prompt_tokens", "write_tokens"), ((0, 1_000_000), (300_000, 300_000)))
+@pytest.mark.parametrize("model", ("opencode_go/gpt-6-luna", "opencode_go/gpt-5.6-luna"))
+def test_opencode_go_gpt_luna_bills_12h_cache_writes_above_30m(
+    local_model_cost_map: None, model: str, prompt_tokens: int, write_tokens: int
+) -> None:
+    """OpenCode Go prices a 12h cache write at twice the 30m write in both token bands
+    (opencode.ai/console/go#pricing, read 2026-12-10)."""
+
+    def write_cost(details: CacheCreationTokenDetails) -> float:
+        usage: Final = Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            total_tokens=prompt_tokens,
+            prompt_tokens_details=PromptTokensDetailsWrapper(
+                cache_write_tokens=write_tokens,
+                cache_creation_token_details=details,
+            ),
+        )
+        return generic_cost_per_token(
+            model=model.removeprefix("opencode_go/"),
+            usage=usage,
+            custom_llm_provider="opencode_go",
+        )[0]
+
+    assert write_cost(CacheCreationTokenDetails(ephemeral_12h_input_tokens=write_tokens)) == pytest.approx(
+        2 * write_cost(CacheCreationTokenDetails(ephemeral_30m_input_tokens=write_tokens))
+    )
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
@@ -1300,6 +1402,8 @@ def test_model_prices_backup_is_synchronized(prices: dict):
         ("gpt-6.1-terra", "eu/gpt-6.1-terra"),
         ("gpt-6.1-terra", "apac/gpt-6.1-terra"),
         ("whisper", "whisper-1"),
+        ("us-gov/gpt-4o", "us-gov/gpt-4o-2024-11-20"),
+        ("us-gov/o3-mini", "us-gov/o3-mini-2025-01-31"),
     ),
 )
 def test_azure_aliases_and_model_variants_retire_together(prices: CostMap, alias: str, snapshot: str) -> None:
@@ -1691,3 +1795,59 @@ def test_vertex_deepseek_maas_rows_leave_room_for_input_in_the_shared_context_wi
     assert rows
 
     assert [key for key, row in rows.items() if not row["max_output_tokens"] < row["max_input_tokens"]] == []
+
+
+def _regional_twins(prices: CostMap) -> Iterator[tuple[str, str]]:
+    for key in prices:
+        if key.startswith("qwen_ai_platform/"):
+            yield key, f"dashscope/{key.removeprefix('qwen_ai_platform/')}"
+        elif key.startswith("tencent/ap-guangzhou/"):
+            yield key, f"tencent/{key.removeprefix('tencent/ap-guangzhou/')}"
+
+
+def _price_parts(entry: Mapping[str, JsonValue]) -> tuple[tuple[str, Mapping[str, JsonValue]], ...]:
+    tiers: Final = entry.get("tiered_pricing")
+    tier_parts: Final = tuple(enumerate(tiers)) if isinstance(tiers, list) else ()
+    return (("", entry), *((f"tier {index} ", tier) for index, tier in tier_parts if isinstance(tier, dict)))
+
+
+def _part_cache_fields(entry: Mapping[str, JsonValue]) -> Iterator[str]:
+    for prefix, part in _price_parts(entry):
+        yield from (prefix + field for field in part if "cache" in field and "_cost" in field)
+
+
+def _cache_fields(entry: Mapping[str, JsonValue]) -> frozenset[str]:
+    return frozenset(_part_cache_fields(entry))
+
+
+def test_regional_rows_price_every_cache_field_their_default_region_prices(prices: CostMap) -> None:
+    missing: Final = {
+        regional: sorted(_cache_fields(prices[base]) - _cache_fields(prices[regional]))
+        for regional, base in _regional_twins(prices)
+        if regional.startswith("tencent/")
+        and base in prices
+        and _cache_fields(prices[base]) - _cache_fields(prices[regional])
+    }
+    assert missing == {}
+
+
+def test_regional_rows_never_price_a_cache_read_above_the_input_rate(prices: CostMap) -> None:
+    def over(entry: Mapping[str, JsonValue]) -> bool:
+        def part_over(part: Mapping[str, JsonValue]) -> bool:
+            cache_read: Final = part.get("cache_read_input_token_cost")
+            input_rate: Final = part.get("input_cost_per_token")
+            return isinstance(cache_read, float) and isinstance(input_rate, float) and cache_read > input_rate
+
+        return any(part_over(part) for _, part in _price_parts(entry))
+
+    assert [regional for regional, _ in _regional_twins(prices) if over(prices[regional])] == []
+
+
+def test_chinese_provider_rows_that_price_a_cache_never_declare_prompt_caching_unsupported(prices: CostMap) -> None:
+    providers: Final = ("dashscope/", "qwencloud/", "qwen_ai_platform/", "tencent/")
+    contradicting: Final = [
+        key
+        for key, entry in prices.items()
+        if key.startswith(providers) and _cache_fields(entry) and entry.get("supports_prompt_caching") is False
+    ]
+    assert contradicting == []
