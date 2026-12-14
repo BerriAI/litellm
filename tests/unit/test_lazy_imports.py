@@ -16,9 +16,18 @@ def _declared(location: tuple[str, str]) -> object:
     return getattr(importlib.import_module(module_path, package="litellm"), attr_name)
 
 
-@pytest.mark.parametrize("name", sorted(LAZY_ATTRIBUTES["litellm"]))
-def test_litellm_attribute_is_the_declared_object(name: str):
-    assert getattr(litellm, name) is _declared(LAZY_ATTRIBUTES["litellm"][name])
+def test_every_litellm_attribute_is_the_declared_object_in_a_fresh_process():
+    result: Final = run_child_interpreter(
+        "import importlib, json, litellm\n"
+        "from litellm._lazy_imports_registry import LAZY_ATTRIBUTES\n"
+        "print(json.dumps(sorted(\n"
+        "    name for name, (module, attr) in LAZY_ATTRIBUTES['litellm'].items()\n"
+        "    if getattr(litellm, name) is not getattr(importlib.import_module(module, package='litellm'), attr)\n"
+        ")))\n",
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == []
 
 
 @pytest.mark.parametrize("name", sorted(LAZY_ATTRIBUTES["litellm.utils"]))
