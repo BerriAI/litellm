@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal, cast
@@ -3021,6 +3022,35 @@ def _system_link_opening(url: str) -> tuple[AllMessageValues, ...]:
             ],
         },
     )
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_a_linked_tool_result_before_the_mark_reaches_the_gemini_cache_inlined(
+    local_model_cost_map: None, served_images: list[str], use_async: bool
+) -> None:
+    media_url: Final = f"https://images.example.com/{uuid.uuid4().hex}"
+    linked_media: Final = {"type": "file", "file": {"file_data": media_url, "format": "image/png"}}
+    calls: Final = await _gemini_calls(
+        _conversation_cached_through_notes(
+            {"role": "user", "content": "Take a screenshot."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "done"}, linked_media]},
+        ),
+        use_async,
+    )
+
+    created: Final = next(
+        call.content.decode() for call in calls if call.method == "POST" and call.url.path.endswith("/cachedContents")
+    )
+    assert served_images == [media_url]
+    assert media_url not in created
+    assert base64.b64encode(_SERVED_IMAGE).decode() in created
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])

@@ -401,21 +401,18 @@ def _assistant_image_may_need_sync_fetch(image_item: object) -> bool:
     return (
         isinstance(source, GeminiMediaSource)
         and source.url.startswith(("http://", "https://"))
-        and _vertex_inlines(RemoteMedia(source.url, {"format": source.format}, "file"))
+        and inlines_remote_media(RemoteMedia(source.url, {"format": source.format}, "file"))
     )
 
 
 def openai_messages_may_need_sync_media_fetch(
     messages: Sequence[object],
     custom_llm_provider: str = "vertex_ai",
-    model: str | None = None,
+    *,
+    for_cached_content: bool = False,
 ) -> bool:
     """Check media left after async prefetch for synchronous downloads or GCS metadata reads."""
-    from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
-
-    nested_inline_only: Final = custom_llm_provider == "gemini" and (
-        model is None or VertexGeminiConfig.supports_multimodal_function_responses(model, custom_llm_provider)
-    )
+    ai_studio: Final = custom_llm_provider not in ("vertex_ai", "vertex_ai_beta")
     for raw in messages:
         if (msg := _message_fields(raw)) is None:
             continue
@@ -432,13 +429,13 @@ def openai_messages_may_need_sync_media_fetch(
                 continue
             if not source.format and _gs_uri_requires_content_type_metadata(source.url):
                 return True
-            if msg.get("role") in ("tool", "function") and gemini_tool_media_needs_download(source):
+            if msg.get("role") in ("tool", "function") and gemini_tool_media_needs_download(
+                source, ai_studio=ai_studio, for_cached_content=for_cached_content
+            ):
                 return True
-            if source.url.startswith(("http://", "https://")) and (
-                _ai_studio_inlines
-                if nested_inline_only and msg.get("role") in ("tool", "function")
-                else _vertex_inlines
-            )(RemoteMedia(source.url, {"format": source.format}, "file")):
+            if source.url.startswith(("http://", "https://")) and inlines_remote_media(
+                RemoteMedia(source.url, {"format": source.format}, "file")
+            ):
                 return True
     return False
 
@@ -1259,6 +1256,7 @@ def gemini_convert_messages_with_history(
     litellm_params: dict | None = None,
     custom_llm_provider: str | None = None,
     ends_request: bool = True,
+    for_cached_content: bool = False,
 ) -> list[ContentType]:
     """
     Converts given messages from OpenAI format to Gemini format
@@ -1479,6 +1477,7 @@ def gemini_convert_messages_with_history(
                     vertex_project=vertex_project,
                     vertex_credentials=vertex_credentials,
                     drop_params=drop_params,
+                    for_cached_content=for_cached_content,
                 )
                 msg_i += 1
                 # Handle both single part and list of parts (for Computer Use with images)
@@ -1988,7 +1987,7 @@ def _ai_studio_inlines(media: RemoteMedia) -> bool:
     return not gemini_fetches_url_itself(media.url)
 
 
-def _vertex_inlines(media: RemoteMedia) -> bool:
+def inlines_remote_media(media: RemoteMedia) -> bool:
     if gemini_fetches_url_itself(media.url):
         return False
     return media.url.startswith("http://") or (
@@ -1996,8 +1995,8 @@ def _vertex_inlines(media: RemoteMedia) -> bool:
     )
 
 
-def should_inline_remote_media(custom_llm_provider: str) -> Callable[[RemoteMedia], bool]:
-    return _ai_studio_inlines if custom_llm_provider == "gemini" else _vertex_inlines
+def should_inline_cached_remote_media(custom_llm_provider: str) -> Callable[[RemoteMedia], bool]:
+    return _ai_studio_inlines if custom_llm_provider == "gemini" else inlines_remote_media
 
 
 async def async_transform_request_body(
@@ -2049,9 +2048,7 @@ async def async_transform_request_body(
         litellm_params=request_settings,
     )
 
-    inlined_messages: Final = await async_inline_remote_media(
-        messages, should_inline=should_inline_remote_media(custom_llm_provider)
-    )
+    inlined_messages: Final = await async_inline_remote_media(messages, should_inline=inlines_remote_media)
 
     transform: Final = partial(
         transform_request_body,
@@ -2065,7 +2062,7 @@ async def async_transform_request_body(
     )
     request_body: Final[RequestBody] = (
         await asyncify(transform)()
-        if openai_messages_may_need_sync_media_fetch(inlined_messages, custom_llm_provider, model)
+        if openai_messages_may_need_sync_media_fetch(inlined_messages, custom_llm_provider)
         else transform()
     )
     return _with_default_output_budget(

@@ -2746,11 +2746,11 @@ def test_gemini_tool_media_fetch_failure_preserves_tool_text() -> None:
         name="lookup",
         content=[
             {"type": "text", "text": '{"ok":true}'},
-            {"type": "image_url", "image_url": {"url": "https://8.8.8.8/unavailable.png"}},
+            {"type": "image_url", "image_url": {"url": "https://8.8.8.8/unavailable"}},
         ],
     )
     with respx.mock as router:
-        router.get("https://8.8.8.8/unavailable.png").respond(404)
+        router.get("https://8.8.8.8/unavailable").respond(404)
         result: Final = convert_to_gemini_tool_call_result(message, None, custom_llm_provider="gemini")
     assert result == {"function_response": {"name": "lookup", "response": {"ok": True}}}
 
@@ -2762,7 +2762,7 @@ def _tool_result_with(part: Mapping[str, object]) -> ChatCompletionToolMessage:
     )
 
 
-_MISSING_VIDEO_URL: Final = f"https://8.8.8.8/{uuid.uuid4()}.mp4"
+_MISSING_VIDEO_URL: Final = f"https://8.8.8.8/{uuid.uuid4()}"
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
@@ -2793,7 +2793,7 @@ def test_gemini_tool_result_video_that_fails_to_download_is_a_bad_request_unless
 @pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
 def test_failed_tool_result_video_download_keeps_its_signed_link_out_of_the_error(custom_llm_provider: str) -> None:
     signature: Final = uuid.uuid4().hex
-    signed_url: Final = f"https://8.8.8.8/{uuid.uuid4()}.mp4?X-Goog-Signature={signature}"
+    signed_url: Final = f"https://8.8.8.8/{uuid.uuid4()}?X-Goog-Signature={signature}"
     message: Final = _tool_result_with({"type": "video_url", "video_url": {"url": signed_url}})
 
     with respx.mock as router:
@@ -2813,7 +2813,7 @@ def test_dropped_tool_result_media_keeps_its_signed_link_out_of_the_logs(
     part_type: str, drop_params: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     signature: Final = uuid.uuid4().hex
-    signed_url: Final = f"https://8.8.8.8/{uuid.uuid4()}.mp4?X-Goog-Signature={signature}"
+    signed_url: Final = f"https://8.8.8.8/{uuid.uuid4()}?X-Goog-Signature={signature}"
     message: Final = _tool_result_with({"type": part_type, part_type: {"url": signed_url}})
 
     with respx.mock as router, caplog.at_level(logging.WARNING, logger="LiteLLM"):
@@ -2834,19 +2834,19 @@ _QUICKTIME_BYTES: Final = b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  "
 
 
 @pytest.mark.parametrize(
-    ("part_type", "suffix", "body", "mime_type"),
+    ("part_type", "scheme", "suffix", "body", "mime_type"),
     [
-        pytest.param("video_url", ".mp4", _MP4_BYTES, "video/mp4", id="mp4-link"),
-        pytest.param("video_url", "", _MP4_BYTES, "video/mp4", id="mp4-bytes"),
-        pytest.param("video_url", "", _XAVC_BYTES, "video/mp4", id="xavc-bytes"),
-        pytest.param("video_url", "", _QUICKTIME_BYTES, "video/mov", id="quicktime-bytes"),
-        pytest.param("image_url", "", _HEIC_BYTES, "image/heic", id="heic-bytes"),
+        pytest.param("video_url", "http", ".mp4", _MP4_BYTES, "video/mp4", id="mp4-link"),
+        pytest.param("video_url", "https", "", _MP4_BYTES, "video/mp4", id="mp4-bytes"),
+        pytest.param("video_url", "https", "", _XAVC_BYTES, "video/mp4", id="xavc-bytes"),
+        pytest.param("video_url", "https", "", _QUICKTIME_BYTES, "video/mov", id="quicktime-bytes"),
+        pytest.param("image_url", "https", "", _HEIC_BYTES, "image/heic", id="heic-bytes"),
     ],
 )
 def test_gemini_tool_result_media_served_as_octet_stream_keeps_its_real_type(
-    part_type: str, suffix: str, body: bytes, mime_type: str
+    part_type: str, scheme: str, suffix: str, body: bytes, mime_type: str
 ) -> None:
-    media_url: Final = f"https://8.8.8.8/{uuid.uuid4()}{suffix}"
+    media_url: Final = f"{scheme}://8.8.8.8/{uuid.uuid4()}{suffix}"
     message: Final = _tool_result_with({"type": part_type, part_type: {"url": media_url}})
 
     with respx.mock as router:

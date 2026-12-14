@@ -1491,7 +1491,7 @@ def _openai_batch_jsonl_entry_to_vertex_line(
         else entry_body
     )
     chat_messages: Final = map_developer_role_to_system_role(chat_request_body.get("messages", []))
-    if not fetch_media and openai_messages_may_need_sync_media_fetch(chat_messages, "vertex_ai", model):
+    if not fetch_media and openai_messages_may_need_sync_media_fetch(chat_messages, "vertex_ai"):
         return _UnconvertedMediaBatchLine()
     if is_anthropic_model:
         claude_row: Final = _openai_batch_jsonl_entry_to_vertex_anthropic_row(
