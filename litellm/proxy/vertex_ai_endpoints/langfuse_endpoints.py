@@ -166,9 +166,16 @@ def _basic_auth_fields(authorization: str) -> tuple[str, ...]:
         return ()
 
 
-def _secret_key_from_basic_auth(authorization: str) -> str | None:
+def _secret_key_from_basic_auth(authorization: str) -> str:
     fields: Final = _basic_auth_fields(authorization)
-    return fields[1] if len(fields) > 1 else None
+    if len(fields) < 2:
+        raise ProxyException(
+            message="Authentication Error, expected Basic credentials of base64(langfuse_public_key:litellm_api_key)",
+            type=ProxyErrorTypes.auth_error,
+            param=None,
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
+    return fields[1]
 
 
 @router.api_route(
@@ -191,14 +198,7 @@ async def langfuse_proxy_route(
     ## CHECK FOR LITELLM API KEY IN THE QUERY PARAMS - ?..key=LITELLM_API_KEY
     api_key: Final = _secret_key_from_basic_auth(request.headers.get("Authorization") or "")
 
-    user_api_key_dict: Final = await user_api_key_auth(request=request, api_key=f"Bearer {api_key or ''}")
-    if api_key is None:
-        raise ProxyException(
-            message="Authentication Error, expected Basic credentials of base64(langfuse_public_key:litellm_api_key)",
-            type=ProxyErrorTypes.auth_error,
-            param=None,
-            code=status.HTTP_401_UNAUTHORIZED,
-        )
+    user_api_key_dict: Final = await user_api_key_auth(request=request, api_key=f"Bearer {api_key}")
 
     resolved_settings: Final = resolve_dynamic_logging_metadata(
         user_api_key_dict=user_api_key_dict, proxy_config=proxy_config

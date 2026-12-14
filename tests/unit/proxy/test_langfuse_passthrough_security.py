@@ -287,43 +287,31 @@ def _request_with_authorization(authorization: str | None) -> Request:
     )
 
 
-_UNUSABLE_BASIC_CREDENTIALS: Final = (
-    pytest.param(None, id="no-header"),
-    pytest.param("Basic ", id="empty-credentials"),
-    pytest.param("Basic not-base64!", id="not-base64"),
-    pytest.param("Basic //4=", id="not-utf8"),
-    pytest.param("Basic " + base64.b64encode(b"no-separator").decode(), id="no-colon"),
-    pytest.param("Bearer proxy-virtual-key", id="bearer-scheme"),
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        pytest.param(None, id="no-header"),
+        pytest.param("Basic ", id="empty-credentials"),
+        pytest.param("Basic not-base64!", id="not-base64"),
+        pytest.param("Basic //4=", id="not-utf8"),
+        pytest.param("Basic " + base64.b64encode(b"no-separator").decode(), id="no-colon"),
+        pytest.param("Bearer proxy-virtual-key", id="bearer-scheme"),
+    ],
 )
+async def test_langfuse_route_rejects_unusable_basic_credentials_before_authenticating(monkeypatch, authorization):
+    authenticate: Final = AsyncMock(return_value=UserAPIKeyAuth())
+    monkeypatch.setattr(langfuse_endpoints, "user_api_key_auth", authenticate)
 
-
-async def _langfuse_route_error_code(authorization: str | None) -> str:
     with pytest.raises(ProxyException) as exc:
         await langfuse_proxy_route(
             endpoint="api/public/projects",
             request=_request_with_authorization(authorization),
             fastapi_response=Response(),
         )
-    return str(exc.value.code)
 
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("authorization", _UNUSABLE_BASIC_CREDENTIALS)
-async def test_langfuse_route_rejects_unusable_basic_credentials_as_unauthenticated(monkeypatch, authorization):
-    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "proxy-master-key")
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
-
-    assert await _langfuse_route_error_code(authorization) == "401"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("authorization", _UNUSABLE_BASIC_CREDENTIALS)
-async def test_langfuse_route_rejects_unusable_basic_credentials_when_the_proxy_accepts_any_key(
-    monkeypatch, authorization
-):
-    monkeypatch.setattr(langfuse_endpoints, "user_api_key_auth", AsyncMock(return_value=UserAPIKeyAuth()))
-
-    assert await _langfuse_route_error_code(authorization) == "401"
+    assert str(exc.value.code) == "401", exc.value.message
+    authenticate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
