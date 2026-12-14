@@ -195,6 +195,26 @@ export function ImageAttachments({ images, limits, onChange }: ImageAttachmentsP
       );
       return;
     }
+    const bytes = decodedDataUrlBytes(trimmed);
+    if (limits.maxImageBytes !== undefined && bytes > limits.maxImageBytes) {
+      setError(
+        t("playground.systemOne.media.imageTooLarge", {
+          size: formatBytes(bytes),
+          max: formatBytes(limits.maxImageBytes),
+        }),
+      );
+      return;
+    }
+    const totalBytes = images.reduce((sum, url) => sum + decodedDataUrlBytes(url), 0);
+    if (limits.maxTotalImageBytes !== undefined && totalBytes + bytes > limits.maxTotalImageBytes) {
+      setError(
+        t("playground.systemOne.media.totalImagesTooLarge", {
+          size: formatBytes(totalBytes + bytes),
+          max: formatBytes(limits.maxTotalImageBytes),
+        }),
+      );
+      return;
+    }
     setError(null);
     setUrlDraft("");
     onChange((current) => appendImagesWithinLimits(current, [trimmed], limits));

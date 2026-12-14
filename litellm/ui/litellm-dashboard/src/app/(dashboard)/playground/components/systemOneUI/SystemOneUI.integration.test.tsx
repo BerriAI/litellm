@@ -1102,5 +1102,41 @@ describe("SystemOneUI integration", () => {
         globalThis.FileReader = originalFileReader;
       }
     });
+
+    it("cancels an in-flight upload when the form is cleared", async () => {
+      const user = userEvent.setup();
+      let finishRead: (() => void) | undefined;
+      const originalFileReader = globalThis.FileReader;
+      class DeferredFileReader {
+        result: string | null = null;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        readAsDataURL() {
+          finishRead = () => {
+            this.result = "data:image/png;base64,iVBORw0KGgo=";
+            this.onload?.();
+          };
+        }
+      }
+      globalThis.FileReader = DeferredFileReader as unknown as typeof FileReader;
+
+      try {
+        await renderPopulated(<SystemOneUI accessToken="session-key" />);
+        const file = new File(["png"], "slow.png", { type: "image/png" });
+        await user.upload(screen.getByLabelText("Upload image"), file);
+
+        await user.click(screen.getByRole("button", { name: "Clear form" }));
+
+        await act(async () => {
+          finishRead?.();
+        });
+
+        expect(screen.queryByAltText("Attached image 1")).not.toBeInTheDocument();
+        const payload = (await readCurlPayload()) as { images?: string[] };
+        expect(payload.images).toBeUndefined();
+      } finally {
+        globalThis.FileReader = originalFileReader;
+      }
+    });
   });
 });
