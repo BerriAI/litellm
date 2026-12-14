@@ -18,7 +18,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.router_core import RouterCore
 from litellm.router_utils import cooldown_handlers
 from litellm.router_utils.cooldown_handlers import mark_deployment_selection_failure
-from tests.unit.test_router.core.endpoints_helpers import EndpointHost
+from tests.unit.test_router.core.endpoints_helpers import EndpointHost, patch_direct_endpoints
 from tests.unit.test_router.core.retries_health_helpers import (
     MESSAGES,
     ErrorBuilder,
@@ -33,7 +33,7 @@ from tests.unit.test_router.core.retries_health_helpers import (
     rate_limited,
     usage_since,
 )
-from tests.unit.test_router.core.scripted_host import Call, deployment, server_error, timeout
+from tests.unit.test_router.core.scripted_host import Call, auth_error, deployment, server_error, timeout
 from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts, request_logging
 
 USAGE: Final = {"prompt_tokens": 4, "completion_tokens": 8, "total_tokens": 12}
@@ -50,18 +50,20 @@ async def settle() -> None:
 
 
 class SharedLoggingHost(EndpointHost):
-    """``EndpointHost`` that logs on a shared logging object as litellm does: every attempt stamps its
-    marker, and only the first failure runs the failure callbacks. ``_arealtime`` answers ``None``."""
+    """``EndpointHost`` that logs on a shared logging object as litellm does: every attempt that reaches its
+    provider stamps its marker, and only the first failure runs the failure callbacks. ``_arealtime``
+    answers ``None``."""
 
-    __slots__ = ("timeout_cause",)
+    __slots__ = ("fails_before_provider_call", "timeout_cause")
 
     def __init__(self) -> None:
         super().__init__()
         self.timeout_cause: BaseException | None = None
+        self.fails_before_provider_call: frozenset[str] = frozenset()
 
     async def _answer_async(self, op: str, args: tuple[object, ...], kwargs: Mapping[str, object]) -> object:
         logging_obj: Final = kwargs.get("litellm_logging_obj")
-        if isinstance(logging_obj, LiteLLMLogging):
+        if isinstance(logging_obj, LiteLLMLogging) and kwargs.get("model") not in self.fails_before_provider_call:
             logging_obj.model_call_details["current_attempt_api_call_start_time"] = object()
         return await super()._answer_async(op, args, kwargs)
 
@@ -259,6 +261,30 @@ async def test_a_hop_whose_group_is_cooled_records_its_first_failure(
     assert core.health().failures_this_minute("b") == 1
 
 
+@pytest.mark.parametrize(
+    ("model_list", "fallbacks", "model"),
+    [
+        ([deployment("g", "a", order=1), deployment("g", "b", order=2)], None, "g"),
+        ([deployment("a", "a"), deployment("b", "b")], [{"a": ["b"]}], "a"),
+    ],
+    ids=["retry", "fallback"],
+)
+async def test_a_target_failing_before_its_provider_call_is_cooled_down_past_a_logged_401(
+    make_core: MakeCore,
+    host: SharedLoggingHost,
+    model_list: list[dict[str, object]],
+    fallbacks: list[dict[str, list[str]]] | None,
+    model: str,
+) -> None:
+    core: Final = make_core(model_list=model_list, fallbacks=fallbacks, num_retries=2, cooldown_time=60)
+    host.answer("*", fresh(auth_error))
+    host.fails_before_provider_call = frozenset({"openai/b"})
+
+    _ = await attempt(core, model, litellm_logging_obj=request_logging())
+
+    assert sorted(cooled_down(core, ["a", "b"])) == ["a", "b"]
+
+
 def test_a_sync_failure_counts_no_request(make_core: MakeCore, host: SharedLoggingHost) -> None:
     core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0)
     host.answer("*", fresh(server_error))
@@ -352,8 +378,9 @@ async def test_a_failed_hop_past_the_first_logged_failure_takes_the_fallback_pat
 
 @pytest.mark.parametrize(("logged", "counted"), [(True, 0), (False, 1)], ids=["generic", "chat"])
 async def test_a_failed_hops_404_is_the_callers_only_on_a_generic_call(
-    make_core: MakeCore, host: SharedLoggingHost, logged: bool, counted: int
+    make_core: MakeCore, host: SharedLoggingHost, monkeypatch: pytest.MonkeyPatch, logged: bool, counted: int
 ) -> None:
+    patch_direct_endpoints(monkeypatch, host)
     core: Final = make_core(
         model_list=[deployment("a", "a"), deployment("b", "b")], fallbacks=[{"a": ["b"]}], num_retries=0
     )
