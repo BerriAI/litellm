@@ -1590,3 +1590,287 @@ func TestTeamUpdateMetadataPreservesOmittedModelLimitsAndKeyDuration(t *testing.
 		t.Errorf("unlisted model_tpm_limit should stay preserved in metadata, got %#v", clearMeta["model_tpm_limit"])
 	}
 }
+
+func TestTeamRouterSettingsFallbacksLifecyclePreservesOtherSettings(t *testing.T) {
+	var captured map[string]interface{}
+	serverAlias := "insights"
+	serverRouterSettings := map[string]interface{}{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case endpointTeamNew, endpointTeamUpdate:
+			var payload map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode team payload: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			captured = payload
+			if alias, ok := payload["team_alias"].(string); ok {
+				serverAlias = alias
+			}
+			if rs, ok := payload["router_settings"].(map[string]interface{}); ok {
+				serverRouterSettings = rs
+			}
+			w.Write([]byte(`{}`))
+		case endpointTeamInfo:
+			if err := json.NewEncoder(w).Encode(map[string]interface{}{
+				"team_id": "team-1",
+				"team_info": map[string]interface{}{
+					"team_id":         "team-1",
+					"team_alias":      serverAlias,
+					"router_settings": serverRouterSettings,
+				},
+			}); err != nil {
+				t.Errorf("encode team info: %v", err)
+			}
+		case endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "test-key", true)
+	res := ResourceLiteLLMTeam()
+
+	initial := []interface{}{
+		map[string]interface{}{
+			"model":           "gpt-4",
+			"fallback_models": []interface{}{"gpt-4o", "claude-3-5-sonnet"},
+		},
+	}
+	config := func(alias string, fallbacks ...interface{}) map[string]interface{} {
+		raw := map[string]interface{}{"team_id": "team-1", "team_alias": alias}
+		if len(fallbacks) > 0 {
+			raw["router_settings_fallbacks"] = fallbacks
+		}
+		return raw
+	}
+	plan := func(d *schema.ResourceData, raw map[string]interface{}) *terraform.InstanceDiff {
+		t.Helper()
+		diff, err := res.Diff(context.Background(), d.State(), terraform.NewResourceConfigRaw(raw), client)
+		if err != nil {
+			t.Fatalf("diff failed: %v", err)
+		}
+		return diff
+	}
+	applyUpdate := func(d *schema.ResourceData, raw map[string]interface{}) *schema.ResourceData {
+		t.Helper()
+		diff := plan(d, raw)
+		if diff == nil || diff.Empty() {
+			t.Fatal("expected a non-empty diff")
+		}
+		next, err := schema.InternalMap(res.Schema).Data(d.State(), diff)
+		if err != nil {
+			t.Fatalf("data failed: %v", err)
+		}
+		if err := resourceLiteLLMTeamUpdate(next, client); err != nil {
+			t.Fatalf("update failed: %v", err)
+		}
+		return next
+	}
+
+	d := newTeamResourceData(t, config("insights", initial...))
+	if err := resourceLiteLLMTeamCreate(d, client); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	wantCreateRS := map[string]interface{}{
+		"fallbacks": []interface{}{
+			map[string]interface{}{"gpt-4": []interface{}{"gpt-4o", "claude-3-5-sonnet"}},
+		},
+	}
+	if got := captured["router_settings"]; !reflect.DeepEqual(got, wantCreateRS) {
+		t.Fatalf("create router_settings = %#v, want %#v", got, wantCreateRS)
+	}
+	if diff := plan(d, config("insights", initial...)); diff != nil && !diff.Empty() {
+		t.Fatalf("expected no diff after create, got %v", diff)
+	}
+
+	serverRouterSettings["num_retries"] = float64(3)
+	serverRouterSettings["model_group_alias"] = map[string]interface{}{"fast": "gpt-4o-mini"}
+	serverRouterSettings["fallbacks"] = []interface{}{
+		map[string]interface{}{"gpt-4": []interface{}{"out-of-band-model"}},
+	}
+
+	if err := resourceLiteLLMTeamRead(d, client); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	wantDrifted := []interface{}{
+		map[string]interface{}{
+			"model":           "gpt-4",
+			"fallback_models": []interface{}{"out-of-band-model"},
+		},
+	}
+	if got := d.Get("router_settings_fallbacks"); !reflect.DeepEqual(got, wantDrifted) {
+		t.Fatalf("read drifted fallbacks = %#v, want %#v", got, wantDrifted)
+	}
+
+	updated := []interface{}{
+		map[string]interface{}{
+			"model":           "gpt-4",
+			"fallback_models": []interface{}{"claude-3-5-sonnet"},
+		},
+		map[string]interface{}{
+			"model":           "gpt-4o",
+			"fallback_models": []interface{}{"gpt-4o-mini"},
+		},
+	}
+	d = applyUpdate(d, config("insights", updated...))
+	wantUpdateRS := map[string]interface{}{
+		"num_retries":       float64(3),
+		"model_group_alias": map[string]interface{}{"fast": "gpt-4o-mini"},
+		"fallbacks": []interface{}{
+			map[string]interface{}{"gpt-4": []interface{}{"claude-3-5-sonnet"}},
+			map[string]interface{}{"gpt-4o": []interface{}{"gpt-4o-mini"}},
+		},
+	}
+	if got := captured["router_settings"]; !reflect.DeepEqual(got, wantUpdateRS) {
+		t.Fatalf("update router_settings = %#v, want %#v", got, wantUpdateRS)
+	}
+
+	d = applyUpdate(d, config("insights-renamed", updated...))
+	if _, sent := captured["router_settings"]; sent {
+		t.Fatalf("unrelated update sent router_settings: %#v", captured["router_settings"])
+	}
+
+	d = applyUpdate(d, config("insights-renamed"))
+	wantClearedRS := map[string]interface{}{
+		"num_retries":       float64(3),
+		"model_group_alias": map[string]interface{}{"fast": "gpt-4o-mini"},
+	}
+	if got := captured["router_settings"]; !reflect.DeepEqual(got, wantClearedRS) {
+		t.Fatalf("clear router_settings = %#v, want %#v", got, wantClearedRS)
+	}
+	if diff := plan(d, config("insights-renamed")); diff != nil && !diff.Empty() {
+		t.Fatalf("expected no diff after clearing fallbacks, got %v", diff)
+	}
+}
+
+func TestTeamCreateOmitsRouterSettingsWhenFallbacksUnset(t *testing.T) {
+	var captured map[string]interface{}
+	srv := newTeamTestServer(t, &captured, `{"team_id":"team-1","team_info":{"team_id":"team-1","team_alias":"insights"}}`)
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, ResourceLiteLLMTeam().Schema, map[string]interface{}{
+		"team_alias": "insights",
+	})
+	if err := resourceLiteLLMTeamCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	if _, sent := captured["router_settings"]; sent {
+		t.Fatalf("create unexpectedly sent router_settings: %#v", captured["router_settings"])
+	}
+}
+
+func TestTeamRouterSettingsFallbacksUpdateAbortsWhenTeamInfoFails(t *testing.T) {
+	updateCalled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case endpointTeamInfo:
+			w.WriteHeader(http.StatusInternalServerError)
+		case endpointTeamUpdate:
+			updateCalled = true
+			w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	prior := &terraform.InstanceState{ID: "team-1", Attributes: map[string]string{
+		"team_alias": "insights",
+	}}
+	config := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+		"router_settings_fallbacks": []interface{}{
+			map[string]interface{}{
+				"model":           "gpt-4",
+				"fallback_models": []interface{}{"gpt-4o"},
+			},
+		},
+	})
+	client := NewClient(srv.URL, "test-key", true)
+	diff, err := res.Diff(context.Background(), prior, config, client)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	if _, diags := res.Apply(context.Background(), prior, diff, client); !diags.HasError() {
+		t.Fatal("expected update to fail when /team/info returns 500")
+	}
+	if updateCalled {
+		t.Fatal("/team/update was called despite /team/info failure")
+	}
+}
+
+func TestTeamRouterSettingsFallbacksValidationRejectsDuplicatesAndSelfFallback(t *testing.T) {
+	duplicateCfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+		"router_settings_fallbacks": []interface{}{
+			map[string]interface{}{"model": "gpt-4", "fallback_models": []interface{}{"gpt-4o"}},
+			map[string]interface{}{"model": "gpt-4", "fallback_models": []interface{}{"claude-3-5-sonnet"}},
+		},
+	})
+	if _, err := ResourceLiteLLMTeam().Diff(context.Background(), nil, duplicateCfg, nil); err == nil {
+		t.Error("plan accepted duplicate model in router_settings_fallbacks")
+	}
+
+	selfFallbackCfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+		"router_settings_fallbacks": []interface{}{
+			map[string]interface{}{"model": "gpt-4", "fallback_models": []interface{}{"gpt-4o", "gpt-4"}},
+		},
+	})
+	if _, err := ResourceLiteLLMTeam().Diff(context.Background(), nil, selfFallbackCfg, nil); err == nil {
+		t.Error("plan accepted model listing itself in fallback_models")
+	}
+}
+
+func TestTeamReadPreservesUndeclaredRouterSettingsFallbacks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case endpointTeamInfo:
+			w.Write([]byte(`{
+				"team_id": "team-1",
+				"team_info": {
+					"team_id": "team-1",
+					"team_alias": "insights",
+					"router_settings": {
+						"num_retries": 2,
+						"fallbacks": [{"gpt-4": ["gpt-4o"]}]
+					}
+				}
+			}`))
+		case endpointTeamPermissionsList:
+			w.Write([]byte(`{"team_id":"team-1","team_member_permissions":[],"all_available_permissions":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := ResourceLiteLLMTeam()
+	client := NewClient(srv.URL, "test-key", true)
+	d := newTeamResourceData(t, map[string]interface{}{
+		"team_id":    "team-1",
+		"team_alias": "insights",
+	})
+	d.SetId("team-1")
+	if err := resourceLiteLLMTeamRead(d, client); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if got := d.Get("router_settings_fallbacks").([]interface{}); len(got) != 0 {
+		t.Fatalf("read imported undeclared fallbacks into state: %#v", got)
+	}
+	cfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"team_alias": "insights",
+	})
+	diff, err := res.Diff(context.Background(), d.State(), cfg, client)
+	if err != nil {
+		t.Fatalf("diff failed: %v", err)
+	}
+	if diff != nil && !diff.Empty() {
+		t.Fatalf("expected no diff for undeclared fallbacks, got %v", diff)
+	}
+}

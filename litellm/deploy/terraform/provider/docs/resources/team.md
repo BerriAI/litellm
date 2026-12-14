@@ -114,6 +114,20 @@ resource "litellm_team" "budget_windows" {
 
 The team has a lifetime cap of $1,000 and separate daily and monthly caps.
 
+### Team with Scoped Router Fallbacks
+
+```hcl
+resource "litellm_team" "engineering" {
+  team_alias = "engineering"
+  models     = ["gpt-4", "gpt-4o", "claude-3-5-sonnet"]
+
+  router_settings_fallbacks {
+    model           = "gpt-4"
+    fallback_models = ["gpt-4o", "claude-3-5-sonnet"]
+  }
+}
+```
+
 ### Team with Per-Member Model Budgets
 
 ```hcl
@@ -214,6 +228,10 @@ The following arguments are supported:
 * `rpm_limit_type` - (Optional) How the RPM limit is enforced: `guaranteed_throughput` or `best_effort_throughput`. Changing this forces a new team to be created.
 
 * `tpm_limit_type` - (Optional) How the TPM limit is enforced: `guaranteed_throughput` or `best_effort_throughput`. Changing this forces a new team to be created.
+
+* `router_settings_fallbacks` - (Optional, repeatable) Team-scoped model fallback rules stored under `router_settings.fallbacks`. Updating or removing this block merges against the team's current `router_settings` from `/team/info` so other keys in `router_settings` are preserved. Each block supports:
+  * `model` - (Required) Primary model name to configure fallbacks for.
+  * `fallback_models` - (Required) Ordered list of at least one fallback model name.
 
 ## Logging callbacks
 
