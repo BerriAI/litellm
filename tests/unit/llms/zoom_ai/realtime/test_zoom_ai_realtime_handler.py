@@ -303,6 +303,20 @@ async def test_a_session_opens_voice_agent_through_a_router_whose_cost_map_has_n
 
 
 @pytest.mark.asyncio
+async def test_a_session_opens_voice_agent_through_a_router_whose_cost_map_keys_it_without_the_zoom_ai_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "voice-agent", dict(litellm.model_cost["zoom_ai/voice-agent"]))
+    monkeypatch.delitem(litellm.model_cost, "zoom_ai/voice-agent")
+    litellm.get_model_info.cache_clear()
+
+    voice_agent: Final = await _session_through_a_router("zoom_ai/voice-agent")
+
+    assert voice_agent.handshakes[0].path == "/v2/ws/aiservices/voice-agent/live"
+    assert voice_agent.received[1] == {"type": "response.create"}
+
+
+@pytest.mark.asyncio
 async def test_the_health_check_opens_the_voice_agent_for_a_zoom_model_the_cost_map_lists_on_v1_realtime() -> None:
     litellm.register_model(_REALTIME_PREVIEW_ENTRY)
     voice_agent: Final = _FakeVoiceAgent()

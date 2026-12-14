@@ -1006,7 +1006,7 @@ def _zoom_ai_supports_realtime(model: str) -> bool:
     )
     if isinstance(model_info, ModelInfoLookupMiss) or not endpoints:
         return model in ZOOM_AI_REALTIME_MODELS
-    return model_info["key"] == f"zoom_ai/{model}" and "/v1/realtime" in endpoints
+    return model_info["key"].removeprefix("zoom_ai/") == model and "/v1/realtime" in endpoints
 
 
 async def _zoom_ai_realtime(
