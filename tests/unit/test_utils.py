@@ -5030,14 +5030,15 @@ def test_failed_call_keeps_global_num_retries_for_the_next_call(
         status_code=500, json={"error": {"message": "boom", "type": "server_error"}}
     )
 
-    requests_per_call: Final[list[int]] = []
-    for _ in range(2):
-        seen_before = upstream.call_count
+    def requests_made_by_one_failing_call() -> int:
+        seen_before: Final = upstream.call_count
         with pytest.raises(litellm.InternalServerError):
             call(api_base="https://retries.test/v1", api_key="unused", max_retries=0)
-        requests_per_call.append(upstream.call_count - seen_before)
+        return upstream.call_count - seen_before
 
-    assert requests_per_call == [3, 3], f"each failing call should make 1 attempt plus 2 retries, got {requests_per_call}"
+    requests_per_call: Final = (requests_made_by_one_failing_call(), requests_made_by_one_failing_call())
+
+    assert requests_per_call == (3, 3), f"each failing call should make 1 attempt plus 2 retries, got {requests_per_call}"
     assert litellm.num_retries == 2
 
 
