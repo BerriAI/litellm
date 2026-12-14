@@ -47,6 +47,19 @@ class _Reader:
 fetch: Final = _Reader().fetch
 
 
+def _pending_delay(child: subprocess.Popen[bytes]) -> bytes:
+    # A timed-out communicate may have read only part of the decimal delay. Never wait for more data.
+    if os.name != "posix" or child.stdout is None or child.stdout.closed:
+        return b""
+    os.set_blocking(child.stdout.fileno(), False)
+    return child.stdout.read(10) or b""
+
+
+def _retry(code: int, data: bytes) -> Retryable:
+    failure: Final = Throttled if code == 4 else Retryable
+    return failure(data.decode("ascii"))
+
+
 def _receive(child: subprocess.Popen[bytes], payload: bytes, deadline: float) -> Page:
     try:
         output, _ = child.communicate(payload, timeout=deadline - time.monotonic())
@@ -58,6 +71,9 @@ def _receive(child: subprocess.Popen[bytes], payload: bytes, deadline: float) ->
                 child.kill()
         try:
             child.wait(timeout=1)
+            if isinstance(error, subprocess.TimeoutExpired) and child.returncode in (4, 5):
+                copied: Final = error.output if isinstance(error.output, bytes) else b""
+                raise _retry(child.returncode, copied + _pending_delay(child)) from None
         except subprocess.TimeoutExpired:
             raise TimeoutError("reader cleanup deadline exceeded") from None
         finally:
@@ -69,8 +85,7 @@ def _receive(child: subprocess.Popen[bytes], payload: bytes, deadline: float) ->
         raise
     # A completed retry response can still protect aliases when this process resumes late.
     if child.returncode in (4, 5):
-        failure: Final = Throttled if child.returncode == 4 else Retryable
-        raise failure(output.decode("ascii"))
+        raise _retry(child.returncode, output)
     if time.monotonic() >= deadline:
         raise TimeoutError("discovery page deadline exceeded")
     if child.returncode == 2:

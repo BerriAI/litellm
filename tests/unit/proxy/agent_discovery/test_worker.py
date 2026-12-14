@@ -1,3 +1,4 @@
+import subprocess
 from typing import Final
 from unittest.mock import Mock, patch
 
@@ -55,6 +56,14 @@ def test_completed_provider_delay_survives_late_wakeup(code: int, kind: str, res
     claim: Final = Mock(failures=0, cursor=None)
     claim.source.model_dump.return_value = {}
     store.claim.side_effect = [claim, None]
+    delays: Final = {"primary": 0, "alias": 0}
+
+    def record_failure(source: Mock, error: str, delay: int, *, shared: bool = True) -> None:
+        delays["primary"] = delay
+        if shared:
+            delays["alias"] = delay
+
+    store.fail.side_effect = record_failure
     child: Final = Mock(returncode=code)
     child.communicate.return_value = (b"90", None)
     with (
@@ -66,6 +75,7 @@ def test_completed_provider_delay_survives_late_wakeup(code: int, kind: str, res
         clock.monotonic.side_effect = [0, 0, resumed]
         Batch(store, deadline._Reader().fetch).run()
     child.communicate.assert_called_once_with(b"[{}, null]", timeout=8)
+    assert delays == {"primary": 90, "alias": 90}
     store.fail.assert_called_once_with(claim, kind, 90, shared=True)
     store.commit.assert_not_called()
 
@@ -78,3 +88,35 @@ def test_completed_late_page_is_still_rejected() -> None:
         with pytest.raises(TimeoutError, match="page deadline"):
             deadline._receive(child, b"request", 8)
     child.communicate.assert_called_once_with(b"request", timeout=8)
+
+
+@pytest.mark.parametrize(("code", "failure"), [(4, Throttled), (5, Retryable)])
+@pytest.mark.parametrize(("copied", "pending"), [(None, b"90"), (b"90", b""), (b"9", b"0")])
+def test_deadline_during_pipe_delivery_preserves_completed_retry(
+    code: int, failure: type[Retryable], copied: bytes | None, pending: bytes
+) -> None:
+    child: Final = Mock(returncode=code)
+    child.stdout.closed = False
+    child.stdout.read.return_value = pending
+    child.communicate.side_effect = subprocess.TimeoutExpired("reader", 8, output=copied)
+    with patch.object(deadline, "os") as system, patch.object(deadline, "time") as clock:
+        system.name = "posix"
+        clock.monotonic.return_value = 0
+        with pytest.raises(failure) as result:
+            deadline._receive(child, b"request", 8)
+    assert result.value.retry_after == 90
+    child.stdout.close.assert_called_once()
+    child.stdin.close.assert_called_once()
+
+
+def test_reader_killed_at_the_deadline_does_not_publish_partial_output() -> None:
+    child: Final = Mock(returncode=-9)
+    child.communicate.side_effect = subprocess.TimeoutExpired("reader", 8, output=b"90")
+    with patch.object(deadline, "os") as system, patch.object(deadline, "time") as clock:
+        system.name = "posix"
+        clock.monotonic.return_value = 0
+        with pytest.raises(TimeoutError, match="page deadline"):
+            deadline._receive(child, b"request", 8)
+    child.stdout.read.assert_not_called()
+    child.stdout.close.assert_called_once()
+    child.stdin.close.assert_called_once()
