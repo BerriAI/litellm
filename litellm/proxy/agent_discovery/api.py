@@ -9,9 +9,11 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, R
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from .contracts import Name, Source
 from .inventory import Inventory
+from .store import DiscoveryConflictError
 
 
 def create_app(store: Inventory, token: str, view_token: str | None = None) -> FastAPI:
@@ -35,10 +37,15 @@ def create_app(store: Inventory, token: str, view_token: str | None = None) -> F
 
     api.exception_handler(psycopg.OperationalError)(_unavailable)
 
-    async def _conflict(request: Request, exc: ValueError) -> JSONResponse:
+    async def _invalid_data(request: Request, exc: ValidationError) -> JSONResponse:
+        return JSONResponse({"detail": "invalid stored discovery data"}, status_code=500)
+
+    api.exception_handler(ValidationError)(_invalid_data)
+
+    async def _conflict(request: Request, exc: DiscoveryConflictError) -> JSONResponse:
         return JSONResponse({"detail": "source ownership, scope or state conflict"}, status_code=409)
 
-    api.exception_handler(ValueError)(_conflict)
+    api.exception_handler(DiscoveryConflictError)(_conflict)
 
     def _ready() -> Mapping[str, object]:
         if not store.ready():
@@ -67,7 +74,7 @@ def _sources(app: APIRouter, store: Inventory) -> None:
             raise HTTPException(409, "restart source traversal at offset zero")
         try:
             current, rows = store.source_page(limit, offset, generation if offset else None)
-        except ValueError:
+        except DiscoveryConflictError:
             raise HTTPException(409, "sources changed, restart at offset zero") from None
         return {"data": rows, "generation": current}
 
@@ -129,7 +136,7 @@ def _resources(app: APIRouter, store: Inventory) -> None:
             raise HTTPException(409, "restart inventory traversal at offset zero")
         try:
             current, rows = store.resource_page(limit, offset, generation if offset else None)
-        except ValueError:
+        except DiscoveryConflictError:
             raise HTTPException(409, "inventory changed, restart at offset zero") from None
         return {"data": rows, "generation": current}
 
