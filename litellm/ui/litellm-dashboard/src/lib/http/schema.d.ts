@@ -33605,8 +33605,8 @@ export interface components {
             use_google_kms?: boolean | null;
             /**
              * Use Spend Logs Ledger
-             * @description Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.
-             * @default true
+             * @description Apply request accounting from stored SpendLogs deliveries. Off by default, which keeps the in-memory and Redis spend queues. Set to true to opt in.
+             * @default false
              */
             use_spend_logs_ledger: boolean;
             /**
