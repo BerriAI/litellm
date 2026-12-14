@@ -23,6 +23,10 @@ class Claim:
     failures: int
 
 
+class _PageExpired(Exception):
+    """Abort the entire transaction, including staged rows and the generation pointer."""
+
+
 class Inventory(Store):
     def claim(self) -> Claim | None:
         for _ in range(10):
@@ -70,16 +74,18 @@ class Inventory(Store):
 
     def _consume(self, conn: Connection, claim: Claim) -> DictRow | None:
         # All three rows can be locked by concurrent transactions. Check expiry after acquiring them.
-        conn.execute("SELECT name FROM discovery.source WHERE name = %s FOR UPDATE", (claim.name,))
+        state: Final = conn.execute(
+            "SELECT pages, seen, lease_until FROM discovery.source WHERE name = %s FOR UPDATE", (claim.name,)
+        ).fetchone()
         conn.execute("SELECT id FROM discovery.run WHERE id = %s FOR UPDATE", (claim.scan,))
         conn.execute("SELECT singleton FROM discovery.publication FOR UPDATE")
-        return conn.execute(
+        consumed: Final = conn.execute(
             """UPDATE discovery.source SET epoch = epoch + 1, lease_until = NULL
                WHERE name = %s AND epoch = %s AND scan = %s AND lease_until > clock_timestamp()
-               AND installation IS NOT DISTINCT FROM %s
-               RETURNING pages, seen""",
+               AND installation IS NOT DISTINCT FROM %s""",
             (claim.name, claim.epoch, claim.scan, self._installation),
-        ).fetchone()
+        )
+        return state if consumed.rowcount == 1 else None
 
     @staticmethod
     def _finish(conn: Connection, claim: Claim, error: str | None, pages: int, retry_seconds: int = 0) -> None:
@@ -133,6 +139,18 @@ class Inventory(Store):
                 )
             return True
 
+    @staticmethod
+    def _same_project(conn: Connection, claim: Claim, page: Page) -> bool:
+        # The parser has already checked every resource path and project on this page.
+        if claim.source.provider != "vertex_ai" or not claim.cursor or not page.agents:
+            return True
+        first: Final = conn.execute(
+            """SELECT split_part(external_id, '/', 2) = split_part(%s, '/', 2) AS same_project
+               FROM discovery.agent WHERE scan = %s ORDER BY external_id LIMIT 1""",
+            (page.agents[0].external_id, claim.scan),
+        ).fetchone()
+        return first is None or first["same_project"] is True
+
     def commit(self, claim: Claim, page: Page) -> bool:
         try:
             with self.connection() as conn:
@@ -144,6 +162,9 @@ class Inventory(Store):
                 if digest and (count >= MAX_PAGES or digest in state["seen"]):
                     reason: Final = "invalid_page" if digest in state["seen"] else "page_limit"
                     self._finish(conn, claim, reason, count - 1)
+                    return False
+                if not self._same_project(conn, claim, page):
+                    self._finish(conn, claim, "invalid_page", count - 1)
                     return False
                 if page.agents:
                     with conn.cursor() as cur:
@@ -160,7 +181,13 @@ class Inventory(Store):
                         (page.cursor, digest, count, claim.name),
                     )
                     conn.execute("UPDATE discovery.run SET pages = %s WHERE id = %s", (count, claim.scan))
+                # SQL writes can wait even after all ownership locks have been acquired.
+                valid: Final = conn.execute("SELECT 1 WHERE clock_timestamp() < %s", (state["lease_until"],)).fetchone()
+                if not valid:
+                    raise _PageExpired
                 return True
+        except _PageExpired:
+            return False
         except UniqueViolation:
             self.fail(claim, "invalid_page")
             return False
