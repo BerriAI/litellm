@@ -12965,6 +12965,40 @@ def get_non_default_transcription_params(kwargs: Mapping[str, object]) -> dict[s
     return filter_out_litellm_params(kwargs, excluding=OPENAI_TRANSCRIPTION_PARAMS)
 
 
+SPEECH_FIELDS_KEPT_FROM_PROVIDER: Final = ("stream_format",)
+SPEECH_KWARGS_KEPT_FROM_PROVIDER: Final = frozenset(
+    ("user", "extra_headers", "drop_params", "additional_drop_params", *SPEECH_FIELDS_KEPT_FROM_PROVIDER)
+)
+_SPEECH_PARAMS: Final = TypeAdapter(Mapping[str, object])
+
+
+def speech_params_for_openai_sdk(
+    optional_params: Mapping[str, object], kwargs: Mapping[str, object], custom_llm_provider: str
+) -> Mapping[str, object]:
+    additional_drop_params: Final = kwargs.get("additional_drop_params")
+    extra_headers: Final = kwargs.get("extra_headers")
+    merged: Final = _SPEECH_PARAMS.validate_python(
+        add_provider_specific_params_to_optional_params(
+            optional_params=dict(optional_params),
+            passed_params=filter_out_litellm_params(kwargs, excluding=SPEECH_KWARGS_KEPT_FROM_PROVIDER),
+            custom_llm_provider=custom_llm_provider,
+            openai_params=[],
+            additional_drop_params=(
+                *(
+                    _OBJECT_SEQUENCE.validate_python(additional_drop_params)
+                    if isinstance(additional_drop_params, list | tuple)
+                    else ()
+                ),
+                *SPEECH_FIELDS_KEPT_FROM_PROVIDER,
+            ),
+        )
+    )
+    return {
+        **{key: value for key, value in merged.items() if key != "extra_body" or value},
+        **({"extra_headers": extra_headers} if isinstance(extra_headers, Mapping) and extra_headers else {}),
+    }
+
+
 def add_openai_metadata(
     metadata: Mapping[str, object] | None,
 ) -> dict[str, str] | None:

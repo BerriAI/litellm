@@ -8782,6 +8782,108 @@ def test_speech_openai_compatible_sends_the_provider_scoped_key(
     assert route.calls.last.request.headers["authorization"] == sent_authorization
 
 
+@pytest.mark.parametrize("model", ["hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B", "openai/tts-1"])
+@pytest.mark.parametrize(
+    "provider_fields",
+    [{"language": "Chinese"}, {"extra_body": {"language": "Chinese"}}],
+    ids=["top-level", "extra-body"],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_speech_openai_compatible_forwards_provider_specific_fields(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    provider_fields: dict[str, object],
+    sync_mode: bool,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://tts.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/wav"})
+    )
+    speech_kwargs: Final = {
+        "model": model,
+        "input": "Salom.",
+        "voice": "Vivian",
+        "api_base": "https://tts.internal/v1",
+        "api_key": "tts-key",
+        "response_format": "wav",
+        "user": "end-user-1",
+        "extra_headers": {"x-trace": "abc"},
+        "drop_params": True,
+        "metadata": {"user_api_key_user_id": "internal-user"},
+        **provider_fields,
+    }
+
+    response: Final = litellm.speech(**speech_kwargs) if sync_mode else await litellm.aspeech(**speech_kwargs)
+
+    assert response.content == TTS_AUDIO
+    assert json.loads(route.calls.last.request.content) == {
+        "model": model.split("/", 1)[1],
+        "input": "Salom.",
+        "voice": "Vivian",
+        "response_format": "wav",
+        "language": "Chinese",
+    }
+    assert route.calls.last.request.headers["x-trace"] == "abc"
+
+
+def test_speech_openai_compatible_drops_provider_fields_named_in_additional_drop_params(
+    respx_mock: respx.MockRouter,
+):
+    route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/wav"})
+    )
+
+    litellm.speech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B",
+        input="Salom.",
+        voice="Vivian",
+        api_base="https://vllm.internal/v1",
+        api_key="vllm-key",
+        language="Chinese",
+        extra_body={"seed": 7, "task_type": "CustomVoice"},
+        additional_drop_params=["language", "task_type"],
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B",
+        "input": "Salom.",
+        "voice": "Vivian",
+        "seed": 7,
+    }
+
+
+@pytest.mark.parametrize(
+    "stream_format_fields",
+    [{"stream_format": "sse"}, {"extra_body": {"stream_format": "sse"}}],
+    ids=["top-level", "extra-body"],
+)
+def test_speech_openai_compatible_keeps_stream_format_from_the_provider(
+    respx_mock: respx.MockRouter, stream_format_fields: dict[str, object]
+):
+    route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/wav"})
+    )
+
+    response: Final = litellm.speech(
+        model="hosted_vllm/Qwen/Qwen3-TTS-12Hz-1.7B",
+        input="Salom.",
+        voice="Vivian",
+        api_base="https://vllm.internal/v1",
+        api_key="vllm-key",
+        language="Chinese",
+        **stream_format_fields,
+    )
+
+    assert response.content == TTS_AUDIO
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "Qwen/Qwen3-TTS-12Hz-1.7B",
+        "input": "Salom.",
+        "voice": "Vivian",
+        "language": "Chinese",
+    }
+
+
 @pytest.mark.parametrize(
     ("generic_azure_key", "sent_api_key"),
     [(None, "azure-ai-scoped-key"), ("generic-azure-key", "azure-ai-scoped-key")],

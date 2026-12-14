@@ -255,6 +255,7 @@ from litellm.utils import (
     pre_process_non_default_params,
     read_config_args,
     should_run_mock_completion,
+    speech_params_for_openai_sdk,
     supports_httpx_timeout,
     supports_pdf_input,
     validate_and_fix_openai_messages,
@@ -9948,7 +9949,9 @@ def speech(
             model=model,
             input=input,
             voice=voice,
-            optional_params=optional_params,
+            optional_params=speech_params_for_openai_sdk(
+                optional_params, _REQUEST_KWARGS_ADAPTER.validate_python(kwargs), custom_llm_provider
+            ),
             api_key=api_key,
             api_base=api_base,
             organization=organization,
