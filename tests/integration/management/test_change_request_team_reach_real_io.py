@@ -94,3 +94,33 @@ async def test_default_deny_does_not_narrow_a_previously_scoped_key(monkeypatch:
         assert agent_rows(proposal.resource_id) == []
         assert team_agents(team) is None
         assert versions_of(proposal.resource_id) == [(None, "proposed", None, "ana", None, True)]
+
+
+@pytest.mark.asyncio
+async def test_a_first_team_grant_preserves_the_scope_of_a_members_personal_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+
+    monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"enable_change_requests": True, "agent_access_default_deny": True}
+    )
+    async with isolated_world(monkeypatch) as world:
+        team: Final = await world.team()
+        proposal: Final = await world.propose_create(team)
+        write_rows(
+            'INSERT INTO "LiteLLM_UserTable" (user_id, teams, updated_at) VALUES (%s, ARRAY[%s], now())',
+            (proposal.id, team),
+        )
+        world.cleanup.callback(write_rows, 'DELETE FROM "LiteLLM_UserTable" WHERE user_id = %s', (proposal.id,))
+        write_rows(
+            'INSERT INTO "LiteLLM_VerificationToken" (token, user_id, access_group_ids, updated_at) '
+            "VALUES (%s, %s, ARRAY['existing-group'], now())",
+            (proposal.id, proposal.id),
+        )
+        world.cleanup.callback(write_rows, 'DELETE FROM "LiteLLM_VerificationToken" WHERE token = %s', (proposal.id,))
+        result: Final = await world.deploy(proposal)
+        assert isinstance(result, Refusal) and result.status_code == 409
+        assert agent_rows(proposal.resource_id) == []
+        assert team_agents(team) is None

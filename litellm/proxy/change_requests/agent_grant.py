@@ -1,6 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import Final, NamedTuple, Protocol
 
+import litellm
 from litellm.proxy.change_requests.types import Refusal
 
 LOCK_PROPOSING_TEAM: Final = """
@@ -98,6 +99,12 @@ async def grant_agent_to_restricted_team(
     if not team_restricts_agents(permission, team.access_group_ids):
         if not agent_access_default_deny():
             return None
+        # Inherited personal keys have no team_id. Their existing scope cannot be inferred from team keys.
+        if litellm.personal_key_model_access_from_teams:
+            return Refusal(
+                status_code=409,
+                detail="Personal keys inherit team grants. Set an explicit team agent scope before deploying.",
+            )
         # The first team scope becomes a ceiling for every individually scoped key.
         if await tx.query_raw(
             """
