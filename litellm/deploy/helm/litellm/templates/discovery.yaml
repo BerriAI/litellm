@@ -35,7 +35,10 @@ metadata:
 spec:
   replicas: 1
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/component: discovery
@@ -116,12 +119,10 @@ spec:
             {{- if or $worker.installation (hasKey $worker "sources") }}
             - name: DISCOVERY_INSTALLATION
               value: {{ required "discovery.installation UUID required" $worker.installation | quote }}
-            {{- end }}
-            {{- if hasKey $worker "sources" }}
             - name: DISCOVERY_REVISION
               value: {{ $worker.revision | default .Release.Revision | int64 | quote }}
             - name: LITELLM_DISCOVERY_SOURCES
-              value: {{ $worker.sources | mustToJson | quote }}
+              value: {{ $worker.sources | default dict | mustToJson | quote }}
             {{- end }}
             - name: LITELLM_LOCAL_MODEL_COST_MAP
               value: "True"
