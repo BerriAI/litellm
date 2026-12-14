@@ -2383,6 +2383,46 @@ def test_one_callback_opting_out_redacts_a_query_image_only_for_itself() -> None
     assert SECRET in json.dumps(details, default=str)
 
 
+def _rerank_request() -> dict[str, object]:
+    return {"query": SECRET, "documents": [SECRET, {"text": SECRET}], "instruction": SECRET, "top_n": 3}
+
+
+def _rerank_details() -> dict[str, object]:
+    sent: Final = _rerank_request()
+    return {
+        "optional_params": dict(sent),
+        "litellm_params": {"proxy_server_request": {"body": {"model": "rerank-model", **sent}}},
+        "additional_args": {"complete_input_dict": {"model": "rerank-model", **sent}},
+        "standard_logging_object": {"model_parameters": dict(sent), "messages": [], "response": {}},
+    }
+
+
+def test_redaction_removes_rerank_query_and_documents_from_every_logged_copy() -> None:
+    details: Final = _rerank_details()
+    redacted_request: Final = {
+        "query": REDACTED_BY_LITELLM,
+        "documents": REDACTED_BY_LITELLM,
+        "instruction": REDACTED_BY_LITELLM,
+        "top_n": 3,
+    }
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+    assert details["optional_params"] == redacted_request
+    assert details["standard_logging_object"]["model_parameters"] == redacted_request
+    assert details["additional_args"]["complete_input_dict"] == {"model": "rerank-model", **redacted_request}
+
+
+def test_one_callback_opting_out_redacts_a_rerank_request_only_for_itself() -> None:
+    details: Final = _rerank_details()
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert details == _rerank_details()
+
+
 def test_one_callback_opting_out_redacts_an_image_sent_to_apply_guardrail_only_for_itself() -> None:
     details: Final[dict[str, object]] = {
         "litellm_params": {"proxy_server_request": {"body": {"images": [f"data:image/png;base64,{SECRET}"]}}},

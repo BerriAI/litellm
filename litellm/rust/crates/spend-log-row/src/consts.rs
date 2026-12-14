@@ -221,8 +221,11 @@ pub(crate) const MESSAGE_REDACTION_ENABLE_HEADERS: [&str; 2] = [
 ];
 
 /// `_REDACTED_REQUEST_FIELDS` from `redact_messages.py`.
-pub(crate) const REDACTED_REQUEST_FIELDS: [&str; 5] = [
+pub(crate) const REDACTED_REQUEST_FIELDS: [&str; 8] = [
     "instructions",
+    "instruction",
+    "query",
+    "documents",
     "query_image",
     "images",
     "retrievalQuery",

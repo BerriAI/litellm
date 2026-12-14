@@ -918,6 +918,9 @@ def _redact_responses_api_output_dict(output_items: Sequence[object], redacted_s
 
 _REDACTED_REQUEST_FIELDS: Final = (
     "instructions",
+    "instruction",
+    "query",
+    "documents",
     "query_image",
     "images",
     "retried_request_body",
