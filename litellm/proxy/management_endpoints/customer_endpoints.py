@@ -246,6 +246,9 @@ async def unblock_user(data: BlockUsers) -> UnblockUsersResponse:
             detail={"error": "Blocked user check was never set. This call has no effect."},
         )
 
+    unblocked: Final = frozenset(data.user_ids)
+    listed: Final = _LISTED_USER_IDS.validate_python(litellm.blocked_user_list or [])
+    still_listed: Final = [user_id for user_id in listed if user_id not in unblocked]
     if prisma_client is not None:
         _ = await update_many_in(
             EndUserRepository(prisma_client).table,
@@ -255,9 +258,6 @@ async def unblock_user(data: BlockUsers) -> UnblockUsersResponse:
             atomicity="per_chunk_ok",
         )
         await _evict_end_user_cache_keys(_end_user_cache_keys(data.user_ids))
-    unblocked: Final = frozenset(data.user_ids)
-    listed: Final = _LISTED_USER_IDS.validate_python(litellm.blocked_user_list or [])
-    still_listed: Final = [user_id for user_id in listed if user_id not in unblocked]
     if isinstance(litellm.blocked_user_list, list):
         litellm.blocked_user_list[:] = still_listed
     return UnblockUsersResponse(blocked_users=still_listed)
