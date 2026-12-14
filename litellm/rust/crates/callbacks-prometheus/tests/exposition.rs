@@ -5,7 +5,9 @@
 use litellm_callbacks_prometheus::{
     ManualClock, Op, SeriesLimits,
     exposition::{Scrape, is_created_written, render},
-    families::default_store,
+    families::{configured_store, default_store},
+    labels::Settings,
+    ops::{self, CallbackFailure, OpFacts, ProviderBudget},
 };
 use rstest::rstest;
 use serde::Deserialize;
@@ -55,6 +57,52 @@ fn a_scrape_is_written_as_python_writes_it() {
         },
     );
     assert_eq!(text, include_str!("exposition/python.txt"));
+}
+
+#[rstest]
+fn excluded_fixed_labels_merge_named_counters_and_positional_gauges() {
+    let labels = ["callback_name".to_owned(), "api_provider".to_owned()].into();
+    let (store, _) = configured_store(
+        SeriesLimits::default(),
+        Box::new(ManualClock::default()),
+        None,
+        false,
+        Some(&Default::default()),
+        Some(&labels),
+    )
+    .unwrap();
+    let record = |op| ops::record(&store, &Settings::default(), &op).unwrap();
+    record(OpFacts::CallbackFailure(CallbackFailure {
+        callback_name: "one".into(),
+    }));
+    record(OpFacts::CallbackFailure(CallbackFailure {
+        callback_name: "two".into(),
+    }));
+    record(OpFacts::ProviderBudget(ProviderBudget {
+        provider: "provider".into(),
+        budget_limit: 12.into(),
+        spend: 5.into(),
+    }));
+    let text = render(
+        &store,
+        &Scrape {
+            names: vec![
+                "litellm_callback_logging_failures_metric_total".into(),
+                "litellm_provider_remaining_budget_metric".into(),
+            ],
+            is_created_written: false,
+        },
+    );
+
+    assert_eq!(
+        text.lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect::<Vec<_>>(),
+        [
+            "litellm_provider_remaining_budget_metric 7.0",
+            "litellm_callback_logging_failures_metric_total 2.0"
+        ]
+    );
 }
 
 #[rstest]
