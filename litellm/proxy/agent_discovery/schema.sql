@@ -1,4 +1,27 @@
-CREATE SCHEMA IF NOT EXISTS discovery;
+SET LOCAL lock_timeout = '1s';
+SELECT pg_advisory_xact_lock(56290311);
+DO $$
+BEGIN
+    IF current_setting('server_version_num')::int < 130000 THEN
+        RAISE EXCEPTION 'Discovery requires PostgreSQL 13 or newer';
+    END IF;
+    IF to_regnamespace('discovery_retained') IS NOT NULL THEN
+        RAISE EXCEPTION 'Restore the retained discovery inventory first';
+    END IF;
+    IF to_regnamespace('discovery') IS NULL THEN
+        CREATE SCHEMA discovery;
+        COMMENT ON SCHEMA discovery IS 'LiteLLM agent inventory v1';
+    ELSIF obj_description(to_regnamespace('discovery'), 'pg_namespace')
+          IS DISTINCT FROM 'LiteLLM agent inventory v1' THEN
+        RAISE EXCEPTION 'Discovery requires a dedicated empty namespace';
+    END IF;
+END
+$$;
+
+CREATE TABLE IF NOT EXISTS discovery.installation (
+    id uuid PRIMARY KEY,
+    revision bigint NOT NULL CHECK (revision > 0)
+);
 
 CREATE TABLE IF NOT EXISTS discovery.source (
     name text PRIMARY KEY,
@@ -83,3 +106,16 @@ $$;
 
 ALTER TABLE discovery.source ADD COLUMN IF NOT EXISTS needs_refresh boolean NOT NULL DEFAULT true;
 ALTER TABLE discovery.source ADD COLUMN IF NOT EXISTS config_revision bigint;
+
+CREATE OR REPLACE FUNCTION discovery.change_generation()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE discovery.publication SET generation = gen_random_uuid();
+    RETURN NULL;
+END
+$$;
+
+DROP TRIGGER IF EXISTS discovery_sources_changed ON discovery.source;
+CREATE TRIGGER discovery_sources_changed
+AFTER INSERT OR DELETE OR UPDATE OF definition, retired ON discovery.source
+FOR EACH ROW EXECUTE FUNCTION discovery.change_generation();
