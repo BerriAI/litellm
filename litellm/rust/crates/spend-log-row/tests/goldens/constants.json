@@ -82,13 +82,21 @@
  ],
  "_REDACTED_REQUEST_FIELDS": [
   "instructions",
-  "instruction",
-  "query",
-  "documents",
   "query_image",
   "images",
   "retrievalQuery",
   "retrieval_query"
+ ],
+ "_REDACTED_RERANK_REQUEST_FIELDS": [
+  "query",
+  "queries",
+  "documents",
+  "texts",
+  "passages",
+  "inputs",
+  "records",
+  "sources",
+  "instruction"
  ],
  "_NESTED_REQUEST_FIELDS": [
   "extra_body",
@@ -155,6 +163,10 @@
   "aretrieve_batch",
   "create_batch",
   "retrieve_batch"
+ ],
+ "_RERANK_CALL_TYPES": [
+  "arerank",
+  "rerank"
  ],
  "BATCH_COST_REQUEST_ID_SUFFIX": [
   "_batch_cost"

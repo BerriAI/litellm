@@ -1011,7 +1011,9 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         `turn_off_message_logging` leaves the success event they receive unredacted."""
         return False
 
-    def redact_standard_logging_payload_from_model_call_details(self, model_call_details: dict) -> dict[str, object]:
+    def redact_standard_logging_payload_from_model_call_details(
+        self, model_call_details: dict[str, object]
+    ) -> dict[str, object]:
         """
         Redacts or excludes fields from StandardLoggingPayload before callbacks receive it.
 
@@ -1040,12 +1042,14 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
         params: Final = model_call_details.get("litellm_params")
         redacted_params: Final = (
-            MappingProxyType({"litellm_params": redacted_litellm_params(params)})
+            MappingProxyType(
+                {"litellm_params": redacted_litellm_params(params, call_type=model_call_details.get("call_type"))}
+            )
             if turn_off_message_logging and isinstance(params, Mapping)
             else EMPTY_MAPPING
         )
         standard_logging_object: Final = model_call_details.get("standard_logging_object")
-        if standard_logging_object is None:
+        if not isinstance(standard_logging_object, Mapping):
             return {**model_call_details, **redacted_params}
 
         # Make a copy of just the standard_logging_object to avoid modifying the original

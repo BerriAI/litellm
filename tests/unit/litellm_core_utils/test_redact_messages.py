@@ -2387,40 +2387,118 @@ def _rerank_request() -> dict[str, object]:
     return {"query": SECRET, "documents": [SECRET, {"text": SECRET}], "instruction": SECRET, "top_n": 3}
 
 
-def _rerank_details() -> dict[str, object]:
-    sent: Final = _rerank_request()
+def _provider_rerank_request() -> dict[str, object]:
     return {
-        "optional_params": dict(sent),
-        "litellm_params": {"proxy_server_request": {"body": {"model": "rerank-model", **sent}}},
-        "additional_args": {"complete_input_dict": {"model": "rerank-model", **sent}},
-        "standard_logging_object": {"model_parameters": dict(sent), "messages": [], "response": {}},
+        "query": {"text": SECRET},
+        "queries": [SECRET],
+        "texts": [SECRET],
+        "passages": [{"text": SECRET}],
+        "inputs": [{"text": SECRET}],
+        "records": [{"id": "0", "content": SECRET}],
+        "sources": [{"inlineDocumentSource": {"textDocument": {"text": SECRET}}}],
+        "top_n": 3,
     }
 
 
-def test_redaction_removes_rerank_query_and_documents_from_every_logged_copy() -> None:
-    details: Final = _rerank_details()
-    redacted_request: Final = {
+def _logged_request_details(call_type: str, provider_request: Mapping[str, object]) -> dict[str, object]:
+    sent: Final = _rerank_request()
+    return {
+        "call_type": call_type,
+        "optional_params": dict(provider_request),
+        "litellm_params": {"proxy_server_request": {"body": {"model": "some-model", **sent}}},
+        "additional_args": {"complete_input_dict": {"model": "some-model", **provider_request}},
+        "standard_logging_object": {
+            "call_type": call_type,
+            "model_parameters": dict(sent),
+            "messages": [],
+            "response": {},
+        },
+    }
+
+
+@pytest.mark.parametrize("call_type", ["rerank", "arerank"])
+@pytest.mark.parametrize("provider_request", [_rerank_request(), _provider_rerank_request()], ids=["cohere", "renamed"])
+def test_redaction_removes_rerank_query_and_documents_from_every_logged_copy(
+    call_type: str, provider_request: Mapping[str, object]
+) -> None:
+    details: Final = _logged_request_details(call_type, provider_request)
+    redacted_provider_request: Final = {
+        field: value if field == "top_n" else REDACTED_BY_LITELLM for field, value in provider_request.items()
+    }
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+    assert details["optional_params"] == redacted_provider_request
+    assert details["additional_args"]["complete_input_dict"] == {"model": "some-model", **redacted_provider_request}
+    assert details["standard_logging_object"]["model_parameters"] == {
         "query": REDACTED_BY_LITELLM,
         "documents": REDACTED_BY_LITELLM,
         "instruction": REDACTED_BY_LITELLM,
         "top_n": 3,
     }
 
+
+@pytest.mark.parametrize("call_type", ["asearch", "avector_store_search", "aocr"])
+def test_redaction_keeps_query_and_documents_on_calls_that_are_not_rerank(call_type: str) -> None:
+    details: Final = _logged_request_details(call_type, _rerank_request())
+
     perform_redaction(details, result=None)
 
-    assert SECRET not in json.dumps(details, default=str)
-    assert details["optional_params"] == redacted_request
-    assert details["standard_logging_object"]["model_parameters"] == redacted_request
-    assert details["additional_args"]["complete_input_dict"] == {"model": "rerank-model", **redacted_request}
+    assert {
+        "optional_params": details["optional_params"],
+        "body": details["litellm_params"]["proxy_server_request"]["body"],
+        "complete_input_dict": details["additional_args"]["complete_input_dict"],
+        "model_parameters": details["standard_logging_object"]["model_parameters"],
+    } == {
+        "optional_params": _rerank_request(),
+        "body": {
+            "model": "some-model",
+            **_rerank_request(),
+            "messages": [{"role": "user", "content": REDACTED_BY_LITELLM}],
+            "prompt": "",
+            "input": "",
+        },
+        "complete_input_dict": {"model": "some-model", **_rerank_request()},
+        "model_parameters": _rerank_request(),
+    }
 
 
-def test_one_callback_opting_out_redacts_a_rerank_request_only_for_itself() -> None:
-    details: Final = _rerank_details()
+@pytest.mark.parametrize("provider_request", [_rerank_request(), _provider_rerank_request()], ids=["cohere", "renamed"])
+def test_one_callback_opting_out_redacts_a_rerank_request_only_for_itself(
+    provider_request: Mapping[str, object],
+) -> None:
+    details: Final = _logged_request_details("arerank", provider_request)
 
     redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
 
     assert SECRET not in json.dumps(redacted, default=str)
-    assert details == _rerank_details()
+    assert details == _logged_request_details("arerank", provider_request)
+
+
+@pytest.mark.parametrize(
+    "call_type,logged_request",
+    [
+        pytest.param("arerank", dict.fromkeys(("query", "documents", "instruction"), REDACTED_BY_LITELLM), id="rerank"),
+        pytest.param("asearch", _rerank_request(), id="search"),
+    ],
+)
+def test_logger_level_redaction_redacts_query_and_documents_only_on_rerank_calls(
+    call_type: str, logged_request: Mapping[str, object]
+) -> None:
+    details: Final = _logged_request_details(call_type, _rerank_request())
+
+    redacted: Final = CustomLogger(
+        turn_off_message_logging=True
+    ).redact_standard_logging_payload_from_model_call_details(details)
+
+    body: Final = redacted["litellm_params"]["proxy_server_request"]["body"]
+    model_parameters: Final = redacted["standard_logging_object"]["model_parameters"]
+    assert ({field: body[field] for field in _rerank_request()}, model_parameters) == (
+        {**logged_request, "top_n": 3},
+        {**logged_request, "top_n": 3},
+    )
+    assert details == _logged_request_details(call_type, _rerank_request())
 
 
 def test_one_callback_opting_out_redacts_an_image_sent_to_apply_guardrail_only_for_itself() -> None:
