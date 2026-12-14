@@ -996,9 +996,12 @@ async def live_session_upstream(deployment_params: Mapping[str, object]) -> tupl
 
 def _zoom_ai_supports_realtime(model: str) -> bool:
     model_info: Final = lookup_model_info_for_registration(model, "zoom_ai")
-    if isinstance(model_info, ModelInfoLookupMiss):
+    endpoints: Final = (
+        () if isinstance(model_info, ModelInfoLookupMiss) else model_info.get("supported_endpoints") or ()
+    )
+    if not endpoints:
         return model in ZOOM_AI_REALTIME_MODELS
-    return "/v1/realtime" in (model_info.get("supported_endpoints") or ())
+    return "/v1/realtime" in endpoints
 
 
 async def _zoom_ai_realtime(

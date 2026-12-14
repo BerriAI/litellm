@@ -255,9 +255,7 @@ _REALTIME_PREVIEW_ENTRY: Final = {
 }
 
 
-@pytest.mark.asyncio
-async def test_a_session_opens_the_voice_agent_for_a_zoom_model_the_cost_map_lists_on_v1_realtime() -> None:
-    litellm.register_model(_REALTIME_PREVIEW_ENTRY)
+async def _session_through_a_router(zoom_model: str) -> _FakeVoiceAgent:
     voice_agent: Final = _FakeVoiceAgent(session_update_reply={"type": "session.updated", "session": {"id": "sess_1"}})
     client_sent: Final = asyncio.Event()
 
@@ -273,15 +271,32 @@ async def test_a_session_opens_the_voice_agent_for_a_zoom_model_the_cost_map_lis
             model_list=[
                 {
                     "model_name": "zoom",
-                    "litellm_params": {
-                        "model": "zoom_ai/voice-agent-preview",
-                        "api_base": _voice_agent_url(server),
-                        "api_key": "<ZOOM_KEY>",
-                    },
+                    "litellm_params": {"model": zoom_model, "api_base": _voice_agent_url(server), "api_key": "<ZOOM_KEY>"},
                 }
             ]
         )
         await asyncio.wait_for(router._arealtime(model="zoom", websocket=client), timeout=10)
+    return voice_agent
+
+
+@pytest.mark.asyncio
+async def test_a_session_opens_the_voice_agent_for_a_zoom_model_the_cost_map_lists_on_v1_realtime() -> None:
+    litellm.register_model(_REALTIME_PREVIEW_ENTRY)
+
+    voice_agent: Final = await _session_through_a_router("zoom_ai/voice-agent-preview")
+
+    assert voice_agent.handshakes[0].path == "/v2/ws/aiservices/voice-agent/live"
+    assert voice_agent.received[1] == {"type": "response.create"}
+
+
+@pytest.mark.asyncio
+async def test_a_session_opens_voice_agent_through_a_router_whose_cost_map_has_no_zoom_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delitem(litellm.model_cost, "zoom_ai/voice-agent")
+    litellm.get_model_info.cache_clear()
+
+    voice_agent: Final = await _session_through_a_router("zoom_ai/voice-agent")
 
     assert voice_agent.handshakes[0].path == "/v2/ws/aiservices/voice-agent/live"
     assert voice_agent.received[1] == {"type": "response.create"}
@@ -327,11 +342,12 @@ async def test_the_health_check_refuses_voice_agent_once_the_cost_map_lists_it_o
 
 
 @pytest.mark.asyncio
-async def test_the_health_check_opens_voice_agent_with_a_cost_map_that_has_no_zoom_entry(
+async def test_the_health_check_opens_a_routed_voice_agent_with_a_cost_map_that_has_no_zoom_entry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delitem(litellm.model_cost, "zoom_ai/voice-agent")
     litellm.get_model_info.cache_clear()
+    litellm.Router(model_list=[{"model_name": "zoom", "litellm_params": {"model": "zoom_ai/voice-agent"}}])
     voice_agent: Final = _FakeVoiceAgent()
 
     async with voice_agent.serve() as server:
