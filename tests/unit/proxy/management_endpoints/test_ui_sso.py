@@ -12364,7 +12364,9 @@ async def test_microsoft_sso_rejects_an_empty_environment_secret(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("auth_method_env", [{}, {"MICROSOFT_CLIENT_AUTH_METHOD": "client_secret"}])
 async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secret_manager_without_env(
+    auth_method_env: Mapping[str, str],
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: object,
 ) -> None:
@@ -12411,7 +12413,7 @@ async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secre
         KeyManagementSettings(access_mode="read_only", hosted_keys=["MICROSOFT_CLIENT_SECRET"]),
     )
 
-    base_env: Final = {"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "ms-tenant"}
+    base_env: Final = {"MICROSOFT_CLIENT_ID": "ms-cid", "MICROSOFT_TENANT": "ms-tenant", **auth_method_env}
     admin_auth: Final = UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN)
     app.dependency_overrides[user_api_key_auth] = lambda: admin_auth
     try:
