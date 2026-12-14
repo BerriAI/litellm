@@ -115,7 +115,6 @@ def _chunk_text(chunk: object) -> str:
 
 
 def test_a_sync_chat_stream_held_by_pings_past_its_first_output_deadline_is_served_by_the_fallback() -> None:
-    pytest.skip("BUG: sync Router.completion ignores stream_ttft_timeout and waits for a held stream's first output")
     with recording_service() as server:
         server.expected_requests = 2
         server.enqueue(
