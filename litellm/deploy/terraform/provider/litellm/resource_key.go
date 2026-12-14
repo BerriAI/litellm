@@ -522,10 +522,10 @@ func declaredKeyMetadata(server, declared map[string]interface{}) map[string]int
 	return result
 }
 
-func serverKeyMetadata(server map[string]interface{}) map[string]string {
+func formatServerMetadata(server map[string]interface{}, excluded []string) map[string]string {
 	result := make(map[string]string, len(server))
 	for k, v := range server {
-		if slices.Contains(keyFieldsStoredInMetadata, k) {
+		if slices.Contains(excluded, k) {
 			continue
 		}
 		v, ok := callbackMetadataForState(k, v)
@@ -543,6 +543,10 @@ func serverKeyMetadata(server map[string]interface{}) map[string]string {
 		result[k] = string(encoded)
 	}
 	return result
+}
+
+func serverKeyMetadata(server map[string]interface{}) map[string]string {
+	return formatServerMetadata(server, keyFieldsStoredInMetadata)
 }
 
 func mergeKeyMetadata(server, oldDeclared, newDeclared map[string]interface{}) map[string]interface{} {

@@ -172,7 +172,7 @@ The following arguments are supported:
 
 * `models` - (Optional) List of model names that this team can access.
 
-* `metadata` - (Optional) A map of string metadata key-value pairs associated with the team. `tags` and `soft_budget_alerting_emails` are stored by the proxy under metadata but are managed through their own attributes below, not this map.
+* `metadata` - (Optional) A map of string metadata key-value pairs associated with the team. `tags` and `soft_budget_alerting_emails` are stored by the proxy under metadata but are managed through their own attributes below, not this map. Only declared keys are tracked in `metadata`; undeclared keys are exposed in `server_metadata`. Updates send only the declared keys (and `null` for keys removed from configuration) as an RFC 7386 merge patch via `PATCH /team/{team_id}` (proxy v1.100.0+), falling back to `POST /team/update` on older proxies or when a caller lacks route access to `PATCH /team/{team_id}` so undeclared server metadata is preserved.
 * `logging_callback` - (Optional, repeatable) Logging callback managed by Terraform. Requires Terraform 1.11 or later.
 
 * `tags` - (Optional) List of tags applied to the team, used for [spend tracking](https://docs.litellm.ai/docs/proxy/enterprise#tracking-spend-for-custom-tags) and [tag-based routing](https://docs.litellm.ai/docs/proxy/tag_routing).
@@ -261,6 +261,7 @@ To migrate, remove `metadata.logging` from your configuration and declare the bl
 In addition to the arguments above, the following attributes are exported:
 
 * `id` - The unique identifier for the team, equal to `team_id`.
+* `server_metadata` - Read-only map of metadata stored by the proxy, including entries not declared in `metadata`. Entries already exposed as their own attributes and `team_member_budget_id` are omitted and non-string values are JSON encoded. Callback variable values and legacy string-valued callback configurations are omitted.
 
 ## Import
 
