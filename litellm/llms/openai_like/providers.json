@@ -405,6 +405,14 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "sinfano": {
+    "base_url": "https://sinfano.com/v1",
+    "api_key_env": "SINFANO_API_KEY",
+    "api_base_env": "SINFANO_API_BASE",
+    "supported_endpoints": [
+      "/v1/chat/completions"
+    ]
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
