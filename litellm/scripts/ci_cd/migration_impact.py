@@ -756,7 +756,8 @@ def _rule_new_table(site: _Site) -> Finding | None:
 def _rule_drop(site: _Site) -> Finding | None:
     dropped_tables: Final = _DROP_TABLE_LIST.search(site.statement)
     if dropped_tables is not None:
-        live: Final = frozenset(_identifiers(dropped_tables.group("tables"))) - site.context.fresh_tables
+        listed: Final = _SCHEMA_PREFIX.sub("", dropped_tables.group("tables"))
+        live: Final = frozenset(_identifiers(listed)) - site.context.fresh_tables
         if not live:
             return site.rate(INFO, "Drops a table created by this same upgrade, so no old pod reads or writes it.")
         if any(site.context.knows_table(table) for table in live):
@@ -987,16 +988,16 @@ _HARMLESS: Final = re.compile(
     re.IGNORECASE | re.VERBOSE | re.DOTALL,
 )
 _BLOCK_OPENER: Final = re.compile(r"\s*(?:BEGIN|IF|ELSIF|ELSE|FOR|WHILE|LOOP)\b", re.IGNORECASE)
-_BLOCK_KEYWORD: Final = re.compile(r"\b(?:BEGIN|THEN|ELSE|LOOP)\b", re.IGNORECASE)
+_BLOCK_GUARD: Final = re.compile(
+    r"\s*(?:(?:BEGIN|ELSE|LOOP)\b|(?:IF|ELSIF)\b.*?\bTHEN\b|(?:FOR|WHILE)\b.*?\bLOOP\b)", re.IGNORECASE | re.DOTALL
+)
 
 
 def _innermost(statement: str) -> str:
     """The statement a PL/pgSQL block opener guards: `IF ... THEN <statement>` runs `<statement>`."""
-    if _BLOCK_OPENER.match(statement) is None:
-        return statement
     bare: Final = _QUOTED_TEXT.sub(lambda quoted: "_" * len(quoted.group()), statement)
-    last: Final = max((keyword.end() for keyword in _BLOCK_KEYWORD.finditer(bare)), default=0)
-    return statement[last:]
+    guard: Final = _BLOCK_GUARD.match(bare)
+    return statement if guard is None else _innermost(statement[guard.end() :])
 
 
 _ALTER_TABLE_HEAD: Final = re.compile(
