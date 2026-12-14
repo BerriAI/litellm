@@ -189,7 +189,6 @@ const useAgentProposals = ({ accessToken, userRole, userId, isViewOnly, teams }:
     if (ownFailed) reloadOwn();
   };
   return {
-    queuedProposals,
     reloadQueue,
     reloadOwn,
     canPropose,
@@ -222,8 +221,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
 
   const role = userRole ?? "";
   const isAdmin = isAdminRole(role);
-  const { queuedProposals, reloadQueue, reloadOwn, canPropose, ownProposals, canDecide, reviewQueue, retry } =
-    useAgentProposals(props);
+  const { reloadQueue, reloadOwn, canPropose, ownProposals, canDecide, reviewQueue, retry } = useAgentProposals(props);
 
   useEffect(() => {
     let cancelled = false;
@@ -278,8 +276,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
     };
 
     try {
-      const needsLiveAgents = queuedProposals || deployments.size;
-      if (toggle && agentsList !== null && !needsLiveAgents) {
+      if (toggle && agentsList !== null && !deployments.size) {
         await refreshHealth(agentsList);
         return;
       }

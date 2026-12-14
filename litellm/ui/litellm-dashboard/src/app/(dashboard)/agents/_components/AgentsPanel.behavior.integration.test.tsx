@@ -180,13 +180,14 @@ describe("AgentsPanel", () => {
     expect(networking.listChangeRequestsCall).toHaveBeenCalledTimes(1);
   });
 
-  it("filters loaded rows by ID when a health worker still lists old names and removed agents", async () => {
+  it.each([false, true])("filters loaded rows by ID when old names reappear with queue enabled %s", async (enabled) => {
+    if (enabled) vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
     const user = userEvent.setup();
     const offline = { ...refundBot, agent_id: "offline", agent_name: "offline-bot" };
     const removed = { ...refundBot, agent_id: "removed", agent_name: "removed-bot" };
     vi.mocked(networking.getAgentsList)
       .mockResolvedValueOnce({ agents: [refundBot, offline] })
-      .mockResolvedValueOnce({ agents: [{ ...refundBot, agent_name: "old-name" }, removed] });
+      .mockResolvedValue({ agents: [{ ...refundBot, agent_name: "old-name" }, removed] });
     render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
     expect(await screen.findByText("offline-bot")).toBeVisible();
 
@@ -222,7 +223,6 @@ describe("AgentsPanel", () => {
     vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
     vi.mocked(networking.getAgentsList)
       .mockResolvedValueOnce({ agents: [refundBot] })
-      .mockResolvedValueOnce({ agents: [refundBot] })
       .mockReturnValueOnce(health.promise);
     const user = userEvent.setup();
     render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
@@ -230,6 +230,7 @@ describe("AgentsPanel", () => {
 
     await user.click(screen.getByRole("switch"));
     await waitFor(() => expect(networking.getAgentsList).toHaveBeenLastCalledWith("test-token", true));
+    expect(networking.getAgentsList).toHaveBeenCalledTimes(2);
     expect(screen.getByText("refund-bot")).toBeInTheDocument();
 
     await act(async () => health.resolve({ agents: [refundBot] }));
@@ -242,7 +243,6 @@ describe("AgentsPanel", () => {
     const other = { ...refundBot, agent_id: "other", agent_name: "other-bot" };
     vi.mocked(networking.listChangeRequestsCall).mockResolvedValue([]);
     vi.mocked(networking.getAgentsList)
-      .mockResolvedValueOnce({ agents: [doomed, other] })
       .mockResolvedValueOnce({ agents: [doomed, other] })
       .mockReturnValueOnce(firstHealth.promise)
       .mockResolvedValueOnce({ agents: [other] })
@@ -258,12 +258,19 @@ describe("AgentsPanel", () => {
     await screen.findByText(/are you sure you want to delete agent: doomed-bot\?/i);
     await user.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: /^delete$/i }));
     await waitFor(() => expect(networking.getAgentsList).toHaveBeenLastCalledWith("test-token", true));
+    expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, health]) => health)).toEqual([
+      false,
+      true,
+      false,
+      true,
+    ]);
     expect(screen.getByText("other-bot")).toBeInTheDocument();
 
     await act(async () => {
       nextHealth.resolve({ agents: [other] });
       firstHealth.resolve({ agents: [doomed, other] });
     });
+    expect(screen.queryByText("doomed-bot")).not.toBeInTheDocument();
   });
 
   it("shows the full list after health check is disabled even when its refresh fails", async () => {
