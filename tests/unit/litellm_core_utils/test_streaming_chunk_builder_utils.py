@@ -1794,6 +1794,7 @@ def test_get_combined_tool_content_joins_many_custom_tool_input_fragments_in_ord
         pytest.param(("get_", "weather"), "get_weather", id="name split across deltas"),
         pytest.param(("get_", "wea", "ther"), "get_weather", id="name split across three deltas"),
         pytest.param(("get_weather", "get_weather", "get_weather"), "get_weather", id="whole name repeated per delta"),
+        pytest.param(("go", "go", "_tool"), "gogo_tool", id="name whose first two pieces are equal"),
     ],
 )
 def test_get_combined_tool_content_joins_a_tool_name_split_across_deltas_and_keeps_a_repeated_name_once(

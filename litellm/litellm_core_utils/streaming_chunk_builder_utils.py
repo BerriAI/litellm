@@ -318,17 +318,15 @@ _ToolCallKey: TypeAlias = tuple[int, int]
 @dataclass(frozen=True, slots=True)
 class _ToolCallAccumulator:
     id: str | None = None
-    name: str | None = None
+    name_fragments: tuple[str, ...] = ()
     type: str | None = None
-    custom_name: str | None = None
+    custom_name_fragments: tuple[str, ...] = ()
     provider_specific_fields: Mapping[str, object] | None = None
 
 
-def _append_name_fragment(accumulated: str | None, fragment: str) -> str:
+def _join_name_fragments(fragments: tuple[str, ...]) -> str:
     """Join a name split across deltas, keeping a single copy when a relay repeats the whole name on every delta."""
-    if accumulated == fragment:
-        return fragment
-    return (accumulated or "") + fragment
+    return fragments[0] if len(set(fragments)) == 1 else "".join(fragments)
 
 
 class _ToolCallChunk(TypedDict):
@@ -804,14 +802,14 @@ class ChunkProcessor:
                             if fragment_name := function.get("name"):
                                 tool_call_map[index] = replace(
                                     tool_call_map[index],
-                                    name=_append_name_fragment(tool_call_map[index].name, fragment_name),
+                                    name_fragments=(*tool_call_map[index].name_fragments, fragment_name),
                                 )
                         else:
                             # function is an object
                             if isinstance(function_name := getattr(function, "name", None), str) and function_name:
                                 tool_call_map[index] = replace(
                                     tool_call_map[index],
-                                    name=_append_name_fragment(tool_call_map[index].name, function_name),
+                                    name_fragments=(*tool_call_map[index].name_fragments, function_name),
                                 )
 
                         custom = tool_call.get("custom")
@@ -819,7 +817,7 @@ class ChunkProcessor:
                             if custom_name := custom.get("name"):
                                 tool_call_map[index] = replace(
                                     tool_call_map[index],
-                                    custom_name=_append_name_fragment(tool_call_map[index].custom_name, custom_name),
+                                    custom_name_fragments=(*tool_call_map[index].custom_name_fragments, custom_name),
                                 )
                     else:
                         # tool_call is an object
@@ -835,7 +833,7 @@ class ChunkProcessor:
                         ):
                             tool_call_map[index] = replace(
                                 tool_call_map[index],
-                                name=_append_name_fragment(tool_call_map[index].name, object_function_name),
+                                name_fragments=(*tool_call_map[index].name_fragments, object_function_name),
                             )
 
                         object_custom: ChatCompletionDeltaCustomToolCallPayload | None = getattr(
@@ -848,8 +846,9 @@ class ChunkProcessor:
                             ):
                                 tool_call_map[index] = replace(
                                     tool_call_map[index],
-                                    custom_name=_append_name_fragment(
-                                        tool_call_map[index].custom_name, object_custom_name
+                                    custom_name_fragments=(
+                                        *tool_call_map[index].custom_name_fragments,
+                                        object_custom_name,
                                     ),
                                 )
 
@@ -890,23 +889,23 @@ class ChunkProcessor:
         # Convert the map to a list of tool calls
         for index in sorted(tool_call_map.keys()):
             tool_call_data = tool_call_map[index]
-            if tool_call_data.id and tool_call_data.custom_name:
+            if tool_call_data.id and tool_call_data.custom_name_fragments:
                 tool_calls_list.append(
                     ChatCompletionMessageCustomToolCall(
                         id=tool_call_data.id,
                         custom=ChatCompletionCustomToolCallPayload(
-                            name=tool_call_data.custom_name,
+                            name=_join_name_fragments(tool_call_data.custom_name_fragments),
                             input=joined_fragments.get((index, "custom_input"), ""),
                         ),
                     )
                 )
-            elif tool_call_data.id and tool_call_data.name:
+            elif tool_call_data.id and tool_call_data.name_fragments:
                 combined_arguments = joined_fragments.get((index, "arguments"), "") or "{}"
 
                 # Build function - provider_specific_fields should be on tool_call level, not function level
                 function = Function(
                     arguments=combined_arguments,
-                    name=tool_call_data.name,
+                    name=_join_name_fragments(tool_call_data.name_fragments),
                 )
 
                 # Prepare params for ChatCompletionMessageToolCall
