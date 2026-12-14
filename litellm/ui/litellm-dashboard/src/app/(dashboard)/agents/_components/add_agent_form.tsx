@@ -186,6 +186,13 @@ interface AddAgentFormProps {
   proposeMode?: boolean;
 }
 
+const revisesRemoteCreate = (revision?: ChangeRequest) => {
+  if (!revision?.is_create) return false;
+  const card = revision.config?.agent_card_params;
+  if (!card || typeof card !== "object") return false;
+  return "url" in card && !!card.url;
+};
+
 const initialDraft = (revision?: ChangeRequest): AgentFormValues => (revision ? proposalDraft(revision) : {});
 const numericLimit = (value: unknown) => (typeof value === "number" ? value : null);
 
@@ -351,6 +358,12 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({
     if (currentStep === 0) {
       const isValid = await form.trigger();
       if (!isValid) return;
+      if (agentType === "a2a" && revisesRemoteCreate(revision) && !form.getValues("url")?.trim()) {
+        form.setError("url", {
+          message: t("agents.formFields.errors.enterField", { field: t("agents.formConfig.fields.url.label") }),
+        });
+        return;
+      }
       if (proposeMode) {
         const selected = form.getValues("team_id");
         setProposalTeamLabel(proposalTeamOptions(teams ?? []).find((team) => team.value === selected)?.label);

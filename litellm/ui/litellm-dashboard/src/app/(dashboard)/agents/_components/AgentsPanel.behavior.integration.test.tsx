@@ -1591,6 +1591,26 @@ describe("AgentsPanel", () => {
       expect(screen.queryByRole("dialog", { name: "Propose New Agent" })).not.toBeInTheDocument();
     });
 
+    it("requires a replacement URL when revising a rejected remote create", async () => {
+      const user = await proposeAgain([], {
+        ...rejected,
+        made_from: 0,
+        is_create: true,
+        config: {
+          ...rejected.config,
+          agent_card_params: { name: "Refund", description: "Refund orders", url: "https://proxy.example/a2a/old" },
+        },
+      });
+      const url = await screen.findByLabelText("URL");
+      expect(url).toHaveValue("");
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      expect(await screen.findByText("Please enter URL")).toBeVisible();
+      expect(screen.queryByRole("button", { name: /Propose Agent/ })).not.toBeInTheDocument();
+      fireEvent.change(url, { target: { value: "https://finance.example/refunds" } });
+      await user.click(screen.getByRole("button", { name: /^Next/ }));
+      expect(await screen.findByRole("button", { name: /Propose Agent/ })).toBeVisible();
+    });
+
     it("opens the new agent form for a rejected create", async () => {
       const rejectedCreate = {
         ...rejected,
