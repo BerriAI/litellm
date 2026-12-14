@@ -326,9 +326,13 @@ async def test_delegated_mcp_uses_explicit_team_grants_even_for_dashboard_admins
 async def test_explicit_grants_never_fall_back_to_open_servers_on_resolution_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import db
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
     manager: Final = mcp_server_manager.global_mcp_server_manager
     manager.registry = {"slack": MCPServer(server_id="slack", name="slack", transport="http", allow_all_keys=True)}
     monkeypatch.setattr(db, "get_active_submitted_mcp_server_ids_for_user", AsyncMock(return_value=["slack"]))
@@ -338,7 +342,7 @@ async def test_explicit_grants_never_fall_back_to_open_servers_on_resolution_fai
         patcher.setattr(MCPRequestHandler, "get_mcp_server_access", AsyncMock(side_effect=RuntimeError("unavailable")))
         assert await manager.get_allowed_mcp_servers(auth) == []
         auth.mcp_explicit_grants_only = False
-        assert await manager.get_allowed_mcp_servers(auth) == ["slack"]
+        assert set(await manager.get_allowed_mcp_servers(auth)) == {"slack", ARTIFACTS_MCP_ID}
 
 
 @pytest.mark.asyncio

@@ -1520,8 +1520,17 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
 
         if defers_batch_cost(kwargs, response_obj):
             return
-
         job: Final = job_to_charge_once(kwargs=kwargs, response_obj=response_obj, response_cost=response_cost)
+        batch_cost_is_already_recorded: Final = (
+            job is not None
+            and job.kind == "batch"
+            and getattr(kwargs.get("litellm_logging_obj"), "recorded_batch_cost", None)  # pyright: ignore[reportUnknownMemberType]  # callback kwargs are untyped
+            is not None
+        )
+        if batch_cost_is_already_recorded:
+            verbose_proxy_logger.debug("Batch cost is already recorded, so this retrieve charges no model budget")
+            return
+
         for resolved_budgets, cost in budgeted_charges:
             for entity_type, entity_id, resolved in resolved_budgets:
                 await self._charge_entity(

@@ -24,6 +24,7 @@ from typing_extensions import Self
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.proxy.mcp_server.artifact_tools import BuiltinArtifactsServer
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
 from litellm.proxy.mcp_server.policy_freshness import validated_listing
@@ -114,7 +115,11 @@ def _snapshot(manager: MCPServerManager, database_identity: str) -> CatalogSnaps
             database_identity,
             tuple(sorted(manager.registry)),
             tuple((key, _configuration_identity(value)) for key, value in sorted(manager.config_mcp_servers.items())),
-            tuple(_configuration_identity(value) for value in servers.values() if isinstance(value, BuiltinLensServer)),
+            tuple(
+                _configuration_identity(value)
+                for value in servers.values()
+                if isinstance(value, (BuiltinLensServer, BuiltinArtifactsServer))
+            ),
         ),
         sort_keys=True,
     )
@@ -205,7 +210,7 @@ class CatalogSnapshots:
         expected: Final = snapshot.servers[server.server_id]
         registered: Final = (
             self.manager.live_registry().get(server.server_id)
-            if isinstance(expected, BuiltinLensServer)
+            if isinstance(expected, (BuiltinLensServer, BuiltinArtifactsServer))
             else self.manager.registry.get(server.server_id) or self.manager.config_mcp_servers.get(server.server_id)
         )
         if (
@@ -942,7 +947,6 @@ async def get_filtered_server_tools(
 ) -> tuple[ListToolsResult, ServerOutcome]:
     from mcp.types import ListToolsResult
 
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements
     from litellm.proxy.mcp_server.exceptions import MCPUpstreamAuthError
     from litellm.proxy.mcp_server.faults.list_outcomes import ServerListOk, classify_list_exception
     from litellm.proxy.mcp_server.operations import (
@@ -1007,12 +1011,11 @@ async def get_filtered_server_tools(
         tools: Final = page.tools
         filtered_tools = filter_tools_by_allowed_tools(tools, server)
 
-        with CatalogEntitlements.without_snapshot():
-            filtered_tools = await filter_tools_by_key_team_permissions(
-                tools=filtered_tools,
-                server_id=server.server_id,
-                user_api_key_auth=user_api_key_auth,
-            )
+        filtered_tools = await filter_tools_by_key_team_permissions(
+            tools=filtered_tools,
+            server_id=server.server_id,
+            user_api_key_auth=user_api_key_auth,
+        )
 
         from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
         from litellm.proxy.mcp_server.utils import strip_known_server_prefix
@@ -1244,7 +1247,7 @@ async def list_gateway_catalog(
     )
 
     from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
-    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import CatalogEntitlements, MCPRequestHandler
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
     from litellm.proxy.mcp_server.auth_profile_selection import (
         ProfileUnavailable,
         raise_unusable_profile,
@@ -1261,8 +1264,7 @@ async def list_gateway_catalog(
     context = replace(context, _caller=await MCPRequestHandler.refresh_catalog_authority(context.user_api_key_auth))
     params: Final = request.params or PaginatedRequestParams()
     if isinstance(request, ListToolsRequest):
-        with CatalogEntitlements().bind():
-            return await list_gateway_tools(context, params, log_list_tools_to_spendlogs=log_list_tools_to_spendlogs)
+        return await list_gateway_tools(context, params, log_list_tools_to_spendlogs=log_list_tools_to_spendlogs)
     caller: Final = context.user_api_key_auth
     scope: Final = context.mcp_servers
     client_ip: Final = context.client_ip
