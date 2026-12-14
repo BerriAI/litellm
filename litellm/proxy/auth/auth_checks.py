@@ -5204,16 +5204,12 @@ def _can_object_call_model(
     resolved_target: Final = isinstance(model, ResolvedModelTarget)
     compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
     global_or_router_alias_target: Final = (
-        None
-        if resolved_target
+        litellm.model_alias_map[model]
+        if not resolved_target and model in litellm.model_alias_map
         else (
-            litellm.model_alias_map[model]
-            if model in litellm.model_alias_map
-            else (
-                llm_router.registry().resolve(model, kind="alias")
-                if llm_router is not None and model in llm_router.registry().aliases()
-                else None
-            )
+            llm_router.registry().resolve(model, kind="alias")
+            if llm_router is not None and model in llm_router.registry().aliases()
+            else None
         )
     )
     after_team_alias: Final = (

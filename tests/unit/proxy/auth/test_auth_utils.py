@@ -7494,3 +7494,23 @@ async def test_resolve_per_request_model_group_alias_does_not_reapply_key_aliase
             user_api_key_dict=denied_key,
             llm_router=router,
         )
+
+
+@pytest.mark.asyncio
+async def test_per_request_group_alias_accepts_grant_for_the_group_served_by_the_router() -> None:
+    from litellm.proxy.common_request_processing import resolve_per_request_model_group_alias
+    from litellm.router import Router
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "served", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "<API_KEY>"}}
+        ],
+        model_group_alias={"regional": "served"},
+    )
+    target: Final = await resolve_per_request_model_group_alias(
+        requested_model="entry",
+        router_settings={"model_group_alias": {"entry": "regional"}},
+        user_api_key_dict=UserAPIKeyAuth(models=["entry", "served"]),
+        llm_router=router,
+    )
+    assert target == "regional"
