@@ -134,3 +134,40 @@ def test_first_class_video_fields_are_rejected_or_dropped(field: str) -> None:
     with pytest.raises(UnsupportedParamsError, match=field):
         config.map_openai_params({field: 1}, "video-model", False)
     assert config.map_openai_params({field: 1}, "video-model", True) == config.map_openai_params({}, "video-model", True)
+
+
+@pytest.mark.parametrize(
+    "input_reference",
+    ["https://example.com/cat.png", {"image_url": "https://example.com/cat.png"}],
+    ids=["url_string", "image_url_object"],
+)
+def test_video_create_request_forwards_a_url_input_reference_as_a_field_not_a_file_upload(
+    input_reference: object,
+) -> None:
+    data, files, _ = OpenAIVideoConfig().transform_video_create_request(
+        model="sora-2",
+        prompt="a cat",
+        api_base="https://api.openai.com/v1/videos",
+        video_create_optional_request_params={"input_reference": input_reference},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert data == {"model": "sora-2", "prompt": "a cat", "input_reference": input_reference}
+    assert list(files) == [], "a URL reference must not be uploaded as image bytes"
+
+
+def test_video_create_request_uploads_input_reference_bytes_as_a_file() -> None:
+    image: Final = b"\x89PNG\r\n\x1a\n"
+
+    data, files, _ = OpenAIVideoConfig().transform_video_create_request(
+        model="sora-2",
+        prompt="a cat",
+        api_base="https://api.openai.com/v1/videos",
+        video_create_optional_request_params={"input_reference": image},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert data == {"model": "sora-2", "prompt": "a cat"}
+    assert list(files) == [("input_reference", ("input_reference.png", image, "image/png"))]

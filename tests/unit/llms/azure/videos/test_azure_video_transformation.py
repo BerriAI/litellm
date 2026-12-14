@@ -2,7 +2,7 @@ import json
 import os
 import sys
 from typing import Any, Dict, Optional
-from unittest.mock import MagicMock, patch, Mock, mock_open
+from unittest.mock import MagicMock, patch, Mock
 import pytest
 import httpx
 
@@ -262,7 +262,7 @@ class TestAzureVideoConfig:
 
     def test_video_create_with_file_upload(self):
         """Test video creation with file upload (input_reference)."""
-        video_params = {"seconds": 10, "input_reference": "test_image.png"}
+        video_params = {"seconds": 10, "input_reference": b"fake image data"}
 
         litellm_params = GenericLiteLLMParams(
             model=self.model, api_base=self.api_base, api_key=self.api_key
@@ -271,17 +271,14 @@ class TestAzureVideoConfig:
         headers = {"Authorization": f"Bearer {self.api_key}"}
         api_base = f"{self.api_base}/openai/v1/videos"
 
-        # Mock file existence
-        with patch("os.path.exists", return_value=True):
-            with patch("builtins.open", mock_open(read_data=b"fake image data")):
-                data, files, url = self.config.transform_video_create_request(
-                    model=self.model,
-                    prompt="A video with reference image",
-                    api_base=api_base,
-                    video_create_optional_request_params=video_params,
-                    litellm_params=litellm_params,
-                    headers=headers,
-                )
+        data, files, url = self.config.transform_video_create_request(
+            model=self.model,
+            prompt="A video with reference image",
+            api_base=api_base,
+            video_create_optional_request_params=video_params,
+            litellm_params=litellm_params,
+            headers=headers,
+        )
 
         assert data["prompt"] == "A video with reference image"
         assert data["seconds"] == 10

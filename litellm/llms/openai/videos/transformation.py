@@ -197,13 +197,14 @@ class OpenAIVideoConfig(BaseVideoConfig):
         request_dict = cast(dict, video_create_request)
         request_dict = self._decode_character_ids_in_create_video_request(request_dict)
 
-        # Handle input_reference parameter if provided
         _input_reference: Final = video_create_optional_request_params.get("input_reference")
-        data_without_files: Final = {k: v for k, v in request_dict.items() if k not in ["input_reference"]}
+        is_reference_value: Final = isinstance(_input_reference, (str, Mapping))
+        data_without_files: Final = {
+            k: v for k, v in request_dict.items() if k != "input_reference" or is_reference_value
+        }
         files_list: Final[list[tuple[str, FileTypes]]] = []
 
-        # Handle input_reference parameter
-        if _input_reference is not None:
+        if _input_reference is not None and not is_reference_value:
             self._add_image_to_files(
                 files_list=files_list,
                 image=_input_reference,
