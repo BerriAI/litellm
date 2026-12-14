@@ -24,7 +24,7 @@ from integration._support.mcp import (
     tool_names,
 )
 from integration._support.process import owned_proxy
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from litellm.models.user import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
@@ -32,6 +32,7 @@ from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 pytestmark: Final = pytest.mark.shares_worker_state
 
 ADD: Final = {"a": 4, "b": 5}
+ENV_VAR_STATUS: Final = TypeAdapter(list[dict[str, JsonValue]])
 
 
 def _dashboard_ui_session_token(user_id: str) -> str:
@@ -97,6 +98,47 @@ def test_admin_can_grant_a_server_outside_their_personal_mcp_list(
         )
         assert granted.status_code == 200, granted.text
         assert {first, second}.intersection(_servers(proxy, recipient_session)) == {second}
+
+
+def test_admin_keys_bound_to_a_team_or_organization_keep_their_scoped_server_list(gateway: Gateway) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        granted: Final = register_mcp(scenario, peer, "granted" + uuid.uuid4().hex)
+        hidden: Final = register_mcp(scenario, peer, "hidden" + uuid.uuid4().hex)
+        admin: Final = scenario.user(user_role="proxy_admin", object_permission={"mcp_servers": [granted]})
+        team: Final = scenario.team(object_permission={"mcp_servers": [granted]})
+        organization: Final = scenario.organization()
+        team_key: Final = scenario.key(user_id=admin, team_id=team)
+        assert {granted, hidden}.intersection(_servers(gateway, team_key)) == {granted}
+        assert hidden not in _servers(gateway, scenario.key(user_id=admin, organization_id=organization))
+        assert {granted, hidden} <= _servers(gateway, scenario.key(user_id=admin)).keys()
+
+
+def test_admin_env_var_status_covers_servers_outside_their_personal_grant(gateway: Gateway) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        granted: Final = register_mcp(scenario, peer, "granted" + uuid.uuid4().hex)
+        needs_token: Final = register_mcp(
+            scenario,
+            peer,
+            "token" + uuid.uuid4().hex,
+            auth_type="none",
+            env_vars=[{"name": "USER_TOKEN", "scope": "user", "description": "per-user token"}],
+            static_headers={"Authorization": "Bearer ${USER_TOKEN}"},
+        )
+        grant: Final = {"mcp_servers": [granted]}
+        admin: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin", object_permission=grant))
+        member: Final = scenario.key(user_id=scenario.user(user_role="internal_user", object_permission=grant))
+
+        def missing(key: str) -> dict[str, JsonValue]:
+            response: Final = gateway.request("GET", "/v1/mcp/user-env-vars/status", key=key)
+            assert response.status_code == 200, response.text
+            return {
+                string_value(entry["server_id"]): entry["missing_count"]
+                for entry in ENV_VAR_STATUS.validate_json(response.content)
+                if entry["server_id"] in {granted, needs_token}
+            }
+
+        assert missing(admin) == {needs_token: 1}
+        assert missing(member) == {}
 
 
 def test_non_admin_key_cannot_create_edit_or_delete_servers(gateway: Gateway) -> None:
