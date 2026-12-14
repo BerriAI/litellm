@@ -72,7 +72,7 @@ A successful restore writes version 4, based on version 3 and restored from vers
 
 With change requests enabled and database-backed agents loaded, each lookup of a database agent for invocation reads the writer. This covers a peer that recently cached a miss or still has an older agent in memory. An ID lookup uses one query. A name lookup first checks for a matching ID and then checks the name. A single invocation can perform several lookups. Configuration-only agents continue to use the registry.
 
-Measure writer query volume, pool saturation and tail latency during the pilot. The writer must be available to serve these lookups. A completed deployment cannot change the configuration already being used by an in-flight invocation.
+Measure writer query volume, pool saturation, and tail latency during the pilot. The writer must be available to serve these lookups. A completed deployment cannot change the configuration already being used by an in-flight invocation.
 
 ## Roll out and recover
 
@@ -91,7 +91,7 @@ general_settings:
 
 Leave delegation off while preparing the database. The reviewer queue searches the membership JSON on each team. A limit of 100 proposals bounds the response size but does not bound the number of teams scanned.
 
-Before enabling delegation on a large installation, have the database operator check for an equivalent valid GIN index in the proxy schema. If none exists, rehearse this build on a production-sized copy. Run it outside a transaction with the proxy schema on the search path. Allow for extra disk, WAL, replication lag and team update cost. This optional index is operator-managed. The standard migration does not create it.
+Before enabling delegation on a large installation, have the database operator check for an equivalent valid GIN index in the proxy schema. If none exists, rehearse this build on a production-sized copy. Run it outside a transaction with the proxy schema on the search path. Allow for extra disk, WAL, replication lag, and team update cost. This optional index is operator-managed. The standard migration does not create it.
 
 ```sql
 CREATE INDEX CONCURRENTLY "LiteLLM_TeamTable_review_members_gin"
