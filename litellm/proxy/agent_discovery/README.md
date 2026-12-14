@@ -4,7 +4,7 @@ This branch adds an opt-in, admin-only inventory. Finding an agent does not crea
 
 ## Run locally
 
-Use a non-root Linux shell with Git, Bash, curl, uv and Node.js. Install Helm 3 to run the suite. The launcher builds the current checkout and its native extension in a disposable uv environment. Install the repository Rust toolchain first. It creates a temporary PostgreSQL cluster, binds only to loopback and removes the cluster when the command exits. Use a private workstation since the temporary database trusts local connections. No cloud account or model key is needed.
+Use a non-root Linux shell with Git, Bash, curl, uv and Node.js. Install Helm 3 and AWS Emulator on PATH to run the suite. The integration tests start private loopback emulators. Missing the binary fails those tests. The launcher builds the current checkout and its native extension in a disposable uv environment. Install the repository Rust toolchain first. It creates a temporary PostgreSQL cluster, binds only to loopback and removes the cluster when the command exits. Use a private workstation since the temporary database trusts local connections. No cloud account or model key is needed.
 
 ```bash
 bash tests/integration/agent_discovery/run.sh --hold
@@ -30,7 +30,7 @@ bash tests/integration/agent_discovery/run.sh --pairs 10
 
 ## Deploy from Git
 
-The feature is off by default. Build the branch image before enabling the worker. Set `discovery.image` to a fully qualified worker image to update it independently of the gateway. Include the proxy dependencies, `google-auth[requests]`, the discovery package and its `schema.sql`. The stock 1.113.3 image does not contain this feature.
+The feature is off by default. A rolling update needs capacity for one extra worker and its database sessions. Keep the installation UUID stable and set a higher revision on each upgrade, even when omitting the source map. An omitted map is reconciled as empty and retains existing sources. Build the branch image before enabling the worker. Set `discovery.image` to a fully qualified worker image to update it independently of the gateway. Include the proxy dependencies, `google-auth[requests]`, the discovery package and its `schema.sql`. The stock 1.113.3 image does not contain this feature.
 
 1. Create a dedicated Postgres database and role. Give this role access only to its own database. The worker installs the packaged [scheduler migration](../../proxy-extras/litellm_proxy_extras/migrations/20261105000000_scheduled_job_runs/migration.sql) and initializes its own schema on startup. Read [installation and rollback](MIGRATION.md) before an upgrade. A separate database server gives stronger isolation than two databases on the same host.
 2. Provide a Kubernetes Secret with keys `databaseUrl` and `adminToken`. Use a standard Postgres URL compatible with psycopg and Prisma, and an independent random token of at least 32 ASCII characters. Keep these values out of Git and Terraform state. The existing gateway master key is not used.
@@ -72,7 +72,7 @@ The new Service handles every route below under `/v1/discovery`. Use the bearer 
 | GET | /sources?limit=100&offset=0 | List scopes, last successful scan and errors |
 | GET | /sources/{name} | Read a source |
 | PUT | /sources/{name} | Create or replace a full API-managed definition |
-| DELETE | /sources/{name} | Remove a source and its inventory |
+| DELETE | /sources/{name}?expected_revision=R | Remove a manual source and its inventory at revision R |
 | POST | /sources/{name}/sync | Request a run while idle and outside cooldown |
 | GET | /sources/{name}/runs | Show the latest 20 runs |
 | GET | /resources?limit=100&offset=0 | Read the published inventory |
@@ -81,7 +81,7 @@ Helm releases use the release revision by default. When rendering standalone man
 
 Pass the generation returned by /resources or /sources on every subsequent page of that collection. The viewer uses the first page's active_scan as generation. Restart at offset zero on HTTP 409. Changes to a revision or scan status also invalidate traversal. Time-based freshness is computed at read time. Use a new name to change provider or scope. The minimum interval is 60 seconds. A disabled source keeps its last successful inventory. Omitting a source leaves its schedule, history and inventory intact, including with an empty configuration. Set DISCOVERY_INSTALLATION to a unique stable UUID and DISCOVERY_REVISION to an increasing positive integer for managed definitions. Never share an installation ID between releases. A worker can claim a managed source only when its installation matches. Unmanaged API sources belong to the database as a whole. Use separate databases for administrative isolation. Replaying an older manifest leaves newer stored revisions intact. Retired names remain retired even if present in a newer manifest. To roll back a definition, apply the desired settings with a fresh, higher revision.
 
-For a conditional edit to a manual source, read its revision and pass `expected_revision` on the PUT. A concurrent edit or delete and recreate returns HTTP 409. Omitting that parameter keeps last-writer-wins behavior. Manual deletion can hold the source lock across multiple cleanup batches.
+To delete a manual source, read its current revision and supply it as `expected_revision`. Missing revisions return HTTP 422. Stale revisions return HTTP 409, including after deletion and recreation. For a conditional edit to a manual source, read its revision and pass `expected_revision` on the PUT. A concurrent edit or delete and recreate returns HTTP 409. Omitting that parameter keeps last-writer-wins behavior. Manual deletion can hold the source lock across multiple cleanup batches.
 
 To retire a managed source, remove it from configuration and use the worker admin token to PUT /v1/discovery/sources/{name}/retirement?retired=true&expected_revision=N with the current source revision. This cancels outstanding scans, suspends polling and keeps the last snapshot and run records. Inspect discovery.lifecycle for transitions. To restore, repeat with retired=false and the new revision. Polling resumes under the previous schedule. Lifecycle actions advance the admin revision independently of the Helm release number. Read the current admin revision before each action. Keep increasing the release number for configuration changes. Normal seven-day run collection resumes on recovery. Removing the Deployment stops polling and leaves the database intact. Helm reconciliation cannot overwrite API sources. The API cannot edit Helm sources.
 
@@ -107,7 +107,7 @@ Build the dashboard from this branch. Its public assets include the discovery pa
 | DISCOVERY_UI_SOURCE | One source name from the worker |
 | DISCOVERY_VIEW_TOKEN | Reference the worker Secret's independent viewToken key |
 
-Enable discovery.viewerEnabled on the worker. For HTTPS, the proxy verifies the worker using the configured SSL_CERT_FILE or SSL_CERT_DIR. Without either override it trusts the bundled and system roots. Restart the proxy to pick up a changed trust store. Open /ui/agents/discovery/ and verify the displayed backend before entering a proxy admin or read-only admin key. For separate UI hosting, configure the dashboard runtime backend URL over HTTPS and allow your UI origin on the gateway. The page refreshes while visible every ten seconds and shows 25 agents per page. Publication of a new scan returns the viewer to page one. Lock the page to clear the key.
+After enabling discovery.viewerEnabled on the worker, configure the proxy reader. Proxy administrators and read-only administrators can open Agent discovery from the Agents page. Use HTTPS or a local port forward. Keep DISABLE_ADMIN_UI off to use this view. For HTTPS, the proxy verifies the worker using the configured SSL_CERT_FILE or SSL_CERT_DIR. Without either override it trusts the bundled and system roots. Restart the proxy to pick up a changed trust store. Open /ui/agents/discovery/ and verify the displayed backend before entering a proxy admin or read-only admin key. For separate UI hosting, configure the dashboard runtime backend URL over HTTPS and allow your UI origin on the gateway. The page refreshes while visible every ten seconds and shows 25 agents per page. Publication of a new scan returns the viewer to page one. Lock the page to clear the key.
 
 The page compares one cloud inventory with the local registered count. The last snapshot is stale when the scheduled interval has elapsed, the definition changed, the source was paused or retired, or a scan failed. Only a completed scan clears the refresh requirement. A non-stale completed inventory shows Ungoverned in this database only when the local registry is empty and a fresh read from the primary gateway database confirms zero registrations. With unavailable or incomplete evidence, including any unrelated registration, governance stays unknown. Confirm the resource ID manually. A cloud display name alone cannot establish identity. Discovery grants no access and cannot determine whether another gateway governs the same agent.
 
@@ -125,6 +125,6 @@ LITELLM_LOCAL_MODEL_COST_MAP=True python -m pytest --noconftest -q -rs tests/int
 The test starts a fresh loopback emulator with a temporary home, checks the
 emulated account, then uses the worker page reader to compare IDs and versions
 across creation, pagination, update and deletion. It verifies MCP exclusion
-and checks cleanup independently through the SDK. A missing executable skips
-this integration case. A skip leaves emulator coverage incomplete. No cloud
+and checks cleanup independently through the SDK. A missing executable fails
+this integration case. No cloud
 account is needed. The contract unit suite uses in-memory inputs only.

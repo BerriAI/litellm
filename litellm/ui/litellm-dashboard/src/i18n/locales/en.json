@@ -1009,6 +1009,7 @@
         "title": "How do agents authenticate?",
         "description": "Agents can authenticate with a Virtual Key or a trusted identity provider using JWT. Configure an identity binding when adding or editing an agent. JWT authentication does not require a Virtual Key."
       },
+      "discovery": "Agent discovery",
       "addAgent": "Add New Agent",
       "deleteDialog": {
         "title": "Delete Agent",

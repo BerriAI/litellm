@@ -5,6 +5,29 @@ import os
 from datetime import datetime, timezone
 
 from playwright.sync_api import Page, expect, sync_playwright
+from pydantic import BaseModel
+
+
+class Agent(BaseModel):
+    id: str
+    name: str
+
+
+class Inventory(BaseModel):
+    active_scan: str
+    published_at: str
+    agents: tuple[Agent, ...]
+    stale: bool
+    enabled: bool
+    retired: bool
+    last_error: str | None
+
+
+class Snapshot(BaseModel):
+    inventory: Inventory
+    database_backed: bool
+    database_empty: bool | None
+    registered: int
 
 
 def check(page: Page) -> None:
@@ -21,27 +44,27 @@ def check(page: Page) -> None:
         page.get_by_role("button", name="Open inventory").click()
     assert response.value.status == 200
     assert response.value.headers["cache-control"] == "no-store"
-    snapshot = response.value.json()
-    assert snapshot["inventory"]["active_scan"]
-    published = datetime.fromisoformat(snapshot["inventory"]["published_at"]).astimezone(timezone.utc)
+    snapshot = Snapshot.model_validate_json(response.value.body())
+    inventory = snapshot.inventory
+    assert inventory.active_scan
+    published = datetime.fromisoformat(inventory.published_at).astimezone(timezone.utc)
     expect(page.locator("#updated")).to_contain_text(published.strftime("%Y-%m-%d %H:%M:%S UTC"))
     rows = page.locator("#rows tr")
-    expect(rows).to_have_count(len(snapshot["inventory"]["agents"]))
+    expect(rows).to_have_count(len(inventory.agents))
     assert rows.count() > 0
-    index = next(i for i, row in enumerate(snapshot["inventory"]["agents"]) if row["id"] == expected)
+    index = next(i for i, row in enumerate(inventory.agents) if row.id == expected)
     row = rows.nth(index)
-    expect(row.locator(".name")).to_have_text(snapshot["inventory"]["agents"][index]["name"])
+    expect(row.locator(".name")).to_have_text(inventory.agents[index].name)
     row.get_by_role("button", name="View details").click()
     expect(page.locator("#facts").get_by_text(expected, exact=True)).to_have_count(1)
-    inventory = snapshot["inventory"]
     absent = (
-        snapshot["database_backed"]
-        and snapshot["database_empty"] is True
-        and snapshot["registered"] == 0
-        and inventory["stale"] is False
-        and inventory["enabled"]
-        and not inventory["retired"]
-        and not inventory["last_error"]
+        snapshot.database_backed
+        and snapshot.database_empty is True
+        and snapshot.registered == 0
+        and inventory.stale is False
+        and inventory.enabled
+        and not inventory.retired
+        and not inventory.last_error
     )
     expect(page.locator("#detail-status")).to_have_text("Ungoverned in this database" if absent else "Unknown")
     expect(page.locator("#explain")).to_contain_text("Other gateways" if absent else "local count cannot establish")

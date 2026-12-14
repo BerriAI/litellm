@@ -101,8 +101,8 @@ def _sources(app: APIRouter, store: Inventory) -> None:
 
     app.put("/v1/discovery/sources/{name}/retirement")(_retirement)
 
-    def _delete(name: Name) -> Mapping[str, object]:
-        store.delete(name)
+    def _delete(name: Name, expected_revision: int = Query(ge=1)) -> Mapping[str, object]:
+        store.delete(name, expected_revision)
         return {"deleted": name}
 
     app.delete("/v1/discovery/sources/{name}")(_delete)

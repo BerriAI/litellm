@@ -432,6 +432,7 @@ async def agent_discovery_inventory(
 ) -> JSONResponse:
 
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+    from litellm.proxy.common_utils.admin_ui_utils import is_admin_ui_disabled
     from litellm.proxy.proxy_server import prisma_client
 
     if user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY):
@@ -441,6 +442,8 @@ async def agent_discovery_inventory(
     source: Final = os.getenv("DISCOVERY_UI_SOURCE")
     token: Final = os.getenv("DISCOVERY_VIEW_TOKEN")
     transport: Final = getattr(request.state, "inventory_transport", None)
+    if is_admin_ui_disabled():
+        raise HTTPException(404, "Admin UI disabled")
     if not endpoint or not source or not token:
         raise HTTPException(404, "Agent discovery is not configured")
     if transport is None:

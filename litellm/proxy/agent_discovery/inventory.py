@@ -69,10 +69,9 @@ class Inventory(Store):
             return claim
 
     def _consume(self, conn: Connection, claim: Claim) -> DictRow | None:
-        # PostgreSQL can evaluate the lease predicate before waiting on an unchanged row.
-        # Lock first so a wait crossing the deadline cannot admit an expired claim.
+        # Either lock can block past expiry. Check the owner, scan, epoch and clock only after both waits.
         conn.execute("SELECT name FROM discovery.source WHERE name = %s FOR UPDATE", (claim.name,))
-        # The scan UUID prevents an old claim matching a deleted and recreated source.
+        conn.execute("SELECT singleton FROM discovery.publication FOR UPDATE")
         return conn.execute(
             """UPDATE discovery.source SET epoch = epoch + 1, lease_until = NULL
                WHERE name = %s AND epoch = %s AND scan = %s AND lease_until > clock_timestamp()
