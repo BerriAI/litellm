@@ -972,3 +972,37 @@ async def test_a_request_cannot_change_its_router_budget_charge_by_naming_a_bill
 
     assert honest is not None and honest > 0
     assert await limiter._get_current_provider_spend("gemini") == pytest.approx(2 * honest)
+
+
+@pytest.mark.asyncio
+async def test_a_provider_window_opened_before_redis_was_attached_gives_way_to_the_shared_one(
+    disable_budget_sync: None,
+) -> None:
+    from fakeredis import FakeRedis as FakeSyncRedis
+    from fakeredis import FakeServer
+    from fakeredis.aioredis import FakeRedis
+
+    from litellm.caching.redis_cache import RedisCache
+
+    server: Final = FakeServer()
+    client: Final = FakeRedis(server=server)
+    redis_cache: Final = RedisCache(
+        host="router-late-redis-fixture", connection_pool=FakeSyncRedis(server=server).connection_pool
+    )
+    litellm.in_memory_llm_clients_cache.set_cache(key=redis_cache._get_async_client_cache_key(), value=client)
+    await client.set("provider_budget_start_time:openai", "1000.0")
+    cache: Final = DualCache()
+    limiter: Final = RouterBudgetLimiting(
+        dual_cache=cache,
+        provider_budget_config={"openai": {"budget_limit": 100, "time_period": "1d"}},
+        clock=lambda: 5000.0,
+    )
+    await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+    assert await cache.async_get_cache("provider_budget_start_time:openai") == 5000.0
+
+    cache.attach_redis_cache(redis_cache)
+    limiter.reopen_provider_budgets_from_shared_cache()
+    await asyncio.gather(*(task for task in asyncio.all_tasks() if task is not asyncio.current_task()))
+
+    assert await cache.async_get_cache("provider_budget_start_time:openai") == 1000.0
+    assert float(await client.get("provider_budget_start_time:openai")) == 1000.0

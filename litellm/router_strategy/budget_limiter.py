@@ -988,6 +988,16 @@ class RouterBudgetLimiting(CustomLogger):
 
             verbose_router_logger.debug("Initalized Provider budget config: %s", self.provider_budget_config)
 
+    def reopen_provider_budgets_from_shared_cache(self) -> None:
+        """
+        Called once Redis is attached to `dual_cache`. A window opened in memory before then would hide the
+        one the other workers share, so drop it and read or open the shared one.
+        """
+        for provider, config in (self.provider_budget_config or {}).items():
+            self.dual_cache.in_memory_cache.delete_cache(f"provider_budget_start_time:{provider}")
+            self.dual_cache.in_memory_cache.delete_cache(f"provider_spend:{provider}:{config.budget_duration}")
+        self._init_provider_budgets()
+
     def _init_deployment_budgets(
         self,
         model_list: Sequence[Mapping[str, object]] | None = None,
