@@ -522,24 +522,40 @@ def _layer_decoders() -> MappingProxyType[str, Callable[[bytes], Callable[[bytes
 _LAYER_DECODERS: Final = _layer_decoders()
 
 
+def _lzw_coding(codings: tuple[str, ...], data: bytes) -> str | None:
+    lzw: Final = next((coding for coding in codings if coding in _LZW_CODINGS), None)
+    return lzw if data.startswith(_LZW_MAGIC) else None
+
+
 def _undecodable_coding(codings: tuple[str, ...], first_chunk: bytes) -> str | None:
-    if codings and codings[-1] in _LZW_CODINGS and first_chunk.startswith(_LZW_MAGIC):
-        return codings[-1]
-    return next(
+    return _lzw_coding(codings, first_chunk) or next(
         (coding for coding in codings if coding in _CODINGS_NEEDING_A_PACKAGE and coding not in _LAYER_DECODERS), None
     )
 
 
+def _undecodable(coding: str) -> ImageFetchError:
+    return ImageFetchError(
+        f"Error: The media body is {coding}-encoded, and no {coding} decoder that limits its output is installed"
+    )
+
+
+def _content_labels(response: Response) -> tuple[str, ...]:
+    return tuple(label.lower() for label in response.headers.get_list("content-encoding", split_commas=True))
+
+
 def _content_codings(response: Response, first_chunk: bytes) -> tuple[str, ...]:
-    labels: Final = response.headers.get_list("content-encoding", split_commas=True)
-    codings: Final = tuple(label.lower() for label in labels)
+    codings: Final = _content_labels(response)
     undecodable: Final = _undecodable_coding(codings, first_chunk)
     if undecodable is not None:
-        raise litellm.ImageFetchError(
-            f"Error: The media body is {undecodable}-encoded, "
-            f"and no {undecodable} decoder that limits its output is installed"
-        )
+        raise _undecodable(undecodable)
     return tuple(coding for coding in codings if coding in _LAYER_DECODERS)
+
+
+def _without_lzw_body(response: Response, decoded: bytes) -> bytes:
+    lzw: Final = _lzw_coding(_content_labels(response), decoded)
+    if lzw is not None:
+        raise _undecodable(lzw)
+    return decoded
 
 
 @dataclass(slots=True)
@@ -609,7 +625,7 @@ def _body_within(response: Response, max_bytes: int, deadline: float) -> bytes:
         body.extend(decoded.data)
         if decoded.finished or len(body) >= max_bytes:
             break
-    return _decoded_layers(codings, bytes(body), max_bytes)
+    return _without_lzw_body(response, _decoded_layers(codings, bytes(body), max_bytes))
 
 
 @dataclass(frozen=True, slots=True)
@@ -658,7 +674,7 @@ async def _async_decoded_prefix(response: Response, max_bytes: int, max_wire_byt
         body.extend(decoded.data)
         if decoded.finished or len(body) >= max_bytes:
             break
-    return _decoded_layers(codings, bytes(body), max_bytes)
+    return _without_lzw_body(response, _decoded_layers(codings, bytes(body), max_bytes))
 
 
 @dataclass(frozen=True, slots=True)

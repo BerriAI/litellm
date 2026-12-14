@@ -10,7 +10,7 @@ import time
 import tracemalloc
 import uuid
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import reduce
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +20,7 @@ from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
-from httpx import AsyncClient, Client, MockTransport, Request, Response
+from httpx import AsyncClient, Client, Headers, MockTransport, Request, Response
 
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -975,6 +975,7 @@ def _gzip_over_zstd(data: bytes) -> bytes:
         ("gzip, identity", gzip.compress),
         ("compress", _unencoded),
         ("x-compress", _unencoded),
+        ("compress, gzip", gzip.compress),
         ("br", _brotli),
         ("zstd", _zstd),
         ("gzip, gzip", _gzip_twice),
@@ -1073,7 +1074,7 @@ async def test_a_download_with_a_byte_limit_applies_it_to_a_response_its_client_
         await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY) - 1)
 
 
-def _serve_stream(monkeypatch, mode: str, headers: dict[str, str], chunks: Callable[[], Iterator[bytes]]) -> None:
+def _serve_stream(monkeypatch, mode: str, headers: Mapping[str, str], chunks: Callable[[], Iterator[bytes]]) -> None:
     async def streamed():
         for chunk in chunks():
             yield chunk
@@ -1089,7 +1090,7 @@ def _serve_stream(monkeypatch, mode: str, headers: dict[str, str], chunks: Calla
     monkeypatch.setattr(litellm, "module_level_aclient", AsyncHTTPHandler(client=AsyncClient(transport=async_transport)))
 
 
-def _serve_chunks(monkeypatch, mode: str, headers: dict[str, str], *chunks: bytes) -> None:
+def _serve_chunks(monkeypatch, mode: str, headers: Mapping[str, str], *chunks: bytes) -> None:
     _serve_stream(monkeypatch, mode, headers, lambda: iter(chunks))
 
 
@@ -1375,14 +1376,32 @@ async def test_a_download_with_a_byte_limit_refuses_a_body_in_a_coding_no_instal
         await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(PNG_BODY))
 
 
-@pytest.mark.parametrize("mode", ("sync", "async"))
-@pytest.mark.parametrize("encoding", ("compress", "x-compress"))
-async def test_a_download_with_a_byte_limit_refuses_an_lzw_body_it_cannot_decode(monkeypatch, mode, encoding):
-    body: Final = b"\x1f\x9d\x90" + PNG_BODY
-    _serve_chunks(monkeypatch, mode, {"content-type": "image/png", "content-encoding": encoding}, body)
+_LZW_BODY: Final = b"\x1f\x9d\x90" + PNG_BODY
 
-    with pytest.raises(litellm.ImageFetchError, match=f"no {encoding} decoder"):
-        await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(body))
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize(
+    ("content_encodings", "encode", "lzw_coding"),
+    (
+        (("compress",), _unencoded, "compress"),
+        (("x-compress",), _unencoded, "x-compress"),
+        (("compress, identity",), _unencoded, "compress"),
+        (("gzip, compress",), _unencoded, "compress"),
+        (("compress, gzip",), gzip.compress, "compress"),
+        (("x-compress, gzip, gzip",), _gzip_twice, "x-compress"),
+        (("compress", "gzip"), gzip.compress, "compress"),
+    ),
+)
+async def test_a_download_with_a_byte_limit_refuses_an_lzw_body_it_cannot_decode(
+    monkeypatch, mode, content_encodings, encode, lzw_coding
+):
+    headers: Final = Headers(
+        [("content-type", "image/png"), *(("content-encoding", coding) for coding in content_encodings)]
+    )
+    _serve_chunks(monkeypatch, mode, headers, encode(_LZW_BODY))
+
+    with pytest.raises(litellm.ImageFetchError, match=f"no {lzw_coding} decoder"):
+        await _convert_url(mode, f"https://media.example.com/{uuid.uuid4()}.png", max_bytes=len(_LZW_BODY))
 
 
 def test_inline_remote_media_stops_a_budgeted_download_still_arriving_when_its_timeout_passes(probe_server):
