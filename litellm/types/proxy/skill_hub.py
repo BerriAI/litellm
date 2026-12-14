@@ -1,14 +1,22 @@
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Literal, TypeAlias
+from typing import Final, Literal, TypeAlias
 
 from pydantic import ConfigDict, Field, SecretStr
+from pydantic.json_schema import JsonDict
 
 from litellm.models.skill_submission import SubmissionOperation, SubmissionStatus
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.claude_code_endpoints import PluginAuthor
 
 SkillHostKind: TypeAlias = Literal["github", "gitlab"]
+
+CREATE_VISIBILITY_DESCRIPTION: Final = (
+    "Create the skill as 'public' (default) or 'private'. "
+    "Private skills stay out of public discovery and are visible only to admins and keys granted the skill"
+)
+CREATE_VISIBILITY_VALUES: Final = ("public", "private")
+CREATE_VISIBILITY_SCHEMA: Final[JsonDict] = {"enum": list(CREATE_VISIBILITY_VALUES)}
 
 SkillSortField: TypeAlias = Literal[
     "name",
@@ -87,6 +95,9 @@ class SkillHubUpload(LiteLLMBaseModel):
 
 class SkillHubRegistration(SkillHubUpload):
     source: Mapping[str, str] = Field(description="Repository or HTTPS archive source reference")
+    visibility: str = Field(
+        "public", description=CREATE_VISIBILITY_DESCRIPTION, json_schema_extra=CREATE_VISIBILITY_SCHEMA
+    )
 
 
 class ImportSkillRequest(LiteLLMBaseModel):
@@ -115,6 +126,9 @@ class ImportSkillRequest(LiteLLMBaseModel):
     )
     version: str | None = Field(None, description="Semantic version, or omit/null to start at 1.0.0")
     metadata: SkillHubUpload | None = Field(None, description="Optional registry name and metadata overrides")
+    visibility: str = Field(
+        "public", description=CREATE_VISIBILITY_DESCRIPTION, json_schema_extra=CREATE_VISIBILITY_SCHEMA
+    )
 
 
 class RefreshSkillRequest(LiteLLMBaseModel):

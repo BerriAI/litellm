@@ -92,6 +92,9 @@ from litellm.types.proxy.claude_code_endpoints import (
 )
 from litellm.types.proxy.discovery_endpoints.agent_skills_endpoints import AgentSkillsIndexEntry
 from litellm.types.proxy.skill_hub import (
+    CREATE_VISIBILITY_DESCRIPTION,
+    CREATE_VISIBILITY_SCHEMA,
+    CREATE_VISIBILITY_VALUES,
     ImportSkillRequest,
     RefreshSkillRequest,
     SkillHubAgentSkill,
@@ -422,16 +425,31 @@ async def upload_skill(
     file: Annotated[UploadFile, File(description="Agent Skills ZIP with SKILL.md and optional supporting files")],
     version: Annotated[str | None, Form()] = None,
     metadata: Annotated[Json[SkillHubUpload] | None, Form(description="Optional JSON registry metadata")] = None,
+    visibility: Annotated[
+        str,
+        Form(description=CREATE_VISIBILITY_DESCRIPTION, json_schema_extra=CREATE_VISIBILITY_SCHEMA),
+    ] = "public",
 ) -> SkillHubMutationResponse:
     """Publish a portable skill while retaining Claude marketplace compatibility."""
+    enabled: Final = _creation_enabled(visibility, caller)
     store: Final = _require_store(uploads)
     content: Final = await read_skill_zip(file)
     archive: Final = await asyncio.to_thread(build_agent_skill_archive, content)
     if archive is None:
         if metadata is not None:
-            return await _publish_legacy_upload(request, store, submissions, caller, content, metadata, version)
+            return await _publish_legacy_upload(
+                request, store, submissions, caller, content, metadata, version, enabled
+            )
         raise HTTPException(422, "Upload a valid Agent Skill with name and description in SKILL.md")
-    return await _publish(request, store, submissions, caller, archive, version, None, metadata)
+    return await _publish(request, store, submissions, caller, archive, version, None, metadata, enabled=enabled)
+
+
+def _creation_enabled(visibility: str, caller: UserAPIKeyAuth) -> bool:
+    if visibility not in CREATE_VISIBILITY_VALUES:
+        raise HTTPException(400, "visibility must be 'public' or 'private'")
+    if visibility == "private" and not is_proxy_admin(caller):
+        raise HTTPException(403, "Only proxy admins may create private skills")
+    return visibility == "public"
 
 
 async def read_skill_zip(file: UploadFile) -> bytes:
@@ -457,12 +475,13 @@ async def _publish_legacy_upload(
     content: bytes,
     metadata: SkillHubUpload,
     version: str | None,
+    enabled: bool,
 ) -> SkillHubMutationResponse:
     existing: Final = await write_target(metadata.name, False, store, caller)
     if isinstance(existing, SkillMutationError):
         raise HTTPException(existing.status, existing.message)
     publication: Final = await _prepare_legacy_upload(request, content, metadata, version, caller.user_id)
-    return await _mutate(request, publication, existing, store, submissions, caller)
+    return await _mutate(request, replace(publication, enabled=enabled), existing, store, submissions, caller)
 
 
 async def _prepare_legacy_upload(
@@ -517,13 +536,15 @@ async def import_skill(
     client: Annotated[httpx.AsyncClient, Depends(import_http_client)],
 ) -> SkillHubMutationResponse:
     """Register a source reference, or import a GitHub, GitLab, skills.sh, or self-hosted Git URL as a cached copy."""
+    enabled: Final = _creation_enabled(body.visibility, caller)
     if isinstance(body, SkillHubRegistration):
         return await _register_reference(
             request,
             _require_store(uploads),
             submissions,
             caller,
-            RegisterPluginRequest.model_validate(body.model_dump()),
+            RegisterPluginRequest.model_validate(body.model_dump(exclude={"visibility"})),
+            enabled,
         )
     store: Final = _require_store(uploads)
     archive, parsed_source = await _import_archive_with_source(body, client)
@@ -541,7 +562,7 @@ async def import_skill(
         else canonical
     )
     return await _publish(
-        request, store, submissions, caller, archive, body.version, body.url, body.metadata, import_source
+        request, store, submissions, caller, archive, body.version, body.url, body.metadata, import_source, enabled
     )
 
 
@@ -655,6 +676,7 @@ async def _register_reference(
     submissions: SkillSubmissionStore | None,
     caller: UserAPIKeyAuth,
     body: RegisterPluginRequest,
+    enabled: bool,
 ) -> SkillHubMutationResponse:
     validate_plugin_source(body.source)
     existing: Final = await write_target(body.name, False, store, caller)
@@ -666,6 +688,7 @@ async def _register_reference(
         description=body.description,
         manifest=build_plugin_manifest(body.name, body),
         created_by=caller.user_id,
+        enabled=enabled,
     )
     return await _mutate(request, publication, existing, store, submissions, caller)
 
@@ -680,6 +703,7 @@ async def _publish(
     origin: str | None,
     metadata: SkillHubUpload | None = None,
     import_source: SkillImportSource | None = None,
+    enabled: bool = True,
 ) -> SkillHubMutationResponse:
     existing: Final = await write_target(
         metadata.name if metadata else archive.declared_name or "", False, store, caller
@@ -695,7 +719,7 @@ async def _publish(
         metadata,
         import_source,
     )
-    return await _mutate(request, publication, existing, store, submissions, caller)
+    return await _mutate(request, replace(publication, enabled=enabled), existing, store, submissions, caller)
 
 
 async def _mutate(

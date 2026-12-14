@@ -62761,6 +62761,16 @@
                 }
               ],
               "title": "Version"
+            },
+            "visibility": {
+              "default": "public",
+              "description": "Create the skill as 'public' (default) or 'private'. Private skills stay out of public discovery and are visible only to admins and keys granted the skill",
+              "enum": [
+                "public",
+                "private"
+              ],
+              "title": "Visibility",
+              "type": "string"
             }
           },
           "required": [
@@ -62874,6 +62884,16 @@
               ],
               "description": "Semantic version, or omit/null to start at 1.0.0",
               "title": "Version"
+            },
+            "visibility": {
+              "default": "public",
+              "description": "Create the skill as 'public' (default) or 'private'. Private skills stay out of public discovery and are visible only to admins and keys granted the skill",
+              "enum": [
+                "public",
+                "private"
+              ],
+              "title": "Visibility",
+              "type": "string"
             }
           },
           "required": [
@@ -63476,6 +63496,16 @@
               "default": "1.0.0",
               "description": "Semantic version, defaults to 1.0.0 on creation",
               "title": "Version"
+            },
+            "visibility": {
+              "default": "public",
+              "description": "Create the skill as 'public' (default) or 'private'. Private skills stay out of public discovery and are visible only to admins and keys granted the skill",
+              "enum": [
+                "public",
+                "private"
+              ],
+              "title": "Visibility",
+              "type": "string"
             }
           },
           "required": [

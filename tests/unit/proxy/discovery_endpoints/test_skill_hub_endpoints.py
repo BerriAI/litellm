@@ -2181,9 +2181,7 @@ async def test_refresh_survives_second_skill_added_to_upstream_repo(
         f"skills/{NAME}/SKILL.md": (
             f"---\nname: {NAME}\ndescription: Updated in multi-skill repo.\n---\n\nVersion 2 body.\n"
         ).encode(),
-        "skills/second-skill/SKILL.md": (
-            b"---\nname: second-skill\ndescription: Added later.\n---\n\nOther skill.\n"
-        ),
+        "skills/second-skill/SKILL.md": (b"---\nname: second-skill\ndescription: Added later.\n---\n\nOther skill.\n"),
     }
     hub.upstream.return_value = httpx.Response(200, content=_zip(multi_skill_v2, "skills-main/"))
     refreshed: Final = await hub.client.post(f"{HUB}/{NAME}/refresh", headers=_headers(MASTER_KEY))
@@ -2391,3 +2389,89 @@ async def test_refresh_browser_url_ref_override_persists_winning_candidate_path(
     )
     assert second_refresh.status_code == 200, second_refresh.text
     assert second_refresh.json()["version"] == "1.0.2"
+
+
+async def _create_with_visibility(
+    hub: HubClient, operation: str, visibility: str | None, key: str = MASTER_KEY
+) -> httpx.Response:
+    hub.upstream.return_value = httpx.Response(200, content=_zip(FILES, "repo-revision/"))
+    requested: Final = {"visibility": visibility} if visibility is not None else {}
+    if operation == "upload":
+        return await hub.client.post(
+            f"{HUB}/upload",
+            headers=_headers(key),
+            data=requested,
+            files={"file": ("notes.zip", _zip(FILES), "application/zip")},
+        )
+    body: Final = (
+        {"url": "https://github.com/synthetic-author/notes-library"}
+        if operation == "import"
+        else {"name": NAME, "source": {"source": "url", "url": "https://gitlab.com/example/skills"}}
+    )
+    return await hub.client.post(f"{HUB}/import", headers=_headers(key), json={**body, **requested})
+
+
+@pytest.mark.parametrize("operation", ("upload", "import", "register"))
+@pytest.mark.parametrize("visibility, public", ((None, True), ("public", True), ("private", False)))
+async def test_creation_visibility_is_applied_in_the_creating_write(
+    hub: HubClient, operation: str, visibility: str | None, public: bool
+) -> None:
+    created: Final = await _create_with_visibility(hub, operation, visibility)
+    assert created.status_code == 200, created.text
+    assert created.json()["visibility"] == ("public" if public else "private")
+    hub.plugins.create.assert_awaited_once()
+    assert hub.plugins.create.await_args.kwargs["data"]["enabled"] is public
+    hub.plugins.update.assert_not_awaited()
+    stored: Final = (
+        _stored_plugin(hub, enabled=public) if operation == "register" else _stored_upload(hub, enabled=public)
+    )
+    assert [entry["name"] for entry in (await hub.client.get(INDEX)).json()["skills"]] == (
+        [NAME] if public and operation != "register" else []
+    )
+    assert (await hub.client.get(f"{HUB}/{NAME}", headers=_headers(PLAIN_KEY))).status_code == (200 if public else 404)
+    granted: Final = await hub.client.get(f"{HUB}/{NAME}", headers=_headers(GRANTED_KEY))
+    assert granted.status_code == 200 and granted.json()["visibility"] == created.json()["visibility"]
+    if operation != "register":
+        assert (await hub.client.get(f"{HUB}/{NAME}/archive")).status_code == (200 if public else 404)
+        legacy_path: Final = httpx.URL(json.loads(stored.manifest_json)["source"]["url"]).path
+        assert (await hub.client.get(legacy_path)).status_code == (200 if public else 404)
+
+
+@pytest.mark.parametrize("operation", ("upload", "import", "register"))
+@pytest.mark.parametrize("visibility", ("secret", "Private", "true"))
+async def test_creation_rejects_unknown_visibility_without_writing(
+    hub: HubClient, operation: str, visibility: str
+) -> None:
+    response: Final = await _create_with_visibility(hub, operation, visibility)
+    assert response.status_code == 400, response.text
+    assert "visibility" in response.text
+    hub.plugins.create.assert_not_awaited()
+    hub.upstream.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ("upload", "import", "register"))
+async def test_member_cannot_submit_a_private_skill_that_would_publish_publicly(
+    pending_hub: HubClient, operation: str
+) -> None:
+    response: Final = await _create_with_visibility(pending_hub, operation, "private", MEMBER_KEY)
+    assert response.status_code == 403, response.text
+    assert pending_hub.database.litellm_skillsubmission.rows == ()
+    pending_hub.plugins.create.assert_not_awaited()
+    public: Final = await _create_with_visibility(pending_hub, operation, "public", MEMBER_KEY)
+    assert public.status_code == 200, public.text
+    assert len(pending_hub.database.litellm_skillsubmission.rows) == 1
+
+
+async def test_updating_a_private_skill_keeps_it_private(hub: HubClient) -> None:
+    assert (await _create_with_visibility(hub, "upload", "private")).status_code == 200
+    _stored_upload(hub, enabled=False)
+    replaced: Final = await _replace_archive(
+        hub, f"{HUB}/{NAME}", {**FILES, "references/guide.md": b"Updated notes.\n"}, {}, MASTER_KEY
+    )
+    assert replaced.status_code == 200, replaced.text
+    assert replaced.json()["visibility"] == "private"
+    edited: Final = await _edit_metadata(hub, f"{HUB}/{NAME}", {"description": "Edited"}, MASTER_KEY)
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["visibility"] == "private"
+    assert hub.plugins.find_unique.return_value.enabled is False
+    assert (await hub.client.get(INDEX)).json()["skills"] == []
