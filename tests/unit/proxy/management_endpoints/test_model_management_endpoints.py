@@ -5235,6 +5235,39 @@ class TestModelInfoServerDerivedPricingFilter:
         assert {k: v for k, v in written_params.items() if k in SERVER_DERIVED_PRICING_FIELDS} == stored_pricing
         assert not SERVER_DERIVED_PRICING_FIELDS & json.loads(written["model_info"]).keys()
 
+    @pytest.mark.asyncio
+    async def test_add_new_model_rejects_malformed_pricing_in_model_info(self):
+        """A price that is not a number must not be stored, because the stored row then fails to load."""
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            add_new_model,
+        )
+
+        mock_prisma = MagicMock()
+        mock_prisma.db = MagicMock()
+        mock_prisma.db.litellm_proxymodeltable = AsyncMock()
+        _PS = "litellm.proxy.proxy_server"
+        with (
+            patch(f"{_PS}.prisma_client", mock_prisma),
+            patch(f"{_PS}.store_model_in_db", True),
+            patch(f"{_PS}.proxy_config", MagicMock()),
+            patch(f"{_PS}.proxy_logging_obj", MagicMock()),
+            patch(f"{_PS}.general_settings", {}),
+            patch(f"{_PS}.premium_user", True),
+            patch(f"{_PS}.llm_router", MagicMock()),
+            pytest.raises(ProxyException) as rejected,
+        ):
+            await add_new_model(
+                model_params=Deployment(
+                    model_name="haiku",
+                    litellm_params=LiteLLM_Params(model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+                    model_info={"id": "dep-bad-price", "output_cost_per_second": {}},
+                ),
+                user_api_key_dict=UserAPIKeyAuth(user_id="test-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+            )
+
+        assert rejected.value.code == "400"
+        mock_prisma.db.litellm_proxymodeltable.create.assert_not_called()
+
 
 class TestModelInfoCostMapEchoFilter:
     """LIT-5534. ``/model/info`` fills a deployment's ``model_info`` from the cost map (context
