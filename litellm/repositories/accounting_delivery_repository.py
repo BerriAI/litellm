@@ -111,14 +111,14 @@ _RELEASE_DRAIN_LOCK: Final = """UPDATE "LiteLLM_CronJob" SET ttl = (NOW() AT TIM
 WHERE cronjob_id = 'accounting_delivery' AND pod_id = $1 AND last_updated::text = $2"""
 _CLAIM_RETRY: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
 FROM "LiteLLM_SpendLogDelivery"
-WHERE state = 'pending' AND attempts > 0 AND next_attempt_at <= CURRENT_TIMESTAMP
+WHERE state = 'pending' AND attempts > 0 AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
 ORDER BY next_attempt_at, delivery_id LIMIT $1::integer FOR UPDATE SKIP LOCKED"""
 _CLAIM_FRESH: Final = """SELECT delivery_id, attempts, accounting_payload::text AS accounting_payload
 FROM "LiteLLM_SpendLogDelivery"
-WHERE state = 'pending' AND attempts <= 0 AND next_attempt_at <= CURRENT_TIMESTAMP
+WHERE state = 'pending' AND attempts <= 0 AND next_attempt_at <= (NOW() AT TIME ZONE 'UTC')
 ORDER BY next_attempt_at, delivery_id LIMIT $1::integer FOR UPDATE SKIP LOCKED"""
 _APPLIED: Final = """UPDATE "LiteLLM_SpendLogDelivery"
-SET state = 'applied', applied_at = CURRENT_TIMESTAMP, last_error = NULL
+SET state = 'applied', applied_at = (NOW() AT TIME ZONE 'UTC'), last_error = NULL
 WHERE delivery_id = ANY($1::text[]) AND state = 'pending' """
 _FAILED: Final = """WITH failed AS (
     SELECT delivery.delivery_id
@@ -131,7 +131,7 @@ _FAILED: Final = """WITH failed AS (
 )
 UPDATE "LiteLLM_SpendLogDelivery" AS delivery
 SET attempts = attempts + 1, last_error = $2,
-    next_attempt_at = CURRENT_TIMESTAMP + make_interval(secs => LEAST(300, 4 * power(2, LEAST(attempts, 8)))),
+    next_attempt_at = (NOW() AT TIME ZONE 'UTC') + make_interval(secs => LEAST(300, 4 * power(2, LEAST(attempts, 8)))),
     state = CASE WHEN delivery.attempts + 1 >= $3::integer
         THEN 'parked'::"AccountingDeliveryState" ELSE 'pending'::"AccountingDeliveryState" END
 FROM failed
@@ -139,7 +139,7 @@ WHERE delivery.delivery_id = failed.delivery_id
 RETURNING delivery.delivery_id, delivery.attempts"""
 _BACKLOG: Final = """SELECT COUNT(*) FILTER (WHERE state = 'pending') AS pending_count,
     COUNT(*) FILTER (WHERE state = 'parked') AS parked_count,
-    COALESCE(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP - MIN(created_at) FILTER (WHERE state = 'pending')), 0)
+    COALESCE(EXTRACT(EPOCH FROM (NOW() AT TIME ZONE 'UTC') - MIN(created_at) FILTER (WHERE state = 'pending')), 0)
         AS oldest_pending_seconds
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state IN ('pending', 'parked')"""
@@ -350,7 +350,7 @@ class AccountingDeliveryRepository:
             return await transaction.execute_raw(
                 'DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id IN ('
                 'SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" '
-                "WHERE state = 'applied' AND NOT is_batch AND applied_at < CURRENT_TIMESTAMP - make_interval(days => $1::integer) "
+                "WHERE state = 'applied' AND NOT is_batch AND applied_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => $1::integer) "
                 "ORDER BY applied_at, delivery_id LIMIT $2::integer FOR UPDATE SKIP LOCKED)",
                 retention_days,
                 batch_size,

@@ -131,6 +131,41 @@ async def test_delivery_first_acceptance_deduplicates_all_storage_modes(
     assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
 
 
+@pytest.mark.asyncio
+async def test_a_delivery_is_stamped_in_utc_and_due_on_a_database_behind_utc(
+    delivery_database: psycopg.Connection[tuple[object, ...]],
+) -> None:
+    from types import SimpleNamespace
+
+    from litellm.repositories.table_repositories import SpendLogsRepository
+
+    name: Final = delivery_database.info.dbname
+    delivery_database.execute(f"ALTER DATABASE \"{name}\" SET timezone = 'America/Los_Angeles'")
+    delivery_database.execute("CREATE TABLE totals (spend float8 NOT NULL)")
+    delivery_database.execute("INSERT INTO totals VALUES (0)")
+
+    async def apply(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
+        await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
+
+    url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{name}"))
+    client: Final = Prisma(datasource={"url": url})
+    await client.connect()
+    try:
+        assert (await client.query_raw("SHOW TimeZone"))[0]["TimeZone"] == "America/Los_Angeles"
+        writer: Final = SpendLogsRepository(SimpleNamespace(db=client, writer_db=client))
+        assert await writer.insert_with_deliveries((_with_payload(_row("utc")),), write_spend_logs=True) == 1
+        result: Final = await AccountingDeliveryRepository(client).apply_pending(apply)
+    finally:
+        await client.disconnect()
+    assert delivery_database.execute(
+        """SELECT bool_and(created_at BETWEEN (NOW() AT TIME ZONE 'UTC') - interval '1 minute'
+            AND (NOW() AT TIME ZONE 'UTC')), bool_and(next_attempt_at = created_at)
+        FROM "LiteLLM_SpendLogDelivery" """
+    ).fetchone() == (True, True)
+    assert result.applied == 1
+    assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
+
+
 @pytest.mark.parametrize("mode", ["local", "url", "disabled"])
 @pytest.mark.asyncio
 async def test_duplicate_rows_in_one_flush_keep_first_accounting_payload(delivery_database, delivery_client, mode):

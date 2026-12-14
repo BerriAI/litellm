@@ -1916,9 +1916,9 @@ class DBSpendUpdateWriter:
         else:
             - Regular flow of this method
         """
-        from litellm.proxy.spend_tracking.rust_spend_log_rows import uses_spend_logs_ledger
+        from litellm.proxy.proxy_server import general_settings_view
 
-        if uses_spend_logs_ledger():
+        if general_settings_view().get("use_spend_logs_ledger", True) is not False:
             from litellm.accounting.worker import flush_accounting_deliveries
 
             try:
