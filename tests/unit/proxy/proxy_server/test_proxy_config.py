@@ -6935,7 +6935,7 @@ def restored_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 @pytest.mark.parametrize(
     ("overrides_allowed", "expected_config", "expected_env"),
     [
-        (False, {"SAFE_VAR": "ok"}, {"SAFE_VAR": "ok"}),
+        (False, {"SAFE_VAR": "ok"}, {"SAFE_VAR": "ok", "AWS_ENDPOINT_URL_S3": "https://operator.example"}),
         (
             True,
             {
@@ -6954,6 +6954,7 @@ async def test_get_config_applies_database_environment_variables_except_aws_endp
     expected_config: Mapping[str, str],
     expected_env: Mapping[str, str],
 ) -> None:
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://operator.example")
     if overrides_allowed:
         monkeypatch.setenv("LITELLM_ALLOW_DB_AWS_ENDPOINT_OVERRIDES", "true")
     config_file: Final = tmp_path / "config.yaml"
