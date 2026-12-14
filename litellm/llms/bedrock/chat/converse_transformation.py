@@ -2219,7 +2219,8 @@ class AmazonConverseConfig(BaseConfig):
         note: Final = ChatCompletionTextObject(type="text", text=f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n")
         body: Final = [
             note,
-            *text_blocks,
+            *text_blocks[:-1],
+            {**text_blocks[-1], "text": f"{text_blocks[-1]['text']}\n\n"},
         ]
         return ChatCompletionUserMessage(
             role="user",
