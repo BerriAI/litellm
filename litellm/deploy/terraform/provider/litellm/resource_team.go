@@ -8,6 +8,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"net/url"
 	"reflect"
 	"slices"
 	"sort"
@@ -22,6 +23,7 @@ const (
 	endpointTeamNew               = "/team/new"
 	endpointTeamInfo              = "/team/info"
 	endpointTeamUpdate            = "/team/update"
+	endpointTeamPatch             = "/team/%s"
 	endpointTeamDelete            = "/team/delete"
 	endpointTeamPermissionsList   = "/team/permissions_list"
 	endpointTeamPermissionsUpdate = "/team/permissions_update"
@@ -63,6 +65,12 @@ func ResourceLiteLLMTeam() *schema.Resource {
 			batchTokenAllocations:             batchTokenAllocationsSchema(),
 			"mcp_tool_search_embedding_model": mcpToolSearchEmbeddingModelSchema(),
 			loggingCallbackAttr:               loggingCallbackSchema(),
+			"server_metadata": {
+				Type:        schema.TypeMap,
+				Computed:    true,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Description: "Read-only metadata stored by the proxy, including entries not declared in metadata. Non-string values are JSON encoded. Entries exposed as separate attributes and callback credential values are omitted.",
+			},
 			"tpm_limit": {
 				Type:     schema.TypeInt,
 				Optional: true,
@@ -327,14 +335,8 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 	}
 
 	metadata, tags, alertEmails := splitTeamMetadata(teamResp.Metadata)
-	declaredMeta := d.Get("metadata").(map[string]interface{})
-	if _, declared := declaredMeta["logging"]; !declared {
-		delete(metadata, "logging")
-	}
-	if _, declared := declaredMeta["team_member_key_duration"]; !declared {
-		delete(metadata, "team_member_key_duration")
-	}
-	d.Set("metadata", metadata)
+	d.Set("metadata", declaredTeamMetadata(metadata, d.Get("metadata").(map[string]interface{})))
+	d.Set("server_metadata", serverTeamMetadata(teamResp.Metadata))
 	if err := d.Set(batchTokenAllocations, teamResp.Metadata[batchTokenAllocations]); err != nil {
 		return err
 	}
@@ -483,6 +485,51 @@ func resourceLiteLLMTeamRead(d *schema.ResourceData, m interface{}) error {
 func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
 
+	patchData, err := buildTeamPatchData(d, client)
+	if err != nil {
+		return err
+	}
+
+	resp, err := MakeRequest(client, "PATCH", fmt.Sprintf(endpointTeamPatch, url.PathEscape(d.Id())), patchData)
+	if err != nil {
+		return fmt.Errorf("error updating team: %w", err)
+	}
+
+	if shouldFallbackTeamPatch(resp.StatusCode) {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if err := legacyTeamUpdate(d, client); err != nil {
+			return err
+		}
+	} else {
+		defer resp.Body.Close()
+		if err := handleResponse(resp, "updating team"); err != nil {
+			return err
+		}
+	}
+
+	// Check if team_member_permissions have changed and explicitly update them
+	if d.HasChange("team_member_permissions") {
+		_, newPerms := d.GetChange("team_member_permissions")
+		if newPerms != nil {
+			// Convert interface{} to []string
+			var permissions []string
+			for _, perm := range newPerms.([]interface{}) {
+				permissions = append(permissions, perm.(string))
+			}
+
+			log.Printf("[DEBUG] Explicitly updating team permissions: %+v", permissions)
+			if err := updateTeamPermissions(client, d.Id(), permissions); err != nil {
+				return fmt.Errorf("error updating team permissions: %w", err)
+			}
+		}
+	}
+
+	log.Printf("[INFO] Successfully updated team with ID: %s", d.Id())
+	return resourceLiteLLMTeamRead(d, m)
+}
+
+func legacyTeamUpdate(d *schema.ResourceData, client *Client) error {
 	teamData := buildTeamData(d, d.Id())
 	if permission := mcpToolSearchPermission(d, true); permission != nil {
 		teamData["object_permission"] = permission
@@ -508,10 +555,7 @@ func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 				metadata = mergeTeamMetadata(current.Metadata, oldDeclared.(map[string]interface{}), declared, teamData)
 			}
 			if callbacksChanged {
-				for _, field := range []string{
-					"guardrails", "tags", "prompts", "team_member_key_duration", "allowed_passthrough_routes",
-					"model_rpm_limit", "model_tpm_limit",
-				} {
+				for _, field := range teamMetadataBackedFields {
 					if _, sending := teamData[field]; sending || d.HasChange(field) {
 						delete(metadata, field)
 					}
@@ -537,29 +581,7 @@ func resourceLiteLLMTeamUpdate(d *schema.ResourceData, m interface{}) error {
 	}
 	defer resp.Body.Close()
 
-	if err := handleResponse(resp, "updating team"); err != nil {
-		return err
-	}
-
-	// Check if team_member_permissions have changed and explicitly update them
-	if d.HasChange("team_member_permissions") {
-		_, newPerms := d.GetChange("team_member_permissions")
-		if newPerms != nil {
-			// Convert interface{} to []string
-			var permissions []string
-			for _, perm := range newPerms.([]interface{}) {
-				permissions = append(permissions, perm.(string))
-			}
-
-			log.Printf("[DEBUG] Explicitly updating team permissions: %+v", permissions)
-			if err := updateTeamPermissions(client, d.Id(), permissions); err != nil {
-				return fmt.Errorf("error updating team permissions: %w", err)
-			}
-		}
-	}
-
-	log.Printf("[INFO] Successfully updated team with ID: %s", d.Id())
-	return resourceLiteLLMTeamRead(d, m)
+	return handleResponse(resp, "updating team")
 }
 
 func resourceLiteLLMTeamDelete(d *schema.ResourceData, m interface{}) error {
@@ -831,6 +853,151 @@ func getTeamInfo(client *Client, teamID string) (*TeamResponse, error) {
 		return nil, fmt.Errorf("error decoding team info response: %w", err)
 	}
 	return &infoResp.TeamInfo, nil
+}
+
+var teamMetadataBackedFields = []string{
+	"guardrails",
+	"tags",
+	"prompts",
+	"team_member_key_duration",
+	"allowed_passthrough_routes",
+	"model_rpm_limit",
+	"model_tpm_limit",
+}
+
+var teamFieldsStoredInMetadata = []string{
+	"model_rpm_limit",
+	"model_tpm_limit",
+	"guardrails",
+	"tags",
+	"soft_budget_alerting_emails",
+	"team_member_key_duration",
+	"allowed_passthrough_routes",
+	"rpm_limit_type",
+	"tpm_limit_type",
+	"prompts",
+	"team_member_budget_id",
+	"secret_manager_settings",
+	batchTokenAllocations,
+}
+
+func shouldFallbackTeamPatch(statusCode int) bool {
+	switch statusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnauthorized, http.StatusForbidden:
+		return true
+	default:
+		return false
+	}
+}
+
+func declaredTeamMetadata(server map[string]string, declared map[string]interface{}) map[string]string {
+	result := make(map[string]string, len(declared))
+	for k := range declared {
+		if v, ok := server[k]; ok {
+			result[k] = v
+		}
+	}
+	return result
+}
+
+func serverTeamMetadata(server map[string]interface{}) map[string]string {
+	return formatServerMetadata(server, teamFieldsStoredInMetadata)
+}
+
+func buildTeamMetadataPatch(d *schema.ResourceData) map[string]interface{} {
+	patch := map[string]interface{}{}
+	oldRaw, newRaw := d.GetChange("metadata")
+	oldDeclared, _ := oldRaw.(map[string]interface{})
+	newDeclared, _ := newRaw.(map[string]interface{})
+
+	for k := range oldDeclared {
+		if _, stillDeclared := newDeclared[k]; !stillDeclared {
+			patch[k] = nil
+		}
+	}
+	for k, v := range newDeclared {
+		patch[k] = v
+	}
+
+	if v, ok := d.GetOk("soft_budget_alerting_emails"); ok {
+		patch["soft_budget_alerting_emails"] = v
+	} else if d.HasChange("soft_budget_alerting_emails") {
+		patch["soft_budget_alerting_emails"] = nil
+	}
+	updateBatchTokenAllocations(d, patch, true)
+
+	if len(patch) == 0 {
+		return nil
+	}
+	return patch
+}
+
+func buildTeamPatchData(d *schema.ResourceData, client *Client) (map[string]interface{}, error) {
+	patchData := buildTeamData(d, d.Id())
+	if permission := mcpToolSearchPermission(d, true); permission != nil {
+		patchData["object_permission"] = permission
+	}
+	delete(patchData, "metadata")
+
+	metadataPatch := buildTeamMetadataPatch(d)
+	callbacksChanged := d.HasChange(loggingCallbackAttr)
+	if callbacksChanged && len(d.Get(loggingCallbackAttr).([]interface{})) == 0 {
+		if _, legacy := d.Get("metadata").(map[string]interface{})["logging"]; legacy {
+			callbacksChanged = false
+		}
+	}
+	fallbacksChanged := d.HasChange("router_settings_fallbacks")
+	if callbacksChanged || fallbacksChanged {
+		current, err := getTeamInfo(client, d.Id())
+		if err != nil {
+			return nil, err
+		}
+		if current == nil {
+			return nil, fmt.Errorf("team %s not found", d.Id())
+		}
+		if callbacksChanged {
+			if !d.HasChange("metadata") && !d.HasChange("soft_budget_alerting_emails") && !d.HasChange(batchTokenAllocations) {
+				metadataPatch = map[string]interface{}{}
+			} else if metadataPatch == nil {
+				metadataPatch = map[string]interface{}{}
+			}
+			loggingState := map[string]interface{}{}
+			if existing, ok := current.Metadata["logging"]; ok {
+				loggingState["logging"] = existing
+			}
+			if err := writeLoggingCallbackMetadata(d, loggingState); err != nil {
+				return nil, err
+			}
+			if entries, ok := loggingState["logging"]; ok {
+				metadataPatch["logging"] = entries
+			} else {
+				metadataPatch["logging"] = nil
+			}
+		}
+		if fallbacksChanged {
+			patchData["router_settings"] = mergeTeamRouterSettingsFallbacks(
+				current.RouterSettings,
+				buildTeamRouterSettingsFallbacks(d),
+			)
+		}
+	}
+
+	clearable := teamClearableFieldMap()
+	for _, field := range teamMetadataBackedFields {
+		if d.HasChange(field) {
+			if _, ok := patchData[field]; !ok && !clearable[field] {
+				if metadataPatch == nil {
+					metadataPatch = map[string]interface{}{}
+				}
+				metadataPatch[field] = nil
+			}
+		}
+	}
+
+	if metadataPatch != nil {
+		patchData["metadata"] = metadataPatch
+	}
+	return patchData, nil
 }
 
 func teamClearableFieldMap() map[string]bool {
