@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 import respx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from litellm.proxy import proxy_server
@@ -469,6 +469,39 @@ async def test_request_enrichment_replaces_forged_stamps_and_preserves_valid_att
     assert CustomerUsageAttribution.model_validate_json(stamp) == CustomerUsageAttribution(
         customer_org_id="org-1", customer_team_id="team-1", customer_member_id="member-1"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("startup", "tracked"), [({"use_spend_logs_ledger": True}, True), ({}, False)])
+async def test_a_caller_with_no_settings_argument_follows_the_startup_ledger_setting(
+    monkeypatch: pytest.MonkeyPatch, startup: Mapping[str, object], tracked: bool
+) -> None:
+    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request, get_metadata_variable_name
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _prisma(DATABASE))
+    request: Final = Request(
+        {"type": "http", "path": "/mcp/tools/call", "method": "POST", "headers": (), "query_string": b""}
+    )
+    forget: Final = capture_spend_logs_ledger_setting(startup)
+    try:
+        enrich: Final = add_litellm_data_to_request(
+            data={"model": "usage-model"},
+            request=request,
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata={"customer_org_id": "org-1"}),
+            proxy_config=ProxyConfig(),
+        )
+        if tracked:
+            stamp: Final = (await enrich)[get_metadata_variable_name(request)][CUSTOMER_USAGE_METADATA_KEY]
+            assert CustomerUsageAttribution.model_validate_json(stamp).customer_org_id == "org-1"
+        else:
+            with pytest.raises(HTTPException) as refused:
+                await enrich
+            assert refused.value.status_code == 503, refused.value.detail
+    finally:
+        forget()
 
 
 @dataclass(frozen=True, slots=True)
