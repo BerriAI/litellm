@@ -286,12 +286,15 @@ class Store:
             conn.execute("DELETE FROM discovery.run WHERE id = ANY(%s::uuid[])", (run_ids,))
         conn.execute("DELETE FROM discovery.source WHERE name = %s", (name,))
 
-    def delete(self, name: str) -> None:
+    def delete(self, name: str, expected_revision: int | None = None) -> None:
         with self.connection() as conn:
-            if not conn.execute(
-                "SELECT name FROM discovery.source WHERE name = %s AND NOT managed FOR UPDATE", (name,)
-            ).fetchone():
+            row: Final = conn.execute(
+                "SELECT revision FROM discovery.source WHERE name = %s AND NOT managed FOR UPDATE", (name,)
+            ).fetchone()
+            if row is None:
                 raise ValueError("source missing or managed by Helm")
+            if expected_revision is not None and row["revision"] != expected_revision:
+                raise ValueError("manual source revision conflict")
             self._remove(conn, name)
 
     def sync(self, name: str) -> None:
