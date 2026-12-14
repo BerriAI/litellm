@@ -20,7 +20,7 @@ GEMINI_GENERATE_CONTENT_REQUEST: Final[Mapping[str, JsonValue]] = {
                     "text": "I will locate the quantity validation and its tests.",
                 },
                 {
-                    "function_call": {
+                    "functionCall": {
                         "name": "search_files",
                         "args": {
                             "query": "quantity",
@@ -39,7 +39,7 @@ GEMINI_GENERATE_CONTENT_REQUEST: Final[Mapping[str, JsonValue]] = {
             "role": "user",
             "parts": [
                 {
-                    "function_response": {
+                    "functionResponse": {
                         "name": "search_files",
                         "response": {
                             "matches": [

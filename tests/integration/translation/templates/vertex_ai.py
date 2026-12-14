@@ -122,7 +122,7 @@ VERTEX_AI_GEMINI_GENERATE_CONTENT_REQUEST: Final[Mapping[str, JsonValue]] = {
             "parts": [
                 {"text": "I will locate the quantity validation and its tests."},
                 {
-                    "function_call": {
+                    "functionCall": {
                         "name": "search_files",
                         "args": {"query": "quantity", "paths": ["shop/", "tests/"]},
                         "id": "toolu_synthetic_search_01",
@@ -135,7 +135,7 @@ VERTEX_AI_GEMINI_GENERATE_CONTENT_REQUEST: Final[Mapping[str, JsonValue]] = {
             "role": "user",
             "parts": [
                 {
-                    "function_response": {
+                    "functionResponse": {
                         "name": "search_files",
                         "response": {
                             "matches": [
@@ -298,11 +298,11 @@ VERTEX_AI_AGENT_REQUEST: Final[Mapping[str, JsonValue]] = {
             "parts": [
                 {"text": "I will read the implementation and tests before making changes."},
                 {
-                    "function_call": {"name": "read_file", "args": {"path": "src/retry.py"}, "id": "call_read_source"},
+                    "functionCall": {"name": "read_file", "args": {"path": "src/retry.py"}, "id": "call_read_source"},
                     "thoughtSignature": "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=",
                 },
                 {
-                    "function_call": {
+                    "functionCall": {
                         "name": "read_file",
                         "args": {"path": "tests/test_retry.py"},
                         "id": "call_read_tests",
@@ -314,7 +314,7 @@ VERTEX_AI_AGENT_REQUEST: Final[Mapping[str, JsonValue]] = {
             "role": "user",
             "parts": [
                 {
-                    "function_response": {
+                    "functionResponse": {
                         "name": "read_file",
                         "response": {
                             "path": "src/retry.py",
@@ -326,7 +326,7 @@ VERTEX_AI_AGENT_REQUEST: Final[Mapping[str, JsonValue]] = {
                     }
                 },
                 {
-                    "function_response": {
+                    "functionResponse": {
                         "name": "read_file",
                         "response": {
                             "path": "tests/test_retry.py",

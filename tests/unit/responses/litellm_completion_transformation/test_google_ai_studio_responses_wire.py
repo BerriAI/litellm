@@ -116,8 +116,8 @@ async def test_empty_responses_tool_output_reaches_gemini_without_json_text(
     assert isinstance(response, ResponsesAPIResponse)
     assert request_body["contents"] == [
         {"role": "user", "parts": [{"text": "Check the weather"}]},
-        {"role": "model", "parts": [{"function_call": {"name": "get_weather", "args": {}}}]},
-        {"role": "user", "parts": [{"function_response": {"name": "get_weather", "response": {"content": ""}}}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {}}}]},
+        {"role": "user", "parts": [{"functionResponse": {"name": "get_weather", "response": {"content": ""}}}]},
     ]
 
 
@@ -210,7 +210,7 @@ async def test_media_history_survives_a_streaming_followup(
     assert contents[0][2] == {
         "role": "user",
         "parts": [
-            {"function_response": {"name": "read_report", "response": {"content": ""}}},
+            {"functionResponse": {"name": "read_report", "response": {"content": ""}}},
             {"inline_data": {"data": pdf_data, "mime_type": "application/pdf"}},
         ],
     }
@@ -726,7 +726,7 @@ async def test_a_turn_replaying_gemini_web_search_calls_sends_valid_gemini_conte
     assert sum(item["type"] == "web_search_call" for item in replayed_output) == len(_SEARCHED_QUERIES)
     assert all(content.parts for content in contents)
     assert tuple(content.role for content in contents) == ("user", "model", "user")
-    assert [part.get("thoughtSignature") for part in contents[1].parts if "function_call" in part] == [_SHELL_SIGNATURE]
+    assert [part.get("thoughtSignature") for part in contents[1].parts if "functionCall" in part] == [_SHELL_SIGNATURE]
 
 
 @pytest.mark.asyncio

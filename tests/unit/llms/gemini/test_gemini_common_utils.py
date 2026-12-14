@@ -303,10 +303,10 @@ async def test_google_ai_studio_count_tokens_leaves_out_a_numeric_tool_result_te
     assert result.total_tokens == 11
     assert _JSON_BODY.validate_json(count_route.calls.last.request.content)["contents"] == [
         {"role": "user", "parts": [{"text": "What is the weather in Paris?"}]},
-        {"role": "model", "parts": [{"function_call": {"name": "get_weather", "args": {"city": "Paris"}}}]},
+        {"role": "model", "parts": [{"functionCall": {"name": "get_weather", "args": {"city": "Paris"}}}]},
         {
             "role": "user",
-            "parts": [{"function_response": {"name": "get_weather", "response": {"content": "partly cloudy"}}}],
+            "parts": [{"functionResponse": {"name": "get_weather", "response": {"content": "partly cloudy"}}}],
         },
     ]
 

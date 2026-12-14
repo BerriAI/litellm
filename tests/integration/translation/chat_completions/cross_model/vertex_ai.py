@@ -2345,7 +2345,7 @@ GEMINI_3_1_PRO_PREVIEW_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                         "\n",
                     },
                     {
-                        "function_call": {
+                        "functionCall": {
                             "name": "run_tests",
                             "args": {"path": "tests/test_retry.py"},
                             "id": "call_2861166",
@@ -2353,7 +2353,7 @@ GEMINI_3_1_PRO_PREVIEW_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                         "thoughtSignature": "synthetic-signature",
                     },
                     {
-                        "function_call": {
+                        "functionCall": {
                             "name": "search_code",
                             "args": {"query": "retries_remaining"},
                             "id": "call_2861167",
@@ -2365,7 +2365,7 @@ GEMINI_3_1_PRO_PREVIEW_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                 "role": "user",
                 "parts": [
                     {
-                        "function_response": {
+                        "functionResponse": {
                             "name": "run_tests",
                             "response": {
                                 "exit_code": 1,
@@ -2375,7 +2375,7 @@ GEMINI_3_1_PRO_PREVIEW_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                         }
                     },
                     {
-                        "function_response": {
+                        "functionResponse": {
                             "name": "search_code",
                             "response": {
                                 "matches": [
@@ -2723,7 +2723,7 @@ GEMINI_3_8_FLASH_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                 "role": "model",
                 "parts": [
                     {
-                        "function_call": {
+                        "functionCall": {
                             "name": "search_code",
                             "args": {"query": "retries_remaining"},
                             "id": "call_1969624",
@@ -2731,7 +2731,7 @@ GEMINI_3_8_FLASH_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                         "thoughtSignature": "synthetic-signature",
                     },
                     {
-                        "function_call": {
+                        "functionCall": {
                             "name": "run_tests",
                             "args": {"path": "tests/test_retry.py"},
                             "id": "call_1969625",
@@ -2743,7 +2743,7 @@ GEMINI_3_8_FLASH_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                 "role": "user",
                 "parts": [
                     {
-                        "function_response": {
+                        "functionResponse": {
                             "name": "search_code",
                             "response": {
                                 "matches": [
@@ -2758,7 +2758,7 @@ GEMINI_3_8_FLASH_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                         }
                     },
                     {
-                        "function_response": {
+                        "functionResponse": {
                             "name": "run_tests",
                             "response": {
                                 "exit_code": 1,
@@ -3054,7 +3054,7 @@ GEMINI_4_ARGON_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                         "the failure."
                     },
                     {
-                        "function_call": {
+                        "functionCall": {
                             "name": "search_code",
                             "args": {"query": "retries_remaining"},
                             "id": "call_318300",
@@ -3062,7 +3062,7 @@ GEMINI_4_ARGON_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                         "thoughtSignature": "synthetic-signature",
                     },
                     {
-                        "function_call": {
+                        "functionCall": {
                             "name": "run_tests",
                             "args": {"path": "tests/test_retry.py"},
                             "id": "call_318301",
@@ -3074,7 +3074,7 @@ GEMINI_4_ARGON_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                 "role": "user",
                 "parts": [
                     {
-                        "function_response": {
+                        "functionResponse": {
                             "name": "search_code",
                             "response": {
                                 "matches": [
@@ -3089,7 +3089,7 @@ GEMINI_4_ARGON_AGENT_FOLLOWUP_TEST_CASE: Final = replace(
                         }
                     },
                     {
-                        "function_response": {
+                        "functionResponse": {
                             "name": "run_tests",
                             "response": {
                                 "exit_code": 1,
