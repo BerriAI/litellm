@@ -425,7 +425,9 @@ where
     let mut routed = routed;
     loop {
         if A::stream_chunks(&mut routed.output.response.0).is_none()
-            || !router.may_take_over(request, &routed.origin)
+            || !router
+                .may_take_over(host.cache(), request, &routed.origin)
+                .await
         {
             return Ok(routed);
         }
@@ -456,7 +458,14 @@ where
                 failed
             }
         };
-        let take_over = router.take_over_stream(request, &routed.origin, &failure(&failed.cause));
+        let take_over = router
+            .take_over_stream(
+                host.cache(),
+                request,
+                &routed.origin,
+                &failure(&failed.cause),
+            )
+            .await;
         if take_over.is_none() && matches!(failed.cause, Cause::ErrorEvent { .. }) {
             *chunks = ObservedStream::new(failed.into_replay(), read);
             return Ok(routed);

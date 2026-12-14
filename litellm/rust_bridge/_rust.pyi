@@ -3313,6 +3313,19 @@ class _SuccessCountedStep(_Step):
     kind: Literal["done"]
     counted: bool
 
+class _StreamPolicy(TypedDict):
+    can_retry: bool
+    can_fall_back: bool
+    refusal_fallback: bool
+    context_window_fallback: bool
+    retry_budget: int | None
+    policy_applies: bool
+
+# The end of a `RouterCoreHandle.stream_policy`.
+class _StreamPolicyStep(_Step):
+    kind: Literal["done"]
+    value: _StreamPolicy
+
 # One `os.environ/` reference a `secrets` step asks for: a top-level param (`key`), or an
 # env-only `dataSources[source].parameters[key]` (`env_only`).
 class _SecretRef(TypedDict):
@@ -3381,6 +3394,7 @@ _BuildSteps = _SecretsStep | _BuildStep | _BuiltStep | _FailedStep
 _ModelInfoSteps = _ModelInfoStep | _ModelInfoDoneStep | _FailedStep
 _FailureReportSteps = _CacheStep | _ReportedStep | _FailedStep
 _SuccessReportSteps = _CacheStep | _CountedStep | _SuccessCountedStep | _FailedStep
+_StreamPolicySteps = _CacheStep | _StreamPolicyStep | _FailedStep
 
 class _AttemptSucceeded(TypedDict):
     ok: Literal[True]
@@ -3549,11 +3563,10 @@ class RouterCoreHandle:
     def routing_context(self, model: str, routing_strategy: str | None = None) -> SelectorKey: ...
     def retire(self) -> None: ...
     # A stream that failed before content: what may still take over it, and the retry budget for
-    # a failure of `kind`: {"can_retry", "can_fall_back", "refusal_fallback", "context_window_fallback": bool,
-    # "retry_budget": int | None, "policy_applies": bool}.
+    # a failure of `kind`, driven like `report_failure`; its `done` step is a `_StreamPolicyStep`.
     def stream_policy(
         self, request: _Document, origin: _Document, kind: str | None = None
-    ) -> dict[str, bool | int | None]: ...
+    ) -> RouterCall[_StreamPolicySteps]: ...
     # The same-group retry and the fallback walk for such a stream, driven like `start`.
     def retry_stream(
         self, op: str, request: _Document, origin: _Document, failure: Mapping[str, object]

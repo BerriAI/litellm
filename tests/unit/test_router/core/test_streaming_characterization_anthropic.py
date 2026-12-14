@@ -169,6 +169,53 @@ async def test_an_error_frame_before_content_with_nothing_to_take_over_is_forwar
     assert host.deployments_called() == ["a"]
 
 
+RATE_LIMIT_FRAME: Final = error_frame("rate_limit_error", "slow down")
+
+
+def weighted_pool(*deployment_ids: str) -> list[dict[str, object]]:  # mutable-ok: a model_list
+    """Group ``a`` with a deployment per id, every one answering the host's ``openai/a`` script in turn."""
+    return [deployment("a", deployment_id, model="openai/a") for deployment_id in deployment_ids]
+
+
+@pytest.mark.parametrize(
+    ("deployment_ids", "cooling"),
+    [(("a1",), ()), (("a1", "a2"), ("a2",))],
+    ids=["one-deployment", "other-deployment-cooling"],
+)
+async def test_under_weighted_failover_a_rate_limit_frame_with_no_deployment_left_reaches_the_client_as_sent(
+    make_core: MakeCore, host: ScriptedHost, deployment_ids: tuple[str, ...], cooling: tuple[str, ...]
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, RATE_LIMIT_FRAME))
+    core = make_core(model_list=weighted_pool(*deployment_ids), enable_weighted_failover=True, num_retries=0)
+    for deployment_id in cooling:
+        core.health().cooldowns.add_deployment_to_cooldown(
+            deployment_id, original_exception=Exception("down"), exception_status=429, cooldown_time=60
+        )
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, RATE_LIMIT_FRAME]
+    assert host.deployments_called() == ["a1"]
+
+
+async def test_under_weighted_failover_a_rate_limit_frame_moves_the_stream_to_the_other_deployment(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, RATE_LIMIT_FRAME), fallback_ok())
+    core = make_core(model_list=weighted_pool("a1", "a2"), enable_weighted_failover=True, num_retries=0)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, text_delta("B"), MESSAGE_STOP]
+    assert sorted(host.deployments_called()) == ["a1", "a2"]
+
+
+async def test_under_weighted_failover_the_last_deployments_rate_limit_frame_reaches_the_client_as_sent(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, RATE_LIMIT_FRAME))
+    core = make_core(model_list=weighted_pool("a1", "a2"), enable_weighted_failover=True, num_retries=0)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, RATE_LIMIT_FRAME]
+    assert sorted(host.deployments_called()) == ["a1", "a2"]
+
+
 async def test_an_error_frame_split_across_byte_chunks_is_still_recognised(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
@@ -536,7 +583,7 @@ async def test_with_only_a_retry_left_decoded_event_chunks_reach_the_client_with
         ({"fallbacks": [{"a": ["b"]}]}, {}),
         ({"content_policy_fallbacks": [{"a": ["b"]}]}, {}),
         ({"default_fallbacks": ["b"]}, {"fallbacks": []}),
-        ({"enable_weighted_failover": True}, {}),
+        ({"enable_weighted_failover": True, "model_list": weighted_pool("a1", "a2")}, {}),
     ],
     ids=["fallbacks", "content-policy-fallbacks", "refusal-fallback-only", "weighted-failover"],
 )
@@ -547,7 +594,7 @@ async def test_with_a_fallback_left_lifecycle_frames_are_held_until_content_even
     reads: list[tuple[bytes, ...]] = []
     frames: Final = (MESSAGE_START, THINKING_START, PING, SIGNATURE_DELTA, BLOCK_STOP, MESSAGE_STOP)
     host.answer("openai/a", recording_stream(received, reads, *frames))
-    core = make_core(model_list=GROUPS_AB, num_retries=2, **router_arguments)
+    core = make_core(**{"model_list": GROUPS_AB, "num_retries": 2, **router_arguments})
     await read_into(await open_stream(core, **request_kwargs), received)
     assert reads[frames.index(SIGNATURE_DELTA)] == (PING,)
     assert received == [PING, MESSAGE_START, THINKING_START, SIGNATURE_DELTA, BLOCK_STOP, MESSAGE_STOP]

@@ -999,16 +999,15 @@ impl RouterCoreHandle {
     }
 
     /// What may still take over a stream from `origin` that fails before content, and the
-    /// retry budget for a failure of `kind` (see `stream::policy`).
+    /// retry budget for a failure of `kind`, driven like `report_failure` (see `stream::policy`).
     #[pyo3(signature = (request, origin, kind=None))]
-    fn stream_policy<'py>(
+    fn stream_policy(
         &self,
-        py: Python<'py>,
-        request: &Bound<'py, PyAny>,
-        origin: &Bound<'py, PyAny>,
+        request: &Bound<'_, PyAny>,
+        origin: &Bound<'_, PyAny>,
         kind: Option<&str>,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        stream::policy(py, &self.router, request, origin, kind)
+    ) -> PyResult<RouterCall> {
+        stream::policy(&self.router, request, origin, kind)
     }
 
     /// Retry a stream from `origin` that failed before content within its group, driven like

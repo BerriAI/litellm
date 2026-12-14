@@ -13,7 +13,7 @@ use litellm_router_core::{
     OutcomeCallbacks, Outcomes, PreRoute, PreRouted, RaisedBy, Router, RouterCache, RouterConfig,
     RouterDynamicConfig, RouterEvent, RouterHost, RouterRequest, RouterResponse, RoutingContext,
     SeededRandomness, SelectStage, Served, SuccessReport, UsageCounts, UsageWindow,
-    call::{NoResponse, StreamOrigin},
+    call::{NoResponse, StreamOrigin, StreamPolicy},
     fallback::Fallbacks,
     health::CooldownValue,
     health::current_minute,
@@ -426,6 +426,23 @@ impl Hosted {
             .map_err(|ended| ended.error)
     }
 
+    async fn stream_policy(
+        &self,
+        request: &RouterRequest,
+        origin: &StreamOrigin,
+        kind: Option<FailureKind>,
+    ) -> StreamPolicy {
+        self.router
+            .stream_policy(self.host.cache(), request, origin, kind)
+            .await
+    }
+
+    async fn may_take_over(&self, request: &RouterRequest, origin: &StreamOrigin) -> bool {
+        self.router
+            .may_take_over(self.host.cache(), request, origin)
+            .await
+    }
+
     /// `None` for a stream no attempt may answer in place of, else how its take-over went.
     async fn take_over(
         &self,
@@ -433,7 +450,10 @@ impl Hosted {
         origin: StreamOrigin,
         failure: AttemptError,
     ) -> Option<Result<RouterResponse<String>, NoResponse<Raised>>> {
-        let take_over = self.router.take_over_stream(&request, &origin, &failure)?;
+        let take_over = self
+            .router
+            .take_over_stream(self.host.cache(), &request, &origin, &failure)
+            .await?;
         Some(take_over.run(&*self.host, Op::from("acompletion")).await)
     }
 }
@@ -3526,7 +3546,8 @@ fn fallback_list(value: serde_json::Value) -> Fallbacks {
 #[case::names(json!(["backup"]))]
 #[case::keyed(json!([{"primary": ["backup"]}]))]
 #[case::star(json!([{"*": ["backup"]}]))]
-fn a_request_fallback_list_can_take_over_a_stream(
+#[tokio::test]
+async fn a_request_fallback_list_can_take_over_a_stream(
     config: RouterConfig,
     #[case] list: serde_json::Value,
 ) {
@@ -3535,19 +3556,20 @@ fn a_request_fallback_list_can_take_over_a_stream(
         fallbacks: Some(Some(fallback_list(list))),
         ..request()
     };
-    let policy = router.stream_policy(&request, &stream_origin(), None);
+    let policy = router.stream_policy(&request, &stream_origin(), None).await;
     assert!(policy.can_fall_back);
     assert!(policy.refusal_fallback);
 }
 
 #[rstest]
-fn a_request_content_policy_list_can_take_over_a_stream(config: RouterConfig) {
+#[tokio::test]
+async fn a_request_content_policy_list_can_take_over_a_stream(config: RouterConfig) {
     let router = router(config, json!({}), Arc::new(ScriptedHost::default()));
     let request = RouterRequest {
         content_policy_fallbacks: Some(Some(fallback_list(json!([{"primary": ["backup"]}])))),
         ..request()
     };
-    let policy = router.stream_policy(&request, &stream_origin(), None);
+    let policy = router.stream_policy(&request, &stream_origin(), None).await;
     assert!(policy.can_fall_back);
     assert!(policy.refusal_fallback);
 }
@@ -3557,7 +3579,8 @@ fn a_request_content_policy_list_can_take_over_a_stream(config: RouterConfig) {
 #[case::for_another_group(json!({"context_window_fallbacks": [{"other": ["backup"]}]}), false, false, false)]
 #[case::fallbacks_disabled(json!({"context_window_fallbacks": [{"primary": ["backup"]}]}), true, false, false)]
 #[case::regular_fallbacks_only(json!({"fallbacks": [{"primary": ["backup"]}]}), false, false, true)]
-fn a_context_window_list_for_the_group_can_take_over_a_stream_apart_from_the_regular_fallbacks(
+#[tokio::test]
+async fn a_context_window_list_for_the_group_can_take_over_a_stream_apart_from_the_regular_fallbacks(
     config: RouterConfig,
     #[case] settings: serde_json::Value,
     #[case] disable_fallbacks: bool,
@@ -3569,7 +3592,7 @@ fn a_context_window_list_for_the_group_can_take_over_a_stream_apart_from_the_reg
         disable_fallbacks,
         ..request()
     };
-    let policy = router.stream_policy(&request, &stream_origin(), None);
+    let policy = router.stream_policy(&request, &stream_origin(), None).await;
     assert_eq!(policy.context_window_fallback, context_window_fallback);
     assert_eq!(policy.can_fall_back, can_fall_back);
 }
@@ -3577,7 +3600,8 @@ fn a_context_window_list_for_the_group_can_take_over_a_stream_apart_from_the_reg
 #[rstest]
 #[case::cleared(None)]
 #[case::another_group(Some(json!([{"other": ["backup"]}])))]
-fn a_request_fallback_list_replaces_the_router_list_for_a_stream(
+#[tokio::test]
+async fn a_request_fallback_list_replaces_the_router_list_for_a_stream(
     config: RouterConfig,
     #[case] list: Option<serde_json::Value>,
 ) {
@@ -3590,14 +3614,15 @@ fn a_request_fallback_list_replaces_the_router_list_for_a_stream(
         fallbacks: Some(list.map(fallback_list)),
         ..request()
     };
-    let policy = router.stream_policy(&request, &stream_origin(), None);
+    let policy = router.stream_policy(&request, &stream_origin(), None).await;
     assert!(!policy.can_fall_back);
 }
 
 #[rstest]
 #[case::readable(vec![], 5, true)]
 #[case::malformed(vec!["primary".to_owned()], 1, false)]
-fn a_group_policy_that_does_not_read_governs_no_stream_retry(
+#[tokio::test]
+async fn a_group_policy_that_does_not_read_governs_no_stream_retry(
     mut config: RouterConfig,
     #[case] retry_policy_raises: Vec<String>,
     #[case] budget: u32,
@@ -3613,11 +3638,13 @@ fn a_group_policy_that_does_not_read_governs_no_stream_retry(
         retry_policy_raises,
         ..request()
     };
-    let policy = router.stream_policy(
-        &request,
-        &stream_origin(),
-        Some(FailureKind::InternalServer),
-    );
+    let policy = router
+        .stream_policy(
+            &request,
+            &stream_origin(),
+            Some(FailureKind::InternalServer),
+        )
+        .await;
     assert_eq!(policy.retry_budget, Some((budget, applies)));
 }
 
@@ -4037,6 +4064,131 @@ async fn a_failed_stream_fails_over_to_another_deployment_of_its_group() {
     let served = taken_response(taken);
 
     assert_eq!(served.output.response, "a2");
+}
+
+/// `primary` with a deployment per id, at the order given with it, under weighted failover and
+/// `routing_strategy`, and `backup` with one deployment.
+fn failover_pool(members: &[(&str, Option<i64>)], routing_strategy: &str) -> RouterConfig {
+    let members = members.iter().map(|(id, order)| {
+        let mut params = json!({"model": format!("openai/{id}")});
+        if let Some(order) = order {
+            params["order"] = json!(order);
+        }
+        json!({"model_name": "primary", "litellm_params": params, "model_info": {"id": id}})
+    });
+    let backup = json!({"model_name": "backup", "litellm_params": {"model": "anthropic/b1"}, "model_info": {"id": "b1"}});
+    serde_json::from_value(json!({
+        "model_list": members.chain([backup]).collect::<Vec<_>>(),
+        "routing_strategy": routing_strategy,
+        "enable_weighted_failover": true,
+    }))
+    .unwrap()
+}
+
+/// Weighted failover takes over a stream that failed before content only onto a deployment of
+/// its group that is neither the stream's own nor cooling down. With none left, the stream is
+/// not held for a take-over, and the frame that failed it goes out as the provider sent it.
+#[rstest]
+#[case::one_deployment(&[("a1", None)], None, None)]
+#[case::another_deployment_free(&[("a1", None), ("a2", None)], None, Some("a2"))]
+#[case::another_deployment_cooling(&[("a1", None), ("a2", None)], Some("a2"), None)]
+#[tokio::test]
+async fn weighted_failover_takes_a_stream_over_only_onto_a_deployment_left_in_its_group(
+    #[case] members: &[(&str, Option<i64>)],
+    #[case] cooling: Option<&str>,
+    #[case] served_by: Option<&str>,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let router = stopped_router(
+        failover_pool(members, "simple-shuffle"),
+        json!({"num_retries": 0}),
+        host.clone(),
+    );
+    if let Some(id) = cooling {
+        host.cache.hold_cooldown(id, stopped_now(), 60.0);
+    }
+
+    let policy = router
+        .stream_policy(&request(), &origin_on("a1"), None)
+        .await;
+    let held = router.may_take_over(&request(), &origin_on("a1")).await;
+    let taken = router
+        .take_over(request(), origin_on("a1"), rate_limited())
+        .await;
+
+    let served = taken.map(|taken| taken.map(|response| response.output.response));
+    assert_eq!(
+        (policy.can_fall_back, held, served),
+        (
+            served_by.is_some(),
+            served_by.is_some(),
+            served_by.map(|id| Ok(id.to_owned()))
+        )
+    );
+}
+
+/// A stream weighted failover moved carries the deployments the hop excluded, so once the last
+/// deployment of its group fails before content too, nothing is left to take it over and no
+/// deployment runs twice.
+#[tokio::test]
+async fn a_stream_on_the_last_deployment_weighted_failover_left_has_no_take_over() {
+    let host = Arc::new(ScriptedHost::default());
+    let router = stopped_router(
+        failover_pool(&[("a1", None), ("a2", None)], "simple-shuffle"),
+        json!({"num_retries": 0}),
+        host.clone(),
+    );
+    let moved = taken_response(
+        router
+            .take_over(request(), origin_on("a1"), rate_limited())
+            .await,
+    );
+
+    let policy = router.stream_policy(&request(), &moved.origin, None).await;
+    let taken = router
+        .take_over(request(), moved.origin, rate_limited())
+        .await;
+
+    assert_eq!(
+        (
+            moved.output.response.as_str(),
+            policy.can_fall_back,
+            taken.is_none(),
+            host.selected()
+        ),
+        ("a2", false, true, vec!["a2".to_owned()])
+    );
+}
+
+/// Weighted failover re-picks only within a simple-shuffle group, so under another strategy the
+/// order levels and the fallbacks alone decide whether a stream can fall back, as they do with
+/// weighted failover off.
+#[rstest]
+#[case::no_order_level_or_fallback(&[("a1", None), ("a2", None)], json!({}), false)]
+#[case::a_later_order_level(&[("a1", Some(1)), ("a2", Some(2))], json!({}), true)]
+#[case::a_group_fallback(
+    &[("a1", None), ("a2", None)],
+    json!({"fallbacks": [{"primary": ["backup"]}]}),
+    true
+)]
+#[tokio::test]
+async fn under_another_strategy_a_stream_falls_back_as_it_would_without_weighted_failover(
+    #[case] members: &[(&str, Option<i64>)],
+    #[case] dynamic: Value,
+    #[case] can_fall_back: bool,
+    #[values(true, false)] enable_weighted_failover: bool,
+) {
+    let config = RouterConfig {
+        enable_weighted_failover,
+        ..failover_pool(members, "latency-based-routing")
+    };
+    let router = router(config, dynamic, Arc::new(ScriptedHost::default()));
+
+    let policy = router
+        .stream_policy(&request(), &origin_on("a1"), None)
+        .await;
+
+    assert_eq!(policy.can_fall_back, can_fall_back);
 }
 
 #[rstest]
@@ -4590,7 +4742,8 @@ async fn a_rate_limited_team_chat_deployment_beside_a_batch_only_sibling_stays_u
 #[rstest]
 #[case::a_chat_call(false, false)]
 #[case::a_batch_or_file_call(true, true)]
-fn a_stream_can_fall_back_only_to_an_order_level_its_call_could_use(
+#[tokio::test]
+async fn a_stream_can_fall_back_only_to_an_order_level_its_call_could_use(
     #[case] batch_api: bool,
     #[case] can_fall_back: bool,
 ) {
@@ -4603,7 +4756,9 @@ fn a_stream_can_fall_back_only_to_an_order_level_its_call_could_use(
         batch_api,
         ..request()
     };
-    let policy = router.stream_policy(&request, &origin(json!({"order": 1})), None);
+    let policy = router
+        .stream_policy(&request, &origin(json!({"order": 1})), None)
+        .await;
     assert_eq!(policy.can_fall_back, can_fall_back);
 }
 
