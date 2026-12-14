@@ -989,15 +989,36 @@ _HARMLESS: Final = re.compile(
 )
 _BLOCK_OPENER: Final = re.compile(r"\s*(?:BEGIN|IF|ELSIF|ELSE|FOR|WHILE|LOOP)\b", re.IGNORECASE)
 _BLOCK_GUARD: Final = re.compile(
-    r"\s*(?:(?:BEGIN|ELSE|LOOP)\b|(?:IF|ELSIF)\b.*?\bTHEN\b|(?:FOR|WHILE)\b.*?\bLOOP\b)", re.IGNORECASE | re.DOTALL
+    r"\s*(?:(?P<bare>BEGIN|ELSE|LOOP)|(?P<condition>IF|ELSIF)|(?P<loop>FOR|WHILE))\b", re.IGNORECASE
 )
+_GUARD_TOKEN: Final = re.compile(r"[()]|\b(?:CASE|END|THEN|LOOP)\b", re.IGNORECASE)
+_GUARD_DEPTH: Final = MappingProxyType({"(": 1, "CASE": 1, ")": -1, "END": -1})
+
+
+def _guard_end(bare: str, start: int, terminator: str) -> int | None:
+    """Where a guard's condition ends: its terminator outside every parenthesis and CASE expression."""
+    tokens: Final = tuple(_GUARD_TOKEN.finditer(bare, start))
+    depths: Final = accumulate(
+        (_GUARD_DEPTH.get(token.group().upper(), 0) for token in tokens), lambda depth, step: max(depth + step, 0)
+    )
+    return next(
+        (token.end() for token, depth in zip(tokens, depths) if depth == 0 and token.group().upper() == terminator),
+        None,
+    )
 
 
 def _innermost(statement: str) -> str:
     """The statement a PL/pgSQL block opener guards: `IF ... THEN <statement>` runs `<statement>`."""
     bare: Final = _QUOTED_TEXT.sub(lambda quoted: "_" * len(quoted.group()), statement)
     guard: Final = _BLOCK_GUARD.match(bare)
-    return statement if guard is None else _innermost(statement[guard.end() :])
+    if guard is None:
+        return statement
+    end: Final = (
+        guard.end()
+        if guard.group("bare")
+        else _guard_end(bare, guard.end(), "THEN" if guard.group("condition") else "LOOP")
+    )
+    return statement if end is None else _innermost(statement[end:])
 
 
 _ALTER_TABLE_HEAD: Final = re.compile(

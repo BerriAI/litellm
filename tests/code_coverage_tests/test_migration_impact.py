@@ -970,6 +970,25 @@ def test_bare_column_clause_behind_a_block_guard_is_rated_like_the_spelled_out_o
     assert min(rated, key=impact.SEVERITY_ORDER.index) == severity, rated
 
 
+@pytest.mark.parametrize(
+    "guard",
+    (
+        "IF (CASE WHEN 1 = 1 THEN true ELSE false END) THEN",
+        "IF CASE WHEN 1 = 1 THEN true ELSE false END THEN",
+        "IF EXISTS (SELECT CASE WHEN 1 = 1 THEN 1 END) THEN",
+        "FOR r IN SELECT CASE WHEN 1 = 1 THEN 1 END LOOP",
+        "WHILE (SELECT count(*) FROM (SELECT 1) AS loop) > 0 LOOP",
+    ),
+)
+def test_guard_condition_that_holds_its_own_terminator_does_not_hide_the_guarded_drop(guard: str) -> None:
+    statement = f'DO $$ BEGIN {guard} ALTER TABLE "LiteLLM_VerificationToken" DROP "key_name"; END $$;'
+    rated = [
+        impact.classify("20260713230852_guarded", part, _context(schema=_base_schema()))
+        for part in impact.split_statements(statement)
+    ]
+    assert impact.BREAKING in [finding.severity for finding in rated], [finding.statement for finding in rated]
+
+
 def test_an_uncovered_clause_beside_a_rated_one_is_still_called_out() -> None:
     schema = _base_schema()
     mixed = _classify(
