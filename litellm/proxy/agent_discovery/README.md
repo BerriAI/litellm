@@ -107,3 +107,19 @@ Enable discovery.viewerEnabled on the worker. For HTTPS, the proxy verifies the 
 The page compares one cloud inventory with the local registered count. The last snapshot is stale when the scheduled interval has elapsed, the definition changed, the source was paused or retired, or a scan failed. Only a completed scan clears the refresh requirement. A non-stale completed inventory shows Ungoverned in this database only when the local registry is empty and a fresh read from the primary gateway database confirms zero registrations. With unavailable or incomplete evidence, including any unrelated registration, governance stays unknown. Confirm the resource ID manually. A cloud display name alone cannot establish identity. Discovery grants no access and cannot determine whether another gateway governs the same agent.
 
 To check an existing deployment, install Python Playwright and Chromium. Set DISCOVERY_UI_URL to the dashboard origin including any path prefix, DISCOVERY_EXPECTED_BACKEND to the expected proxy base URL, DISCOVERY_EXPECTED_ID to a known first-page resource ID and LITELLM_MASTER_KEY in the environment. Run `python tests/e2e/management/check_discovery_dashboard.py`. The test opens the page, checks the ID and route status, then locks the page.
+
+### AgentCore integration with AWS Emulator
+
+Install AWS Emulator (tested with 1.0.1224) on PATH and use the proxy test
+environment with boto3 and pytest-asyncio. From the repository root, run
+
+```sh
+LITELLM_LOCAL_MODEL_COST_MAP=True python -m pytest --noconftest -q -rs tests/integration/agent_discovery/test_aws_emulator_real_io.py
+```
+
+The test starts a fresh loopback emulator with a temporary home, checks the
+emulated account, then uses the worker page reader to compare IDs and versions
+across creation, pagination, update and deletion. It verifies MCP exclusion
+and checks cleanup independently through the SDK. A missing executable skips
+this integration case. A skip leaves emulator coverage incomplete. No cloud
+account is needed. The contract unit suite uses in-memory inputs only.
