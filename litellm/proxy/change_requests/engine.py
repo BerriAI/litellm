@@ -708,7 +708,7 @@ def _not_found(proposal_id: str) -> Refusal:
 
 
 def _nodes(root: JsonValue | SnapshotConfig) -> Iterator[tuple[JsonValue | SnapshotConfig, int]]:
-    """Visit keys and values without making the Python call stack depend on input depth."""
+    """Walk deeply nested input without recursion. A local stack avoids copying the pending nodes on every visit."""
     pending: Final = [(root, 0)]
     while pending:
         value, depth = pending.pop()
