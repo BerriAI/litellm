@@ -993,10 +993,27 @@ class RouterBudgetLimiting(CustomLogger):
         Called once Redis is attached to `dual_cache`. A window opened in memory before then would hide the
         one the other workers share, so drop it and read or open the shared one.
         """
+        try:
+            loop: Final = asyncio.get_running_loop()
+        except RuntimeError:
+            return
         for provider, config in (self.provider_budget_config or {}).items():
-            self.dual_cache.in_memory_cache.delete_cache(f"provider_budget_start_time:{provider}")
-            self.dual_cache.in_memory_cache.delete_cache(f"provider_spend:{provider}:{config.budget_duration}")
-        self._init_provider_budgets()
+            loop.create_task(self._reopen_provider_budget(provider=provider, budget_config=config))
+
+    async def _reopen_provider_budget(self, provider: str, budget_config: GenericBudgetInfo) -> None:
+        redis_cache: Final = self.dual_cache.redis_cache
+        if redis_cache is None:
+            return
+        start_time_key: Final = f"provider_budget_start_time:{provider}"
+        try:
+            await redis_cache.async_get_cache(start_time_key, raise_on_error=True)
+        except Exception as e:
+            # An unreadable Redis is not an empty one: keep the local window rather than open a new shared one.
+            verbose_router_logger.warning("Provider budget window for %s not read from Redis: %s", provider, e)
+            return
+        self.dual_cache.in_memory_cache.delete_cache(start_time_key)
+        self.dual_cache.in_memory_cache.delete_cache(f"provider_spend:{provider}:{budget_config.budget_duration}")
+        await self._init_provider_budget_in_cache(provider=provider, budget_config=budget_config)
 
     def _init_deployment_budgets(
         self,
