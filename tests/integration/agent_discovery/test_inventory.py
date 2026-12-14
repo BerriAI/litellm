@@ -51,7 +51,7 @@ def names(db):
     return [item["name"] for item in db.resources()]
 
 
-@pytest.mark.parametrize("lock", ["source", "publication"])
+@pytest.mark.parametrize("lock", ["source", "publication", "run"])
 def test_lease_is_checked_after_waiting_for_locks(store, lock):
     store.put("blue", SOURCE)
     claim = store.claim()
@@ -67,6 +67,8 @@ def test_lease_is_checked_after_waiting_for_locks(store, lock):
         with store.connection() as blocker:
             if lock == "source":
                 blocker.execute("SELECT name FROM discovery.source WHERE name = 'blue' FOR UPDATE")
+            elif lock == "run":
+                blocker.execute("SELECT id FROM discovery.run WHERE id = %s FOR UPDATE", (claim.scan,))
             else:
                 blocker.execute("SELECT singleton FROM discovery.publication FOR UPDATE")
             blocker.execute("SET LOCAL statement_timeout = '40s'")
@@ -484,3 +486,26 @@ def test_readiness_is_scoped_to_installation_and_local_tick(store, monkeypatch: 
         assert not other.ready()
     finally:
         other.close()
+
+
+def test_manual_scan_stays_with_its_installation(store: Inventory, monkeypatch: pytest.MonkeyPatch) -> None:
+    store.put("manual", SOURCE)
+    monkeypatch.setenv("DISCOVERY_INSTALLATION", str(uuid4()))
+    other = Inventory.from_env()
+    try:
+        assert other.claim() is None
+        claim = store.claim()
+        assert claim is not None
+        assert not other.commit(claim, page("foreign"))
+        assert store.commit(claim, page("local"))
+    finally:
+        other.close()
+
+
+def test_unrelated_claim_preserves_published_resource_cursor(store: Inventory) -> None:
+    store.put("first", SOURCE)
+    assert store.commit(store.claim(), page("ready"))
+    store.put("second", SOURCE)
+    generation, _ = store.resource_page(1, 0, None)
+    assert store.claim() is not None
+    assert store.resource_page(1, 0, generation)[0] == generation
