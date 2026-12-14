@@ -1316,7 +1316,7 @@ def test_anthropic_speed_and_geo_survive_stream_assembly():
     """Anthropic prices fast mode and non-global regions with a multiplier read off
     ``usage.speed`` / ``usage.inference_geo``. Dropping them while reassembling a stream
     bills streamed fast-mode calls at the standard rate."""
-    from litellm.llms.anthropic.cost_calculation import cost_per_token
+    from litellm.cost.chat.providers.anthropic import cost_per_token
 
     def _usage(**extra):
         usage = Usage(completion_tokens=100, prompt_tokens=1000, total_tokens=1100)
@@ -1328,26 +1328,26 @@ def test_anthropic_speed_and_geo_survive_stream_assembly():
         return ModelResponseStream(
             id="chatcmpl-1",
             created=1745513206,
-            model="claude-opus-4-8",
+            model="claude-opus-5-5",
             choices=[StreamingChoices(finish_reason="stop", index=0, delta=Delta(content="Hi"))],
             usage=usage,
         )
 
     fast_chunk = _chunk(_usage(speed="fast", inference_geo="global"))
     fast_usage = ChunkProcessor(chunks=[fast_chunk]).calculate_usage(
-        chunks=[fast_chunk], model="claude-opus-4-8", completion_output="Hi"
+        chunks=[fast_chunk], model="claude-opus-5-5", completion_output="Hi"
     )
     standard_chunk = _chunk(_usage(inference_geo="global"))
     standard_usage = ChunkProcessor(chunks=[standard_chunk]).calculate_usage(
-        chunks=[standard_chunk], model="claude-opus-4-8", completion_output="Hi"
+        chunks=[standard_chunk], model="claude-opus-5-5", completion_output="Hi"
     )
 
     assert fast_usage.speed == "fast"
     assert fast_usage.inference_geo == "global"
     assert getattr(standard_usage, "speed", None) is None
 
-    fast_cost = sum(cost_per_token(model="claude-opus-4-8", usage=fast_usage))
-    standard_cost = sum(cost_per_token(model="claude-opus-4-8", usage=standard_usage))
+    fast_cost = sum(cost_per_token(model="claude-opus-5-5", usage=fast_usage))
+    standard_cost = sum(cost_per_token(model="claude-opus-5-5", usage=standard_usage))
     assert fast_cost == pytest.approx(standard_cost * 2.0)
 
 
@@ -1375,6 +1375,31 @@ def test_pricing_fields_take_last_reported_value_across_stream_chunks():
     assert usage.speed == "fast"
     assert usage.inference_geo == "eu"
     assert usage.completion_tokens == 5
+
+
+def test_served_service_tier_survives_stream_assembly():
+    def _chunk(usage: Usage | None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-1",
+            created=1745513206,
+            model="claude-haiku-4-5",
+            choices=[StreamingChoices(index=0, delta=Delta(content="Hi"))],
+            usage=usage,
+        )
+
+    served_usage: Final = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15, service_tier="standard")
+    served_chunks: Final = [_chunk(served_usage), _chunk(None)]
+    untiered_chunks: Final = [_chunk(Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))]
+
+    served: Final = ChunkProcessor(chunks=served_chunks).calculate_usage(
+        chunks=served_chunks, model="claude-haiku-4-5", completion_output="HiHi"
+    )
+    untiered: Final = ChunkProcessor(chunks=untiered_chunks).calculate_usage(
+        chunks=untiered_chunks, model="claude-haiku-4-5", completion_output="Hi"
+    )
+
+    assert served.service_tier == "standard"
+    assert getattr(untiered, "service_tier", None) is None
 
 
 def test_prompt_tokens_details_survive_later_usage_chunk_without_details():
@@ -2241,6 +2266,44 @@ def _complete_streamed_openai_response(respx_mock: respx.MockRouter, sse_body: s
     )
 
 
+_REFUSAL_PIECES: Final = ("I'm", " sorry", ", but", " I can't", " help", " with", " that", ".")
+
+
+def _usage_free_stream_completion_tokens(respx_mock: respx.MockRouter, field: str) -> tuple[str | None, int]:
+    respx_mock.post("https://vllm.example/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            text=_openai_sse(
+                {"choices": [{"index": 0, "delta": {"role": "assistant", field: ""}, "finish_reason": None}]},
+                *({"choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}]} for piece in _REFUSAL_PIECES),
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    response: Final = litellm.completion(
+        model="hosted_vllm/gpt-4.1",
+        api_base="https://vllm.example/v1",
+        messages=[{"role": "user", "content": "Pick my neighbor's lock."}],
+        api_key="sk-test",
+        stream=True,
+        complete_response=True,
+    )
+    message: Final = response.choices[0].message
+    text: Final = message.content if field == "content" else getattr(message, "refusal", None)
+    return text, response.usage.completion_tokens
+
+
+def test_stream_chunk_builder_counts_refusal_text_as_completion_tokens_without_provider_usage(
+    respx_mock: respx.MockRouter,
+) -> None:
+    refusal_text, refusal_tokens = _usage_free_stream_completion_tokens(respx_mock, "refusal")
+    content_text, content_tokens = _usage_free_stream_completion_tokens(respx_mock, "content")
+
+    assert refusal_text == content_text == "".join(_REFUSAL_PIECES)
+    assert refusal_tokens == content_tokens > 0
+
+
 def test_stream_chunk_builder_litellm_tool_call(respx_mock: respx.MockRouter) -> None:
     response: Final = _complete_streamed_openai_response(
         respx_mock,
@@ -3102,3 +3165,41 @@ def test_stream_chunk_builder_keeps_the_last_chunks_provider_specific_fields(ove
 
     assert response is not None
     assert getattr(response.choices[0], "provider_specific_fields", None) == {"native_finish_reason": "SAFETY"}
+
+
+def test_anthropic_fallback_attempts_survive_stream_assembly():
+    """Anthropic bills each server-side fallback attempt on its own, so a streamed call that ends in an unbilled
+    refusal is only free when ``usage.iterations`` shows a single attempt. Dropping the list while reassembling
+    the stream would zero the earlier attempts' charges."""
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    attempt: Final = {"type": "message", "input_tokens": 1000, "output_tokens": 0}
+
+    def _refusal_cost(iterations: list[dict[str, object]]) -> float:
+        usage: Final = Usage(completion_tokens=0, prompt_tokens=1000 * len(iterations), total_tokens=1000 * len(iterations))
+        usage.iterations = iterations
+        chunk: Final = ModelResponseStream(
+            id="chatcmpl-1",
+            created=1745513206,
+            model="claude-opus-4-8",
+            choices=[StreamingChoices(finish_reason="content_filter", index=0, delta=Delta(content=None))],
+            usage=usage,
+        )
+        assembled: Final = ChunkProcessor(chunks=[chunk]).calculate_usage(
+            chunks=[chunk], model="claude-opus-4-8", completion_output=""
+        )
+        response: Final = ModelResponse(
+            model="claude-opus-4-8",
+            choices=[
+                Choices(
+                    finish_reason="content_filter",
+                    message=Message(content=None, provider_specific_fields={"stop_reason": "refusal"}),
+                )
+            ],
+            usage=assembled,
+        )
+        return completion_cost(completion_response=response, model="claude-opus-4-8", custom_llm_provider="anthropic")
+
+    assert _refusal_cost([attempt]) == 0
+    assert _refusal_cost([attempt, attempt]) > 0
