@@ -1968,9 +1968,9 @@ def test_session_header_classifier_survives_non_string_header_keys():
     assert _is_session_header_trace(session, session, {"headers": {7: "numeric key"}}) is False
 
 
-def test_tags_header_reaches_the_trace_ahead_of_the_request_tags():
+def test_tags_header_reaches_the_trace_ahead_of_the_request_tags_and_object_tags_are_stringified():
     logger, exporter = _steering_logger()
-    now = datetime.datetime.now()
+    now: Final = datetime.datetime.now()
 
     logger.log_event_on_langfuse(
         kwargs={
@@ -1979,7 +1979,7 @@ def test_tags_header_reaches_the_trace_ahead_of_the_request_tags():
                 "metadata": {"tags": ["team:a"]},
                 "proxy_server_request": {"headers": {"langfuse_tags": "org:x, agent:y"}},
             },
-            "standard_logging_object": {"request_tags": ["team:a", "User-Agent: curl"], "metadata": {}},
+            "standard_logging_object": {"request_tags": ["team:a", {"env": "prod"}, "User-Agent: curl"], "metadata": {}},
             "messages": [{"role": "user", "content": "the-input"}],
             "optional_params": {},
         },
@@ -1992,18 +1992,19 @@ def test_tags_header_reaches_the_trace_ahead_of_the_request_tags():
         "org:x",
         "agent:y",
         "team:a",
+        "{'env': 'prod'}",
         "User-Agent: curl",
     ]
 
 
 def test_tags_header_leaves_the_request_tags_the_next_router_attempt_reuses():
-    request_metadata = {"tags": ["team:a"]}
-    litellm_params = {
+    request_metadata: Final = {"tags": ["team:a"]}
+    litellm_params: Final = {
         "metadata": request_metadata,
         "proxy_server_request": {"headers": {"langfuse_tags": "org:x,agent:y"}},
     }
 
-    logged = LangFuseLogger.add_metadata_from_header(litellm_params, request_metadata)
+    logged: Final = LangFuseLogger.add_metadata_from_header(litellm_params, request_metadata)
 
     assert logged["tags"] == "org:x,agent:y"
     assert litellm_params["metadata"] == {"tags": ["team:a"]}
