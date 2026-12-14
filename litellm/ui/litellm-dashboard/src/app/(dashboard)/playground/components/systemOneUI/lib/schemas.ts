@@ -5,6 +5,12 @@ import i18n from "@/i18n/i18n";
 export type DecisionEndpoint = "/v1/systemone";
 
 const decisionsJson = z.union([z.string(), z.record(z.string(), z.unknown()), z.array(z.unknown())]);
+const mediaBase64Object = z.strictObject({
+  content_type: z.string().min(1),
+  base64: z.string().min(1),
+});
+const mediaItemSchema = z.union([z.string(), mediaBase64Object]);
+export type MediaItem = z.infer<typeof mediaItemSchema>;
 const decisionInstructions = decisionsJson.nullish();
 const decisionQuestionSchema = z.discriminatedUnion("type", [
   z.looseObject({
@@ -40,9 +46,9 @@ const decisionsRequestShape = {
     .refine((value) => value.trim().length > 0, { error: () => i18n.t("playground.systemOne.schemas.modelNonEmpty") })
     .optional(),
   state: decisionsJson,
-  images: z.array(z.string()).nullish(),
-  audio: z.array(z.string()).nullish(),
-  videos: z.array(z.string()).nullish(),
+  images: z.array(mediaItemSchema).nullish(),
+  audio: z.array(mediaItemSchema).nullish(),
+  videos: z.array(mediaItemSchema).nullish(),
   questions: z.record(z.string().min(1), decisionQuestionSchema).refine(
     (value) => {
       const count = Object.keys(value).length;
@@ -126,9 +132,9 @@ const questionSchema = z.discriminatedUnion("type", [choiceQuestionSchema, noulQ
 const systemOneRequestShape = {
   model: nonEmptyString("playground.systemOne.schemas.modelNonEmpty").optional(),
   state: z.unknown().nonoptional({ error: () => i18n.t("playground.systemOne.schemas.stateMissing") }),
-  images: z.array(z.string()).nullish(),
-  audio: z.array(z.string()).nullish(),
-  videos: z.array(z.string()).nullish(),
+  images: z.array(mediaItemSchema).nullish(),
+  audio: z.array(mediaItemSchema).nullish(),
+  videos: z.array(mediaItemSchema).nullish(),
   questions: z
     .record(z.string(), questionSchema, {
       error: (iss) =>

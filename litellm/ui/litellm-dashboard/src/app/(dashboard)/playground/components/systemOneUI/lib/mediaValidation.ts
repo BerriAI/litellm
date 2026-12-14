@@ -1,6 +1,7 @@
 import type { TFunction } from "i18next";
 import i18n from "@/i18n/i18n";
 import { issueLabel } from "./issueLabel";
+import type { MediaItem } from "./schemas";
 import type { SystemOnePayloadIssue } from "./validatePayload";
 
 const MIB = 1024 * 1024;
@@ -138,8 +139,11 @@ const makeIssue = (path: readonly PropertyKey[], message: string, t: TFunction):
   severity: "error",
 });
 
+const mediaItemToDataUrl = (item: MediaItem): string =>
+  typeof item === "string" ? item : `data:${item.content_type};base64,${item.base64}`;
+
 export function validateImages(
-  images: readonly string[],
+  images: readonly MediaItem[],
   limits: ImageLimits,
   path: readonly PropertyKey[],
   t: TFunction = i18n.t.bind(i18n),
@@ -157,7 +161,8 @@ export function validateImages(
   }
 
   let totalBytes = 0;
-  images.forEach((url, index) => {
+  images.forEach((item, index) => {
+    const url = mediaItemToDataUrl(item);
     const itemPath = [...path, index];
     if (!IMAGE_URL_PATTERN.test(url)) {
       issues.push(makeIssue(itemPath, t("playground.systemOne.media.invalidImageUrl"), t));
@@ -209,7 +214,7 @@ export function validateImages(
 }
 
 export function validateAudioClips(
-  audio: readonly string[],
+  audio: readonly MediaItem[],
   supportsAudio: boolean | undefined,
   t: TFunction = i18n.t.bind(i18n),
 ): SystemOnePayloadIssue[] {
@@ -230,7 +235,7 @@ export function validateAudioClips(
     );
   }
   audio.forEach((clip, index) => {
-    if (!AUDIO_DATA_URL_PATTERN.test(clip)) {
+    if (!AUDIO_DATA_URL_PATTERN.test(mediaItemToDataUrl(clip))) {
       issues.push(makeIssue(["audio", index], t("playground.systemOne.media.invalidAudioClip"), t));
     }
   });
@@ -238,7 +243,7 @@ export function validateAudioClips(
 }
 
 export function validateVideoClips(
-  videos: readonly string[],
+  videos: readonly MediaItem[],
   supportsVideo: boolean | undefined,
   t: TFunction = i18n.t.bind(i18n),
 ): SystemOnePayloadIssue[] {
@@ -259,7 +264,7 @@ export function validateVideoClips(
     );
   }
   videos.forEach((clip, index) => {
-    if (!VIDEO_DATA_URL_PATTERN.test(clip)) {
+    if (!VIDEO_DATA_URL_PATTERN.test(mediaItemToDataUrl(clip))) {
       issues.push(makeIssue(["videos", index], t("playground.systemOne.media.invalidVideoClip"), t));
     }
   });

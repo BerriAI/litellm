@@ -23,9 +23,9 @@ const formQuestion = z.discriminatedUnion("type", [choiceQuestion, noulQuestion,
 
 const formPayloadShape = {
   state: z.string().optional(),
-  images: z.array(z.string()).optional(),
-  audio: z.array(z.string()).optional(),
-  videos: z.array(z.string()).optional(),
+  images: z.array(z.string()).nullish(),
+  audio: z.array(z.string()).nullish(),
+  videos: z.array(z.string()).nullish(),
   questions: z.record(z.string(), formQuestion).optional(),
 };
 const formPayload = z.looseObject(formPayloadShape);
