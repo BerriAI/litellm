@@ -9,7 +9,8 @@ from botocore.client import BaseClient
 
 from litellm.proxy.agent_discovery.contracts import Source
 from litellm.proxy.agent_discovery.deadline import fetch
-from tests.integration.agent_discovery.emulator import emulator as emulator
+
+pytest_plugins = ("tests.integration.agent_discovery.emulator",)
 
 
 def inventory() -> list[tuple[str, str | None]]:
