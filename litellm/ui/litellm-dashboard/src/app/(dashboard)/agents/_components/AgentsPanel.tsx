@@ -87,6 +87,18 @@ const reconcileDeployments = (deployments: Map<string, Deployment>, agents: Agen
   return Array.from(rows.values());
 };
 
+// A different worker may still omit a saved agent or list it under its previous name.
+const reconcileSavedAgent = (live: Agent[] | null, previous: Agent[] | null, saved?: Agent) => {
+  if (!saved) return live;
+  const rows = live ?? previous ?? [];
+  if (!rows.some((row) => row.agent_id === saved.agent_id)) return [...rows, saved];
+  return rows.map((row) => {
+    if (row.agent_id !== saved.agent_id) return row;
+    if (row.updated_at && saved.updated_at && Date.parse(row.updated_at) > Date.parse(saved.updated_at)) return row;
+    return { ...row, agent_name: saved.agent_name };
+  });
+};
+
 const nextDeploymentRetry = (deployments: Map<string, Deployment>) => {
   const now = Date.now();
   let retryAt = Infinity;
@@ -117,8 +129,12 @@ const awaitingDeployment = (proposal: ChangeRequest, agent?: Agent): boolean => 
 const canProposeForTeam = (proposals: ChangeRequest[] | null, teams?: Team[] | null) =>
   proposals !== null && (teams?.length ?? 0) > 0;
 
-const filterHealthyAgents = (rows: Agent[], healthy: Agent[] | null) => {
+const visibleAgents = (all: Agent[] | null, healthy: Agent[] | null, healthCheck: boolean) =>
+  healthCheck ? healthy ?? all ?? [] : all ?? healthy ?? [];
+
+const filterHealthyAgents = (rows: Agent[] | null, healthy: Agent[] | null) => {
   if (!healthy) return [];
+  if (!rows) return healthy;
   const healthyIds = new Set(healthy.map((agent) => agent.agent_id));
   return rows.filter((agent) => healthyIds.has(agent.agent_id));
 };
@@ -236,21 +252,15 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
     const refresh: AgentRefresh = { healthCheck, deployments };
     activeRefresh.current = refresh;
 
-    // A different worker may still list the agent under its previous name.
-    const withSavedName = (rows: Agent[]) => {
-      if (!saved) return rows;
-      return rows.map((row) => {
-        if (row.agent_id !== saved.agent_id) return row;
-        if (row.updated_at && saved.updated_at && Date.parse(row.updated_at) > Date.parse(saved.updated_at)) return row;
-        return { ...row, agent_name: saved.agent_name };
-      });
+    const refreshHealth = async (rows: Agent[] | null) => {
+      const healthy = await getAgentsList(accessToken, true);
+      if (activeRefresh.current === refresh) setHealthyAgents(filterHealthyAgents(rows, healthy.agents));
     };
 
     try {
       const needsLiveAgents = queuedProposals || deployments.size || saved;
       if (healthCheck && agentsList !== null && !needsLiveAgents) {
-        const healthy = await getAgentsList(accessToken, true);
-        if (activeRefresh.current === refresh) setHealthyAgents(healthy.agents || []);
+        await refreshHealth(null);
         return;
       }
       const live = await getAgentsList(accessToken, false).catch((error) => {
@@ -260,9 +270,8 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
       if (activeRefresh.current !== refresh) return;
       const agents = live && reconcileDeployments(deployments, live.agents);
       const retryIn = nextDeploymentRetry(deployments);
-      const listed = withSavedName(agents ?? agentsList ?? []);
-      const rows = saved && !listed.some((row) => row.agent_id === saved.agent_id) ? [...listed, saved] : listed;
-      if (agents || saved) {
+      const rows = reconcileSavedAgent(agents, agentsList, saved);
+      if (rows) {
         setAgentsList(rows);
         setHealthyAgents((current) => (healthCheck ? filterHealthyAgents(rows, current) : null));
       }
@@ -270,11 +279,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
         refresh.timer = window.setTimeout(() => refetchAgents(healthCheck, undefined, saved), retryIn);
         return;
       }
-      if (!healthCheck) return;
-      const healthy = await getAgentsList(accessToken, true);
-      if (activeRefresh.current !== refresh) return;
-      const hasLiveRows = agents !== null || agentsList !== null || saved !== undefined;
-      setHealthyAgents(hasLiveRows ? filterHealthyAgents(rows, healthy.agents) : healthy.agents || []);
+      if (healthCheck) await refreshHealth(rows ?? agentsList);
     } catch (error) {
       console.error("Error fetching agents:", error);
       const isCurrentRefresh = activeRefresh.current === refresh;
@@ -440,7 +445,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
         />
       ) : (
         <AgentsTable
-          agents={healthCheckEnabled ? healthyAgents ?? agentsList ?? [] : agentsList ?? healthyAgents ?? []}
+          agents={visibleAgents(agentsList, healthyAgents, healthCheckEnabled)}
           isLoading={isLoading}
           isAdmin={isAdmin}
           healthCheckEnabled={healthCheckEnabled}

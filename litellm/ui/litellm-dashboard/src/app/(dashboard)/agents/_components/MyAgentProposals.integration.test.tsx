@@ -185,12 +185,13 @@ describe("MyAgentProposals", () => {
 
     await user.click(screen.getByRole("button", { name: /again/ }));
     await user.click(await screen.findByRole("button", { name: "Propose deletion" }));
-    expect(proposeAgentChangeCall).toHaveBeenCalledWith("test-token", {
+    const expectedDeletion = {
       resourceId: "agent-1",
       change: null,
       teamId: "team-1",
       expectedVersion: withdrawn.made_from,
-    });
+    };
+    expect(proposeAgentChangeCall).toHaveBeenCalledWith("test-token", expectedDeletion);
     expect(toast.error).toHaveBeenCalledWith("Failed to propose the change", { description: "Agent no longer exists" });
     expect(onChanged).toHaveBeenCalledTimes(1);
   });
@@ -236,12 +237,13 @@ describe("MyAgentProposals", () => {
     expect(proposeAgentChangeCall).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: /again/ }));
     await user.click(await screen.findByRole("button", { name: "Propose deletion" }));
-    expect(proposeAgentChangeCall).toHaveBeenCalledExactlyOnceWith("test-token", {
+    const expectedDeletion = {
       resourceId: liveAgent.agent_id,
       teamId: team.team_id,
       expectedVersion: deletion.made_from,
       change: null,
-    });
+    };
+    expect(proposeAgentChangeCall).toHaveBeenCalledExactlyOnceWith("test-token", expectedDeletion);
   });
 
   it("keeps an edit for a missing agent in history without offering to create an agent", () => {

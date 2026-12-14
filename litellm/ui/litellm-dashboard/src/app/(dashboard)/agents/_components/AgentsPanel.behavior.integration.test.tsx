@@ -142,6 +142,24 @@ describe("AgentsPanel", () => {
     expect(within(keylessRow).getByText("Needs Setup")).toBeInTheDocument();
   });
 
+  it("restores the full list when disabling Health Check even if the refresh fails", async () => {
+    const user = userEvent.setup();
+    vi.mocked(networking.getAgentsList)
+      .mockResolvedValueOnce({ agents: [refundBot] })
+      .mockResolvedValueOnce({ agents: [] })
+      .mockRejectedValueOnce(new Error("unavailable"));
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
+    expect(await screen.findByText(refundBot.agent_name)).toBeVisible();
+
+    await user.click(screen.getByRole("switch"));
+    expect(await screen.findByText("No agents yet")).toBeVisible();
+    await user.click(screen.getByRole("switch"));
+
+    expect(screen.getByRole("switch")).not.toBeChecked();
+    expect(await screen.findByText(refundBot.agent_name)).toBeVisible();
+    expect(networking.getAgentsList).toHaveBeenLastCalledWith("test-token", false);
+  });
+
   it("requests one list per health toggle when change requests are off", async () => {
     const user = userEvent.setup();
     render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
@@ -1150,7 +1168,8 @@ describe("AgentsPanel", () => {
     const pending = Promise.withResolvers<networking.ChangeRequest>();
     vi.mocked(networking.proposeAgentChangeCall).mockReturnValueOnce(pending.promise);
     const user = userEvent.setup();
-    render(<AgentsPanel accessToken="test-token" userRole="Internal User" teams={[team]} />);
+    const panel = (teams: Team[]) => <AgentsPanel accessToken="test-token" userRole="Internal User" teams={teams} />;
+    const { rerender } = render(panel([team]));
     const open = await screen.findByRole("button", { name: "Propose New Agent" });
     await user.click(open);
     fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "first-agent" } });
@@ -1161,8 +1180,11 @@ describe("AgentsPanel", () => {
     await user.click(screen.getByRole("button", { name: /^Next/ }));
     await user.click(await screen.findByRole("button", { name: /Propose Agent/ }));
     await waitFor(() => expect(networking.proposeAgentChangeCall).toHaveBeenCalledTimes(1));
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
-    await user.click(open);
+
+    rerender(panel([]));
+    expect(screen.queryByRole("dialog", { name: "Propose New Agent" })).not.toBeInTheDocument();
+    rerender(panel([team]));
+    await user.click(await screen.findByRole("button", { name: "Propose New Agent" }));
     fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "second-agent" } });
 
     await act(async () => pending.resolve(proposal("one", "first-agent", "alice")));

@@ -116,12 +116,13 @@ const RetryDeletion = ({ agent, expectedVersion, team, accessToken, onChanged }:
   const propose = async () => {
     setSubmitting(true);
     try {
-      await proposeAgentChangeCall(accessToken, {
+      const deletion = {
         resourceId: agent.agent_id,
         teamId: team.team_id,
         expectedVersion,
         change: null,
-      });
+      };
+      await proposeAgentChangeCall(accessToken, deletion);
       toast.success(t("agents.info.toasts.proposed"));
     } catch (error) {
       toast.error(t("agents.info.toasts.proposeFailed"), { description: extractProxyErrorMessage(error) });
