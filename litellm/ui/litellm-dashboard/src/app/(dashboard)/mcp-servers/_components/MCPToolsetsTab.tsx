@@ -4,6 +4,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { z } from "zod";
 import { Inbox, Plus, X } from "lucide-react";
 import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { useQueryClient } from "@tanstack/react-query";
 import { useDebouncedValue } from "@tanstack/react-pacer/debouncer";
@@ -588,6 +589,7 @@ function ToolsetUsageGuide() {
 
 export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const queryClient = useQueryClient();
   const { data: toolsets = [], isLoading } = useMCPToolsets();
   const { data: mcpServers = [] } = useMCPServers();
@@ -596,7 +598,7 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const isAdmin = userRole === "Admin" || userRole === "proxy_admin";
+  const isAdmin = !controlPlane && (userRole === "Admin" || userRole === "proxy_admin");
 
   const handleCreate = async (name: string, description: string | undefined, tools: MCPToolsetTool[]) => {
     if (!accessToken) return;

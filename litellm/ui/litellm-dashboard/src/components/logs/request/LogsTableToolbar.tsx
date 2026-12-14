@@ -11,6 +11,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/cva.config";
 
+import { useRequestLogTimeZone } from "./RequestLogTimeZone";
+import type { DateCellTimeZone } from "@/components/shared/table_cells/date_cell";
 import { QUICK_SELECT_OPTIONS } from "../constants";
 import { getTimeRangeDisplay } from "./timeRange";
 
@@ -39,19 +41,29 @@ export function LogsToolbar({ className, ...props }: ComponentProps<"div">) {
 }
 
 interface LogsTimeRangePickerProps {
+  onTimeZoneChange: (zone: DateCellTimeZone) => void;
   value: LogsTimeRange;
   onValueChange: (value: LogsTimeRange) => void;
 }
 
-export function LogsTimeRangePicker({ value, onValueChange }: LogsTimeRangePickerProps) {
+export function LogsTimeRangePicker({ value, onValueChange, onTimeZoneChange }: LogsTimeRangePickerProps) {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
+  const utc = useRequestLogTimeZone() === "UTC";
+  const zoneLabel = utc ? "UTC" : t("logs.request.toolbar.browserLocal");
+  const inputValue = (instant: string) => {
+    if (!instant) return "";
+    const date = moment(instant);
+    return (utc ? date.utc() : date).format(DATETIME_LOCAL_FORMAT);
+  };
+  const readInput = (wallTime: string) =>
+    utc && wallTime ? moment.utc(wallTime, DATETIME_LOCAL_FORMAT, true).toISOString() : wallTime;
 
   const selectedOption = QUICK_SELECT_OPTIONS.find(
     (option) => option.value === value.interval.value && option.unit === value.interval.unit,
   );
   const displayLabel = value.isCustomDate
-    ? getTimeRangeDisplay(true, value.startTime, value.endTime, { t, language: i18n.language })
+    ? getTimeRangeDisplay(true, value.startTime, value.endTime, { t, language: i18n.language, utc })
     : selectedOption && t(selectedOption.labelKey);
 
   return (
@@ -62,6 +74,7 @@ export function LogsTimeRangePicker({ value, onValueChange }: LogsTimeRangePicke
             <Button variant="outline" size="sm" className="gap-2">
               <CalendarDays className="size-4" />
               {displayLabel}
+              {value.isCustomDate && ` (${zoneLabel})`}
             </Button>
           }
         />
@@ -92,20 +105,31 @@ export function LogsTimeRangePicker({ value, onValueChange }: LogsTimeRangePicke
         </PopoverContent>
       </Popover>
 
+      <select
+        aria-label={t("logs.request.toolbar.timeZone")}
+        value={utc ? "UTC" : "local"}
+        onChange={(event) => onTimeZoneChange(event.target.value === "UTC" ? "UTC" : "local")}
+        className="rounded-md border bg-background px-2 py-1 text-sm"
+      >
+        <option value="local">{t("logs.request.toolbar.browserLocal")}</option>
+        <option value="UTC">UTC</option>
+      </select>
       {value.isCustomDate && (
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Input
             type="datetime-local"
             className="w-auto"
-            value={value.startTime}
-            onChange={(event) => onValueChange({ ...value, startTime: event.target.value })}
+            aria-label={`${t("logs.detail.metrics.startTime")} (${zoneLabel})`}
+            value={inputValue(value.startTime)}
+            onChange={(event) => onValueChange({ ...value, startTime: readInput(event.target.value) })}
           />
           <span className="text-sm text-muted-foreground">{t("logs.request.toolbar.rangeSeparator")}</span>
           <Input
             type="datetime-local"
             className="w-auto"
-            value={value.endTime}
-            onChange={(event) => onValueChange({ ...value, endTime: event.target.value })}
+            aria-label={`${t("logs.detail.metrics.endTime")} (${zoneLabel})`}
+            value={inputValue(value.endTime)}
+            onChange={(event) => onValueChange({ ...value, endTime: readInput(event.target.value) })}
           />
         </div>
       )}

@@ -4,6 +4,7 @@ from typing import Any  # noqa: TID251  # metadata and models stay Any so existi
 from pydantic import ConfigDict, field_validator
 
 from litellm.models.budget import BudgetLimitList
+from litellm.types.mcp import MCPToolSearchEmbeddingModel, MCPToolSearchRanking
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
 
@@ -19,6 +20,8 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
     models: list[str] | None = None
     search_tools: list[str] | None = None
     mcp_tool_search_enabled: bool | None = None
+    mcp_tool_search_ranking: MCPToolSearchRanking | None = None
+    mcp_tool_search_embedding_model: MCPToolSearchEmbeddingModel | None = None
     skills: list[str] | None = None
     apps: Sequence[str] | None = None
 

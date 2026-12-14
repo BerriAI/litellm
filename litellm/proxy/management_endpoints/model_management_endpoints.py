@@ -29,7 +29,11 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
-from litellm.constants import LITELLM_PROXY_ADMIN_NAME, TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS
+from litellm.constants import (
+    FLEET_MODEL_OWNERSHIP_FIELD,
+    LITELLM_PROXY_ADMIN_NAME,
+    TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
+)
 from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object, require_attributes
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
@@ -110,6 +114,7 @@ from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
 from litellm.proxy.management_helpers.auto_router_permissions import (
     MemberAutoRouterWrite,
     StoredAutoRouterIdentity,
+    authorize_auto_router_dependencies,
     authorize_member_auto_router_dependencies,
     authorize_member_auto_router_team,
     authorize_member_auto_router_write,
@@ -179,6 +184,12 @@ from litellm.router_strategy.complexity_router import (
 from litellm.router_strategy.complexity_router.config import resolve_complexity_router_config_write
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AwsSessionTag
+from litellm.types.proxy.control_plane.fleet_models import (
+    ModelComparison,
+    ModelComparisonRequest,
+    TeamModelRenameInfo,
+    model_public_name,
+)
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
     AutoRouterClassifierDefaultPromptResponse,
     PatchModelRequest,
@@ -222,7 +233,9 @@ class KubernetesPodsResponse(BaseModel):
     error: str | None
 
 
-CLEARABLE_LITELLM_PARAMS: Final = frozenset({"cache_control_injection_points", "litellm_credential_name"})
+CLEARABLE_LITELLM_PARAMS: Final = frozenset(
+    {"cache_control_injection_points", "keepalive_timeout", "litellm_credential_name"}
+)
 NULL_CLEARABLE_LITELLM_PARAMS: Final = frozenset((*SPECIAL_MODEL_INFO_PARAMS, *CLEARABLE_LITELLM_PARAMS))
 _STR_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
 _OBJECT_LIST: Final = TypeAdapter(list[object])
@@ -684,8 +697,10 @@ def _dump_without_none(model: BaseModel) -> Mapping[str, object]:
     return model.model_dump(exclude_none=True)
 
 
-def _decrypted_litellm_params(litellm_params: GenericLiteLLMParams) -> Mapping[str, object]:
-    dumped: Final = _dump_without_none(litellm_params)
+def _decrypted_litellm_params(
+    litellm_params: GenericLiteLLMParams, *, exclude_unset: bool = False
+) -> Mapping[str, object]:
+    dumped: Final = litellm_params.model_dump(exclude_none=True, exclude_unset=exclude_unset)
     return MappingProxyType(
         {
             name: (
@@ -727,6 +742,24 @@ def _effective_complexity_router_params(
             "complexity_router_config": _effective_complexity_router_config(incoming_params, existing_params),
         }
     )
+
+
+def _effective_strategy_router_params(
+    incoming_params: GenericLiteLLMParams | None,
+    existing_params: GenericLiteLLMParams | None,
+    removed_fields: tuple[str, ...],
+) -> Mapping[str, object]:
+    remaining: Final = (
+        existing_params.model_copy(update=dict.fromkeys(removed_fields)) if existing_params is not None else None
+    )
+    stored: Final[Mapping[str, object]] = _decrypted_litellm_params(remaining) if remaining is not None else {}
+    incoming: Final[Mapping[str, object]] = _dump_without_none(incoming_params) if incoming_params is not None else {}
+    complexity_config: Final = (
+        {"complexity_router_config": _effective_complexity_router_config(incoming_params, remaining)}
+        if is_complexity_router_model(_effective_model(incoming_params, remaining))
+        else {}
+    )
+    return MappingProxyType({**stored, **incoming, **complexity_config})
 
 
 def _member_auto_router_marker_for_update(
@@ -1729,6 +1762,16 @@ async def _locked_legacy_update_model_info_json(
     ).decode()
 
 
+def _defaults_for_declared_nulls(params: BaseModel) -> Mapping[str, object]:
+    sent_as_null: Final = (
+        name for name in params.model_fields_set & type(params).model_fields.keys() if getattr(params, name) is None
+    )
+    defaults: Final = (
+        (name, type(params).model_fields[name].get_default(call_default_factory=True)) for name in sent_as_null
+    )
+    return {name: value for name, value in defaults if value is not None}
+
+
 def _param_keys_to_remove(patch: updateDeployment) -> tuple[str, ...]:
     return patch.litellm_params_to_remove if isinstance(patch, PatchModelRequest) else ()
 
@@ -1920,6 +1963,63 @@ async def get_kubernetes_pods(
     )
 
 
+_fleet_compare_auth: Final = Depends(
+    cast(Callable[..., Awaitable[UserAPIKeyAuth]], user_api_key_auth)  # cast-ok: tracer preserves callable signature
+)
+
+
+@router.post(
+    "/model/{model_id}/fleet/compare",
+    include_in_schema=False,
+    tags=["model management"],
+)
+async def compare_fleet_model(
+    model_id: str,
+    request: ModelComparisonRequest,
+    user_api_key_dict: UserAPIKeyAuth = _fleet_compare_auth,
+) -> ModelComparison:
+    from litellm.proxy.proxy_server import llm_router, prisma_client, store_model_in_db
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy administrators can compare fleet deployments.")
+    if prisma_client is None or not store_model_in_db:
+        raise HTTPException(status_code=503, detail="Database-backed model management is required.")
+    row: Final = await ModelRepository(WriterPinnedClient(prisma_client.db)).table.find_unique(
+        where={"model_id": model_id}
+    )
+    if row is None:
+        if llm_router is not None and llm_router.registry().deployment(model_id) is not None:
+            raise HTTPException(status_code=409, detail="The deployment is not stored in the database.")
+        return ModelComparison(exists=False)
+    model: Final = _dump_model_row(row).deployment
+    ownership_matches: Final = (
+        request.ownership_marker is not None
+        and (model.model_info.model_extra or {}).get(FLEET_MODEL_OWNERSHIP_FIELD) == request.ownership_marker
+    )
+    if request.desired is None:
+        return ModelComparison(exists=True, ownership_matches=ownership_matches)
+    actual: Final = _decrypted_litellm_params(model.litellm_params, exclude_unset=True)
+    info: Final = model.model_info
+    team_id: Final = info.team_id
+    name_differs: Final = (
+        model_public_name(model.model_name, team_id, info.team_public_model_name) != request.desired.model_name
+    )
+    return ModelComparison(
+        exists=True,
+        ownership_matches=ownership_matches,
+        name_differs=name_differs,
+        team_id=team_id,
+        team_model_info=(
+            TeamModelRenameInfo(id=info.id, db_model=info.db_model, member_auto_router=info.member_auto_router)
+            if name_differs and team_id is not None
+            else None
+        ),
+        differing_params=tuple(
+            key for key, value in request.desired.managed_params().items() if actual.get(key) != value
+        ),
+    )
+
+
 @router.patch(
     "/model/{model_id}/update",
     tags=["model management"],
@@ -2005,6 +2105,7 @@ async def patch_model(
             else patch_data.litellm_params
         )
         remaining_params: Final = db_model.litellm_params.model_copy(update=dict.fromkeys(removals))
+        destination_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
         write_authorization: Final = await ModelManagementAuthChecks.can_user_make_model_call(
             model_params=db_model,
             user_api_key_dict=user_api_key_dict,
@@ -2013,6 +2114,7 @@ async def patch_model(
             incoming_params=submitted_litellm_params(incoming_params),
             member_operation="update",
             incoming_model_params=patch_data,
+            destination_team_id=destination_team_id,
         )
         member_write: Final = write_authorization if isinstance(write_authorization, MemberAutoRouterWrite) else None
         member_marker: Final = (
@@ -2078,9 +2180,7 @@ async def patch_model(
             removed_fields=frozenset(removals),
         )
 
-        written_team_id: Final = (
-            patch_data.model_info.team_id if patch_data.model_info else None
-        ) or db_model.model_info.team_id
+        written_team_id: Final = destination_team_id or db_model.model_info.team_id
         written_name: Final = _get_public_model_name(effective_patch, db_model)
         _raise_if_model_update_adds_missing_rate_limits(
             existing=db_model,
@@ -2133,6 +2233,7 @@ async def patch_model(
             write_row=write_row,
             llm_router=llm_router,
             caller_aliases=await request_caller_aliases(user_api_key_dict),
+            authorized_destination=write_authorization if isinstance(write_authorization, LiteLLM_TeamTable) else None,
         )
 
         if updated_model is None:
@@ -2490,6 +2591,8 @@ async def _update_team_model_in_db(
     write_row: Callable[[PrismaCompatibleUpdateDBModel], Awaitable[_RowT]],
     llm_router: Router | None = None,
     caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY,
+    *,
+    authorized_destination: LiteLLM_TeamTable | None = None,
 ) -> _RowT:
     """
     Handle team model updates with proper alias management.
@@ -2505,12 +2608,14 @@ async def _update_team_model_in_db(
     # Validate team_id if present in patch_data
     from litellm.proxy.proxy_server import premium_user
 
-    await ModelManagementAuthChecks.allow_team_model_action(
-        model_params=patch_data,
-        user_api_key_dict=user_api_key_dict,
-        prisma_client=prisma_client,
-        premium_user=premium_user,
-    )
+    patch_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
+    if authorized_destination is None or authorized_destination.team_id != patch_team_id:
+        await ModelManagementAuthChecks.allow_team_model_action(
+            model_params=patch_data,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+            premium_user=premium_user,
+        )
 
     # Validated before the row write, beside the premium check the create path already runs here.
     #
@@ -2529,8 +2634,6 @@ async def _update_team_model_in_db(
             patch_data.litellm_params.model_dump(exclude_none=True) if patch_data.litellm_params else _EMPTY_MODEL_INFO
         ),
     )
-
-    patch_team_id: Final = patch_data.model_info.team_id if patch_data.model_info else None
 
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
@@ -2911,6 +3014,30 @@ class ModelManagementAuthChecks:
     """
 
     @staticmethod
+    async def _authorize_team_model_action(
+        team_id: str,
+        user_api_key_dict: UserAPIKeyAuth,
+        prisma_client: PrismaClient,
+        premium_user: bool,
+    ) -> LiteLLM_TeamTable:
+        if premium_user is not True:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": CommonProxyErrors.not_premium_user.value},
+            )
+        row: Final = await _repo_team_table(prisma_client).find_unique(where={"team_id": team_id})
+        if row is None:
+            raise HTTPException(status_code=400, detail={"error": f"Team id={team_id} does not exist in db"})
+        team: Final = LiteLLM_TeamTable.model_validate(row.model_dump())
+        ModelManagementAuthChecks.can_user_make_team_model_call(
+            team_id=team_id,
+            user_api_key_dict=user_api_key_dict,
+            team_obj=team,
+            premium_user=premium_user,
+        )
+        return team
+
+    @staticmethod
     def can_user_make_team_model_call(
         team_id: str,
         user_api_key_dict: UserAPIKeyAuth,
@@ -2993,27 +3120,10 @@ class ModelManagementAuthChecks:
     ) -> Literal[True]:
         if model_params.model_info is None or model_params.model_info.team_id is None:
             return True
-        if model_params.model_info.team_id is not None and premium_user is not True:
-            raise HTTPException(
-                status_code=403,
-                detail={"error": CommonProxyErrors.not_premium_user.value},
-            )
-
-        _existing_team_row: Final = await _repo_team_table(prisma_client).find_unique(
-            where={"team_id": model_params.model_info.team_id}
-        )
-
-        if _existing_team_row is None:
-            raise HTTPException(
-                status_code=400,
-                detail={"error": f"Team id={model_params.model_info.team_id} does not exist in db"},
-            )
-        existing_team_row: Final = LiteLLM_TeamTable.model_validate(_existing_team_row.model_dump())
-
-        ModelManagementAuthChecks.can_user_make_team_model_call(
+        await ModelManagementAuthChecks._authorize_team_model_action(
             team_id=model_params.model_info.team_id,
             user_api_key_dict=user_api_key_dict,
-            team_obj=existing_team_row,
+            prisma_client=prisma_client,
             premium_user=premium_user,
         )
         return True
@@ -3115,7 +3225,8 @@ class ModelManagementAuthChecks:
         allow_missing_team: bool = False,
         member_operation: Literal["create", "update"] | None = None,
         incoming_model_params: updateDeployment | None = None,
-    ) -> Literal[True] | MemberAutoRouterWrite:
+        destination_team_id: str | None = None,
+    ) -> Literal[True] | MemberAutoRouterWrite | LiteLLM_TeamTable:
         if user_api_key_dict.user_role in (
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
             LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
@@ -3198,6 +3309,40 @@ class ModelManagementAuthChecks:
                     user_api_key_dict=user_api_key_dict,
                 )
             )
+            if member_operation is not None and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+                written: Final = (
+                    model_params.litellm_params
+                    if member_operation == "create"
+                    else incoming_model_params.litellm_params
+                    if incoming_model_params is not None
+                    else None
+                )
+                stored: Final = model_params.litellm_params if member_operation == "update" else None
+                if classify_strategy_router_model(_effective_model(written, stored) or "") is not None:
+                    from litellm.proxy.proxy_server import llm_router as catalog
+
+                    if catalog is None:
+                        raise HTTPException(status_code=400, detail="An auto-router model catalog is required.")
+                    destination: Final = (
+                        await ModelManagementAuthChecks._authorize_team_model_action(
+                            destination_team_id, user_api_key_dict, prisma_client, premium_user
+                        )
+                        if destination_team_id is not None and destination_team_id != team_obj.team_id
+                        else None
+                    )
+                    await authorize_auto_router_dependencies(
+                        litellm_params=_effective_strategy_router_params(
+                            written,
+                            stored,
+                            _param_keys_to_remove(incoming_model_params) if incoming_model_params else (),
+                        ),
+                        user_api_key_dict=user_api_key_dict,
+                        team=destination if destination is not None else team_obj,
+                        prisma_client=prisma_client,
+                        llm_router=catalog,
+                    )
+                    if destination is not None:
+                        return destination
             return team_write
         ## Check non-team model auth
         elif user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
@@ -3638,7 +3783,8 @@ async def update_model(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
-    Old endpoint for model update. Makes a PUT request.
+    Old endpoint for model update. A litellm_params key the request leaves out keeps its stored value.
+    Sending a key that is not a declared field as null removes it. A declared field sent as null resets to its default.
 
     Use `/model/{model_id}/update` to PATCH the stored model in db.
     """
@@ -3752,7 +3898,10 @@ async def update_model(
             if model_params.litellm_params is None:
                 raise Exception("litellm_params not provided")
 
-            _new_litellm_params_dict: Final = model_params.litellm_params.dict(exclude_none=True)
+            _new_litellm_params_dict: Final = {
+                **_defaults_for_declared_nulls(model_params.litellm_params),
+                **model_params.litellm_params.model_dump(exclude_unset=True, exclude_none=True),
+            }
 
             ### ENCRYPT PARAMS ###
             encrypted_params: Final = MappingProxyType(
@@ -3762,12 +3911,15 @@ async def update_model(
             )
 
             ### MERGE WITH EXISTING DATA ###
-            _mp: Final[dict[str, object]] = model_params.litellm_params.dict()
-            merged_dictionary: Final = {
-                key: _existing_litellm_params_dict[key] if value is None else encrypted_params[key]
-                for key, value in _mp.items()
-                if value is not None or _existing_litellm_params_dict.get(key) is not None
+            cleared_keys: Final = frozenset(
+                key for key, value in (model_params.litellm_params.model_extra or {}).items() if value is None
+            )
+            stored_params: Final = {
+                key: value
+                for key, value in _existing_litellm_params_dict.items()
+                if value is not None and key not in cleared_keys
             }
+            merged_dictionary: Final = {**stored_params, **encrypted_params}
 
             base_update: Final[PrismaCompatibleUpdateDBModel] = {
                 "litellm_params": json.dumps(merged_dictionary),
