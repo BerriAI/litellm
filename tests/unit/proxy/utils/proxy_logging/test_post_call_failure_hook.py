@@ -750,6 +750,61 @@ async def test_post_call_failure_hook_omits_provider_for_mixed_router_deployment
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requested_model", ["internal-model", "internal-alias"])
+async def test_pre_routing_reject_logs_the_model_group_of_a_multi_deployment_group(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth: Callable[..., UserAPIKeyAuth],
+    monkeypatch: pytest.MonkeyPatch,
+    requested_model: str,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    recorded: Final[list[dict[str, dict[str, object]]]] = []
+
+    class _RecordingLogger(CustomLogger):
+        async def async_log_failure_event(
+            self, kwargs: dict[str, dict[str, object]], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            recorded.append(kwargs)
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "internal-model",
+                    "litellm_params": {"model": "openai/gpt-4.1", "api_key": "<API_KEY>"},
+                    "model_info": {"id": "first-deployment"},
+                },
+                {
+                    "model_name": "internal-model",
+                    "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "<API_KEY>"},
+                    "model_info": {"id": "second-deployment"},
+                },
+            ],
+            model_group_alias={"internal-alias": "internal-model"},
+        ),
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_RecordingLogger()])
+    proxy_logging.alert_types = []
+
+    await proxy_logging.post_call_failure_hook(
+        request_data={"model": requested_model, "messages": [{"role": "user", "content": "hi"}]},
+        original_exception=HTTPException(status_code=429, detail="Rate limit exceeded for model_per_key"),
+        user_api_key_dict=make_user_api_key_auth(request_route="/chat/completions"),
+        route="/chat/completions",
+    )
+
+    assert len(recorded) == 1
+    standard_logging_object: Final = recorded[0]["standard_logging_object"]
+    assert {
+        "model_group": standard_logging_object["model_group"],
+        "model_id": standard_logging_object["model_id"],
+    } == {"model_group": requested_model, "model_id": ""}
+
+
+@pytest.mark.asyncio
 async def test_post_call_failure_hook_omits_provider_when_a_deployment_does_not_resolve(
     proxy_logging, make_user_api_key_auth, monkeypatch
 ):

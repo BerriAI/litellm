@@ -27,6 +27,8 @@ struct SleepingHost {
     cache: InMemoryRouterCache,
     /// A pick of this name is answered this way, as a pre-routing hook reroutes it.
     pre_routes: Option<(&'static str, PreRouted)>,
+    /// The retry-skipped ids each pre-routing step was handed, in order.
+    pre_route_skips: Mutex<Vec<Vec<String>>>,
 }
 
 impl SleepingHost {
@@ -66,6 +68,9 @@ impl RouterHost for SleepingHost {
     }
 
     async fn pre_route(&self, pre_route: &PreRoute<'_>) -> Result<Option<PreRouted>, Error> {
+        self.pre_route_skips
+            .lock()
+            .push(pre_route.skipped_ids.to_vec());
         Ok(self
             .pre_routes
             .as_ref()
@@ -295,6 +300,52 @@ async fn a_rerouted_level_skips_a_fallback_to_the_group_it_was_routed_to() {
         .await
         .map(|response| (response.deployment_id, response.attempted_fallbacks));
     assert_eq!(response.ok(), Some(("b1".to_owned(), 1)));
+}
+
+/// The pre-routing step before a retry names the deployment whose 400 the retry does not go back
+/// to, after the ids the request itself asked to skip.
+#[rstest]
+#[case::nothing_skipped_by_the_request(&[], &["p1"])]
+#[case::the_request_skips_one_already(&["p2"], &["p2", "p1"])]
+#[case::the_request_skips_the_other_one(&["p1"], &["p1", "p2"])]
+#[tokio::test]
+async fn pre_routing_before_a_retry_names_the_deployment_that_refused(
+    #[case] requested: &[&str],
+    #[case] before_the_retry: &[&str],
+) {
+    let host = SleepingHost::failing(
+        "pair",
+        vec![AttemptError::new(FailureKind::BadRequest, Some(400))],
+    );
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "pair", "litellm_params": {"model": "openai/p"}, "model_info": {"id": "p1"}},
+            {"model_name": "pair", "litellm_params": {"model": "openai/p"}, "model_info": {"id": "p2"}},
+        ],
+        "routing_strategy": "least-busy",
+        "retry_policy": {"BadRequestErrorRetries": 1},
+    }))
+    .unwrap();
+    let request = RouterRequest {
+        pre_routes: true,
+        retry_skipped_ids: requested.iter().map(|id| (*id).to_owned()).collect(),
+        ..request_for("pair")
+    };
+    let served = router(config, json!({"num_retries": 1}), Arc::default())
+        .call(&host, Op::from("acompletion"), request)
+        .await;
+    assert!(served.is_ok());
+    let skips = host.pre_route_skips.lock().clone();
+    assert_eq!(
+        skips,
+        [
+            requested
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect::<Vec<_>>(),
+            before_the_retry.iter().map(|id| (*id).to_owned()).collect(),
+        ]
+    );
 }
 
 /// The draws of a call on `solo` that falls back to `backup`, and of plain calls on each.

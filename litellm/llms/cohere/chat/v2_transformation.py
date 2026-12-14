@@ -138,8 +138,8 @@ def _is_strict(tool: object) -> bool:
     return _strict_flag(tool) is True
 
 
-def _any_tool_strict(tools: object) -> bool:
-    return any(_is_strict(tool) for tool in as_object_list(tools) or ())
+def _any_tool_strict(tools: Sequence[object]) -> bool:
+    return any(_is_strict(tool) for tool in tools or ())
 
 
 def _strict_flag_rejection(tool: object) -> str | None:
@@ -230,10 +230,6 @@ def _strict_tools_rejection(strict_tools: object) -> str | None:
     return f"Cohere's strict_tools takes true or false, got {reprlib.repr(strict_tools)}."
 
 
-def _strict_schema_param(caller_strict_tools: object) -> str:
-    return "strict" if caller_strict_tools is _NOT_SET else "strict_tools"
-
-
 def _checked_tool_rejection(tool: object, caller_strict_tools: object) -> str | None:
     reason: Final = _strict_tool_schema_rejection(tool)
     if reason is None or caller_strict_tools is not _NOT_SET or _is_strict(tool):
@@ -247,7 +243,7 @@ def _strict_reasons(
     yield "strict_tools", _strict_tools_rejection(strict_tools)
     flagged_tools: Final = tools if caller_strict_tools is _NOT_SET else ()
     yield from (("strict", _strict_flag_rejection(tool)) for tool in flagged_tools)
-    schema_param: Final = _strict_schema_param(caller_strict_tools)
+    schema_param: Final = "strict" if caller_strict_tools is _NOT_SET else "strict_tools"
     yield from ((schema_param, reason) for reason in schema_reasons)
 
 
@@ -406,13 +402,11 @@ def _ends_with_end_anchor(pattern: str) -> bool:
     return pattern.endswith("$") and escaping_backslashes % 2 == 0
 
 
-def _is_anchored(pattern: object) -> bool:
-    return isinstance(pattern, str) and (pattern.startswith("^") or _ends_with_end_anchor(pattern))
-
-
 def _pattern_cohere_rejects(pattern: object) -> bool:
-    return _is_anchored(pattern) or (
-        isinstance(pattern, str) and any(syntax in pattern for syntax in _PATTERN_SYNTAX_COHERE_REJECTS)
+    return isinstance(pattern, str) and (
+        pattern.startswith("^")
+        or _ends_with_end_anchor(pattern)
+        or any(syntax in pattern for syntax in _PATTERN_SYNTAX_COHERE_REJECTS)
     )
 
 

@@ -38,6 +38,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.endpoints import router as messages_router
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import ModelResponseStream, TokenCountResponse
@@ -1754,6 +1755,9 @@ async def cached_proxy(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Cached
         await GLOBAL_LOGGING_WORKER.flush()
 
 
+_CACHED_CALLER: Final = UserAPIKeyAuth(api_key="hashed-test-key", user_id="cache-user")
+
+
 async def _answer_messages(
     cached_proxy: _CachedProxy, body: Mapping[str, object], call_id: str
 ) -> tuple[Mapping[str, str], object]:
@@ -1763,7 +1767,7 @@ async def _answer_messages(
     response: Final = await ep.anthropic_response(
         fastapi_response=fastapi_response,
         request=_messages_request(body, call_id, cached_proxy.disconnected),
-        user_api_key_dict=UserAPIKeyAuth(),
+        user_api_key_dict=_CACHED_CALLER,
     )
     if not isinstance(response, StreamingResponse):
         await asyncio.gather(*_PENDING_CACHE_WRITES)
@@ -1798,7 +1802,10 @@ async def test_repeated_messages_request_answers_the_cache_key_it_was_served_fro
     assert len(cached_proxy.provider.calls) == 1, "repeats must be served from the response cache"
     assert len(stored_keys) == 1
     if caller_cache_key is not None:
-        assert stored_keys == (caller_cache_key,)
+        partition: Final = LiteLLMProxyRequestSetup.get_configured_exact_cache_partition(
+            _CACHED_CALLER, proxy_server.proxy_config
+        )
+        assert stored_keys == (f"{caller_cache_key}:{partition}",)
     assert [headers.get("x-litellm-cache-key") for headers, _ in replies] == [None, stored_keys[0], stored_keys[0]]
     first_body: Final = replies[0][1]
     if stream:

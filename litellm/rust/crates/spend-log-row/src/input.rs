@@ -334,7 +334,6 @@ pub struct RowInput {
     /// `SpendLogId.id` in the spend log callback. The cache-hit suffix is added by the builder.
     pub(crate) request_id: Option<String>,
     pub(crate) call_type: Option<String>,
-    pub(crate) ai_tool: Option<String>,
     /// The `cache_hit` kwarg, `None` when it is not a bool.
     pub(crate) cache_hit: Option<bool>,
     pub(crate) served_from_cache: bool,
@@ -397,10 +396,6 @@ impl RowInput {
             },
             call_type: match get_or_none(value, "call_type") {
                 Value::Str(kind) => Some(kind.clone()),
-                _ => None,
-            },
-            ai_tool: match get_or_none(value, "ai_tool") {
-                Value::Str(tool) => Some(tool.clone()),
                 _ => None,
             },
             cache_hit: match get_or_none(value, "cache_hit") {

@@ -24,6 +24,8 @@ pub mod standard_logging;
 
 use std::{sync::Arc, time::Instant};
 
+use litellm_callbacks_prometheus::services::Services;
+
 use axum::http::StatusCode;
 use litellm_callbacks::{
     Abort, Callback, CallbackError, ErasedCallback, Hook, ManifestError, RequestState,
@@ -46,7 +48,10 @@ use self::{
     hosted::HostCallHandler,
     payloads::{Logged, LoggingPayloads},
 };
-use crate::host::RustRows;
+use crate::{
+    host::RustRows,
+    services::{pre_call_ran, request_prepared},
+};
 
 /// A hook the gateway runs for a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, VariantArray)]
@@ -128,6 +133,9 @@ pub struct Registered {
     host: Option<Arc<dyn HostCallHandler>>,
     /// The sink a batching callback logs to, held for as long as this config is served.
     _held: Option<Arc<Held>>,
+    /// Whether Python runs this check while it authenticates, outside its pre-call callbacks,
+    /// so `prometheus_system` records no pre-call turn of it.
+    is_python_auth_check: bool,
 }
 
 impl Registered {
@@ -137,6 +145,7 @@ impl Registered {
             from_caller: None,
             host: Some(host),
             _held: None,
+            is_python_auth_check: false,
         }
     }
 
@@ -158,6 +167,16 @@ impl Registered {
             from_caller: Some(Box::new(move |identity| Arc::new(state(identity)))),
             host: None,
             _held: None,
+            is_python_auth_check: false,
+        }
+    }
+
+    /// This callback, as a check Python runs while it authenticates.
+    #[must_use]
+    pub fn as_python_auth_check(self) -> Self {
+        Self {
+            is_python_auth_check: true,
+            ..self
         }
     }
 }
@@ -169,6 +188,7 @@ impl From<Arc<dyn ErasedCallback>> for Registered {
             from_caller: None,
             host: None,
             _held: None,
+            is_python_auth_check: false,
         }
     }
 }
@@ -180,6 +200,8 @@ pub struct Callbacks {
     callbacks: Vec<Registered>,
     /// What builds a call's `StandardLoggingPayload` for the callbacks that read it.
     payloads: LoggingPayloads,
+    /// Where `prometheus_system` records how long each call's pre-call work took.
+    services: Option<Arc<Services>>,
 }
 
 impl Callbacks {
@@ -209,6 +231,7 @@ impl Callbacks {
         Ok(Self {
             callbacks,
             payloads: LoggingPayloads::default(),
+            services: None,
         })
     }
 
@@ -222,8 +245,15 @@ impl Callbacks {
         }
     }
 
+    /// These callbacks, with each call's pre-call work recorded in `services` when it is set.
+    #[must_use]
+    pub fn recording_into(self, services: Option<Arc<Services>>) -> Self {
+        Self { services, ..self }
+    }
+
     pub(crate) fn begin(self: &Arc<Self>, identity: &Authenticated<RustRows>) -> Call {
         Call {
+            began: Instant::now(),
             charged: fields::to_charged(identity),
             states: self
                 .callbacks
@@ -242,6 +272,8 @@ impl Callbacks {
 /// its record, which one callback's patch changes for the callbacks after it.
 pub struct Call {
     callbacks: Arc<Callbacks>,
+    /// When the request's preparation began, which Python times as `add_litellm_data_to_request`.
+    began: Instant,
     /// Who the call is charged to, written to its record with the body the pre-call hook holds.
     charged: Charged,
     /// By each callback's place in `callbacks`.
@@ -296,9 +328,15 @@ impl Call {
                     })
                     .as_ref(),
             };
+            let turned = Instant::now();
             let turn = self.turn(registered, name, subscription, state.as_ref(), payload);
             let ended = match turn.await {
-                Ok(None) => continue,
+                Ok(None) => {
+                    if point == Point::PreCall && !registered.is_python_auth_check {
+                        self.pre_call_ran(turned.elapsed());
+                    }
+                    continue;
+                }
                 Ok(Some(abort)) => HookError::Refused(refusal(abort)),
                 Err(cause) => HookError::Failed(Source::new(Failed {
                     callback: name.clone(),
@@ -363,8 +401,19 @@ impl Call {
     }
 }
 
+impl Call {
+    fn pre_call_ran(&self, took: std::time::Duration) {
+        if let Some(services) = &self.callbacks.services {
+            pre_call_ran(services, took);
+        }
+    }
+}
+
 impl CallHooks for Call {
     async fn pre_call(&self, body: Map<String, Value>) -> Result<Map<String, Value>, HookError> {
+        if let Some(services) = &self.callbacks.services {
+            request_prepared(services, self.began.elapsed());
+        }
         let mut unheld = Some(body);
         record::write(|entries| {
             entries.charged = self.charged.clone();
@@ -571,6 +620,76 @@ mod tests {
             }
             HookError::Failed(failure) => Report::new(&failure).to_string(),
         }
+    }
+
+    fn slow(_: &HookInput) -> HookOutput {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        Ok(None)
+    }
+
+    fn slow_refusal(input: &HookInput) -> HookOutput {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        refuses(input)
+    }
+
+    fn slow_failure(input: &HookInput) -> HookOutput {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fails(input)
+    }
+
+    #[rstest]
+    #[case::a_fast_callback(silent, false, "1.0")]
+    #[case::a_slow_callback(slow, false, "2.0")]
+    #[case::a_slow_callback_that_refuses(slow_refusal, false, "1.0")]
+    #[case::a_slow_callback_that_fails(slow_failure, false, "1.0")]
+    #[case::a_slow_check_python_runs_while_it_authenticates(slow, true, "1.0")]
+    #[tokio::test]
+    async fn prometheus_system_counts_the_request_and_each_slow_pre_call_turn_that_let_it_on(
+        #[case] behavior: HookBehavior,
+        #[case] is_python_auth_check: bool,
+        #[case] expected: &str,
+    ) {
+        let store = Arc::new(
+            litellm_callbacks_prometheus::families::default_store(
+                litellm_callbacks_prometheus::SeriesLimits::default(),
+                Box::new(litellm_callbacks_prometheus::ManualClock::default()),
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let services = Arc::new(Services::register(store.clone()).unwrap());
+        let log = Log::default();
+        let callback = registered(scripted("limiter", &log, &[pre_call()], behavior));
+        let callback = match is_python_auth_check {
+            true => callback.as_python_auth_check(),
+            false => callback,
+        };
+        let call = Arc::new(
+            Callbacks::new(vec![callback])
+                .unwrap()
+                .recording_into(Some(services)),
+        )
+        .begin(&crate::test_support::master());
+
+        let _ = in_call(call.pre_call(body())).await;
+
+        let text = litellm_callbacks_prometheus::exposition::render(
+            &store,
+            &litellm_callbacks_prometheus::exposition::Scrape {
+                names: Vec::new(),
+                is_created_written: false,
+            },
+        );
+        assert!(
+            text.contains(&format!(
+                "litellm_proxy_pre_call_total_requests_total{{proxy_pre_call=\"proxy_pre_call\"}} {expected}\n"
+            )),
+            "{text}"
+        );
+        assert!(text.contains(&format!(
+            "litellm_proxy_pre_call_latency_count{{proxy_pre_call=\"proxy_pre_call\"}} {expected}\n"
+        )));
     }
 
     #[rstest]

@@ -26,8 +26,10 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_headers,
 )
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
+    IgnoredTeamCallbackSettings,
     _get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    get_dynamic_logging_metadata,
+    get_dynamic_logging_metadata,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
+    resolve_dynamic_logging_metadata,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     create_pass_through_route,
@@ -107,6 +109,11 @@ def _validate_langfuse_proxy_path(endpoint: str) -> str:
     return endpoint_path
 
 
+def _has_langfuse_keys(settings: TeamCallbackMetadata | None) -> bool:
+    callback_vars: Final = (settings.callback_vars if settings is not None else None) or {}
+    return bool(callback_vars.get("langfuse_public_key")) and bool(callback_vars.get("langfuse_secret_key"))
+
+
 def _get_langfuse_proxy_credentials(
     *,
     dynamic_host_supplied: bool,
@@ -181,8 +188,18 @@ async def langfuse_proxy_route(
 
     user_api_key_dict: Final = await user_api_key_auth(request=request, api_key=f"Bearer {api_key}")
 
-    callback_settings_obj: Final[TeamCallbackMetadata | None] = get_dynamic_logging_metadata(
+    resolved_settings: Final = resolve_dynamic_logging_metadata(
         user_api_key_dict=user_api_key_dict, proxy_config=proxy_config
+    )
+    if isinstance(resolved_settings, IgnoredTeamCallbackSettings) and not _has_langfuse_keys(
+        resolved_settings.fallback
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "The team's callback settings are invalid, so its Langfuse credentials cannot be used"},
+        )
+    callback_settings_obj: Final = (
+        resolved_settings.fallback if isinstance(resolved_settings, IgnoredTeamCallbackSettings) else resolved_settings
     )
 
     dynamic_langfuse_public_key: str | None = None
