@@ -613,7 +613,7 @@ async def test_mock_rate_limit_error_only_fires_when_true(
 
 @pytest.mark.parametrize("num_retries", [1, 2, 3])
 @pytest.mark.asyncio
-async def test_lone_deployment_sleeps_once_more_than_it_retries(
+async def test_lone_deployment_sleeps_once_before_each_retry(
     make_core: MakeCore, host: ScriptedHost, num_retries: int
 ) -> None:
     core: Final = make_core(model_list=group("a"), num_retries=num_retries)
@@ -621,8 +621,8 @@ async def test_lone_deployment_sleeps_once_more_than_it_retries(
 
     await attempt(core)
 
-    bases: Final = [INITIAL_RETRY_DELAY * 2**n for n in range(num_retries + 1)]
-    assert len(host.sleeps) == num_retries + 1
+    bases: Final = [INITIAL_RETRY_DELAY * 2**n for n in range(num_retries)]
+    assert len(host.sleeps) == num_retries
     assert all(within(slept, base) for slept, base in zip(host.sleeps, bases))
 
 
@@ -700,7 +700,7 @@ async def test_retry_after_header_is_ignored_while_siblings_are_healthy(
 
     await attempt(core)
 
-    assert host.sleeps == [0, 0, 0]
+    assert host.sleeps == [0, 0]
 
 
 # --- what the retry loop writes on the request -------------------------------------------------
@@ -786,7 +786,7 @@ async def test_sync_completion_retries_like_the_async_one(make_core: MakeCore, h
 
     assert isinstance(error, litellm.InternalServerError)
     assert host.deployments_called("completion") == ["a", "a", "a"]
-    assert len(host.sleeps) == 3
+    assert len(host.sleeps) == 2
     assert getattr(error, "num_retries", None) == 2
 
 
