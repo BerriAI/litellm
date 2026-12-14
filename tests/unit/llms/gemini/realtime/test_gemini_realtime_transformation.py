@@ -2608,7 +2608,7 @@ def _input_audio_append_message(raw_byte_count: int) -> str:
 
 
 def test_transcribe_live_completed_event_carries_estimated_usage(patch_gemini_transcribe_live_cost_map_entry):
-    """Gemini Live sends no usageMetadata for transcribe sessions, so LiteLLM bills
+    """The Gemini API sends no usageMetadata for transcribe sessions, so LiteLLM bills
     from streamed audio duration at Google's published estimate (25 audio tok/sec in,
     175 text tok/min out): 96000 pcm16 bytes = 2s at 24kHz -> 50 in / 6 out."""
     from typing import Final
@@ -2668,6 +2668,65 @@ def test_transcribe_live_completed_event_carries_estimated_usage(patch_gemini_tr
     )
     assert len(second_completed) == 1
     assert "usage" not in second_completed[0]
+
+
+def test_transcribe_live_completed_event_bills_provider_reported_usage(patch_gemini_transcribe_live_cost_map_entry):
+    """Vertex AI sends usageMetadata on the final transcription frame of a transcribe session.
+    Those counts are what Google bills, so they replace the duration estimate (which would be
+    100 in / 12 out for the 4s of audio streamed here) and nothing is left to flush on close."""
+    from typing import Final
+
+    from litellm.types.llms.gemini import BidiGenerateContentServerMessage
+    from litellm.types.realtime import RealtimeInputAudioTranscriptionUsage, RealtimeResponseTransformInput
+
+    model: Final = "gemini-3.5-transcribe-live"
+    config: Final = GeminiRealtimeConfig()
+    transform_input: Final[RealtimeResponseTransformInput] = {
+        "session_configuration_request": None,
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_conversation_id": None,
+        "current_delta_chunks": None,
+        "current_item_chunks": None,
+        "current_delta_type": None,
+    }
+
+    def completed_usage(prompt_tokens: int, output_tokens: int) -> object:
+        config.transform_realtime_request(_input_audio_append_message(192000), model)
+        frame: Final[BidiGenerateContentServerMessage] = {
+            "serverContent": {"inputTranscription": {"text": "ahoy there"}},
+            "usageMetadata": {
+                "promptTokenCount": prompt_tokens,
+                "candidatesTokenCount": output_tokens,
+                "totalTokenCount": prompt_tokens + output_tokens,
+                "promptTokensDetails": [{"modality": "AUDIO", "tokenCount": prompt_tokens}],
+                "candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": output_tokens}],
+            },
+        }
+        result: Final = config.transform_realtime_response(
+            json.dumps(frame), model, MagicMock(), realtime_response_transform_input=transform_input
+        )
+        (completed,) = (
+            event
+            for event in result["response"]
+            if event["type"] == "conversation.item.input_audio_transcription.completed"
+        )
+        return completed["usage"]
+
+    def expected(prompt_tokens: int, output_tokens: int) -> RealtimeInputAudioTranscriptionUsage:
+        return {
+            "type": "tokens",
+            "input_tokens": prompt_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": prompt_tokens + output_tokens,
+            "input_token_details": {"text_tokens": 0, "audio_tokens": prompt_tokens},
+        }
+
+    assert completed_usage(318, 34) == expected(318, 34)
+    assert completed_usage(193, 15) == expected(193, 15)
+
+    config.transform_realtime_request(_input_audio_append_message(96000), model)
+    assert config.unbilled_usage_on_session_close(model) is None
 
 
 def test_non_transcription_live_model_completed_event_has_no_usage(patch_gemini_audio_cost_map_entries):

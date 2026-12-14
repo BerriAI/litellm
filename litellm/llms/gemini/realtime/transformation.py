@@ -244,6 +244,10 @@ def _modality_token_counts(value: object) -> Mapping[str, int] | None:
     }
 
 
+def _token_count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 def _summed_usage_value(first: object, second: object) -> object:
     if isinstance(first, int) and isinstance(second, int):
         return first + second
@@ -307,6 +311,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         self._output_index: int = 0
         self._response_output_count: int = 0
         self._unbilled_input_audio_bytes: int = 0
+        self._provider_reported_transcription_usage: bool = False
         self._manual_activity_open: bool = False
 
     def is_setup_message(self, msg_obj: Mapping[str, object]) -> bool:
@@ -1868,9 +1873,33 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             raise ValueError(f"Unknown openai event: {key}, value: {value}")
         return openai_event
 
-    def _consume_input_transcription_usage_estimate(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
-        """Gemini Live sends no usageMetadata for transcribe sessions; estimate billing from streamed audio duration."""
-        if self._unbilled_input_audio_bytes <= 0 or not self._is_transcription_live_model(model):
+    def _consume_input_transcription_usage(
+        self, model: str, usage_metadata: Mapping[str, object] | None
+    ) -> RealtimeInputAudioTranscriptionUsage | None:
+        """Vertex AI reports usageMetadata on the final transcription frame of a transcribe session and the
+        Gemini API reports none, so bill the reported counts and estimate from audio duration only without them."""
+        if not self._is_transcription_live_model(model):
+            return None
+        if usage_metadata is None:
+            return self._consume_input_transcription_usage_estimate()
+        self._unbilled_input_audio_bytes = 0
+        self._provider_reported_transcription_usage = True
+        prompt_tokens: Final = _token_count(usage_metadata.get("promptTokenCount"))
+        text_tokens: Final = (_modality_token_counts(usage_metadata.get("promptTokensDetails")) or {}).get("TEXT", 0)
+        output_tokens: Final = _token_count(usage_metadata.get("candidatesTokenCount")) + _token_count(
+            usage_metadata.get("thoughtsTokenCount")
+        )
+        usage: Final[RealtimeInputAudioTranscriptionUsage] = {
+            "type": "tokens",
+            "input_tokens": prompt_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": prompt_tokens + output_tokens,
+            "input_token_details": {"text_tokens": text_tokens, "audio_tokens": prompt_tokens - text_tokens},
+        }
+        return usage
+
+    def _consume_input_transcription_usage_estimate(self) -> RealtimeInputAudioTranscriptionUsage | None:
+        if self._unbilled_input_audio_bytes <= 0:
             return None
         audio_seconds: Final = self._unbilled_input_audio_bytes / PCM16_INPUT_AUDIO_BYTES_PER_SECOND
         self._unbilled_input_audio_bytes = 0
@@ -1886,7 +1915,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return usage
 
     def unbilled_usage_on_session_close(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
-        return self._consume_input_transcription_usage_estimate(model)
+        if self._provider_reported_transcription_usage or not self._is_transcription_live_model(model):
+            return None
+        return self._consume_input_transcription_usage_estimate()
 
     def unbilled_response_on_session_close(self, model: str) -> OpenAIRealtimeDoneEvent | None:
         cancelled_response_id: Final = self._cancelled_response_id
@@ -1978,7 +2009,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 del server_content["modelTurn"]
             input_tx: Final = server_content.get("inputTranscription")
             if isinstance(input_tx, dict) and input_tx.get("text"):
-                transcription_usage: Final = self._consume_input_transcription_usage_estimate(model)
+                transcription_usage: Final = self._consume_input_transcription_usage(
+                    model, as_str_mapping(json_message.get("usageMetadata"))
+                )
                 returned_message.append(
                     cast(
                         OpenAIRealtimeEvents,
