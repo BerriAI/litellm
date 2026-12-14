@@ -8,7 +8,7 @@ import pytest
 from filelock import FileLock
 
 import litellm
-from litellm.cli.main import cli, run_lite
+from litellm.cli.main import _entry_points, cli, run_lite
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -51,6 +51,28 @@ def test_lite_started_mid_upgrade_waits_for_the_upgrade_and_runs_once_more(tmp_p
 
     with pytest.raises(SystemExit) as exited:
         run_lite(_lite_missing_a_module, lock_path=lock_path, may_rerun=True, rerun=rerun, timeout=30)
+    holder.join()
+    assert exited.value.code == 3
+    assert reruns == [True]
+
+
+def test_lite_started_while_an_upgrade_replaces_the_update_check_waits_and_runs_once_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delitem(sys.modules, "litellm.proxy.client.cli.main")
+    monkeypatch.setitem(sys.modules, "litellm.proxy.client.cli.commands.update", None)
+    lock_path: Final = tmp_path / "upgrade.lock"
+    stop: Final = threading.Event()
+    holder, finished = _hold_upgrade_lock(lock_path, stop)
+    threading.Timer(0.5, stop.set).start()
+    reruns: Final[list[bool]] = []
+
+    def rerun() -> int:
+        reruns.append(finished.is_set())
+        return 3
+
+    with pytest.raises(SystemExit) as exited:
+        run_lite(lambda: _entry_points()[0], lock_path=lock_path, may_rerun=True, rerun=rerun, timeout=30)
     holder.join()
     assert exited.value.code == 3
     assert reruns == [True]

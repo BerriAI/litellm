@@ -31,6 +31,7 @@ from litellm.proxy.client.cli.commands.update import (
     read_state,
     schedule_update_check,
     spawn_background_update,
+    update_state_path,
     upgrade_command,
     write_state,
 )
@@ -183,6 +184,34 @@ def test_first_interactive_launch_starts_one_check_and_the_next_waits_a_day(tmp_
     assert _launch(state_path) == (0, [])
     write_state(state_path, UpdateState(checked_at=NOW - CHECK_INTERVAL_SECONDS))
     assert _launch(state_path) == (1, [])
+
+
+def test_each_install_in_one_home_folder_starts_its_own_daily_check(tmp_path: Path):
+    pip_venv: Final = tmp_path / "venv"
+    install_script_tool: Final = tmp_path / "tools" / "litellm"
+    install_script_tool.mkdir(parents=True)
+    _tool_env(install_script_tool, UNPINNED)
+    spawned: Final[list[Path]] = []
+
+    def launch(prefix: Path) -> int:
+        before: Final = len(spawned)
+        notify_and_schedule_update(
+            "claude",
+            interactive=True,
+            environ={},
+            now=NOW,
+            state_path=update_state_path(prefix),
+            prefix=prefix,
+            installed="1.110.0",
+            which=_which_uv,
+            spawn=spawned.append,
+            notify=lambda message: None,
+        )
+        return len(spawned) - before
+
+    assert launch(pip_venv) == 1
+    assert launch(install_script_tool) == 1
+    assert launch(install_script_tool) == 0
 
 
 def test_launches_at_the_same_moment_start_only_one_check(tmp_path: Path):
@@ -390,7 +419,7 @@ def test_the_background_updater_trusts_the_system_certificate_store_like_lite_do
         monkeypatch.delenv(name, raising=False)
     with _every_request_through(_proxy_answering_for_pypi(server_context, "99.0.0"), monkeypatch):
         assert _spawn_from(tmp_path, tmp_path, monkeypatch) == 0
-    assert read_state(tmp_path / "home" / ".litellm" / "update_check.json").latest_version == "99.0.0"
+    assert read_state(update_state_path(Path(sys.prefix))).latest_version == "99.0.0"
 
 
 def test_a_known_newer_release_is_announced_on_every_interactive_launch(tmp_path: Path):
@@ -478,7 +507,7 @@ def test_claude_codes_key_helper_starts_the_daily_check_and_prints_no_notice(
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("CI", raising=False)
-    state_path: Final = tmp_path / ".litellm" / "update_check.json"
+    state_path: Final = update_state_path(Path(sys.prefix))
     write_state(state_path, UpdateState(latest_version="999.0.0"))
     result: Final = CliRunner().invoke(cli, ["auth", "print-token"])
     assert "available" not in result.output

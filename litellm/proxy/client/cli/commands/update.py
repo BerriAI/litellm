@@ -1,5 +1,7 @@
 """`lite update`, the update notice, and the daily background upgrade of an unpinned `litellm[cli]` uv tool install."""
 
+import hashlib
+import importlib.metadata
 import os
 import shutil
 import subprocess
@@ -30,7 +32,7 @@ BACKGROUND_MODULE: Final = "litellm.proxy.client.cli.commands.update"
 UPGRADE_LOCK_NAME: Final = "upgrade.lock"
 UNPINNED_REQUIREMENT_KEYS: Final = frozenset(("name", "extras"))
 MANUAL_UPGRADE_HINT: Final = (
-    "Upgrade it the way you installed it, for example `brew upgrade lite` or `pip install --upgrade 'litellm[cli]'`"
+    "Upgrade it the way you installed it, for example `pip install --upgrade 'litellm[cli]'` or `pipx upgrade litellm`"
 )
 UV_TOOL_UPGRADE_HINT: Final = "Upgrade it with `uv tool upgrade litellm`, which keeps its extras and any version pin"
 NOT_SELF_UPGRADING: Final = (
@@ -79,8 +81,22 @@ class _PyPIProject(BaseModel):
 _OBJECT: Final = TypeAdapter(object)
 
 
-def update_state_path() -> Path:
-    return Path.home() / ".litellm" / "update_check.json"
+def lite_state_dir() -> Path:
+    return Path.home() / ".litellm"
+
+
+def update_state_path(prefix: Path) -> Path:
+    """Each install keeps its own daily check, so a pip `lite` that runs first never uses up the check of an
+    install-script `lite` in the same home folder"""
+    return lite_state_dir() / f"update_check_{hashlib.sha256(str(prefix).encode()).hexdigest()}.json"
+
+
+def installed_version() -> str | None:
+    """The litellm version installed on disk now, which differs from the running one once an upgrade replaced it"""
+    try:
+        return importlib.metadata.version("litellm")
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 def read_state(path: Path) -> UpdateState:
@@ -331,7 +347,7 @@ def update() -> None:
     command: Final = upgrade_command(prefix)
     if command is None:
         raise click.ClickException(manual_upgrade_help(prefix))
-    state_dir: Final = update_state_path().parent
+    state_dir: Final = lite_state_dir()
     ensure_private_dir(state_dir)
     try:
         with FileLock(str(state_dir / UPGRADE_LOCK_NAME), timeout=UPGRADE_TIMEOUT_SECONDS, mode=0o600):
@@ -349,13 +365,15 @@ def launch_hook(invoked_subcommand: str | None) -> None:
         interactive=sys.stdin.isatty() and sys.stderr.isatty(),
         environ=os.environ,
         now=time.time(),
-        state_path=update_state_path(),
+        state_path=update_state_path(Path(sys.prefix)),
         prefix=Path(sys.prefix),
     )
 
 
 def key_helper_hook() -> None:
-    schedule_update_check(environ=os.environ, now=time.time(), state_path=update_state_path(), prefix=Path(sys.prefix))
+    schedule_update_check(
+        environ=os.environ, now=time.time(), state_path=update_state_path(Path(sys.prefix)), prefix=Path(sys.prefix)
+    )
 
 
 if __name__ == "__main__":
@@ -364,4 +382,6 @@ if __name__ == "__main__":
     )
 
     trust_system_certificates()
-    background_update(state_path=update_state_path(), prefix=Path(sys.prefix), auto_update=auto_update_enabled())
+    background_update(
+        state_path=update_state_path(Path(sys.prefix)), prefix=Path(sys.prefix), auto_update=auto_update_enabled()
+    )

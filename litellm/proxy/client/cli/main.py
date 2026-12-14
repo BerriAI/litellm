@@ -16,6 +16,7 @@ from .commands.auth import (
     keychain_unreadable_notice,
 )
 from .commands.config import get_config_value, hidden_command_names
+from .commands.update import launch_hook
 
 
 class _CliContextObjSlots(Protocol):
@@ -223,8 +224,6 @@ def cli(ctx: click.Context, show_version: bool, base_url: str | None, api_key: s
     if show_version:
         print_version(base_url, resolved_api_key)
         ctx.exit()
-
-    from .commands.update import launch_hook
 
     launch_hook(ctx.invoked_subcommand)
 
