@@ -40,7 +40,7 @@ from litellm.constants import (
 )
 from litellm.integrations.otel.runtime import phase_span
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
-from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
     embeds_thought_signature_in_tool_call_id,
@@ -386,6 +386,29 @@ def with_caller_message_count(request_kwargs: Mapping[str, object], count: int |
 _PER_INPUT_EXTRA_BODY_PROVIDERS: Final = frozenset(("gemini", "vertex_ai", "vertex_ai_beta"))
 
 
+CACHED_USAGE_SOURCE_KEY: Final = "_litellm_usage_source"
+"""Key under which a cached body keeps where its usage came from, when LiteLLM filled that usage in. The cache's
+read side takes it out before the body becomes a response, so a cache hit logs the stored answer's source."""
+
+_CACHED_BODY: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def with_cached_usage_source(serialized: str, usage_source: object) -> str:
+    """The serialized response, carrying where its usage came from when LiteLLM estimated it or none was sent."""
+    if usage_source not in ("estimated", "none"):
+        return serialized
+    return json.dumps({**_CACHED_BODY.validate_json(serialized), CACHED_USAGE_SOURCE_KEY: usage_source})
+
+
+def pop_cached_usage_source(cached: object) -> object:
+    """Take the usage source out of a cached body that carries one, and return it; None when it carries none."""
+    if not isinstance(cached, dict) or CACHED_USAGE_SOURCE_KEY not in cached:
+        return None
+    body: Final = cast("dict[str, object]", cached)  # cast-ok: a cached answer is a JSON object keyed by field name
+    # only a body the cache stored as text carries the key, so this dict is the read's own parse, not the cache's
+    return body.pop(CACHED_USAGE_SOURCE_KEY)
+
+
 @dataclass(frozen=True, slots=True)
 class SerializedResponse:
     response: str | Mapping[str, object]
@@ -393,8 +416,13 @@ class SerializedResponse:
 
 
 def serialized_response(result: BaseModel) -> SerializedResponse:
+    hidden_params: Final = get_hidden_params(result)
     return SerializedResponse(
-        response=result.model_dump_json(exclude_unset=True), model_prefix=recorded_model_prefix(result)
+        response=with_cached_usage_source(
+            result.model_dump_json(exclude_unset=True),
+            hidden_params.get("usage_source") if hidden_params is not None else None,
+        ),
+        model_prefix=recorded_model_prefix(result),
     )
 
 

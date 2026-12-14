@@ -1072,6 +1072,9 @@ def convert_to_model_response_object(
                 if model_response_object.hidden_params is None:
                     model_response_object.hidden_params = {}
                 model_response_object.hidden_params.update(hidden_params)
+            if "usage" not in response_object or response_object["usage"] is None:
+                # a later step gives a usage-less answer a zero Usage, so record now that none was reported
+                set_hidden_param(model_response_object, "usage_source", "none")
 
             if _response_headers is not None:
                 model_response_object._response_headers = _response_headers

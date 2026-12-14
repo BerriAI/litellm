@@ -147,6 +147,21 @@ impl LoggingPayloads {
             .map_or(0, |count| u64::try_from(count).unwrap_or(u64::MAX))
     }
 
+    /// Price a stream whose route left pricing to the host because no event reported usage.
+    pub fn price_estimated_stream(&self, entries: &mut CallState) {
+        if !entries.stream()
+            || entries.served_call().is_none_or(|served| served.charge.cost.is_some())
+        {
+            return;
+        }
+        let Some(payload) = self.build(entries) else {
+            return;
+        };
+        if payload.metadata.usage_source == Some(litellm_standard_logging::UsageSource::Estimated) {
+            entries.price_estimated_stream(payload.prompt_tokens, payload.completion_tokens);
+        }
+    }
+
     /// The payload of the call `entries` records, as of now. `None` for a call that has not
     /// ended, for a call of a route other than `/v1/messages`, which the builder does not shape
     /// yet, and for one whose answer is not logged the way Python logs it, which is logged here.

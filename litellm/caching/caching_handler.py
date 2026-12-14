@@ -30,10 +30,12 @@ from litellm._internal_context import is_internal_call, post_response_phase
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.caching.caching import (
+    CACHED_USAGE_SOURCE_KEY,
     S3Cache,
     SerializedResponse,
     has_per_input_extra_body,
     kwargs_for_input,
+    pop_cached_usage_source,
     prompt_is_filled_after_the_cache_lookup,
     response_cache_phase,
     serialized_response,
@@ -399,6 +401,18 @@ def _with_bridged_model_prefix(result: object, logging_obj: object) -> object:
         return result
     model_prefix: Final = recorded_model_prefix(logging_obj.bridged_model_response)
     return result if model_prefix is None else SerializedResponse(response=entry, model_prefix=model_prefix)
+
+
+def _record_cached_usage_source(cached_result: object, logging_obj: LiteLLMLoggingObj) -> None:
+    """Take the stored answer's usage source out of the cached body, so a cache hit's row says where the usage it
+    replays came from, and the answer the caller gets carries no trace of the mark."""
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    cached_usage_source: Final = pop_cached_usage_source(cached_result)
+    if cached_usage_source is not None:
+        logging_obj.cached_usage_source = (  # rebind-ok: a cache hit's row reads the stored answer's source here
+            StandardLoggingPayloadSetup.parse_usage_source(cached_usage_source)
+        )
 
 
 _STORED_ENTRY_FIELDS: Final = frozenset((LITELLM_MODEL_PREFIX_HIDDEN_PARAM, CACHE_ENTRY_PROMPT_FOLLOWS_KEY))
@@ -1316,6 +1330,8 @@ class LLMCachingHandler:
         """
         from litellm.utils import convert_to_model_response_object
 
+        _record_cached_usage_source(cached_result, logging_obj)
+
         if (call_type == CallTypes.acompletion.value or call_type == CallTypes.completion.value) and isinstance(
             cached_result, dict
         ):
@@ -1777,7 +1793,11 @@ class LLMCachingHandler:
             litellm_params=litellm_params,
             input=(request_kwargs.get("messages", "") if not is_embedding else request_kwargs.get("input", "")),
             api_key=request_kwargs.get("api_key", None),
-            original_response=str(cached_result),
+            original_response=str(
+                {key: value for key, value in cached_result.items() if key != CACHED_USAGE_SOURCE_KEY}  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # cached_result is an untyped cache object, so its items are unknown
+                if isinstance(cached_result, dict) and CACHED_USAGE_SOURCE_KEY in cached_result
+                else cached_result
+            ),
             additional_args=None,
             stream=request_kwargs.get("stream", False),
             custom_llm_provider=custom_llm_provider,

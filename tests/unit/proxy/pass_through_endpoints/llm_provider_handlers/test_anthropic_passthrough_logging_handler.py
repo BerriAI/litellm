@@ -3610,6 +3610,60 @@ def test_a_stream_the_rust_route_priced_is_billed_at_that_price_without_pricing_
     assert logging_obj.model_call_details["response_cost"] == 0.0421
 
 
+def test_an_unpriced_rust_route_does_not_bill_a_priced_response_alias(
+    monkeypatch: pytest.MonkeyPatch, all_chunks: list[str]
+) -> None:
+    logging_obj: Final = _deployment_priced_logging_obj(monkeypatch, stream=True)
+    logging_obj.optional_params = {}
+    logging_obj._route_estimated_stream_unpriced = True
+    attempts: list[str] = []
+
+    def price_alias(*_args: object, **kwargs: object) -> float:
+        attempts.append(str(kwargs["model"]))
+        return 0.25
+
+    monkeypatch.setattr(litellm, "completion_cost", price_alias)
+    result: Final = AnthropicPassthroughLoggingHandler.handle_logging_anthropic_collected_chunks(
+        litellm_logging_obj=logging_obj,
+        passthrough_success_handler_obj=MagicMock(),
+        url_route="/v1/messages",
+        request_body={"model": "unknown-route", "stream": True, "messages": []},
+        endpoint_type=MagicMock(),
+        start_time=datetime(2025, 1, 1),
+        all_chunks=all_chunks,
+        end_time=datetime(2025, 1, 1),
+    )
+
+    assert result["kwargs"]["response_cost"] == 0.0
+    assert attempts == []
+    assert logging_obj.route_priced_cost is None
+
+
+def test_an_unpriced_rust_route_is_not_repriced_during_success_logging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging_obj: Final = _deployment_priced_logging_obj(monkeypatch, stream=True)
+    logging_obj.call_type = "anthropic_messages"
+    logging_obj._route_estimated_stream_unpriced = True
+    logging_obj.model_call_details["response_cost"] = 0.0
+    response: Final = litellm.ModelResponse(
+        usage=litellm.Usage(prompt_tokens=26, completion_tokens=1, total_tokens=27)
+    )
+    attempts: list[object] = []
+
+    def price_alias(**kwargs: object) -> float:
+        attempts.append(kwargs)
+        return 0.25
+
+    monkeypatch.setattr(logging_obj, "response_cost_calculator", price_alias)
+    logging_obj._process_hidden_params_and_response_cost(
+        response, datetime(2025, 1, 1), datetime(2025, 1, 1), build_logging_payload=False
+    )
+
+    assert logging_obj.model_call_details["response_cost"] is None
+    assert attempts == []
+
+
 _MANTLE_MESSAGES_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages"
 _BEDROCK_STYLE_REQUEST_MODEL: Final = "anthropic.claude-sonnet-4-5"
 _MANTLE_ROW_PRICING: Final = {"input_cost_per_token": 5e-03, "output_cost_per_token": 9e-03}

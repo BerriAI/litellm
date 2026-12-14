@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.parse import urlparse
@@ -23,11 +23,13 @@ from litellm.litellm_core_utils.core_helpers import (
     response_cost_in_hidden_params,
     set_provider_response_headers_in_hidden_params,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,
 )
+from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.llms.anthropic import get_anthropic_config
 from litellm.llms.anthropic.common_utils import process_anthropic_headers
 from litellm.llms.anthropic.messages.stream_assembly import (
@@ -48,6 +50,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attributio
     optional_str,
     request_tags_from_metadata,
 )
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     PassthroughStandardLoggingPayload,
 )
@@ -71,6 +74,31 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_i
 _DECODED_JSON: Final = TypeAdapter(object)
 _PROVIDER_RESPONSE_HEADERS: Final = TypeAdapter(Mapping[str, str], config=ConfigDict(hide_input_in_errors=True))
 _RATE_LIMIT_HEADER_PREFIXES: Final = ("anthropic-ratelimit-", "x-ratelimit-")
+
+
+def _without_binary_payloads(value: object) -> object:
+    if isinstance(value, Mapping):
+        mapping: Final = cast("Mapping[str, object]", value)  # cast-ok: runtime-checked Mapping
+        source: Final = mapping.get("source")
+        if mapping.get("type") in ("image", "document") and isinstance(source, Mapping):
+            source_fields: Final = cast("Mapping[str, object]", source)  # cast-ok: runtime-checked Mapping
+            if source_fields.get("type") == "base64":
+                return {
+                    key: _without_binary_payloads(
+                        {k: v for k, v in source_fields.items() if k != "data"} if key == "source" else payload
+                    )
+                    for key, payload in mapping.items()
+                }
+        return {
+            key: payload
+            if key == "input" and mapping.get("type") in ("tool_use", "server_tool_use", "mcp_tool_use")
+            else _without_binary_payloads(payload)
+            for key, payload in mapping.items()
+        }
+    if isinstance(value, (list, tuple)):
+        items: Final = cast("Sequence[object]", value)  # cast-ok: runtime-checked list or tuple
+        return [_without_binary_payloads(item) for item in items]
+    return value
 
 
 def _event_payload(event: str) -> Mapping[str, object] | None:
@@ -299,11 +327,39 @@ class AnthropicPassthroughLoggingHandler:
             return None
 
     @staticmethod
+    def count_request_prompt_tokens(model: str, request_body: Mapping[str, object]) -> int:
+        """
+        LiteLLM's own count of a Messages request's system prompt and messages. A message whose blocks the counter
+        cannot read, such as a server tool's result, counts as its JSON text instead of zeroing the whole prompt.
+        """
+        system: Final = request_body.get("system")
+        messages: Final = request_body.get("messages")
+        prompt: Final = cast(  # cast-ok: Messages turns have the role/content shape the chat token counter reads
+            "list[AllMessageValues]",
+            [
+                *(({"role": "system", "content": system},) if system else ()),
+                *(cast("list[object]", messages) if isinstance(messages, list) else ()),  # cast-ok: a JSON array
+            ],
+        )
+        try:
+            return token_counter(model=model, messages=prompt)
+        except ValueError:
+            return sum(AnthropicPassthroughLoggingHandler._count_message_tokens(model, message) for message in prompt)
+
+    @staticmethod
+    def _count_message_tokens(model: str, message: AllMessageValues) -> int:
+        try:
+            return token_counter(model=model, messages=[message])
+        except ValueError:
+            return token_counter(model=model, text=json.dumps(_without_binary_payloads(message), default=str))
+
+    @staticmethod
     def _assemble_streaming_response(
         all_chunks: Sequence[str | bytes],
         litellm_logging_obj: LiteLLMLoggingObj,
         model: str,
         speed: str | None,
+        count_prompt_tokens: Callable[[], int] | None = None,
     ) -> ModelResponse | TextCompletionResponse | None:
         try:
             assembled: Final = AnthropicPassthroughLoggingHandler.build_complete_streaming_response(
@@ -311,6 +367,7 @@ class AnthropicPassthroughLoggingHandler:
                 litellm_logging_obj=litellm_logging_obj,
                 model=model,
                 speed=speed,
+                count_prompt_tokens=count_prompt_tokens,
             )
         except Exception as e:  # noqa: BLE001  # any assembly error falls back to usage-only cost
             verbose_proxy_logger.warning(
@@ -336,6 +393,9 @@ class AnthropicPassthroughLoggingHandler:
             litellm_logging_obj=litellm_logging_obj,
             model=model,
             speed=AnthropicPassthroughLoggingHandler._cost_relevant_speed(request_body),
+            count_prompt_tokens=lambda: AnthropicPassthroughLoggingHandler.count_request_prompt_tokens(
+                model, request_body
+            ),
         )
         if not isinstance(response, ModelResponse):
             return response
@@ -346,6 +406,7 @@ class AnthropicPassthroughLoggingHandler:
         )
         if recovered_usage is None:
             return response
+        set_hidden_param(response, "usage_source", "estimated")
         AnthropicPassthroughLoggingHandler._clear_placeholder_cost(response=response, usage=recovered_usage)
         return response
 
@@ -377,6 +438,7 @@ class AnthropicPassthroughLoggingHandler:
                 logging_obj=litellm_logging_obj,
                 fallback_model=AnthropicPassthroughLoggingHandler._extract_model_from_anthropic_chunks(all_chunks),
             ),
+            recovered_response=partial_response,
         )
 
     @staticmethod
@@ -413,6 +475,8 @@ class AnthropicPassthroughLoggingHandler:
         and which of the two has a price row depends on the upstream. A name that prices to zero or is unmapped
         gives way to the other one.
         """
+        if logging_obj._route_estimated_stream_unpriced is True:  # pyright: ignore[reportPrivateUsage]  # the Logging object carries the stream-pricing route with no public accessor
+            return model, 0.0
 
         def cost_of(candidate: str) -> float:
             return AnthropicPassthroughLoggingHandler._compute_response_cost(
@@ -682,6 +746,9 @@ class AnthropicPassthroughLoggingHandler:
                 "kwargs": {},
             }
         _stamp_refusal_billing(complete_streaming_response, litellm_logging_obj, url_route)
+        price_stream: Final = litellm_logging_obj._route_estimated_stream_price  # pyright: ignore[reportPrivateUsage]  # the Logging object carries the stream-pricing route with no public accessor
+        if price_stream is not None:
+            price_stream(complete_streaming_response)
         litellm_logging_obj.record_native_bedrock_guardrail(_bedrock_trace_payload(all_chunks))
         kwargs: Final = AnthropicPassthroughLoggingHandler._create_anthropic_response_logging_payload(
             litellm_model_response=complete_streaming_response,

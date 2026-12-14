@@ -19,6 +19,8 @@ mod usage;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::UsageSource;
+
 pub use complete::complete_response;
 pub use stream::StreamedMessage;
 pub use usage::{CompleteUsage, StreamedUsage};
@@ -37,6 +39,10 @@ pub struct ResponseContext<'a> {
     /// call that names no model. It estimates the reasoning tokens of an answer whose usage does
     /// not report them, and the output of a stream whose usage does not count it.
     pub count_tokens: &'a dyn Fn(Option<&str>, &str) -> u64,
+    /// Python's `count_prompt_tokens` hook: `token_counter(model=..., messages=...)` over the
+    /// request's system prompt and messages, which `stream_chunk_builder` bills a stream whose
+    /// chunks report no prompt count.
+    pub count_prompt_tokens: &'a dyn Fn() -> u64,
 }
 
 /// An answer the Rust builders do not log as Python would.
@@ -81,6 +87,10 @@ pub struct LoggedResponse {
     pub system_fingerprint: Option<Null>,
     pub choices: Vec<LoggedChoice>,
     pub usage: LoggedUsage,
+    /// `hidden_params["usage_source"]`, which `model_dump()` does not write: where the counts
+    /// came from, as `StandardLoggingPayloadSetup.get_usage_source` reads it off the response.
+    #[serde(skip)]
+    pub usage_source: UsageSource,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -270,6 +280,7 @@ mod tests {
             fallback_id: "chatcmpl-fallback",
             requested_speed: fixture.requested_speed.as_deref(),
             count_tokens,
+            count_prompt_tokens: &|| 0,
         }
     }
 

@@ -59,6 +59,7 @@ mod tests {
             fallback_id: "fallback",
             requested_speed: None,
             count_tokens: &|_, _| 0,
+            count_prompt_tokens: &|| 0,
         }
     }
 

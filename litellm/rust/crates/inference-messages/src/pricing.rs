@@ -275,6 +275,7 @@ impl CallPricing {
             pending: BytesMut::new(),
             codec: SseCodec::default(),
             usage: Map::new(),
+            saw_usage: false,
             response_model: None,
             stop: Stop::default(),
             delta_last: false,
@@ -411,6 +412,8 @@ struct StreamWatch {
     pending: BytesMut,
     codec: SseCodec,
     usage: Map<String, Value>,
+    /// An actual provider usage object arrived; null and omitted usage are not zero counts.
+    saw_usage: bool,
     response_model: Option<String>,
     stop: Stop,
     /// The last event of the stream's terminal region was a `message_delta`. Python re-tokenizes a stream that ended
@@ -508,6 +511,7 @@ impl StreamWatch {
     }
 
     fn merge(&mut self, usage: Option<Map<String, Value>>) {
+        self.saw_usage |= usage.is_some();
         const PROMPT_COUNTS: [&str; 3] = [
             "input_tokens",
             "cache_creation_input_tokens",
@@ -524,7 +528,11 @@ impl StreamWatch {
     /// stream ends. Python's assembled stream response drops the usage's `service_tier`, so the served tier never reaches
     /// its price and the request alone decides it
     fn settle(&mut self) {
-        if !self.delta_last || self.meter.settled_cost().is_some() {
+        if !self.delta_last || self.failed || self.meter.settled_cost().is_some() {
+            return;
+        }
+        if !self.saw_usage {
+            self.offer_estimator();
             return;
         }
         if let Some(priced) = self.price_stream_usage(self.usage.clone()) {
@@ -537,6 +545,10 @@ impl StreamWatch {
     /// One whose `message_delta` already came, and was followed by more content, keeps that reported output
     fn settle_interrupted(&mut self) {
         if self.delta_last || self.failed || !self.read || self.meter.settled_cost().is_some() {
+            return;
+        }
+        if !self.saw_usage {
+            self.offer_estimator();
             return;
         }
         let output = match &self.recounting {
@@ -565,6 +577,24 @@ impl StreamWatch {
         if let Some(priced) = self.price_stream_usage(usage) {
             self.meter.settle(priced);
         }
+    }
+
+    /// The host owns the estimated counts; retain this route's identity to price them once.
+    fn offer_estimator(&self) {
+        let pricing = self.pricing.clone();
+        let response_model = self.response_model.clone();
+        let stop = self.stop.clone();
+        self.meter.set_estimator(move |prompt, completion| {
+            let usage = MessagesUsage {
+                input_tokens: Some(prompt),
+                output_tokens: Some(completion),
+                ..MessagesUsage::default()
+            };
+            let billed = pricing.billed(&usage, &stop, pricing.context())?;
+            let mut priced = pricing.price_metered(billed, response_model.clone())?;
+            priced.output_tokens = Some(completion);
+            Some(priced)
+        });
     }
 
     /// The price of the stream's `usage`, with the output tokens it was priced at
@@ -1111,6 +1141,51 @@ mod tests {
                 ..RequestedPricing::default()
             },
         ))
+    }
+
+    #[rstest]
+    #[case::null(json!({"usage": null}), false)]
+    #[case::missing(json!({}), false)]
+    #[case::reported_zero(json!({"usage": {"input_tokens": 0, "output_tokens": 0}}), true)]
+    #[tokio::test]
+    async fn a_stream_without_reported_usage_does_not_settle_a_zero_price(
+        #[case] fields: Value,
+        #[case] settled: bool,
+    ) {
+        let mut start = json!({"type": "message_start", "message": {
+            "id": "msg_1", "model": MODEL
+        }});
+        let mut delta = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}});
+        start["message"].as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        delta.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let sse = [start, delta, json!({"type": "message_stop"})]
+            .into_iter()
+            .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+            .collect::<String>();
+        let meter = StreamMeter::default();
+        read(opus(false), meter.clone(), &sse).await;
+        assert_eq!(meter.settled_cost().is_some(), settled);
+    }
+
+    #[rstest]
+    #[case::null(json!({"usage": null}))]
+    #[case::missing(json!({}))]
+    #[tokio::test]
+    async fn the_host_can_price_its_counted_usage_with_the_streams_pricing_identity(
+        #[case] fields: Value,
+    ) {
+        let mut start = json!({"type": "message_start", "message": {"id": "msg_1", "model": MODEL}});
+        let mut delta = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}});
+        start["message"].as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        delta.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let sse = [start, delta, json!({"type": "message_stop"})]
+            .into_iter()
+            .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+            .collect::<String>();
+        let meter = StreamMeter::default();
+        read(opus(false), meter.clone(), &sse).await;
+        let priced = meter.price_estimated(1000, 100).expect("model is priced");
+        assert!((priced.receipt.total - 0.006).abs() < 1e-12);
     }
 
     fn thinking() -> Value {

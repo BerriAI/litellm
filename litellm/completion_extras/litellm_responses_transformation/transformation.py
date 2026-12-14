@@ -54,7 +54,11 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     require_attributes,
 )
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, get_or_create_hidden_params
+from litellm.litellm_core_utils.hidden_params import (
+    get_hidden_params,
+    get_or_create_hidden_params,
+    set_hidden_param,
+)
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     prompt_cache_breakpoint_with_readable_mode,
@@ -2158,6 +2162,10 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     model_response_hidden_params[key] = merged_headers
                 else:
                     model_response_hidden_params[key] = value
+
+        if raw_response.usage is None:
+            # the chat usage above is zeros LiteLLM filled in, not counts the provider sent
+            set_hidden_param(model_response, "usage_source", "none")
 
         return model_response
 

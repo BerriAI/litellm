@@ -190,6 +190,128 @@ def test_collector_row_counts_the_tokens_the_success_billed(
     assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == tokens
 
 
+# Upstream main's v1 event, which collectors already deployed decode. SpendEvent sets extra="forbid", and pydantic
+# carries that config into the nested litellm_params TypedDict, so a key a newer worker adds at either level makes an
+# older collector discard the whole event.
+_V1_EVENT_FIELDS: Final = frozenset(
+    {
+        "version",
+        "litellm_call_id",
+        "call_type",
+        "model",
+        "custom_llm_provider",
+        "stream",
+        "complete_streaming_response",
+        "cache_hit",
+        "response_cost",
+        "start_time",
+        "end_time",
+        "completion_start_time",
+        "agent_id",
+        "litellm_trace_id",
+        "litellm_params",
+        "standard_logging_object",
+        "standard_callback_dynamic_params",
+        "response",
+        "combined_usage",
+        "realtime_tools",
+        "realtime_tool_calls",
+        "request_tool_names",
+    }
+)
+_V1_LITELLM_PARAMS_FIELDS: Final = frozenset(
+    {
+        "api_base",
+        "custom_llm_provider",
+        "litellm_call_id",
+        "user_api_key_end_user_id",
+        "metadata",
+        "litellm_metadata",
+        "proxy_server_request",
+        "preset_cache_key",
+        "no-log",
+    }
+)
+
+
+def _logged_success_with_estimated_combined_usage() -> dict:
+    """A success whose logger stashed LiteLLM's own count as the combined usage, and the payload it builds."""
+    from litellm.litellm_core_utils.hidden_params import set_hidden_param
+    from litellm.litellm_core_utils.litellm_logging import Logging, get_standard_logging_object_payload
+
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-1",
+        function_id="function",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o",
+        user="",
+        custom_llm_provider="openai",
+        optional_params={},
+        litellm_params={"metadata": {"user_api_key": "hash-1"}},
+    )
+    recovered: Final = ModelResponse(id="call-1")
+    set_hidden_param(recovered, "usage_source", "estimated")
+    logging_obj.record_partial_usage_for_failure(
+        Usage(prompt_tokens=16, completion_tokens=2, total_tokens=18), 0.25, recovered
+    )
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj={"id": "call-1"},
+        start_time=datetime(2026, 1, 1),
+        end_time=datetime(2026, 1, 1, 0, 0, 2),
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert payload is not None
+    return {**logging_obj.model_call_details, "standard_logging_object": payload}
+
+
+def test_collector_row_keeps_the_combined_usage_source_its_payload_records():
+    kwargs: Final = _logged_success_with_estimated_combined_usage()
+    # the payload the worker logged already says where the combined usage came from
+    assert kwargs["standard_logging_object"]["metadata"]["usage_source"] == "estimated"
+    event: Final = decode_spend_event(_build(kwargs, {"id": "call-1"}))
+    assert not isinstance(event, SpendEventDecodeError)
+    args: Final = spend_event_callback_args(event)
+    row: Final = get_logging_payload(
+        kwargs=dict(args.kwargs), response_obj=args.response_obj, start_time=args.start_time, end_time=args.end_time
+    )
+    assert json.loads(row["metadata"])["usage_source"] == "estimated"
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (16, 2)
+
+
+def test_event_carrying_a_usage_source_stays_within_the_v1_collector_schema():
+    decoded: Final = json.loads(_build(_logged_success_with_estimated_combined_usage(), {"id": "call-1"}))
+    assert set(decoded) <= _V1_EVENT_FIELDS, set(decoded) - _V1_EVENT_FIELDS
+    assert set(decoded["litellm_params"]) <= _V1_LITELLM_PARAMS_FIELDS, (
+        set(decoded["litellm_params"]) - _V1_LITELLM_PARAMS_FIELDS
+    )
+
+
+def test_success_with_excluded_logging_metadata_stays_in_process():
+    kwargs: Final = _logged_success_with_estimated_combined_usage()
+    response: Final = ModelResponse(id="call-1")
+    assert is_offloadable_success(response, kwargs)
+    kwargs["standard_logging_object"] = {
+        key: value for key, value in kwargs["standard_logging_object"].items() if key != "metadata"
+    }
+    assert not is_offloadable_success(response, kwargs)
+
+
+def test_success_without_payload_keeps_a_marked_response_in_process():
+    response: Final = _response()
+    response._hidden_params["usage_source"] = "estimated"
+    assert not is_offloadable_success(response, {"call_type": "acompletion"})
+    response._hidden_params.pop("usage_source")
+    assert is_offloadable_success(response, {"call_type": "acompletion"})
+
+
 def test_streaming_event_reconstructs_complete_streaming_response():
     kwargs: Final = {**_success_kwargs(), "stream": True, "complete_streaming_response": _response()}
     event: Final = decode_spend_event(_build(kwargs, _response()))

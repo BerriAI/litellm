@@ -3332,8 +3332,7 @@ class CustomStreamWrapper:
                 return
             partial_cost: Final = self.logging_obj.response_cost_calculator(result=partial_response) or 0.0
             if self._earlier_rounds_spend is None:
-                self.logging_obj.model_call_details["combined_usage_object"] = usage
-                self.logging_obj.model_call_details["response_cost"] = partial_cost
+                self.logging_obj.record_partial_usage_for_failure(usage, partial_cost, partial_response)
                 return
             self.logging_obj.record_failure_after_earlier_rounds(self._earlier_rounds_spend, usage, partial_cost)
         except Exception as recover_error:

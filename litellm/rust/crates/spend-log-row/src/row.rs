@@ -614,6 +614,15 @@ pub(crate) fn build(
         builder.sanitize_guardrail_information(&guardrail_information, input),
     );
     clean.set("usage_object", attribution.metadata("usage_object").clone());
+    // The source of combined usage replaces the payload's source when combined usage is billed.
+    clean.set(
+        "usage_source",
+        input
+            .combined_usage_source
+            .as_ref()
+            .unwrap_or_else(|| attribution.metadata("usage_source"))
+            .clone(),
+    );
     clean.set("model_map_information", model_map_information);
     clean.set(
         "cold_storage_object_key",
@@ -1161,5 +1170,74 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             expected
         );
+    }
+
+    #[rstest]
+    #[case::without_payload(r#"null"#, r#""estimated""#, Some("estimated"))]
+    #[case::overrides_payload(r#"{"metadata":{"usage_source":"provider"}}"#, r#""estimated""#, Some("estimated"))]
+    #[case::explicit_null_overrides_payload(r#"{"metadata":{"usage_source":"provider"}}"#, "null", None)]
+    #[case::payload_when_absent(r#"{"metadata":{"usage_source":"provider"}}"#, "", Some("provider"))]
+    fn combined_usage_source_takes_precedence(
+        row_builder: SpendLogRowBuilder,
+        #[case] payload: &str,
+        #[case] combined: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let combined_field = if combined.is_empty() {
+            String::new()
+        } else {
+            format!(r#","combined_usage_source":{combined}"#)
+        };
+        let input = format!(
+            r#"{{"now":1,"fallback_session_id":"session",
+                "start_time":{{"utc":"2026-12-14T21:44:41+00:00","raw":"2026-12-14T21:44:41+00:00"}},
+                "end_time":{{"utc":"2026-12-14T21:44:41+00:00","raw":"2026-12-14T21:44:41+00:00"}},
+                "standard_logging_object":{payload}{combined_field}}}"#
+        );
+        let input = RowInput::from_json(&input).expect("row input");
+        let row = row_builder.build_row(&input).expect("row");
+        let metadata: serde_json::Value = serde_json::from_str(&row.metadata).expect("metadata");
+        assert_eq!(metadata["usage_source"].as_str(), expected);
+    }
+
+    /// The row stores where the call's tokens came from beside the usage itself, and takes it
+    /// from the logging payload alone, as it takes `usage_object`: a `usage_source` the caller's
+    /// metadata carries is overwritten by the payload's, which is `null` without one.
+    #[rstest]
+    #[case::counted_by_litellm(
+        r#"{"usage_object": {"prompt_tokens": 3}, "usage_source": "estimated"}"#,
+        r#""usage_object": {"prompt_tokens": 3}, "usage_source": "estimated""#
+    )]
+    #[case::an_answer_without_usage(
+        r#"{"usage_object": {}, "usage_source": "none"}"#,
+        r#""usage_object": {}, "usage_source": "none""#
+    )]
+    #[case::a_payload_that_names_no_source(
+        r#"{}"#,
+        r#""usage_object": null, "usage_source": null"#
+    )]
+    fn the_row_stores_the_usage_source_its_payload_names(
+        row_builder: SpendLogRowBuilder,
+        #[case] payload_metadata: &str,
+        #[case] stored: &str,
+    ) {
+        let input = format!(
+            r#"{{
+                "now": 1,
+                "fallback_session_id": "session",
+                "start_time": {{"utc": "2026-01-01T00:00:00+00:00", "raw": "2026-01-01T00:00:00+00:00"}},
+                "end_time": {{"utc": "2026-01-01T00:00:01+00:00", "raw": "2026-01-01T00:00:01+00:00"}},
+                "usage": {{"prompt_tokens": 3, "completion_tokens": 1}},
+                "standard_logging_object": {{"metadata": {payload_metadata}}},
+                "metadata": {{"usage_source": "provider", "usage_object": {{"prompt_tokens": 99}}}},
+                "kwargs": {{"response_cost": 0.125, "model": "gpt-4o-mini"}},
+                "cache_key": "Cache OFF"
+            }}"#
+        );
+        let parsed = RowInput::from_json(&input).expect("row input");
+
+        let row = row_builder.build_row(&parsed).expect("row");
+
+        assert!(row.metadata.contains(stored), "{}", row.metadata);
     }
 }

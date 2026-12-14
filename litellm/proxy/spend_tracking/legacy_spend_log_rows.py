@@ -789,9 +789,10 @@ def logging_payload(
     # continued on a fallback or a success that bills a failed follow-up only has its own.
     # combined_usage_object holds the usage of every call the row bills, so it wins in each case.
     _combined_usage: Final = kwargs.get("combined_usage_object")
-    if (
+    _usage_is_combined: Final = (
         not usage or "continued_partial_usage" in kwargs or "failed_attempts_billed_on_success" in kwargs
-    ) and isinstance(_combined_usage, litellm.Usage):
+    ) and isinstance(_combined_usage, litellm.Usage)
+    if _usage_is_combined and isinstance(_combined_usage, litellm.Usage):
         usage = _combined_usage.model_dump()
 
     id = get_spend_logs_id(call_type or "acompletion", response_obj_dict, kwargs, metadata)
@@ -799,6 +800,11 @@ def logging_payload(
     standard_logging_metadata: Final = cast(  # cast-ok: excluded fields can remove metadata from the payload
         StandardLoggingMetadata,
         (standard_logging_payload.get("metadata") if standard_logging_payload is not None else None) or {},
+    )
+    _standard_usage_source: Final = (
+        standard_logging_metadata.get("usage_source")  # pyright: ignore[reportUnknownMemberType]  # StandardLoggingMetadata has unparameterized fields
+        or kwargs.get("_spend_usage_source")
+        or StandardLoggingPayloadSetup.usage_source_mark(response_obj)  # pyright: ignore[reportUnknownArgumentType]  # response_obj is untyped upstream
     )
 
     end_user_id = get_end_user_id_for_cost_tracking(
@@ -964,6 +970,17 @@ def logging_payload(
             (standard_logging_metadata.get("usage_object", None) or usage or None)
             if standard_logging_payload is not None
             else None
+        ),
+        usage_source=(
+            StandardLoggingPayloadSetup.parse_usage_source(
+                kwargs.get("combined_usage_source") or _standard_usage_source
+            )
+            if _usage_is_combined
+            else StandardLoggingPayloadSetup.parse_usage_source(_standard_usage_source)
+            if _standard_usage_source is not None
+            else "provider"
+            if usage or isinstance(response_obj_dict.get("usage"), (dict, litellm.Usage))  # pyright: ignore[reportUnknownMemberType]  # response_obj_dict is an untyped response dict
+            else "none"
         ),
         model_map_information=(
             standard_logging_payload.get("model_map_information", None)  # pyright: ignore[reportUnknownMemberType]  # StandardLoggingPayload has unparameterized list and dict fields

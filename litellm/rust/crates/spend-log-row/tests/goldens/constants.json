@@ -52,6 +52,7 @@
   "batch_failed_requests",
   "error_information",
   "usage_object",
+  "usage_source",
   "model_map_information",
   "cold_storage_object_key",
   "litellm_overhead_time_ms",

@@ -32,8 +32,9 @@ use litellm_router_core::Deployment;
 use litellm_standard_logging::{
     Budget, CLIENT_DISCONNECTED_MESSAGE, Caller, ClassifierAudit, ClientDisconnected,
     ErrorInformation, GuardrailStatus, HiddenParams, Key, LoggedErrorInformation, Metadata,
-    ModelInformation, Named, StandardLoggingPayload, Status, Team, User, additional_headers,
-    anthropic_response_headers, api_base, cache_hit_id, claude_subscription_usage, httpx_items,
+    ModelInformation, Named, StandardLoggingPayload, Status, Team, UsageSource, User,
+    additional_headers, anthropic_response_headers, api_base, cache_hit_id,
+    claude_subscription_usage, httpx_items,
     messages_response::{self, LoggedResponse, ResponseContext},
     reconstruct_model_name, used_client_oauth_token,
 };
@@ -204,6 +205,48 @@ fn cost_breakdown(priced: &PricedCost) -> Value {
     Value::Object(breakdown)
 }
 
+/// Every string a logged message carries, joined by a newline: its role, its content, the text
+/// of each content block, and a tool call's input.
+fn message_text(value: &Value, text: &mut String) {
+    match value {
+        Value::String(carried) => {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(carried);
+        }
+        Value::Array(items) => items.iter().for_each(|item| message_text(item, text)),
+        Value::Object(fields) => fields.values().for_each(|value| message_text(value, text)),
+        _ => {}
+    }
+}
+
+/// Python's `count_prompt_tokens` for the call: `token_counter(model=..., messages=...)` over
+/// the request as the payload logs it, the `system` prompt in front of the messages
+/// (`LoggedRequest::messages`). It is what a stream whose events report no prompt count is
+/// billed, in place of the `0` the passthrough handler leaves it with.
+///
+/// Python counts each message's text with the model's tokenizer and adds its chat framing
+/// (three tokens a message and three for the reply), and reads an image block's size; this
+/// counts the text each message carries, so the count is close to Python's rather than equal.
+fn count_prompt(
+    messages: &Value,
+    model: &str,
+    count_tokens: &dyn Fn(Option<&str>, &str) -> u64,
+) -> u64 {
+    let Some(messages) = messages.as_array() else {
+        return 0;
+    };
+    messages
+        .iter()
+        .map(|message| {
+            let mut text = String::new();
+            message_text(message, &mut text);
+            count_tokens(Some(model), &text)
+        })
+        .sum()
+}
+
 /// The `ModelResponse` Python logs for the answer that served the call:
 /// `_handle_anthropic_messages_response_logging` over a complete answer or a stream.
 /// `model` is `model_call_details["model"]`, which names a stream's response.
@@ -219,6 +262,7 @@ fn logged_response(
         ServedMessage::Complete(_) => minted.as_str(),
         ServedMessage::Streamed(_) => entries.call_id.as_deref().unwrap_or_default(),
     };
+    let count_prompt_tokens = || count_prompt(&entries.logged_request.messages, model, count_tokens);
     let context = ResponseContext {
         created,
         fallback_id,
@@ -228,6 +272,7 @@ fn logged_response(
             .get("speed")
             .and_then(Value::as_str),
         count_tokens,
+        count_prompt_tokens: &count_prompt_tokens,
     };
     served.logged_response(model, &context)
 }
@@ -334,6 +379,11 @@ pub fn standard_logging_payload(
         },
         None => Map::new(),
     };
+    // `get_usage_source`: a call logged with no usage at all, which is every call that raised,
+    // carried none; a served answer says on its own where its counts came from.
+    let usage_source = response
+        .as_ref()
+        .map_or(UsageSource::None, |response| response.usage_source);
 
     let cache_hit = entries
         .attempt
@@ -418,6 +468,7 @@ pub fn standard_logging_payload(
             requester_metadata: logged.requester_metadata.clone(),
             requester_custom_headers: facts.requester_custom_headers.clone(),
             usage_object: Some(usage.clone()),
+            usage_source: Some(usage_source),
             used_client_oauth_token: used_client_oauth_token(
                 client_sent_oauth_token,
                 provider.as_deref(),
@@ -648,8 +699,8 @@ mod tests {
     }
 
     /// The answer `record.py` serves, which it logs for a stream too, as its assembled response.
-    fn complete_message() -> ServedMessage {
-        ServedMessage::Complete(object(json!({
+    fn complete_body() -> Map<String, Value> {
+        object(json!({
             "id": "msg_01",
             "type": "message",
             "role": "assistant",
@@ -663,7 +714,11 @@ mod tests {
                 "cache_creation_input_tokens": 0,
                 "cache_read_input_tokens": 0,
             },
-        })))
+        }))
+    }
+
+    fn complete_message() -> ServedMessage {
+        ServedMessage::Complete(complete_body())
     }
 
     fn unary_success(entries: &mut CallState, deployment: &Arc<Deployment>) {
@@ -772,8 +827,18 @@ mod tests {
         scenario: Scenario,
         failed_on: bool,
     ) -> Result<Value, Unbuilt> {
+        built_counting(deployment, scenario, failed_on, &|_, _| 0)
+    }
+
+    /// The payload built for the call `scenario` records, with `count_tokens` as the tokenizer
+    /// Python's `token_counter` is for it.
+    fn built_counting(
+        deployment: Arc<Deployment>,
+        scenario: Scenario,
+        failed_on: bool,
+        count_tokens: &dyn Fn(Option<&str>, &str) -> u64,
+    ) -> Result<Value, Unbuilt> {
         let redactor = SecretRedactor::new(16);
-        let count_tokens = |_: Option<&str>, _: &str| 0;
         let scoped = || {
             record::write(|entries| {
                 scenario(entries, &deployment);
@@ -781,7 +846,7 @@ mod tests {
                     failed_on: failed_on.then_some(&*deployment),
                     redactor: &redactor,
                     now: SystemTime::now(),
-                    count_tokens: &count_tokens,
+                    count_tokens,
                 };
                 standard_logging_payload(entries, &context)
                     .map(|payload| serde_json::to_value(payload).unwrap())
@@ -930,6 +995,174 @@ mod tests {
             deployment,
             ServedMessage::Streamed(Box::new(stream)),
         );
+    }
+
+    /// The same stream with no usage on any event, as a provider that reports none sends it.
+    const UNCOUNTED_START: &str =
+        r#"{"type":"message_start","message":{"id":"msg_s","model":"claude-sonnet-4-5-20250929"}}"#;
+    const UNCOUNTED_END: &str = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#;
+
+    fn uncounted_stream(entries: &mut CallState, deployment: &Arc<Deployment>) {
+        requested(entries, true);
+        let mut stream = StreamedMessage::default();
+        for event in [UNCOUNTED_START, STREAM_TEXT, UNCOUNTED_END] {
+            stream.see(event);
+        }
+        served(
+            entries,
+            deployment,
+            ServedMessage::Streamed(Box::new(stream)),
+        );
+    }
+
+    /// The answer `record.py` serves with its `usage` block left out.
+    fn answer_without_usage(entries: &mut CallState, deployment: &Arc<Deployment>) {
+        requested(entries, false);
+        let mut body = complete_body();
+        body.remove("usage");
+        served(entries, deployment, ServedMessage::Complete(body));
+    }
+
+    #[rstest]
+    #[case::a_complete_answer_the_provider_counted(unary_success as Scenario, "provider")]
+    #[case::an_answer_that_carried_no_usage(answer_without_usage as Scenario, "none")]
+    #[case::a_stream_its_events_counted(streamed as Scenario, "provider")]
+    #[case::a_stream_no_event_counted(uncounted_stream as Scenario, "estimated")]
+    #[case::a_call_that_raised(provider_4xx as Scenario, "none")]
+    fn a_call_says_where_the_tokens_it_is_billed_for_came_from(
+        #[case] scenario: Scenario,
+        #[case] source: &str,
+    ) {
+        assert_eq!(
+            built(scenario, false).unwrap()["metadata"]["usage_source"],
+            json!(source)
+        );
+    }
+
+    #[rstest]
+    fn an_answer_without_usage_is_still_logged_at_no_tokens() {
+        let document = built(answer_without_usage, false).unwrap();
+        assert_eq!(
+            (
+                &document["status"],
+                &document["prompt_tokens"],
+                &document["total_tokens"],
+            ),
+            (&json!("success"), &json!(0), &json!(0))
+        );
+    }
+
+    /// A stream whose events report no prompt count is billed for the request it sent, counted
+    /// as Python's `count_prompt_tokens` counts it, instead of the `0` the passthrough handler
+    /// leaves the builder with. The counter here counts a character as a token, so the request's
+    /// one message (`user` and `Hey`) counts 8 and the `Hi` it answered with counts 2.
+    #[rstest]
+    fn a_stream_its_events_left_uncounted_bills_the_request_it_sent() {
+        let per_character = |_: Option<&str>, text: &str| text.len() as u64;
+
+        let document =
+            built_counting(deployment(), uncounted_stream, false, &per_character).unwrap();
+
+        assert_eq!(
+            (
+                &document["metadata"]["usage_source"],
+                &document["prompt_tokens"],
+                &document["completion_tokens"],
+                &document["total_tokens"],
+            ),
+            (&json!("estimated"), &json!(8), &json!(2), &json!(10))
+        );
+    }
+
+    #[rstest]
+    #[case::missing_usage(false, false, None)]
+    #[case::null_usage(true, false, None)]
+    #[case::unmapped_model(false, true, None)]
+    #[case::cached(false, false, Some(Settled::CacheHit))]
+    #[case::reported_zero(false, false, Some(Settled::Reported { amount: 0.into() }))]
+    #[case::priced_free(false, false, Some(Settled::Priced(Box::new(PricedCost {
+        receipt: Receipt::of_total(0.0),
+        service_tier: None,
+        data_residency: None,
+        output_tokens: Some(0),
+    }))))]
+    fn estimated_stream_cost_is_shared_by_the_logged_payload_and_charge(
+        #[case] null_usage: bool,
+        #[case] unmapped: bool,
+        #[case] existing: Option<Settled>,
+    ) {
+        use litellm_cost::query::{Modalities, TokenUsage};
+        use litellm_host::interceptors::StreamMeter;
+        use litellm_inference_messages::{PricedCall, PricingIdentity, price_call};
+        use litellm_model_catalog::{CostLookup, CostMap, PricingContext};
+        use super::super::payloads::LoggingPayloads;
+
+        let test = || {
+            record::write(|entries| {
+                let deployment = deployment();
+                uncounted_stream(entries, &deployment);
+                if null_usage {
+                    let mut stream = StreamedMessage::default();
+                    for event in [
+                        r#"{"type":"message_start","message":{"id":"msg_s","model":"claude-sonnet-4-5-20250929","usage":null}}"#,
+                        STREAM_TEXT,
+                        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":null}"#,
+                    ] {
+                        stream.see(event);
+                    }
+                    entries.served_message = Some(ServedMessage::Streamed(Box::new(stream)));
+                }
+                let meter = StreamMeter::default();
+                meter.set_estimator(move |prompt, completion| {
+                    let map = CostMap::from_bundled();
+                    let context = PricingContext::default();
+                    let lookup = CostLookup::new(map.catalog(), &context);
+                    let model = if unmapped { "no-such-model" } else { "claude-sonnet-4-5-20250929" };
+                    let call = PricedCall {
+                        provider: "anthropic".into(),
+                        request_model: model.into(),
+                        response_model: Some(model.into()),
+                        identity: PricingIdentity::default(),
+                        usage: TokenUsage {
+                            prompt_tokens: prompt,
+                            input: Modalities { text: prompt, ..Modalities::default() },
+                            output: Modalities { text: completion, ..Modalities::default() },
+                            ..TokenUsage::default()
+                        },
+                        service_tier: None,
+                    };
+                    let receipt = price_call(&lookup, &call, jiff::Timestamp::now())?;
+                    Some(PricedCost { receipt, service_tier: None, data_residency: None, output_tokens: Some(completion) })
+                });
+                entries.attempt.as_mut().unwrap().cost = Some(Settled::Metered(meter));
+                let mut served = entries.served_call().unwrap().clone();
+                served.charge.cost = existing.clone();
+                entries.serve(served);
+                let payloads = LoggingPayloads::default();
+                let before = payloads.build(entries).unwrap();
+                assert_eq!(before.metadata.usage_source, Some(UsageSource::Estimated));
+                assert!(before.prompt_tokens > 0 && before.completion_tokens > 0);
+                payloads.price_estimated_stream(entries);
+                let after = payloads.build(entries).unwrap();
+                let cost = entries.served_call().unwrap().charge.cost.as_ref();
+                if unmapped {
+                    assert_eq!(cost, None);
+                } else if let Some(existing) = &existing {
+                    assert_eq!(cost, Some(existing));
+                    assert_eq!(after.response_cost, 0.0);
+                } else {
+                    let expected = before.prompt_tokens as f64 * 3e-6
+                        + before.completion_tokens as f64 * 15e-6;
+                    assert!((after.response_cost - expected).abs() < 1e-12);
+                    let usage = entries.served_call().unwrap().charge.usage.as_ref().unwrap();
+                    assert_eq!(usage.prompt_tokens, before.prompt_tokens);
+                    assert_eq!(usage.completion_tokens, before.completion_tokens);
+                    assert_eq!(usage.total_tokens, before.prompt_tokens + before.completion_tokens);
+                    assert!(matches!(cost, Some(Settled::Priced(_))));
+                }
+            }).unwrap()
+        };
+        futures_util::FutureExt::now_or_never(record::scope(CallRecord::new(), async { test() })).unwrap();
     }
 
     const INFERENCE_PROFILE: &str =

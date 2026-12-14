@@ -71,6 +71,7 @@
     "team_alias": null,
     "team_id": null,
     "usage_object": {},
+    "usage_source": "none",
     "used_client_oauth_token": null,
     "user_agent": "curl/8.7.1",
     "user_api_key_alias": "ci-key",

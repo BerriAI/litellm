@@ -109,6 +109,7 @@ _PAYLOAD_METADATA_KEYS: Final = frozenset(
         "mcp_tool_call_metadata",
         "vector_store_request_metadata",
         "usage_object",
+        "usage_source",
         "cold_storage_object_key",
     }
 )
@@ -341,9 +342,19 @@ def spend_log_row_input(
     metadata: Final = _str_mapping(get_litellm_metadata_from_kwargs(kwargs)) or {}  # pyright: ignore[reportUnknownArgumentType]  # the metadata helper returns an untyped dict
     completion_start_time: Final = _COMPLETION_START_TIME.validate_python(kwargs.get("completion_start_time", end_time))
     call_type: Final = kwargs.get("call_type")
-    usage: Final = _final_usage(kwargs, _usage(call_type, metadata, response, response_obj_dict))
+    response_usage: Final = _usage(call_type, metadata, response, response_obj_dict)
+    usage: Final = _final_usage(kwargs, response_usage)
+    usage_is_combined: Final = (
+        not response_usage or "continued_partial_usage" in kwargs or "failed_attempts_billed_on_success" in kwargs
+    ) and isinstance(kwargs.get("combined_usage_object"), litellm.Usage)
     payload: Final = _str_mapping(kwargs.get("standard_logging_object", None))
     payload_metadata: Final = _str_mapping(payload.get("metadata")) if payload is not None else None
+    payload_source: Final = payload_metadata.get("usage_source") if payload_metadata is not None else None
+    response_source: Final = (
+        kwargs.get("_spend_usage_source") or StandardLoggingPayloadSetup.usage_source_mark(response_obj)
+        if payload_source is None
+        else None
+    )
     hidden_params: Final = _str_mapping(payload.get("hidden_params")) if payload is not None else None
     dynamic_params: Final = _str_mapping(kwargs.get("standard_callback_dynamic_params"))
     stores_prompts: Final = should_store_prompts_and_responses_in_spend_logs(metadata)
@@ -363,6 +374,21 @@ def spend_log_row_input(
     )
 
     return {
+        **(
+            {
+                "combined_usage_source": (
+                    StandardLoggingPayloadSetup.parse_usage_source(
+                        kwargs.get("combined_usage_source") or payload_source or response_source
+                    )
+                    if usage_is_combined or payload_source is not None or response_source is not None
+                    else "provider"
+                    if response_usage or isinstance(response_obj_dict.get("usage"), (dict, litellm.Usage))
+                    else "none"
+                )
+            }
+            if usage_is_combined or payload_source is None
+            else {}
+        ),
         "request_id": get_spend_logs_id(
             call_type or "acompletion",  # pyright: ignore[reportArgumentType]  # the logged call type, passed as main passes it
             response_obj_dict,

@@ -236,7 +236,9 @@ class PassThroughStreamingHandler:
         handler_cost: Final = kwargs.get("response_cost")
         fallback_cost: Final = float(handler_cost) if isinstance(handler_cost, (int, float)) else 0.0
         litellm_logging_obj.record_partial_usage_for_failure(
-            usage=usage, response_cost=fallback_cost if logger_cost is None else logger_cost
+            usage=usage,
+            response_cost=fallback_cost if logger_cost is None else logger_cost,
+            recovered_response=partial_response,
         )
 
     @staticmethod

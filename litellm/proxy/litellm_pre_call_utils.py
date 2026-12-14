@@ -606,6 +606,8 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "_litellm_messages_prompt_cache_key_hint",
     "_litellm_messages_key_hash_stamp",
     "standard_logging_object",
+    "combined_usage_source",
+    "_spend_usage_source",
     "secret_fields",
     "github_copilot_user_session",
     "mock_response",

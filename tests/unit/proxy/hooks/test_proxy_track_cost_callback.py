@@ -229,6 +229,7 @@ async def _spend_log_payloads_of_a_retried_timeout_across_a_fallback() -> list[S
         },
         "metadata": {"attempted_retries": 1, "model_group": "essay", "model_info": {"id": "dep-anthropic"}},
         "combined_usage_object": usage,
+        "combined_usage_source": "provider",
         "response_cost": 7.2e-05,
         "billed_failed_attempts": (
             BilledFailedAttempt(attempted_retries=1, deployment_id="dep-anthropic", usage=usage, response_cost=7.2e-05),
@@ -253,6 +254,17 @@ async def _spend_log_payloads_of_a_retried_timeout_across_a_fallback() -> list[S
             end_time=_TIMED_OUT_AT + timedelta(seconds=11),
         )
         for call in mock_update_database.call_args_list
+    ]
+
+
+@pytest.mark.asyncio
+async def test_earlier_attempt_rows_keep_their_estimated_usage_source():
+    final_row, attempt_0, attempt_1 = await _spend_log_payloads_of_a_retried_timeout_across_a_fallback()
+
+    assert [json.loads(row["metadata"])["usage_source"] for row in (final_row, attempt_0, attempt_1)] == [
+        "provider",
+        "estimated",
+        "estimated",
     ]
 
 
@@ -3974,6 +3986,7 @@ def _offload_kwargs() -> dict:
             "metadata": {
                 "user_api_key_hash": "hash-1",
                 "user_api_key_end_user_id": "end-user-1",
+                "usage_source": "provider",
                 "usage_object": {"prompt_tokens": 5000, "completion_tokens": 4000, "total_tokens": 9000},
             },
             "hidden_params": {"litellm_overhead_time_ms": 3},

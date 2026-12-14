@@ -6353,6 +6353,36 @@ def test_transform_parsed_response_no_reverse_map_is_noop():
     assert out.choices[0].message.tool_calls[0].function.name == "plain_tool"
 
 
+@pytest.mark.parametrize("usage", [{"usage": None}, {}], ids=["usage_null", "usage_absent"])
+def test_transform_response_without_usage_answers_with_zero_usage(usage):
+    """A served answer whose usage is null or missing is still the caller's answer, so it must not fail the call"""
+    body: Final = {
+        "id": "msg_no_usage",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "epsilon"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        **usage,
+    }
+
+    out: Final = AnthropicConfig().transform_response(
+        model="claude-haiku-5-5",
+        raw_response=httpx.Response(200, json=body),
+        model_response=ModelResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+    assert out.choices[0].message.content == "epsilon"
+    assert (out.usage.prompt_tokens, out.usage.completion_tokens, out.usage.total_tokens) == (0, 0, 0)
+
+
 def test_streaming_iterator_reverse_maps_tool_use_name():
     """Streaming `content_block_start` for tool_use should reverse-map the name."""
     from litellm.llms.anthropic.chat.handler import ModelResponseIterator
@@ -11251,9 +11281,7 @@ def test_json_mode_preamble_preserves_refusal_provider_fields():
 
 def test_json_mode_text_without_tool_call_is_unchanged():
     body: Final = _json_mode_message_body("tool_use", None)
-    result: Final = _transform_json_mode_body(
-        {**body, "content": [{"type": "text", "text": "A plain response."}]}
-    )
+    result: Final = _transform_json_mode_body({**body, "content": [{"type": "text", "text": "A plain response."}]})
 
     message: Final = result.choices[0].message
     assert message.content == "A plain response."

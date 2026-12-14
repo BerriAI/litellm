@@ -352,6 +352,8 @@ pub struct RowInput {
     pub(crate) completion_start_time: Option<Timestamp>,
     /// Token and unit counts as the response reported them, in their reported order.
     pub(crate) usage: Value,
+    /// Source of the combined usage, when it replaces the response usage.
+    pub(crate) combined_usage_source: Option<Value>,
     /// The request's merged LiteLLM metadata, projected to the keys the row reads.
     pub(crate) metadata: Value,
     /// The facts the row reads from `metadata`, typed.
@@ -418,6 +420,7 @@ impl RowInput {
                 found => Some(Timestamp::parse(found, "completion_start_time")?),
             },
             usage: dict_or_empty("usage"),
+            combined_usage_source: get(value, "combined_usage_source").cloned(),
             auth: RowAuthFacts::parse(&metadata),
             metadata,
             litellm_params: LitellmParams::parse(get_or_none(value, "litellm_params")),

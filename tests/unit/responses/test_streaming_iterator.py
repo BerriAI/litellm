@@ -1282,18 +1282,12 @@ def _responses_api_response_with_usage() -> ResponsesAPIResponse:
             {
                 "input_cost_per_token": 0.01,
                 "output_cost_per_token": 0.02,
-                "tiered_pricing": [
-                    {"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
-                ],
+                "tiered_pricing": [{"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}],
             },
             0.0,
         ),
         (
-            {
-                "tiered_pricing": [
-                    {"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
-                ]
-            },
+            {"tiered_pricing": [{"range": [0, 128000], "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}]},
             0.0,
         ),
     ],
@@ -1615,6 +1609,139 @@ async def test_streaming_logging_copy_fallback_leaves_caller_event_untouched():
     assert logged[0].response is not iterator.completed_response.response
     assert logged[0].response._hidden_params["headers"]["apim-request-id"] == "azure-correlation-1"
     assert iterator.completed_response.response._hidden_params == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("completed_response", "expected_usage_source"),
+    [(_responses_api_response_without_usage, "estimated"), (_responses_api_response_with_usage, "provider")],
+    ids=["usage_null", "usage_reported"],
+)
+async def test_completed_event_logs_where_its_usage_came_from(completed_response, expected_usage_source):
+    """The logged copy of the terminal event keeps whether its usage is LiteLLM's estimate, so the
+    spend row of a stream billed from that estimate says so, and the event the caller iterates carries no mark"""
+    logging_obj: Final = _logging_obj_stub()
+    iterator: Final = _make_iterator(
+        sse_events=[
+            _sse_event({"type": "response.output_text.delta", "delta": "hello world"}),
+            _sse_event({"type": "response.completed", "response": {}}),
+        ],
+        logging_obj=logging_obj,
+        config=_mock_config_with_completed_response(completed_response()),
+        request_data={"input": "count these input tokens please"},
+    )
+    async for _ in iterator:
+        pass
+
+    assert _usage_source_logged_for(logging_obj.dispatch_success_handlers.call_args.args[0]) == expected_usage_source
+    assert "usage_source" not in iterator.completed_response.response._hidden_params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("completed_response", "expected_usage_source"),
+    [(_responses_api_response_without_usage, "estimated"), (_responses_api_response_with_usage, "provider")],
+    ids=["usage_null", "usage_reported"],
+)
+async def test_cache_hit_logs_the_stored_stream_answers_usage_source(completed_response, expected_usage_source):
+    """A cache hit replays the stored answer of a stream, and its row keeps where that answer's usage came from"""
+    from litellm.caching.caching_handler import LLMCachingHandler
+
+    answered: Final = completed_response().model_copy(
+        update={
+            "output": [
+                {
+                    "id": "msg_usage_source",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "hello world", "annotations": []}],
+                }
+            ]
+        }
+    )
+    logging_obj: Final = _logging_obj_stub()
+    iterator: Final = _make_iterator(
+        sse_events=[
+            _sse_event({"type": "response.output_text.delta", "delta": "hello world"}),
+            _sse_event({"type": "response.completed", "response": {}}),
+        ],
+        logging_obj=logging_obj,
+        config=_mock_config_with_completed_response(answered),
+        request_data={"input": "count these input tokens please"},
+    )
+    async for _ in iterator:
+        pass
+    cache_writes: Final[list[str]] = []
+    logging_obj.llm_caching_handler = Mock(
+        request_kwargs={"stream": True}, preset_cache_key=None, original_function=None
+    )
+    logging_obj.llm_caching_handler._should_store_result_in_cache = lambda **_: True
+
+    with patch.object(litellm, "cache", Mock(add_cache=lambda result, **_: cache_writes.append(result))):
+        iterator._persist_completed_response_to_cache(is_async=False)
+
+    assert len(cache_writes) == 1
+    hit_logging_obj: Final = _payload_logging_obj()
+    hit: Final = LLMCachingHandler(
+        original_function=litellm.aresponses, request_kwargs={}, start_time=datetime.now()
+    )._convert_cached_result_to_model_response(
+        cached_result=json.loads(cache_writes[0]),
+        call_type=CallTypes.aresponses.value,
+        kwargs={},
+        logging_obj=hit_logging_obj,
+        model="gpt-4o-mini",
+        args=(),
+    )
+    assert _usage_source_logged_for(hit, hit_logging_obj) == expected_usage_source
+    assert "_litellm_usage_source" not in json.loads(hit.model_dump_json())
+
+
+def test_disconnect_bill_says_its_usage_is_estimated():
+    """The partial answer billed when the client leaves is LiteLLM's count of what it relayed, and its row says so"""
+    iterator: Final = _make_iterator(
+        sse_events=[], logging_obj=_logging_obj_stub(), config=_mock_config_with_completed_response(Mock())
+    )
+    iterator._created_response = _responses_api_response_without_usage()
+    iterator._generated_content = "hello world"
+
+    partial: Final = iterator.partial_response_on_disconnect()
+
+    assert partial is not None
+    assert partial.response.usage is not None
+    assert _usage_source_logged_for(partial) == "estimated"
+
+
+def _payload_logging_obj() -> LiteLLMLoggingObj:
+    return LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=True,
+        call_type=CallTypes.aresponses.value,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="9143cafe-0000-4000-8000-000000000002",
+        function_id="1234",
+    )
+
+
+def _usage_source_logged_for(result: object, payload_logging_obj: LiteLLMLoggingObj | None = None) -> str:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    logging_obj: Final = payload_logging_obj or _payload_logging_obj()
+    clock: Final = datetime(2026, 1, 1)
+    logged_response: Final = logging_obj._get_assembled_streaming_response(
+        result=result, start_time=clock, end_time=clock, is_async=True, streaming_chunks=[]
+    )
+    payload: Final = get_standard_logging_object_payload(
+        kwargs=logging_obj.model_call_details,
+        init_response_obj=logged_response if logged_response is not None else result,
+        start_time=clock,
+        end_time=clock,
+        logging_obj=logging_obj,
+        status="success",
+    )
+    assert payload is not None
+    return payload["metadata"]["usage_source"]
 
 
 def _unvalidated_completed_config() -> Mock:

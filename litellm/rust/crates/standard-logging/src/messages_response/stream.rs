@@ -561,7 +561,7 @@ impl StreamedMessage {
         let output_text = output_text(&message);
         let count_estimated = |text: &str| (context.count_tokens)(estimated_model.as_deref(), text);
         let count_recovered = |text: &str| (context.count_tokens)(Some(model), text);
-        let usage = StreamedUsage::of(
+        let (usage, usage_source) = StreamedUsage::of(
             counted,
             &StreamedOutput {
                 finished: self.finish_reason.is_some(),
@@ -570,6 +570,7 @@ impl StreamedMessage {
                 reasoning_tokens: self.reasoning_tokens(context),
                 count_estimated: &count_estimated,
                 count_recovered: &count_recovered,
+                count_prompt: context.count_prompt_tokens,
             },
         );
         Ok(LoggedResponse {
@@ -584,6 +585,7 @@ impl StreamedMessage {
                 message: LoggedMessage::Streamed(message),
             }],
             usage: LoggedUsage::Streamed(usage),
+            usage_source,
         })
     }
 

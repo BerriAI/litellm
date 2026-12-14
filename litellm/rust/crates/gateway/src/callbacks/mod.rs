@@ -440,6 +440,7 @@ impl CallHooks for Call {
     }
 
     async fn log_success(&self) {
+        record::write(|entries| self.callbacks.payloads.price_estimated_stream(entries));
         let _ = self.run(Point::AttemptEnded).await;
     }
 

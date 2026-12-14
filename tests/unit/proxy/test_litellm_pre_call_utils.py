@@ -1529,6 +1529,8 @@ async def test_add_litellm_data_to_request_strips_string_encoded_admin_injection
         ("attempted_targets", ["forged"]),
         ("_excluded_deployment_ids", ["pinned-deployment"]),
         ("_retry_skipped_deployment_ids", ["pinned-deployment"]),
+        ("combined_usage_source", "estimated"),
+        ("_spend_usage_source", "estimated"),
     ],
 )
 async def test_add_litellm_data_to_request_strips_forged_fallback_hop_state(

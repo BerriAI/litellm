@@ -131,19 +131,50 @@ pub struct PricedCost {
     pub output_tokens: Option<u64>,
 }
 
-/// Where a stream's route leaves its price once the usage is final. It stays empty for a stream that ended before
-/// its usage did, or one the route could not price, and the host then prices the call itself.
+/// A stream's route-settled price and, when its provider supplied no usage, a route-owned
+/// estimator for the token counts the host assembles after the stream ends.
 #[derive(Clone, Default)]
-pub struct StreamMeter(Arc<OnceLock<PricedCost>>);
+pub struct StreamMeter(Arc<StreamMeterState>);
+
+type EstimatedPrice = dyn Fn(u64, u64) -> Option<PricedCost> + Send + Sync;
+
+#[derive(Default)]
+struct StreamMeterState {
+    settled: OnceLock<PricedCost>,
+    estimated: OnceLock<Box<EstimatedPrice>>,
+}
 
 impl StreamMeter {
     /// Keeps the first price, so a later event never replaces one the host may already have read
     pub fn settle(&self, priced: PricedCost) {
-        let _ = self.0.set(priced);
+        let _ = self.0.settled.set(priced);
     }
 
     pub fn settled_cost(&self) -> Option<&PricedCost> {
-        self.0.get()
+        self.0.settled.get()
+    }
+
+    /// Keeps the route's pricing identity for a stream whose provider reported no usage.
+    pub fn set_estimator(
+        &self,
+        price: impl Fn(u64, u64) -> Option<PricedCost> + Send + Sync + 'static,
+    ) {
+        let _ = self.0.estimated.set(Box::new(price));
+    }
+
+    /// Whether the route offered to price the host's estimated counts.
+    pub fn has_estimator(&self) -> bool {
+        self.0.estimated.get().is_some()
+    }
+
+    /// Prices counts the host assembled when the provider supplied no usage.
+    pub fn price_estimated(&self, prompt: u64, completion: u64) -> Option<&PricedCost> {
+        if let Some(priced) = self.settled_cost() {
+            return Some(priced);
+        }
+        let priced = self.0.estimated.get()?(prompt, completion)?;
+        self.settle(priced);
+        self.settled_cost()
     }
 }
 

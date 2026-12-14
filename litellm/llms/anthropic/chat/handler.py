@@ -1332,8 +1332,8 @@ class ModelResponseIterator:
                 input_transformations: Final = start_message.get("input_transformations")
                 if input_transformations is not None:
                     provider_specific_fields["input_transformations"] = input_transformations
-                if "usage" in message_start_block["message"]:
-                    usage = self._handle_usage(anthropic_usage_chunk=message_start_block["message"]["usage"])
+                if "usage" in start_message and (start_usage := start_message["usage"]) is not None:
+                    usage = self._handle_usage(anthropic_usage_chunk=start_usage)
             elif type_chunk == "error":
                 """
                 {"type":"error","error":{"details":null,"type":"api_error","message":"Internal server error"}      }
@@ -1552,7 +1552,9 @@ class ModelResponseIterator:
         )
         finish_reason: Final = "stop" if called_only_the_response_format_tool else provider_finish_reason
         usage: Final = (
-            self._handle_usage(anthropic_usage_chunk=message_delta["usage"]) if "usage" in message_delta else None
+            self._handle_usage(anthropic_usage_chunk=delta_usage)
+            if "usage" in message_delta and (delta_usage := message_delta["usage"]) is not None
+            else None
         )
         container: Final = message_delta["delta"].get("container")
         return finish_reason, usage, container, stop_reason_provider_specific_fields(message_delta["delta"])

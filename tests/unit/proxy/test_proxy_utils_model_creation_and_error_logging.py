@@ -1206,6 +1206,50 @@ class TestPostCallFailureHookLiftsStandardLoggingObject:
         assert "standard_logging_object" not in request_data_with_obj
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("caller_source", ["estimated", "none", "invalid"])
+    async def test_passthrough_failure_ignores_caller_usage_source(self, caller_source):
+        import json
+
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+            _build_passthrough_failure_request_payload,
+        )
+        from litellm.proxy.pass_through_endpoints.upstream_usage_headers import UpstreamReportedUsage
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        logging_obj = MagicMock()
+        logging_obj.model_call_details = {}
+        request_data = _build_passthrough_failure_request_payload(
+            parsed_body={"model": "gpt-4o", "combined_usage_source": caller_source, "_spend_usage_source": caller_source},
+            kwargs={},
+            logging_obj=logging_obj,
+            custom_llm_provider="openai",
+            upstream_usage=UpstreamReportedUsage(response_cost=0.25, total_tokens=123),
+        )
+        await self._run(request_data)
+        now = real_datetime.datetime.now()
+        row = get_logging_payload(request_data, {}, now, now)
+        assert row["total_tokens"] == 123
+        assert json.loads(row["metadata"])["usage_source"] == "provider"
+
+    @pytest.mark.asyncio
+    async def test_failure_hook_keeps_trusted_recovered_usage_source(self):
+        import json
+
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        logging_obj = MagicMock()
+        logging_obj.model_call_details = {
+            "combined_usage_object": litellm.Usage(prompt_tokens=12, completion_tokens=1, total_tokens=13),
+            "combined_usage_source": "estimated",
+        }
+        request_data = {"litellm_logging_obj": logging_obj, "combined_usage_source": "provider", "metadata": {}}
+        await self._run(request_data)
+        now = real_datetime.datetime.now()
+        row = get_logging_payload(request_data, {}, now, now)
+        assert (row["prompt_tokens"], row["completion_tokens"]) == (12, 1)
+        assert json.loads(row["metadata"])["usage_source"] == "estimated"
+
+    @pytest.mark.asyncio
     async def test_pass_through_failure_never_relifts_client_supplied_key(self):
         from datetime import datetime
         from unittest.mock import AsyncMock, patch

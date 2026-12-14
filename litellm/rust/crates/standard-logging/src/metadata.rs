@@ -10,6 +10,18 @@ pub struct ClaudeSubscriptionUsage {
     pub overage_status: Option<String>,
 }
 
+/// `UsageSource` in litellm/types/utils.py: where a call's logged tokens came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    /// The answer carried a usage object, explicit zeros included.
+    Provider,
+    /// LiteLLM counted a side of a stream that no chunk reported.
+    Estimated,
+    /// The answer carried no usage at all, so the call is logged with 0 tokens.
+    None,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Metadata {
     pub spend_logs_metadata: Option<Map<String, Value>>,
@@ -22,6 +34,7 @@ pub struct Metadata {
     pub routing_decision: Option<Value>,
     pub kubernetes_pod_routing: Option<Value>,
     pub usage_object: Option<Map<String, Value>>,
+    pub usage_source: Option<UsageSource>,
     pub cold_storage_object_key: Option<String>,
     pub team_alias: Option<String>,
     pub team_id: Option<String>,

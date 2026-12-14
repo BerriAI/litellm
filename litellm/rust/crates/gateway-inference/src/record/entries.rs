@@ -395,6 +395,26 @@ impl CallState {
         self.served.as_ref()
     }
 
+    /// Prices the host's counted stream usage using the served attempt's route meter.
+    /// An existing charge, including a free one, is never replaced.
+    pub fn price_estimated_stream(&mut self, prompt: u64, completion: u64) {
+        let Some(served) = self.served.as_mut().filter(|served| served.charge.cost.is_none()) else {
+            return;
+        };
+        let Some(litellm_host::interceptors::Cost::Metered(meter)) =
+            self.attempt.as_ref().and_then(|attempt| attempt.cost.as_ref())
+        else {
+            return;
+        };
+        if let Some(priced) = meter.price_estimated(prompt, completion) {
+            served.charge.usage = Some(litellm_core_utils::core_helpers::usage_from_parts(
+                prompt, completion, 0, 0,
+            ));
+            served.charge.cost =
+                Some(litellm_host::interceptors::Cost::Priced(Box::new(priced.clone())));
+        }
+    }
+
     pub fn ended(&self) -> Option<Ended> {
         self.ended
     }

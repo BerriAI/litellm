@@ -24,6 +24,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.spend_log_tool_index import logged_full_tool_names, response_tool_call_names
 from litellm.types.interactions import InteractionsAPIResponse
@@ -219,7 +220,16 @@ def is_offloadable_success(response_obj: object, kwargs: ObjectMapping) -> bool:
 
     Batches and interaction polls need the concrete response class. A batch retrieve needs the polled batch id,
     which message redaction can hide. A video status poll needs the status and the video id. A background
-    response's settling read needs the settlement flag."""
+    response's settling read needs the settlement flag. Provenance stays in-process when the payload omits
+    it: the v1 event has no separate source field and drops the response's hidden parameters."""
+    payload: Final = _mapping_or_none(kwargs.get("standard_logging_object"))
+    metadata: Final = _mapping_or_none(payload.get("metadata")) if payload is not None else None
+    has_source: Final = metadata is not None and metadata.get("usage_source") is not None
+    response_source: Final = (get_hidden_params(response_obj) or {}).get("usage_source")
+    if not has_source and (
+        payload is not None or kwargs.get("combined_usage_source") is not None or response_source is not None
+    ):
+        return False
     call_type: Final = kwargs.get("call_type")
     return (
         not isinstance(response_obj, _NOT_OFFLOADED_RESPONSE_TYPES)

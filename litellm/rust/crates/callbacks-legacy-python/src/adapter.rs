@@ -126,6 +126,53 @@ fn record_route_cost(
     Ok(())
 }
 
+/// A stream's route meter, called after Python has assembled its estimated usage.
+#[pyclass]
+struct EstimatedStreamPrice {
+    meter: StreamMeter,
+    logger: Py<PyAny>,
+}
+
+#[pymethods]
+impl EstimatedStreamPrice {
+    fn __call__(&self, py: Python<'_>, response: &Bound<'_, PyAny>) -> PyResult<()> {
+        if self.meter.settled_cost().is_some() {
+            return Ok(());
+        }
+        let Ok(hidden) = response.getattr("_hidden_params") else {
+            return Ok(());
+        };
+        let Ok(source) = hidden.get_item("usage_source") else {
+            return Ok(());
+        };
+        if source.extract::<String>().ok().as_deref() != Some("estimated") {
+            return Ok(());
+        }
+        let Ok(usage) = response.getattr("usage") else {
+            return Ok(());
+        };
+        let (Ok(prompt), Ok(completion)) = (
+            usage.getattr("prompt_tokens").and_then(|value| value.extract::<u64>()),
+            usage.getattr("completion_tokens").and_then(|value| value.extract::<u64>()),
+        ) else {
+            return Ok(());
+        };
+        if !self.meter.has_estimator() {
+            return Ok(());
+        }
+        let logger = self.logger.bind(py).call0()?;
+        if logger.is_none() {
+            return Ok(());
+        }
+        if let Some(priced) = self.meter.price_estimated(prompt, completion) {
+            record_route_cost(py, &logger, Some(priced))?;
+        } else {
+            logger.setattr("_route_estimated_stream_unpriced", true)?;
+        }
+        Ok(())
+    }
+}
+
 fn is_cancellation(py: Python<'_>, error: &PyErr) -> bool {
     !error.is_instance_of::<PyException>(py)
 }
@@ -802,6 +849,8 @@ impl LegacyLogging {
         if let Some(logger) = &self.logger {
             logger.object(py).setattr("_route_priced_cost", py.None())?;
             logger.object(py).setattr("_route_prices", false)?;
+            logger.object(py).setattr("_route_estimated_stream_price", py.None())?;
+            logger.object(py).setattr("_route_estimated_stream_unpriced", false)?;
         }
         self.stream_starts_on_first_read = self.operation == LoggingOperation::Messages;
         self.cache_key = match &facts.source {
@@ -850,6 +899,14 @@ impl LegacyLogging {
             Cost::Priced(priced) => record_route_cost(py, logger, Some(priced))?,
             Cost::Metered(meter) => {
                 record_route_cost(py, logger, None)?;
+                if self.operation == LoggingOperation::Messages {
+                    let weak_logger = py.import("weakref")?.call_method1("ref", (logger,))?;
+                    let callback = Py::new(py, EstimatedStreamPrice {
+                        meter: meter.clone(),
+                        logger: weak_logger.unbind(),
+                    })?;
+                    logger.setattr("_route_estimated_stream_price", callback)?;
+                }
                 self.stream_meter = Some(meter.clone());
             }
             Cost::Reported { .. } | Cost::CacheHit | Cost::Deferred => {}
@@ -1796,6 +1853,88 @@ assert handed == [None, *priced, []], logger.calls
 assert logger._route_prices is False, 'result_ready clears an earlier hop'
 ",
             );
+        });
+    }
+
+    #[rstest]
+    #[case::estimated("estimated", true, true, true)]
+    #[case::provider("provider", true, true, false)]
+    #[case::unpriced("estimated", true, false, false)]
+    #[case::no_estimator("estimated", false, false, false)]
+    fn assembled_stream_usage_is_priced_on_the_route_meter(
+        #[case] source: &str,
+        #[case] has_estimator: bool,
+        #[case] priced: bool,
+        #[case] expected: bool,
+    ) {
+        use litellm_host::interceptors::{Cost, StreamMeter};
+
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = namespace(py, PAYLOAD_LOGGER);
+            run(py, &locals, ROUTE_PRICED_LOGGER);
+            let mut logging = LegacyLogging {
+                logger: Some(PythonLogger::new(local(&locals, "logger").unbind())),
+                operation: crate::LoggingOperation::Messages,
+                ..legacy_call(py, &locals, true)
+            };
+            let meter = StreamMeter::default();
+            if has_estimator {
+                meter.set_estimator(move |prompt, completion| {
+                    assert_eq!((prompt, completion), (26, 1));
+                    priced.then(|| route_priced(0.123))
+                });
+            }
+            logging.result_ready(py, &provider_facts(Cost::Metered(meter))).unwrap();
+            locals.set_item("source", source).unwrap();
+            locals.set_item("unpriced", has_estimator && !priced && source == "estimated").unwrap();
+            locals.set_item("expected", expected).unwrap();
+            run(py, &locals, c"
+from types import SimpleNamespace
+response = SimpleNamespace(_hidden_params={'usage_source': source}, usage=SimpleNamespace(prompt_tokens=26, completion_tokens=1))
+logger._route_estimated_stream_price(response)
+handed = [value for name, value in logger.calls if name == 'record_route_cost']
+assert logger._route_estimated_stream_unpriced is unpriced
+assert handed == ([None, (0.123, 0.123, 'priority', 'EU', 'us-east5')] if expected else [None]), handed
+");
+            logging.result_ready(py, &provider_facts(Cost::Deferred)).unwrap();
+            run(py, &locals, c"assert logger._route_estimated_stream_price is None and logger._route_estimated_stream_unpriced is False");
+        });
+    }
+
+    #[rstest]
+    #[case::free_route(false)]
+    #[case::reported_zero_already_settled(true)]
+    fn a_zero_stream_price_is_not_replaced(#[case] already_settled: bool) {
+        use litellm_host::interceptors::{Cost, StreamMeter};
+
+        Python::initialize();
+        Python::attach(|py| {
+            let locals = namespace(py, PAYLOAD_LOGGER);
+            run(py, &locals, ROUTE_PRICED_LOGGER);
+            let mut logging = LegacyLogging {
+                logger: Some(PythonLogger::new(local(&locals, "logger").unbind())),
+                operation: crate::LoggingOperation::Messages,
+                ..legacy_call(py, &locals, true)
+            };
+            let meter = StreamMeter::default();
+            meter.set_estimator(move |_, _| Some(route_priced(if already_settled { 5.0 } else { 0.0 })));
+            if already_settled {
+                meter.settle(route_priced(0.0));
+            }
+            logging.result_ready(py, &provider_facts(Cost::Metered(meter.clone()))).unwrap();
+            run(py, &locals, c"
+from types import SimpleNamespace
+response = SimpleNamespace(_hidden_params={'usage_source': 'estimated'}, usage=SimpleNamespace(prompt_tokens=26, completion_tokens=1))
+logger._route_estimated_stream_price(response)
+");
+            assert_eq!(meter.settled_cost().unwrap().receipt.total, 0.0);
+            locals.set_item("already_settled", already_settled).unwrap();
+            run(py, &locals, c"
+handed = [value for name, value in logger.calls if name == 'record_route_cost']
+assert logger._route_estimated_stream_unpriced is False
+assert handed == ([None] if already_settled else [None, (0.0, 0.0, 'priority', 'EU', 'us-east5')]), handed
+");
         });
     }
 

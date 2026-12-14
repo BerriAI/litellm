@@ -1,6 +1,6 @@
 import codecs
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType
@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.core_helpers import (
     loads_json_object,
     map_finish_reason,
 )
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.handler import (
     ModelResponseIterator as AnthropicModelResponseIterator,
@@ -64,6 +65,7 @@ def build_complete_streaming_response(
     litellm_logging_obj: LiteLLMLoggingObj,
     model: str,
     speed: str | None = None,
+    count_prompt_tokens: Callable[[], int] | None = None,
 ) -> ModelResponse | TextCompletionResponse | None:
     """
     Builds complete response from raw Anthropic chunks.
@@ -81,20 +83,17 @@ def build_complete_streaming_response(
     Per-event Pydantic ``ModelResponseStream`` construction dominated
     event-loop CPU under concurrent streaming; collapsing the homogeneous
     text run removes O(num_output_tokens) of it.
+
+    ``count_prompt_tokens`` is LiteLLM's own count of the request's prompt, which the builder bills when the
+    stream's events report no input tokens.
     """
     collapsed: Final = collapse_pure_text_chunks(all_chunks)
-    if collapsed is not None:
-        return build_complete_streaming_response_legacy(
-            all_chunks=collapsed,
-            litellm_logging_obj=litellm_logging_obj,
-            model=model,
-            speed=speed,
-        )
     return build_complete_streaming_response_legacy(
-        all_chunks=all_chunks,
+        all_chunks=collapsed if collapsed is not None else all_chunks,
         litellm_logging_obj=litellm_logging_obj,
         model=model,
         speed=speed,
+        count_prompt_tokens=count_prompt_tokens,
     )
 
 
@@ -233,6 +232,7 @@ def build_complete_streaming_response_legacy(
     litellm_logging_obj: LiteLLMLoggingObj,
     model: str,
     speed: str | None = None,
+    count_prompt_tokens: Callable[[], int] | None = None,
 ) -> ModelResponse | TextCompletionResponse | None:
     """
     Original reconstruction: convert every SSE event to a generic chunk
@@ -285,6 +285,7 @@ def build_complete_streaming_response_legacy(
     complete_streaming_response: Final = litellm.stream_chunk_builder(
         chunks=all_openai_chunks,
         logging_obj=litellm_logging_obj,
+        count_prompt_tokens=count_prompt_tokens,
     )
     verbose_proxy_logger.debug("Complete streaming response built: %s", complete_streaming_response)
     return complete_streaming_response
@@ -331,6 +332,7 @@ def build_usage_only_response_from_chunks(
     speed_from_stream: str | None = None
     stop_reason: str | None = None
     found_usage = False
+    provider_sent_usage = False  # rebind-ok: turns True once any event carries a usage object
     resolved_model = model
     for _chunk_str in all_chunks:
         for event_str in split_sse_chunk_into_events(_chunk_str):
@@ -343,6 +345,10 @@ def build_usage_only_response_from_chunks(
                 if not resolved_model or resolved_model == "unknown":
                     resolved_model = message.get("model") or resolved_model
                 usage = message.get("usage") or {}
+                provider_sent_usage = provider_sent_usage or isinstance(
+                    message.get("usage"),  # pyright: ignore[reportUnknownMemberType]  # the SSE event is an untyped JSON object
+                    dict,
+                )
                 input_tokens = usage.get("input_tokens") or input_tokens
                 cache_read = usage.get("cache_read_input_tokens") or cache_read
                 cache_creation = usage.get("cache_creation_input_tokens") or cache_creation
@@ -362,6 +368,10 @@ def build_usage_only_response_from_chunks(
                 if _delta_stop:
                     stop_reason = _delta_stop
                 usage = data.get("usage") or {}
+                provider_sent_usage = provider_sent_usage or isinstance(
+                    data.get("usage"),  # pyright: ignore[reportUnknownMemberType]  # the SSE event is an untyped JSON object
+                    dict,
+                )
                 if usage.get("output_tokens") is not None:
                     output_tokens = usage.get("output_tokens")
                 _stu = usage.get("server_tool_use")
@@ -410,7 +420,7 @@ def build_usage_only_response_from_chunks(
     if speed_from_stream is not None:
         usage_object["speed"] = speed_from_stream
     usage_obj: Final = AnthropicConfig().calculate_usage(usage_object=usage_object, reasoning_content=None, speed=speed)
-    return ModelResponse(
+    usage_only_response: Final = ModelResponse(
         model=resolved_model,
         choices=[
             Choices(
@@ -421,6 +431,9 @@ def build_usage_only_response_from_chunks(
         ],
         usage=usage_obj,
     )
+    if not provider_sent_usage:
+        set_hidden_param(usage_only_response, "usage_source", "none")
+    return usage_only_response
 
 
 _ANTHROPIC_EVENT_TYPES: Final = frozenset(

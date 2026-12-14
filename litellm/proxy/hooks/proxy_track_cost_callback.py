@@ -477,6 +477,7 @@ def _attempt_spend_row_kwargs(
         **({} if deployment is None else {k: attribution[k] for k in ("model", "custom_llm_provider")}),
         "litellm_params": litellm_params,
         "combined_usage_object": attempt.usage,
+        "combined_usage_source": "estimated",
         "response_cost": attempt.response_cost,
         "_accounting_usage_observed": UsageObservation.ESTIMATED,
     }
@@ -687,6 +688,20 @@ class _ProxyDBLogger(CustomLogger):
         self._spend_counters: Final = spend_counters
         self._failure_counter_wait_seconds: Final = failure_counter_wait_seconds
         self._pending_increments: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: tasks leave when done
+
+    def redact_standard_logging_payload_from_model_call_details(
+        self,
+        model_call_details: dict[str, object],  # mutable-ok: untyped base-hook dict
+    ) -> dict[str, object]:  # mutable-ok: untyped base-hook dict
+        # The collector's v1 event cannot carry an extra source field. Retain the already-built
+        # source only for the in-process spend callback if metadata is excluded from the payload.
+        payload: Final = _str_keyed_fields(model_call_details.get("standard_logging_object"))
+        source: Final = _str_keyed_fields(payload.get("metadata")).get("usage_source")
+        redacted: Final = super().redact_standard_logging_payload_from_model_call_details(model_call_details)  # pyright: ignore[reportUnknownMemberType]  # base CustomLogger hook declares an untyped dict param
+        result: Final = {key: value for key, value in redacted.items() if key != "_spend_usage_source"}
+        if source in ("provider", "estimated", "none"):
+            result["_spend_usage_source"] = source
+        return result
 
     async def async_log_success_event(
         self, kwargs: ObjectMapping, response_obj: object, start_time: datetime, end_time: datetime

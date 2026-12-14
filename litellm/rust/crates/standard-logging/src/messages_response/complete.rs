@@ -10,8 +10,8 @@ use serde_json::{Map, Value};
 
 use super::{
     ASSISTANT, CHAT_COMPLETION, CompleteMessage, CompleteToolCall, Error, FUNCTION, LoggedChoice,
-    LoggedMessage, LoggedResponse, LoggedUsage, Null, ResponseContext, ToolFunction, finish_reason,
-    refusal,
+    LoggedMessage, LoggedResponse, LoggedUsage, Null, ResponseContext, ToolFunction, UsageSource,
+    finish_reason, refusal,
     server_tools::{
         CODE_EXECUTION_RESULT, TOOL_SEARCH_RESULT, code_interpreter_call, is_hosted_web_tool,
         is_web_result, server_tool_call, web_search_call,
@@ -31,7 +31,10 @@ struct Body {
     stop_reason: Option<Value>,
     #[serde(default)]
     stop_details: Option<Value>,
-    usage: Map<String, Value>,
+    /// The answer's `usage`, `None` when it carried none: Python's transform counts an answer
+    /// without one as zeros and marks its hidden params `usage_source="none"`.
+    #[serde(default)]
+    usage: Option<Map<String, Value>>,
     #[serde(default)]
     context_management: Option<Value>,
     #[serde(default)]
@@ -255,8 +258,15 @@ pub fn complete_response(
         compaction_blocks,
     } = content(&body.content)?;
     let reasoning_content = thinking_blocks.as_deref().map(reasoning_content);
+    // `transform_response` marks an answer that carried no `usage` at all, which it counts as
+    // zeros, so its payload says the counts came from nowhere.
+    let usage_source = match body.usage {
+        Some(_) => UsageSource::Provider,
+        None => UsageSource::None,
+    };
+    let reported = body.usage.unwrap_or_default();
     let usage = calculate(
-        ReportedUsage::read(&body.usage),
+        ReportedUsage::read(&reported),
         Reasoning {
             content: reasoning_content.as_deref(),
             has_thinking_block: thinking_blocks.is_some(),
@@ -373,6 +383,7 @@ pub fn complete_response(
             }),
         }],
         usage: LoggedUsage::Complete(CompleteUsage::from(usage)),
+        usage_source,
     })
 }
 
@@ -448,12 +459,52 @@ mod tests {
 
     #[rstest]
     #[case::an_error_body(json!({"type": "error", "error": {"type": "overloaded_error"}}))]
-    #[case::no_usage(json!({"id": "msg_1", "model": "claude", "content": [], "stop_reason": "end_turn"}))]
     #[case::an_untyped_block(json!({"id": "msg_1", "model": "claude", "content": [{"text": "Hi"}], "stop_reason": "end_turn", "usage": {}}))]
     fn a_body_python_cannot_transform_is_refused(#[case] body: Value) {
         let fixture = fixture("text");
         let count_tokens = counter(&fixture);
         let body = body.as_object().cloned().unwrap_or_default();
         assert!(complete_response(&body, &context(&fixture, &count_tokens)).is_err());
+    }
+
+    fn answered(usage: Option<Value>) -> Map<String, Value> {
+        let mut body = json!({
+            "id": "msg_1", "model": "claude", "content": [{"type": "text", "text": "Hi"}],
+            "stop_reason": "end_turn"
+        });
+        if let Some(usage) = usage {
+            body["usage"] = usage;
+        }
+        body.as_object().cloned().unwrap_or_default()
+    }
+
+    /// An answer that carried no `usage` at all is logged with zeros and marked as counting
+    /// nothing, as Python's transform marks its hidden params, instead of being refused: the
+    /// call still writes its spend row.
+    #[rstest]
+    #[case::no_usage_key(None, UsageSource::None, 0)]
+    #[case::a_null_usage(Some(json!(null)), UsageSource::None, 0)]
+    #[case::an_empty_usage(Some(json!({})), UsageSource::Provider, 0)]
+    #[case::counts_the_provider_sent(
+        Some(json!({"input_tokens": 3, "output_tokens": 1})),
+        UsageSource::Provider,
+        3
+    )]
+    fn an_answer_says_where_the_counts_it_is_logged_with_came_from(
+        #[case] usage: Option<Value>,
+        #[case] source: UsageSource,
+        #[case] prompt_tokens: u64,
+    ) {
+        let fixture = fixture("text");
+        let count_tokens = counter(&fixture);
+
+        let logged = complete_response(&answered(usage), &context(&fixture, &count_tokens))
+            .expect("loggable");
+
+        let counts = serde_json::to_value(&logged.usage).expect("serializable");
+        assert_eq!(
+            (logged.usage_source, counts["prompt_tokens"].clone()),
+            (source, json!(prompt_tokens))
+        );
     }
 }

@@ -61,6 +61,7 @@ fn metadata(
         vector_store_request_metadata: metadata.vector_store_request_metadata,
         routing_decision: metadata.routing_decision,
         usage_object: metadata.usage_object,
+        usage_source: metadata.usage_source,
         requester_custom_headers: metadata.requester_custom_headers,
         cold_storage_object_key: metadata.cold_storage_object_key,
         user_api_key_auth_metadata: key.metadata,
@@ -171,7 +172,7 @@ mod tests {
     use crate::{
         App, Budget, CallType, Caller, ClassifierAudit, ClaudeSubscriptionUsage,
         ClientDisconnected, Customer, ErrorInformation, GuardrailStatus, HiddenParams, Key,
-        Metadata, ModelInformation, Named, StandardLoggingPayload, Status, Team, User,
+        Metadata, ModelInformation, Named, StandardLoggingPayload, Status, Team, UsageSource, User,
     };
 
     fn object(value: Value) -> Map<String, Value> {
@@ -276,6 +277,7 @@ mod tests {
                     "platform".to_owned(),
                 )])),
                 usage_object: Some(object(usage.clone())),
+                usage_source: Some(UsageSource::Provider),
                 ..Metadata::default()
             },
             cost_finalized: false,
@@ -359,6 +361,7 @@ mod tests {
             status: Status::Failure,
             metadata: Metadata {
                 usage_object: Some(Map::new()),
+                usage_source: Some(UsageSource::None),
                 ..served.metadata
             },
             response_cost: 0.0,
@@ -593,6 +596,25 @@ mod tests {
         );
     }
 
+    /// Python's `StandardLoggingMetadata` declares `usage_source` right after `usage_object`, and
+    /// `get_standard_logging_metadata` sets it there, so it lands between the usage object and the
+    /// requester's custom headers whichever source a call's tokens came from.
+    #[rstest]
+    #[case::provider(success(), json!("provider"))]
+    #[case::none(failure(), json!("none"))]
+    fn the_usage_source_follows_the_usage_object(
+        #[case] payload: StandardLoggingPayload,
+        #[case] logged: Value,
+    ) {
+        let document = serde_json::to_value(&payload).unwrap();
+
+        assert_eq!(document["metadata"]["usage_source"], logged);
+        assert_eq!(
+            neighbours(payload, "/metadata", "usage_source"),
+            Some((text("usage_object"), text("requester_custom_headers")))
+        );
+    }
+
     const KEY_HASH: &str = "88dc28d0f030c55ed4ab77ed8faf098196cb1c05df778539800c9f1243fe6b4b";
     const SERVED_MODEL: &str = "anthropic/claude-sonnet-4-5-20250929";
     const PROVIDER_ERROR: &str = r#"litellm.BadRequestError: AnthropicException - {"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be greater than or equal to 1"}}"#;
@@ -670,6 +692,7 @@ mod tests {
                 requester_metadata: Some(Map::new()),
                 requester_custom_headers: Some(BTreeMap::new()),
                 usage_object: opaque_object(golden, "/metadata/usage_object"),
+                usage_source: Some(UsageSource::Provider),
                 ..Metadata::default()
             },
             cost_finalized: false,
@@ -740,6 +763,7 @@ mod tests {
             status: Status::Failure,
             metadata: Metadata {
                 usage_object: Some(Map::new()),
+                usage_source: Some(UsageSource::None),
                 ..served.metadata
             },
             response_cost: 0.0,

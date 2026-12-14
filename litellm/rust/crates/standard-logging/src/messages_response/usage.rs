@@ -6,7 +6,7 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::Null;
+use super::{Null, UsageSource};
 
 /// A `usage` block read as `calculate_usage` reads it: a count it cannot read is `0`, and a
 /// field of another type is absent.
@@ -462,19 +462,25 @@ pub(super) struct StreamedOutput<'a> {
     pub(super) count_estimated: &'a dyn Fn(&str) -> u64,
     /// The same count over the model the handler logs the call with.
     pub(super) count_recovered: &'a dyn Fn(&str) -> u64,
+    /// `count_prompt_tokens()`: the request's system prompt and messages, which the builder
+    /// bills when no chunk reported the prompt side.
+    pub(super) count_prompt: &'a dyn Fn() -> u64,
 }
 
 impl StreamedUsage {
-    /// `ChunkProcessor.calculate_usage` over the `Usage` each usage-bearing chunk counted, in
-    /// stream order, then `_recover_interrupted_stream_output_tokens`.
+    /// `ChunkProcessor.calculate_usage_with_source` over the `Usage` each usage-bearing chunk
+    /// counted, in stream order, then `_recover_interrupted_stream_output_tokens`, with where
+    /// the counts came from.
     ///
     /// A token count is the last one above zero, a cache count the last one from a chunk that
     /// reports the prompt side, and the details the last chunk's, keeping a cache split only an
     /// earlier chunk named. A completion count that only `message_start` reported is its
     /// placeholder, which Python drops (`_reset_anthropic_cursor_completion_tokens`) along with
     /// the details. A dropped or unreported completion count is estimated from the output, and an
-    /// unreported prompt count is `0`, since the handler gives the builder no messages to count.
-    pub(super) fn of(chunks: Vec<Counted>, output: &StreamedOutput<'_>) -> Self {
+    /// unreported prompt count is counted off the request, so a stream whose events carry no
+    /// usage at all is billed for the prompt it sent. A side LiteLLM counted itself makes the
+    /// usage `estimated`.
+    pub(super) fn of(chunks: Vec<Counted>, output: &StreamedOutput<'_>) -> (Self, UsageSource) {
         let last_positive = |tokens: fn(&Counted) -> u64| {
             chunks
                 .iter()
@@ -489,7 +495,12 @@ impl StreamedUsage {
         let placeholder = !output.finished && completion_updates < 2;
         let reported_completion =
             last_positive(|chunk| chunk.completion_tokens).filter(|_| !placeholder);
-        let prompt_tokens = last_positive(|chunk| chunk.prompt_tokens).unwrap_or(0);
+        let reported_prompt = last_positive(|chunk| chunk.prompt_tokens);
+        let usage_source = match reported_prompt.is_some() && reported_completion.is_some() {
+            true => UsageSource::Provider,
+            false => UsageSource::Estimated,
+        };
+        let prompt_tokens = reported_prompt.unwrap_or_else(output.count_prompt);
         let mut completion_tokens = reported_completion.unwrap_or_else(|| {
             (output.count_estimated)(output.text) + output.reasoning_tokens.unwrap_or(0)
         });
@@ -544,7 +555,7 @@ impl StreamedUsage {
                 }
             }
         }
-        Self {
+        let usage = Self {
             completion_tokens,
             prompt_tokens,
             total_tokens: prompt_tokens + completion_tokens,
@@ -561,7 +572,8 @@ impl StreamedUsage {
             cache_read_input_tokens,
             inference_geo,
             speed,
-        }
+        };
+        (usage, usage_source)
     }
 }
 
@@ -692,8 +704,10 @@ mod tests {
             reasoning_tokens: Some(0),
             count_estimated: &|_| 13,
             count_recovered: &|_| 13,
+            count_prompt: &|| 7,
         };
-        let logged = json!(StreamedUsage::of(chunks, &output));
+        let (usage, _) = StreamedUsage::of(chunks, &output);
+        let logged = json!(usage);
         assert_eq!(
             (
                 &logged["completion_tokens"],
@@ -705,7 +719,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_stream_without_usage_estimates_its_output_and_counts_no_prompt() {
+    fn a_stream_without_usage_estimates_its_output_and_bills_the_prompt_it_counted() {
         let output = StreamedOutput {
             finished: true,
             interrupted: false,
@@ -713,13 +727,58 @@ mod tests {
             reasoning_tokens: None,
             count_estimated: &|_| 2,
             count_recovered: &|_| 2,
+            count_prompt: &|| 7,
         };
+
+        let (usage, source) = StreamedUsage::of(Vec::new(), &output);
+
         assert_eq!(
-            json!(StreamedUsage::of(Vec::new(), &output)),
-            json!({
-                "completion_tokens": 2, "prompt_tokens": 0, "total_tokens": 2,
-                "completion_tokens_details": null, "prompt_tokens_details": null
-            })
+            (json!(usage), source),
+            (
+                json!({
+                    "completion_tokens": 2, "prompt_tokens": 7, "total_tokens": 9,
+                    "completion_tokens_details": null, "prompt_tokens_details": null
+                }),
+                UsageSource::Estimated
+            )
         );
+    }
+
+    #[rstest]
+    #[case::both_sides_reported(
+        vec![json!({"input_tokens": 10, "output_tokens": 4})],
+        true,
+        (10, UsageSource::Provider)
+    )]
+    #[case::a_zero_the_events_reported_is_a_count(
+        vec![json!({"output_tokens": 4})],
+        true,
+        (0, UsageSource::Provider)
+    )]
+    #[case::only_a_message_start_placeholder(
+        vec![json!({"input_tokens": 10, "output_tokens": 1})],
+        false,
+        (10, UsageSource::Estimated)
+    )]
+    #[case::no_usage_at_all(vec![], true, (7, UsageSource::Estimated))]
+    fn a_streams_usage_source_names_the_side_litellm_counted_itself(
+        #[case] reported: Vec<Value>,
+        #[case] finished: bool,
+        #[case] expected: (u64, UsageSource),
+    ) {
+        let chunks = reported.into_iter().map(streamed_chunk).collect();
+        let output = StreamedOutput {
+            finished,
+            interrupted: !finished,
+            text: "Hello there",
+            reasoning_tokens: Some(0),
+            count_estimated: &|_| 2,
+            count_recovered: &|_| 2,
+            count_prompt: &|| 7,
+        };
+
+        let (usage, source) = StreamedUsage::of(chunks, &output);
+
+        assert_eq!((usage.prompt_tokens, source), expected);
     }
 }

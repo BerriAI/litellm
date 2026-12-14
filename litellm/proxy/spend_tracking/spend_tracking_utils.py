@@ -94,6 +94,7 @@ from litellm.types.utils import (
     StandardLoggingPayload,
     StandardLoggingPayloadErrorInformation,
     StandardLoggingVectorStoreRequest,
+    UsageSource,
     VectorStoreSearchResponse,
 )
 from litellm.types.vector_stores import VectorStoreResultContent, VectorStoreSearchResult
@@ -279,6 +280,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     vector_store_request_metadata: list[StandardLoggingVectorStoreRequest] | None = None,
     guardrail_information: list[StandardLoggingGuardrailInformation] | None = None,
     usage_object: dict | None = None,
+    usage_source: UsageSource | None = None,
     model_map_information: StandardLoggingModelInformation | None = None,
     cold_storage_object_key: str | None = None,
     litellm_overhead_time_ms: float | None = None,
@@ -329,6 +331,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
             vector_store_request_metadata=None,
             model_map_information=None,
             usage_object=None,
+            usage_source=usage_source,
             guardrail_information=None,
             internal_call_origin=None,
             litellm_roi_estimator=False,
@@ -408,6 +411,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         no_log=no_log,
     )
     clean_metadata["usage_object"] = usage_object
+    clean_metadata["usage_source"] = usage_source
     clean_metadata["model_map_information"] = model_map_information
     clean_metadata["cold_storage_object_key"] = cold_storage_object_key
     clean_metadata["litellm_overhead_time_ms"] = litellm_overhead_time_ms

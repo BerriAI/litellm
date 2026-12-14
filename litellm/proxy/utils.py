@@ -2463,6 +2463,16 @@ def _failure_fields_to_lift(
         ("first_api_call_start_time", _first_handoff),
         ("call_type", _model_call_details.get("call_type")),
         ("combined_usage_object", None if _usage_to_lift is None else _usage_to_lift[0]),
+        (
+            "combined_usage_source",
+            None
+            if _usage_to_lift is None
+            else (
+                _model_call_details.get("combined_usage_source")
+                if _model_call_details.get("combined_usage_object") is not None
+                else "estimated"
+            ),
+        ),
         ("response_cost", None if _usage_to_lift is None else (_usage_to_lift[1] or 0.0)),
         ("standard_logging_object", _model_call_details.get("standard_logging_object")),
         ("agent_id", _logging_obj.a2a_agent_id if isinstance(_logging_obj, Logging) else None),
@@ -5278,6 +5288,8 @@ class ProxyLogging:
         # the logging handler below flattens body keys into model_call_details,
         # so drop the key before it can masquerade as the built payload.
         request_data.pop("standard_logging_object", None)
+        request_data.pop("combined_usage_source", None)  # pyright: ignore[reportUnknownMemberType]  # request_data is an untyped legacy payload dict
+        request_data.pop("_spend_usage_source", None)  # pyright: ignore[reportUnknownMemberType]  # request_data is an untyped legacy payload dict
 
         ### LOGGING ###
         if isinstance(logging_obj, Logging) and logging_obj.prepared_cost is not None:

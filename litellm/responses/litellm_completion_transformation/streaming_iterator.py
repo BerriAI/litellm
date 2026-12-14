@@ -1829,6 +1829,15 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     responses_api_request=self.responses_api_request,
                 )
             )
+            # the stream's own logging reads the chat completion it assembles; this event goes to the caller
+            set_hidden_params(
+                responses_api_response,
+                {
+                    key: value
+                    for key, value in (get_hidden_params(responses_api_response) or {}).items()
+                    if key != "usage_source"
+                },
+            )
 
             # Use the cached response ID to ensure consistency across all events
             if self._cached_response_id:

@@ -80,6 +80,7 @@
       "prompt_tokens_details": null,
       "total_tokens": 15
     },
+    "usage_source": "provider",
     "used_client_oauth_token": null,
     "user_agent": "curl/8.7.1",
     "user_api_key_alias": "ci-key",

@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     ClaudeSubscriptionUsage, GuardrailStatus, LoggedErrorInformation, ModelInformation, Status,
+    UsageSource,
 };
 
 #[derive(Clone, Copy, Serialize)]
@@ -52,6 +53,7 @@ pub(crate) struct Metadata {
     pub(crate) vector_store_request_metadata: Option<Value>,
     pub(crate) routing_decision: Option<Value>,
     pub(crate) usage_object: Option<Map<String, Value>>,
+    pub(crate) usage_source: Option<UsageSource>,
     pub(crate) requester_custom_headers: Option<BTreeMap<String, String>>,
     pub(crate) cold_storage_object_key: Option<String>,
     pub(crate) user_api_key_auth_metadata: Option<Map<String, Value>>,

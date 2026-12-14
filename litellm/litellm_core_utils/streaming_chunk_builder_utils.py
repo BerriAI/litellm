@@ -70,6 +70,7 @@ from litellm.types.utils import (
     TextCompletionResponse,
     UnreportedUsage,
     Usage,
+    UsageSource,
 )
 from litellm.utils import get_base_model_from_metadata, print_verbose, token_counter
 
@@ -1336,6 +1337,28 @@ class ChunkProcessor:
         """
         Calculate usage for the given chunks.
         """
+        usage, _ = self.calculate_usage_with_source(
+            chunks=chunks,
+            model=model,
+            completion_output=completion_output,
+            messages=messages,
+            reasoning_tokens=reasoning_tokens,
+            count_prompt_tokens=count_prompt_tokens,
+        )
+        return usage
+
+    def calculate_usage_with_source(
+        self,
+        chunks: Sequence["_UsageBearingChunk | ModelResponse"],
+        model: str,
+        completion_output: str,
+        messages: Sequence[object] | None = None,
+        reasoning_tokens: int | None = None,
+        count_prompt_tokens: Callable[[], int] | None = None,
+    ) -> tuple[Usage, UsageSource]:
+        """
+        Calculate usage for the given chunks, and whether LiteLLM counted a side of it that no chunk reported.
+        """
         returned_usage = Usage()
         # # Update usage information if needed
 
@@ -1354,6 +1377,9 @@ class ChunkProcessor:
         ]
         prompt_tokens_details: PromptTokensDetailsWrapper | None = calculated_usage_per_chunk["prompt_tokens_details"]
         cost: Final[float | None] = calculated_usage_per_chunk["cost"]
+        usage_source: Final[UsageSource] = (
+            "provider" if prompt_tokens is not None and completion_tokens is not None else "estimated"
+        )
 
         try:
             returned_usage.prompt_tokens = (
@@ -1441,7 +1467,7 @@ class ChunkProcessor:
 
         returned_usage = Usage(**_usage_fields(returned_usage.model_dump()), **provider_pricing_fields)
 
-        return returned_usage
+        return returned_usage, usage_source
 
 
 def concatenate_base64_list(base64_strings: Sequence[str]) -> str:
@@ -1579,7 +1605,7 @@ def stream_chunk_builder_text_completion(
     combined_content: Final = "".join(map(_text_of, choices))
 
     reported_usages: Final = tuple(reported for reported in map(_reported_usage, text_chunks) if reported is not None)
-    usage: Final = ChunkProcessor(list(text_chunks), messages).calculate_usage(
+    usage, usage_source = ChunkProcessor(list(text_chunks), messages).calculate_usage_with_source(
         chunks=tuple(_UsageBearingChunk(usage=reported) for reported in reported_usages),
         model=model or "",
         completion_output=combined_content,
@@ -1595,7 +1621,9 @@ def stream_chunk_builder_text_completion(
         "choices": choices,
         "usage": usage,
     }
-    return TextCompletionResponse(**response)
+    text_completion_response: Final = TextCompletionResponse(**response)
+    set_hidden_param(text_completion_response, "usage_source", usage_source)
+    return text_completion_response
 
 
 def _logged_provider(logging_obj: Optional["Logging"]) -> object:
@@ -1865,6 +1893,58 @@ def _simple_text(chunks: Sequence[_BaseChunk]) -> str | None:
     return "".join(filter(None, parts)) if len(parts) == len(choices_per_chunk) else None
 
 
+def _streamed_text_with_compaction(chunks: Sequence[object]) -> str | None:
+    """Reconstruct text and compaction in stream order for usage estimation."""
+    parts: Final[list[str]] = []  # mutable-ok: visible text and compaction segments accumulated in stream order
+    start: str | None = None  # rebind-ok: the current compaction summary, reset after each block is flushed
+    fragments: list[str] = []  # mutable-ok: per-block delta buffer  # rebind-ok: cleared after each flush
+    saw_compaction = False  # rebind-ok: set once a compaction marker is seen in the stream
+
+    def flush_compaction() -> None:
+        nonlocal start, fragments
+        if start is None:
+            return
+        streamed: Final = "".join(fragments)
+        # Some streams send the same summary in the start and in its deltas.
+        if streamed.startswith(start):
+            parts.append(streamed)
+        elif start.startswith(streamed):
+            parts.append(start)
+        else:
+            parts.append(start + streamed)
+        start = None  # rebind-ok: clear the summary once its block is flushed
+        fragments = []  # rebind-ok: clear the deltas once their block is flushed
+
+    for chunk in chunks:
+        choices = cast(  # cast-ok: preserve the original iterable
+            "Iterable[object] | None", _field_of(chunk, "choices")
+        )
+        for choice in choices or ():
+            delta = _stream_choice_delta(choice)
+            fields = as_str_mapping(delta.get("provider_specific_fields"))
+            if fields is not None:
+                compaction_start = as_str_mapping(fields.get("compaction_start"))
+                if compaction_start is not None:
+                    flush_compaction()
+                    content = compaction_start.get("content")
+                    start = content if isinstance(content, str) else ""
+                    saw_compaction = True
+                compaction_delta = as_str_mapping(fields.get("compaction_delta"))
+                if compaction_delta is not None:
+                    if start is None:
+                        start = ""
+                    content = compaction_delta.get("content")
+                    if isinstance(content, str):
+                        fragments.append(content)
+                    saw_compaction = True
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                flush_compaction()
+                parts.append(content)
+    flush_compaction()
+    return "".join(parts) if saw_compaction else None
+
+
 def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> Iterator[tuple[str, object]]:
     tool_call_chunks: Final = [
         chunk
@@ -2075,7 +2155,7 @@ def _assembled_stream_response(
                 if simple_text:
                     choice.message.content = simple_text
             completion_output = get_content_from_model_response(response)
-            usage = processor.calculate_usage(
+            usage, usage_source = processor.calculate_usage_with_source(
                 chunks=chunks,
                 model=usage_model,
                 completion_output=completion_output,
@@ -2084,6 +2164,7 @@ def _assembled_stream_response(
                 count_prompt_tokens=count_prompt_tokens,
             )
             setattr(response, "usage", usage)
+            set_hidden_params(response, {**(get_hidden_params(response) or {}), "usage_source": usage_source})
 
             # Propagate provider_specific_fields from chunk hidden params when present.
             for chunk in reversed(chunks):
@@ -2117,11 +2198,17 @@ def _assembled_stream_response(
             for field, value in _assembled_message_fields(processor, choice_chunks):
                 choice.message[field] = value
 
-        completion_output = get_content_from_model_response(response)
+        visible_output: Final = get_content_from_model_response(response)
+        ordered_text: Final = _streamed_text_with_compaction(chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
+        completion_output = (  # rebind-ok: the simple-text and compaction branches each compute this once and return independently
+            visible_output
+            if ordered_text is None
+            else ordered_text + visible_output[len(response.choices[0].message.content or "") :]
+        )
 
         reasoning_tokens: Final = processor.count_reasoning_tokens(response)
 
-        usage = processor.calculate_usage(
+        stream_usage, stream_usage_source = processor.calculate_usage_with_source(
             chunks=chunks,
             model=usage_model,
             completion_output=completion_output,
@@ -2130,7 +2217,8 @@ def _assembled_stream_response(
             count_prompt_tokens=count_prompt_tokens,
         )
 
-        setattr(response, "usage", usage)
+        setattr(response, "usage", stream_usage)
+        set_hidden_params(response, {**(get_hidden_params(response) or {}), "usage_source": stream_usage_source})
 
         # Propagate provider_specific_fields from the last chunk (contains provider
         # metadata like traffic_type set during streaming)
@@ -2146,7 +2234,7 @@ def _assembled_stream_response(
                 break
 
         _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
-        stamp_streaming_usage_cost(usage, response, logging_obj)
+        stamp_streaming_usage_cost(stream_usage, response, logging_obj)
         _set_stream_builder_response_cost(
             response,
             logging_obj,
