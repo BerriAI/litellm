@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import Final, Literal
@@ -15,7 +15,7 @@ import jwt
 import pytest
 import respx
 from fastapi import HTTPException, Request, Response
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -23,6 +23,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm._uuid import uuid
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import LiteLLM_TeamTable
+from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.proxy._types import (
     CLI_SSO_AUTO_ENROLL,
     CLI_SSO_DEFAULT_TEAM_ID,
@@ -2215,41 +2216,106 @@ async def test_get_user_info_from_db_user_exists_updates_user(rust_auth_stores: 
         assert user_info == updated_user
 
 
-@pytest.mark.asyncio
-async def test_get_user_info_from_db_keeps_held_teams_ahead_of_newly_joined_ones() -> None:
-    from litellm.proxy._types import LiteLLM_UserTable
-    from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
+_TEAMS_PUSH: Final = TypeAdapter(dict[Literal["push"], list[str]])
 
-    returning_user: Final = LiteLLM_UserTable(user_id="returning-user", user_role="internal_user", teams=["held"])
-    with (
-        patch("litellm.proxy.management_endpoints.ui_sso.get_existing_user_info_from_db", return_value=returning_user),
-        patch(
-            "litellm.proxy.management_endpoints.ui_sso.SSOAuthenticationHandler.upsert_sso_user",
-            return_value=returning_user,
-        ),
-        patch(
-            "litellm.proxy.management_endpoints.ui_sso.SSOAuthenticationHandler.add_user_to_teams_from_sso_response",
-            return_value=("new",),
-        ),
-    ):
-        user_info: Final = await get_user_info_from_db(
-            result=CustomOpenID(id="returning-user", email="returning@example.com", provider="generic", team_ids=[]),
-            prisma_client=MagicMock(),
-            user_api_key_cache=MagicMock(),
-            proxy_logging_obj=MagicMock(),
-            user_email="returning@example.com",
-            user_defined_values={
-                "models": [],
-                "user_id": "returning-user",
-                "user_email": "returning@example.com",
-                "max_budget": None,
-                "user_role": None,
-                "budget_duration": None,
-            },
+
+class _JoinableUserTable(UserTable):
+    """Also answers the user id lookup and the teams append that a team member add makes."""
+
+    async def find_many(self, where: Mapping[str, Mapping[str, Sequence[str]]]) -> list[LiteLLM_UserTable]:
+        return [row for row in self.rows if row.user_id in where["user_id"]["in"]]
+
+    async def update_many(self, where: Mapping[str, object], data: Mapping[str, object]) -> int:
+        if "teams" not in data:
+            return await super().update_many(where, data)
+        row: Final = self.row(str(where["user_id"]))
+        held: Final = row.teams or []
+        pushed: Final = [team_id for team_id in _TEAMS_PUSH.validate_python(data["teams"])["push"] if team_id not in held]
+        self.rows[self.rows.index(row)] = row.model_copy(update={"teams": [*held, *pushed]})
+        return len(pushed)
+
+
+class _TeamsTable:
+    def __init__(self, *team_ids: str) -> None:
+        self._team_ids: Final = frozenset(team_ids)
+
+    async def find_many(self, where: Mapping[str, Mapping[str, Sequence[str]]]) -> list[LiteLLM_TeamTable]:
+        return [LiteLLM_TeamTable(team_id=team_id) for team_id in where["team_id"]["in"] if team_id in self._team_ids]
+
+    async def update(self, where: Mapping[str, str], data: Mapping[str, str]) -> LiteLLM_TeamTable:
+        return LiteLLM_TeamTable(team_id=where["team_id"], members_with_roles=json.loads(data["members_with_roles"]))
+
+
+class _TeamMembershipTable:
+    async def upsert(
+        self, where: Mapping[str, object], data: Mapping[str, Mapping[str, str]], include: object = None
+    ) -> LiteLLM_TeamMembership:
+        return LiteLLM_TeamMembership(**data["create"])
+
+
+def _prisma_over_users_and_empty_teams(users: UserTable, *team_ids: str) -> SimpleNamespace:
+    teams: Final = _TeamsTable(*team_ids)
+
+    async def query_raw(sql: str, *args: object) -> list[Mapping[str, object]]:
+        return [{"members_with_roles": []}]
+
+    @asynccontextmanager
+    async def tx() -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(
+            query_raw=query_raw,
+            litellm_usertable=users,
+            litellm_teamtable=teams,
+            litellm_teammembership=_TeamMembershipTable(),
         )
 
-    assert user_info is not None
-    assert user_info.teams == ["held", "new"], user_info
+    prisma: Final = prisma_over(users)
+    prisma.db.litellm_teamtable = teams
+    return SimpleNamespace(**vars(prisma), tx=tx)
+
+
+@pytest.mark.asyncio
+async def test_get_user_info_from_db_keeps_held_teams_ahead_of_newly_joined_ones(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
+
+    users: Final = _JoinableUserTable(
+        LiteLLM_UserTable(
+            user_id="held-teams-user",
+            user_email="held@example.com",
+            sso_user_id="held-teams-user",
+            user_role="internal_user",
+            teams=["held"],
+            organization_memberships=[],
+        )
+    )
+    rust_auth_stores.user = user_store_over(users)
+    rust_auth_stores.team.rows["new"] = {"team_id": "new"}
+    prisma: Final = _prisma_over_users_and_empty_teams(users, "new")
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+
+    user_info: Final = await get_user_info_from_db(
+        result=CustomOpenID(id="held-teams-user", email="held@example.com", provider="generic", team_ids=["new"]),
+        prisma_client=prisma,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+        user_email="held@example.com",
+        user_defined_values={
+            "models": [],
+            "user_id": "held-teams-user",
+            "user_email": "held@example.com",
+            "max_budget": None,
+            "user_role": None,
+            "budget_duration": None,
+        },
+    )
+
+    assert (getattr(user_info, "teams", None), users.row("held-teams-user").teams) == (
+        ["held", "new"],
+        ["held", "new"],
+    ), user_info
 
 
 def _database_outage() -> httpx.ConnectError:
