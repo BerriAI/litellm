@@ -378,6 +378,8 @@ from litellm.proxy.v2_proxy_fields import (
     post_call_facts,
     proxy_call_facts,
 )
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.end_user_repository import EndUserRepository
@@ -724,7 +726,7 @@ class _StreamIteratorHook(Protocol[_T]):
     def __call__(self, *, response: AsyncIterator[_T]) -> AsyncIterator[_T]: ...
 
 
-class _BudgetAlertEmailer(Protocol):
+class BudgetAlertEmailer(Protocol):
     async def budget_alerts(
         self,
         type: Literal[
@@ -2798,7 +2800,7 @@ class ProxyLogging:
             alerting=self.alerting,
             internal_usage_cache=self.internal_usage_cache.dual_cache,
         )
-        self.email_logging_instance: _BudgetAlertEmailer | None = None
+        self.email_logging_instance: BudgetAlertEmailer | None = None
         if BaseEmailLogger is not None:
             email_logger_class: Final = _get_email_logger_class()
             if email_logger_class is not None:
@@ -2947,7 +2949,9 @@ class ProxyLogging:
             self.internal_usage_cache.dual_cache.redis_cache = redis_cache
             self.file_usage_cache.dual_cache.redis_cache = redis_cache
             self.message_thread_owner_cache.dual_cache.redis_cache = redis_cache
-            self.db_spend_update_writer.redis_update_buffer.redis_cache = redis_cache
+            self.db_spend_update_writer.redis_update_buffer.buffer = TransactionBufferStore(
+                connect(redis_cache).transaction_buffer()
+            )
             self.db_spend_update_writer.pod_lock_manager.redis_cache = redis_cache
 
     def _add_proxy_hooks(self, llm_router: Router | None = None):

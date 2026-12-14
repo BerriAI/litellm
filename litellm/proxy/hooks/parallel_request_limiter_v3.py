@@ -82,6 +82,7 @@ from litellm.litellm_core_utils.token_counter import (
     split_embedding_input_tokens,
 )
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
+from litellm.llms.vertex_ai.gemini.web_search_calls import without_gemini_web_search_calls
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import (
     get_estimated_output_tokens,
@@ -172,7 +173,7 @@ def dynamic_rate_limiter_covers(model_group: str) -> bool:
 
     if llm_router is None:
         return False
-    group: Final = llm_router.registry().group(model_group)
+    group: Final = llm_router.registry().group(model_group, field="cached_info")
     if group is None or (group.tpm is None and group.rpm is None):
         return False
     return any(
@@ -2989,7 +2990,9 @@ def estimate_tokens_and_unpriced_media(
     )
     messages, prompt, raw_input = selected_fields
     original_input: Final = (
-        billable_input_since_newest_compaction(raw_input) if call_type in RESPONSES_API_CALL_TYPES else raw_input
+        without_gemini_web_search_calls(billable_input_since_newest_compaction(raw_input))
+        if call_type in RESPONSES_API_CALL_TYPES
+        else raw_input
     )
 
     media_source: Final = messages if messages is not None else original_input

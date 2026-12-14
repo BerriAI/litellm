@@ -699,6 +699,7 @@ AZURE_DOCUMENT_INTELLIGENCE_DEFAULT_DPI: Final = get_env_int("AZURE_DOCUMENT_INT
 REDIS_SOCKET_TIMEOUT: Final = get_env_float("REDIS_SOCKET_TIMEOUT", 5.0)
 CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS: Final[float] = 5.0
 REDIS_CONNECTION_POOL_TIMEOUT: Final = get_env_int("REDIS_CONNECTION_POOL_TIMEOUT", 5)
+DEFAULT_REDIS_PASSWORD_REFRESH_SECONDS: Final = 30.0
 REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD: Final = get_env_int("REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD", 5)
 REDIS_CIRCUIT_BREAKER_RECOVERY_TIMEOUT: Final = get_env_int("REDIS_CIRCUIT_BREAKER_RECOVERY_TIMEOUT", 60)
 REDIS_CIRCUIT_BREAKER_ENABLED: Final = os.getenv("REDIS_CIRCUIT_BREAKER_ENABLED", "true").lower() == "true"
@@ -2614,6 +2615,12 @@ AWS_COST_EXPLORER_SIGNING_REGION: Final[str] = "us-east-1"
 BEDROCK_COST_EXPLORER_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Amazon Bedrock",)
 # Buckets per page the OpenAI costs endpoint allows (1 to 180, default 7), 2026-09-24
 OPENAI_ORGANIZATION_COSTS_PAGE_LIMIT: Final[int] = 180
+ANTHROPIC_ADMIN_API_DEFAULT_BASE: Final[str] = "https://api.anthropic.com/v1"
+ANTHROPIC_ADMIN_API_VERSION: Final[str] = "2023-06-01"
+ANTHROPIC_ANALYTICS_COST_BETA_HEADER: Final[str] = "analytics-usage-cost-2026-08-24"
+# The cost endpoint allows a 31 day span and 1 to 1,000 rows per page (default 20), 2026-12-12
+ANTHROPIC_ANALYTICS_COST_MAX_QUERY_DAYS: Final[int] = 31
+ANTHROPIC_ANALYTICS_COST_PAGE_LIMIT: Final[int] = 1000
 PROVIDER_BILLING_TIMEOUT_SECONDS: Final[float] = 30.0
 # Slack allowed when deciding a sentinel row is stale. The row's updated_at and the
 # run's cutoff are stamped by different hosts, so clock skew between them must not let
