@@ -4,6 +4,7 @@ Sambanova Chat Completions API
 this is OpenAI compatible - no translation needed / occurs
 """
 
+import re
 from collections.abc import Coroutine, Mapping, Sequence
 from typing import Final, Literal, overload
 
@@ -12,6 +13,22 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.types.llms.openai import AllMessageValues
+from litellm.utils import supports_vision
+
+_ACCEPTED_IMAGE_URL: Final = re.compile(r"data:image/(jpeg|jpg|png|webp);base64,")
+
+
+def _is_text_or_accepted_image(part: object) -> bool:
+    match part:
+        case {"type": "text", "text": str()}:
+            return True
+        case {"type": "image_url", "image_url": str() as url} | {
+            "type": "image_url",
+            "image_url": {"url": str() as url},
+        }:
+            return _ACCEPTED_IMAGE_URL.match(url) is not None
+        case _:
+            return False
 
 
 class SambanovaConfig(OpenAIGPTConfig):
@@ -118,10 +135,14 @@ class SambanovaConfig(OpenAIGPTConfig):
         self, messages: list[AllMessageValues], model: str, is_async: bool = False
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
         flattened_messages: Final = handle_messages_with_content_list_to_str_conversion(messages)
-        text_and_image_messages: Final = [
-            self._with_image_parts_kept(message, flattened)
-            for message, flattened in zip(messages, flattened_messages, strict=True)
-        ]
+        text_and_image_messages: Final = (
+            [
+                self._with_image_parts_kept(message, flattened)
+                for message, flattened in zip(messages, flattened_messages, strict=True)
+            ]
+            if supports_vision(model=model, custom_llm_provider="sambanova")
+            else flattened_messages
+        )
 
         async def _async_transform():
             return text_and_image_messages
@@ -132,9 +153,7 @@ class SambanovaConfig(OpenAIGPTConfig):
 
     def _with_image_parts_kept(self, message: AllMessageValues, flattened: AllMessageValues) -> AllMessageValues:
         parts: Final = self._user_content_parts(message) or ()
-        part_types: Final = {part.get("type") for part in parts}
-        if "image_url" not in part_types or part_types - {"text", "image_url"}:
-            return flattened
-        if not all(part.get("image_url") for part in parts if part.get("type") == "image_url"):
+        has_image: Final = any(part.get("type") == "image_url" for part in parts)
+        if not has_image or not all(_is_text_or_accepted_image(part) for part in parts):
             return flattened
         return self._user_message_for_openai(message)
