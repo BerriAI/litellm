@@ -285,7 +285,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = (props) => {
       const isCurrentRefresh = activeRefresh.current === refresh;
       if (healthCheck && isCurrentRefresh) {
         setHealthCheckEnabled(false);
-        setHealthyAgents(null);
+        if (agentsList !== null) setHealthyAgents(null);
       }
     }
   };

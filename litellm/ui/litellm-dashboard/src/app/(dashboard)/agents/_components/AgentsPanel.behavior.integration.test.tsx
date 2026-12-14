@@ -265,6 +265,8 @@ describe("AgentsPanel", () => {
       .mockReturnValueOnce(initial.promise)
       .mockRejectedValueOnce(new Error("Unavailable"))
       .mockResolvedValueOnce({ agents: [refundBot] })
+      .mockRejectedValueOnce(new Error("Unavailable"))
+      .mockRejectedValueOnce(new Error("Unavailable"))
       .mockRejectedValueOnce(new Error("Unavailable"));
     const user = userEvent.setup();
     render(<AgentsPanel accessToken="test-token" userRole="Admin" />);
@@ -287,6 +289,20 @@ describe("AgentsPanel", () => {
         false,
         true,
         false,
+      ]),
+    );
+    expect(screen.getByText("refund-bot")).toBeInTheDocument();
+
+    await user.click(healthCheck);
+    await waitFor(() => expect(healthCheck).not.toBeChecked());
+    await waitFor(() =>
+      expect(vi.mocked(networking.getAgentsList).mock.calls.map(([, healthy]) => healthy)).toEqual([
+        false,
+        false,
+        true,
+        false,
+        false,
+        true,
       ]),
     );
     expect(screen.getByText("refund-bot")).toBeInTheDocument();
