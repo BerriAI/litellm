@@ -15756,10 +15756,13 @@
       },
       "tools": {
         "fallbackName": "工具 {{index}}",
+        "webSearch": "网页搜索",
         "title": "工具",
         "summary": "已提供 {{provided}} 个，已调用 {{called}} 个",
+        "summaryWithUnattributedSearch": "已提供 {{provided}} 个，确认调用 {{called}} 个 · 已执行网页搜索",
         "called": "已调用",
         "notCalled": "未调用",
+        "unattributedCall": "无法确认调用了哪个工具",
         "description": "描述",
         "formatted": "格式化",
         "parameters": "参数",

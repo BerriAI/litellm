@@ -16044,10 +16044,13 @@
       },
       "tools": {
         "fallbackName": "Tool {{index}}",
+        "webSearch": "Web search",
         "title": "Tools",
         "summary": "{{provided}} provided, {{called}} called",
+        "summaryWithUnattributedSearch": "{{provided}} provided, {{called}} confirmed called · Web search ran",
         "called": "called",
         "notCalled": "not called",
+        "unattributedCall": "call not attributed",
         "description": "Description",
         "formatted": "Formatted",
         "parameters": "Parameters",
