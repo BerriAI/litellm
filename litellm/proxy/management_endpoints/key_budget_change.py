@@ -115,13 +115,17 @@ def _changes_budget_id(data: UpdateKeyRequest, existing: LiteLLM_VerificationTok
     return "budget_id" in data.model_fields_set and data.budget_id != existing.budget_id
 
 
+def _metadata_fields(metadata: object) -> Mapping[str, object]:
+    return _STORED_METADATA.validate_python(metadata) if isinstance(metadata, dict) else {}
+
+
 def _changes_temp_budget(data: UpdateKeyRequest, existing: LiteLLM_VerificationToken) -> bool:
     """
     The temp fields reach stored metadata from the top-level request fields and from `metadata` itself.
     A null one never raises the budget, so only a sent value that differs from the stored one counts.
     """
-    stored: Final = _STORED_METADATA.validate_python(existing.metadata or {})  # pyright: ignore[reportUnknownMemberType]  # stored metadata is a bare dict
-    nested: Final = _STORED_METADATA.validate_python(data.metadata or {})
+    stored: Final = _metadata_fields(existing.metadata)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # stored metadata is a bare dict
+    nested: Final = _metadata_fields(data.metadata)
     expiry: Final = None if data.temp_budget_expiry is None else data.temp_budget_expiry.isoformat()
     sent: Final = (
         ("temp_budget_increase", data.temp_budget_increase),
