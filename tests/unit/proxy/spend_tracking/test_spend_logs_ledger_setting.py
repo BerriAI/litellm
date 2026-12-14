@@ -31,7 +31,7 @@ def test_the_setting_captured_at_startup_outlives_later_settings(monkeypatch: py
     assert uses_spend_logs_ledger() is False
 
 
-@pytest.mark.parametrize(("settings", "enabled"), [({}, True), (_LEDGER_OFF, False), (_LEDGER_ON, True)])
+@pytest.mark.parametrize(("settings", "enabled"), [({}, False), (_LEDGER_OFF, False), (_LEDGER_ON, True)])
 def test_without_a_startup_capture_the_live_setting_decides(
     monkeypatch: pytest.MonkeyPatch, settings: dict[str, bool], enabled: bool
 ) -> None:

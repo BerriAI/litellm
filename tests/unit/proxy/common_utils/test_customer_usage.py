@@ -463,7 +463,7 @@ async def test_request_enrichment_replaces_forged_stamps_and_preserves_valid_att
         request=request,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata={"customer_org_id": "org-1"}),
         proxy_config=ProxyConfig(),
-        general_settings={},
+        general_settings={"use_spend_logs_ledger": True},
     )
     stamp: Final = TypeAdapter(str).validate_python(enriched[metadata_name][CUSTOMER_USAGE_METADATA_KEY])
     assert CustomerUsageAttribution.model_validate_json(stamp) == CustomerUsageAttribution(
@@ -499,7 +499,7 @@ def customer_passthrough(monkeypatch: pytest.MonkeyPatch, httpx_transport: None)
     monkeypatch.setattr(auth_module, "run_centralized_common_checks", AsyncMock())
     monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
     monkeypatch.setattr(proxy_server, "llm_router", None)
-    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": True})
     monkeypatch.setattr(proxy_server, "prisma_client", _prisma(_budget_database(organization=("gpt-4.1-mini",))))
     monkeypatch.setenv("OPENAI_API_BASE", "https://customer-provider.test")
     monkeypatch.setenv("OPENAI_API_KEY", "test-provider-key")
