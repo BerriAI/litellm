@@ -135409,5 +135409,42 @@
         "supports_response_schema": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true
+    },
+    "fal_ai/kling/v4.5-preview/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video, the same rate at 1080p and at 480p Draft Mode; output_cost_per_second is the default resolution 1080p rate; converting a 480p draft to 1080p with kling/v4.5-preview/draft-to-video is billed separately at $0.197 per second"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.197,
+        "output_cost_per_second_1080p": 0.197,
+        "output_cost_per_second_480p": 0.197,
+        "source": "https://fal.ai/models/kling/v4.5-preview/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/kling/v4.5-preview/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video, the same rate at 1080p and at 480p Draft Mode; output_cost_per_second is the default resolution 1080p rate; converting a 480p draft to 1080p with kling/v4.5-preview/draft-to-video is billed separately at $0.197 per second"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.197,
+        "output_cost_per_second_1080p": 0.197,
+        "output_cost_per_second_480p": 0.197,
+        "source": "https://fal.ai/models/kling/v4.5-preview/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
