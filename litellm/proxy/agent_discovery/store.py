@@ -168,9 +168,9 @@ class Store:
         definition: Final = Jsonb(source.model_dump())
         conn.execute(
             """INSERT INTO discovery.source(name, definition, managed, installation, revision, config_revision)
-               VALUES (%s,%s,%s,%s,%s,%s)
+               VALUES (%s,%s,%s,%s,CASE WHEN %s THEN %s ELSE nextval('discovery.manual_revision') END,%s)
                ON CONFLICT(name) DO NOTHING""",
-            (name, definition, managed, installation, revision, revision),
+            (name, definition, managed, installation, managed, revision, revision),
         )
         row: Final = conn.execute("SELECT * FROM discovery.source WHERE name = %s FOR UPDATE", (name,)).fetchone()
         if not row or row["managed"] != managed or row["installation"] != installation:
@@ -187,6 +187,7 @@ class Store:
             )
         conn.execute(
             """UPDATE discovery.source SET definition = %s, epoch = epoch + 1, needs_refresh = true,
+                   revision = CASE WHEN managed THEN revision ELSE nextval('discovery.manual_revision') END,
                    due = CASE WHEN failures > 0 THEN greatest(now(), coalesce(retry_until, due)) ELSE now() END,
                    scan = NULL, continuation = NULL, lease_until = NULL, pages = 0,
                    seen = '{}', failures = CASE WHEN coalesce(retry_until, due) > now() THEN failures ELSE 0 END,
