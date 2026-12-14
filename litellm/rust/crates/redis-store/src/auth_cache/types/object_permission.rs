@@ -70,6 +70,8 @@ record! {
         blocked_tools: Option<Vec<String>> = Some(Vec::new()),
         search_tools: Option<Vec<String>> = Some(Vec::new()),
         mcp_tool_search_enabled: Option<bool>,
+        mcp_tool_search_ranking: Option<String>,
+        mcp_tool_search_embedding_model: Option<String>,
         skills: Option<Vec<String>>,
         apps: Option<Vec<String>>,
         mcp_auth_profiles: ProfileGrants,

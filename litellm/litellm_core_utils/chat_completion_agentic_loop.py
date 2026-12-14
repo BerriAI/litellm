@@ -200,6 +200,7 @@ def _converted_stream_replay(
     every_round: Final = _price_of_every_round(response)
     if every_round is not None:
         logging_obj.record_every_round_breakdown(every_round.cost_breakdown)
+    routing_prefix: Final = f"{custom_llm_provider}/"
 
     return CustomStreamWrapper(
         completion_stream=MockResponseIterator(model_response=response),
@@ -208,6 +209,7 @@ def _converted_stream_replay(
         logging_obj=logging_obj,
         stream_options=_stashed_stream_options(kwargs),
         response_cost=None if every_round is None else every_round.cost,
+        recorded_model_prefix=routing_prefix if model.startswith(routing_prefix) else "",
     )
 
 

@@ -1406,6 +1406,29 @@ async def test_aresponses_sends_a_gemini_function_call_to_openai_without_its_tho
 
 
 @pytest.mark.asyncio
+async def test_aresponses_sends_a_gemini_function_call_in_an_input_tuple_to_openai_without_its_thought_signature(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_replayed", "gpt-6.2-sol"))
+    )
+
+    await litellm.aresponses(
+        model="openai/gpt-6.2-sol",
+        api_key="fake-api-key",
+        input=(
+            _WEATHER_QUESTION,
+            _gemini_call(_SIGNED_CALL_ID, {"thought_signature": _THOUGHT_SIGNATURE}),
+            _weather_result(_SIGNED_CALL_ID),
+        ),
+    )
+
+    assert json.loads(upstream.calls[0].request.read())["input"] == _UNSIGNED_REPLAY
+
+
+@pytest.mark.asyncio
 async def test_aresponses_drops_every_provider_field_of_a_gemini_function_call_sent_to_openai(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

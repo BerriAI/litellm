@@ -3,6 +3,7 @@
 use litellm_db::Call;
 
 use super::queries::{self, ConfigParam};
+use crate::database::DefaultSchema;
 use crate::{Database, Side};
 
 const FIND_CONFIG_PARAMS: Call = Call {
@@ -31,9 +32,11 @@ impl ConfigRepository {
             return Ok(Vec::new());
         }
         self.database
-            .run(FIND_CONFIG_PARAMS, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::find_config_params(session.executor(), param_names).await
+            .run(FIND_CONFIG_PARAMS, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_config_params(db, param_names).await
+                    })
             })
             .await
     }
