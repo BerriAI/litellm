@@ -256,16 +256,28 @@ def a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) ->
     }
 
 
-def _ensure_litellm_metadata(data: dict[str, object], user_api_key_dict: UserAPIKeyAuth) -> None:
-    """Populate data['litellm_metadata'] from user_api_key_dict if absent."""
-    if "litellm_metadata" not in data:
-        from litellm.llms.base_llm.guardrail_translation.base_translation import (
-            BaseTranslation,
-        )
+def _ensure_guardrail_auth_metadata(
+    data: dict[str, object],  # mutable-ok: unified guardrail hooks share the live request
+    user_api_key_dict: UserAPIKeyAuth,
+    call_type: CallTypesLiteral,
+) -> None:
+    if "litellm_metadata" in data:
+        return
 
-        user_metadata: Final = BaseTranslation.transform_user_api_key_dict_to_metadata(user_api_key_dict)
-        if user_metadata:
-            data["litellm_metadata"] = user_metadata
+    from litellm.llms.base_llm.guardrail_translation.base_translation import (
+        BaseTranslation,
+    )
+
+    if isinstance(data.get("metadata"), dict) and call_type not in (
+        CallTypes.pass_through.value,
+        CallTypes.allm_passthrough_route.value,
+    ):
+        BaseTranslation.merge_user_api_key_metadata_into_request(data, user_api_key_dict)
+        return
+
+    user_metadata: Final = BaseTranslation.transform_user_api_key_dict_to_metadata(user_api_key_dict)
+    if user_metadata:
+        data["litellm_metadata"] = user_metadata
 
 
 class UnifiedLLMGuardrails(CustomLogger):
@@ -327,7 +339,7 @@ class UnifiedLLMGuardrails(CustomLogger):
 
         endpoint_translation: Final = _as_endpoint_translation(mappings[CallTypes(call_type)]())
 
-        _ensure_litellm_metadata(data, user_api_key_dict)
+        _ensure_guardrail_auth_metadata(data, user_api_key_dict, call_type)
 
         await _scan_request_attachments(guardrail_to_apply, data, call_type)  # pyright: ignore[reportUnknownArgumentType]  # hook data is an untyped dict
 
@@ -379,7 +391,7 @@ class UnifiedLLMGuardrails(CustomLogger):
 
         endpoint_translation: Final = _as_endpoint_translation(mappings[CallTypes(call_type)]())
 
-        _ensure_litellm_metadata(data, user_api_key_dict)
+        _ensure_guardrail_auth_metadata(data, user_api_key_dict, call_type)
 
         return await endpoint_translation.process_input_messages(
             data=data,
