@@ -1818,6 +1818,8 @@ async def test_key_reads_show_stored_grants_even_when_the_catalog_changes(
 @pytest.mark.asyncio(loop_scope=_LOOP)
 async def test_key_reads_survive_a_database_missing_the_grant_column(proxy: str) -> None:
     tokens: Final = await _listed_keys(proxy)
+    expected: Final[list[object]] = [{"tickets": "Reader"}, "unreadable", "absent"]
+    await _assert_grants_in_info_and_lists(tokens, expected)
     with psycopg.connect(proxy, autocommit=True) as db:
         db.execute('ALTER TABLE "LiteLLM_ObjectPermissionTable" RENAME COLUMN mcp_auth_profiles TO unavailable_grants')
         try:
@@ -1826,6 +1828,7 @@ async def test_key_reads_survive_a_database_missing_the_grant_column(proxy: str)
             db.execute(
                 'ALTER TABLE "LiteLLM_ObjectPermissionTable" RENAME COLUMN unavailable_grants TO mcp_auth_profiles'
             )
+    await _assert_grants_in_info_and_lists(tokens, expected)
 
 
 @pytest.mark.asyncio(loop_scope=_LOOP)

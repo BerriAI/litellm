@@ -289,18 +289,20 @@ def _tool_set(value: object) -> object:
 
 
 KeyPermissions: TypeAlias = Mapping[str, Mapping[str, object]]
+# Keep the prepared statement's result type stable when a migration adds the grant column.
 _KEY_PERMISSIONS_SQL: Final = """
-SELECT p.*, p.mcp_tool_permissions::text AS encoded_tools
+SELECT to_jsonb(p) AS permission, p.mcp_tool_permissions::text AS encoded_tools
 FROM "LiteLLM_ObjectPermissionTable" p WHERE p.object_permission_id = ANY($1::text[])"""
 
 
 def _key_permission(row: Mapping[str, object]) -> tuple[str, Mapping[str, object]]:
     from prisma.models import LiteLLM_ObjectPermissionTable as PermissionRow
 
-    permission: Final = PermissionRow.model_validate({**row, "mcp_tool_permissions": row["encoded_tools"]})
+    fields: Final = as_str_mapping(row["permission"]) or {}
+    permission: Final = PermissionRow.model_validate({**fields, "mcp_tool_permissions": row["encoded_tools"]})
     grants: Final = (
-        decode_profile_grants(row[MCP_AUTH_PROFILES_FIELD])
-        if MCP_AUTH_PROFILES_FIELD in row
+        decode_profile_grants(fields[MCP_AUTH_PROFILES_FIELD])
+        if MCP_AUTH_PROFILES_FIELD in fields
         else StoredProfileGrantError.UNREADABLE
     )
     return permission.object_permission_id, {

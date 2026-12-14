@@ -1512,7 +1512,7 @@ async def test_key_info_returns_object_permission(monkeypatch):
 
     mock_prisma_client.db.query_raw.return_value = [
         {
-            **LiteLLM_ObjectPermissionTable(
+            "permission": LiteLLM_ObjectPermissionTable(
                 object_permission_id=test_object_permission_id,
                 mcp_access_groups=["test_group_1", "test_group_2"],
                 mcp_servers=["server_1"],
@@ -1521,9 +1521,9 @@ async def test_key_info_returns_object_permission(monkeypatch):
                 mcp_toolsets=[],
                 skills=[],
                 apps=[],
-            ).model_dump(),
+            ).model_dump()
+            | {"mcp_auth_profiles": {"server_1": "reader"}},
             "encoded_tools": '{"server_1":["lookup"]}',
-            "mcp_auth_profiles": {"server_1": "reader"},
         }
     ]
 
