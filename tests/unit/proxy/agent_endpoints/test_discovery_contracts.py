@@ -239,3 +239,9 @@ def test_numeric_vertex_project_must_match() -> None:
     assert parse(vertex(project="111"), None, listing).agents[0].external_id == name
     with pytest.raises(ValueError, match="project"):
         parse(vertex(project="222"), None, listing)
+
+
+def test_vertex_rejects_mixed_project_numbers() -> None:
+    rows = [{"name": f"projects/{project}/locations/us-central1/reasoningEngines/12"} for project in [111, 222]]
+    with pytest.raises(ValueError, match="project"):
+        parse(vertex(), None, {"reasoningEngines": rows})

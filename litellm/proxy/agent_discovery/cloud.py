@@ -1,7 +1,7 @@
 import json
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from contextlib import closing
 from email.utils import parsedate_to_datetime
 from importlib import import_module
@@ -10,7 +10,7 @@ from typing import Final, Protocol
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from .contracts import Page, Source, parse
+from .contracts import Page, Source, parse, unique_fields
 
 LIMIT: Final = 2 * 1024 * 1024
 
@@ -38,13 +38,6 @@ class _TooLarge(ValueError):
     pass
 
 
-def _unique_fields(pairs: Sequence[tuple[str, object]]) -> Mapping[str, object]:
-    result: Final = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate field in discovery response")
-    return result
-
-
 def _get(url: str, params: Mapping[str, str], token: str) -> object:
     try:
         with httpx.stream(
@@ -68,18 +61,22 @@ def _get(url: str, params: Mapping[str, str], token: str) -> object:
                 if len(payload) + len(chunk) > LIMIT:
                     raise _TooLarge("discovery response too large")
                 payload.extend(chunk)
-            return json.loads(payload, object_pairs_hook=_unique_fields)
+            return json.loads(payload, object_pairs_hook=unique_fields)
     except httpx.HTTPError:
         raise OSError from None
 
 
 def _foundry(source: Source, cursor: str | None) -> object:
+    from azure.core.exceptions import ClientAuthenticationError
     from azure.identity import DefaultAzureCredential
 
     url: Final = f"https://{source.account}.services.ai.azure.com/api/projects/{source.project}/agents"
     params: Final = {"api-version": "v1", **({"after": cursor} if cursor else {})}
     with DefaultAzureCredential(exclude_interactive_browser_credential=True) as identity:
-        token: Final = identity.get_token("https://ai.azure.com/.default")
+        try:
+            token: Final = identity.get_token("https://ai.azure.com/.default")
+        except ClientAuthenticationError:
+            raise PermissionError("identity provider denied access") from None
         try:
             return _get(url, {**params, "limit": "100"}, token.token)
         except _TooLarge:
@@ -90,9 +87,11 @@ def _vertex(source: Source, cursor: str | None) -> object:
     google_auth: Final = import_module("google.auth")
     from google.auth.transport.requests import Request
 
-    credentials, _ = google_auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
     try:
+        credentials, _ = google_auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
         credentials.refresh(Request())
+    except google_auth.exceptions.DefaultCredentialsError:
+        raise PermissionError("no default identity") from None
     except google_auth.exceptions.RefreshError as error:
         if error.retryable:
             raise OSError("identity provider unavailable") from None
@@ -102,7 +101,10 @@ def _vertex(source: Source, cursor: str | None) -> object:
         f"/locations/{source.region}/reasoningEngines"
     )
     params: Final = {"pageSize": "100", **({"pageToken": cursor} if cursor else {})}
-    return _get(url, params, credentials.token)
+    try:
+        return _get(url, params, credentials.token)
+    except _TooLarge:
+        return _get(url, {**params, "pageSize": "1"}, credentials.token)
 
 
 def _credentials(source: Source, config: object) -> Mapping[str, str]:
