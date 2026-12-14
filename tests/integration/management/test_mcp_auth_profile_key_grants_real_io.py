@@ -1603,6 +1603,32 @@ async def test_a_regenerate_that_changes_the_reach_of_a_key_without_grants_is_wr
     assert _rotation_records(proxy, token) == (1, regenerated.token_id)
 
 
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("profiles_in_use")
+async def test_rotation_with_a_permission_edit_still_succeeds_when_grace_storage_fails(
+    proxy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    token: Final = await _key()
+    request: Final = RegenerateKeyRequest.model_validate(
+        {"object_permission": {"mcp_servers": ["wiki"]}, "grace_period": "1h"}
+    )
+    with psycopg.connect(proxy, autocommit=True) as db:
+        db.execute(
+            psycopg.sql.SQL(
+                'ALTER TABLE "LiteLLM_DeprecatedVerificationToken" ADD CONSTRAINT reject_grace CHECK (token <> {})'
+            ).format(psycopg.sql.Literal(token))
+        )
+        try:
+            regenerated: Final = await regenerate_key_fn(key=token, data=request, user_api_key_dict=_ADMIN)
+        finally:
+            db.execute('ALTER TABLE "LiteLLM_DeprecatedVerificationToken" DROP CONSTRAINT reject_grace')
+
+    assert regenerated is not None
+    assert (_stored(proxy, token), _stored(proxy, regenerated.token_id)) == (None, (None, ["wiki"]))
+    assert _rotation_records(proxy, token) == (1, None)
+
+
 def _scheduled_rotation(token_hash: str) -> Awaitable[GenerateKeyResponse | None]:
     return regenerate_key_fn(
         data=RegenerateKeyRequest(

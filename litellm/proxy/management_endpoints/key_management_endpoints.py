@@ -7402,6 +7402,8 @@ async def _insert_deprecated_key(
     if grace_seconds <= 0:
         return
 
+    if tx is not None:
+        await tx.execute_raw("SAVEPOINT rotation_grace")
     try:
         revoke_at: Final = datetime.now(timezone.utc) + timedelta(seconds=grace_seconds)
         await _deprecated_verification_token_table(prisma_client, tx).upsert(
@@ -7425,7 +7427,7 @@ async def _insert_deprecated_key(
         )
     except Exception as deprecated_err:
         if tx is not None:
-            raise
+            await tx.execute_raw("ROLLBACK TO SAVEPOINT rotation_grace")
         verbose_proxy_logger.warning(
             "Failed to insert deprecated key for grace period: %s",
             deprecated_err,
