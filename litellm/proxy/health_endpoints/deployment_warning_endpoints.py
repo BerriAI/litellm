@@ -16,7 +16,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.deps.repositories import DeploymentWarningIgnoreRepositoryDep
 from litellm.proxy.health_endpoints._health_endpoints import (
     DISABLE_NO_REDIS_WARNING_ENV_VAR,
-    env_credential_login_enabled,
+    async_env_credential_login_enabled,
     no_redis_on_multiple_workers,
     no_redis_warning_disabled_by_env,
     read_license_data,
@@ -227,7 +227,7 @@ async def _deployment_warning_admin(
 async def current_warning_conditions(now: Annotated[datetime, Depends(utc_now)]) -> tuple[WarningCondition, ...]:
     license_data: Final = read_license_data()
     return deployment_warning_conditions(
-        env_credential_login_enabled=env_credential_login_enabled(),
+        env_credential_login_enabled=await async_env_credential_login_enabled(),
         license_expiration_date=None if license_data is None else license_data.get("expiration_date"),
         no_redis_on_multiple_workers=await no_redis_on_multiple_workers(),
         no_redis_warning_disabled_by_env=no_redis_warning_disabled_by_env(),

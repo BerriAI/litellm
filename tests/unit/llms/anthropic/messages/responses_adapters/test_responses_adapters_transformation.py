@@ -3269,6 +3269,20 @@ def test_non_object_tool_choice_is_rejected_before_deployment(tool_choice: objec
     assert "tool_choice: Input should be a valid dictionary or object" in exc_info.value.message
 
 
+@pytest.mark.parametrize("tool_choice", ["", 0, False, []])
+def test_empty_non_object_tool_choice_is_treated_as_unset(tool_choice: object) -> None:
+    request: Final = AnthropicMessagesRequest(
+        model="test-model",
+        max_tokens=128,
+        messages=[{"role": "user", "content": "Hello"}],
+        tools=[{"name": "get_weather", "input_schema": {"type": "object", "properties": {}}}],
+        tool_choice=cast(AnthropicMessagesToolChoice, tool_choice),
+    )
+    translated: Final = _ADAPTER.translate_request(request)
+
+    assert "tool_choice" not in translated
+
+
 @pytest.mark.parametrize("tool_choice", [{}, {"name": "get_weather"}, {"type": "web_search"}])
 def test_invalid_tool_choice_raises_cooldown_exempt_malformed_request_error(tool_choice: dict[str, str]) -> None:
     with pytest.raises(litellm.MalformedRequestFieldError):

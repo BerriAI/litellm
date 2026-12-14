@@ -49,6 +49,7 @@ from litellm.llms.anthropic.messages.utils import (
     content_blocks,
     fits_openai_strict_mode,
     is_between_tool_calls,
+    is_ignored_tool_choice,
     is_reasoning_auto_summary_enabled,
     json_copy_or_original,
     openai_strict_json_schema,
@@ -1295,7 +1296,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             responses_kwargs["top_p"] = anthropic_request["top_p"]
 
         tool_choice: Final = anthropic_request.get("tool_choice")
-        if tool_choice is not None:
+        if not is_ignored_tool_choice(cast(object, tool_choice)):
             responses_kwargs["tool_choice"] = self.translate_tool_choice_to_responses_api(
                 cast(AnthropicMessagesToolChoice, tool_choice)
             )

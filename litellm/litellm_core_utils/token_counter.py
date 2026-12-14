@@ -1523,6 +1523,12 @@ def deployment_openai_model(deployment: object) -> str | None:
     return _as_openai_model(_served_model(deployment))
 
 
+def deployment_openai_models(deployments: Mapping[str, object]) -> Mapping[str, str | None]:
+    served: Final = {key: _served_model(deployment) for key, deployment in deployments.items()}
+    openai_models: Final = {model: _as_openai_model(model) for model in frozenset(served.values())}
+    return {key: openai_models[model] for key, model in served.items()}
+
+
 def served_openai_models(deployments: Iterable[object]) -> tuple[str | None, ...]:
     """The distinct OpenAI models `deployments` serve, with None standing for any deployment serving another model."""
     served: Final = dict.fromkeys(_served_model(deployment) for deployment in deployments)
@@ -2573,7 +2579,7 @@ def _format_object_parameters(parameters: Mapping[str, object], indent: int) -> 
     if not isinstance(properties, Mapping) or not properties:
         return ""
     required: Final = parameters.get("required")
-    required_params: Final = tuple(as_object_list(required) or ())
+    required_params: Final = frozenset(item for item in as_object_list(required) or () if isinstance(item, str))
     lines: Final[list[str]] = []
     for key, props in properties.items():
         description = props.get("description") if isinstance(props, Mapping) else None

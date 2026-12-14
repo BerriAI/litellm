@@ -126,6 +126,7 @@ async def test_key_budget_dispatch_preserves_spend_and_one_sender_per_email_even
     inference: bool, threshold: str | None, soft: float | None, owners: int,
 ) -> None:
     smtp: Final = MagicMock()
+    send_message: Final = smtp.return_value.__enter__.return_value.send_message
     monkeypatch.setattr("smtplib.SMTP", smtp)
     monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
     monkeypatch.setenv("SMTP_SENDER_EMAIL", "alerts@example.test")
@@ -147,7 +148,7 @@ async def test_key_budget_dispatch_preserves_spend_and_one_sender_per_email_even
         await host.key_budgets(key, LiteLLM_UserTable(user_id="owner", user_email="owner@example.test"), inference)
     for coroutine in ("ProxyLogging.budget_alerts", "send_email"):
         await asyncio.gather(*(task for task in asyncio.all_tasks() if task.get_coro().__qualname__ == coroutine))
-    messages: Final = smtp.return_value.__enter__.return_value.send_message.call_args_list
+    messages: Final = send_message.call_args_list
     assert sorted(call.kwargs["to_addrs"] for call in messages) == (
         ["configured@example.test"] * bool(threshold) + ["owner@example.test"] * owners
     )
