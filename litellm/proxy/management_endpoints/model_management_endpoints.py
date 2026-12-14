@@ -3680,8 +3680,13 @@ async def add_new_model(
                         "error": f"Invalid pricing in model_info: {e.errors(include_url=False, include_input=False)}"
                     },
                 ) from None
-            for field in typed_pricing.model_fields_set:
-                setattr(model_params.litellm_params, field, getattr(typed_pricing, field))
+            model_params.litellm_params = (  # rebind-ok: the checks and the write below read this same object
+                model_params.litellm_params.model_copy(
+                    update=MappingProxyType(
+                        {field: getattr(typed_pricing, field) for field in typed_pricing.model_fields_set}
+                    )
+                )
+            )
         clean_model_info: Final = ModelInfo.model_validate(dict(without_server_derived_pricing(submitted_model_info)))
         model_params.model_info = (  # rebind-ok: downstream team-model handling mutates this same object
             clean_model_info.model_copy(update=MappingProxyType({"member_auto_router": True}))
