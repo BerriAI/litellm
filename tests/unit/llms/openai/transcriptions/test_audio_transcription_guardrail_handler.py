@@ -1104,6 +1104,41 @@ class TestPIIMaskingScenario:
         assert [segment["text"] for segment in result.segments] == [" Hi, this is [PERSON].", " Talk soon."]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("reply", ["", "."])
+    async def test_a_blank_one_text_reply_leaves_no_transcript_word_beside_an_empty_polished_text(self, reply: str):
+        class BlankReply(CustomGuardrail):
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
+                return {"texts": [reply]}
+
+        spoken = "hi this is john smith talk soon"
+        response = TranscriptionResponse(
+            text=spoken,
+            polished_text="",
+            segments=[
+                {"id": 0, "start": 0.0, "end": 1.0, "text": " hi this is john smith"},
+                {"id": 1, "start": 1.0, "end": 2.0, "text": " talk soon"},
+            ],
+            words=[
+                {"word": word, "start": float(index), "end": float(index + 1)}
+                for index, word in enumerate(spoken.split())
+            ],
+        )
+
+        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+            response, BlankReply(guardrail_name="blank")
+        )
+
+        fields = (
+            result.text,
+            result.polished_text,
+            *(segment["text"] for segment in result.segments),
+            *(word["word"] for word in result.words),
+        )
+        assert not [field for field in fields if any(word in field for word in spoken.split())]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(("name", "replacement"), [("Dana", "D."), ("Dana Whitfield", "D."), ("Dana Whitfield", "")])
     async def test_a_guardrail_returning_every_text_keeps_its_own_edits_in_segments_and_words(
         self, name: str, replacement: str

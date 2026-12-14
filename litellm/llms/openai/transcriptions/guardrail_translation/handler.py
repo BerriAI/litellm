@@ -591,7 +591,7 @@ def _source_index(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) 
     best: Final = max(
         range(len(overlaps)), key=lambda index: (overlaps[index], -abs(len(sent_texts[index].split()) - pieces))
     )
-    if best == 0 or overlaps[best] < _SOURCE_AGREEMENT * sent[best].total():
+    if best == 0 or not overlaps[best] or overlaps[best] < _SOURCE_AGREEMENT * sent[best].total():
         return 0
     return best if _places_every_word(_tokens(sent_texts[best]), returned) else 0
 
