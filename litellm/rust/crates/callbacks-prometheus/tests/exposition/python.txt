@@ -201,3 +201,5 @@ litellm_check_batch_cost_last_run_timestamp 1.7954091295e+09
 # TYPE litellm_mcp_tool_calls_total counter
 # HELP litellm_mcp_tool_call_spend_metric_total Total spend on MCP tool calls, segmented by tool and server name
 # TYPE litellm_mcp_tool_call_spend_metric_total counter
+# HELP litellm_mcp_tool_call_failures_total Total failed MCP tool calls, segmented by tool and server name
+# TYPE litellm_mcp_tool_call_failures_total counter
