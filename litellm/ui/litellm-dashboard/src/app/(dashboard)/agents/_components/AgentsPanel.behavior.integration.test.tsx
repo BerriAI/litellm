@@ -1012,6 +1012,26 @@ describe("AgentsPanel", () => {
         expect(screen.queryByText("refund-bot")).not.toBeInTheDocument();
       });
 
+      it("does not redisplay a removed row from a lagging health worker after retry failure", async () => {
+        const removed = { ...refundBot, agent_id: "gone", agent_name: "removed-bot" };
+        vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [refundBot, removed] });
+        const { list, decide, user } = await openCreates(1);
+        await user.click(screen.getByRole("switch"));
+        expect(screen.getByText("removed-bot")).toBeInTheDocument();
+        list.mockResolvedValueOnce({ agents: [refundBot] });
+        list.mockImplementation(async (_, healthy) => {
+          if (healthy) return { agents: [refundBot, removed] };
+          throw new Error("list unavailable");
+        });
+        await decide(0);
+        expect(screen.queryByText("removed-bot")).not.toBeInTheDocument();
+        await advance();
+
+        expect(list).toHaveBeenLastCalledWith("test-token", true);
+        expect(screen.getByText("refund-bot")).toBeInTheDocument();
+        expect(screen.queryByText("removed-bot")).not.toBeInTheDocument();
+      });
+
       it("keeps the health filter through a retry interrupted by another decision", async () => {
         const { agents, list, decide, user } = await openCreates(2);
         await decide(0);
