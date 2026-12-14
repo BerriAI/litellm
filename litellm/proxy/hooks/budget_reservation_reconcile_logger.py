@@ -14,6 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import BACKGROUND_INTERACTION_COST_POLLING_ENABLED
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.interactions.background_cost_polling import is_pollable_background_interaction
+from litellm.litellm_core_utils.batch_utils import defers_batch_cost, job_to_charge_once
 from litellm.litellm_core_utils.core_helpers import (
     budget_reservation_from_metadata,
     get_litellm_metadata_from_kwargs,  # pyright: ignore[reportUnknownVariableType]  # shared helper has a legacy untyped signature
@@ -26,7 +27,6 @@ def _string_or_none(value: object) -> str | None:
 
 
 _OBJECT_MAPPING_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
-_OBJECT_LIST_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
 def _as_object_mapping(value: object) -> Mapping[str, object] | None:
@@ -38,17 +38,13 @@ def _as_object_mapping(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _string_list_or_none(
-    value: object,
-) -> list[str] | None:  # mutable-ok: increment_spend_counters takes list[str] | None
-    if not isinstance(value, list):
-        return None
-    try:
-        items: Final = _OBJECT_LIST_ADAPTER.validate_python(value)
-    except ValidationError:
-        return None
-    tags: Final = [item for item in items if isinstance(item, str) and item]
-    return tags or None
+_JOB_CHARGE_MARKER_PREFIX: Final = "spend:scope:charged_once:"
+
+
+async def _count_job_polls(marker_key: str) -> float:
+    from litellm.proxy.proxy_server import spend_counter_store
+
+    return await spend_counter_store.increment(marker_key, 1)
 
 
 class _PROXY_BudgetReservationReconcileLogger(CustomLogger):
@@ -152,11 +148,10 @@ class _PROXY_BudgetReservationReconcileLogger(CustomLogger):
         litellm_params: Final[Mapping[str, object]] = _as_object_mapping(kwargs.get("litellm_params")) or {}
         end_user_id: Final = get_end_user_id_for_cost_tracking(litellm_params)
         user_api_key_auth: Final = metadata.get("user_api_key_auth")
-        raw_user_api_key: Final = _string_or_none(metadata.get("user_api_key"))
+        # Only the authenticated key object names the billed key. metadata["user_api_key"] comes from the
+        # merged metadata, where a caller's own `metadata.user_api_key` can replace the proxy stamp.
         token: Final[str | None] = (
-            user_api_key_auth.token
-            if isinstance(user_api_key_auth, UserAPIKeyAuth) and _string_or_none(user_api_key_auth.token) is not None
-            else raw_user_api_key
+            _string_or_none(user_api_key_auth.token) if isinstance(user_api_key_auth, UserAPIKeyAuth) else None
         )
         user_id: Final = _string_or_none(metadata.get("user_api_key_user_id"))
         team_id: Final = _string_or_none(metadata.get("user_api_key_team_id"))
@@ -169,9 +164,8 @@ class _PROXY_BudgetReservationReconcileLogger(CustomLogger):
         if not any((token, user_id, team_id, org_id, project_id, end_user_id, customer_hierarchy, agent_id, app_id)):
             return
 
-        tags: Final = _string_list_or_none(
-            sl_object.get("request_tags") if sl_object is not None else None
-        ) or _string_list_or_none(metadata.get("tags"))
+        # Tag budgets live in the database, so without one no tag counter is enforced. Writing the
+        # caller's tags anyway could fill the bounded in-memory counter store and evict key counters.
         served_model_id: Final = _string_or_none(sl_object.get("model_id")) if sl_object is not None else None
         model_access_groups: Final[Sequence[str] | None] = debitable_model_access_groups(
             attributed=get_request_model_access_groups(dict(kwargs)),
@@ -210,7 +204,7 @@ class _PROXY_BudgetReservationReconcileLogger(CustomLogger):
                 org_id=org_id,
                 budget_reservation=None,
                 end_user_id=end_user_id,
-                tags=tags,
+                tags=None,
                 request_started_at=start_time,
                 model_access_groups=model_access_groups,
                 project_id=project_id,
@@ -221,6 +215,32 @@ class _PROXY_BudgetReservationReconcileLogger(CustomLogger):
                 "Failed to increment unreserved spend counters without a database logger for cost %s",
                 charged_cost,
             )
+
+    @staticmethod
+    async def _charge_once_per_job(
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        response_cost: float,
+    ) -> float | None:
+        """What an unreserved success still charges: None when a batch poll must not be charged.
+
+        A batch retrieve before the batch's cost is final charges nothing. A finished batch or
+        video reports its whole cost on every poll, so only the first poll charges it; a later
+        poll charges only ``repeat_poll_cost`` (zero for a batch).
+        """
+        if defers_batch_cost(kwargs, response_obj):
+            return None
+        job: Final = job_to_charge_once(kwargs=kwargs, response_obj=response_obj, response_cost=response_cost)
+        if job is None:
+            return response_cost
+        try:
+            polls: Final = await _count_job_polls(f"{_JOB_CHARGE_MARKER_PREFIX}{job.kind}:{job.job_id}")
+        except Exception:  # noqa: BLE001  # marker failure: charge rather than lose known spend
+            verbose_proxy_logger.exception("Failed to check whether job %s was already charged", job.job_id)
+            return response_cost
+        if polls <= 1:
+            return response_cost
+        return job.repeat_poll_cost if job.repeat_poll_cost > 0 else None
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
@@ -254,11 +274,18 @@ class _PROXY_BudgetReservationReconcileLogger(CustomLogger):
 
         if parsed_cost is None or not math.isfinite(parsed_cost) or parsed_cost <= 0:
             return
+        charge: Final = await self._charge_once_per_job(
+            kwargs=kwargs,
+            response_obj=response_obj,
+            response_cost=parsed_cost,
+        )
+        if charge is None:
+            return
         await self._charge_unreserved_spend(
             kwargs=kwargs,
             metadata=metadata,
             sl_object=sl_object,
-            response_cost=parsed_cost,
+            response_cost=charge,
             start_time=start_time,
         )
 

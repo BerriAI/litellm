@@ -580,8 +580,10 @@ async def test_unreserved_success_charges_all_proxy_identity_scopes_without_db(
     assert spend_counter_store.get_local("spend:org:org-1") == pytest.approx(0.012)
     assert spend_counter_store.get_local("spend:project:proj-1") == pytest.approx(0.012)
     assert spend_counter_store.get_local("spend:end_user:end-user-1") == pytest.approx(0.012)
-    assert spend_counter_store.get_local("spend:tag:ws") == pytest.approx(0.012)
-    assert spend_counter_store.get_local("spend:tag:tier-a") == pytest.approx(0.012)
+    # Tag counters are not written without a database: tag budgets need tag rows, and caller
+    # tags could otherwise evict enforced key counters from the bounded in-memory store.
+    assert spend_counter_store.get_local("spend:tag:ws") is None
+    assert spend_counter_store.get_local("spend:tag:tier-a") is None
 
 
 @pytest.mark.asyncio
@@ -643,3 +645,133 @@ async def test_unreserved_success_logs_and_does_not_raise_when_increment_fails(
     )
 
     assert spend_counter_store.snapshot() == {}
+
+
+@pytest.mark.asyncio
+async def test_caller_tags_do_not_evict_key_spend_counters_without_db(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ProxyUpdateSpend, "disable_spend_updates", staticmethod(lambda: False))
+    now: Final = datetime(2026, 1, 1, tzinfo=UTC)
+    auth: Final = UserAPIKeyAuth(token="evict-key", api_key="evict-key", max_budget=1.0)
+    spend_counter_store.set_local("spend:key:evict-key", 0.5)
+
+    await BudgetReservationReconcileLogger().async_log_success_event(
+        {
+            "litellm_params": {
+                "litellm_metadata": {
+                    "user_api_key": "evict-key",
+                    "user_api_key_auth": auth,
+                    "tags": [f"junk-{i}" for i in range(250)],
+                },
+            },
+            "standard_logging_object": {"response_cost": 0.01},
+        },
+        response_obj=object(),
+        start_time=now,
+        end_time=now,
+    )
+
+    assert spend_counter_store.get_local("spend:key:evict-key") == pytest.approx(0.51)
+
+
+@pytest.mark.asyncio
+async def test_caller_metadata_cannot_choose_the_billed_key(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ProxyUpdateSpend, "disable_spend_updates", staticmethod(lambda: False))
+    now: Final = datetime(2026, 1, 1, tzinfo=UTC)
+    # Custom auth that identifies a user but no key: the auth object carries no token.
+    auth: Final = UserAPIKeyAuth(user_id="caller-user")
+    assert auth.token is None
+
+    await BudgetReservationReconcileLogger().async_log_success_event(
+        {
+            "litellm_params": {
+                "litellm_metadata": {"user_api_key_auth": auth, "user_api_key_user_id": "caller-user"},
+                "metadata": {"user_api_key": "victim-key-hash"},
+            },
+            "standard_logging_object": {"response_cost": 0.02},
+        },
+        response_obj=object(),
+        start_time=now,
+        end_time=now,
+    )
+
+    assert spend_counter_store.get_local("spend:key:victim-key-hash") is None
+    assert spend_counter_store.get_local("spend:user:caller-user") == pytest.approx(0.02)
+
+
+@pytest.mark.asyncio
+async def test_repeated_polls_of_a_completed_batch_are_charged_once(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.utils import Batch
+
+    monkeypatch.setattr(ProxyUpdateSpend, "disable_spend_updates", staticmethod(lambda: False))
+    now: Final = datetime(2026, 1, 1, tzinfo=UTC)
+    auth: Final = UserAPIKeyAuth(token="batch-poll-key", api_key="batch-poll-key")
+    completed: Final = Batch(
+        id="batch_poll_once",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-in",
+        object="batch",
+        status="completed",
+        output_file_id="file-out",
+    )
+    for _ in range(3):
+        await BudgetReservationReconcileLogger().async_log_success_event(
+            {
+                "call_type": "aretrieve_batch",
+                "litellm_params": {
+                    "litellm_metadata": {"user_api_key": "batch-poll-key", "user_api_key_auth": auth},
+                },
+                "standard_logging_object": {"response_cost": 1.5},
+            },
+            response_obj=completed,
+            start_time=now,
+            end_time=now,
+        )
+
+    assert spend_counter_store.get_local("spend:key:batch-poll-key") == pytest.approx(1.5)
+
+
+@pytest.mark.asyncio
+async def test_batch_poll_before_cost_is_final_is_not_charged(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.utils import Batch
+
+    monkeypatch.setattr(ProxyUpdateSpend, "disable_spend_updates", staticmethod(lambda: False))
+    now: Final = datetime(2026, 1, 1, tzinfo=UTC)
+    auth: Final = UserAPIKeyAuth(token="batch-pending-key", api_key="batch-pending-key")
+    pending: Final = Batch(
+        id="batch_pending",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-in",
+        object="batch",
+        status="in_progress",
+    )
+
+    await BudgetReservationReconcileLogger().async_log_success_event(
+        {
+            "call_type": "aretrieve_batch",
+            "litellm_params": {
+                "litellm_metadata": {"user_api_key": "batch-pending-key", "user_api_key_auth": auth},
+            },
+            "standard_logging_object": {"response_cost": 0.3},
+        },
+        response_obj=pending,
+        start_time=now,
+        end_time=now,
+    )
+
+    assert spend_counter_store.get_local("spend:key:batch-pending-key") is None
