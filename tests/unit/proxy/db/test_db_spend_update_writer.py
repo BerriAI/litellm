@@ -6731,12 +6731,13 @@ _APP_ONLY: Final = CustomerHierarchyIds(app_id="app-1")
         ({}, None, False),
         ({}, _APP_ONLY, False),
         ({}, _CUSTOMER, True),
-        ({"use_spend_logs_ledger": False}, _CUSTOMER, False),
+        ({"use_spend_logs_ledger": False}, None, False),
+        ({"use_spend_logs_ledger": False}, _CUSTOMER, True),
         ({"use_spend_logs_ledger": True}, None, True),
         ({"use_spend_logs_ledger": True}, _CUSTOMER, True),
     ],
 )
-def test_with_the_ledger_unset_only_a_request_charged_to_a_customer_organization_stores_a_delivery(
+def test_unless_the_ledger_is_on_only_a_request_charged_to_a_customer_organization_stores_a_delivery(
     settings: dict[str, bool], charged: CustomerHierarchyIds | None, ledger: bool
 ) -> None:
     capture_spend_logs_ledger_setting({"use_spend_logs_ledger": False})()
