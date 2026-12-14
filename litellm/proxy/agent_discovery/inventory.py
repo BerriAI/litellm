@@ -1,0 +1,199 @@
+import hashlib
+import time
+from dataclasses import dataclass
+from typing import Final, Literal
+from uuid import UUID, uuid4
+
+from psycopg.errors import UniqueViolation
+from psycopg.rows import DictRow
+
+from .contracts import Page, Source
+from .store import Connection, Store
+
+MAX_PAGES: Final = 1000
+
+
+@dataclass(frozen=True)
+class Claim:
+    name: str
+    source: Source
+    scan: UUID
+    epoch: int
+    cursor: str | None
+    failures: int
+
+
+class Inventory(Store):
+    def claim(self) -> Claim | None:
+        for _ in range(10):
+            result = self._claim_one()
+            if result is not False:
+                return result
+        return None
+
+    def _claim_one(self) -> Claim | None | Literal[False]:
+        with self.connection() as conn:
+            row: Final = conn.execute(
+                """SELECT * FROM discovery.source WHERE NOT retired AND definition->>'enabled' = 'true'
+                   AND installation IS NOT DISTINCT FROM %s
+                   AND due <= now() AND (lease_until IS NULL OR lease_until <= now())
+                   AND NOT EXISTS (SELECT 1 FROM discovery.cooldown
+                                   WHERE scope = discovery.scope_key(definition) AND deadline > now())
+                   ORDER BY due, name LIMIT 1 FOR UPDATE SKIP LOCKED""",
+                (self._installation,),
+            ).fetchone()
+            if not row:
+                return None
+            scan: Final = row["scan"] or uuid4()
+            if not row["scan"]:
+                conn.execute("INSERT INTO discovery.run (id, source) VALUES (%s, %s)", (scan, row["name"]))
+            expired: Final = row["lease_until"] is not None
+            failures: Final = row["failures"] + int(expired) if row["scan"] else 0
+            claim: Final = Claim(
+                row["name"],
+                Source.model_validate(row["definition"]),
+                scan,
+                row["epoch"] + 1,
+                row["continuation"],
+                failures,
+            )
+            if failures >= 5:
+                self._finish(conn, claim, "lease_expired", row["pages"])
+                return False
+            conn.execute(
+                """UPDATE discovery.source SET epoch = epoch + 1, scan = %s, failures = %s, retry_until = NULL,
+                   due = now() + interval '30 seconds', lease_until = now() + interval '30 seconds'
+                   WHERE name = %s""",
+                (scan, failures, row["name"]),
+            )
+            return claim
+
+    def _consume(self, conn: Connection, claim: Claim) -> DictRow | None:
+        # All three rows can be locked by concurrent transactions. Check expiry after acquiring them.
+        conn.execute("SELECT name FROM discovery.source WHERE name = %s FOR UPDATE", (claim.name,))
+        conn.execute("SELECT id FROM discovery.run WHERE id = %s FOR UPDATE", (claim.scan,))
+        conn.execute("SELECT singleton FROM discovery.publication FOR UPDATE")
+        return conn.execute(
+            """UPDATE discovery.source SET epoch = epoch + 1, lease_until = NULL
+               WHERE name = %s AND epoch = %s AND scan = %s AND lease_until > clock_timestamp()
+               AND installation IS NOT DISTINCT FROM %s
+               RETURNING pages, seen""",
+            (claim.name, claim.epoch, claim.scan, self._installation),
+        ).fetchone()
+
+    @staticmethod
+    def _finish(conn: Connection, claim: Claim, error: str | None, pages: int, retry_seconds: int = 0) -> None:
+        conn.execute(
+            """UPDATE discovery.run SET status = %s, error = %s, finished_at = now(), pages = %s WHERE id = %s""",
+            ("failed" if error else "complete", error, pages, claim.scan),
+        )
+        conn.execute(
+            """UPDATE discovery.source SET active_scan = COALESCE(%s, active_scan),
+               published_at = CASE WHEN %s THEN published_at ELSE now() END, needs_refresh = %s,
+               pages = 0, continuation = NULL, seen = '{}', failures = %s, last_error = %s,
+               lease_until = NULL, scan = NULL, retry_until = now() + make_interval(secs => %s),
+               due = now() + make_interval(secs => %s) WHERE name = %s""",
+            (
+                None if error else claim.scan,
+                bool(error),
+                bool(error),
+                5 if retry_seconds else 0,
+                error,
+                retry_seconds,
+                max(retry_seconds, claim.source.interval_seconds),
+                claim.name,
+            ),
+        )
+
+    def fail(self, claim: Claim, error: str, retry_seconds: int | None = None) -> bool:
+        with self.connection() as conn:
+            state: Final = self._consume(conn, claim)
+            if not state:
+                return False
+            if retry_seconds:
+                conn.execute(
+                    """INSERT INTO discovery.cooldown AS c (scope, deadline)
+                       SELECT discovery.scope_key(definition), clock_timestamp() + make_interval(secs => %s)
+                       FROM discovery.source WHERE name = %s
+                       ON CONFLICT (scope) DO UPDATE SET deadline = greatest(c.deadline, excluded.deadline)""",
+                    (retry_seconds, claim.name),
+                )
+            if retry_seconds is None or claim.failures >= 4:
+                self._finish(conn, claim, error, state["pages"], retry_seconds or 0)
+            else:
+                conn.execute(
+                    """UPDATE discovery.source SET failures = failures + 1, needs_refresh = true, last_error = %s,
+                       retry_until = now() + make_interval(secs => %s), due = now() + make_interval(secs => %s) WHERE name = %s""",
+                    (error, retry_seconds, retry_seconds, claim.name),
+                )
+            return True
+
+    def commit(self, claim: Claim, page: Page) -> bool:
+        try:
+            with self.connection() as conn:
+                state: Final = self._consume(conn, claim)
+                if not state:
+                    return False
+                count: Final = state["pages"] + 1
+                digest: Final = hashlib.sha256(page.cursor.encode()).hexdigest() if page.cursor else None
+                if digest and (count >= MAX_PAGES or digest in state["seen"]):
+                    reason: Final = "invalid_page" if digest in state["seen"] else "page_limit"
+                    self._finish(conn, claim, reason, count - 1)
+                    return False
+                if page.agents:
+                    with conn.cursor() as cur:
+                        cur.executemany(
+                            "INSERT INTO discovery.agent (scan, external_id, name, version) VALUES (%s,%s,%s,%s)",
+                            [(claim.scan, a.external_id, a.name, a.version) for a in page.agents],
+                        )
+                if not digest:
+                    self._finish(conn, claim, None, count)
+                else:
+                    conn.execute(
+                        """UPDATE discovery.source SET continuation = %s, seen = array_append(seen,%s),
+                           pages = %s, due = now(), failures = 0, last_error = NULL WHERE name = %s""",
+                        (page.cursor, digest, count, claim.name),
+                    )
+                    conn.execute("UPDATE discovery.run SET pages = %s WHERE id = %s", (count, claim.scan))
+                return True
+        except UniqueViolation:
+            self.fail(claim, "invalid_page")
+            return False
+
+    def collect(self) -> None:
+        with self.connection() as conn:
+            conn.execute(
+                """DELETE FROM discovery.agent WHERE (scan, external_id) IN (
+                       SELECT a.scan, a.external_id FROM discovery.run r
+                       JOIN discovery.source s ON s.name = r.source
+                       JOIN discovery.agent a ON a.scan = r.id
+                       WHERE r.finished_at IS NOT NULL AND r.id IS DISTINCT FROM s.active_scan LIMIT 1000)"""
+            )
+            conn.execute(
+                """DELETE FROM discovery.run WHERE id IN (
+                       SELECT r.id FROM discovery.run r JOIN discovery.source s ON s.name = r.source
+                       WHERE NOT s.retired AND r.finished_at < now() - interval '7 days' AND r.id IS DISTINCT FROM s.active_scan
+                       AND NOT EXISTS (SELECT 1 FROM discovery.agent WHERE scan = r.id) LIMIT 100)"""
+            )
+            conn.execute(
+                """DELETE FROM discovery.cooldown WHERE deadline <= now() AND scope IN (
+                       SELECT scope FROM discovery.cooldown WHERE deadline <= now() ORDER BY deadline LIMIT 100)"""
+            )
+            conn.execute(
+                """INSERT INTO discovery.worker_progress VALUES (%s, clock_timestamp())
+                   ON CONFLICT (worker_group) DO UPDATE SET completed_at = excluded.completed_at""",
+                (self.worker_group,),
+            )
+
+    def ready(self) -> bool:
+        if self.last_tick is not None and time.monotonic() - self.last_tick > 60:
+            return False
+        with self.connection() as conn:
+            return (
+                conn.execute(
+                    """SELECT 1 FROM discovery.worker_progress WHERE worker_group = %s
+                   AND completed_at >= clock_timestamp() - interval '60 seconds'""",
+                    (self.worker_group,),
+                ).fetchone()
+                is not None
+            )

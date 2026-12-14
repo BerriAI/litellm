@@ -24,4 +24,6 @@ initdb -D "$temp/db" -U "$PGUSER" --auth-local=trust --auth-host=reject -E UTF8 
 pg_ctl -D "$temp/db" -o "-p $PGPORT -k $PGHOST -c listen_addresses='' -F" -l "$temp/pg.log" start >/dev/null
 createdb "$PGDATABASE"
 cd "$temp"
-python -m pytest --noconftest -q "$root/tests/unit/proxy/agent_endpoints/test_discovery_contracts.py" "$here/test_store.py"
+python "$here/prove.py"
+node "$here/verify.mjs"
+python -m pytest --noconftest -q "$root/tests/unit/proxy/agent_endpoints/test_discovery_contracts.py" "$here/test_store.py" "$here/test_inventory.py"
