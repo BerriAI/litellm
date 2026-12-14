@@ -6,6 +6,7 @@ import pytest
 from litellm.llms.cohere.embed.v1_transformation import CohereEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
 
+IMAGE = "data:image/png;base64," + "iVBORw0KGgo" * 400
 
 class TestCohereEmbeddingV1Transform:
     def setup_method(self):
@@ -213,15 +214,20 @@ class TestCohereEmbeddingV1Transform:
         self.encoding.encode.assert_called()
 
     @pytest.mark.parametrize(
-        ("body_key", "item", "expected_tokens"),
-        [("images", "data:image/png;base64," + "iVBORw0KGgo" * 400, 2047), ("texts", "a short sentence", 5)],
+        ("input", "expected_tokens"),
+        [
+            ([IMAGE], 2047),
+            (["a short sentence"], 5),
+            ([IMAGE, "a short sentence"], 2047),
+            (["a short sentence", IMAGE], 2047),
+        ],
     )
     def test_transform_response_counts_bedrock_billed_tokens_only_for_images(
-        self, body_key: str, item: str, expected_tokens: int
+        self, input: list[str], expected_tokens: int
     ):
         response = httpx.Response(
             200,
-            json={"id": "e1", body_key: [{}], "embeddings": [[0.1, 0.2]], "response_type": "embeddings_floats"},
+            json={"id": "e1", "embeddings": [[0.1, 0.2]] * len(input), "response_type": "embeddings_floats"},
             headers={"x-amzn-bedrock-input-token-count": "2047"},
         )
 
@@ -229,11 +235,11 @@ class TestCohereEmbeddingV1Transform:
             response=response,
             api_key=None,
             logging_obj=self.logging_obj,
-            data={body_key: [item], "input_type": "image" if body_key == "images" else "search_document"},
+            data=self.config.transform_request(model="cohere.embed-v4:0", input=input, inference_params={}),
             model_response=EmbeddingResponse(),
             model="cohere.embed-v4:0",
             encoding=self.encoding,
-            input=[item],
+            input=input,
         )
 
         assert result.usage is not None

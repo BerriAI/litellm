@@ -27,8 +27,12 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.base_llm import BaseEmbeddingConfig
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.bedrock import (
+    CohereEmbeddingImageContent,
+    CohereEmbeddingImageUrl,
+    CohereEmbeddingInput,
     CohereEmbeddingRequest,
     CohereEmbeddingRequestWithModel,
+    CohereEmbeddingTextContent,
 )
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse, PromptTokensDetailsWrapper, Usage
@@ -160,6 +164,30 @@ def cohere_embedding_response(
     )
 
 
+def _cohere_embedding_content(item: str, is_image: bool) -> CohereEmbeddingTextContent | CohereEmbeddingImageContent:
+    if is_image:
+        return CohereEmbeddingImageContent(type="image_url", image_url=CohereEmbeddingImageUrl(url=item))
+    return CohereEmbeddingTextContent(type="text", text=item)
+
+
+def cohere_embedding_request(model: str, input: Sequence[str]) -> CohereEmbeddingRequestWithModel:
+    image_flags: Final = tuple(map(is_base64_encoded, input))
+    if not any(image_flags):
+        return CohereEmbeddingRequestWithModel(
+            model=model, texts=list(input), input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE
+        )
+    if all(image_flags):
+        return CohereEmbeddingRequestWithModel(model=model, images=list(input), input_type="image")
+    return CohereEmbeddingRequestWithModel(
+        model=model,
+        inputs=tuple(
+            CohereEmbeddingInput(content=(_cohere_embedding_content(item, is_image),))
+            for item, is_image in zip(input, image_flags, strict=True)
+        ),
+        input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    )
+
+
 class CohereEmbeddingConfig(BaseEmbeddingConfig):
     """
     Reference: https://docs.cohere.com/v2/reference/embed
@@ -228,23 +256,7 @@ class CohereEmbeddingConfig(BaseEmbeddingConfig):
     def _transform_request(
         self, model: str, input: list[str], inference_params: Mapping[str, object]
     ) -> CohereEmbeddingRequestWithModel:
-        is_encoded = False
-        for input_str in input:
-            is_encoded = is_base64_encoded(input_str)
-
-        if is_encoded:  # check if string is b64 encoded image or not
-            transformed_request = CohereEmbeddingRequestWithModel(
-                model=model,
-                images=input,
-                input_type="image",
-            )
-        else:
-            transformed_request = CohereEmbeddingRequestWithModel(
-                model=model,
-                texts=input,
-                input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
-            )
-
+        transformed_request: Final = cohere_embedding_request(model, input)
         for k, v in inference_params.items():
             transformed_request[k] = v
 

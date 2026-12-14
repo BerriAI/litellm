@@ -447,6 +447,35 @@ async def test_cohere_embed_v4_image_embedding(respx_mock: respx.MockRouter, syn
     assert response.data == [{"object": "embedding", "index": 0, "embedding": [0.125, -0.375]}]
 
 
+ONE_PIXEL_PNG_CONTENT: Final = {"type": "image_url", "image_url": {"url": ONE_PIXEL_PNG}}
+CAPTION_CONTENT: Final = {"type": "text", "text": "a red pixel"}
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("embed_input", "expected_contents"),
+    [
+        ([ONE_PIXEL_PNG, "a red pixel"], [ONE_PIXEL_PNG_CONTENT, CAPTION_CONTENT]),
+        (["a red pixel", ONE_PIXEL_PNG], [CAPTION_CONTENT, ONE_PIXEL_PNG_CONTENT]),
+    ],
+)
+async def test_cohere_embed_v4_sends_a_mixed_image_and_text_list_as_inputs_in_order(
+    respx_mock: respx.MockRouter, embed_input: list[str], expected_contents: list[dict[str, object]]
+) -> None:
+    route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response([[0.1, 0.2], [0.3, 0.4]], []))
+    )
+
+    await _embed(False, input=embed_input)
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "embed-v4.0",
+        "inputs": [{"content": [content]} for content in expected_contents],
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    }
+
+
 @pytest.mark.parametrize(
     ("cohere_api_base", "expected_url"),
     [

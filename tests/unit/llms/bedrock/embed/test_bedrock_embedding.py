@@ -2705,6 +2705,31 @@ def test_bedrock_cohere_image_embedding_keeps_its_input_type_over_extra_body(res
     assert sent_body(extra_body={"input_type": "search_query"}) == default_body
 
 
+def test_bedrock_cohere_mixed_image_and_text_embedding_sends_inputs_with_the_extra_body_input_type(
+    respx_mock: respx.MockRouter,
+) -> None:
+    model_id: Final = "cohere.embed-v4:0"
+    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke").mock(
+        return_value=httpx.Response(200, json=cohere_embedding_response)
+    )
+
+    litellm.embedding(
+        model=f"bedrock/{model_id}",
+        input=["a caption", img_base_64],
+        api_key="test-bearer-token",
+        aws_region_name="us-east-1",
+        extra_body={"input_type": "search_query"},
+    )
+
+    assert json.loads(route.calls.last.request.read()) == {
+        "inputs": [
+            {"content": [{"type": "text", "text": "a caption"}]},
+            {"content": [{"type": "image_url", "image_url": {"url": img_base_64}}]},
+        ],
+        "input_type": "search_query",
+    }
+
+
 def test_bedrock_titan_multimodal_extra_body_settings_join_the_generated_embedding_config(
     respx_mock: respx.MockRouter,
 ) -> None:

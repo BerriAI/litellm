@@ -176,7 +176,7 @@ def _caller_values_for_defaults(
     if provider == "twelvelabs" and is_marengo_3_model(model):
         marengo_3_fields: Final = {**extra_body, **_fields(extra_body.get("modelInput"))}
         return {k: marengo_3_fields[k] for k in _MARENGO_3_PLACED_FIELDS if k in marengo_3_fields}
-    if provider == "cohere" and any(is_base64_encoded(item) for item in input):
+    if provider == "cohere" and input and all(map(is_base64_encoded, input)):
         return {}
     source: Final = (
         _nova_options(_nova_model_input(extra_body))
