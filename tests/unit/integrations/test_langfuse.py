@@ -1877,7 +1877,8 @@ def test_session_header_trace_provenance(headers, metadata, expected_id, level):
             assert span.attributes.get("session.id") == headers.get(
                 "langfuse_session_id", original_metadata.get("session_id")
             )
-        assert data["metadata"] == original_metadata
+        steering = {key[len("langfuse_") :]: value for key, value in headers.items() if key.startswith("langfuse_")}
+        assert data["metadata"] == {**original_metadata, **steering}
 
 
 def test_session_header_trace_without_call_id_keeps_session_alias():
@@ -2001,13 +2002,13 @@ def test_tags_header_leaves_the_request_tags_the_next_router_attempt_reuses():
     request_metadata: Final = {"tags": ["team:a"]}
     litellm_params: Final = {
         "metadata": request_metadata,
-        "proxy_server_request": {"headers": {"langfuse_tags": "org:x,agent:y"}},
+        "proxy_server_request": {"headers": {"langfuse_tags": "org:x,,agent:y", "langfuse_session_id": "s-1"}},
     }
 
     logged: Final = LangFuseLogger.add_metadata_from_header(litellm_params, request_metadata)
 
-    assert logged["tags"] == "org:x,agent:y"
-    assert litellm_params["metadata"] == {"tags": ["team:a"]}
+    assert LangFuseLogger._get_langfuse_tags(None, logged) == ["org:x", "agent:y"]
+    assert litellm_params["metadata"] == {"tags": ["team:a"], "session_id": "s-1"}
 
 
 def test_mask_input_header_false_keeps_the_prompt():

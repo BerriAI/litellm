@@ -126,7 +126,7 @@ def caller_tag_list(value: object) -> tuple[str, ...]:
     if isinstance(parsed, list):
         return tuple(tag if isinstance(tag, str) else json.dumps(tag, default=str) for tag in parsed)
     if isinstance(parsed, str) and parsed:
-        return tuple(tag.strip() for tag in parsed.split(",")) if "," in parsed else (parsed,)
+        return tuple(tag for tag in (part.strip() for part in parsed.split(",")) if tag) if "," in parsed else (parsed,)
     return ()
 
 
@@ -503,8 +503,9 @@ class LangFuseLogger:
     @staticmethod
     def add_metadata_from_header(litellm_params: dict, metadata: dict) -> dict[str, object]:
         """
-        Returns the metadata with proxy request headers that start with "langfuse_" laid over it.
-        The request's own metadata is left as it is, since the router reuses it for the next attempt.
+        Adds metadata from proxy request headers to Langfuse logging if keys start with "langfuse_"
+        and overwrites litellm_params.metadata if already included. The header's `tags` are only returned,
+        since the router appends to the request's own tag list on the next attempt.
 
         For example if you want to append your trace to an existing `trace_id` via header, send
         `headers: { ..., langfuse_existing_trace_id: your-existing-trace-id }` via proxy request.
@@ -521,13 +522,18 @@ class LangFuseLogger:
             for header, value in proxy_headers.items()
             if header.startswith("langfuse_")
         }
-        for trace_param_key in header_metadata:
-            if metadata is not None and trace_param_key in metadata:
+        if metadata is None:
+            return header_metadata
+
+        for trace_param_key, value in header_metadata.items():
+            if trace_param_key in metadata:
                 verbose_logger.warning("Overwriting Langfuse `%s` from request header", trace_param_key)
             else:
                 verbose_logger.debug("Found Langfuse `%s` in request header", trace_param_key)
+            if trace_param_key != "tags":
+                metadata[trace_param_key] = value
 
-        return {**(metadata or {}), **header_metadata}
+        return {**metadata, **header_metadata}
 
     def log_event_on_langfuse(
         self,
