@@ -105,6 +105,11 @@ class Inventory(Store):
             ),
         )
 
+    def defer(self, claim: Claim) -> None:
+        with self.connection() as conn:
+            if self._consume(conn, claim):
+                conn.execute("UPDATE discovery.source SET due = clock_timestamp() WHERE name = %s", (claim.name,))
+
     def fail(self, claim: Claim, error: str, retry_seconds: int | None = None) -> bool:
         with self.connection() as conn:
             state: Final = self._consume(conn, claim)
