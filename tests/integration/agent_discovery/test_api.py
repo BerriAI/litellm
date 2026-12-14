@@ -70,7 +70,9 @@ def test_declarative_source_and_read_only_inventory(client: TestClient) -> None:
     assert client.get("/v1/agents").status_code == 404
     assert client.put(path, json={**BODY, "enabled": False}).status_code == 200
     assert client.post(path + "/sync").status_code == 409
-    assert client.delete(path).status_code == 200
+    assert client.delete(path).status_code == 422
+    revision = client.get(path).json()["revision"]
+    assert client.delete(path, params={"expected_revision": revision}).status_code == 200
     assert client.get(path).status_code == 404
 
 
@@ -166,7 +168,9 @@ def test_source_list_is_bounded_and_ordered(client: TestClient) -> None:
     result = client.get(path + "&generation=" + generation)
     assert [row["name"] for row in result.json()["data"]] == ["blue"]
     assert client.get(ROOT + "/sources?limit=101").status_code == 422
-    assert client.delete(ROOT + "/sources/azure").status_code == 200
+    azure = ROOT + "/sources/azure"
+    revision = client.get(azure).json()["revision"]
+    assert client.delete(azure, params={"expected_revision": revision}).status_code == 200
     assert client.get(path + "&generation=" + generation).status_code == 409
     first = client.get(ROOT + "/sources?limit=1&generation=" + generation).json()
     assert first["generation"] != generation
@@ -272,6 +276,10 @@ def test_manual_revisions_fence_stale_put_and_recreation(client: TestClient) -> 
     update = {**BODY, "interval_seconds": 120}
     assert client.put(conditional, json=update).status_code == 200
     assert client.put(conditional, json=BODY).status_code == 409
-    assert client.delete(path).status_code == 200
+    assert client.delete(conditional).status_code == 409
+    current = client.get(path).json()["revision"]
+    assert client.delete(path, params={"expected_revision": current}).status_code == 200
     assert client.put(path, json=BODY).is_success
     assert client.put(conditional, json=update).status_code == 409
+    assert client.delete(path, params={"expected_revision": current}).status_code == 409
+    assert client.get(path).status_code == 200

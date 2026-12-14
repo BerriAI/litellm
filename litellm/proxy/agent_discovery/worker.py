@@ -52,8 +52,11 @@ class Batch:
         for _ in range(MAX_PAGES_PER_TICK):
             if time.monotonic() >= deadline:
                 break
-            claim = self._store.claim()
+            claim: Final = self._store.claim()
             if not claim:
+                break
+            if time.monotonic() >= deadline:
+                self._store.fail(claim, "unavailable", 5)
                 break
             try:
                 page = self._fetch(claim.source, claim.cursor)
