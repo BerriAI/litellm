@@ -43,6 +43,7 @@ SELF_SERVE_BUDGET_POLICY_SETTING: Final = "self_serve_budget_policy"
 SelfServeBudgetPolicy: TypeAlias = Literal["disabled", "lower_only", "ceiling"]
 
 _STORED_WINDOWS: Final = TypeAdapter(list[BudgetLimitEntry])
+_STORED_METADATA: Final = TypeAdapter(dict[str, object])
 _POLICY: Final[TypeAdapter[SelfServeBudgetPolicy]] = TypeAdapter(SelfServeBudgetPolicy)
 
 
@@ -114,6 +115,16 @@ def _changes_budget_id(data: UpdateKeyRequest, existing: LiteLLM_VerificationTok
     return "budget_id" in data.model_fields_set and data.budget_id != existing.budget_id
 
 
+def _changes_temp_budget(data: UpdateKeyRequest, existing: LiteLLM_VerificationToken) -> bool:
+    """A null temp field is dropped before the metadata write, so only a sent value can change the stored one."""
+    stored: Final = _STORED_METADATA.validate_python(existing.metadata or {})  # pyright: ignore[reportUnknownMemberType]  # stored metadata is a bare dict
+    return (
+        data.temp_budget_increase is not None and data.temp_budget_increase != stored.get("temp_budget_increase")
+    ) or (
+        data.temp_budget_expiry is not None and data.temp_budget_expiry.isoformat() != stored.get("temp_budget_expiry")
+    )
+
+
 def _budget_duration_change(data: UpdateKeyRequest, existing: LiteLLM_VerificationToken) -> _FieldChange:
     """
     Any new `budget_duration` restarts the reset schedule from now, so only clearing it tightens the
@@ -155,6 +166,7 @@ def classify_key_budget_change(data: UpdateKeyRequest, existing: LiteLLM_Verific
         or "soft_budget" in data.model_fields_set
         or overrides_linked_budget
         or _changes_budget_id(data, existing)
+        or _changes_temp_budget(data, existing)
     ):
         return KeyBudgetAdminOnly()
     changes: Final = frozenset(
