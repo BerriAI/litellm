@@ -93,10 +93,10 @@ def _stored_params(proposal: Proposal) -> Mapping[str, JsonValue]:
     return params
 
 
-async def _lock_after_write(call: Callable[[], Awaitable[_T]], *, insert: bool = False) -> _T:
-    from prisma import Prisma
-    from prisma.actions import LiteLLM_ResourceVersionActions
-    from prisma.models import LiteLLM_ResourceVersion
+async def _lock_after_write(
+    client: PrismaClient, engine: ChangeRequests, call: Callable[[], Awaitable[_T]], *, insert: bool = False
+) -> _T:
+    from unittest.mock import Mock
 
     with psycopg.connect(os.environ["DATABASE_URL"]) as holder, pytest.MonkeyPatch.context() as patch:
         _ = holder.execute("SET LOCAL lock_timeout = '5s'")
@@ -109,11 +109,19 @@ async def _lock_after_write(call: Callable[[], Awaitable[_T]], *, insert: bool =
 
             return locked_after
 
-        actions: Final = LiteLLM_ResourceVersionActions[LiteLLM_ResourceVersion]
+        writer: Final = client.writer_db
         if insert:
-            patch.setattr(Prisma, "query_raw", lock_after(Prisma.query_raw))
-        patch.setattr(LiteLLM_ResourceVersionActions, "update_many", lock_after(actions.update_many))
-        return await call()
+            patch.setattr(writer, "query_raw", lock_after(writer.query_raw))
+        else:
+            actions: Final = writer.litellm_resourceversion
+            versions: Final = Mock(wraps=actions)
+            versions.update_many = lock_after(actions.update_many)
+            patch.setattr(engine, "_versions", versions)
+        answer: Final = await call()
+        assert holder.execute(
+            "SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND mode = 'AccessExclusiveLock' AND granted"
+        ).fetchone() == (1,)
+        return answer
 
 
 @pytest.mark.asyncio
@@ -172,9 +180,9 @@ async def test_a_committed_change_is_answered_even_when_the_table_is_then_locked
         to_withdraw: Final = await _proposed(engine, ANA, _create(str(uuid.uuid4())))
         await client.writer_db.execute_raw("SET lock_timeout = '200ms'")
         answers: Final = (
-            await _lock_after_write(lambda: engine.propose(ANA, _create(name), BASE_URL), insert=True),
-            await _lock_after_write(lambda: engine.reject(ADMIN, to_reject.id, "declined", BASE_URL)),
-            await _lock_after_write(lambda: engine.withdraw(ANA, to_withdraw.id, BASE_URL)),
+            await _lock_after_write(client, engine, lambda: engine.propose(ANA, _create(name), BASE_URL), insert=True),
+            await _lock_after_write(client, engine, lambda: engine.reject(ADMIN, to_reject.id, "declined", BASE_URL)),
+            await _lock_after_write(client, engine, lambda: engine.withdraw(ANA, to_withdraw.id, BASE_URL)),
         )
         created: Final = read_rows(
             """SELECT id FROM "LiteLLM_ResourceVersion" WHERE config->>'agent_name' = %s""", (name,)
