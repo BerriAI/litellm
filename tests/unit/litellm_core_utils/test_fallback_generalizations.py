@@ -10,7 +10,7 @@ resolution (get_model_info) including the shipped rules in the bundled cost map.
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Final
 
@@ -606,6 +606,44 @@ def test_shipped_rules_flag_unmapped_claude_5_and_later_as_thinking_by_default(
 
 
 @pytest.mark.parametrize(
+    ("model", "provider", "xhigh"),
+    [
+        ("claude-newfamily-7", "anthropic", True),
+        ("claude-newfamily-7.1", "anthropic", True),
+        ("us.anthropic.claude-newfamily-7-v1:0", "bedrock", True),
+        ("claude-newfamily-7@20270101", "vertex_ai", True),
+        ("claude-newfamily-4-6", "anthropic", None),
+        ("claude-newfamily-41", "anthropic", None),
+    ],
+)
+def test_shipped_rules_let_unmapped_claude_5_and_later_accept_xhigh_effort(
+    shipped_cost_map: None, model: str, provider: str, xhigh: bool | None
+) -> None:
+    assert model not in litellm.model_cost
+    info: Final = litellm.get_model_info(model, custom_llm_provider=provider)
+    assert info.get("supports_xhigh_reasoning_effort") is xhigh
+
+
+@pytest.mark.parametrize(
+    "cost_map_path",
+    ["model_prices_and_context_window.json", "litellm/model_prices_and_context_window_backup.json"],
+)
+def test_shipped_claude_rows_that_declare_xhigh_agree_with_the_xhigh_rule(cost_map_path: str) -> None:
+    document: Final = json.loads((REPO_ROOT / cost_map_path).read_text())
+    rule: Final = next(
+        rule for rule in document["fallback_generalizations"]["rules"] if rule["name"] == "claude-xhigh-effort"
+    )
+    pattern: Final = re.compile(rule["pattern"], re.IGNORECASE)
+    flag: Final = "supports_xhigh_reasoning_effort"
+    granted: Final = rule["model_info"][flag]
+    declared: Final = {
+        key: row[flag] for key, row in document.items() if isinstance(row, dict) and flag in row and pattern.search(key)
+    }
+    assert declared
+    assert {key: value for key, value in declared.items() if value != granted} == {}
+
+
+@pytest.mark.parametrize(
     "model,provider",
     [
         ("claude-opus-4-9@20260101", "vertex_ai"),
@@ -1115,3 +1153,84 @@ def test_shipped_claude_baseline_leaves_other_providers_entries_unfilled(shipped
         info = litellm.get_model_info(key)
         missing = baseline.keys() - entry.keys()
         assert {field: info.get(field) for field in missing} == dict.fromkeys(missing), key
+
+
+@pytest.fixture
+def openrouter_cost_map(
+    shipped_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[dict[str, dict[str, object]]]:
+    model_cost: Final[dict[str, dict[str, object]]] = {}
+    with monkeypatch.context() as patch:
+        patch.setattr(litellm, "model_cost", model_cost)
+        yield model_cost
+
+
+@pytest.mark.usefixtures("openrouter_cost_map")
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openrouter/z-ai/glm-5.3",
+        "openrouter/z-ai/glm-5.3-flash",
+        "openrouter/z-ai/glm-5.4",
+        "openrouter/deepseek/deepseek-v4.1-flash",
+        "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        "openrouter/moonshotai/kimi-k3",
+        "openrouter/moonshotai/kimi-k3.1-pro",
+        "openrouter/xiaomi/mimo-v2.6-pro",
+        "openrouter/meta/muse-spark-open",
+        "openrouter/z-ai/glm-5.9",
+    ],
+)
+def test_shipped_openrouter_reasoning_families_flag_unmapped_ids(model: str) -> None:
+    info = litellm.get_model_info(model)
+    assert info["litellm_provider"] == "openrouter"
+    assert info["supports_reasoning"] is True
+    assert info["input_cost_per_token"] == 0
+    assert info.get("supports_xhigh_reasoning_effort") is None
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openrouter/cloudflare/clef",
+        "openrouter/jaredpalmer/kev-4b",
+        "openrouter/respan/span-01-lite",
+    ],
+)
+def test_shipped_openrouter_reasoning_families_leave_other_mapped_ids_alone(
+    openrouter_cost_map: dict[str, dict[str, object]], model: str
+) -> None:
+    openrouter_cost_map[model] = {"litellm_provider": "openrouter", "mode": "chat"}
+    assert litellm.get_model_info(model).get("supports_reasoning") is None
+
+
+@pytest.mark.usefixtures("openrouter_cost_map")
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openrouter/z-ai/glm-4.6",
+        "openrouter/moonshotai/kimi-k2",
+        "openrouter/xiaomi/mimo-v1",
+    ],
+)
+def test_shipped_openrouter_reasoning_families_leave_earlier_ids_unmapped(model: str) -> None:
+    with pytest.raises(litellm.ModelNotMappedError):
+        litellm.get_model_info(model)
+
+
+def test_shipped_openrouter_reasoning_family_fills_a_mapped_partial_row(
+    openrouter_cost_map: dict[str, dict[str, object]],
+) -> None:
+    key: Final = "openrouter/z-ai/glm-5.3"
+    openrouter_cost_map[key] = {"litellm_provider": "openrouter", "mode": "chat", "max_input_tokens": 1234}
+    info = litellm.get_model_info(key)
+    assert info["supports_reasoning"] is True
+    assert info["max_input_tokens"] == 1234
+
+
+def test_shipped_openrouter_reasoning_family_keeps_an_explicit_false(
+    openrouter_cost_map: dict[str, dict[str, object]],
+) -> None:
+    key: Final = "openrouter/z-ai/glm-5.3"
+    openrouter_cost_map[key] = {"litellm_provider": "openrouter", "mode": "chat", "supports_reasoning": False}
+    assert litellm.get_model_info(key)["supports_reasoning"] is False

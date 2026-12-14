@@ -9,6 +9,7 @@ from litellm.constants import (
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     REPLICATE_MODEL_NAME_WITH_ID_LENGTH,
     TOGETHER_AI_API_KEY_ENV_VARS,
+    ZOOM_AI_DEFAULT_API_BASE,
 )
 from litellm.litellm_core_utils.fallback_generalizations import (
     match_routing_generalization,
@@ -66,6 +67,16 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
         return True
     url_path: Final = parsed_url.path.rstrip("/")
     return url_path == endpoint_path or url_path.startswith(endpoint_path + "/")
+
+
+def _is_default_https_origin(api_base: str) -> bool:
+    """True when ``api_base`` is HTTPS on the default port, the only origin a provider is inferred for."""
+    parsed: Final = urlparse(api_base if "://" in api_base else f"https://{api_base}")
+    try:
+        port: Final = parsed.port
+    except ValueError:
+        return False
+    return parsed.scheme.lower() == "https" and port in (None, 443)
 
 
 def is_openai_compatible_endpoint(api_base: str) -> bool:
@@ -438,9 +449,12 @@ def _get_llm_provider(
                     elif endpoint == "https://api.inceptionlabs.ai/v1":
                         custom_llm_provider = "inception"
                         dynamic_api_key = get_secret_str("INCEPTION_API_KEY")
-                    elif endpoint == "https://api.hyperbolic.xyz/v1":
+                    elif endpoint in (
+                        "https://api.hyperbolic.ai/inference/v1",
+                        "https://api.hyperbolic.xyz/v1",
+                    ) and _is_default_https_origin(api_base):
                         custom_llm_provider = "hyperbolic"
-                        dynamic_api_key = get_secret_str("HYPERBOLIC_API_KEY")
+                        dynamic_api_key = api_key or get_secret_str("HYPERBOLIC_API_KEY")
                     elif endpoint == "https://ai-gateway.vercel.sh/v1":
                         custom_llm_provider = "vercel_ai_gateway"
                         dynamic_api_key = get_secret_str("VERCEL_AI_GATEWAY_API_KEY")
@@ -574,8 +588,6 @@ def _get_llm_provider(
             custom_llm_provider = "compactifai"
         elif model.startswith("ovhcloud/"):
             custom_llm_provider = "ovhcloud"
-        elif model.startswith("lemonade/"):
-            custom_llm_provider = "lemonade"
         elif model.startswith("clarifai/"):
             custom_llm_provider = "clarifai"
         elif model.startswith("amazon_nova"):
@@ -722,6 +734,11 @@ def _get_openai_compatible_provider_info(
     elif custom_llm_provider == "soniox":
         api_base = api_base or get_secret_str("SONIOX_API_BASE") or "https://api.soniox.com"
         dynamic_api_key = api_key or get_secret_str("SONIOX_API_KEY")
+    elif custom_llm_provider == "zoom_ai":
+        api_base = (  # rebind-ok: mirrors sibling provider branches
+            api_base or get_secret_str("ZOOM_AI_API_BASE") or ZOOM_AI_DEFAULT_API_BASE
+        )
+        dynamic_api_key = api_key or get_secret_str("ZOOM_AI_API_KEY")  # rebind-ok: mirrors sibling provider branches
     elif custom_llm_provider == "cerebras":
         api_base = api_base or get_secret("CEREBRAS_API_BASE") or "https://api.cerebras.ai/v1"
         dynamic_api_key = api_key or get_secret_str("CEREBRAS_API_KEY")
@@ -803,6 +820,8 @@ def _get_openai_compatible_provider_info(
             dynamic_api_key,
         ) = litellm.FireworksAIConfig().get_openai_compatible_provider_info(api_base=api_base, api_key=api_key)
     elif custom_llm_provider == "azure_ai":
+        from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
+
         (
             api_base,
             dynamic_api_key,
@@ -812,7 +831,8 @@ def _get_openai_compatible_provider_info(
             api_base,
             api_key,
             custom_llm_provider,
-            chat_has_explicit_entra=azure_chat_has_explicit_entra,
+            chat_has_explicit_entra=azure_chat_has_explicit_entra
+            or has_explicit_azure_entra_credentials(litellm_params),
         )
     elif custom_llm_provider == "github":
         api_base = (

@@ -9,6 +9,7 @@ Claude Code session binding's guards.
 """
 
 import asyncio
+import logging
 import time
 from collections.abc import Mapping
 from typing import Final
@@ -18,7 +19,7 @@ import pytest
 import litellm
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.types.router import AllowedFailsPolicy, RouterRateLimitError
-from tests.unit.test_router.core.scripted_host import ScriptedHost, auth_error, deployment, rate_limit
+from tests.unit.test_router.core.scripted_host import ScriptedHost, auth_error, deployment, rate_limit, server_error
 from tests.unit.test_router.core.selection_helpers import MESSAGES, MakeCore, ids_of, picked_ids
 from tests.unit.test_router.core.test_selection_characterization_prerouting import (
     HARD_MESSAGES,
@@ -388,6 +389,150 @@ async def test_a_tier_reasoning_effort_removes_the_callers_other_effort_carriers
     assert request["output_config"] == {"format": "json"}
     assert "reasoning" not in request
     assert request["max_completion_tokens"] == 100
+
+
+CLEAR_THINKING_EDIT: Final = {"type": "clear_thinking_20251015", "keep": "all"}
+CLEAR_TOOL_USES_EDIT: Final = {"type": "clear_tool_uses_20250919"}
+
+
+SONNET_4_6: Final = "anthropic/claude-sonnet-4-6"
+BEDROCK_INVOKE_SONNET_4_6: Final = "bedrock/us.anthropic.claude-sonnet-4-6"
+ADAPTIVE: Final = {"thinking": {"type": "adaptive"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("small_deployments", "reasoning_effort", "client_thinking", "keeps_edit"),
+    [
+        pytest.param(((SONNET_4_6, 1),), "none", ADAPTIVE, False, id="none-over-requested-thinking"),
+        pytest.param((("anthropic/claude-sonnet-5", 1),), "none", {}, False, id="none-over-default-thinking"),
+        pytest.param(((SONNET_4_6, 1),), "none", {}, False, id="none-without-client-thinking"),
+        pytest.param(
+            ((SONNET_4_6, 1),), "none", {"thinking": {"type": "disabled"}}, False, id="none-over-disabled-thinking"
+        ),
+        pytest.param(((SONNET_4_6, 1),), "low", ADAPTIVE, True, id="low-keeps-thinking-on"),
+        pytest.param((("anthropic/claude-fable-5", 1),), "none", ADAPTIVE, True, id="always-on-model-still-thinks"),
+        pytest.param((("anthropic/claude-sonnet-5-5", 1),), "none", ADAPTIVE, False, id="none-maps-to-between-tools"),
+        pytest.param(((BEDROCK_INVOKE_SONNET_4_6, 1),), "none", ADAPTIVE, False, id="bedrock-invoke-follows-the-pin"),
+        pytest.param(
+            (("bedrock_mantle/claude-sonnet-4-6", 1),), "none", ADAPTIVE, False, id="bedrock-mantle-follows-the-pin"
+        ),
+        pytest.param((("openai/gpt-5.6", 1),), "none", ADAPTIVE, True, id="provider-without-the-edit"),
+        pytest.param(
+            ((BEDROCK_INVOKE_SONNET_4_6, 0), ("anthropic/claude-fable-5", 1)),
+            "none",
+            ADAPTIVE,
+            True,
+            id="always-on-deployment-picked-beside-one-that-stops-thinking",
+        ),
+        pytest.param(
+            ((BEDROCK_INVOKE_SONNET_4_6, 1), ("anthropic/claude-fable-5", 0)),
+            "none",
+            ADAPTIVE,
+            False,
+            id="deployment-that-stops-thinking-picked-beside-an-always-on-one",
+        ),
+    ],
+)
+async def test_a_tier_pinning_effort_none_removes_the_clear_thinking_edit_where_the_picked_deployment_stops_thinking(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    small_deployments: tuple[tuple[str, float], ...],
+    reasoning_effort: str,
+    client_thinking: Mapping[str, object],
+    keeps_edit: bool,
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            *(
+                deployment("small", f"s{index}", model=model, weight=weight)
+                for index, (model, weight) in enumerate(small_deployments)
+            ),
+            deployment("big", "b"),
+            _complexity_router(tiers=_pinned(reasoning_effort=reasoning_effort)),
+        ]
+    )
+    await core.acompletion(  # pyright: ignore[reportUnknownMemberType]  # the core's untyped endpoint surface
+        model="smart",
+        messages=MESSAGES,
+        **client_thinking,
+        context_management={"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+    )
+    sent: Final = host.calls[0].kwargs
+    assert sent["reasoning_effort"] == reasoning_effort
+    assert sent["context_management"] == {
+        "edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT] if keeps_edit else [CLEAR_TOOL_USES_EDIT]
+    }
+    assert "_effort_none_tier_pin" not in sent
+
+
+@pytest.mark.asyncio
+async def test_a_tier_pinning_effort_none_logs_the_clear_thinking_removal_once(
+    make_core: MakeCore, host: ScriptedHost, caplog: pytest.LogCaptureFixture
+) -> None:
+    core: Final = make_core(
+        model_list=[
+            deployment("small", "s0", model=SONNET_4_6),
+            deployment("big", "b"),
+            _complexity_router(tiers=_pinned(reasoning_effort="none")),
+        ]
+    )
+    with (
+        caplog.at_level(logging.WARNING, logger="LiteLLM"),
+        caplog.at_level(logging.WARNING, logger="LiteLLM Router"),
+    ):
+        await core.acompletion(  # pyright: ignore[reportUnknownMemberType]  # the core's untyped endpoint surface
+            model="smart",
+            messages=MESSAGES,
+            **ADAPTIVE,
+            context_management={"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        )
+
+    removals: Final = tuple(
+        record.getMessage() for record in caplog.records if "removed the clear_thinking" in record.getMessage()
+    )
+    assert host.calls[0].kwargs["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
+    assert len(removals) == 1, removals
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_effort", ["low", "high"])
+@pytest.mark.parametrize("effort_set_by", ["tier", "fallback entry"])
+async def test_a_fallback_setting_a_thinking_effort_keeps_the_clear_thinking_edit(
+    make_core: MakeCore, host: ScriptedHost, fallback_effort: str, effort_set_by: str
+) -> None:
+    fallback_target: Final = (
+        "smart-thinking" if effort_set_by == "tier" else {"model": "sonnet", "reasoning_effort": fallback_effort}
+    )
+    core: Final = make_core(
+        model_list=[
+            deployment("small", "s0", model="anthropic/claude-fable-5"),
+            deployment("big", "b"),
+            deployment("sonnet", "son", model=SONNET_4_6),
+            _complexity_router(tiers=_pinned(reasoning_effort="none")),
+            _complexity_router(
+                name="smart-thinking",
+                deployment_id="marker-thinking",
+                tiers={
+                    **TIERS,
+                    "SIMPLE": {"model_name": "sonnet", "litellm_params": {"reasoning_effort": fallback_effort}},
+                },
+            ),
+        ],
+        num_retries=0,
+        fallbacks=[{"smart": [fallback_target]}],
+    )
+    host.answer("anthropic/claude-fable-5", server_error())
+    await core.acompletion(  # pyright: ignore[reportUnknownMemberType]  # the core's untyped endpoint surface
+        model="smart",
+        messages=MESSAGES,
+        **ADAPTIVE,
+        context_management={"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+    )
+    fallback: Final = host.calls[-1]
+    assert fallback.model == SONNET_4_6
+    assert fallback.kwargs["reasoning_effort"] == fallback_effort
+    assert fallback.kwargs["context_management"] == {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}
 
 
 @pytest.mark.asyncio

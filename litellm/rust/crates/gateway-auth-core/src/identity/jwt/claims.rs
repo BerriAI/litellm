@@ -31,6 +31,9 @@ pub(crate) enum InternalClaim {
     CustomerMemberId,
     #[strum(serialize = "_litellm_customer_team_id")]
     CustomerTeamId,
+    /// The names of the claims OIDC UserInfo added, which the token itself does not carry.
+    #[strum(serialize = "_litellm_userinfo_claims")]
+    UserinfoClaims,
 }
 
 /// `get_nested_value(data, key_path)` with no default. Only objects are walked into.
@@ -356,6 +359,17 @@ pub fn user_info(claims: &Claims, settings: &JwtSettings) -> UserInfo {
         user_id: user_id(claims, settings, user_email.as_deref()),
         user_email,
         valid_user_email,
+    }
+}
+
+pub fn effective_user_id(
+    role: Option<RbacRole>,
+    object_id: Option<&str>,
+    user_id: Option<String>,
+) -> Option<String> {
+    match (role, object_id.filter(|id| !id.is_empty())) {
+        (Some(RbacRole::InternalUser), Some(id)) => Some(id.to_owned()),
+        _ => user_id,
     }
 }
 

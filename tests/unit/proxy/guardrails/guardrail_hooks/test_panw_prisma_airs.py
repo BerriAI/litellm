@@ -25,14 +25,21 @@ from mcp.types import CallToolResult, TextContent
 
 import litellm
 from litellm.caching import DualCache
+from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs import (
     PanwPrismaAirsHandler,
     initialize_guardrail,
 )
+from litellm.proxy.mcp_server.tool_catalog_guard import (
+    guardrails_skipped_on_openapi_tools,
+    unresolved_guardrails_reason,
+)
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
+from litellm.types.mcp import MCPTransport
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.utils import (
     ChatCompletionCustomToolCallPayload,
     ChatCompletionMessageCustomToolCall,
@@ -2074,6 +2081,69 @@ class TestPanwAirsShouldRunGuardrail:
         handler = make_handler(default_on=default_on, event_hook=event_hook)
         assert handler.should_run_guardrail(data, query_event) is expected
 
+    @pytest.mark.parametrize(
+        ("event_hook", "listed", "query_event", "expected"),
+        [
+            ("pre_call", ["test_panw_airs"], GuardrailEventHooks.pre_mcp_call, True),
+            ("during_call", ["test_panw_airs"], GuardrailEventHooks.during_mcp_call, True),
+            ("pre_call", ["other"], GuardrailEventHooks.pre_mcp_call, False),
+            ("pre_call", ["test_panw_airs"], GuardrailEventHooks.during_mcp_call, False),
+            ("post_call", ["test_panw_airs"], GuardrailEventHooks.post_mcp_call, False),
+        ],
+        ids=[
+            "listed_pre_call_mode_runs_for_pre_mcp_call",
+            "listed_during_call_mode_runs_for_during_mcp_call",
+            "another_guardrail_listed",
+            "pre_call_mode_does_not_run_for_during_mcp_call",
+            "post_call_mode_does_not_run_for_post_mcp_call",
+        ],
+    )
+    def test_server_listed_guardrail_maps_its_mode_onto_mcp_events_like_default_on(
+        self, event_hook: str, listed: Sequence[str], query_event: GuardrailEventHooks, expected: bool
+    ) -> None:
+        handler: Final = make_handler(default_on=False, event_hook=event_hook)
+        data: Final = _simple_data(**{MCP_SERVER_GUARDRAILS_KEY: list(listed)})
+        assert handler.should_run_guardrail(data, query_event) is expected
+
+    @pytest.mark.parametrize(
+        ("event_hook", "spec_path", "refused", "skipped"),
+        [
+            ("pre_call", None, False, ()),
+            ("during_call", None, False, ()),
+            ("post_call", None, True, ()),
+            ("pre_call", "https://tickets.example.invalid/openapi.json", False, ()),
+            ("during_call", "https://tickets.example.invalid/openapi.json", False, ("test_panw_airs",)),
+        ],
+        ids=[
+            "pre_call_mode_serves",
+            "during_call_mode_serves",
+            "post_call_mode_refuses",
+            "pre_call_mode_runs_on_openapi_tools",
+            "during_call_mode_is_skipped_on_openapi_tools",
+        ],
+    )
+    def test_server_listing_counts_a_mode_mapped_onto_mcp_events_as_runnable(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        event_hook: str,
+        spec_path: str | None,
+        refused: bool,
+        skipped: tuple[str, ...],
+    ) -> None:
+        monkeypatch.setattr(litellm, "callbacks", [make_handler(default_on=False, event_hook=event_hook)])
+        server: Final = MCPServer(
+            server_id="tickets-id",
+            name="tickets",
+            url="https://example.com/mcp",
+            transport=MCPTransport.http,
+            guardrails=("test_panw_airs",),
+            spec_path=spec_path,
+        )
+        assert (unresolved_guardrails_reason(server) is not None, guardrails_skipped_on_openapi_tools(server)) == (
+            refused,
+            skipped,
+        )
+
 
 class TestPanwAirsPostMcpCall:
     """Explicit MCP output scans use the existing AIRS response contract."""
@@ -3306,9 +3376,7 @@ class TestPanwAirsMcpToolEventScan:
         mock_server.server_id = "abc-123"
 
         with (
-            patch(
-                "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager"
-            ) as mock_manager,
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as mock_manager,
             patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api,
         ):
             mock_manager.get_mcp_server_by_id.return_value = mock_server
@@ -4838,6 +4906,35 @@ class TestPanwAirsLatestRoleMessageOnly:
             # Only the developer message (latest human-authored) should be scanned
             assert mock_api.call_count == 1
             assert mock_api.call_args.kwargs["content"] == "Developer instruction after user"
+
+    @pytest.mark.asyncio
+    async def test_latest_user_message_with_a_speech_style_is_the_only_one_scanned(self):
+        handler = make_handler(experimental_use_latest_role_message_only=True)
+        messages = [
+            {"role": "user", "content": "Earlier user question"},
+            {"role": "assistant", "content": "Assistant reply"},
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Latest question", "speech_metadata": {"style": "Whisper"}}],
+            },
+        ]
+        inputs: GenericGuardrailAPIInputs = {
+            "texts": ["Earlier user question", "Assistant reply", "Whisper", "Latest question"],
+            "structured_messages": messages,
+        }
+
+        with patch.object(handler, "_call_panw_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {"action": "allow", "category": "benign"}
+
+            await handler.apply_guardrail(
+                inputs=inputs,
+                request_data={"litellm_call_id": "test-call-id", "model": "gpt-4.1-mini", "messages": messages},
+                input_type="request",
+            )
+
+        scanned = "\n".join(str(call.kwargs["content"]) for call in mock_api.call_args_list)
+        assert "Whisper" in scanned and "Latest question" in scanned
+        assert "Earlier user question" not in scanned
 
 
 class TestPanwAirsLatestRoleMessageOnlyEveryRequestShape:
@@ -6612,9 +6709,7 @@ class TestPanwAirsServerToolCalls:
         return handler, transport
 
     @pytest.mark.asyncio
-    async def test_post_call_scan_sends_server_tool_call_query_to_airs(
-        self, user_api_key_dict: UserAPIKeyAuth
-    ) -> None:
+    async def test_post_call_scan_sends_server_tool_call_query_to_airs(self, user_api_key_dict: UserAPIKeyAuth) -> None:
         handler, transport = self._airs({"action": "allow", "category": "benign", "scan_id": "s1"})
         response: Final = self._response(
             ChatCompletionMessageToolCall(
