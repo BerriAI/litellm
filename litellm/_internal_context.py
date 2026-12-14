@@ -61,6 +61,16 @@ def retrying_call(*, retries_itself: bool) -> Generator[None]:
 
 
 @contextmanager
+def call_its_caller_never_retries() -> Generator[None]:
+    """Marks calls whose failure the enclosing call passes on unretried, so they apply the global retry setting."""
+    token: Final = inside_retrying_call.set(False)
+    try:
+        yield
+    finally:
+        inside_retrying_call.reset(token)
+
+
+@contextmanager
 def internal_sub_call(parent_request_id: str | None = None) -> Generator[None]:
     """A nested call the parent call logs and bills, so the parent must fold this call's cost into its own."""
     token: Final = is_internal_call.set(True)
