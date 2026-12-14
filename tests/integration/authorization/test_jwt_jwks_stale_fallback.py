@@ -1,8 +1,10 @@
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
@@ -12,10 +14,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 from pydantic import JsonValue, TypeAdapter
 
-from tests.integration._support.client import eventually, gateway_from_environment
+from tests.integration._support.client import Gateway, eventually, gateway_from_environment
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.process import owned_proxy
-from tests.integration._support.wire import Reply, Request, wire_server
+from tests.integration._support.redis_process import owned_redis
+from tests.integration._support.wire import Reply, Request, Wire, wire_server
 
 _KEY_ID: Final = "stale-fallback-signing-key"
 _PUBLIC_KEY_TTL_SECONDS: Final = 2
@@ -24,12 +27,15 @@ _DURING_REFRESH_TIMEOUT_SECONDS: Final = 3
 _JWK: Final = TypeAdapter(dict[str, JsonValue])
 
 
-def _proxy_config(directory: Path, public_key_ttl: int = _PUBLIC_KEY_TTL_SECONDS) -> Path:
+def _proxy_config(
+    directory: Path, public_key_ttl: int = _PUBLIC_KEY_TTL_SECONDS, shared_auth_cache: bool = False
+) -> Path:
     config: Final = directory / "jwt_jwks_stale_fallback_config.yaml"
     config.write_text(
         json.dumps(
             {
                 "model_list": (),
+                "litellm_settings": {"enable_redis_auth_cache": shared_auth_cache},
                 "general_settings": {
                     "master_key": "os.environ/LITELLM_MASTER_KEY",
                     "database_url": "os.environ/DATABASE_URL",
@@ -205,6 +211,124 @@ def test_jwt_request_during_a_refresh_after_a_refused_one_waits_and_is_denied(tm
             refreshing.result()[0].text,
             during.result()[0].text,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _HeldIdp:
+    refusing: threading.Event
+    holding: threading.Event
+    refresh_held: threading.Event
+    released: threading.Event
+
+
+def _held_idp_respond(private_key: rsa.RSAPrivateKey, idp: _HeldIdp) -> Callable[[Request], Reply]:
+    keys: Final = _signing_keys(private_key)
+
+    def respond(request: Request) -> Reply:
+        assert request.target == "/jwks"
+        if idp.holding.is_set():
+            idp.refresh_held.set()
+            _ = idp.released.wait(timeout=_DURING_REFRESH_TIMEOUT_SECONDS * 5)
+        if idp.refusing.is_set():
+            return Reply(status=404, body=b'{"error":"not found"}')
+        return Reply(body=keys)
+
+    return respond
+
+
+@contextmanager
+def _peers_sharing_the_auth_cache(
+    tmp_path: Path, respond: Callable[[Request], Reply]
+) -> Iterator[tuple[Gateway, Gateway, Wire]]:
+    with (
+        gateway_from_environment() as base,
+        owned_redis(tmp_path / "redis") as redis,
+        wire_server(respond) as jwks,
+    ):
+        shared: Final = {
+            "JWT_PUBLIC_KEY_URL": f"{jwks.url}/jwks",
+            "REDIS_HOST": redis.host,
+            "REDIS_PORT": str(redis.port),
+        }
+        config: Final = _proxy_config(tmp_path, _REFRESH_WINDOW_TTL_SECONDS, shared_auth_cache=True)
+        with (
+            owned_proxy(base, tmp_path / "first", shared, config=config) as first,
+            owned_proxy(base, tmp_path / "peer", shared, config=config) as peer,
+        ):
+            yield first, peer, jwks
+
+
+def test_jwt_request_on_a_peer_during_a_shared_jwks_refresh_is_served_the_stale_keys_without_waiting(
+    tmp_path: Path,
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token: Final = _admin_jwt(private_key)
+    idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
+    with (
+        _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+
+        def models_then_fetches() -> tuple[httpx.Response, int]:
+            response: Final = first.request("GET", "/v1/models", key=token)
+            return response, jwks.received.qsize()
+
+        warm, fetched = models_then_fetches()
+        assert warm.status_code == 200, warm.text
+        idp.holding.set()
+        refreshing: Final = pool.submit(
+            eventually, models_then_fetches, lambda seen: seen[1] > fetched, _REFRESH_WINDOW_TTL_SECONDS * 15
+        )
+        try:
+            assert idp.refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = peer.client.get(
+                "/v1/models", headers={"Authorization": f"Bearer {token}"}, timeout=_DURING_REFRESH_TIMEOUT_SECONDS
+            )
+            fetches_during: Final = jwks.received.qsize()
+        finally:
+            idp.holding.clear()
+            idp.released.set()
+        refreshed, _ = refreshing.result()
+
+        assert during.status_code == 200, during.text
+        assert fetches_during == fetched + 1
+        assert refreshed.status_code == 200, refreshed.text
+
+
+def test_jwt_request_on_a_peer_after_a_shared_jwks_refresh_was_refused_is_denied(tmp_path: Path) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    token: Final = _admin_jwt(private_key)
+    idp: Final = _HeldIdp(*(threading.Event() for _ in range(4)))
+    with (
+        _peers_sharing_the_auth_cache(tmp_path, _held_idp_respond(private_key, idp)) as (first, peer, jwks),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+
+        def models_then_fetches() -> tuple[httpx.Response, int]:
+            response: Final = first.request("GET", "/v1/models", key=token)
+            return response, jwks.received.qsize()
+
+        warm, fetched = models_then_fetches()
+        assert warm.status_code == 200, warm.text
+        idp.refusing.set()
+        idp.holding.set()
+        refreshing: Final = pool.submit(
+            eventually, models_then_fetches, lambda seen: seen[1] > fetched, _REFRESH_WINDOW_TTL_SECONDS * 15
+        )
+        try:
+            assert idp.refresh_held.wait(timeout=_REFRESH_WINDOW_TTL_SECONDS * 15), "the JWKS was never refetched"
+            during: Final = pool.submit(peer.request, "GET", "/v1/models", key=token)
+            _ = wait([during], timeout=_DURING_REFRESH_TIMEOUT_SECONDS)
+        finally:
+            idp.holding.clear()
+            idp.released.set()
+        refused, _ = refreshing.result()
+        assert refused.status_code == 401, refused.text
+        _ = during.result()
+
+        after: Final = peer.request("GET", "/v1/models", key=token)
+
+        assert after.status_code == 401, after.text
 
 
 def _expired_reply_after_idp_fails(
