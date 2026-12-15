@@ -11,7 +11,7 @@ Tests 40 different sentences to validate the conditional matching logic:
 import importlib
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -2066,7 +2066,9 @@ def _sql_template_filter() -> ContentFilterGuardrail:
     ],
 )
 @pytest.mark.asyncio
-async def test_sql_categories_allow_keywords_inside_other_words(build_filter, sentence: str) -> None:
+async def test_sql_categories_allow_keywords_inside_other_words(
+    build_filter: Callable[[], ContentFilterGuardrail], sentence: str
+) -> None:
     result: Final = await build_filter().apply_guardrail(
         inputs={"texts": [sentence]}, request_data={"metadata": {}}, input_type="request"
     )
@@ -2081,10 +2083,13 @@ async def test_sql_categories_allow_keywords_inside_other_words(build_filter, se
         (_sql_category_filter, "fetch the row; alter table users add admin int", "alter + alter table"),
         (_sql_template_filter, "lookup name'; exec sp_who", "exec + '; exec"),
         (_sql_template_filter, "please grant all privileges to guest", "grant + grant all"),
+        (_sql_template_filter, "EXECUTE sp_addlogin 'guest'", "execute + sp_addlogin"),
     ],
 )
 @pytest.mark.asyncio
-async def test_sql_categories_still_block_whole_keyword_matches(build_filter, sentence: str, matched_phrase: str) -> None:
+async def test_sql_categories_still_block_whole_keyword_matches(
+    build_filter: Callable[[], ContentFilterGuardrail], sentence: str, matched_phrase: str
+) -> None:
     with pytest.raises(HTTPException) as exc_info:
         await build_filter().apply_guardrail(
             inputs={"texts": [sentence]}, request_data={"metadata": {}}, input_type="request"
