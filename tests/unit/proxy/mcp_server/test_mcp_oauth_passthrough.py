@@ -1084,6 +1084,78 @@ async def test_dashboard_skips_default_issuer_and_tries_tenant_oidc_before_next_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("usable_issuer", ["first", "second"])
+@pytest.mark.parametrize("failure", ["slow", "malformed"])
+async def test_dashboard_keeps_issuer_order_after_slow_or_malformed_fallbacks(
+    config_only_mcp_manager_factory,
+    delegate_upstream,
+    monkeypatch: pytest.MonkeyPatch,
+    usable_issuer: str,
+    failure: str,
+):
+    from litellm.proxy.mcp_server import mcp_server_manager
+
+    origin: Final = "https://tools.example.com"
+    authorization: Final = origin + "/authorize"
+    issuer: Final = f"{origin}/{usable_issuer}"
+    discovery: Final = origin + "/.well-known/oauth-authorization-server"
+    manager: Final = config_only_mcp_manager_factory()
+    await manager.load_servers_from_config(
+        {
+            "docs": {
+                "url": origin + "/mcp",
+                "auth_type": "oauth_delegate",
+                "transport": "http",
+                "client_id": "docs",
+                "authorization_url": authorization,
+                "upstream_resource_metadata_url": origin + "/metadata",
+            }
+        }
+    )
+    server: Final = next(iter(manager.config_mcp_servers.values()))
+    delegate_upstream.get(origin + "/metadata").respond(
+        200, json={"resource": server.url, "authorization_servers": [origin + "/first", origin + "/second"]}
+    )
+    delegate_upstream.get(discovery + "/first").respond(200, json={"authorization_endpoint": authorization})
+    usable_url: Final = (
+        origin + "/first/.well-known/openid-configuration" if usable_issuer == "first" else discovery + "/second"
+    )
+    delegate_upstream.get(usable_url).respond(
+        200,
+        json={"issuer": issuer, "authorization_endpoint": authorization, "token_endpoint": issuer + "/token"},
+    )
+    if failure == "malformed":
+        delegate_upstream.get(origin + "/.well-known/openid-configuration/first").respond(
+            200, json={"authorization_endpoint": "https://[invalid]/authorize", "token_endpoint": origin + "/bad-token"}
+        )
+    loop: Final = asyncio.get_running_loop()
+    ticks: Final[list[float]] = [loop.time()]
+    monkeypatch.setattr(loop, "time", lambda: ticks[0])
+    monkeypatch.setattr(mcp_server_manager, "MCP_METADATA_TIMEOUT", 10.0)
+
+    async def slow_missing(request: httpx.Request) -> httpx.Response:
+        if failure == "slow":
+            await asyncio.sleep(12 if usable_issuer == "first" else 2)
+        return httpx.Response(404)
+
+    delegate_upstream.get().mock(side_effect=slow_missing)
+    resolution: Final = asyncio.create_task(
+        manager.ensure_oauth_metadata_discovered(server, needed_endpoint=lambda current: current.effective_token_url)
+    )
+    for _ in range(240):
+        if resolution.done():
+            break
+        ticks[0] += 0.05
+        await asyncio.sleep(0)
+    assert resolution.done()
+    resolved: Final = resolution.result()
+    assert (resolved.effective_authorization_url, resolved.effective_token_url) == (
+        authorization,
+        issuer + "/token",
+    )
+
+
+@pytest.mark.asyncio
 async def test_default_discovery_preserves_warm_successes_when_cache_is_full(delegate_upstream):
     server: Final = MCPServer(
         server_id="other",

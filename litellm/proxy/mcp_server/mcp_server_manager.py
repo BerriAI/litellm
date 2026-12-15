@@ -982,9 +982,17 @@ def _endpoints_corroborate_authorization_url(
     """
     if not (trusted_authorization_url and trusted_authorization_url.strip()):
         return True
-    return bool(source_authorization_url) and _normalized_authorize_endpoint(
-        source_authorization_url
-    ) == _normalized_authorize_endpoint(trusted_authorization_url)
+    try:
+        return bool(source_authorization_url) and _normalized_authorize_endpoint(
+            source_authorization_url
+        ) == _normalized_authorize_endpoint(trusted_authorization_url)
+    except ValueError:
+        return False
+
+
+def _discovery_time_share(deadline: float, remaining: int) -> float:
+    """Share the remaining seconds among untried issuers or URLs, rolling unused time forward."""
+    return max(0.0, deadline - anyio.current_time()) / remaining
 
 
 def carry_forward_resolved_oauth_endpoints(new_server: MCPServer, previous_server: MCPServer | None) -> None:
@@ -2418,31 +2426,40 @@ class MCPServerManager:
         return {}
 
     async def _discover_delegate_endpoints(self, server: MCPServer) -> MCPOAuthMetadata | None:
+        deadline: Final = anyio.current_time() + MCP_METADATA_TIMEOUT
         doc: Final = await self._delegate_resource_metadata(server)
         anchor: Final = server.issuer if server.issuer_is_anchored else None
         advertised: Final = as_object_list(doc.get("authorization_servers")) or ()
         issuers: Final = (anchor,) if anchor else tuple(url for url in advertised if isinstance(url, str))
         scopes: Final = self._extract_scopes(doc.get("scopes_supported"))
         origin: Final = anchor or server.url or ""
-        trusted_url: Final = server.authorization_url
-        for issuer in issuers:
-            async for oauth in self._iter_authorization_server_metadata(
-                issuer, origin, require_issuer=anchor, match_if_present=anchor is None
-            ):
-                if not _endpoints_corroborate_authorization_url(oauth.authorization_url, trusted_url):
-                    continue
-                merged = self._merge_discovered_oauth_metadata(server, oauth)
-                if oauth_endpoints_unresolved(merged):
-                    continue
-                if not await self._delegate_endpoint_allowed(merged.authorization_url, origin):
-                    continue
-                if not await self._delegate_endpoint_allowed(merged.token_url, origin):
-                    continue
-                allowed = await self._delegate_endpoint_allowed(merged.registration_url, origin)
-                if not allowed and (server.registration_url or not server.client_id):
-                    continue
-                selected = oauth if allowed else oauth.model_copy(update={"registration_url": None})
-                return selected.model_copy(update={"scopes": scopes}) if anchor or scopes else selected
+        for index, issuer in enumerate(issuers):
+            budget = _discovery_time_share(deadline, len(issuers) - index) if len(issuers) > 1 else None
+            with anyio.move_on_after(budget) as attempt:
+                selected = await self._select_delegate_issuer(server, issuer, origin, anchor, attempt.deadline)
+                if selected is not None:
+                    return selected.model_copy(update={"scopes": scopes}) if anchor or scopes else selected
+        return None
+
+    async def _select_delegate_issuer(
+        self, server: MCPServer, issuer: str, origin: str, anchor: str | None, deadline: float
+    ) -> MCPOAuthMetadata | None:
+        async for oauth in self._iter_authorization_server_metadata(
+            issuer, origin, require_issuer=anchor, match_if_present=anchor is None, deadline=deadline
+        ):
+            if not _endpoints_corroborate_authorization_url(oauth.authorization_url, server.authorization_url):
+                continue
+            merged = self._merge_discovered_oauth_metadata(server, oauth)
+            if oauth_endpoints_unresolved(merged):
+                continue
+            if not await self._delegate_endpoint_allowed(merged.authorization_url, origin):
+                continue
+            if not await self._delegate_endpoint_allowed(merged.token_url, origin):
+                continue
+            allowed = await self._delegate_endpoint_allowed(merged.registration_url, origin)
+            if not allowed and (server.registration_url or not server.client_id):
+                continue
+            return oauth if allowed else oauth.model_copy(update={"registration_url": None})
         return None
 
     async def _discover_oauth_metadata_for_server(self, server: MCPServer) -> MCPOAuthMetadata | None:
@@ -6130,7 +6147,13 @@ class MCPServerManager:
         return await anext(candidates, None)
 
     async def _iter_authorization_server_metadata(
-        self, issuer_url: str, server_url: str, require_issuer: str | None = None, *, match_if_present: bool = False
+        self,
+        issuer_url: str,
+        server_url: str,
+        require_issuer: str | None = None,
+        *,
+        match_if_present: bool = False,
+        deadline: float = math.inf,
     ) -> AsyncIterator[MCPOAuthMetadata]:
         """Yield one issuer's documents in discovery order so callers can check each against their configuration."""
         try:
@@ -6153,9 +6176,10 @@ class MCPServerManager:
         candidate_urls.append(f"{base}/.well-known/openid-configuration")
         candidate_urls.append(issuer_url.rstrip("/"))
 
-        for url in candidate_urls:
+        for index, url in enumerate(candidate_urls):
             try:
-                response = await self._fetch_oauth_discovery_url(url, server_url)
+                with anyio.fail_after(_discovery_time_share(deadline, len(candidate_urls) - index)):
+                    response = await self._fetch_oauth_discovery_url(url, server_url)
                 response.raise_for_status()
                 data = decoded_json_object(_UNTYPED_VALUE.validate_python(response.json()))
             except SSRFError as exc:
