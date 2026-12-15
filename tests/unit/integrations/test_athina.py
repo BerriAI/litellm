@@ -240,16 +240,18 @@ def test_athina_prompt_drops_attachments_only_when_strip_base64_files_from_logs_
         litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(athina)))
     )
     logged: Final[list[str]] = []
-    kwargs: Final = {
-        "model": "gpt-4o",
-        "messages": [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}],
-        "stream": False,
-    }
+    messages: Final = [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}]
+    kwargs: Final = {"model": "gpt-4o", "messages": messages, "input": messages, "stream": False}
 
     AthinaLogger().log_event(kwargs, None, _CALL_TIME, _CALL_TIME, logged.append)
 
     assert len(sent) == 1, logged
-    assert json.loads(sent[0])["prompt"] == [{"role": "user", "content": logged_content}]
+    body: Final = json.loads(sent[0])
+    expected: Final = [{"role": "user", "content": logged_content}]
+    assert body["prompt"] == expected
+    assert body["request"]["messages"] == expected
+    assert body["request"]["input"] == expected
+    assert kwargs["messages"][0]["content"] == [_TEXT_PART, _IMAGE_PART]
 
 
 if __name__ == "__main__":

@@ -8,6 +8,18 @@ import litellm
 from litellm.litellm_core_utils.logging_utils import logged_request_messages
 
 _REQUEST_MESSAGES: Final = TypeAdapter(object)
+_REQUEST_MESSAGE_KEYS: Final = ("messages", "input")
+
+
+def _logged_request(kwargs: dict[str, object]) -> dict[str, object]:  # mutable-ok: serialized with json.dumps
+    return {
+        **kwargs,
+        **{
+            key: logged_request_messages(_REQUEST_MESSAGES.validate_python(kwargs[key]))
+            for key in _REQUEST_MESSAGE_KEYS
+            if key in kwargs
+        },
+    }
 
 
 class AthinaLogger:
@@ -57,7 +69,7 @@ class AthinaLogger:
                 response_json = response_obj.model_dump() if response_obj else {}
             data: Final = {
                 "language_model_id": kwargs.get("model"),
-                "request": kwargs,
+                "request": _logged_request(kwargs),
                 "response": response_json,
                 "prompt_tokens": response_json.get("usage", {}).get("prompt_tokens"),
                 "completion_tokens": response_json.get("usage", {}).get("completion_tokens"),
