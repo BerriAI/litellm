@@ -73,6 +73,7 @@ OPENCODE_CONFIG_CONTENT_ENV: Final = "OPENCODE_CONFIG_CONTENT"
 OPENCODE_PROVIDER_ID: Final = "litellm"
 OPENCODE_PROVIDER_NAME: Final = "LiteLLM"
 OPENCODE_PROVIDER_NPM: Final = "@ai-sdk/openai-compatible"
+OPENCODE_OPENAI_PROVIDER_ID: Final = "openai"
 
 _SKIP_VERIFY_FLAG: Final = "--skip-verify"
 
@@ -798,8 +799,20 @@ class _OpenCodeProvider(LiteLLMBaseModel):
     models: Mapping[str, _OpenCodeModel]
 
 
+class _OpenCodeBaseURL(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    baseURL: str
+
+
+class _OpenCodeProviderOverride(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    options: _OpenCodeBaseURL
+
+
 class _OpenCodeConfig(LiteLLMBaseModel):
-    provider: Mapping[str, _OpenCodeProvider]
+    provider: Mapping[str, _OpenCodeProvider | _OpenCodeProviderOverride]
 
 
 _NO_GROUPS: Final[Mapping[str, ModelLimits]] = MappingProxyType({})
@@ -845,20 +858,24 @@ def opencode_provider_config(
     unknown), so OpenCode's model picker mirrors what the key can call. The key
     is read back through {env:OPENAI_API_KEY}, which build_agent_env exports, so
     it never lands in the config text. OpenCode merges this inline config over
-    the user's own files, leaving unrelated keys and providers untouched.
+    the user's own files, leaving unrelated keys and providers untouched, except
+    that OpenCode's built-in `openai` provider, which also reads OPENAI_API_KEY
+    but ignores OPENAI_BASE_URL from 2.x on, is pointed at the proxy so the key
+    never goes to api.openai.com.
     `groups` is /model_group/info by model group, where the reasoning efforts come from.
     """
     chat_models: Final = _chat_models(models)
+    proxy_v1: Final = base_url.rstrip("/") + "/v1"
     provider: Final = _OpenCodeProvider(
         npm=OPENCODE_PROVIDER_NPM,
         name=OPENCODE_PROVIDER_NAME,
-        options=_OpenCodeProviderOptions(
-            baseURL=base_url.rstrip("/") + "/v1",
-            apiKey=f"{{env:{OPENAI_API_KEY_ENV}}}",
-        ),
+        options=_OpenCodeProviderOptions(baseURL=proxy_v1, apiKey=f"{{env:{OPENAI_API_KEY_ENV}}}"),
         models=MappingProxyType({m.id: _opencode_model_entry(m, groups) for m in chat_models}),
     )
-    config: Final = _OpenCodeConfig(provider=MappingProxyType({OPENCODE_PROVIDER_ID: provider}))
+    builtin_openai: Final = _OpenCodeProviderOverride(options=_OpenCodeBaseURL(baseURL=proxy_v1))
+    config: Final = _OpenCodeConfig(
+        provider=MappingProxyType({OPENCODE_PROVIDER_ID: provider, OPENCODE_OPENAI_PROVIDER_ID: builtin_openai})
+    )
     return config.model_dump_json(exclude_none=True)
 
 

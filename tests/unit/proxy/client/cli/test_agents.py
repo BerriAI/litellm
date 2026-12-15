@@ -613,6 +613,14 @@ class TestOpencodeModelSync:
         }
         assert "sk-key" not in env["OPENCODE_CONFIG_CONTENT"]
 
+    def test_opencodes_builtin_openai_provider_is_pointed_at_the_proxy_so_the_key_stays_there(self):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_url="http://proxy.internal:4000/")
+
+        providers = json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]
+        assert providers["openai"] == {"options": {"baseURL": "http://proxy.internal:4000/v1"}}
+        assert {p["options"]["baseURL"] for p in providers.values()} == {"http://proxy.internal:4000/v1"}
+
     def test_token_limits_become_opencode_limits(self):
         listing = self._listing(
             {
