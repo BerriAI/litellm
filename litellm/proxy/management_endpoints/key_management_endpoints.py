@@ -139,6 +139,7 @@ from litellm.proxy.common_utils.timezone_utils import (
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, UserApiKeyCache
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.master_key_migration import reencrypt_auth_profile_secrets, reencrypt_stored_values
+from litellm.proxy.db.mcp_grant_sql import grant_sql
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.model_max_budget_limiter import build_model_max_budget_usage
@@ -3601,8 +3602,11 @@ async def _lock_key_snapshot(
     tx: _KeyUpdateTx, token: str, key: LiteLLM_VerificationToken, guard: KeyUpdateGuard
 ) -> None:
     current: Final = await tx.query_raw(
-        'SELECT 1 FROM "LiteLLM_VerificationToken" WHERE token = $1 '
-        "AND object_permission_id IS NOT DISTINCT FROM $2::text FOR UPDATE",
+        grant_sql(
+            tx,
+            'SELECT 1 FROM {schema}."LiteLLM_VerificationToken" WHERE token = $1 '
+            "AND object_permission_id IS NOT DISTINCT FROM $2::text FOR UPDATE",
+        ),
         token,
         key.object_permission_id,
     )

@@ -8235,22 +8235,22 @@ class PrismaClient:
                 return new_user_notification_row
 
         except Exception as e:
-            import traceback
+            self._report_insert_failure(e, start_time, custom_key_write=table_name == "key" and key_writer is not None)
+            raise
 
-            error_msg: Final = f"LiteLLM Prisma Client Exception in insert_data: {e}"
-            print_verbose(error_msg)
-            error_traceback: Final = error_msg + "\n" + traceback.format_exc()
-            end_time: Final = time.time()
-            _duration: Final = end_time - start_time
-            asyncio.create_task(
-                self.proxy_logging_obj.failure_handler(
-                    original_exception=e,
-                    duration=_duration,
-                    call_type="insert_data",
-                    traceback_str=error_traceback,
-                )
+    def _report_insert_failure(self, error: Exception, start_time: float, *, custom_key_write: bool) -> None:
+        if custom_key_write and isinstance(error, InsertRefused) and error.status_code < 500:
+            return
+        error_msg: Final = f"LiteLLM Prisma Client Exception in insert_data: {error}"
+        print_verbose(error_msg)
+        asyncio.create_task(
+            self.proxy_logging_obj.failure_handler(
+                original_exception=error,
+                duration=time.time() - start_time,
+                call_type="insert_data",
+                traceback_str=error_msg + "\n" + traceback.format_exc(),
             )
-            raise e
+        )
 
     # Define a retrying strategy with exponential backoff
     @backoff.on_exception(

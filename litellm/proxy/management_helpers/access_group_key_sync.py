@@ -38,6 +38,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     _delete_cache_access_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     delete_cache_access_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
 )
+from litellm.proxy.db.mcp_grant_sql import grant_sql
 from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.repositories.access_group_repository import AccessGroupRepository
@@ -105,7 +106,8 @@ async def _invalidate_moved_groups(moved_rows: Sequence[object]) -> None:
 
 async def attach_new_key_to_groups(tx: _RawExecutor, key_token: str, access_group_ids: Sequence[str]) -> None:
     if access_group_ids:
-        await tx.query_raw(_ATTACH_KEY_SQL, key_token, access_group_ids)
+        statement: Final = _ATTACH_KEY_SQL.replace('"LiteLLM_AccessGroupTable"', '{schema}."LiteLLM_AccessGroupTable"')
+        await tx.query_raw(grant_sql(tx, statement), key_token, access_group_ids)
 
 
 async def _write_membership(prisma_client: object, sql: str, access_group_ids: frozenset[str], key_token: str) -> None:

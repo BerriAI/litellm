@@ -20,6 +20,7 @@ from litellm.models.object_permission import (
     decode_profile_grants,
 )
 from litellm.proxy._types import CommonProxyErrors
+from litellm.proxy.db.mcp_grant_sql import grant_sql
 from litellm.proxy.management_helpers.access_group_key_sync import attach_new_key_to_groups
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import requested_grants
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import (
@@ -48,10 +49,9 @@ from litellm.repositories.mcp_auth_profile_grant_repository import (
     PermissionGrantWrite,
     RawQueries,
     bounded_lock_wait,
-    is_lock_contention,
     write_grants_in,
 )
-from litellm.types.mcp_server.auth_profile import MCPAuthProfile
+from litellm.types.mcp_server.auth_profile import MCPAuthProfile, profile_id_key
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.management_endpoints.key_requests import UpdateKeyRequest
 from litellm.types.proxy.management_endpoints.request_base import MCP_AUTH_PROFILES_FIELD
@@ -155,7 +155,7 @@ async def granted_key_writer(
 
 
 _GROUP_SQL: Final = (
-    'SELECT * FROM "LiteLLM_AccessGroupTable" '
+    'SELECT * FROM {schema}."LiteLLM_AccessGroupTable" '
     'WHERE access_group_id = ANY($1::text[]) ORDER BY access_group_id COLLATE "C"'
 )
 
@@ -163,7 +163,7 @@ _GROUP_SQL: Final = (
 async def _group_servers(db: RawQueries, ids: Sequence[str], *, lock: bool) -> frozenset[str] | None:
     if not ids:
         return frozenset()
-    rows: Final = await db.query_raw(_GROUP_SQL + (" FOR UPDATE" if lock else ""), ids)
+    rows: Final = await db.query_raw(grant_sql(db, _GROUP_SQL) + (" FOR UPDATE" if lock else ""), ids)
     if len(rows) != len(ids):
         raise HTTPException(status_code=409, detail={"error": "An access group was removed. Retry the request."})
     try:
@@ -185,13 +185,13 @@ SELECT jsonb_build_object(
     'mcp_tool_permissions', p.mcp_tool_permissions,
     'mcp_auth_profiles', to_jsonb(p)->'mcp_auth_profiles'
 )::text AS state
-FROM "LiteLLM_ObjectPermissionTable" p WHERE p.object_permission_id = $1"""
+FROM {schema}."LiteLLM_ObjectPermissionTable" p WHERE p.object_permission_id = $1"""
 
 
 async def _permission_state(db: RawQueries, permission_id: str | None, *, lock: bool = False) -> str | None:
     if permission_id is None:
         return None
-    rows: Final = await db.query_raw(_REACH_SQL + (" FOR UPDATE" if lock else ""), permission_id)
+    rows: Final = await db.query_raw(grant_sql(db, _REACH_SQL) + (" FOR UPDATE" if lock else ""), permission_id)
     if not rows:
         return None
     state: Final = optional_str(rows[0].get("state"))
@@ -222,8 +222,11 @@ class KeyUpdateGuard:
     async def lock_permission(self, tx: RawQueries, key: "LiteLLM_VerificationToken") -> None:
         if self.missing_permission:
             created: Final = await tx.query_raw(
-                'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id) VALUES ($1) '
-                "ON CONFLICT DO NOTHING RETURNING object_permission_id",
+                grant_sql(
+                    tx,
+                    'INSERT INTO {schema}."LiteLLM_ObjectPermissionTable" (object_permission_id) VALUES ($1) '
+                    "ON CONFLICT DO NOTHING RETURNING object_permission_id",
+                ),
                 key.object_permission_id,
             )
             if not created:
@@ -327,7 +330,15 @@ KeyPermissions: TypeAlias = Mapping[str, Mapping[str, object]]
 # Keep the prepared statement's result type stable when a migration adds the grant column.
 _KEY_PERMISSIONS_SQL: Final = """
 SELECT to_jsonb(p) AS permission, p.mcp_tool_permissions::text AS encoded_tools
-FROM "LiteLLM_ObjectPermissionTable" p WHERE p.object_permission_id = ANY($1::text[])"""
+FROM {schema}."LiteLLM_ObjectPermissionTable" p WHERE p.object_permission_id = ANY($1::text[])"""
+
+
+_PERMISSIONS_WITHOUT_GRANTS_SQL: Final = """
+SELECT to_jsonb(p) AS permission, p.mcp_tool_permissions::text AS encoded_tools
+FROM (SELECT object_permission_id, mcp_servers, mcp_access_groups, mcp_tool_permissions, vector_stores,
+             agents, agent_access_groups, models, blocked_tools, mcp_toolsets, search_tools,
+             mcp_tool_search_enabled, mcp_tool_search_ranking, mcp_tool_search_embedding_model, skills, apps
+      FROM {schema}."LiteLLM_ObjectPermissionTable" WHERE object_permission_id = ANY($1::text[])) p"""
 
 
 def _key_permission(row: Mapping[str, object]) -> tuple[str, Mapping[str, object]]:
@@ -351,12 +362,47 @@ async def key_permissions(database: RawQueries, object_permission_ids: Iterable[
     ids: Final = sorted({pid for pid in object_permission_ids if pid})
     if not ids:
         return {}
-    rows: Final = await database.query_raw(_KEY_PERMISSIONS_SQL, ids)
+    rows: Final = await _permission_rows(database, ids)
     return dict(_key_permission(row) for row in rows)
 
 
-class _LockContended(Exception):
-    pass
+async def _permission_rows(database: RawQueries, ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+    from prisma.errors import DataError
+
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+    try:
+        return await database.query_raw(grant_sql(database, _KEY_PERMISSIONS_SQL), ids)
+    except DataError as error:
+        if PrismaDBExceptionHandler.postgres_sqlstate(error) != "42501":
+            raise
+        return await database.query_raw(grant_sql(database, _PERMISSIONS_WITHOUT_GRANTS_SQL), ids)
+
+
+class _GrantWriteRefusal(Exception):
+    """Keep the driver timeout out of the proxy's outage classification."""
+
+
+def _grant_write_refusal(error: Exception) -> HTTPException | None:
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, prisma_error_code
+
+    code: Final = prisma_error_code(error)
+    state: Final = PrismaDBExceptionHandler.postgres_sqlstate(error)
+    if state in {"57014", "40001", "40P01"} or (
+        PrismaDBExceptionHandler.is_lock_timeout_error(error) or PrismaDBExceptionHandler.is_deadlock_error(error)
+    ):
+        return _refused(status.HTTP_409_CONFLICT, GRANT_LOCK_BUSY)
+    if state == "23503" or code == "P2003":
+        return _refused(status.HTTP_400_BAD_REQUEST, "A record referenced by the key no longer exists.")
+    if state in {"08P01", "25006", "53100"} or code == "P2028":
+        refusal: Final = _refused(status.HTTP_503_SERVICE_UNAVAILABLE, "The database cannot save MCP grants right now.")
+        refusal.headers = {"Retry-After": "1"}
+        return refusal
+    if state in {"42703", "42P01"}:
+        return _refused(status.HTTP_500_INTERNAL_SERVER_ERROR, "Run database migrations before saving MCP grants.")
+    if state == "42501":
+        return _refused(status.HTTP_500_INTERNAL_SERVER_ERROR, "Missing database permission to write MCP grants.")
+    return None
 
 
 @asynccontextmanager
@@ -366,12 +412,30 @@ async def grant_transaction(prisma_client: "PrismaClient") -> AsyncGenerator["Pr
             await bounded_lock_wait(tx, GRANT_LOCK_WAIT)
             yield tx
     except Exception as error:
-        if not is_lock_contention(error):
+        refusal: Final = _grant_write_refusal(error)
+        if refusal is None:
             raise
-        verbose_proxy_logger.info("MCP auth profile grant write lock contended: %s", type(error).__name__)
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail={"error": GRANT_LOCK_BUSY}
-        ) from _LockContended()  # the driver's own lock timeout reads as a database outage to an error chain walk
+        if refusal.status_code >= 500:
+            verbose_proxy_logger.error("MCP grant write failed (%s)", type(error).__name__)
+        raise refusal from _GrantWriteRefusal()
+
+
+_COMMITTED_GRANT: Final = """
+SELECT p.mcp_auth_profiles, b.soft_budget,
+       ARRAY(SELECT access_group_id FROM {schema}."LiteLLM_AccessGroupTable"
+             WHERE k.token = ANY(assigned_key_ids)) AS memberships
+FROM {schema}."LiteLLM_VerificationToken" k
+JOIN {schema}."LiteLLM_ObjectPermissionTable" p USING (object_permission_id)
+LEFT JOIN {schema}."LiteLLM_BudgetTable" b USING (budget_id)
+WHERE k.token = $1 AND k.object_permission_id = $2
+FOR SHARE OF k, p"""
+
+
+def _same_grants(stored: object, requested: Mapping[str, str]) -> bool:
+    grants: Final = decode_profile_grants(stored)
+    return isinstance(grants, Mapping) and {k: profile_id_key(v) for k, v in grants.items()} == {
+        k: profile_id_key(v) for k, v in requested.items()
+    }
 
 
 async def write_key_grants(
@@ -408,11 +472,11 @@ class GrantedKeyWriter:
     async def __call__(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_VerificationToken":
         from prisma.errors import UniqueViolationError
 
-        try:
-            servers = await _group_servers(self.prisma_client.writer_db, self.groups, lock=False)
-            for _ in range(2):
-                # Resolve policy outside the transaction so a writer never waits for a second pool connection.
-                intent = await self.intent(servers)
+        servers = await _group_servers(self.prisma_client.writer_db, self.groups, lock=False)
+        for _ in range(2):
+            # Resolve policy outside the transaction so a writer never waits for a second pool connection.
+            intent = await self.intent(servers)
+            try:
                 async with grant_transaction(self.prisma_client) as tx:
                     locked = await _group_servers(tx, self.groups, lock=True)
                     if locked != servers:
@@ -427,6 +491,33 @@ class GrantedKeyWriter:
                     )
                     await attach_new_key_to_groups(tx, key.token, self.groups)
                     return key
-            raise HTTPException(status_code=409, detail={"error": GRANT_LOCK_BUSY})
-        except UniqueViolationError as error:
-            raise _refused(status.HTTP_409_CONFLICT, DUPLICATE_KEY) from error
+            except UniqueViolationError as error:
+                committed: Final = await self._committed_key(data, intent.grants)
+                if committed is not None:
+                    return committed
+                raise _refused(status.HTTP_409_CONFLICT, DUPLICATE_KEY) from error
+        raise HTTPException(status_code=409, detail={"error": GRANT_LOCK_BUSY})
+
+    async def _committed_key(
+        self, data: Mapping[str, object], grants: Mapping[str, str]
+    ) -> "prisma_models.LiteLLM_VerificationToken | None":
+        token: Final = optional_str(data.get("token"))
+        if token is None or self.owner.object_permission_id is None:
+            return None
+        async with grant_transaction(self.prisma_client) as tx:
+            rows: Final = await tx.query_raw(grant_sql(tx, _COMMITTED_GRANT), token, self.owner.object_permission_id)
+            if not rows or not _same_grants(rows[0].get("mcp_auth_profiles"), grants):
+                return None
+            if self.budget is not None and rows[0].get("soft_budget") != self.budget.get("soft_budget"):
+                return None
+            groups: Final = data.get("access_group_ids") or ()
+            if _as_reach(rows[0].get("memberships")) != _as_reach(groups):
+                return None
+            key: Final = await tx.litellm_verificationtoken.find_unique(
+                where={"token": token}, include={"litellm_budget_table": True}
+            )
+            if key is None or key.budget_id != data.get("budget_id"):
+                return None
+            if _as_reach(key.access_group_ids or []) != _as_reach(groups):
+                return None
+            return key
