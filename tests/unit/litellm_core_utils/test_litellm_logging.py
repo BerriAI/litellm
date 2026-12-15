@@ -5250,13 +5250,45 @@ async def test_a_raw_logging_only_scan_emits_guardrail_spans_without_prompt_text
 
 
 @pytest.mark.asyncio
-async def test_a_passing_raw_logging_only_scan_keeps_its_empty_guardrail_response_in_logs_and_spans(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "recorded_response",
+    ([], None, {"sanitizationResult": {"filterMatchState": "NO_MATCH_FOUND"}}),
+    ids=("empty-list", "allow", "vendor-json"),
+)
+async def test_a_raw_logging_only_scan_verdict_is_redacted_like_the_same_guardrail_running_post_call(
+    monkeypatch: pytest.MonkeyPatch, recorded_response: object
 ) -> None:
     import litellm.integrations.otel.logger as otel_logger
     from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.types.guardrails import GuardrailEventHooks
     from litellm.types.utils import GenericGuardrailAPIInputs
+
+    class PassingGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: object = None,
+        ) -> GenericGuardrailAPIInputs:
+            if recorded_response is not None:
+                self.add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response=recorded_response,
+                    request_data=request_data,
+                    guardrail_status="success",
+                    tracing_detail={"classification": {"scanned": list(inputs.get("texts") or ())}},
+                )
+            return inputs
+
+    post_call_request: Final[dict[str, object]] = {"metadata": {}}
+    post_call_guardrail: Final = PassingGuardrail(
+        guardrail_name="pass", default_on=True, event_hook=GuardrailEventHooks.post_call
+    )
+    await post_call_guardrail.apply_guardrail(
+        inputs={"texts": ["raw reply"]}, request_data=post_call_request, input_type="response"
+    )
+    post_call_metadata: Final = post_call_request["metadata"]
+    assert isinstance(post_call_metadata, dict)
 
     spans: Final[list[Mapping[str, object]]] = []
     logged: Final[list[Mapping[str, object]]] = []
@@ -5267,22 +5299,6 @@ async def test_a_passing_raw_logging_only_scan_keeps_its_empty_guardrail_respons
             self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
         ) -> None:
             logged.append(kwargs)
-
-    class PassingGuardrail(CustomGuardrail):
-        async def apply_guardrail(
-            self,
-            inputs: GenericGuardrailAPIInputs,
-            request_data: dict[str, object],
-            input_type: Literal["request", "response"],
-            logging_obj: object = None,
-        ) -> GenericGuardrailAPIInputs:
-            self.add_standard_logging_guardrail_information_to_request_data(
-                guardrail_json_response=[],
-                request_data=request_data,
-                guardrail_status="success",
-                tracing_detail={"classification": {"scanned": list(inputs.get("texts") or ())}},
-            )
-            return inputs
 
     monkeypatch.setattr(litellm, "turn_off_message_logging", True)
     logging_obj: Final = LitellmLogging(
@@ -5298,7 +5314,9 @@ async def test_a_passing_raw_logging_only_scan_keeps_its_empty_guardrail_respons
             RecordingLogger(),
         ],
     )
-    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    logging_obj.update_environment_variables(
+        litellm_params={"acompletion": True, "metadata": post_call_metadata}, optional_params={}
+    )
     await logging_obj.async_success_handler(
         result=ModelResponse(
             choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
@@ -5307,8 +5325,10 @@ async def test_a_passing_raw_logging_only_scan_keeps_its_empty_guardrail_respons
 
     assert len(logged) == 1
     verdicts: Final = logged[0]["standard_logging_object"]["guardrail_information"]
-    assert [(entry["guardrail_status"], entry["guardrail_response"]) for entry in verdicts] == [("success", [])] * 2
-    assert [(span["guardrail_status"], span["guardrail_response"]) for span in spans] == [("success", [])] * 2
+    post_call_responses: Final = [e["guardrail_response"] for e in verdicts if e["guardrail_mode"] == "post_call"]
+    logging_only_responses: Final = [e["guardrail_response"] for e in verdicts if e["guardrail_mode"] == "logging_only"]
+    assert len(post_call_responses) == 1 and logging_only_responses == post_call_responses * 2, verdicts
+    assert [span["guardrail_response"] for span in spans] == logging_only_responses, spans
     stored: Final = json.dumps([verdicts, spans], default=str)
     assert ("raw prompt" in stored, "raw reply" in stored) == (False, False), stored
 

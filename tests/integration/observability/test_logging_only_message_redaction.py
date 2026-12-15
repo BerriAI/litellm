@@ -120,10 +120,24 @@ def test_logging_only_model_armor_scans_real_call_when_message_logging_is_off(
         delete_scenario(upstream_handle)
 
 
-def test_a_passing_logging_only_content_filter_keeps_its_empty_verdict_when_message_logging_is_off(
+def _with_post_call_twin(path: Path) -> Path:
+    config: Final = yaml.safe_load(path.read_text())
+    logging_only: Final = config["guardrails"][0]
+    config["guardrails"].append(
+        {
+            "guardrail_name": f"{logging_only['guardrail_name']}-post-call",
+            "litellm_params": {**logging_only["litellm_params"], "mode": "post_call"},
+        }
+    )
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+def test_a_passing_logging_only_content_filter_verdict_is_redacted_like_its_post_call_twin(
     gateway: Gateway, tmp_path: Path
 ) -> None:
     identity: Final = f"logging-only-redacted-pass-{uuid.uuid4().hex}"
+    prompt: Final = f"synthetic passing prompt {identity}"
     reply: Final = f"synthetic passing reply {identity}"
     upstream_handle: Final = register_scenario(identity, _provider_response("chat", identity, reply, False))
     try:
@@ -133,24 +147,32 @@ def test_a_passing_logging_only_content_filter_keeps_its_empty_verdict_when_mess
                 api_base=f"{upstream_handle.api_base()}/v1",
                 api_key="synthetic-provider-key",
             )
-            config: Final = _logging_only_configuration(
-                _content_filter_configuration(tmp_path, identity, "input", f"absent-{identity}"),
-                turn_off_message_logging=True,
+            config: Final = _with_post_call_twin(
+                _logging_only_configuration(
+                    _content_filter_configuration(tmp_path, identity, "input", f"absent-{identity}"),
+                    turn_off_message_logging=True,
+                )
             )
             with owned_proxy(gateway, tmp_path, {}, config=config, workers=1) as candidate:
-                prompt: Final = f"synthetic passing prompt {identity}"
                 result: Final = _call_client("openai_sync", "chat", candidate, model, prompt, False, identity)
                 assert (result.status, result.text) == (200, reply), result
                 rows: Final = eventually(
-                    lambda: read_rows('SELECT metadata FROM "LiteLLM_SpendLogs" WHERE model_group=%s', (model,)),
+                    lambda: read_rows(
+                        'SELECT metadata, messages, response FROM "LiteLLM_SpendLogs" WHERE model_group=%s', (model,)
+                    ),
                     lambda values: len(values) == 1,
                     seconds=70,
                 )
-                verdicts: Final = tuple(
-                    (entry["guardrail_mode"], entry["guardrail_status"], entry["guardrail_response"])
-                    for entry in _guardrail_entries(object_value(rows[0]))
+                row: Final = object_value(rows[0])
+                entries: Final = _guardrail_entries(row)
+                post_call: Final = tuple(e["guardrail_response"] for e in entries if e["guardrail_mode"] == "post_call")
+                logging_only: Final = tuple(
+                    e["guardrail_response"] for e in entries if e["guardrail_mode"] == "logging_only"
                 )
-                assert verdicts == (("logging_only", "success", []),) * 2, rows[0]
+                assert len(post_call) == 1 and logging_only == post_call * 2, entries
+                assert {entry["guardrail_status"] for entry in entries} == {"success"}, entries
+                stored: Final = json.dumps(row)
+                assert prompt not in stored and reply not in stored, row
     finally:
         delete_scenario(upstream_handle)
 

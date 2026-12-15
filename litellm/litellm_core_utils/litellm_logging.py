@@ -206,6 +206,7 @@ from litellm.litellm_core_utils.logging_utils import (
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
+    _guardrail_information_without_prompt_text,  # pyright: ignore[reportPrivateUsage]  # strips a verdict like the stored payload
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
     recovered_provider_errors_for_logging,
@@ -216,7 +217,6 @@ from litellm.litellm_core_utils.redact_messages import (
     redacted_standard_logging_payload,
     redacting_every_call,
     redacts_every_call,
-    scanned_guardrail_information_without_prompt_text,
     should_redact_message_logging,
 )
 from litellm.litellm_core_utils.served_output_texts import (
@@ -6140,7 +6140,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 **logged,
                 "guardrail_information": [
                     *earlier,
-                    *(as_object_list(scanned_guardrail_information_without_prompt_text(list(added))) or []),
+                    *(as_object_list(_guardrail_information_without_prompt_text(list(added))) or []),
                 ],
             },
         }

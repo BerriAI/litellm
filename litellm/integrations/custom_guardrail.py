@@ -128,9 +128,11 @@ def prompt_free_guardrail_spans() -> Generator[None]:
 def _span_entry(entry: StandardLoggingGuardrailInformation) -> StandardLoggingGuardrailInformation:
     if not _emits_prompt_free_guardrail_spans.get():
         return entry
-    from litellm.litellm_core_utils.redact_messages import scanned_guardrail_information_without_prompt_text
+    from litellm.litellm_core_utils.redact_messages import (
+        _guardrail_information_without_prompt_text,  # pyright: ignore[reportPrivateUsage]  # strips a verdict like the stored payload
+    )
 
-    stripped: Final = scanned_guardrail_information_without_prompt_text(entry)
+    stripped: Final = _guardrail_information_without_prompt_text(entry)
     return cast(StandardLoggingGuardrailInformation, stripped)  # cast-ok: the same entry with prompt fields replaced
 
 

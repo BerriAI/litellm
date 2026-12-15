@@ -263,6 +263,28 @@ describe("GuardrailViewer", () => {
     expect(screen.queryByText("Classification")).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["litellm_content_filter", "logging_only"],
+    ["litellm_content_filter", "pre_call"],
+    ["model_armor", "post_call"],
+  ])("shows a neutral note instead of an error when a %s %s verdict was redacted", async (provider, mode) => {
+    const user = userEvent.setup();
+    const data = makeGuardrailInformation({
+      guardrail_name: "redacted-rail",
+      guardrail_provider: provider,
+      guardrail_mode: mode,
+      guardrail_response: "redacted-by-litellm",
+      masked_entity_count: {},
+    });
+    renderWithProviders(<GuardrailViewer data={data} />);
+
+    await user.click(screen.getByText("redacted-rail"));
+
+    expect(screen.getByText("Details hidden (message redaction is on)")).toBeInTheDocument();
+    expect(screen.queryByText("Error")).not.toBeInTheDocument();
+    expect(screen.queryByText("Raw Guardrail Response")).not.toBeInTheDocument();
+  });
+
   it("still renders structured match_details and classification after expanding", async () => {
     const user = userEvent.setup();
     const data = {
