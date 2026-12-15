@@ -428,10 +428,113 @@ def _team_update(team_id: str, sent: Sent) -> Mapping[str, object]:
     return {"team_id": team_id, "object_permission": sent}
 
 
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize(
+    ("sent", "reason"), [("grant", UNWRITTEN_GRANTS), ("string", "must map"), ("list", "must map")]
+)
+async def test_key_generation_refuses_named_or_malformed_grants_before_writing(
+    proxy: str, sent: str, reason: str
+) -> None:
+    before: Final = _counts(proxy)
+    with pytest.raises((HTTPException, ProxyException)) as refused:
+        await generate_key_fn(GenerateKeyRequest.model_validate({"object_permission": _sent(sent)}), _ADMIN, None)
+    assert _status(refused.value) == 400
+    assert reason in _message(refused.value)
+    assert _counts(proxy) == before
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_an_empty_grant_creates_an_ordinary_key_with_its_server_scope(proxy: str) -> None:
+    request: Final = GenerateKeyRequest.model_validate(
+        {"object_permission": {"mcp_servers": ["tickets"], **_sent("empty")}}
+    )
+    created: Final = await generate_key_fn(request, _ADMIN, None)
+    with psycopg.connect(proxy) as db:
+        stored: Final = db.execute(
+            'SELECT mcp_servers, mcp_auth_profiles FROM "LiteLLM_VerificationToken" '
+            'JOIN "LiteLLM_ObjectPermissionTable" USING (object_permission_id) WHERE token = %s',
+            (created.token_id,),
+        ).fetchone()
+    assert stored == (["tickets"], None)
+
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def granted_key(proxy: str) -> tuple[str, str]:
+    request: Final = GenerateKeyRequest.model_validate(
+        {"user_id": "existing-user", "object_permission": {"mcp_servers": ["tickets"]}}
+    )
+    created: Final = await generate_key_fn(request, _ADMIN, None)
+    with psycopg.connect(proxy) as db:
+        row: Final = db.execute(
+            'SELECT object_permission_id FROM "LiteLLM_VerificationToken" WHERE token = %s', (created.token_id,)
+        ).fetchone()
+    assert row is not None
+    permission_id: Final = TypeAdapter(str).validate_python(row[0])
+    _seed_grant(proxy, permission_id)
+    return created.key, permission_id
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("route", ["update", "bulk_update", "regenerate"])
+async def test_scope_edits_refuse_the_whole_change_on_a_granted_key(
+    proxy: str, granted_key: tuple[str, str], route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, permission_id = granted_key
+    edit: Final = {"key": key, "object_permission": {"mcp_servers": [], "vector_stores": ["docs"]}}
+    if route == "bulk_update":
+        result: Final = await bulk_update_keys(BulkUpdateKeyRequest.model_validate({"keys": [edit]}), _ADMIN)
+        assert [failure.failed_reason for failure in result.failed_updates] == [
+            "Cannot change MCP scope on a key with saved auth profiles: mcp_servers."
+        ]
+    else:
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        request: Final = (
+            update_key_fn(_request("/key/update"), UpdateKeyRequest.model_validate(edit), _ADMIN, None)
+            if route == "update"
+            else regenerate_key_fn(data=RegenerateKeyRequest.model_validate(edit), user_api_key_dict=_ADMIN)
+        )
+        with pytest.raises((HTTPException, ProxyException)) as refused:
+            await request
+        assert _status(refused.value) == 400
+        assert "Cannot change MCP scope" in _message(refused.value)
+    assert _permission_row(proxy, permission_id) == ([], ["tickets"], {"tickets": "Reader"})
+
+
+@pytest.mark.asyncio(loop_scope="module")
+@pytest.mark.parametrize("owner", [None, "admin"])
+async def test_a_granted_key_cannot_be_reassigned_or_detached(
+    proxy: str, granted_key: tuple[str, str], owner: str | None
+) -> None:
+    key, permission_id = granted_key
+    edit: Final = UpdateKeyRequest.model_validate({"key": key, "user_id": owner})
+    with pytest.raises((HTTPException, ProxyException)) as refused:
+        await update_key_fn(_request("/key/update"), edit, _ADMIN, None)
+    assert _status(refused.value) == 400
+    assert "saved auth profiles: user_id." in _message(refused.value)
+    with psycopg.connect(proxy) as db:
+        stored: Final = db.execute(
+            'SELECT user_id FROM "LiteLLM_VerificationToken" WHERE object_permission_id = %s', (permission_id,)
+        ).fetchone()
+    assert stored == ("existing-user",)
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_resending_unchanged_owner_and_scope_preserves_grants_and_updates_other_fields(
+    proxy: str, granted_key: tuple[str, str]
+) -> None:
+    key, permission_id = granted_key
+    edit: Final = UpdateKeyRequest.model_validate(
+        {
+            "key": key,
+            "user_id": "existing-user",
+            "object_permission": {"mcp_servers": ["tickets"], "vector_stores": ["docs"]},
+        }
+    )
+    await update_key_fn(_request("/key/update"), edit, _ADMIN, None)
+    assert _permission_row(proxy, permission_id) == (["docs"], ["tickets"], {"tickets": "Reader"})
+
+
 _UNWRITTEN: Final[Mapping[str, Callable[[Sent], Awaitable[object]]]] = {
-    "key-generate": lambda sent: generate_key_fn(
-        GenerateKeyRequest.model_validate({"object_permission": sent}), _ADMIN
-    ),
     "key-service-account": lambda sent: generate_service_account_key_fn(
         GenerateKeyRequest.model_validate({"team_id": "existing-team", "object_permission": sent}), _ADMIN
     ),

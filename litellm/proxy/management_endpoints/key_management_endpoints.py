@@ -197,6 +197,7 @@ from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint
 from litellm.proxy.management_helpers.mcp_auth_profile_grant_requests import (
     refuse_default_grants,
     refuse_unwritten_grants,
+    requested_grants,
 )
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     ObjectPermissionUpsert,
@@ -2907,7 +2908,8 @@ async def generate_key_fn(
             )
 
         verbose_proxy_logger.debug("entered /key/generate")
-        refuse_unwritten_grants(data.object_permission)
+        if requested_grants(data.object_permission, user_api_key_dict):
+            refuse_unwritten_grants(data.object_permission)
 
         await check_org_admin_can_generate_keys(user_api_key_dict=user_api_key_dict)
 
@@ -3584,6 +3586,46 @@ async def _check_key_semantic_cache_update(
     validate_semantic_cache_metadata(requested_metadata, stored_metadata)
 
 
+_KEY_SCOPE: Final = frozenset({"user_id", "team_id", "organization_id", "agent_id", "access_group_ids"})
+_MCP_SCOPE: Final = frozenset({"mcp_servers", "mcp_toolsets", "mcp_access_groups", "mcp_tool_permissions"})
+
+# Read the ignored grant column through the row JSON so pre-migration databases still support ordinary edits.
+_CHANGED_GRANTED_SCOPE: Final = """
+WITH stored AS (
+    SELECT k.token IS NULL AS unlinked, k.user_id, k.team_id, k.organization_id, k.agent_id, k.access_group_ids,
+           p.mcp_servers, p.mcp_toolsets, p.mcp_access_groups, p.mcp_tool_permissions
+    FROM "LiteLLM_ObjectPermissionTable" p LEFT JOIN "LiteLLM_VerificationToken" k
+        ON k.object_permission_id = p.object_permission_id AND k.token = $1
+    WHERE p.object_permission_id = $2 AND to_jsonb(p)->'mcp_auth_profiles' NOT IN ('{}'::jsonb, 'null'::jsonb)
+)
+SELECT field FROM stored, jsonb_each($3::jsonb) AS edit(field, requested)
+WHERE unlinked OR NOT ((to_jsonb(stored)->field) @> requested AND requested @> (to_jsonb(stored)->field))
+ORDER BY field
+"""
+
+
+async def _check_granted_key_scope(
+    prisma_client: PrismaClient, key: LiteLLM_VerificationToken, data: UpdateKeyRequest | RegenerateKeyRequest
+) -> None:
+    if key.object_permission_id is None:
+        return
+    permission: Final = data.object_permission
+    scope: Final = {
+        **data.model_dump(include=set(_KEY_SCOPE), exclude_unset=True),
+        **(permission.model_dump(include=set(_MCP_SCOPE), exclude_unset=True) if permission is not None else {}),
+    }
+    if not scope:
+        return
+    db: Final = prisma_client.writer_db
+    rows: Final = await db.query_raw(_CHANGED_GRANTED_SCOPE, key.token, key.object_permission_id, json.dumps(scope))
+    changed: Final = ", ".join(str(row["field"]) for row in rows)
+    if changed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": f"Cannot change MCP scope on a key with saved auth profiles: {changed}."},
+        )
+
+
 async def prepare_key_update_data(
     data: UpdateKeyRequest | RegenerateKeyRequest,
     existing_key_row: LiteLLM_VerificationToken,
@@ -3995,6 +4037,7 @@ async def _process_single_key_update(
         existing_key_row=existing_key_row,
         prisma_client=prisma_client,
     )
+    await _check_granted_key_scope(prisma_client, existing_key_row, update_key_request)
     update_values: Final = await _write_prepared_key_update_object_permission(
         data_json=key_update_values,
         upsert=object_permission_upsert,
@@ -4904,6 +4947,7 @@ async def update_key_fn(
             existing_key_row=existing_key_row,
             prisma_client=prisma_client,
         )
+        await _check_granted_key_scope(prisma_client, existing_key_row, data)
         update_values: Final = (
             update_fields
             if is_project_assignment
@@ -7381,6 +7425,7 @@ async def _execute_virtual_key_regeneration(
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
             )
+        await _check_granted_key_scope(prisma_client, key_in_db, data)
     update_values: Final = await _write_prepared_key_update_object_permission(
         data_json=key_update_values,
         upsert=object_permission_upsert,

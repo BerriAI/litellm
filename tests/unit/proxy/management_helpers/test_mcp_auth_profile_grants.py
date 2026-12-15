@@ -2,15 +2,19 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from litellm.proxy.management_helpers.mcp_auth_profile_grants import (
     AmbiguousProfile,
+    GrantError,
     MalformedGrants,
     TooManyGrants,
     UnknownProfile,
     UnknownServer,
     UnreachableServer,
     canonicalize_grants,
+    describe_grant_error,
     parse_grants,
 )
 from litellm.types.mcp_server.auth_profile import StaticAuthProfile
@@ -45,6 +49,30 @@ def test_grants_preserve_server_specific_profile_spelling_and_explicit_default()
 
 def test_parsing_preserves_the_named_grant_before_catalog_resolution() -> None:
     assert parse_grants({"tickets": "bUiLd"}) == {"tickets": "bUiLd"}
+
+
+@given(
+    requested=st.dictionaries(
+        st.sampled_from(("tickets", "wiki", "docs")),
+        st.sampled_from(("reader", "ReAdEr", "READER", "Default", "DEFAULT")),
+        min_size=1,
+    )
+)
+def test_canonical_grants_are_idempotent_and_require_every_server_in_reach(requested: dict[str, str]) -> None:
+    names: Final = {"tickets": "Reader", "wiki": "READER", "docs": "reader"}
+    catalog: Final = {
+        server: [StaticAuthProfile.model_validate({"id": name, "auth_type": "basic"})] for server, name in names.items()
+    }
+    expected: Final = {
+        server: "default" if profile in {"Default", "DEFAULT"} else names[server]
+        for server, profile in requested.items()
+    }
+    assert canonicalize_grants(requested, catalog, reachable=requested.keys()) == expected
+    assert canonicalize_grants(expected, catalog, reachable=requested.keys()) == expected
+    for missing in requested:
+        assert canonicalize_grants(requested, catalog, reachable=requested.keys() - {missing}) == UnreachableServer(
+            missing
+        )
 
 
 def test_one_unknown_profile_refuses_the_entire_grant_edit() -> None:
@@ -100,3 +128,25 @@ def test_profile_refusals_follow_request_order() -> None:
     assert canonicalize_grants(
         {"wiki": "Deploy", "tickets": "default"}, {"wiki": [profile]}, reachable={"wiki", "tickets"}
     ) == UnknownProfile("wiki", "Deploy")
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (MalformedGrants(), "mcp_auth_profiles must map each MCP server id to an auth profile id."),
+        (TooManyGrants(300), "mcp_auth_profiles can name at most 256 MCP servers."),
+        (UnreachableServer("srv-1"), "This key, team or agent cannot reach MCP server 'srv-1'."),
+        (UnknownServer("srv-1"), "MCP server 'srv-1' does not exist or defines no auth profiles."),
+        (UnknownProfile("srv-1", "Deploy"), "MCP server 'srv-1' does not define auth profile 'Deploy'."),
+        (AmbiguousProfile("srv-1", "deploy"), "MCP server 'srv-1' has more than one auth profile matching 'deploy'."),
+    ],
+)
+def test_each_refused_grant_map_has_its_own_message(error: GrantError | MalformedGrants, message: str) -> None:
+    assert describe_grant_error(error) == message
+
+
+def test_a_refused_id_is_quoted_escaped_and_cut_to_64_characters() -> None:
+    message: Final = describe_grant_error(UnknownProfile("s" * 500, "p'\n"))
+
+    assert message == "MCP server '" + "s" * 64 + "'... does not define auth profile \"p'\\n\"."
+    assert "\n" not in message
