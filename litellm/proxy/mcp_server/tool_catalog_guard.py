@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, TypeVar
 
 from mcp.types import Tool as MCPTool
 from pydantic import TypeAdapter
@@ -366,19 +366,21 @@ async def _guarded_catalog_entry(
     data: Final = _catalog_guardrail_payload(
         tool, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context, litellm_logging_obj
     )
-    spend_logs_metadata_before: Final = spend_logs_metadata_of(data)
     try:
         return _OPTIONAL_GUARDED.validate_python(
-            await proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportCallIssue, reportUnknownArgumentType]  # untyped hook; its overloads want an auth the MCP call types tolerate missing
-                user_api_key_dict=user_api_key_auth,  # pyright: ignore[reportArgumentType]  # the tool-call path passes the same optional auth
-                data=data,
-                call_type=CallTypes.list_mcp_tools.value,
-                guardrails_only=True,
+            await carrying_guardrail_spend_logs_metadata(
+                data,
+                litellm_logging_obj,
+                lambda: proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportCallIssue, reportUnknownArgumentType, reportUnknownLambdaType]  # untyped hook; its overloads want an auth the MCP call types tolerate missing
+                    user_api_key_dict=user_api_key_auth,  # pyright: ignore[reportArgumentType]  # the tool-call path passes the same optional auth
+                    data=data,
+                    call_type=CallTypes.list_mcp_tools.value,
+                    guardrails_only=True,
+                ),
             )
         )
     finally:
         record_mcp_guardrail_evaluations(data, litellm_logging_obj)
-        carry_guardrail_spend_logs_metadata(spend_logs_metadata_before, data, litellm_logging_obj)
 
 
 def _block_reason(exc: Exception) -> str:
@@ -463,6 +465,29 @@ def carry_guardrail_spend_logs_metadata(
             )
     except Exception as e:  # noqa: BLE001  # callers run this from a `finally` on the block path
         verbose_logger.warning("Failed to keep MCP guardrail spend_logs_metadata for the server span: %s", e)
+
+
+_Guarded = TypeVar("_Guarded")
+
+
+async def carrying_guardrail_spend_logs_metadata(
+    synthetic_llm_data: Mapping[str, object],
+    litellm_logging_obj: LiteLLMLoggingObj | None,
+    run_guardrails: Callable[[], Awaitable[_Guarded]],
+) -> _Guarded:
+    """Run an MCP guardrail pass and keep the ``spend_logs_metadata`` values it wrote for the server span.
+
+    A pass that returns a request is read from that request, since a guardrail may return a new one, and a
+    pass that raises is read from the synthetic request it was given.
+    """
+    before: Final = spend_logs_metadata_of(synthetic_llm_data)
+    try:
+        guarded: Final = await run_guardrails()
+    except BaseException:
+        carry_guardrail_spend_logs_metadata(before, synthetic_llm_data, litellm_logging_obj)
+        raise
+    carry_guardrail_spend_logs_metadata(before, as_str_mapping(guarded) or synthetic_llm_data, litellm_logging_obj)
+    return guarded
 
 
 def guardrail_spend_logs_metadata(litellm_logging_obj: LiteLLMLoggingObj | None) -> Mapping[str, object]:

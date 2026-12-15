@@ -54,6 +54,7 @@ APPLIED_GUARDRAILS_HEADER: Final = "x-litellm-applied-guardrails"
 BLOCK: Final = "block-"
 CLEAR: Final = "clear-"
 STREAM_END: Final = "stream-end-"
+RETURNED: Final = "returned-"
 FAIL_UPSTREAM: Final = "fail-upstream-"
 STALL: Final = "stall-"
 BAD_JSON: Final = "bad-json-"
@@ -139,11 +140,14 @@ class McpDecisionGuardrail(CustomGuardrail):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         if call_type != "call_mcp_tool":
             return data
-        values = _spend_logs_metadata(data)
         text = str((data.get("mcp_arguments") or {{}}).get("text", ""))
         blocked = text.startswith("{BLOCK}")
-        values["gr_decision"] = ("block:" if blocked else "allow:") + text
-        values["gr_detail"] = {{"rule": "mcp"}}
+        decided = {{"gr_decision": ("block:" if blocked else "allow:") + text, "gr_detail": {{"rule": "mcp"}}}}
+        if text.startswith("{RETURNED}"):
+            metadata = dict(data.get("metadata") or {{}})
+            metadata["spend_logs_metadata"] = {{**(metadata.get("spend_logs_metadata") or {{}}), **decided}}
+            return {{**data, "metadata": metadata}}
+        _spend_logs_metadata(data).update(decided)
         if blocked:
             raise HTTPException(status_code=400, detail={{"error": "blocked by the MCP decision guardrail"}})
         return data
@@ -1014,7 +1018,9 @@ def _refusing_tool(params: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
 
 
 @pytest.mark.parametrize(
-    ("tool", "tag_prefix"), [("echo", "tag-"), ("refuse", "tag-"), ("echo", BLOCK)], ids=["echo", "refuse", "blocked"]
+    ("tool", "tag_prefix"),
+    [("echo", "tag-"), ("refuse", "tag-"), ("echo", BLOCK), ("echo", RETURNED)],
+    ids=["echo", "refuse", "blocked", "returned"],
 )
 def test_mcp_tool_call_stamps_the_values_on_the_post_that_carries_it(rig: Rig, tool: str, tag_prefix: str) -> None:
     alias: Final = "spanmeta" + uuid.uuid4().hex[:8]

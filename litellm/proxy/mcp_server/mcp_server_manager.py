@@ -202,6 +202,7 @@ from litellm.proxy.mcp_server.tool_catalog_guard import (
     CatalogAlert,
     apply_description_overrides,
     carry_guardrail_spend_logs_metadata,
+    carrying_guardrail_spend_logs_metadata,
     guardrails_skipped_on_openapi_tools,
     pin_tool_catalog,
     scan_tool_descriptions,
@@ -6925,13 +6926,16 @@ class MCPServerManager:
             MCP_SERVER_GUARDRAILS_KEY: list(server.guardrails or ()),
         }
 
-        spend_logs_metadata_before: Final = spend_logs_metadata_of(synthetic_llm_data)
         try:
             # Use standard pre_call_hook
-            modified_data: Final = await proxy_logging_obj.pre_call_hook(
-                user_api_key_dict=checked_auth,
-                data=synthetic_llm_data,
-                call_type=CallTypes.call_mcp_tool.value,
+            modified_data: Final = await carrying_guardrail_spend_logs_metadata(
+                synthetic_llm_data,
+                litellm_logging_obj,
+                lambda: proxy_logging_obj.pre_call_hook(  # pyright: ignore[reportUnknownLambdaType]  # ProxyLogging.pre_call_hook returns a bare dict
+                    user_api_key_dict=checked_auth,
+                    data=synthetic_llm_data,
+                    call_type=CallTypes.call_mcp_tool.value,
+                ),
             )
             await proxy_logging_obj.enforce_mcp_server_rate_limits(checked_auth, server)
             if modified_data:
@@ -6958,7 +6962,6 @@ class MCPServerManager:
             # from this logger further up the stack, so the record has to be attached
             # before the exception leaves this frame.
             _record_mcp_guardrail_evaluations(synthetic_llm_data, litellm_logging_obj)
-            carry_guardrail_spend_logs_metadata(spend_logs_metadata_before, synthetic_llm_data, litellm_logging_obj)
 
         return hook_result
 

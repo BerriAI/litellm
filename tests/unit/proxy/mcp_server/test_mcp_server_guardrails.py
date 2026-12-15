@@ -35,6 +35,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import MCPServerConfig, MCPServ
 from litellm.proxy.mcp_server.tool_catalog_guard import (
     ToolDescriptionScan,
     carry_guardrail_spend_logs_metadata,
+    carrying_guardrail_spend_logs_metadata,
     guardrail_spend_logs_metadata,
     guardrails_skipped_on_openapi_tools,
     scan_tool_descriptions,
@@ -1107,3 +1108,31 @@ async def test_a_tool_description_guardrail_carries_its_spend_logs_metadata_to_t
         ProxyLogging._callback_capabilities_cache.clear()
 
     assert guardrail_spend_logs_metadata(logging_obj) == {"catalog_decision": "allow"}
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_pass_that_returns_a_new_request_is_carried_from_that_request() -> None:
+    logging_obj: Final = _mcp_logging_obj(())
+    synthetic: Final = {"metadata": {"spend_logs_metadata": {"owner": "key"}}}
+
+    async def returns_a_new_request() -> Mapping[str, object]:
+        return {"metadata": {"spend_logs_metadata": {"owner": "key", "decision": "allow"}}}
+
+    await carrying_guardrail_spend_logs_metadata(synthetic, logging_obj, returns_a_new_request)
+
+    assert guardrail_spend_logs_metadata(logging_obj) == {"decision": "allow"}
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_pass_that_raises_is_carried_from_the_request_it_was_given() -> None:
+    logging_obj: Final = _mcp_logging_obj(())
+    synthetic: Final = {"metadata": {"spend_logs_metadata": {"owner": "key"}}}
+
+    async def blocks() -> Mapping[str, object]:
+        cast(dict[str, object], synthetic["metadata"]["spend_logs_metadata"])["decision"] = "block"
+        raise HTTPException(status_code=400, detail="blocked")
+
+    with pytest.raises(HTTPException):
+        await carrying_guardrail_spend_logs_metadata(synthetic, logging_obj, blocks)
+
+    assert guardrail_spend_logs_metadata(logging_obj) == {"decision": "block"}
