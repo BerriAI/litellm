@@ -1943,6 +1943,10 @@ async def test_logger_opted_out_of_message_logging_keeps_its_hook_writes_through
         (((), None),),
     )
 
+class _ParentSpan:
+    pass
+
+
 class _ParentSpanRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__(message_logging=False)
@@ -1964,7 +1968,7 @@ async def test_logger_opted_out_of_message_logging_gets_the_request_parent_span_
     monkeypatch.setattr(litellm, "turn_off_message_logging", False)
     opted_out_logger: Final = _ParentSpanRecorder()
     logging_obj: Final = _logging_with_callbacks(call_type, stream=False, callbacks=[opted_out_logger])
-    parent_span: Final = threading.Lock()
+    parent_span: Final = _ParentSpan()
     logging_obj.update_environment_variables(
         model="gpt-5-mini",
         user=None,
