@@ -13,6 +13,7 @@ import httpx
 import pytest
 import yaml
 from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
+from integration._support.openai_wire import chat_reply
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
@@ -54,6 +55,7 @@ def _record(kwargs):
         "call_id": kwargs.get("litellm_call_id"),
         "raw_request": (kwargs.get("additional_args") or {}).get("complete_input_dict"),
         "raw_response": kwargs.get("original_response"),
+        "served_output": kwargs.get("served_output_texts"),
     }
     with _CAPTURED.open("a") as captured:
         captured.write(json.dumps(record, default=str) + "\\n")
@@ -116,6 +118,8 @@ def _upstream(request: Request) -> Reply:
                 }
             ).encode()
         )
+    if json.loads(request.body).get("stream") is True:
+        return chat_reply("chatcmpl-" + uuid.uuid4().hex, "gpt-4o-mini", f"answer to {marker}", stream=True)
     return Reply(
         body=json.dumps(
             {
@@ -189,6 +193,7 @@ class _Rig:
         no_log: bool,
         endpoint: str = "/v1/chat/completions",
         rejected: bool = False,
+        stream: bool = False,
         headers: Mapping[str, str] = MappingProxyType({}),
         **key_fields: JsonValue,
     ) -> _Call:
@@ -198,7 +203,11 @@ class _Rig:
         response: Final = self.proxy.request(
             "POST",
             endpoint,
-            {**_body(endpoint, self.model, marker), **({"no-log": True} if no_log else {})},
+            {
+                **_body(endpoint, self.model, marker),
+                **({"no-log": True} if no_log else {}),
+                **({"stream": True} if stream else {}),
+            },
             key=key,
             headers=headers,
         )
@@ -403,12 +412,13 @@ def test_redact_mode_traces_a_no_log_request_in_otel_v2_without_its_prompt(redac
 
 
 @pytest.mark.timeout(300)
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
 def test_redact_mode_keeps_the_raw_prompt_and_answer_of_a_no_log_request_out_of_a_custom_callback(
-    redact_rig: _Rig,
+    redact_rig: _Rig, stream: bool
 ) -> None:
     rig: Final = redact_rig
-    plain: Final = rig.call(no_log=False)
-    no_log: Final = rig.call(no_log=True)
+    plain: Final = rig.call(no_log=False, stream=stream)
+    no_log: Final = rig.call(no_log=True, stream=stream)
 
     plain_record: Final = eventually(lambda: rig.raw_records(plain), lambda found: len(found) == 1, seconds=60)[0]
     no_log_record: Final = eventually(lambda: rig.raw_records(no_log), lambda found: len(found) == 1, seconds=60)[0]

@@ -1222,19 +1222,18 @@ def perform_redaction(
 
 
 def _provider_request_without_content(provider_request: Mapping[str, object]) -> Mapping[str, object]:
+    """The provider request with every field but the model and the tool fields replaced by the redaction marker."""
     extra_body: Final = _as_mapping(provider_request.get("extra_body"))
     return {
         **{
-            field: provider_request[field]
-            for field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG
-            if field in provider_request
+            field: value if field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG else REDACTED_BY_LITELLM
+            for field, value in provider_request.items()
         },
         **(
             {
                 "extra_body": {
-                    field: extra_body[field]
-                    for field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG
-                    if field in extra_body
+                    field: value if field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG else REDACTED_BY_LITELLM
+                    for field, value in extra_body.items()
                 }
             }
             if extra_body is not None
@@ -1249,6 +1248,8 @@ def _no_log_request_redactions(model_call_details: Mapping[str, object]) -> Mapp
         return {}
     additional_args: Final = _as_mapping(model_call_details.get("additional_args"))
     provider_request: Final = (additional_args or {}).get("complete_input_dict")
+    raw_request: Final = _as_mapping(model_call_details.get("raw_request_typed_dict"))
+    raw_request_body: Final = (raw_request or {}).get("raw_request_body")
     return {
         **(
             {"original_response": REDACTED_BY_LITELLM}
@@ -1259,10 +1260,25 @@ def _no_log_request_redactions(model_call_details: Mapping[str, object]) -> Mapp
             {
                 "additional_args": {
                     **additional_args,
-                    "complete_input_dict": _provider_request_without_content(_as_mapping(provider_request) or {}),
+                    **(
+                        {"complete_input_dict": _provider_request_without_content(_as_mapping(provider_request) or {})}
+                        if provider_request is not None
+                        else {}
+                    ),
+                    **({"request_str": REDACTED_BY_LITELLM} if additional_args.get("request_str") is not None else {}),
                 }
             }
-            if additional_args is not None and provider_request is not None
+            if additional_args is not None
+            else {}
+        ),
+        **(
+            {
+                "raw_request_typed_dict": {
+                    **raw_request,
+                    "raw_request_body": _provider_request_without_content(_as_mapping(raw_request_body) or {}),
+                }
+            }
+            if raw_request is not None and raw_request_body is not None
             else {}
         ),
     }
