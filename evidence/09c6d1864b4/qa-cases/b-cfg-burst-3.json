@@ -1,0 +1,49 @@
+{
+ "leg": "b-cfg",
+ "n": 60,
+ "wall_s": 38.03,
+ "routes": {
+  "/relay/eqbag": {
+   "sent": 20,
+   "statuses": {
+    "200": 20
+   },
+   "upstream_seen": 20,
+   "baggage": {
+    "EQ x1": 20
+   },
+   "latency_s": {
+    "p50": 21.215,
+    "max": 37.914
+   }
+  },
+  "/relay/eqbag-plain": {
+   "sent": 20,
+   "statuses": {
+    "200": 20
+   },
+   "upstream_seen": 20,
+   "baggage": {
+    "EQ x1": 20
+   },
+   "latency_s": {
+    "p50": 3.711,
+    "max": 37.974
+   }
+  },
+  "/relay/forward": {
+   "sent": 20,
+   "statuses": {
+    "200": 20
+   },
+   "upstream_seen": 20,
+   "baggage": {
+    "caller x1": 20
+   },
+   "latency_s": {
+    "p50": 20.84,
+    "max": 37.893
+   }
+  }
+ }
+}
