@@ -10,13 +10,15 @@ Covers the three defects from the ticket:
   handling live only on the native path).
 """
 
+import base64
 import cProfile
+import hashlib
 import json
 import re
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
 import pytest
@@ -757,7 +759,10 @@ def test_credential_keyword_detector_honours_keyword_exclude():
     assert guardrail.redact_text(content) == "fixture_password=aB3dE6gH9jK2mN5p\npassword=[REDACTED]"
 
 
-OPAQUE_ID = "AAMkADkzNjA0Yjg1LWQ5ZjctNGE3Ny1hZmJmLTcxZjM4ZTM5NzM1ZgBGAAAAAADx9Qh6sZkBQ7rYb3k8JpWdBwC2"
+OPAQUE_ID: Final = base64.b64encode(hashlib.sha256(b"opaque-id").digest() * 2).decode().rstrip("=")
+PASSWORDS: Final = tuple(
+    "".join(parts) for parts in (("aB3dE6gH", "9jK2mN5p"), ("Zq8wX2vB", "7nM4kL1r"), ("Tq3yU8iO", "5pA2sD7f"))
+)
 
 
 @pytest.mark.parametrize(
@@ -777,27 +782,31 @@ OPAQUE_ID = "AAMkADkzNjA0Yjg1LWQ5ZjctNGE3Ny1hZmJmLTcxZjM4ZTM5NzM1ZgBGAAAAAADx9Qh
     ],
     ids=["defaults", "plugins-removed", "unrecognized-key-keeps-defaults", "plugins-used-replaces", "both"],
 )
-def test_plugins_removed_drops_detectors_from_the_plugin_list(detect_secrets_config, opaque_id_kept):
-    guardrail = _ENTERPRISE_SecretDetection(
+def test_plugins_removed_drops_detectors_from_the_plugin_list(
+    detect_secrets_config: Mapping[str, object] | None, opaque_id_kept: bool
+) -> None:
+    guardrail: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="hide-secrets",
         event_hook="pre_call",
         default_on=True,
         detect_secrets_config=detect_secrets_config,
     )
 
-    redacted = guardrail.redact_text(f'AWS_ACCESS_KEY_ID={AWS_KEY}\n{{"ref": "{OPAQUE_ID}"}}')
+    redacted: Final = guardrail.redact_text(f'AWS_ACCESS_KEY_ID={AWS_KEY}\n{{"ref": "{OPAQUE_ID}"}}')
 
     assert AWS_KEY not in redacted
     assert (OPAQUE_ID in redacted) is opaque_id_kept
 
 
-def test_plugins_removed_warns_on_a_name_that_matches_no_detector(monkeypatch):
-    warnings = []
-    monkeypatch.setattr(
-        secret_detection.verbose_proxy_logger, "warning", lambda message, *args: warnings.append(message % args)
-    )
+def test_plugins_removed_warns_on_a_name_that_matches_no_detector(monkeypatch: pytest.MonkeyPatch) -> None:
+    warnings: Final[list[str]] = []
 
-    guardrail = _ENTERPRISE_SecretDetection(
+    def warning(message: str, *args: object) -> None:
+        warnings.append(message % args)
+
+    monkeypatch.setattr(secret_detection.verbose_proxy_logger, "warning", warning)
+
+    guardrail: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="hide-secrets",
         event_hook="pre_call",
         default_on=True,
@@ -819,9 +828,9 @@ def test_plugins_removed_warns_on_a_name_that_matches_no_detector(monkeypatch):
     ],
     ids=["plugins-removed", "plugins-used"],
 )
-def test_default_guardrail_scans_after_a_guardrail_without_a_file_plugin(first_config):
+def test_default_guardrail_scans_after_a_guardrail_without_a_file_plugin(first_config: Mapping[str, object]) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
-    first = _ENTERPRISE_SecretDetection(
+    first: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="trimmed",
         event_hook="pre_call",
         default_on=True,
@@ -829,15 +838,15 @@ def test_default_guardrail_scans_after_a_guardrail_without_a_file_plugin(first_c
     )
 
     assert first.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
-    assert _guardrail().redact_text("password=aB3dE6gH9jK2mN5p") == "password=[REDACTED]"
-    assert first.redact_text("password=aB3dE6gH9jK2mN5p") == "password=aB3dE6gH9jK2mN5p"
+    assert _guardrail().redact_text(f"password={PASSWORDS[0]}") == "password=[REDACTED]"
+    assert first.redact_text(f"password={PASSWORDS[0]}") == f"password={PASSWORDS[0]}"
 
 
 @pytest.mark.parametrize(
     "removed",
     [plugin["name"] for plugin in _default_detect_secrets_config["plugins_used"] if "path" in plugin],
 )
-def test_removing_any_bundled_file_plugin_keeps_every_guardrail_scanning(removed):
+def test_removing_any_bundled_file_plugin_keeps_every_guardrail_scanning(removed: str) -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     trimmed: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="trimmed",
@@ -850,7 +859,7 @@ def test_removing_any_bundled_file_plugin_keeps_every_guardrail_scanning(removed
     assert _guardrail().redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
 
 
-def test_guardrails_removing_different_file_plugins_share_one_plugin_lookup():
+def test_guardrails_removing_different_file_plugins_share_one_plugin_lookup() -> None:
     get_mapping_from_secret_type_to_class.cache_clear()
     without_credential_keyword: Final = _ENTERPRISE_SecretDetection(
         guardrail_name="no-credential-keyword",
@@ -866,7 +875,7 @@ def test_guardrails_removing_different_file_plugins_share_one_plugin_lookup():
     )
     lookup: Final = get_mapping_from_secret_type_to_class()
 
-    for password in ("aB3dE6gH9jK2mN5p", "Zq8wX2vB7nM4kL1r", "Tq3yU8iO5pA2sD7f"):
+    for password in PASSWORDS:
         assert without_credential_keyword.redact_text(f"password={password}") == f"password={password}"
         assert without_adafruit.redact_text(f"password={password}") == "password=[REDACTED]"
 

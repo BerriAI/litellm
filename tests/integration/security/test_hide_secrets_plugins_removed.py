@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from pathlib import Path
 from typing import Final
@@ -8,7 +10,7 @@ import pytest
 from integration.security.test_hide_secrets_tool_traffic import SECRET, TEXT, tool_rig
 from pydantic import JsonValue
 
-OPAQUE_ID: Final = "AAMkADkzNjA0Yjg1LWQ5ZjctNGE3Ny1hZmJmLTcxZjM4ZTM5NzM1ZgBGAAAAAADx9Qh6sZkBQ7rYb3k8JpWdBwC2"
+OPAQUE_ID: Final = base64.b64encode(hashlib.sha256(b"opaque-id").digest() * 2).decode().rstrip("=")
 
 
 @pytest.mark.parametrize(
