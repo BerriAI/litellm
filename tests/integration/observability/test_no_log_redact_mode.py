@@ -135,6 +135,24 @@ def _upstream(request: Request) -> Reply:
         )
     if request.target.endswith("/summarization/abstractive"):
         return Reply(body=json.dumps({"summary": f"answer to {marker}", "input_tokens": _PROMPT_TOKENS}).encode())
+    if ":generateContent" in request.target:
+        return Reply(
+            body=json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": [{"text": f"answer to {marker}"}]},
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": _PROMPT_TOKENS,
+                        "candidatesTokenCount": _COMPLETION_TOKENS,
+                        "totalTokenCount": _PROMPT_TOKENS + _COMPLETION_TOKENS,
+                    },
+                }
+            ).encode()
+        )
     if request.target.endswith("/ocr"):
         return Reply(
             body=json.dumps(
@@ -216,6 +234,11 @@ def _body(endpoint: str, model: str, marker: str) -> Mapping[str, JsonValue]:
                 "document": {"type": "document_url", "document_url": document},
                 "req_format": "native",
             }
+        case _ if endpoint.endswith(":generateContent"):
+            return {
+                "contents": [{"role": "user", "parts": [{"text": marker}]}],
+                "systemInstruction": {"parts": [{"text": f"system {marker}"}]},
+            }
         case _:
             return {"model": model, "messages": [{"role": "user", "content": marker}], "cache": {"no-cache": True}}
 
@@ -238,6 +261,7 @@ class _Rig:
     text_model: str
     scaledown_model: str
     ocr_model: str
+    gemini_model: str
     batches: list[Request]  # mutable-ok: drain() consumes the sink queue, later polls must keep earlier batches
     exported: list[Request]  # mutable-ok: drain() consumes the collector queue, later polls must keep earlier spans
     uploads: list[Request]  # mutable-ok: drain() consumes the bucket queue, later polls must keep earlier objects
@@ -390,6 +414,13 @@ def _rig(
                 input_cost_per_token=_INPUT_COST,
                 output_cost_per_token=_OUTPUT_COST,
             )
+            gemini_model: Final = scenario.model(
+                model="gemini/gemini-3.8-flash",
+                api_key="integration-gemini-key",
+                api_base=provider.url,
+                input_cost_per_token=_INPUT_COST,
+                output_cost_per_token=_OUTPUT_COST,
+            )
             yield _Rig(
                 proxy=proxy,
                 scenario=scenario,
@@ -400,6 +431,7 @@ def _rig(
                 text_model=text_model,
                 scaledown_model=scaledown_model,
                 ocr_model=ocr_model,
+                gemini_model=gemini_model,
                 batches=[],
                 exported=[],
                 uploads=[],
@@ -444,16 +476,23 @@ def test_redact_mode_reports_a_no_log_request_everywhere_without_its_prompt_or_a
 
 
 @pytest.mark.timeout(300)
-def test_redact_mode_reports_a_failed_no_log_request_without_its_prompt(redact_rig: _Rig) -> None:
+@pytest.mark.parametrize("endpoint", ["/v1/chat/completions", "/v1/ocr"], ids=["chat", "ocr"])
+def test_redact_mode_reports_a_failed_no_log_request_without_its_prompt(redact_rig: _Rig, endpoint: str) -> None:
     rig: Final = redact_rig
-    plain: Final = rig.call(no_log=False, rejected=True)
-    no_log: Final = rig.call(no_log=True, rejected=True)
+    model: Final = rig.ocr_model if endpoint == "/v1/ocr" else rig.model
+    plain: Final = rig.call(no_log=False, rejected=True, endpoint=endpoint, model=model)
+    no_log: Final = rig.call(no_log=True, rejected=True, endpoint=endpoint, model=model)
 
-    assert plain.marker in str(rig.spend_row(plain)["stored"]), "an ordinary failed request must keep its prompt"
+    assert any(form in str(rig.spend_row(plain)["stored"]) for form in _sent_forms(plain.marker)), (
+        "an ordinary failed request must keep its prompt"
+    )
     event: Final = rig.only_event(no_log)
     assert event["status"] == "failure", event
-    assert no_log.marker not in json.dumps(event), event
-    assert no_log.marker not in str(rig.spend_row(no_log)["stored"])
+    stored: Final = str(rig.spend_row(no_log)["stored"])
+    assert not [form for form in _sent_forms(no_log.marker) if form in json.dumps(event) or form in stored], (
+        event,
+        stored,
+    )
 
 
 @pytest.mark.timeout(300)
@@ -548,6 +587,24 @@ def test_redact_mode_keeps_a_raw_provider_payload_of_a_no_log_request_out_of_a_c
         no_log_record,
         stored,
     )
+
+
+@pytest.mark.timeout(300)
+def test_redact_mode_keeps_a_gemini_format_prompt_of_a_no_log_request_out_of_a_custom_callback_and_spend_logs(
+    redact_rig: _Rig,
+) -> None:
+    rig: Final = redact_rig
+    endpoint: Final = f"/v1beta/models/{rig.gemini_model}:generateContent"
+    plain: Final = rig.call(no_log=False, endpoint=endpoint, model=rig.gemini_model)
+    no_log: Final = rig.call(no_log=True, endpoint=endpoint, model=rig.gemini_model)
+
+    plain_record: Final = eventually(lambda: rig.raw_records(plain), lambda found: len(found) == 1, seconds=60)[0]
+    no_log_record: Final = eventually(lambda: rig.raw_records(no_log), lambda found: len(found) == 1, seconds=60)[0]
+    assert f"system {plain.marker}" in json.dumps(json.loads(plain_record)["request_body"]), (
+        "an ordinary request must reach it with the contents and system instruction it sent"
+    )
+    stored: Final = str(rig.spend_row(no_log)["stored"])
+    assert no_log.marker not in no_log_record and no_log.marker not in stored, (no_log_record, stored)
 
 
 @pytest.mark.timeout(300)

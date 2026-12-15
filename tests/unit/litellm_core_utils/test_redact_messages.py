@@ -2016,35 +2016,64 @@ def test_redaction_drops_the_raw_provider_payloads_a_logged_no_log_response_keep
     ), "only the logged copy loses the raw provider payloads"
 
 
-_OCR_DOCUMENT: Final = MappingProxyType({"type": "document_url", "document_url": "https://example.com/secret.pdf"})
+_OTHER_FORMAT_PROMPT_FIELDS: Final = MappingProxyType(
+    {
+        "document": {"type": "document_url", "document_url": "https://example.com/secret.pdf"},
+        "contents": [{"role": "user", "parts": [{"text": "secret prompt"}]}],
+        "systemInstruction": {"parts": [{"text": "secret system prompt"}]},
+        "system_instruction": {"parts": [{"text": "secret system prompt"}]},
+    }
+)
+
+
+def _logged_proxy_request_body(body: dict[str, object]) -> Mapping[str, object]:
+    details: Final[dict[str, object]] = {"litellm_params": {"proxy_server_request": {"body": body}}}
+    perform_redaction(details, None)
+    return TypeAdapter(dict[str, dict[str, dict[str, object]]]).validate_python(details["litellm_params"])[
+        "proxy_server_request"
+    ]["body"]
+
+
+def _logged_failure_row_body(body: dict[str, object]) -> Mapping[str, object]:
+    stored: Final = {**body}
+    perform_redaction(stored, None)
+    return stored
 
 
 @pytest.mark.parametrize(
-    ("no_log_mode", "client_body", "logged_document"),
+    ("no_log_mode", "client_body", "redacted"),
     [
-        pytest.param("redact", {"no-log": True}, REDACTED_BY_LITELLM, id="redacted-no-log-request"),
-        pytest.param("redact", {}, _OCR_DOCUMENT, id="request-without-no-log"),
-        pytest.param("skip", {"no-log": True}, _OCR_DOCUMENT, id="skip-mode"),
+        pytest.param("redact", {"no-log": True}, True, id="redacted-no-log-request"),
+        pytest.param("redact", {}, False, id="request-without-no-log"),
+        pytest.param("skip", {"no-log": True}, False, id="skip-mode"),
     ],
 )
-def test_redaction_drops_the_ocr_document_from_the_stored_request_body_of_a_no_log_request(
+@pytest.mark.parametrize(
+    "logged_body", [_logged_proxy_request_body, _logged_failure_row_body], ids=["stored-request", "failure-row"]
+)
+def test_redaction_drops_the_ocr_document_and_gemini_prompt_from_the_stored_body_of_a_no_log_request(
     monkeypatch: pytest.MonkeyPatch,
     no_log_mode: str,
     client_body: Mapping[str, object],
-    logged_document: object,
+    redacted: bool,
+    logged_body: Callable[[dict[str, object]], Mapping[str, object]],
 ) -> None:
     monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
-    body: Final = {"model": "mistral-ocr", "document": {**_OCR_DOCUMENT}, **client_body}
-    details: Final[dict[str, object]] = {"litellm_params": {"proxy_server_request": {"body": body}}}
+    body: Final[dict[str, object]] = {
+        "model": "gemini-3.8-flash",
+        **copy.deepcopy(dict(_OTHER_FORMAT_PROMPT_FIELDS)),
+        **client_body,
+    }
 
-    perform_redaction(details, None)
+    logged: Final = logged_body(body)
 
-    logged_body: Final = TypeAdapter(dict[str, dict[str, dict[str, object]]]).validate_python(
-        details["litellm_params"]
-    )["proxy_server_request"]["body"]
-    assert (logged_body["document"], body["document"]) == (logged_document, _OCR_DOCUMENT), (
-        "only the logged copy of the request body loses the document"
-    )
+    assert (
+        {field: logged[field] for field in _OTHER_FORMAT_PROMPT_FIELDS},
+        {field: body[field] for field in _OTHER_FORMAT_PROMPT_FIELDS},
+    ) == (
+        {field: REDACTED_BY_LITELLM if redacted else value for field, value in _OTHER_FORMAT_PROMPT_FIELDS.items()},
+        dict(_OTHER_FORMAT_PROMPT_FIELDS),
+    ), "only the logged copy of the request body loses the prompt fields"
 
 
 @pytest.mark.parametrize("callback_only", (False, True))
