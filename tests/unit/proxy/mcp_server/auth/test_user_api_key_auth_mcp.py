@@ -7515,7 +7515,6 @@ class TestMCPDcrBridgeDelegateAdmission:
         a misleading 401. Flattening budget to 401 told the caller their credential was invalid, which
         on a DCR client reads as broken auth and triggers a re-authorize that cannot fix a budget
         problem. Regression for the status-flattening finding on the live-policy gate."""
-        import litellm
 
         mapped = await self._enforce_with_gate_error(litellm.BudgetExceededError(current_cost=10.0, max_budget=1.0))
         assert mapped.status_code == 422
@@ -12218,7 +12217,6 @@ def personal_key_owner_teams(monkeypatch: pytest.MonkeyPatch, request: pytest.Fi
     """A personal key whose owner is on ``request.param`` teams, resolved against a registry of
     srv-a (team-a, tool ``add`` only), srv-b (team-b, every tool), srv-c (granted to no team) and
     srv-open (``allow_all_keys``, granted to no team)."""
-    import litellm
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_UserTable
     from litellm.proxy.auth import auth_checks
@@ -12884,8 +12882,6 @@ async def test_personal_key_without_teams_reaches_no_mcp_tool(personal_key_owner
 async def test_personal_key_mcp_access_is_unchanged_when_flag_off(
     monkeypatch: pytest.MonkeyPatch, personal_key_owner_teams: UserAPIKeyAuth
 ) -> None:
-    import litellm
-
     monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", False)
     assert await MCPRequestHandler.get_allowed_mcp_servers(personal_key_owner_teams) == []
     assert await MCPRequestHandler.get_allowed_tools_for_server("srv-a", personal_key_owner_teams) is None
@@ -13705,7 +13701,6 @@ async def test_grant_reach_fails_closed_for_personal_key_when_org_ceiling_cannot
     monkeypatch: pytest.MonkeyPatch,
     rust_auth_stores: RustAuthStores,
 ) -> None:
-    import litellm
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_OrganizationTable
     from litellm.proxy.auth import auth_checks
@@ -13724,7 +13719,7 @@ async def test_grant_reach_fails_closed_for_personal_key_when_org_ceiling_cannot
     monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
     monkeypatch.setattr(
         auth_checks,
-        "personal_key_owner_teams_with_status",
+        "configured_personal_key_teams",
         AsyncMock(return_value=auth_checks.PersonalKeyOwnerTeams(teams=(team,), unreadable=False, withheld=())),
     )
     monkeypatch.setitem(rust_auth_stores.team.rows, "team-org", team)
@@ -13829,22 +13824,17 @@ async def test_grant_reach_reaches_only_open_servers_when_the_personal_key_owner
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("personal_key_owner_teams", [("team-a",)], indirect=True)
-@pytest.mark.parametrize(
-    "budget_check_error",
-    [
-        pytest.param(RuntimeError("budget db down"), id="budget-check-raises"),
-        pytest.param(litellm.BudgetExceededError(current_cost=2.0, max_budget=1.0), id="budget-exceeded"),
-    ],
-)
-async def test_grant_reach_keeps_an_owner_teams_servers_whatever_its_budget_state(
-    monkeypatch: pytest.MonkeyPatch, personal_key_owner_teams: UserAPIKeyAuth, budget_check_error: Exception
+async def test_staging_a_profile_does_not_run_team_budget_checks(
+    monkeypatch: pytest.MonkeyPatch, personal_key_owner_teams: UserAPIKeyAuth
 ) -> None:
     from litellm.proxy.auth import auth_checks
 
     perm: Final = _prepare_personal_key_grant_reach(monkeypatch)
-    monkeypatch.setattr(auth_checks, "team_max_budget_check", AsyncMock(side_effect=budget_check_error))
+    budget: Final = AsyncMock(return_value=False)
+    monkeypatch.setattr(auth_checks, "_personal_key_team_within_budget", budget)
 
     assert await MCPRequestHandler.grant_reach(perm, user_id="alice") == frozenset({"srv-a"}) | _open_servers()
+    budget.assert_not_awaited()
 
 
 @pytest.mark.asyncio

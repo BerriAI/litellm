@@ -6684,7 +6684,7 @@ class PersonalKeyOwnerTeams:
     withheld: tuple[LiteLLM_TeamTableCachedObj, ...]
 
 
-async def personal_key_owner_teams_with_status(
+async def configured_personal_key_teams(
     valid_token: UserAPIKeyAuth,
     prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache | None,
@@ -6692,8 +6692,6 @@ async def personal_key_owner_teams_with_status(
     *,
     check_db_only: bool = False,
 ) -> PersonalKeyOwnerTeams:
-    """The owner's current, loadable, unblocked, within-budget teams: the grant sources a personal key inherits
-    MCP server, MCP tool and agent access from under ``personal_key_model_access_from_teams``."""
     if valid_token.user_id is None or prisma_client is None or user_api_key_cache is None or proxy_logging_obj is None:
         return PersonalKeyOwnerTeams(teams=(), unreadable=False, withheld=())
     owner_load: Final = await _load_personal_key_owner(
@@ -6732,12 +6730,31 @@ async def personal_key_owner_teams_with_status(
         for team in loaded_teams
         if valid_token.org_id is None or team.organization_id in (None, valid_token.org_id)
     )
-    if not eligible:
-        return PersonalKeyOwnerTeams(
-            teams=(),
-            unreadable=any(load.unreadable for load in team_loads),
-            withheld=blocked_teams,
-        )
+    return PersonalKeyOwnerTeams(
+        teams=eligible,
+        unreadable=any(load.unreadable for load in team_loads),
+        withheld=blocked_teams,
+    )
+
+
+async def personal_key_owner_teams_with_status(
+    valid_token: UserAPIKeyAuth,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache | None,
+    proxy_logging_obj: ProxyLogging | None,
+    *,
+    check_db_only: bool = False,
+) -> PersonalKeyOwnerTeams:
+    """The owner's current, loadable, unblocked, within-budget teams: the grant sources a personal key inherits
+    MCP server, MCP tool and agent access from under ``personal_key_model_access_from_teams``."""
+    configured: Final = await configured_personal_key_teams(
+        valid_token, prisma_client, user_api_key_cache, proxy_logging_obj, check_db_only=check_db_only
+    )
+    if not configured.teams:
+        return configured
+    if prisma_client is None or user_api_key_cache is None or proxy_logging_obj is None:
+        return configured
+    eligible: Final = configured.teams
     within_budget: Final = await asyncio.gather(
         *(
             _personal_key_team_within_budget(
@@ -6753,9 +6770,9 @@ async def personal_key_owner_teams_with_status(
     )
     return PersonalKeyOwnerTeams(
         teams=tuple(team for team, allowed in zip(eligible, within_budget, strict=True) if allowed),
-        unreadable=any(load.unreadable for load in team_loads),
+        unreadable=configured.unreadable,
         withheld=(
-            *blocked_teams,
+            *configured.withheld,
             *(team for team, allowed in zip(eligible, within_budget, strict=True) if not allowed),
         ),
     )

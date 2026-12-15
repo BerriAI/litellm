@@ -3002,14 +3002,14 @@ class MCPRequestHandler:
 
     @staticmethod
     async def _personal_key_owner_teams_with_status(auth: UserAPIKeyAuth) -> "PersonalKeyOwnerTeams":
-        from litellm.proxy.auth.auth_checks import personal_key_owner_teams_with_status
+        from litellm.proxy.auth.auth_checks import configured_personal_key_teams
         from litellm.proxy.proxy_server import (
             prisma_client,
             proxy_logging_obj,
             user_api_key_cache,
         )
 
-        return await personal_key_owner_teams_with_status(
+        return await configured_personal_key_teams(
             valid_token=auth,
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
