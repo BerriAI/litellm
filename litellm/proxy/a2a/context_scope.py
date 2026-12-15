@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from typing import Final
 
 from litellm.a2a_protocol.utils import scope_session_to_principal, unscope_session_from_principal
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.litellm_core_utils.core_helpers import as_object_list
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
 from litellm.proxy._types import UserAPIKeyAuth
 
 SCOPE_CONTEXT_ID_TO_KEY_PARAM: Final = "scope_context_id_to_key"
