@@ -1115,7 +1115,7 @@ _OPENCODE_SERVER_CONNECT_TIMEOUT_SECONDS: Final = 1.0
 _OPENCODE_SERVERLESS_FLAGS: Final = frozenset(
     {"--standalone", "--server", "--help", "-h", "--version", "-v", "--completions"}
 )
-_OPENCODE_SERVERLESS_COMMANDS: Final = frozenset({"acp", "pair", "serve", "service", "uninstall", "update", "upgrade"})
+_OPENCODE_SERVERLESS_COMMANDS: Final = frozenset({"acp", "serve", "service", "uninstall", "update", "upgrade"})
 _OPENCODE_PROMPT_FLAGS: Final = frozenset({"--prompt", "-p"})
 _OPENCODE_VALUE_FLAGS: Final = frozenset({*_OPENCODE_PROMPT_FLAGS, "--session", "-s", "--log-level"})
 _OPENCODE_MODEL_GROUP_INFO_KEYS: Final = frozenset({"reasoning", "reasoning_options", "variants"})
@@ -1154,6 +1154,15 @@ def _opencode_subcommand(args: Sequence[str]) -> str | None:
         ),
         None,
     )
+
+
+def _opencode_project_dir(args: Sequence[str]) -> str | None:
+    target: Final = _opencode_subcommand(args)
+    return target if target is not None and Path(target).is_dir() else None
+
+
+def _opens_opencode_tui(args: Sequence[str]) -> bool:
+    return _opencode_subcommand(args) is None or _opencode_project_dir(args) is not None
 
 
 def _uses_opencode_service(args: Sequence[str]) -> bool:
@@ -1267,25 +1276,28 @@ def restart_opencode_service(
     fingerprint_path: Callable[[], Path],
     server_id: Callable[[Mapping[str, str]], str | None],
     warn: Callable[[str], None],
-) -> None:
+) -> bool:
     config: Final = _served_config(env, args)
     if config is None:
-        return
+        return False
     fingerprint: Final = _opencode_server_fingerprint(env, config)
+    running_server: Final = server_id(env)
     if _read_fingerprint(fingerprint_path) in (
-        _served_record(fingerprint, server_id(env)),
+        _served_record(fingerprint, running_server),
         _no_service_record(fingerprint),
     ):
-        return
+        return False
+    if running_server is None and not _opens_opencode_tui(args):
+        return False
     status: Final = _run_opencode(
         binary, ("service", "status"), env, run=run, stdout=subprocess.PIPE, timeout=_OPENCODE_STATUS_TIMEOUT_SECONDS
     )
     if isinstance(status, str):
         warn(_restart_failed(status))
-        return
+        return False
     if status.returncode != 0:
         _write_fingerprint(fingerprint_path, _no_service_record(fingerprint))
-        return
+        return False
     stopped: Final = status.stdout.strip() == "stopped"
     action: Final = "start" if stopped else "restart"
     replaced: Final = _run_opencode(
@@ -1301,31 +1313,32 @@ def restart_opencode_service(
             replaced if isinstance(replaced, str) else f"`opencode service {action}` exited with {replaced.returncode}"
         )
         warn(f"litellm: could not start OpenCode's background server: {reason}" if stopped else _restart_failed(reason))
-        return
+        return False
     _write_fingerprint(fingerprint_path, _served_record(fingerprint, server_id(env)))
+    return True
 
 
-def load_opencode_config_before_prompt(
+def load_opencode_launch_config(
     binary: str,
     env: Mapping[str, str],
     args: Sequence[str],
     *,
+    server_replaced: bool,
     run: Callable[..., subprocess.CompletedProcess[str]],
     fingerprint_path: Callable[[], Path],
 ) -> None:
-    """Have OpenCode's background server load the config of the directory a `--prompt` runs in.
+    """Have OpenCode's background server load the config of the directory the launch opens in.
 
-    OpenCode 2.x sends the first `--prompt` after its server starts with its
-    built-in default model instead of the configured one, since that directory's
-    config is not loaded yet; `opencode models` run there loads it. An OpenCode
+    Until that directory's config is loaded, a server that just started shows
+    OpenCode 2.x's built-in default model in a new window, and any server sends
+    a `--prompt` with it; `opencode models` run there loads it. An OpenCode
     without a `service` command (1.x) has no such server and is left alone.
     """
     config: Final = _served_config(env, args)
-    if config is None or not _has_opencode_flag(args, _OPENCODE_PROMPT_FLAGS):
+    if config is None or not (server_replaced or _has_opencode_flag(args, _OPENCODE_PROMPT_FLAGS)):
         return
     if _read_fingerprint(fingerprint_path) == _no_service_record(_opencode_server_fingerprint(env, config)):
         return
-    target: Final = _opencode_subcommand(args)
     _ = _run_opencode(
         binary,
         ("models",),
@@ -1333,7 +1346,7 @@ def load_opencode_config_before_prompt(
         run=run,
         stdout=subprocess.DEVNULL,
         timeout=_OPENCODE_CONFIG_LOAD_TIMEOUT_SECONDS,
-        cwd=None if target in (None, "mini") else target,
+        cwd=_opencode_project_dir(args),
     )
 
 
@@ -1596,7 +1609,7 @@ def run_agent(
     )
     args: Final = (*extra_args, *settings_args, *forwarded)
     if os.path.basename(command[0]) == "opencode":
-        restart_opencode_service(
+        server_replaced: Final = restart_opencode_service(
             binary,
             env,
             args,
@@ -1605,7 +1618,14 @@ def run_agent(
             server_id=opencode_service_id,
             warn=warn,
         )
-        load_opencode_config_before_prompt(binary, env, args, run=run, fingerprint_path=opencode_fingerprint_path)
+        load_opencode_launch_config(
+            binary,
+            env,
+            args,
+            server_replaced=server_replaced,
+            run=run,
+            fingerprint_path=opencode_fingerprint_path,
+        )
     if reattach_terminal is not None:
         reattach_terminal()
     launcher(binary, [command[0], *args], env)

@@ -62,6 +62,9 @@ def launch_lite_opencode(tmp_path: Path, opencode_server_url: str) -> _Launch:
     opencode: Final = bin_dir / "opencode"
     opencode.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{recorder}" "$@"\n')
     opencode.chmod(0o700)
+    state: Final = tmp_path / "state" / "opencode"
+    state.mkdir(parents=True)
+    (state / "service.json").write_text(json.dumps({"id": "running-before-lite", "url": opencode_server_url}))
 
     def launch(
         key: str,
@@ -89,6 +92,7 @@ def launch_lite_opencode(tmp_path: Path, opencode_server_url: str) -> _Launch:
             capture_output=True,
             text=True,
             timeout=120,
+            cwd=tmp_path,
             env={
                 **os.environ,
                 "HOME": str(tmp_path),
@@ -118,14 +122,19 @@ def _launch(key: str, *args: str) -> dict[str, object]:
     return {"argv": list(args), "key_sha256": _sha256(key)}
 
 
+def _load_config(key: str, directory: Path) -> dict[str, object]:
+    return {"argv": ["models"], "key_sha256": _sha256(key), "cwd": str(directory.resolve())}
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
 def test_lite_opencode_restarts_a_running_background_server_only_when_the_launch_key_changed(
-    launch_lite_opencode: _Launch,
+    launch_lite_opencode: _Launch, tmp_path: Path
 ):
     first, _ = launch_lite_opencode("sk-first", "run", "hello")
     assert first == [
         _service("status", "sk-first"),
         _service("restart", "sk-first"),
+        _load_config("sk-first", tmp_path),
         _launch("sk-first", "run", "hello"),
     ]
     assert launch_lite_opencode("sk-first", "run", "hello")[0] == [_launch("sk-first", "run", "hello")]
@@ -135,22 +144,44 @@ def test_lite_opencode_restarts_a_running_background_server_only_when_the_launch
     assert renewed == [
         _service("status", "sk-renewed"),
         _service("restart", "sk-renewed"),
+        _load_config("sk-renewed", tmp_path),
         _launch("sk-renewed", "run", "hello"),
     ]
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
-def test_lite_opencode_starts_a_stopped_background_server_with_the_launch_key(launch_lite_opencode: _Launch):
-    stopped, _ = launch_lite_opencode("sk-key", "run", "x", status="stopped")
-    assert stopped == [_service("status", "sk-key"), _service("start", "sk-key"), _launch("sk-key", "run", "x")]
+def test_lite_opencode_starts_a_stopped_background_server_with_the_launch_key(
+    launch_lite_opencode: _Launch, tmp_path: Path
+):
+    (tmp_path / "state" / "opencode" / "service.json").unlink()
+    stopped, _ = launch_lite_opencode("sk-key", status="stopped")
+    assert stopped == [
+        _service("status", "sk-key"),
+        _service("start", "sk-key"),
+        _load_config("sk-key", tmp_path),
+        _launch("sk-key"),
+    ]
     assert launch_lite_opencode("sk-key", "run", "x")[0] == [_launch("sk-key", "run", "x")]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
+def test_lite_opencode_run_leaves_a_stopped_background_server_stopped(launch_lite_opencode: _Launch, tmp_path: Path):
+    state_file: Final = tmp_path / "state" / "opencode" / "service.json"
+    state_file.unlink()
+    assert launch_lite_opencode("sk-key", "run", "x", status="stopped")[0] == [_launch("sk-key", "run", "x")]
+    assert not state_file.exists()
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
 def test_a_background_server_restarted_outside_lite_is_restarted_by_the_next_same_key_launch(
     launch_lite_opencode: _Launch, tmp_path: Path, opencode_server_url: str
 ):
-    restart_then_launch = [_service("status", "sk-key"), _service("restart", "sk-key"), _launch("sk-key", "run", "x")]
+    restart_then_launch = [
+        _service("status", "sk-key"),
+        _service("restart", "sk-key"),
+        _load_config("sk-key", tmp_path),
+        _launch("sk-key", "run", "x"),
+    ]
     assert launch_lite_opencode("sk-key", "run", "x")[0] == restart_then_launch
     (tmp_path / "state" / "opencode" / "service.json").write_text(
         json.dumps({"id": "started-by-plain-opencode", "url": opencode_server_url})
@@ -168,19 +199,28 @@ def test_a_background_server_that_crashed_is_started_once_and_then_left_alone(
     with socket.create_server(("127.0.0.1", 0)) as closed:
         dead_url: Final = f"http://127.0.0.1:{closed.getsockname()[1]}"
     state_file.write_text(json.dumps({**json.loads(state_file.read_text()), "url": dead_url}))
-    restarted, _ = launch_lite_opencode("sk-key", "run", "x", status="stopped")
-    assert restarted == [_service("status", "sk-key"), _service("start", "sk-key"), _launch("sk-key", "run", "x")]
+    restarted, _ = launch_lite_opencode("sk-key", status="stopped")
+    assert restarted == [
+        _service("status", "sk-key"),
+        _service("start", "sk-key"),
+        _load_config("sk-key", tmp_path),
+        _launch("sk-key"),
+    ]
     assert launch_lite_opencode("sk-key", "run", "x")[0] == [_launch("sk-key", "run", "x")]
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
-def test_a_failed_restart_is_reported_and_retried_on_the_next_launch(launch_lite_opencode: _Launch):
-    restart_then_launch = [_service("status", "sk-key"), _service("restart", "sk-key"), _launch("sk-key", "run", "x")]
+def test_a_failed_restart_is_reported_and_retried_on_the_next_launch(launch_lite_opencode: _Launch, tmp_path: Path):
     failed, stderr = launch_lite_opencode("sk-key", "run", "x", restart_exit=1)
-    assert failed == restart_then_launch
+    assert failed == [_service("status", "sk-key"), _service("restart", "sk-key"), _launch("sk-key", "run", "x")]
     assert "could not restart OpenCode's background server" in stderr
     retried, stderr = launch_lite_opencode("sk-key", "run", "x")
-    assert retried == restart_then_launch
+    assert retried == [
+        _service("status", "sk-key"),
+        _service("restart", "sk-key"),
+        _load_config("sk-key", tmp_path),
+        _launch("sk-key", "run", "x"),
+    ]
     assert "could not restart" not in stderr
     assert launch_lite_opencode("sk-key", "run", "x")[0] == [_launch("sk-key", "run", "x")]
 
@@ -195,16 +235,19 @@ def test_a_prompt_for_another_directory_has_the_server_load_that_directorys_conf
     assert events == [
         _service("status", "sk-key"),
         _service("restart", "sk-key"),
-        {"argv": ["models"], "key_sha256": _sha256("sk-key"), "cwd": str(project.resolve())},
+        _load_config("sk-key", project),
         _launch("sk-key", str(project), "-p", "hi"),
     ]
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
-def test_a_launch_without_a_model_list_leaves_the_background_server_alone(launch_lite_opencode: _Launch):
+def test_a_launch_without_a_model_list_leaves_the_background_server_alone(
+    launch_lite_opencode: _Launch, tmp_path: Path
+):
     assert launch_lite_opencode("sk-key", "-p", "hi", config=None)[0] == [_launch("sk-key", "-p", "hi")]
     assert launch_lite_opencode("sk-key", "run", "x")[0] == [
         _service("status", "sk-key"),
         _service("restart", "sk-key"),
+        _load_config("sk-key", tmp_path),
         _launch("sk-key", "run", "x"),
     ]
