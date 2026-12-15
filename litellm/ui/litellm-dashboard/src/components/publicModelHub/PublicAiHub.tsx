@@ -2,6 +2,7 @@
 
 import { useTranslation } from "react-i18next";
 
+import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent } from "@/components/ui/tabs";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ThemeProvider } from "@/contexts/ThemeContext";
@@ -25,9 +26,9 @@ const hubStatus = (hub: HubData, showAgentsAndMcp: boolean): HubStatus => {
 function PublicAiHubContent() {
   const { t } = useTranslation();
   const settings = usePublicHubSettings();
-  const { tabs, tab, setTab, withheld, open, openId, setOpen } = useHubUrlState(settings.showAgentsAndMcp);
+  const { tabs, tab, setTab, pendingTab, open, openId, setOpen } = useHubUrlState(settings.showAgentsAndMcp);
   const hub = useHubData(settings.showAgentsAndMcp ? tab : undefined);
-  const status = hubStatus(hub, withheld || settings.showAgentsAndMcp === true);
+  const status = pendingTab ? "loading" : hubStatus(hub, settings.showAgentsAndMcp === true);
   const paneProps = { selected: open, onSelect: setOpen };
   return (
     <Tabs
@@ -46,9 +47,15 @@ function PublicAiHubContent() {
       />
       <main className="mx-auto w-full max-w-(--page-width) px-(--page-gutter) pb-12 max-[760px]:pb-7">
         <HubHeader info={hub.info.data} status={status} tab={tab} />
-        {withheld && settings.isLoadingError && (
-          <LoadFailed noun={t(`publicModelHub.${tab}Pane.noun`)} onRetry={() => void settings.refetch()} />
-        )}
+        {pendingTab &&
+          (settings.isLoadingError ? (
+            <LoadFailed noun={t(`publicModelHub.${pendingTab}Pane.noun`)} onRetry={() => void settings.refetch()} />
+          ) : (
+            <div role="status" className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground">
+              <Spinner aria-hidden />
+              {t(`aiHub.publicModelHub.${pendingTab}.loading`)}
+            </div>
+          ))}
         {status === "unavailable" ? (
           <HubNotEnabled />
         ) : (

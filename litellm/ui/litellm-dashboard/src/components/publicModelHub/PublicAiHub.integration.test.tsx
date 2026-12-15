@@ -713,28 +713,37 @@ describe("PublicAiHub", () => {
     },
   );
 
-  it.each(["fetching", "paused", "failed"])(
-    "preserves a shared link while the settings request is %s",
-    async (state) => {
+  it.each([
+    { state: "fetching", tab: "agents", open: "triage", loading: "Loading agents…" },
+    { state: "paused", tab: "mcp", open: "github", loading: "Loading MCP servers…" },
+    { state: "failed", tab: "agents", open: "triage", loading: null },
+  ])(
+    "shows loading or retry and preserves the shared $tab link while the settings request is $state",
+    async ({ state, tab, open, loading }) => {
       const refetch = vi.fn();
       const settings = { isEnabled: true, fetchStatus: state, isLoadingError: state === "failed", refetch };
       uiSettings.mockReturnValue(settings);
+      if (state === "failed") apiGetMock.mockRejectedValue(new Error("HTTP 500"));
       const onUrlUpdate = vi.fn();
       const view = renderWithProviders(<PublicAiHub accessToken={null} />, {
-        searchParams: { tab: "agents", open: "triage" },
+        searchParams: { tab, open },
         onUrlUpdate,
       });
       await waitFor(() => expect(apiGetMock).toHaveBeenCalledWith(SKILL_HUB_PATH, expect.anything()));
       expect(apiGetMock).not.toHaveBeenCalledWith(AGENT_HUB_PATH, expect.anything());
+      expect(apiGetMock).not.toHaveBeenCalledWith(MCP_HUB_PATH, expect.anything());
       expect(screen.getAllByRole("tab")).toHaveLength(2);
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-      if (state === "failed") {
+      if (loading) {
+        expect(screen.getByRole("status")).toHaveTextContent(loading);
+      } else {
         await userEvent.setup().click(screen.getByRole("button", { name: "Try again" }));
         expect(refetch).toHaveBeenCalledOnce();
+        respondWithModels();
       }
       uiSettings.mockReturnValue(enabled);
       view.rerender(<PublicAiHub accessToken={null} />);
-      expect(await screen.findByRole("heading", { level: 2, name: "triage" })).toBeInTheDocument();
+      expect(await screen.findByRole("heading", { level: 2, name: open })).toBeInTheDocument();
       expect(onUrlUpdate).not.toHaveBeenCalled();
     },
   );

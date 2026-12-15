@@ -19,8 +19,9 @@ export function useHubUrlState(showAgentsAndMcp: boolean | undefined) {
   const [state, setState] = useQueryStates(HUB_PARAMS);
   const page = routeSegmentForPathname(usePathname() ?? "") || "home";
   const tabs: readonly HubTab[] = showAgentsAndMcp ? HUB_TABS : DEFAULT_HUB_TABS;
-  const withheld = !tabs.includes(state.tab);
-  const retired = withheld && showAgentsAndMcp === false;
+  const optionalTab = state.tab === "agents" || state.tab === "mcp" ? state.tab : null;
+  const pendingTab = showAgentsAndMcp === undefined ? optionalTab : null;
+  const retired = optionalTab !== null && showAgentsAndMcp === false;
   const tab: HubTab = retired ? "models" : state.tab;
   useEffect(() => {
     if (retired) void setState({ tab: null, open: null, openId: null });
@@ -36,8 +37,8 @@ export function useHubUrlState(showAgentsAndMcp: boolean | undefined) {
     },
     [page, setState],
   );
-  const open = withheld ? null : state.open || null;
-  return { tabs, tab, setTab, withheld, open, openId: open ? state.openId : null, setOpen };
+  const open = pendingTab || retired ? null : state.open || null;
+  return { tabs, tab, setTab, pendingTab, open, openId: open ? state.openId : null, setOpen };
 }
 
 export function useOpenLink(open: string, onSelect: (name: string, id?: string) => void, openId?: string) {
