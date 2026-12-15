@@ -45,6 +45,7 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
 from litellm.proxy.management_helpers.utils import handle_budget_for_entity
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.model_access_group_budget_repository import ModelAccessGroupBudgetRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
@@ -684,7 +685,7 @@ async def update_specific_deployments_with_access_group(
     deployment actually written.
     """
     verbose_proxy_logger.debug("Updating specific deployment model_ids: %s", model_ids)
-    deployments: Final = await _model_table(prisma_client).find_many(where={"model_id": {"in": model_ids}})
+    deployments: Final = await find_many_in(_model_table(prisma_client), "model_id", dict.fromkeys(model_ids))
     deployments_by_id: Final = MappingProxyType({deployment.model_id: deployment for deployment in deployments})
     unknown_model_id: Final = next((model_id for model_id in model_ids if model_id not in deployments_by_id), None)
     if unknown_model_id is not None:
