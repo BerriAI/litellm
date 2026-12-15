@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, 
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.constants import MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY, UNSAFE_PROXY_RESPONSE_HEADERS
+from litellm.constants import MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY
 from litellm.images.streaming import (
     AsyncImageStream,
     completed_image_events,
@@ -360,10 +360,7 @@ async def image_generation(
             litellm_call_id, failure_row_response_cost(_REQUEST_FIELDS.validate_python(data))
         )
         if replacement is not None:
-            hook_headers: Final = {
-                k: v for k, v in (replacement.headers or {}).items() if k.lower() not in UNSAFE_PROXY_RESPONSE_HEADERS
-            }
-            raise proxy_exception_from_http_exception(replacement, {**hook_headers, **failure_headers})
+            raise proxy_exception_from_http_exception(replacement, failure_headers)
         if isinstance(e, HTTPException):
             raise ProxyException(
                 message=getattr(e, "message", str(e)),
