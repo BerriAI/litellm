@@ -222,7 +222,7 @@ class TestCohereEmbeddingV1Transform:
             (["a short sentence", IMAGE], 2047),
         ],
     )
-    def test_transform_response_counts_bedrock_billed_tokens_only_for_images(
+    def test_transform_response_counts_bedrock_billed_tokens_when_the_request_has_an_image(
         self, input: list[str], expected_tokens: int
     ):
         response = httpx.Response(

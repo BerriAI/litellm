@@ -741,3 +741,37 @@ def test_cohere_endpoint_keeps_the_image_input_type_over_an_extra_body_text_inpu
 
     assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"])["input_type"] == "image"
     assert response.data[0]["embedding"] == [0.1, 0.2]
+
+
+def test_cohere_endpoint_sends_the_extra_body_input_type_for_a_mixed_image_and_text_list() -> None:
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model="sagemaker/cohere-embed-v4-endpoint",
+            input=[IMAGE, "a caption"],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            extra_body={"input_type": "search_query"},
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"]) == {
+        "inputs": [
+            {"content": [{"type": "image_url", "image_url": {"url": IMAGE}}]},
+            {"content": [{"type": "text", "text": "a caption"}]},
+        ],
+        "input_type": "search_query",
+    }
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]

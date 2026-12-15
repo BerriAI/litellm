@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 import litellm
 from litellm import COHERE_DEFAULT_EMBEDDING_INPUT_TYPE
+from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm import BaseEmbeddingConfig
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -44,6 +45,7 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_i
 _DECODED_JSON: Final = TypeAdapter(object)
 COHERE_DEFAULT_EMBED_URL: Final = "https://api.cohere.ai/v2/embed"
 _COHERE_ROUTE_SUFFIX: Final = re.compile(r"(?:/v\d+)?(?:/(?:chat|rerank))?/*$", re.IGNORECASE)
+_COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT: Final = re.compile(r"-v[23]\b")
 
 
 def _embed_url_from_cohere_api_base(cohere_api_base: str) -> str:
@@ -170,14 +172,26 @@ def _cohere_embedding_content(item: str, is_image: bool) -> CohereEmbeddingTextC
     return CohereEmbeddingTextContent(type="text", text=item)
 
 
+def is_cohere_embedding_image(item: str) -> bool:
+    return item[:11].lower() == "data:image/" and is_base64_encoded(item)
+
+
 def cohere_embedding_request(model: str, input: Sequence[str]) -> CohereEmbeddingRequestWithModel:
-    image_flags: Final = tuple(map(is_base64_encoded, input))
+    image_flags: Final = tuple(map(is_cohere_embedding_image, input))
     if not any(image_flags):
         return CohereEmbeddingRequestWithModel(
             model=model, texts=list(input), input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE
         )
     if all(image_flags):
         return CohereEmbeddingRequestWithModel(model=model, images=list(input), input_type="image")
+    if _COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT.search(model):
+        raise UnsupportedParamsError(
+            message=(
+                f"{model} does not support image and text input in the same request. "
+                "Use a Cohere Embed v4 model, or send the images and the texts in separate requests"
+            ),
+            model=model,
+        )
     return CohereEmbeddingRequestWithModel(
         model=model,
         inputs=tuple(
