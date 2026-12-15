@@ -1,0 +1,20 @@
+HEAD=276b5a8fc6e3292b7cff4cb9937b9fe30cecca63
+tree=~/w/wt-lit11970-qa-head-3c1c3fe0 side=head server_span_metadata_keys-in-config.py=4 auth-gate=1
+proxy ready=200 procs=4
++ curl -sS http://127.0.0.1:15791/v1/chat/completions -H 'Authorization: Bearer <random master key>' -H 'Content-Type: application/json' -H 'traceparent: 00-724ef4d8c6a887a9dbd200d2f796c30f-aa78676263483e89-01' -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "say hi"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"caller_tag": "col-e4a034"}}}' -w '\nHTTP %{http_code}\n'
+{"id":"chatcmpl-EvFXK6nStVz4pMJATfzQB2hRgES58","created":1797313126,"model":"gpt-4o-mini","object":"chat.completion","system_fingerprint":"fp_582cb63fbd","choices":[{"finish_reason":"length","index":0,"message":{"content":"Hi there! How can","role":"assistant","annotations":[],"refusal":null},"provider_specific_fields":{},"logprobs":null}],"usage":{"completion_tokens":5,"prompt_tokens":9,"total_tokens":14,"completion_tokens_details":{"accepted_prediction_tokens":0,"audio_tokens":0,"reasoning_tokens":0,"rejected_prediction_tokens":0},"prompt_tokens_details":{"audio_tokens":0,"cached_tokens":0}},"service_tier":"default"}
+HTTP 200
++ curl -sS http://127.0.0.1:15791/v1/chat/completions -H 'Authorization: Bearer <random master key>' -H 'Content-Type: application/json' -H 'traceparent: 00-fd341fb8bd2dc47c0b91147ee006c517-aa78676263483e89-01' -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "say hi"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"caller_tag": "block-e4a034"}}}' -w '\nHTTP %{http_code}\n'
+{"error":{"message":"blocked by col-decision","type":"invalid_request_error","param":null,"code":"400","provider_specific_fields":{"error":"blocked by col-decision","guardrail_name":"col-decision","guardrail_mode":"pre_call"}}}
+HTTP 400
++ curl -sS http://127.0.0.1:15791/v1/chat/completions -H 'Authorization: Bearer sk-not-a-real-key' -H 'Content-Type: application/json' -H 'traceparent: 00-8c0d582a5d8013647ca8910dd5060c39-aa78676263483e89-01' -d '{"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "say hi"}], "max_tokens": 5, "metadata": {"spend_logs_metadata": {"caller_tag": "badkey-e4a034", "gr_decision": "allow:forged"}}}' -w '\nHTTP %{http_code}\n'
+{"error":{"message":"Authentication Error, Invalid proxy server token passed. The key does not match the master key, and no database is configured to look up virtual keys. Set DATABASE_URL to use virtual keys.","type":"auth_error","param":null,"code":"401"}}
+HTTP 401
++ sleep 10
++ ~/rig-lit11970/qa276col/mlflow/bin/python ~/rig-lit11970/qa276col/read_mlflow.py 724ef4d8c6a887a9dbd200d2f796c30f fd341fb8bd2dc47c0b91147ee006c517 8c0d582a5d8013647ca8910dd5060c39
+{"mlflow_trace": "tr-724ef4d8c6a887a9dbd200d2f796c30f", "span": "POST /v1/chat/completions", "http.status_code": 200, "spend_logs_metadata": {"litellm.metadata.spend_logs_metadata.caller_tag": "col-e4a034", "litellm.metadata.spend_logs_metadata.gr_decision": "allow:col-e4a034"}}
+{"mlflow_trace": "tr-fd341fb8bd2dc47c0b91147ee006c517", "span": "POST /v1/chat/completions", "http.status_code": 400, "spend_logs_metadata": {"litellm.metadata.spend_logs_metadata.caller_tag": "block-e4a034", "litellm.metadata.spend_logs_metadata.gr_decision": "block:block-e4a034"}}
+{"mlflow_trace": "tr-8c0d582a5d8013647ca8910dd5060c39", "span": "POST /v1/chat/completions", "http.status_code": 401, "spend_logs_metadata": {}}
++ set +x
+proxy tracebacks=3
+cvm exit=0

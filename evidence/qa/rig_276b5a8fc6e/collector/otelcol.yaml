@@ -1,0 +1,20 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:15801
+exporters:
+  debug:
+    verbosity: basic
+  otlphttp/mlflow:
+    endpoint: http://127.0.0.1:15802
+    headers:
+      x-mlflow-experiment-id: "0"
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug, otlphttp/mlflow]
