@@ -1794,7 +1794,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         structured_output: bool = False,
         replay_openai_history: bool = False,
         completed: bool = False,
-        keeps_every_reasoning_item: bool = False,
+        keeps_raw_reasoning_text: bool = False,
     ) -> list["Choices"]:
         """
         Convert Responses API output items to chat completion choices.
@@ -1806,7 +1806,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 first message item becomes content
             replay_openai_history: Record the output's item sequence for the next turn
             completed: The response finished, so its item sequence is whole
-            keeps_every_reasoning_item: Keep each reasoning item before an answer, not only the last
+            keeps_raw_reasoning_text: Keep the raw reasoning text of each reasoning item
 
         Returns:
             List of Choices objects
@@ -1839,12 +1839,12 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         for item in output_items:
             if isinstance(item, ResponseReasoningItem):
                 pending_reasoning_items = (
-                    *(pending_reasoning_items if replay_openai_history or keeps_every_reasoning_item else ()),
+                    *pending_reasoning_items,
                     _build_reasoning_item(
                         item_id=item.id,
                         encrypted_content=getattr(item, "encrypted_content", None),
                         summary_raw=item.summary,
-                        content_raw=item.content if keeps_every_reasoning_item else None,
+                        content_raw=item.content if keeps_raw_reasoning_text else None,
                     ),
                 )
                 reasoning_content = " ".join(
@@ -1941,7 +1941,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     output_items,
                     "stop",
                     tool_search_items=tool_search_items,
-                    keeps_raw_reasoning_text=keeps_every_reasoning_item,
+                    keeps_raw_reasoning_text=keeps_raw_reasoning_text,
                 )
             ]
         folded: Final = _fold_choices_into_one(
@@ -2097,7 +2097,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 )
             ),
             completed=raw_response.status == "completed",
-            keeps_every_reasoning_item=serves_anthropic_messages(logging_obj),
+            keeps_raw_reasoning_text=serves_anthropic_messages(logging_obj),
         )
 
         incomplete_reason: Final = _incomplete_reason_from_response(raw_response)

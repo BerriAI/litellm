@@ -647,26 +647,25 @@ SECOND_THOUGHT: Final = {**SECOND_REASONING, "summary": [{"type": "summary_text"
 LYON_CALL: Final = {**WEATHER_CALL, "id": "fc_lyon", "call_id": "call_weather_lyon", "arguments": '{"city":"Lyon"}'}
 
 
-@pytest.mark.parametrize(
-    ("model", "expected_ids", "expected_text"),
-    [
-        (OPENAI_MODEL, ["rs_first", "rs_second"], "Paris is likely wet. Lyon is likely dry."),
-        (AZURE_MODEL, ["rs_first", "rs_second"], "Paris is likely wet. Lyon is likely dry."),
-        (XAI_MODEL, ["rs_second"], "Lyon is likely dry."),
-    ],
-    ids=["openai", "azure", "xai"],
-)
-def test_only_replaying_routes_keep_every_reasoning_item_of_a_tool_call_turn(
-    model: str, expected_ids: list[str], expected_text: str
-) -> None:
+@pytest.mark.parametrize("model", [OPENAI_MODEL, AZURE_MODEL, XAI_MODEL], ids=["openai", "azure", "xai"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streamed", "streamed"])
+def test_every_route_keeps_every_reasoning_item_of_a_tool_call_turn(model: str, stream: bool) -> None:
     assistant: Final = _assistant_turn(
-        (FIRST_REASONING, WEATHER_CALL, SECOND_THOUGHT, LYON_CALL), stream=False, model=model
+        (FIRST_REASONING, WEATHER_CALL, SECOND_THOUGHT, LYON_CALL), stream=stream, model=model
     )
 
     reasoning_items: Final = assistant["reasoning_items"]
     assert isinstance(reasoning_items, list)
-    assert [item["id"] for item in reasoning_items] == expected_ids
-    assert assistant["reasoning_content"] == expected_text
+    assert [item["id"] for item in reasoning_items] == ["rs_first", "rs_second"]
+
+
+@pytest.mark.parametrize("model", [OPENAI_MODEL, AZURE_MODEL, XAI_MODEL], ids=["openai", "azure", "xai"])
+def test_a_non_streamed_tool_call_turn_joins_the_summary_of_every_reasoning_item(model: str) -> None:
+    assistant: Final = _assistant_turn(
+        (FIRST_REASONING, WEATHER_CALL, SECOND_THOUGHT, LYON_CALL), stream=False, model=model
+    )
+
+    assert assistant["reasoning_content"] == "Paris is likely wet. Lyon is likely dry."
 
 
 @pytest.mark.parametrize(

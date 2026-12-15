@@ -5158,16 +5158,8 @@ def test_transform_response_hands_raw_reasoning_text_to_messages_clients_as_thin
     ]
 
 
-@pytest.mark.parametrize(
-    ("call_type", "kept_ids"),
-    [
-        pytest.param("anthropic_messages", ["rs_first", "rs_second"], id="messages_client_keeps_every_item"),
-        pytest.param("acompletion", ["rs_second"], id="chat_client_keeps_the_last_item"),
-    ],
-)
-def test_non_streamed_tool_turn_hands_messages_clients_every_reasoning_item(
-    call_type: str, kept_ids: list[str]
-) -> None:
+@pytest.mark.parametrize("call_type", ["anthropic_messages", "acompletion"], ids=["messages_client", "chat_client"])
+def test_non_streamed_tool_turn_hands_the_client_every_reasoning_item(call_type: str) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -5220,7 +5212,7 @@ def test_non_streamed_tool_turn_hands_messages_clients_every_reasoning_item(
     )
 
     message: Final = result.choices[0].message
-    assert [item["id"] for item in message.reasoning_items] == kept_ids
+    assert [item["id"] for item in message.reasoning_items] == ["rs_first", "rs_second"]
     assert [tool_call.function.name for tool_call in message.tool_calls] == ["get_weather", "get_weather"]
 
 
