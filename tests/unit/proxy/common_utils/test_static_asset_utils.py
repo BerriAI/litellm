@@ -52,6 +52,7 @@ class TestResolveValidatedLocalImagePath:
         result = resolve_validated_local_image_path("/proc/self/environ")
         assert result is None
 
+    @pytest.mark.usefixtures("symlinks")
     def test_rejects_symlink_pointing_to_non_image(self, tmp_path):
         secret = tmp_path / "secret.txt"
         secret.write_text("password=hunter2")
@@ -62,6 +63,7 @@ class TestResolveValidatedLocalImagePath:
 
         assert result is None
 
+    @pytest.mark.usefixtures("symlinks")
     def test_accepts_symlink_pointing_to_image(self, tmp_path):
         logo = tmp_path / "real_logo.png"
         logo.write_bytes(b"\x89PNG\r\n\x1a\nfake png body")

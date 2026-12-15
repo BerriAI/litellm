@@ -33,15 +33,13 @@ from typing import TYPE_CHECKING, Any, Final, cast
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
-import litellm
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, set_hidden_params
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
 )
-from litellm.llms.openrouter.common_utils import OpenRouterException
-from litellm.secret_managers.main import get_secret_str
+from litellm.llms.openrouter.common_utils import OpenRouterException, OpenRouterModelInfo
 from litellm.types.llms.openai import (
     AllMessageValues,
     OpenAIImageGenerationOptionalParams,
@@ -285,7 +283,7 @@ class OpenRouterImageGenerationConfig(BaseImageGenerationConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[str, object]:
-        api_key = api_key or litellm.api_key or get_secret_str("OPENROUTER_API_KEY")
+        api_key = OpenRouterModelInfo.get_api_key(api_key)
         headers.update(
             {
                 "Authorization": f"Bearer {api_key}",

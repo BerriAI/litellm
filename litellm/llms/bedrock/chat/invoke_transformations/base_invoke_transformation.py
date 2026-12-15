@@ -1,6 +1,7 @@
 import copy
 import json
 import time
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
@@ -10,6 +11,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.logging_utils import track_llm_api_timing
@@ -186,6 +188,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             provider=provider,
             optional_params=optional_params,
         )
+        unencoded_model_id: Final = urllib.parse.unquote(modelId)
         ### SET RUNTIME ENDPOINT ###
         aws_bedrock_runtime_endpoint: Final = optional_params.get(
             "aws_bedrock_runtime_endpoint", None
@@ -193,7 +196,11 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         endpoint_url, _ = self.get_runtime_endpoint(
             api_base=api_base,
             aws_bedrock_runtime_endpoint=aws_bedrock_runtime_endpoint,
-            aws_region_name=self._get_aws_region_name(optional_params=optional_params, model=model),
+            aws_region_name=self._get_aws_region_name(
+                optional_params=optional_params,
+                model=model,
+                model_id=unencoded_model_id if contains_bedrock_arn(unencoded_model_id) else None,
+            ),
         )
         invoke_route: Final = "invoke-with-response-stream" if stream is True and provider != "ai21" else "invoke"
         return join_api_base(endpoint_url, f"model/{modelId}/{invoke_route}")

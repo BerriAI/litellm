@@ -395,6 +395,46 @@ async def test_update_tag_overwrites_stale_counter_repopulated_during_tag_cache_
         assert spend.redis[counter_key] == 0
 
 
+_UNUSABLE_BUDGET_DURATIONS: Final = ("2mo", "1y", "abc", "0d", "9999999d")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_duration", _UNUSABLE_BUDGET_DURATIONS)
+@pytest.mark.parametrize("endpoint_name", ["new_tag", "update_tag"])
+async def test_tag_endpoints_reject_an_unusable_budget_duration_before_writing(
+    endpoint_name: str, budget_duration: str
+) -> None:
+    from litellm.proxy.management_endpoints import tag_management_endpoints
+    from litellm.types.tag_management import TagUpdateRequest
+
+    mock_db: Final = Mock()
+    mock_db.litellm_tagtable.find_unique = AsyncMock(return_value=SimpleNamespace(tag_name="t", budget_id=None))
+    request: Final = (
+        TagNewRequest(name="t", max_budget=5.0, budget_duration=budget_duration)
+        if endpoint_name == "new_tag"
+        else TagUpdateRequest(name="t", max_budget=5.0, budget_duration=budget_duration)
+    )
+    with (
+        patch(  # test-quality-ok: endpoint resolves the fake database through proxy_server
+            "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=mock_db)
+        ),
+        patch(  # test-quality-ok: endpoint requires a router before the budget write
+            "litellm.proxy.proxy_server.llm_router", object()
+        ),
+        pytest.raises(HTTPException) as error,
+    ):
+        await getattr(tag_management_endpoints, endpoint_name)(
+            tag=request,
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    assert error.value.status_code == 400
+    assert budget_duration in str(error.value.detail)
+    assert mock_db.litellm_budgettable.mock_calls == []
+    assert mock_db.litellm_tagtable.create.mock_calls == []
+    assert mock_db.litellm_tagtable.update.mock_calls == []
+
+
 @pytest.mark.asyncio
 async def test_new_tag_persists_a_budget():
     from datetime import datetime
