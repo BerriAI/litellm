@@ -74,6 +74,7 @@ from ..utils import (
     ClientEffort,
     ThinkingOffSwitch,
     current_messages_key_hash_stamp,
+    deployment_base_model,
     litellm_logging_obj_from_kwargs,
     local_model_name,
     maps_bare_output_effort,
@@ -283,7 +284,9 @@ def _forwarded_kwargs(extra_kwargs: Mapping[str, object] | None) -> Mapping[str,
     return extra_kwargs or {}
 
 
-def _provider_returns_encrypted_reasoning(model: str, custom_llm_provider: object) -> bool:
+def _provider_returns_encrypted_reasoning(
+    model: str, custom_llm_provider: object, deployment_model_info: object = None
+) -> bool:
     provider: Final = (
         custom_llm_provider if isinstance(custom_llm_provider, str) else litellm.get_llm_provider(model=model)[1]
     )
@@ -292,7 +295,7 @@ def _provider_returns_encrypted_reasoning(model: str, custom_llm_provider: objec
     return (
         responses_config is not None
         and "include" in responses_config.get_supported_openai_params(provider_model)
-        and not is_known_non_reasoning_model(provider_model, provider)
+        and not is_known_non_reasoning_model(deployment_base_model(deployment_model_info) or provider_model, provider)
     )
 
 
@@ -705,7 +708,9 @@ def _build_responses_kwargs(
     responses_kwargs: Final = _ADAPTER.translate_request(
         anthropic_request,
         include_encrypted_reasoning=_provider_returns_encrypted_reasoning(
-            model, forwarded_kwargs.get("custom_llm_provider")
+            model,
+            forwarded_kwargs.get("custom_llm_provider"),
+            model_info_with_request_base_model(forwarded_kwargs),
         ),
         auto_summary_level=auto_summary_level,
         drop_params=drop_params,
