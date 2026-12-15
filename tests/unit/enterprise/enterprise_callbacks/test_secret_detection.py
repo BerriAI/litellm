@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -880,6 +881,25 @@ def test_guardrails_removing_different_file_plugins_share_one_plugin_lookup() ->
         assert without_adafruit.redact_text(f"password={password}") == "password=[REDACTED]"
 
     assert get_mapping_from_secret_type_to_class() is lookup
+
+
+def test_default_guardrail_keeps_scanning_after_a_custom_plugin_reuses_its_detection_type(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "subclassed_aws.py"
+    plugin_file.write_text(
+        "from detect_secrets.plugins.aws import AWSKeyDetector\n\n\nclass SubclassedAWSKeyDetector(AWSKeyDetector):\n    pass\n"
+    )
+    custom: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="custom",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "SubclassedAWSKeyDetector", "path": f"file://{plugin_file}"}]},
+    )
+
+    assert _guardrail().redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    with pytest.raises(TypeError):
+        custom.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}")
+    assert _guardrail().redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
 
 
 @pytest.mark.parametrize("minimum_length", ["12", 0, -1, 1.5], ids=["string", "zero", "negative", "float"])
