@@ -72,6 +72,15 @@ def resolve_unsupported_override(
     return None
 
 
+def with_unsupported_override(
+    litellm_params: Mapping[str, object], optional_params: Mapping[str, object]
+) -> dict[str, object]:  # mutable-ok: the http handler takes litellm_params as a dict
+    return {
+        **litellm_params,
+        **{k: v for k, v in optional_params.items() if k == CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY},
+    }
+
+
 class BedrockClaudePlatformMixin(BaseAWSLLM):
     def get_error_class(
         self,

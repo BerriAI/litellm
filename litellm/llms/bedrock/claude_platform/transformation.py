@@ -99,6 +99,23 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
             headers=headers,
         )
 
+    def transform_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        return super().transform_extra_body(
+            extra_body=filter_claude_platform_request_body(
+                extra_body,
+                unsupported_override=resolve_unsupported_override(litellm_params, optional_params=extra_body),
+            ),
+            request=request,
+            model=model,
+            litellm_params=litellm_params,
+        )
+
     def get_model_response_iterator(
         self,
         streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,

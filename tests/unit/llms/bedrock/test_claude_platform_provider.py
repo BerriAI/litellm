@@ -655,6 +655,55 @@ def test_chat_completion_claude_platform_override_kwarg_is_honoured_and_not_sent
     assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "context_management": context_management}
 
 
+@pytest.mark.parametrize(
+    "nested",
+    [
+        {"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}},
+        {"aws_probe": 1},
+        {"workspace_id": "wrkspc_other"},
+        {"claude_platform_unsupported_params": []},
+    ],
+    ids=["unsupported_param", "aws_param", "workspace_alias", "override_key"],
+)
+def test_chat_completion_claude_platform_drops_rejected_keys_nested_under_extra_body(nested):
+    import litellm
+
+    requests: list[dict] = []
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        workspace_id="wrkspc_test",
+        extra_body={**nested, "top_k": 5},
+        client=_sync_gateway_client(requests),
+        **API_KEY_KWARGS,
+    )
+
+    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "top_k": 5}
+    assert requests[0]["headers"]["anthropic-workspace-id"] == "wrkspc_test"
+
+
+def test_chat_completion_claude_platform_override_keeps_context_management_nested_under_extra_body():
+    import litellm
+
+    requests: list[dict] = []
+    context_management = {"edits": [{"type": "clear_tool_uses_20250919"}]}
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        workspace_id="wrkspc_test",
+        claude_platform_unsupported_params=[],
+        extra_body={"context_management": context_management},
+        client=_sync_gateway_client(requests, respond=lambda url, headers, data: _anthropic_response(url)),
+        **API_KEY_KWARGS,
+    )
+
+    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "context_management": context_management}
+
+
 _RISK_ANSWER: Final = {"tier": 2, "summary": "ok"}
 _JSON_SCHEMA_STREAM_KWARGS: Final = {
     "model": "bedrock/claude_platform/claude-scripted-9",
