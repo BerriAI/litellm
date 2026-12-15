@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Final, TypeAlias
 
 from pydantic import StrictStr, TypeAdapter, ValidationError
+from typing_extensions import assert_never
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.mcp_server.auth_profile import RESERVED_PROFILE_ID, MCPAuthProfile, profile_id_key
@@ -96,3 +97,28 @@ def canonicalize_grants(
         if not isinstance(result, str):
             return result
     return {server: profile_id for server, profile_id in resolved.items() if isinstance(profile_id, str)}
+
+
+_MAX_ECHO: Final = 64
+
+
+def _quoted(identifier: str) -> str:
+    return repr(identifier) if len(identifier) <= _MAX_ECHO else f"{identifier[:_MAX_ECHO]!r}..."
+
+
+def describe_grant_error(error: GrantError | MalformedGrants) -> str:
+    match error:
+        case MalformedGrants():
+            return "mcp_auth_profiles must map each MCP server id to an auth profile id."
+        case TooManyGrants():
+            return f"mcp_auth_profiles can name at most {_MAX_GRANTS} MCP servers."
+        case UnreachableServer(server_id):
+            return f"This key, team or agent cannot reach MCP server {_quoted(server_id)}."
+        case UnknownServer(server_id):
+            return f"MCP server {_quoted(server_id)} does not exist or defines no auth profiles."
+        case UnknownProfile(server_id, profile_id):
+            return f"MCP server {_quoted(server_id)} does not define auth profile {_quoted(profile_id)}."
+        case AmbiguousProfile(server_id, profile_id):
+            return f"MCP server {_quoted(server_id)} has more than one auth profile matching {_quoted(profile_id)}."
+        case _:
+            assert_never(error)

@@ -3856,6 +3856,7 @@ class MCPRequestHandler:
         agent_id: str | None = None,
         access_group_ids: Sequence[str] = (),
     ) -> frozenset[str]:
+        from litellm.caching.redis_batch import active_request_redis_batches
         from litellm.litellm_core_utils.core_helpers import as_str_mapping
         from litellm.proxy import proxy_server
         from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
@@ -3877,6 +3878,11 @@ class MCPRequestHandler:
                 access: Final = await MCPRequestHandler.get_mcp_server_access(
                     carrier, require_readable_team_policy=True, require_readable_ceilings=True
                 )
+                # Group reads queue the old membership. Flush before the key write so request teardown
+                # cannot restore it after the post-commit eviction.
+                batches: Final = active_request_redis_batches()
+                if access_group_ids and batches is not None:
+                    await batches.flush_pre_call()
                 if access.scope == "unresolved":
                     return frozenset()
                 scoped_servers: Final = frozenset(access.server_ids)
