@@ -5517,6 +5517,19 @@ class BucketConfigReader(Protocol):
     ) -> Mapping[str, object] | None: ...
 
 
+class IntervalJobScheduler(Protocol):
+    def add_job(
+        self,
+        func: Callable[[], Awaitable[None]],
+        trigger: str,
+        *,
+        seconds: int,
+        id: str,
+        replace_existing: bool,
+        misfire_grace_time: int,
+    ) -> object: ...
+
+
 def resolve_classifier_plugin(
     plugin_path: str,
     config_file_path: str | None,
@@ -8979,19 +8992,19 @@ class ProxyConfig:
                 config_model_deployment(model_id, wanted[model_id], config_file_path=self._config_models_file_path)
                 for model_id in upsert_ids
             )
+            delete_ids: Final = tuple(model_id for model_id in previous if model_id not in wanted)
+            if not upserts and not delete_ids:
+                return
+            llm_router.apply(ChangeSet(upsert=upserts, delete=delete_ids))
         except Exception as e:  # noqa: BLE001  # any unusable model_list must keep the models being served
             verbose_proxy_logger.warning(
-                "Bucket config reload: %s/%s has an invalid model_list, keeping the current models: %s",
+                "Bucket config reload: %s/%s has a model_list the router cannot serve, keeping the current models: %s",
                 bucket_name,
                 object_key,
                 e,
             )
             return
-        delete_ids: Final = tuple(model_id for model_id in previous if model_id not in wanted)
         self._config_models_on_router = wanted
-        if not upserts and not delete_ids:
-            return
-        llm_router.apply(ChangeSet(upsert=upserts, delete=delete_ids))
         llm_model_list = llm_router.registry().deployments()
         if upserts:
             ProxyStartupEvent.schedule_model_info_refresh()
@@ -11371,10 +11384,10 @@ class ProxyStartupEvent:
         return 30
 
     @staticmethod
-    def schedule_bucket_config_reload(job_scheduler: AsyncIOScheduler, *, seconds: int) -> None:
+    def schedule_bucket_config_reload(job_scheduler: IntervalJobScheduler, *, seconds: int) -> None:
         if os.environ.get("LITELLM_CONFIG_BUCKET_NAME") is None:
             return
-        job_scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]  # apscheduler is untyped
+        job_scheduler.add_job(
             traced_background_job("bucket_config_reload", proxy_config.reload_bucket_config_models),
             "interval",
             seconds=seconds,

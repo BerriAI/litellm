@@ -2054,6 +2054,34 @@ async def test_bucket_config_reload_keeps_the_current_models_when_the_bucket_con
     assert _model_names(router) == {"luna-fast", "luna-new"}
 
 
+class _RouterThatRejectsChanges:
+    def __init__(self, router: litellm.Router) -> None:
+        self._router: Final = router
+
+    def apply(self, changes: object) -> None:
+        raise ValueError("router rejected the deployment")
+
+    def registry(self) -> object:
+        return self._router.registry()
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_reload_retries_a_change_the_router_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    bucket: Final = _FakeBucket(_LUNA_V1)
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = _LUNA_V2
+    monkeypatch.setattr(proxy_server, "llm_router", _RouterThatRejectsChanges(router))
+
+    await proxy_config.reload_bucket_config_models()
+    assert _model_names(router) == {"luna-fast", "luna-old"}
+
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    await proxy_config.reload_bucket_config_models()
+    assert _model_names(router) == {"luna-fast", "luna-new"}
+
+
 @pytest.mark.asyncio
 async def test_bucket_config_reload_never_removes_deployments_the_config_did_not_add(
     monkeypatch: pytest.MonkeyPatch,
