@@ -230,6 +230,15 @@ def _provider_mapped_params(
     return config.map_openai_params(response_api_optional_params=params, model=model, drop_params=drop_params)
 
 
+def _param_mapping_model(config: BaseResponsesAPIConfig, model: str, base_model: str | None) -> str:
+    """The catalogued base model of a deployment whose name is not its model, else the name itself."""
+    from litellm.utils import has_catalog_entry
+
+    if not base_model or not config.deployment_names_wrap_openai_models():
+        return model
+    return base_model if has_catalog_entry(base_model, config.custom_llm_provider.value) else model
+
+
 class ResponsesAPIRequestUtils:
     """Helper utils for constructing ResponseAPI requests"""
 
@@ -372,6 +381,7 @@ class ResponsesAPIRequestUtils:
         allowed_openai_params: Sequence[str] | None = None,
         drop_params: bool | None = None,
         declared_reasoning_efforts: Collection[str] | None = None,
+        base_model: str | None = None,
     ) -> dict[str, object]:
         """
         Get optional parameters for the responses API.
@@ -407,7 +417,7 @@ class ResponsesAPIRequestUtils:
             _provider_mapped_params(
                 responses_api_provider_config,
                 response_api_optional_params,
-                model,
+                _param_mapping_model(responses_api_provider_config, model, base_model),
                 should_drop_params,
                 declared_reasoning_efforts,
                 allowed_openai_param_names(allowed_openai_params),

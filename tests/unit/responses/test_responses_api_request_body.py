@@ -463,6 +463,64 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment, base_model, reasoning, sampling_reaches_azure",
+    [
+        ("responses-deployment", "azure/gpt-5.1-2025-11-13", {"effort": "low"}, False),
+        ("responses-deployment", "azure/gpt-5.1-2025-11-13", {"effort": "none"}, True),
+        ("responses-deployment", "gpt-5.1-2025-11-13", {"effort": "low"}, False),
+        ("gpt-5.1-2025-11-13", "custom-pricing-key", {"effort": "low"}, False),
+        ("gpt-5-traffic-split", "azure/gpt-4.1", None, True),
+    ],
+    ids=[
+        "alias-of-gpt-5-reasoning",
+        "alias-of-gpt-5-not-reasoning",
+        "alias-with-unprefixed-base-model",
+        "gpt-5-name-with-uncatalogued-base-model",
+        "gpt-5-lookalike-name-over-a-sampling-model",
+    ],
+)
+@pytest.mark.parametrize("base_model_from", ["model_info", "base_model"])
+async def test_azure_responses_sampling_check_reads_the_deployment_base_model(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment: str,
+    base_model: str,
+    reasoning: dict[str, str] | None,
+    sampling_reaches_azure: bool,
+    base_model_from: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "https://sampling.openai.azure.com"
+    upstream: Final = respx_mock.post(url__regex=rf"{api_base}/.*responses.*").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_azure_sampling", deployment))
+    )
+    sampling: Final = {"temperature": 0.5, "top_p": 0.9}
+
+    await litellm.aresponses(
+        model=f"azure/{deployment}",
+        api_base=api_base,
+        api_version="2025-04-01-preview",
+        api_key="fake-api-key",
+        input="hi",
+        drop_params=True,
+        **sampling,
+        **({} if reasoning is None else {"reasoning": reasoning}),
+        **({"model_info": {"base_model": base_model}} if base_model_from == "model_info" else {"base_model": base_model}),
+    )
+
+    assert json.loads(upstream.calls[0].request.read()) == {
+        "model": deployment,
+        "input": "hi",
+        **({} if reasoning is None else {"reasoning": reasoning}),
+        **(sampling if sampling_reaches_azure else {}),
+    }
+
+
+@pytest.mark.asyncio
 async def test_aresponses_forwards_prompt_managed_reasoning_effort(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ):
