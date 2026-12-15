@@ -731,7 +731,13 @@ class LangFuseLogger:
                 StandardLoggingPayload | None,
                 kwargs.get("standard_logging_object", None),
             )
-            tags = self._get_langfuse_tags(standard_logging_object=standard_logging_object, metadata=metadata)
+            proxy_headers: Final = (
+                as_str_mapping((litellm_params.get("proxy_server_request") or {}).get("headers")) or _NO_METADATA
+            )
+            tags = self._get_langfuse_tags(
+                standard_logging_object=standard_logging_object,
+                header_tags=caller_tag_list(proxy_headers.get("langfuse_tags")),
+            )
 
             allowlisted_metadata: Final[StandardLoggingMetadata | Mapping[str, object]] = (
                 standard_logging_object["metadata"] if standard_logging_object is not None else _NO_METADATA
@@ -1102,10 +1108,12 @@ class LangFuseLogger:
     @staticmethod
     def _get_langfuse_tags(
         standard_logging_object: StandardLoggingPayload | None,
-        metadata: Mapping[str, object] = _NO_METADATA,
+        header_tags: tuple[str, ...] = (),
     ) -> list[str]:
         request_tags: Final = (standard_logging_object or {}).get("request_tags") or []
-        return list(dict.fromkeys(caller_tag_list(metadata.get("tags")) + caller_tag_list(request_tags)))
+        if not header_tags:
+            return request_tags
+        return list(dict.fromkeys(header_tags + caller_tag_list(request_tags)))
 
     def add_default_langfuse_tags(self, tags: list[str], kwargs: Mapping[str, object], metadata) -> list[str]:
         """

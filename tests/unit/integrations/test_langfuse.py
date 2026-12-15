@@ -1998,6 +1998,12 @@ def test_tags_header_reaches_the_trace_ahead_of_the_request_tags_without_repeati
     ]
 
 
+def test_request_tags_reach_the_trace_as_sent_when_no_tags_header_is_present():
+    request_tags: Final = ["x", "x", {"env": "prod"}]
+
+    assert LangFuseLogger._get_langfuse_tags({"request_tags": request_tags}) is request_tags
+
+
 def test_tags_header_leaves_the_request_tags_the_next_router_attempt_reuses():
     request_metadata: Final = {"tags": ["team:a"]}
     litellm_params: Final = {
