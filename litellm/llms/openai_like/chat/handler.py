@@ -120,11 +120,9 @@ def make_sync_call(
 
 
 class OpenAILikeChatHandler(OpenAILikeBase):
-    def __init__(self, **kwargs: object) -> None:
+    def __init__(self, normalize_response: Callable[[object], object] | None = None, /, **kwargs: object) -> None:
         super().__init__(**kwargs)
-
-    def normalize_response(self, response_json: object) -> object:
-        return response_json
+        self._normalize_response: Final = normalize_response
 
     async def acompletion_stream_function(
         self,
@@ -227,7 +225,7 @@ class OpenAILikeChatHandler(OpenAILikeBase):
             json_mode=json_mode,
             custom_llm_provider=custom_llm_provider,
             base_model=base_model,
-            normalize_response=self.normalize_response,
+            normalize_response=self._normalize_response,
         )
 
     def completion(
@@ -401,5 +399,5 @@ class OpenAILikeChatHandler(OpenAILikeBase):
             json_mode=json_mode,
             custom_llm_provider=custom_llm_provider,
             base_model=base_model,
-            normalize_response=self.normalize_response,
+            normalize_response=self._normalize_response,
         )

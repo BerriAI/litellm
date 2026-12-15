@@ -136,7 +136,7 @@ class VertexAIPartnerModels(VertexBase):
                 CodestralTextCompletion,
             )
             from litellm.llms.openai_like.chat.handler import OpenAILikeChatHandler
-            from litellm.llms.vertex_ai.vertex_ai_partner_models.mistral.handler import VertexAIMistralChatHandler
+            from litellm.llms.vertex_ai.vertex_ai_partner_models.mistral.transformation import VertexAIMistralConfig
         except Exception as e:
             raise VertexAIError(
                 status_code=400,
@@ -274,8 +274,8 @@ class VertexAIPartnerModels(VertexBase):
                     logging_obj=logging_obj,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
                     client=client,
                 )
-            openai_like_chat_completions: Final = (
-                VertexAIMistralChatHandler() if partner == VertexPartnerProvider.mistralai else OpenAILikeChatHandler()
+            openai_like_chat_completions: Final = OpenAILikeChatHandler(
+                VertexAIMistralConfig.content_chunks_as_text if partner == VertexPartnerProvider.mistralai else None
             )
             return openai_like_chat_completions.completion(
                 model=model,
