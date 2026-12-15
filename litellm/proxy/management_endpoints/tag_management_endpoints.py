@@ -14,6 +14,7 @@ import json
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timedelta
+from itertools import chain
 from typing import TYPE_CHECKING, Final, Protocol, TypedDict, overload, runtime_checkable
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -432,14 +433,14 @@ def _params_with_tag(params: object, tag: str) -> object:
 
 
 async def _deployment_model_ids(models: Sequence[str], llm_router: "Router") -> tuple[str, ...]:
-    model_ids: Final[list[str]] = []
-    for model in models:
-        model_ids.extend(
+    deployments_by_model: Final = [await get_deployments_by_model(model, llm_router) for model in models]
+    return tuple(
+        dict.fromkeys(
             deployment.model_info.id
-            for deployment in await get_deployments_by_model(model, llm_router)
+            for deployment in chain.from_iterable(deployments_by_model)
             if deployment.model_info.id is not None
         )
-    return tuple(dict.fromkeys(model_ids))
+    )
 
 
 async def _add_tag_to_model(transaction: _NewTagTx, model_id: str, tag: str) -> None:
