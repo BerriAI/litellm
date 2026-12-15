@@ -928,10 +928,7 @@ def get_or_create_request_stash() -> RequestRateLimiterStash:
 
 
 @contextmanager
-def borrowing_request_slot() -> Generator[None]:
-    """Model calls made inside, like MCP sampling inside a tool call, run as their own requests on the enclosing
-    request's parallel slot."""
-    lender: Final = _request_stash.get()
+def borrowing_request_slot(lender: RequestRateLimiterStash | None) -> Generator[None]:
     token: Final = _request_stash.set(
         RequestRateLimiterStash(slot_lender=None if lender is None else lender.native_state)
     )

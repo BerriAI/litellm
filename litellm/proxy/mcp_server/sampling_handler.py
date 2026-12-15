@@ -32,6 +32,7 @@ if typing.TYPE_CHECKING:
 
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestRateLimiterStash
     from litellm.types.utils import ModelResponse
 
 from fastapi import HTTPException
@@ -1136,6 +1137,7 @@ async def handle_sampling_create_message(
     user_api_key_auth: "UserAPIKeyAuth | None" = None,
     raw_headers: dict[str, str] | None = None,
     client_ip: str | None = None,
+    slot_lender: "RequestRateLimiterStash | None" = None,
 ) -> Union["CreateMessageResult", "CreateMessageResultWithTools", "ErrorData"]:
     """
     Handle an MCP sampling/createMessage request by routing through LiteLLM.
@@ -1152,6 +1154,7 @@ async def handle_sampling_create_message(
             correlation, and forward_llm_provider_auth_headers
             work correctly for sampling sub-calls.
         client_ip: Original client IP address for IP-based guardrails.
+        slot_lender: Limiter stash of the tool call that triggered sampling, whose parallel slot it runs on.
     Returns:
         CreateMessageResult with the LLM's response, or ErrorData on failure.
     """
@@ -1214,7 +1217,7 @@ async def handle_sampling_create_message(
 
         from litellm.proxy.hooks.parallel_request_limiter_v3 import borrowing_request_slot
 
-        with borrowing_request_slot():
+        with borrowing_request_slot(slot_lender):
             response: Final = require_attributes(
                 await _run_guardrails_and_call_llm(
                     completion_kwargs=completion_kwargs,

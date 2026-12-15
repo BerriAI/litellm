@@ -22,13 +22,14 @@ from integration._support.mcp import (
     paginated_mcp_peer,
     register_mcp,
     tool_calls,
+    tool_names,
 )
 from integration._support.process import owned_proxy
 from integration._support.redis_process import OwnedRedis, owned_redis
 from integration._support.wire import Reply, Request, wire_server
 from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import ListToolsResult, PaginatedRequestParams
+from mcp.types import CallToolResult, ListToolsResult, PaginatedRequestParams, TextContent
 
 REMOVE_DATABASE: Final = ("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH")
 
@@ -437,6 +438,34 @@ def test_sampling_tool_call_runs_on_its_own_slot_at_one_parallel_request(
     eventually(lambda: sampling_rig.chat(key).status_code, lambda status: status == 200, seconds=20)
 
 
+def test_sampling_tool_calls_on_one_mcp_session_each_run_on_their_own_slot(
+    sampling_rig: SamplingRig, scenario: Scenario
+) -> None:
+    key: Final = sampling_rig.key(scenario, max_parallel_requests=1)
+    tool: Final = tool_names(sampling_rig.gateway, key, sampling_rig.server_id)["sample"]
+
+    async def three_calls_on_one_session() -> tuple[CallToolResult, CallToolResult, CallToolResult]:
+        async with (
+            httpx.AsyncClient(headers={"x-litellm-api-key": key}, timeout=30, trust_env=False) as client,
+            streamable_http_client(
+                f"{str(sampling_rig.gateway.client.base_url).rstrip('/')}/mcp/", http_client=client
+            ) as streams,
+            ClientSession(streams[0], streams[1]) as session,
+        ):
+            await session.initialize()
+            first: Final = await session.call_tool(tool, {"prompt": "first"})
+            second: Final = await session.call_tool(tool, {"prompt": "second"})
+            third: Final = await session.call_tool(tool, {"prompt": "third"})
+            return first, second, third
+
+    texts: Final = tuple(
+        (result.is_error, *(content.text for content in result.content if isinstance(content, TextContent)))
+        for result in asyncio.run(three_calls_on_one_session())
+    )
+    assert texts == ((False, "sampled:ok"),) * 3, texts
+    eventually(lambda: sampling_rig.chat(key).status_code, lambda status: status == 200, seconds=20)
+
+
 def test_sampling_tool_call_gives_its_slot_back(sampling_rig: SamplingRig, scenario: Scenario) -> None:
     key: Final = sampling_rig.key(scenario, max_parallel_requests=2)
     sampled: Final = sampling_rig.sample(key, "once")
@@ -454,5 +483,7 @@ def test_sampling_tokens_count_against_the_keys_tpm_limit(sampling_rig: Sampling
     key: Final = sampling_rig.key(scenario, max_parallel_requests=2, tpm_limit=SAMPLED_TOKENS // 5)
     sampled: Final = sampling_rig.sample(key, "tokens")
     assert _sampled(sampled), sampled.text
-    refused: Final = eventually(lambda: sampling_rig.chat(key), lambda response: response.status_code == 429, seconds=20)
+    refused: Final = eventually(
+        lambda: sampling_rig.chat(key), lambda response: response.status_code == 429, seconds=20
+    )
     assert "Limit type: tokens" in refused.text, refused.text

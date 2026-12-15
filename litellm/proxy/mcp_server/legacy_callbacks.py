@@ -47,8 +47,10 @@ def create_sampling_callback(
     client_ip: str | None = None,
     operation_context: OperationContext | None = None,
 ) -> SamplingCallback:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
     from litellm.proxy.mcp_server.server import get_active_auth_context
 
+    slot_lender: Final = get_request_stash()
     auth: Final = get_active_auth_context() if operation_context is None and user_api_key_auth is None else None
     captured: Final = (
         operation_context
@@ -73,6 +75,7 @@ def create_sampling_callback(
             user_api_key_auth=captured.user_api_key_auth,
             raw_headers=dict(captured.raw_headers) if captured.raw_headers is not None else None,
             client_ip=captured.client_ip,
+            slot_lender=slot_lender,
         )
 
     return callback

@@ -4432,7 +4432,8 @@ async def test_sampling_inside_a_tool_call_runs_on_the_tool_calls_slot_and_settl
         )
 
     await pre_call(
-        {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "Tool: sample"}]}, CallTypes.call_mcp_tool.value
+        {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "Tool: sample"}]},
+        CallTypes.call_mcp_tool.value,
     )
     tokens_before_sampling: Final = _tokens_counted(handler, "api_key", api_key)
     sampling_kwargs: Final = {
@@ -4440,9 +4441,13 @@ async def test_sampling_inside_a_tool_call_runs_on_the_tool_calls_slot_and_settl
         "call_type": CallTypes.acompletion.value,
         "standard_logging_object": {"metadata": {"user_api_key_hash": api_key}},
     }
-    with borrowing_request_slot():
+    with borrowing_request_slot(get_request_stash()):
         await pre_call(
-            {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "summarize"}], "litellm_call_id": "sampling"},
+            {
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "summarize"}],
+                "litellm_call_id": "sampling",
+            },
             CallTypes.acompletion.value,
         )
         assert in_flight() == 1
