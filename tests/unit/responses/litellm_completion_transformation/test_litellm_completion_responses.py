@@ -27,6 +27,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_messages_pt,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
+from litellm.responses.litellm_completion_transformation.tool_search import tool_search_routing
 from litellm.responses.litellm_completion_transformation.transformation import (
     TOOL_CALLS_CACHE,
     ChatCompletionSession,
@@ -1565,12 +1566,7 @@ class TestFunctionCallTransformation:
 
     def test_parallel_tool_calls_dropped_when_no_chat_tools_remain(self) -> None:
         transform: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request
-        codex_tool_search: Final = {
-            "type": "tool_search",
-            "execution": "client",
-            "description": "Searches over deferred tool metadata with BM25.",
-            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
-        }
+        hosted_tool_search: Final = {"type": "tool_search", "execution": "server"}
         function_tool: Final = {
             "type": "function",
             "name": "get_goal",
@@ -1588,7 +1584,7 @@ class TestFunctionCallTransformation:
         hosted_only_result: Final = transform(
             model="azure/gpt-5.4-mini",
             input="Reply with just the word pong.",
-            responses_api_request={"tools": [codex_tool_search], "parallel_tool_calls": True},
+            responses_api_request={"tools": [hosted_tool_search], "parallel_tool_calls": True},
             custom_llm_provider="azure",
         )
         function_tools_result: Final = transform(
@@ -2118,7 +2114,7 @@ class TestToolTransformation:
         assert len(result_tools) == 0
         assert web_search_options is None
 
-    def test_transform_codex_tools_drops_hosted_tool_search(self) -> None:
+    def test_transform_codex_tools_offers_client_tool_search_as_a_function(self) -> None:
         codex_tools: Final = [
             {
                 "type": "function",
@@ -2171,16 +2167,22 @@ class TestToolTransformation:
             },
             {"type": "web_search", "external_web_access": False, "search_content_types": ["text", "image"]},
         ]
-        function_and_custom_count: Final = sum(1 for tool in codex_tools if tool["type"] in ("function", "custom"))
+        codex_search: Final = codex_tools[3]
 
         (
             result_tools,
             web_search_options,
         ) = LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(tools=codex_tools)
 
-        assert not any(tool.get("type") == "tool_search" for tool in result_tools)
         assert all(tool.get("type") == "function" for tool in result_tools)
-        assert len(result_tools) == function_and_custom_count
+        assert [tool["function"]["name"] for tool in result_tools] == [
+            "exec_command",
+            "write_stdin",
+            "apply_patch",
+            "tool_search",
+        ]
+        assert result_tools[3]["function"]["description"] == codex_search["description"]
+        assert result_tools[3]["function"]["parameters"] == codex_search["parameters"]
         assert web_search_options is not None
 
     @pytest.mark.parametrize("provider", ["anthropic", "azure_ai"])
@@ -2226,9 +2228,6 @@ class TestToolTransformation:
         assert all("defer_loading" not in tool for tool in result["tools"])
 
     @pytest.mark.parametrize(
-        "search_tools", [[], [{"type": "tool_search", "execution": "client"}]], ids=["none", "client"]
-    )
-    @pytest.mark.parametrize(
         ("model", "provider"),
         [
             ("anthropic/claude-sonnet-5-5", "anthropic"),
@@ -2238,7 +2237,7 @@ class TestToolTransformation:
         ],
     )
     def test_claude_routes_keep_the_callers_deferral_when_no_server_search_tool_is_sent(
-        self, model: str, provider: str, search_tools: list[dict[str, object]]
+        self, model: str, provider: str
     ) -> None:
         function_tools: Final = [
             tool for tool in _deferred_tools_with_server_tool_search() if tool["type"] != "tool_search"
@@ -2247,7 +2246,7 @@ class TestToolTransformation:
         result: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
             model=model,
             input="What is the weather in Paris right now?",
-            responses_api_request={"tools": [*search_tools, *function_tools]},
+            responses_api_request={"tools": function_tools},
             custom_llm_provider=provider,
         )
 
@@ -4920,8 +4919,8 @@ class TestEnsureOutputItemContentPartAdded:
         iterator._namespace_tool_names = LiteLLMCompletionResponsesConfig.namespace_tool_name_map(None)
         iterator._web_search_calls = {}
         iterator._queued_web_search_call_ids = set()
-        iterator._tool_search_requested = False
-        iterator._tool_search_call_ids = set()
+        iterator._tool_search = tool_search_routing(None)
+        iterator._tool_search_executions = MappingProxyType({})
         return iterator
 
     def _make_text_chunk(self):
@@ -7449,3 +7448,165 @@ def test_a_responses_mcp_tool_choice_without_drop_params_is_a_400_on_a_route_tha
 
     assert raised.value.status_code == 400
     assert not anthropic.called
+
+
+_HEARTBEAT: Final = "<heartbeat>Check my open PRs and report anything new.</heartbeat>"
+_WATCH_TURN: Final = (
+    {"type": "message", "role": "user", "content": "watch my PRs"},
+    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+)
+
+
+def _heartbeat_output(call_id: object) -> dict[str, object]:
+    return {"type": "function_call_output", "call_id": call_id, "output": _HEARTBEAT}
+
+
+def _roles_and_texts(messages: Sequence[object]) -> list[tuple[object, str]]:
+    def text(content: object) -> str:
+        if isinstance(content, str):
+            return content
+        return "".join(str(message_field(part, "text") or "") for part in content or ())
+
+    return [
+        (message_field(message, "role"), text(message_field(message, "content")))
+        for message in messages
+        if message_field(message, "role") != "system"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    (
+        ("azure_ai/claude-opus-5-5", "azure_ai"),
+        ("bedrock/us.anthropic.claude-sonnet-5-5", "bedrock"),
+        ("anthropic/claude-opus-5-5", "anthropic"),
+    ),
+)
+@pytest.mark.parametrize(
+    ("input_items", "expected"),
+    (
+        pytest.param(
+            [*_WATCH_TURN, _heartbeat_output(None)],
+            [("user", "watch my PRs"), ("assistant", "Done."), ("user", _HEARTBEAT)],
+            id="null_call_id_after_an_assistant_reply",
+        ),
+        pytest.param(
+            [*_WATCH_TURN, _heartbeat_output("")],
+            [("user", "watch my PRs"), ("assistant", "Done."), ("user", _HEARTBEAT)],
+            id="empty_call_id_after_an_assistant_reply",
+        ),
+        pytest.param(
+            [*_WATCH_TURN, _heartbeat_output("call_from_an_earlier_session")],
+            [("user", "watch my PRs"), ("assistant", "Done."), ("user", _HEARTBEAT)],
+            id="call_id_no_call_in_the_request_made",
+        ),
+        pytest.param([_heartbeat_output(None)], [("user", _HEARTBEAT)], id="only_the_tool_output"),
+        pytest.param(
+            [
+                {"type": "message", "role": "user", "content": "list the files"},
+                {"type": "function_call", "call_id": "call_ls", "name": "shell", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_ls", "output": "notes.txt"},
+                _heartbeat_output(None),
+            ],
+            [("user", "list the files"), ("assistant", ""), ("tool", "notes.txt"), ("user", _HEARTBEAT)],
+            id="null_call_id_after_an_answered_call",
+        ),
+    ),
+)
+def test_a_tool_output_that_answers_no_call_reaches_the_model_as_a_user_turn(
+    model: str, custom_llm_provider: str, input_items: list[dict[str, object]], expected: list[tuple[str, str]]
+) -> None:
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=cast(ResponseInputParam, input_items),
+        responses_api_request={"tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}]},
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    assert _roles_and_texts(chat_request["messages"]) == expected
+
+
+def test_a_tool_output_with_no_call_id_on_a_stored_follow_up_reaches_the_model_as_a_user_turn() -> None:
+    async def session_lookup(previous_response_id: str) -> ChatCompletionSession:
+        return ChatCompletionSession(
+            messages=[{"role": "user", "content": "watch my PRs"}, {"role": "assistant", "content": "Done."}],
+            litellm_session_id=None,
+        )
+
+    input_items: Final = cast(ResponseInputParam, [_heartbeat_output(None)])
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="bedrock/us.anthropic.claude-sonnet-5-5",
+        input=input_items,
+        responses_api_request={"previous_response_id": "resp_stored"},
+        custom_llm_provider="bedrock",
+    )
+
+    request: Final = asyncio.run(
+        LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="resp_stored",
+            litellm_completion_request=chat_request,
+            instructions=None,
+            session_lookup=session_lookup,
+            request_input=input_items,
+        )
+    )
+
+    assert _roles_and_texts(request["messages"]) == [
+        ("user", "watch my PRs"),
+        ("assistant", "Done."),
+        ("user", _HEARTBEAT),
+    ]
+
+
+def _shell_call(call_id: str) -> dict[str, object]:
+    return {"type": "function_call", "call_id": call_id, "name": "shell", "arguments": '{"command":"ls"}'}
+
+
+def _shell_output(call_id: str) -> dict[str, object]:
+    return {"type": "function_call_output", "call_id": call_id, "output": f"output of {call_id}"}
+
+
+def _reasoning(item_id: str) -> dict[str, object]:
+    return {"type": "reasoning", "id": item_id, "summary": [{"type": "summary_text", "text": "thinking"}]}
+
+
+_LIST_FILES: Final = {"type": "message", "role": "user", "content": "list the files"}
+
+
+@pytest.mark.parametrize(
+    ("input_items", "expected"),
+    (
+        pytest.param(
+            [_LIST_FILES, _reasoning("rs_1"), _shell_call("a"), _reasoning("rs_2"), _shell_call("b")]
+            + [_shell_output("a"), _shell_output("b")],
+            [("tool", "a"), ("tool", "b")],
+            id="reasoning_between_two_calls",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _reasoning("rs_1"), _shell_output("a")],
+            [("tool", "a")],
+            id="reasoning_between_a_call_and_its_output",
+        ),
+        pytest.param(
+            [_LIST_FILES, _shell_call("a"), _shell_output("a"), *_WATCH_TURN[1:], _shell_output("a")],
+            [("tool", "a"), ("user", None)],
+            id="a_second_output_for_a_call_answered_before_a_plain_reply",
+        ),
+    ),
+)
+def test_a_tool_output_keeps_its_call_when_reasoning_sits_between_them(
+    input_items: list[dict[str, object]], expected: list[tuple[str, str | None]]
+) -> None:
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-5",
+        input=cast(ResponseInputParam, input_items),
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    outputs: Final = [
+        (message_field(message, "role"), message_field(message, "tool_call_id"))
+        for message in chat_request["messages"]
+        if message_field(message, "role") in ("tool", "user") and message_field(message, "content") != "list the files"
+    ]
+    assert outputs == expected

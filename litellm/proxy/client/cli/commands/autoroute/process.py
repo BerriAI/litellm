@@ -39,7 +39,7 @@ class PidRecord:
 _PID_RECORD_ADAPTER: Final = TypeAdapter(PidRecord)
 
 
-_PROXY_RUNTIME_MODULES: tuple[str, ...] = ("fastapi", "uvicorn", "backoff", "orjson", "websockets", "apscheduler")
+_PROXY_RUNTIME_MODULES: tuple[str, ...] = ("fastapi", "uvicorn", "backoff", "meteorjson", "websockets", "apscheduler")
 
 
 def missing_proxy_runtime_modules() -> tuple[str, ...]:

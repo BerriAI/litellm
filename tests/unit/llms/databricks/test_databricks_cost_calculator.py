@@ -43,6 +43,7 @@ PUBLISHED_DBU_PER_MILLION: Final = {
     "databricks/databricks-claude-opus-4-5": ("71.429", "357.143", "89.286", "7.143"),
     "databricks/databricks-claude-opus-4-1": ("214.286", "1071.429", "267.857", "21.429"),
     "databricks/databricks-claude-opus-4": ("214.286", "1071.429", "267.857", "21.429"),
+    "databricks/databricks-claude-sonnet-5-5": ("28.571", "142.857", "35.714", "1.429"),
     "databricks/databricks-claude-sonnet-5": ("42.857", "214.286", "53.571", "4.286"),
     "databricks/databricks-claude-sonnet-4-6": ("42.857", "214.286", "53.571", "4.286"),
     "databricks/databricks-claude-sonnet-4-5": ("42.857", "214.286", "53.571", "4.286"),

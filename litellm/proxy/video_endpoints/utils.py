@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING, Any, Final
 
-import orjson
+import meteorjson
 from pydantic import BaseModel, ConfigDict
 
 from litellm.types.videos.main import DecodedVideoId, VideoObject
@@ -30,8 +30,8 @@ def video_reference_to_id(video_ref: object) -> str:
     if not isinstance(video_ref, str):
         return ""
     try:
-        parsed_ref: Final = orjson.loads(video_ref)
-    except orjson.JSONDecodeError:
+        parsed_ref: Final = meteorjson.loads(video_ref)
+    except meteorjson.JSONDecodeError:
         return video_ref
     return parsed_ref.get("id", "") if isinstance(parsed_ref, dict) else video_ref
 
@@ -44,7 +44,7 @@ def get_custom_provider_from_data(data: dict[str, Any]) -> str | None:
     extra_body = data.get("extra_body")
     if isinstance(extra_body, str):
         try:
-            parsed_extra_body: Final = orjson.loads(extra_body)
+            parsed_extra_body: Final = meteorjson.loads(extra_body)
             if isinstance(parsed_extra_body, dict):
                 extra_body = parsed_extra_body
         except Exception:

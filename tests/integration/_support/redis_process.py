@@ -136,6 +136,8 @@ def owned_redis(
     directory: Path,
     choose_port: Callable[[], int] = allocate_port,
     inherited: Mapping[str, str] = os.environ,
+    *,
+    cluster: bool = False,
 ) -> Iterator[OwnedRedis]:
     binary: Final = shutil.which("redis-server")
     if binary:
@@ -162,6 +164,7 @@ def owned_redis(
         pid_file: Final = (
             str(directory / f"owned-redis-{port}.pid") if binary else f"/tmp/integration-redis-{uuid.uuid4().hex}.pid"
         )
+        cluster_flags: Final = _cluster_flags(prefix, pid_file) if cluster else ()
         command: Final = (
             *prefix,
             "--port",
@@ -178,6 +181,7 @@ def owned_redis(
             "",
             "--appendonly",
             "no",
+            *cluster_flags,
         )
         server: Final = OwnedRedis(host, port, command, log, pid_file)
         try:
@@ -186,3 +190,18 @@ def owned_redis(
         finally:
             if server.process is not None:
                 server.stop()
+
+
+def _cluster_flags(server: tuple[str, ...], pid_file: str) -> tuple[str, ...]:
+    version_output: Final = subprocess.check_output((*server, "--version"), text=True, timeout=5)
+    version: Final = tuple(int(part) for part in version_output.split("v=")[1].split()[0].split(".")[:2])
+    bus_flags: Final = ("--cluster-bus-port-protected-mode", "no") if version >= (8, 12) else ()
+    return (
+        "--cluster-enabled",
+        "yes",
+        "--cluster-config-file",
+        f"{pid_file}.cluster.conf",
+        "--cluster-port",
+        str(allocate_port()),
+        *bus_flags,
+    )

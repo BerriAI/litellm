@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     requests_background,
     without_budget_reservation,
 )
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, BilledRoundsSpend
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.llm_response_utils.get_headers import provider_request_id_headers
@@ -63,7 +64,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
 from litellm.types.utils import CallTypes, CostBreakdown
-from litellm.utils import async_post_call_success_deployment_hook
+from litellm.utils import async_post_call_success_deployment_hook, responses_input_without_foreign_thought_signatures
 
 if TYPE_CHECKING:
     from litellm.caching.caching_handler import LLMCachingHandler
@@ -603,6 +604,22 @@ class BaseResponsesAPIStreamingIterator:
             self._handle_failure(e)
             raise
 
+    def _deferred_logging_dispatch(
+        self, logging_coroutine: Coroutine[object, object, None], logging_response: object
+    ) -> BilledRoundsDispatch | Coroutine[object, object, None]:
+        response: Final[object] = getattr(logging_response, "response", None)
+        if not isinstance(response, ResponsesAPIResponse):
+            return logging_coroutine
+        cost: Final = (
+            0.0 if self._completed_response_cache_hit else self.logging_obj.response_cost_calculator(result=response)
+        )
+        spend: Final = BilledRoundsSpend(
+            ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(response.usage),
+            cost or 0.0,
+            None if self._completed_response_cache_hit else self.logging_obj.cost_breakdown,
+        )
+        return BilledRoundsDispatch(logging_coroutine, spend)
+
     def _log_completed_response(self, *, is_async: bool) -> None:
         if self._completed_response_logged:
             return
@@ -627,7 +644,9 @@ class BaseResponsesAPIStreamingIterator:
             if deferred_dispatch_armed:
                 # End-of-stream guardrail scans write guardrail_information after
                 # the terminal event; dispatching now would snapshot metadata early.
-                self.logging_obj._deferred_stream_complete_args = (logging_coroutine,)
+                self.logging_obj._deferred_stream_complete_args = (
+                    self._deferred_logging_dispatch(logging_coroutine, logging_response),
+                )
             else:
                 asyncio.create_task(logging_coroutine)
         else:
@@ -2415,15 +2434,25 @@ def _ws_event_error(event: Mapping[str, object]) -> object:
     return response.get("error") if _is_json_object(response) else None
 
 
-def _restore_input_item_ids(items: Sequence[object]) -> Sequence[object]:
-    return ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(list(items)))
+def _restore_input_item_ids(items: Sequence[object], model: str, custom_llm_provider: str | None) -> Sequence[object]:
+    return responses_input_without_foreign_thought_signatures(
+        ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(list(items))),
+        model,
+        custom_llm_provider,
+    )
 
 
-def _restored_container_fields(container: Mapping[str, object]) -> Mapping[str, object]:
+def _restored_container_fields(
+    container: Mapping[str, object], model: str, custom_llm_provider: str | None
+) -> Mapping[str, object]:
     input_items: Final = container.get("input")
     previous_response_id: Final = container.get("previous_response_id")
     restored: Final = {
-        "input": _restore_input_item_ids(input_items) if _is_json_array(input_items) else input_items,
+        "input": (
+            _restore_input_item_ids(input_items, model, custom_llm_provider)
+            if _is_json_array(input_items)
+            else input_items
+        ),
         "previous_response_id": (
             ResponsesAPIRequestUtils.decode_previous_response_id_to_original_previous_response_id(previous_response_id)
             if isinstance(previous_response_id, str)
@@ -2433,10 +2462,14 @@ def _restored_container_fields(container: Mapping[str, object]) -> Mapping[str, 
     return MappingProxyType({key: value for key, value in restored.items() if value != container.get(key)})
 
 
-def _restore_wrapped_ids_in_response_create(msg_obj: Mapping[str, object]) -> dict[str, object] | None:
+def _restore_wrapped_ids_in_response_create(
+    msg_obj: Mapping[str, object], model: str, custom_llm_provider: str | None
+) -> dict[str, object] | None:
     nested: Final = msg_obj.get("response")
-    nested_fields: Final = _restored_container_fields(nested) if _is_json_object(nested) else EMPTY_MAPPING
-    top_fields: Final = _restored_container_fields(msg_obj)
+    nested_fields: Final = (
+        _restored_container_fields(nested, model, custom_llm_provider) if _is_json_object(nested) else EMPTY_MAPPING
+    )
+    top_fields: Final = _restored_container_fields(msg_obj, model, custom_llm_provider)
     if not nested_fields and not top_fields:
         return None
     restored_nested: Final = (
@@ -2706,7 +2739,9 @@ class ResponsesWebSocketStreaming:
 
         # Always enforce the authorized model, even when PII masking is off.
         model_modified: Final = self._enforce_authorized_model(authorized_obj)
-        restored_obj: Final = _restore_wrapped_ids_in_response_create(authorized_obj)
+        restored_obj: Final = _restore_wrapped_ids_in_response_create(
+            authorized_obj, self.authorized_model or "", self.custom_llm_provider
+        )
         msg_obj: Final = authorized_obj if restored_obj is None else restored_obj
         frame_modified: Final = model_modified or restored_obj is not None or defaults_applied
 

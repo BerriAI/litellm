@@ -150,6 +150,7 @@ class AnthropicResponsesStreamWrapper:
         self.model = model
         self.safeguards_evaluator: Final = safeguards_evaluator
         self._message_id: str = f"msg_{uuid.uuid4()}"
+        self.litellm_logging_obj: Final = litellm_logging_obj
         if litellm_logging_obj is not None:
             litellm_logging_obj.record_streamed_anthropic_message_id(self._message_id)
         self._current_block_index: int = -1
@@ -688,6 +689,10 @@ class AnthropicResponsesSSEByteStream:
     async def aclose(self) -> None:
         await self._frames.aclose()
         await self._wrapper.aclose_upstream()
+
+    @property
+    def litellm_logging_obj(self) -> "LiteLLMLoggingObject | None":
+        return self._wrapper.litellm_logging_obj
 
     def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
         return self._wrapper.partial_response_on_disconnect()

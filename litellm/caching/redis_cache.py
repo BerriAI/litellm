@@ -1550,8 +1550,9 @@ class RedisCache(BaseCache):
         lua: Final = (
             "local cur = redis.call('GET', KEYS[1]) "
             "if cur == false or tonumber(cur) < tonumber(ARGV[1]) then "
-            "redis.call('SET', KEYS[1], ARGV[1]) "
-            "if tonumber(ARGV[2]) > 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end "
+            "if tonumber(ARGV[2]) > 0 then "
+            "redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2]) "
+            "else redis.call('SET', KEYS[1], ARGV[1]) end "
             "return ARGV[1] end "
             "return cur"
         )

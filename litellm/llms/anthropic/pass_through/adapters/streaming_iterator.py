@@ -1473,6 +1473,10 @@ class AnthropicSSEStream(AsyncIterator[bytes]):
     def model(self) -> str:
         return self._anthropic_wrapper.model
 
+    @property
+    def litellm_logging_obj(self) -> "LiteLLMLoggingObject | None":
+        return self._anthropic_wrapper.litellm_logging_obj
+
     async def __anext__(self) -> bytes:
         return await self._byte_stream.__anext__()
 

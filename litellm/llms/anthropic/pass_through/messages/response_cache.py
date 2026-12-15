@@ -10,6 +10,7 @@ from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
     AnthropicMessagesStreamingResponse,
     BaseAnthropicMessagesStreamingIterator,
     aclose_if_supported,
+    inner_litellm_logging_obj,
     is_message_stop_chunk,
     is_provider_error_chunk,
 )
@@ -51,6 +52,10 @@ class AnthropicMessagesStreamCacheWriter:
     @property
     def has_buffered_provider_output(self) -> bool:
         return getattr(self.stream, "has_buffered_provider_output", False) is True
+
+    @property
+    def litellm_logging_obj(self) -> "LiteLLMLoggingObj | None":
+        return inner_litellm_logging_obj(self.stream)
 
     @property
     def chunks(self) -> "list[ModelResponseStream] | None":

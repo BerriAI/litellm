@@ -63,7 +63,11 @@ from litellm.llms.deepgram.common_utils import (
     deepgram_listen_requested_model,
     deepgram_listen_websocket_target,
 )
-from litellm.llms.fal_ai.cost_calculator import fal_ai_passthrough_cost, fal_ai_queue_base
+from litellm.llms.fal_ai.cost_calculator import (
+    fal_ai_passthrough_cost,
+    fal_ai_passthrough_unit_rate,
+    fal_ai_queue_base,
+)
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
 from litellm.llms.openai.workload_identity import get_workload_identity_bearer_token_for_api_base
@@ -495,7 +499,11 @@ async def fal_ai_proxy_route(
             status_code=401,
             detail="FAL_AI_API_KEY is not set and no fal_ai pass-through deployment credentials are configured",
         )
-    if "/requests/" not in endpoint and fal_ai_passthrough_cost(endpoint, await read_request_body(request)) is None:
+    if (
+        "/requests/" not in endpoint
+        and (request.method != "POST" or fal_ai_passthrough_unit_rate(endpoint) is None)
+        and fal_ai_passthrough_cost(endpoint, await read_request_body(request)) is None
+    ):
         raise HTTPException(
             status_code=400,
             detail=f"fal_ai/{endpoint} has no pricing entry for this request; only priced Fal requests can be submitted through /fal_ai",
@@ -507,6 +515,11 @@ async def fal_ai_proxy_route(
         custom_llm_provider="fal_ai",
         is_streaming_request=False,
     )
+    if request.method == "POST" and "/requests/" not in endpoint and fal_ai_passthrough_unit_rate(endpoint) is not None:
+        from .llm_provider_handlers.fal_ai_job_settlement import fal_ai_job_settlement
+
+        async with fal_ai_job_settlement.admit_submit():
+            return await endpoint_func(request, fastapi_response, user_api_key_dict)
     return await endpoint_func(request, fastapi_response, user_api_key_dict)
 
 
@@ -2805,7 +2818,10 @@ def _is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAut
     from litellm.proxy.proxy_server import general_settings, master_key, user_custom_auth
 
     normalized: Final = _normalize_credential_value(value)
-    if master_key is not None and hmac.compare_digest(normalized.encode(), master_key.encode()):
+    if master_key is not None and (
+        hmac.compare_digest(value.encode(), master_key.encode())
+        or hmac.compare_digest(normalized.encode(), master_key.encode())
+    ):
         return True
     jwt_claims: Final = user_api_key_dict.jwt_claims
     if jwt_claims and _is_authenticated_caller_jwt(normalized, jwt_claims):

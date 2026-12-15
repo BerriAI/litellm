@@ -48,6 +48,7 @@ from litellm.utils import (
     function_setup,
     Rules,
     validate_and_fix_openai_messages,
+    messages_without_foreign_thought_signatures,
 )
 from datetime import datetime
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -60,6 +61,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     convert_to_anthropic_tool_invoke,
     convert_url_to_base64,
     create_anthropic_image_param,
+    custom_prompt,
     has_tool_with_name,
     llama_2_chat_pt,
     prompt_factory,
@@ -6918,181 +6920,131 @@ def test_empty_content():
     )
 
 
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-def test_thought_signature_removal_for_non_gemini():
-    """
-    Test that thought signatures are removed from tool call IDs when sending to non-Gemini models
-    """
-    rules_obj = Rules()
-
-    # Create messages with thought signatures (as would come from Gemini)
-    messages = [
+def _signed_tool_turn(*call_ids: str) -> Sequence[Mapping[str, object]]:
+    return [
         {"role": "user", "content": "What's the weather?"},
         {
             "role": "assistant",
             "tool_calls": [
                 {
-                    "id": f"call_123{THOUGHT_SIGNATURE_SEPARATOR}sig1",
-                    "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "arguments": '{"location": "SF"}',
-                    },
-                }
-            ],
-        },
-        {
-            "role": "tool",
-            "tool_call_id": f"call_123{THOUGHT_SIGNATURE_SEPARATOR}sig1",
-            "content": "Sunny, 72°F",
-        },
-    ]
-
-    # Call function_setup with OpenAI model (non-Gemini)
-    logging_obj, kwargs = function_setup(
-        original_function="acompletion",
-        rules_obj=rules_obj,
-        start_time=datetime.now(),
-        model="gpt-4",
-        messages=messages,
-        litellm_call_id=str(uuid.uuid4()),
-        custom_llm_provider="openai",
-    )
-
-    # Verify thought signatures were removed
-    processed_messages = kwargs["messages"]
-    assert processed_messages[1]["tool_calls"][0]["id"] == "call_123"
-    assert processed_messages[2]["tool_call_id"] == "call_123"
-    assert THOUGHT_SIGNATURE_SEPARATOR not in processed_messages[1]["tool_calls"][0]["id"]
-    assert THOUGHT_SIGNATURE_SEPARATOR not in processed_messages[2]["tool_call_id"]
-
-
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-def test_thought_signature_preserved_for_gemini():
-    """
-    Test that thought signatures are preserved when sending to Gemini models
-    """
-    rules_obj = Rules()
-
-    # Create messages with thought signatures
-    messages = [
-        {"role": "user", "content": "What's the weather?"},
-        {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": f"call_456{THOUGHT_SIGNATURE_SEPARATOR}sig2",
-                    "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "arguments": '{"location": "NYC"}',
-                    },
-                }
-            ],
-        },
-        {
-            "role": "tool",
-            "tool_call_id": f"call_456{THOUGHT_SIGNATURE_SEPARATOR}sig2",
-            "content": "Rainy, 65°F",
-        },
-    ]
-
-    # Call function_setup with Gemini model
-    logging_obj, kwargs = function_setup(
-        original_function="acompletion",
-        rules_obj=rules_obj,
-        start_time=datetime.now(),
-        model="gemini-1.5-pro",
-        messages=messages,
-        litellm_call_id=str(uuid.uuid4()),
-        custom_llm_provider="vertex_ai",
-    )
-
-    # Verify thought signatures were preserved (messages should be unchanged)
-    processed_messages = kwargs["messages"]
-    assert THOUGHT_SIGNATURE_SEPARATOR in processed_messages[1]["tool_calls"][0]["id"]
-    assert THOUGHT_SIGNATURE_SEPARATOR in processed_messages[2]["tool_call_id"]
-
-
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-def test_thought_signature_removal_with_multiple_tool_calls():
-    """
-    Test that thought signatures are removed from multiple tool calls
-    """
-    rules_obj = Rules()
-
-    messages = [
-        {"role": "user", "content": "Get weather and time"},
-        {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": f"call_1{THOUGHT_SIGNATURE_SEPARATOR}sig1",
+                    "id": f"{call_id}{THOUGHT_SIGNATURE_SEPARATOR}sig{index}",
                     "type": "function",
                     "function": {"name": "get_weather", "arguments": "{}"},
-                },
-                {
-                    "id": f"call_2{THOUGHT_SIGNATURE_SEPARATOR}sig2",
-                    "type": "function",
-                    "function": {"name": "get_time", "arguments": "{}"},
-                },
+                }
+                for index, call_id in enumerate(call_ids)
             ],
         },
-        {
-            "role": "tool",
-            "tool_call_id": f"call_1{THOUGHT_SIGNATURE_SEPARATOR}sig1",
-            "content": "Sunny",
-        },
-        {
-            "role": "tool",
-            "tool_call_id": f"call_2{THOUGHT_SIGNATURE_SEPARATOR}sig2",
-            "content": "3:00 PM",
-        },
+        *(
+            {"role": "tool", "tool_call_id": f"{call_id}{THOUGHT_SIGNATURE_SEPARATOR}sig{index}", "content": "Sunny"}
+            for index, call_id in enumerate(call_ids)
+        ),
     ]
 
-    logging_obj, kwargs = function_setup(
-        original_function="acompletion",
-        rules_obj=rules_obj,
-        start_time=datetime.now(),
-        model="claude-3-opus",
-        messages=messages,
-        litellm_call_id=str(uuid.uuid4()),
-        custom_llm_provider="anthropic",
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [("gpt-4", "openai"), ("claude-3-opus", "anthropic"), ("openai/gpt-4", None)],
+)
+def test_thought_signatures_are_cut_from_every_tool_call_id_for_a_non_gemini_target(model, custom_llm_provider):
+    stripped = messages_without_foreign_thought_signatures(
+        "acompletion", model, _signed_tool_turn("call_1", "call_2"), custom_llm_provider
     )
 
-    processed_messages = kwargs["messages"]
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1", "call_2"]
+    assert [message["tool_call_id"] for message in stripped[2:]] == ["call_1", "call_2"]
 
-    # Check all tool call IDs are cleaned
-    assert processed_messages[1]["tool_calls"][0]["id"] == "call_1"
-    assert processed_messages[1]["tool_calls"][1]["id"] == "call_2"
-    assert processed_messages[2]["tool_call_id"] == "call_1"
-    assert processed_messages[3]["tool_call_id"] == "call_2"
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [("gemini-1.5-pro", "vertex_ai"), ("vertex_ai/gemini-3.8-flash", None), ("gemini/gemini-3.8-flash", None)],
+)
+def test_thought_signatures_are_kept_for_a_gemini_target(model, custom_llm_provider):
+    assert (
+        messages_without_foreign_thought_signatures(
+            "acompletion", model, _signed_tool_turn("call_1"), custom_llm_provider
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/1234567890", "vertex_ai/gemini-3.8-flash"),
+        ("vertex_ai/1234567890", None),
+        ("vertex_ai/claude-sonnet-4-5", "vertex_ai/gemini-3.8-flash"),
+    ],
+)
+def test_thought_signatures_are_kept_for_a_vertex_target_on_the_gemini_api_without_gemini_in_its_name(
+    model: str, base_model: str | None
+) -> None:
+    assert (
+        messages_without_foreign_thought_signatures(
+            "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/claude-sonnet-4-5", None),
+        ("openai/1234567890", "gemini/gemini-3.8-flash"),
+        ("litellm_proxy/g38flash", None),
+    ],
+)
+def test_thought_signatures_are_cut_for_a_target_not_known_to_reach_gemini(model: str, base_model: str | None) -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+
+
+def test_thought_signatures_are_cut_from_tool_calls_sent_as_a_tuple() -> None:
+    user, assistant, tool = _signed_tool_turn("call_1")
+    messages: Final = [user, {**assistant, "tool_calls": tuple(assistant["tool_calls"])}, tool]
+
+    stripped: Final = messages_without_foreign_thought_signatures("acompletion", "gpt-4", messages, "openai")
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
+def test_thought_signatures_are_cut_from_messages_sent_as_a_tuple() -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", "gpt-4", tuple(_signed_tool_turn("call_1")), "openai"
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
+def test_messages_without_signed_tool_call_ids_are_left_alone_for_a_non_gemini_target():
+    messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi there!"}]
+
+    assert messages_without_foreign_thought_signatures("acompletion", "gpt-4", messages, "openai") is None
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
-def test_messages_without_tool_calls_unchanged():
-    """
-    Test that messages without tool calls pass through unchanged
-    """
-    rules_obj = Rules()
+def test_proxy_request_setup_keeps_signatures_for_a_model_name_without_gemini_in_it():
+    messages = _signed_tool_turn("call_1")
 
-    messages = [
-        {"role": "user", "content": "Hello"},
-        {"role": "assistant", "content": "Hi there!"},
-    ]
-
-    logging_obj, kwargs = function_setup(
+    _, kwargs = function_setup(
         original_function="acompletion",
-        rules_obj=rules_obj,
+        rules_obj=Rules(),
         start_time=datetime.now(),
-        model="gpt-4",
+        model="g38flash",
         messages=messages,
         litellm_call_id=str(uuid.uuid4()),
-        custom_llm_provider="openai",
     )
 
-    # Messages should be unchanged
-    assert kwargs["messages"] == messages
+    assert kwargs["messages"] is messages, "the proxy alias must not decide signature stripping before routing"
 
 
 def test_llama_3_prompt():
@@ -9565,3 +9517,17 @@ def test_a_tool_message_whose_tool_call_id_is_not_a_string_is_refused_whether_or
             llm_provider="anthropic",
             rewrites_tool_use_ids=rewrites_tool_use_ids,
         )
+
+
+def test_custom_prompt_keeps_every_text_part_including_bare_strings():
+    prompt: Final = custom_prompt(
+        role_dict={"user": {"pre_message": "[INST] ", "post_message": " [/INST]"}},
+        messages=[
+            {
+                "role": "user",
+                "content": ["Hello, ", "some text here, ", {"type": "text", "text": "and a typed part"}],
+            }
+        ],
+    )
+
+    assert prompt == "[INST] Hello, some text here, and a typed part [/INST]"

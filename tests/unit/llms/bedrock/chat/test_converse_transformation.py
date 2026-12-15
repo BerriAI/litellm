@@ -4,7 +4,7 @@ import copy
 import json
 import os
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import Final
 from unittest.mock import MagicMock, Mock, patch
@@ -15,6 +15,7 @@ import respx
 
 import litellm
 from litellm import ModelResponse, Router, completion
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     _bedrock_tools_pt,
@@ -26,12 +27,57 @@ from litellm.llms.anthropic.chat.transformation import (
     NATIVE_OUTPUT_MAX_UNION_PARAMETERS,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
-from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, BedrockError
+from litellm.llms.bedrock.common_utils import (
+    BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES,
+    BedrockError,
+)
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_thinking"),
+    [
+        pytest.param("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}, id="between_tools"),
+        pytest.param("us.anthropic.claude-haiku-5-5", {"type": "disabled"}, id="disabled"),
+    ],
+)
+@pytest.mark.parametrize("modify_params", [False, True])
+def test_none_thinking_mode_survives_tool_results_without_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch, modify_params: bool, model: str, sent_thinking: dict[str, str]
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        {
+            "reasoning_effort": "none",
+            "tools": [{"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}],
+        },
+        {},
+        model,
+        False,
+    )
+    result: Final = config._transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Get the weather"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "call_weather", "type": "function", "function": {"name": "weather", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_weather", "content": "Sunny"},
+        ],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+    assert result["additionalModelRequestFields"]["thinking"] == sent_thinking
+    assert "output_config" not in result["additionalModelRequestFields"]
 
 
 def test_transform_usage():
@@ -1009,7 +1055,11 @@ def test_application_profile_arn_without_base_model_warns_when_adaptive_thinking
 
     assert fields["thinking"]["type"] == "enabled"
     assert any(
-        _PROFILE_ARN in record.getMessage() and "`base_model`" in record.getMessage() for record in caplog.records
+        _PROFILE_ARN in record.getMessage()
+        and "`model_info.base_model`" in record.getMessage()
+        and "system inference profile or foundation model" in record.getMessage()
+        and "`base_model` argument" in record.getMessage()
+        for record in caplog.records
     )
 
 
@@ -1371,6 +1421,313 @@ def test_openai_gpt5_converse_never_forwards_thinking(model, local_model_cost_ma
         _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
         assert additional_request_params["reasoning"] == {"effort": "high"}
         assert "thinking" not in additional_request_params
+
+
+_AMAZON_ERGO_ROUTES: Final = (
+    "global.amazon.ergo-1.0",
+    "us.amazon.ergo-1.0",
+    "bedrock/converse/global.amazon.ergo-1.0",
+)
+
+
+@pytest.mark.parametrize("model", _AMAZON_ERGO_ROUTES)
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
+def test_amazon_ergo_converse_sends_reasoning_effort_block(model: str, effort: str, local_model_cost_map: None) -> None:
+    """Ergo reads its effort only from ``additionalModelRequestFields.reasoning.effort`` and answers 200 to the
+    Anthropic ``thinking`` budget while ignoring it, so its price-map flag routes every level to the block."""
+    config: Final = AmazonConverseConfig()
+
+    assert "reasoning_effort" in config.get_supported_openai_params(model=model)
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": effort},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert additional_request_params == {"reasoning": {"effort": effort}}
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "effort"),
+    [
+        pytest.param({"reasoning_effort": "none"}, "none", id="effort none"),
+        pytest.param({"reasoning_effort": "minimal"}, "minimal", id="effort minimal"),
+        pytest.param({"thinking": {"type": "disabled"}}, "none", id="thinking disabled"),
+        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 512}}, "minimal", id="budget under 1024"),
+    ],
+)
+def test_amazon_ergo_converse_refuses_or_drops_effort_levels_it_rejects(
+    reasoning: dict[str, object], effort: str, local_model_cost_map: None
+) -> None:
+    """Ergo always reasons: ``reasoning.effort`` ``none`` or ``minimal`` is a Bedrock 400, so litellm refuses the
+    level, or drops it under drop_params, instead of sending it, and disabled thinking asks for the same ``none``."""
+    config: Final = AmazonConverseConfig()
+    model: Final = "global.amazon.ergo-1.0"
+
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match=effort):
+        config.map_openai_params(
+            non_default_params=dict(reasoning),
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params=dict(reasoning),
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert additional_request_params == {}
+
+
+def _build_converse_request(model: str, params: dict[str, object], drop_params: bool) -> None:
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params=params, optional_params={}, model=model, drop_params=drop_params
+    )
+    config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("reasoning", "effort"),
+    [
+        pytest.param({"reasoning_effort": "ultra"}, "ultra", id="reasoning_effort"),
+        pytest.param({"reasoning_effort": "HIGH"}, "HIGH", id="uppercase"),
+        pytest.param({"output_config": {"effort": "ultra"}}, "ultra", id="output_config"),
+    ],
+)
+def test_amazon_ergo_converse_refuses_an_effort_level_that_does_not_exist(
+    reasoning: dict[str, object], effort: str, drop_params: bool, local_model_cost_map: None
+) -> None:
+    """An unknown level would reach AWS as ``reasoning.effort`` and come back as a bare Bedrock 400, so litellm
+    refuses it before sending and lists the levels the row takes, with or without drop_params."""
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match=f"reasoning_effort={effort!r}") as refused:
+        _build_converse_request("us.amazon.ergo-1.0", {**reasoning, "max_tokens": 2048}, drop_params)
+    assert "high" in str(refused.value)
+    assert "minimal" not in str(refused.value)
+
+
+def test_amazon_ergo_converse_never_forwards_sampling_params_or_stop(local_model_cost_map: None) -> None:
+    """Ergo answers ``temperature``, ``topP`` and ``stopSequences`` with ``This model doesn't support the ... field``
+    (400), so its price-map row turns all three off while tools stay on."""
+    config: Final = AmazonConverseConfig()
+    model: Final = "global.amazon.ergo-1.0"
+
+    supported: Final = config.get_supported_openai_params(model=model)
+    assert "temperature" not in supported
+    assert "top_p" not in supported
+    assert "stop" not in supported
+    assert {"tools", "tool_choice"} <= set(supported)
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="stop"):
+        litellm.utils.get_optional_params(model=model, custom_llm_provider="bedrock", stop=["END"], max_tokens=2048)
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"temperature": 0.2, "top_p": 0.9, "stop": ["END"], "max_tokens": 2048},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+    inference_params, _, _, _ = config._prepare_request_params(optional_params, model)
+    assert inference_params == {"maxTokens": 2048}
+
+
+def test_amazon_ergo_inference_profile_arn_reads_the_profile_row(local_model_cost_map: None) -> None:
+    """A system inference profile ARN names its profile id after the last ``/``, so Ergo called by ARN gets its
+    row's effort block and loses ``stop`` and ``temperature`` like the bare id does."""
+    config: Final = AmazonConverseConfig()
+    model: Final = "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.ergo-1.0"
+
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="stop"):
+        litellm.utils.get_optional_params(
+            model=model.removeprefix("bedrock/"), custom_llm_provider="bedrock", stop=["END"], max_tokens=2048
+        )
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "high", "temperature": 0.2, "stop": ["END"], "max_tokens": 2048},
+        optional_params={},
+        model=model,
+        drop_params=True,
+    )
+    inference_params, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert inference_params == {"maxTokens": 2048}
+    assert additional_request_params == {"reasoning": {"effort": "high"}}
+
+
+@pytest.mark.parametrize("param", [{"stop": ["END"]}, {"temperature": 0.2}])
+def test_amazon_ergo_application_profile_refuses_or_drops_what_its_base_model_rejects(
+    param: dict[str, object], local_model_cost_map: None
+) -> None:
+    """An application inference profile ARN names no model, so its ``base_model`` row decides, and a param that row
+    rejects gets the same 400 or drop as on the bare id instead of vanishing silently."""
+    arn: Final = "converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+    name: Final = next(iter(param))
+
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match=name):
+        litellm.utils.get_optional_params(
+            model=arn, custom_llm_provider="bedrock", base_model="bedrock/us.amazon.ergo-1.0", max_tokens=64, **param
+        )
+    optional_params: Final = litellm.utils.get_optional_params(
+        model=arn,
+        custom_llm_provider="bedrock",
+        base_model="bedrock/us.amazon.ergo-1.0",
+        max_tokens=64,
+        drop_params=True,
+        **param,
+    )
+    assert name not in optional_params
+    assert "stopSequences" not in optional_params
+
+
+@pytest.mark.parametrize(
+    ("anthropic_params", "effort"),
+    [
+        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 1024}}, "low", id="small budget"),
+        pytest.param({"thinking": {"type": "enabled", "budget_tokens": 16000}}, "high", id="large budget"),
+        pytest.param({"output_config": {"effort": "max"}}, "max", id="output_config effort"),
+        pytest.param(
+            {"reasoning_effort": "medium", "output_config": {"effort": "max"}},
+            "medium",
+            id="reasoning_effort beats output_config",
+        ),
+        pytest.param(
+            {"reasoning_effort": "medium", "thinking": {"type": "enabled", "budget_tokens": 16000}},
+            "medium",
+            id="reasoning_effort beats the budget",
+        ),
+    ],
+)
+def test_amazon_ergo_converse_sends_anthropic_reasoning_as_its_effort(
+    anthropic_params: dict[str, object], effort: str, local_model_cost_map: None
+) -> None:
+    """Ergo ignores the Anthropic ``thinking`` field with a 200, so a ``thinking`` budget or ``output_config.effort``
+    has to reach it as ``reasoning.effort`` or the level the caller asked for never applies."""
+    config: Final = AmazonConverseConfig()
+    model: Final = "us.amazon.ergo-1.0"
+    assert {"thinking", "output_config"} <= set(config.get_supported_openai_params(model=model))
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={**anthropic_params, "max_tokens": 2048}, optional_params={}, model=model, drop_params=False
+    )
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+    assert request["additionalModelRequestFields"] == {"reasoning": {"effort": effort}}
+
+
+def test_amazon_ergo_converse_leaves_the_effort_to_aws_for_adaptive_thinking(local_model_cost_map: None) -> None:
+    config: Final = AmazonConverseConfig()
+    model: Final = "us.amazon.ergo-1.0"
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"thinking": {"type": "adaptive"}, "max_tokens": 2048},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+    assert request.get("additionalModelRequestFields", {}) == {}
+
+
+@pytest.mark.parametrize(
+    "dropped_effort",
+    [
+        pytest.param({"reasoning_effort": "none"}, id="reasoning_effort none"),
+        pytest.param({"thinking": {"type": "disabled"}}, id="thinking disabled"),
+    ],
+)
+def test_amazon_ergo_converse_dropped_effort_leaves_output_config_effort_unsent(
+    dropped_effort: dict[str, object], local_model_cost_map: None
+) -> None:
+    model: Final = "us.amazon.ergo-1.0"
+    optional_params: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider="bedrock",
+        max_tokens=2048,
+        drop_params=True,
+        output_config={"effort": "max"},
+        **dropped_effort,
+    )
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+    assert "reasoning" not in request.get("additionalModelRequestFields", {})
+
+
+def test_amazon_ergo_application_profile_sends_claude_code_effort_as_its_effort(local_model_cost_map: None) -> None:
+    """Claude Code sends adaptive ``thinking`` with ``output_config.effort``, which an application inference profile
+    ARN used to forward raw, so Ergo behind one ran at its default effort whatever level the user picked."""
+    arn: Final = "converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+    base_model: Final = "bedrock/us.amazon.ergo-1.0"
+    optional_params: Final = litellm.utils.get_optional_params(
+        model=arn,
+        custom_llm_provider="bedrock",
+        base_model=base_model,
+        max_tokens=2048,
+        thinking={"type": "adaptive"},
+        output_config={"effort": "max"},
+    )
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=arn.removeprefix("converse/"),
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=dict(optional_params),
+        litellm_params={"base_model": base_model},
+        headers={},
+    )
+    sent: Final = request["additionalModelRequestFields"]
+    assert sent["reasoning"] == {"effort": "max"}
+    assert "output_config" not in sent
+    assert "thinking" not in sent
+
+
+@pytest.mark.parametrize(("flagged", "request_field"), [(True, "reasoning"), (False, "thinking")])
+def test_reasoning_effort_block_follows_the_price_map_flag(
+    flagged: bool, request_field: str, local_model_cost_map: None
+) -> None:
+    """The flag alone decides the shape: a model the code never names takes the block once its row declares it,
+    and loses it again when the row does not."""
+    model: Final = "global.example.reasoner-v1"
+    config: Final = AmazonConverseConfig()
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_bedrock_converse_reasoning_effort_block": flagged,
+            }
+        }
+    )
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "high"},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+    assert set(additional_request_params) == {request_field}
 
 
 @pytest.mark.parametrize(
@@ -1915,6 +2272,42 @@ def test_output_config_effort_normalized_for_bedrock_converse_opus(model, expect
 
     additional = result.get("additionalModelRequestFields", {})
     assert additional.get("output_config") == {"effort": expected_effort}
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "bedrock/converse/us.anthropic.claude-newfamily-7-v1:0",
+        "bedrock/converse/global.anthropic.claude-newfamily-7-1",
+    ],
+)
+def test_unmapped_claude_5_and_later_forwards_reasoning_effort_xhigh_converse(
+    local_model_cost_map: None, model: str
+) -> None:
+    config: Final = AmazonConverseConfig()
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "xhigh"}, optional_params={}, model=model, drop_params=False
+    )
+
+    result: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["additionalModelRequestFields"]["output_config"] == {"effort": "xhigh"}
+
+
+def test_unmapped_claude_4_6_still_rejects_reasoning_effort_xhigh_converse(local_model_cost_map: None) -> None:
+    with pytest.raises(litellm.exceptions.BadRequestError, match="effort='xhigh' is not supported"):
+        AmazonConverseConfig().map_openai_params(
+            non_default_params={"reasoning_effort": "xhigh"},
+            optional_params={},
+            model="bedrock/converse/us.anthropic.claude-newfamily-4-6-v1:0",
+            drop_params=False,
+        )
 
 
 @pytest.mark.parametrize(
@@ -9685,19 +10078,20 @@ def test_update_optional_params_with_thinking_tokens_bool_thinking_does_not_cras
 
 
 @pytest.mark.parametrize(
-    "model, expected_dropped",
+    "model, expected",
     [
-        ("anthropic.claude-fable-5", True),
-        ("us.anthropic.claude-fable-5", True),
-        ("us.anthropic.claude-opus-4-8", False),
+        ("anthropic.claude-fable-5", None),
+        ("us.anthropic.claude-fable-5", None),
+        ("us.anthropic.claude-opus-5-5", None),
+        ("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}),
+        ("us.anthropic.claude-opus-4-8", {"type": "disabled"}),
     ],
 )
-def test_disabled_thinking_omitted_for_always_on_models_converse(local_model_cost_map, model, expected_dropped):
-    """Bedrock Converse: ``thinking={"type": "disabled"}`` is omitted for always-on-thinking
-    models and forwarded verbatim for models that accept it."""
-    config = AmazonConverseConfig()
-
-    result = config._transform_request(
+def test_disabled_thinking_becomes_between_tools_or_is_omitted_converse(
+    local_model_cost_map, model, expected, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    result = AmazonConverseConfig()._transform_request(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         optional_params={"maxTokens": 64, "thinking": {"type": "disabled"}},
@@ -9705,11 +10099,7 @@ def test_disabled_thinking_omitted_for_always_on_models_converse(local_model_cos
         headers={},
     )
 
-    additional = result.get("additionalModelRequestFields", {})
-    if expected_dropped:
-        assert "thinking" not in additional
-    else:
-        assert additional.get("thinking") == {"type": "disabled"}
+    assert result.get("additionalModelRequestFields", {}).get("thinking") == expected
 
 
 @pytest.mark.parametrize(
@@ -12342,3 +12732,143 @@ def test_converse_never_blames_thinking_blocks_for_another_fields_type_error(
 ):
     with pytest.raises(TypeError):
         _thinking_blocks_request(messages, optional_params={"tools": [_CONVERSE_WEATHER_TOOL]})
+
+
+@pytest.mark.parametrize(
+    "model, expected",
+    [
+        ("us.anthropic.claude-sonnet-5", {"type": "disabled"}),
+        ("us.anthropic.claude-haiku-4-5", None),
+        ("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}),
+    ],
+)
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_none_disables_only_optional_default_thinking(model: str, expected: dict[str, str] | None, drop_params: bool) -> None:
+    params: Final[dict[str, object]] = {}
+    AmazonConverseConfig()._handle_reasoning_effort_parameter(model, "none", params, drop_params)
+    assert params.get("thinking") == expected
+    assert "output_config" not in params
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_always_on_none_requires_drop_params(drop_params: bool) -> None:
+    if not drop_params:
+        with pytest.raises(BadRequestError, match=r"cannot disable thinking.*drop_params") as error:
+            AmazonConverseConfig().map_openai_params(
+                {"reasoning_effort": "none"}, {}, "us.anthropic.claude-fable-5-1", drop_params
+            )
+        assert error.value.status_code == 400
+        return
+    params: Final = AmazonConverseConfig().map_openai_params(
+        {"reasoning_effort": "none"}, {}, "us.anthropic.claude-fable-5-1", drop_params
+    )
+    assert "thinking" not in params
+
+
+_SCHEMA_WITH_NULLS: Final = {
+    "type": "object",
+    "title": None,
+    "required": None,
+    "properties": {
+        "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "description": None},
+        "status": {"enum": ["open", "closed", None], "examples": [None]},
+        "priority": {"const": None, "enum": None, "examples": None},
+        "assignee": {"type": "string", "default": None},
+        "reviewer": {"type": ["string", "null"], "default": None},
+        "closed_at": {"type": "null", "const": None},
+        "severity": {"type": "string", "enum": ["low", None], "examples": [None]},
+        "filters": {"description": "search filters", "default": {"status": None, "limit": 10}},
+        "default": None,
+        "const": {"type": "string", "description": None},
+        "label": {"anyOf": [{"type": "string"}, None]},
+        "removed": None,
+    },
+}
+
+
+def _sent_tool_schema(request: RequestObject) -> Mapping[str, object]:
+    return request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]
+
+
+def _sent_output_schema(request: RequestObject) -> Mapping[str, object]:
+    return json.loads(request["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"])
+
+
+@pytest.mark.parametrize(
+    ("optional_params", "sent_schema"),
+    [
+        pytest.param(
+            {"tools": [{"type": "function", "function": {"name": "file_ticket", "parameters": _SCHEMA_WITH_NULLS}}]},
+            _sent_tool_schema,
+            id="openai_function_tool",
+        ),
+        pytest.param(
+            {"tools": [{"toolSpec": {"name": "file_ticket", "inputSchema": {"json": _SCHEMA_WITH_NULLS}}}]},
+            _sent_tool_schema,
+            id="bedrock_tool_spec",
+        ),
+        pytest.param(
+            {"output_config": {"format": {"type": "json_schema", "schema": _SCHEMA_WITH_NULLS}}},
+            _sent_output_schema,
+            id="output_config_format",
+        ),
+    ],
+)
+def test_bedrock_converse_schema_keeps_null_values_and_drops_null_keywords(
+    local_model_cost_map,
+    optional_params: Mapping[str, object],
+    sent_schema: Callable[[RequestObject], Mapping[str, object]],
+) -> None:
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "File the ticket"}],
+        optional_params=copy.deepcopy(dict(optional_params)),
+        litellm_params={},
+        headers={},
+    )
+
+    schema: Final = sent_schema(request)
+    assert schema["properties"] == {
+        "note": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "status": {"enum": ["open", "closed", None], "examples": [None]},
+        "priority": {"const": None},
+        "assignee": {"type": "string"},
+        "reviewer": {"type": ["string", "null"], "default": None},
+        "closed_at": {"type": "null", "const": None},
+        "severity": {"type": "string", "enum": ["low"], "examples": []},
+        "filters": {"description": "search filters", "default": {"status": None, "limit": 10}},
+        "const": {"type": "string"},
+        "label": {"anyOf": [{"type": "string"}]},
+    }, (
+        "null values must reach Bedrock only where the schema's type allows null, while null keywords "
+        f"and null properties are dropped, got {schema!r}"
+    )
+    assert None not in schema.values(), f"a null schema keyword must not reach Bedrock, got {schema!r}"
+
+
+def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "What time is it?"}],
+        optional_params={
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "get_server_time", "description": None, "parameters": None, "strict": None},
+                }
+            ],
+            "metadata": None,
+            "foo": None,
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    sent_tool: Final = request["toolConfig"]["tools"][0]["toolSpec"]
+    assert sent_tool["name"] == "get_server_time"
+    assert None not in sent_tool["inputSchema"]["json"].values(), (
+        f"a null tool field must fall back to the default schema, got {sent_tool!r}"
+    )
+    assert "foo" not in request.get("additionalModelRequestFields", {}), (
+        f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
+    )

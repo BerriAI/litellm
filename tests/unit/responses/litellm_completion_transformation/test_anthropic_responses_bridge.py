@@ -15,6 +15,7 @@ from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
 from litellm.responses.litellm_completion_transformation.tool_search import anthropic_tool_search_chat_tool
+from litellm.responses.litellm_completion_transformation.session_handler import StoredTurns
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
@@ -35,8 +36,7 @@ def test_response_api_handler_merges_metadata_and_service_tier_without_error():
             model="test",
             input="hi",
             responses_api_request={},
-            metadata={"trace": "abc"},
-            service_tier="auto",
+            request_kwargs={"metadata": {"trace": "abc"}, "service_tier": "auto"},
         )
         assert mock_completion.call_count == 1
         assert mock_completion.call_args.kwargs["metadata"] == {"trace": "abc"}
@@ -54,6 +54,7 @@ async def test_async_response_api_handler_merges_trace_id_without_error():
         request_kwargs: Mapping[str, object] | None = None,
         previous_response_client_ids: tuple[str, ...] = (),
         request_input: str | None = None,
+        stored_turns: StoredTurns | None = None,
     ) -> dict[str, object]:
         litellm_completion_request["litellm_trace_id"] = "session-trace"
         return litellm_completion_request
@@ -72,7 +73,7 @@ async def test_async_response_api_handler_merges_trace_id_without_error():
                 request_input="hi",
                 responses_api_request={"previous_response_id": "123"},
                 previous_response_id="123",
-                litellm_trace_id="original-trace",
+                request_kwargs={"litellm_trace_id": "original-trace"},
             )
 
             assert mock_acompletion.call_count == 1
@@ -118,8 +119,10 @@ async def test_aresponses_forwards_timeout_to_acompletion():
 class _FakeSpendLogsDB:
     def __init__(self, spend_logs: Sequence[Mapping[str, object]]) -> None:
         self._spend_logs = spend_logs
+        self.queries = 0
 
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
+        self.queries += 1
         return self._spend_logs
 
 
@@ -672,6 +675,19 @@ _SEARCH_RESULT: Final = {
 }
 _WEATHER_USE: Final = {"type": "tool_use", "id": "toolu_01Weather", "name": "get_weather", "input": {"city": "Paris"}}
 _WEATHER_ANSWER: Final = {"type": "function_call_output", "call_id": "toolu_01Weather", "output": "18C and sunny"}
+_RAN_SEARCH: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_ran",
+    "name": "web_search",
+    "input": {"query": "tokyo"},
+}
+_RAN_SEARCH_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_ran",
+    "content": [
+        {"type": "web_search_result", "url": "https://tokyo.example", "title": "Tokyo", "encrypted_content": "e"}
+    ],
+}
 
 
 _TOOL_NAMES_ON_EACH_SIDE: Final = pytest.mark.parametrize(
@@ -718,6 +734,56 @@ def test_responses_over_anthropic_return_the_tool_search_output_and_send_the_sea
     assert first.output[2].name == caller_name
     assert _sent_assistant_content(route) == [_SEARCH_USE, search_result, weather_use]
 
+
+def test_responses_over_anthropic_send_each_thinking_block_back_ahead_of_its_tool_search(
+    respx_mock: respx.MockRouter,
+) -> None:
+    thinking_before_search: Final = {"type": "thinking", "thinking": "Find a weather tool.", "signature": "sig-1"}
+    thinking_after_search: Final = {"type": "thinking", "thinking": "Call get_weather.", "signature": "sig-2"}
+    claude_turn: Final = (thinking_before_search, _SEARCH_USE, _SEARCH_RESULT, thinking_after_search, _WEATHER_USE)
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message(*claude_turn))
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=list(_WEATHER_QUESTION), tools=list(_SEARCHABLE_TOOLS), api_key="mock_api_key"
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[*_WEATHER_QUESTION, *(item.model_dump(exclude_none=True) for item in first.output), _WEATHER_ANSWER],
+        tools=list(_SEARCHABLE_TOOLS),
+        api_key="mock_api_key",
+    )
+
+    assert _sent_assistant_content(route) == list(claude_turn)
+
+
+def test_responses_over_anthropic_never_send_thinking_blocks_side_by_side_after_a_tool_search_and_a_web_search(
+    respx_mock: respx.MockRouter,
+) -> None:
+    blocks: Final = tuple({"type": "thinking", "thinking": step, "signature": f"sig-{step}"} for step in "abc")
+    claude_turn: Final = (
+        blocks[0],
+        _SEARCH_USE,
+        _SEARCH_RESULT,
+        blocks[1],
+        _RAN_SEARCH,
+        _RAN_SEARCH_RESULT,
+        blocks[2],
+        _WEATHER_USE,
+    )
+    tools: Final = [*_SEARCHABLE_TOOLS, {"type": "web_search"}]
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message(*claude_turn))
+
+    first: Final = litellm.responses(model=_MODEL, input=list(_WEATHER_QUESTION), tools=tools, api_key="mock_api_key")
+    litellm.responses(
+        model=_MODEL,
+        input=[*_WEATHER_QUESTION, *(item.model_dump(exclude_none=True) for item in first.output), _WEATHER_ANSWER],
+        tools=tools,
+        api_key="mock_api_key",
+    )
+
+    sent_types: Final = [block["type"] for block in _sent_assistant_content(route)]
+    assert ("thinking", "thinking") not in zip(sent_types, sent_types[1:])
+    assert blocks[2] in _sent_assistant_content(route)
 
 
 @pytest.mark.parametrize(
@@ -1187,3 +1253,372 @@ def test_responses_through_chat_keeps_reporting_a_choice_the_provider_received(r
     assert json.loads(route.calls[0].request.content)["tool_choice"]["type"] == "allowed_tools"
     assert response.tool_choice["type"] == "allowed_tools"
     assert list(response.tool_choice["tools"]) == _FLAT_ALLOWED_WEATHER["tools"]
+
+
+_CODEX_TOOL_SEARCH: Final = {
+    "type": "tool_search",
+    "execution": "client",
+    "description": "Search the deferred app tools.",
+    "parameters": {
+        "type": "object",
+        "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+}
+_SHELL_TOOL: Final = {
+    "type": "function",
+    "name": "shell",
+    "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
+}
+_CALENDAR_PARAMETERS: Final = {
+    "type": "object",
+    "properties": {"title": {"type": "string"}},
+    "required": ["title"],
+    "additionalProperties": False,
+}
+_CODEX_SEARCH_CALL: Final = {
+    "type": "tool_search_call",
+    "call_id": "search-1",
+    "execution": "client",
+    "arguments": {"query": "calendar create", "limit": 1},
+}
+_CODEX_SEARCH_OUTPUT: Final = {
+    "type": "tool_search_output",
+    "call_id": "search-1",
+    "status": "completed",
+    "execution": "client",
+    "tools": [
+        {
+            "type": "function",
+            "name": "mcp__codex_apps__calendar_create_event",
+            "description": "Create a calendar event.",
+            "defer_loading": True,
+            "parameters": _CALENDAR_PARAMETERS,
+        }
+    ],
+}
+
+
+def _deferred_namespace(name: str, *members: str) -> Mapping[str, object]:
+    return {
+        "type": "namespace",
+        "name": name,
+        "description": f"{name} tools",
+        "tools": [
+            {"type": "function", "name": member, "defer_loading": True, "parameters": _CALENDAR_PARAMETERS}
+            for member in members
+        ],
+    }
+
+
+def _claude_tool_use(tool_id: str, name: str, tool_input: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_tool_use",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-5",
+            "content": [{"type": "tool_use", "id": tool_id, "name": name, "input": tool_input}],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    )
+
+
+def _sent(route: respx.Route) -> Mapping[str, object]:
+    return json.loads(route.calls.last.request.content)
+
+
+def test_responses_over_anthropic_offer_codex_tool_search_as_a_function_and_hold_back_deferred_tools(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "ok"})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        input="Create a calendar event",
+        tools=[_CODEX_TOOL_SEARCH, _SHELL_TOOL, _deferred_namespace("mcp__vercel__", "list_projects")],
+        api_key="mock_api_key",
+    )
+
+    sent_tools: Final = _sent(route)["tools"]
+    assert [tool["name"] for tool in sent_tools] == ["tool_search", "shell"]
+    assert sent_tools[0]["description"] == _CODEX_TOOL_SEARCH["description"]
+    assert sent_tools[0]["input_schema"] == _CODEX_TOOL_SEARCH["parameters"]
+    assert "defer_loading" not in json.dumps(sent_tools)
+
+
+@pytest.mark.parametrize("tool_input", [{"query": "calendar create", "limit": 1}, {"query": "calendar create"}])
+def test_claude_calling_tool_search_comes_back_as_a_client_tool_search_call(
+    respx_mock: respx.MockRouter, tool_input: Mapping[str, object]
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_claude_tool_use("toolu_search", "tool_search", tool_input)
+    )
+
+    response: Final = litellm.responses(
+        model=_MODEL, input="Create a calendar event", tools=[_CODEX_TOOL_SEARCH, _SHELL_TOOL], api_key="mock_api_key"
+    )
+
+    (item,) = response.output
+    assert (item.type, item.execution, item.call_id, item.arguments) == (
+        "tool_search_call",
+        "client",
+        "toolu_search",
+        tool_input,
+    )
+
+
+def test_claude_calling_a_function_named_tool_search_stays_a_function_call_without_codex_tool_search(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_claude_tool_use("toolu_search", "tool_search", {"query": "calendar"})
+    )
+    own_tool_search: Final = {**_SHELL_TOOL, "name": "tool_search"}
+
+    response: Final = litellm.responses(model=_MODEL, input="Search", tools=[own_tool_search], api_key="mock_api_key")
+
+    (item,) = response.output
+    assert (item.type, item.name, json.loads(item.arguments)) == ("function_call", "tool_search", {"query": "calendar"})
+
+
+def test_streamed_claude_tool_search_is_one_client_tool_search_call_item(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_anthropic_sse(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_search_stream",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-5-5",
+                        "content": [],
+                        "usage": {"input_tokens": 9, "output_tokens": 1},
+                    },
+                },
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "tool_use", "id": "toolu_search", "name": "tool_search", "input": {}},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": '{"query": "calendar create",'},
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": ' "limit": 1}'},
+                },
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 4}},
+                {"type": "message_stop"},
+            ),
+        )
+    )
+
+    events: Final = tuple(
+        litellm.responses(
+            model=_MODEL,
+            input="Create a calendar event",
+            tools=[_CODEX_TOOL_SEARCH, _SHELL_TOOL],
+            stream=True,
+            api_key="mock_api_key",
+        )
+    )
+
+    done: Final = [event.item for event in events if event.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE]
+    assert [(item.type, item.execution, item.call_id, item.arguments) for item in done] == [
+        ("tool_search_call", "client", "toolu_search", {"query": "calendar create", "limit": 1})
+    ]
+    assert not any(event.type == ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA for event in events)
+    assert [item.type for item in events[-1].response.output] == ["tool_search_call"]
+
+
+def test_codex_tool_search_output_loads_the_found_tool_and_answers_the_search_on_anthropic(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_claude_tool_use("toolu_event", "mcp__codex_apps__calendar_create_event", {"title": "Standup"})
+    )
+
+    response: Final = litellm.responses(
+        model=_MODEL,
+        input=[
+            {"role": "user", "content": "Create a calendar event called Standup"},
+            _CODEX_SEARCH_CALL,
+            _CODEX_SEARCH_OUTPUT,
+        ],
+        tools=[_CODEX_TOOL_SEARCH, _SHELL_TOOL],
+        api_key="mock_api_key",
+    )
+
+    sent: Final = _sent(route)
+    assert [(tool["name"], tool["input_schema"]) for tool in sent["tools"][1:]] == [
+        ("shell", _SHELL_TOOL["parameters"]),
+        ("mcp__codex_apps__calendar_create_event", _CALENDAR_PARAMETERS),
+    ]
+    assert "defer_loading" not in json.dumps(sent["tools"])
+    (assistant, answer) = sent["messages"][1:]
+    assert [block for block in assistant["content"] if block["type"] == "tool_use"] == [
+        {"type": "tool_use", "id": "search-1", "name": "tool_search", "input": {"query": "calendar create", "limit": 1}}
+    ]
+    (result,) = answer["content"]
+    assert result["type"] == "tool_result" and result["tool_use_id"] == "search-1"
+    assert "mcp__codex_apps__calendar_create_event" in json.dumps(result["content"])
+    (item,) = response.output
+    assert (item.type, item.name, json.loads(item.arguments)) == (
+        "function_call",
+        "mcp__codex_apps__calendar_create_event",
+        {"title": "Standup"},
+    )
+
+
+def test_a_namespace_codex_loads_through_tool_search_is_callable_and_its_calls_keep_the_namespace(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_claude_tool_use("toolu_projects", "mcp__vercel____list_projects", {"title": "x"})
+    )
+    loaded: Final = _deferred_namespace("mcp__vercel__", "list_projects", "get_project")
+
+    response: Final = litellm.responses(
+        model=_MODEL,
+        input=[
+            {"role": "user", "content": "List my Vercel projects"},
+            {**_CODEX_SEARCH_CALL, "arguments": {"query": "vercel projects"}},
+            {**_CODEX_SEARCH_OUTPUT, "tools": [loaded]},
+        ],
+        tools=[_CODEX_TOOL_SEARCH, loaded],
+        api_key="mock_api_key",
+    )
+
+    assert [tool["name"] for tool in _sent(route)["tools"]] == [
+        "tool_search",
+        "mcp__vercel____list_projects",
+        "mcp__vercel____get_project",
+    ]
+    (item,) = response.output
+    assert (item.type, item.namespace, item.name) == ("function_call", "mcp__vercel__", "list_projects")
+
+
+def test_codex_tool_search_output_loading_the_same_tool_twice_sends_it_once(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "ok"})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            {"role": "user", "content": "Create two events"},
+            _CODEX_SEARCH_CALL,
+            _CODEX_SEARCH_OUTPUT,
+            {**_CODEX_SEARCH_CALL, "call_id": "search-2"},
+            {**_CODEX_SEARCH_OUTPUT, "call_id": "search-2"},
+        ],
+        tools=[_CODEX_TOOL_SEARCH],
+        api_key="mock_api_key",
+    )
+
+    assert [tool["name"] for tool in _sent(route)["tools"]] == ["tool_search", "mcp__codex_apps__calendar_create_event"]
+
+
+def _stored_tool_call_turn(
+    request_id: str, request_input: object, tool_call_id: str, name: str, arguments: str
+) -> Mapping[str, object]:
+    return {
+        "request_id": request_id,
+        "call_type": "aresponses",
+        "session_id": "codex-session",
+        "proxy_server_request": {"model": _MODEL, "input": request_input, "tools": [_CODEX_TOOL_SEARCH, _SHELL_TOOL]},
+        "response": {
+            "id": request_id,
+            "object": "chat.completion",
+            "created": 0,
+            "model": _MODEL,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": tool_call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+                        ],
+                    },
+                }
+            ],
+        },
+    }
+
+
+_SEARCH_TURN: Final = _stored_tool_call_turn(
+    "chatcmpl-search-turn",
+    "Create a calendar event titled Standup.",
+    "search-1",
+    "tool_search",
+    '{"query": "calendar"}',
+)
+_SEARCH_TURN_STORED_AS_RESPONSE: Final = {
+    **_SEARCH_TURN,
+    "response": {"id": "chatcmpl-search-turn", "object": "response", "output": [_CODEX_SEARCH_CALL]},
+}
+_CALENDAR_TURN: Final = _stored_tool_call_turn(
+    "chatcmpl-calendar-turn",
+    [_CODEX_SEARCH_OUTPUT],
+    "toolu_standup",
+    "mcp__codex_apps__calendar_create_event",
+    '{"title": "Standup"}',
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "search_turn", [_SEARCH_TURN, _SEARCH_TURN_STORED_AS_RESPONSE], ids=["chat_completion", "responses_output"]
+)
+async def test_previous_response_id_keeps_the_tools_an_earlier_codex_tool_search_loaded(
+    search_turn: Mapping[str, object],
+) -> None:
+    anthropic: Final = _RecordingRawAnthropicMessages()
+    prisma_client: Final = _FakePrismaClient([search_turn, _CALENDAR_TURN])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", prisma_client):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-calendar-turn",
+            input=[
+                {"type": "function_call_output", "call_id": "toolu_standup", "output": "Created Standup."},
+                {"role": "user", "content": "Now create another event titled Retro."},
+            ],
+            tools=[_CODEX_TOOL_SEARCH, _SHELL_TOOL],
+            api_key="sk-ant-fake",
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
+        )
+
+    sent: Final = json.loads(anthropic.body)
+    assert [tool["name"] for tool in sent["tools"]] == [
+        "tool_search",
+        "shell",
+        "mcp__codex_apps__calendar_create_event",
+    ]
+    assert [
+        [(block["type"], block.get("id") or block.get("tool_use_id")) for block in message["content"]]
+        for message in sent["messages"][1:]
+    ] == [
+        [("tool_use", "search-1")],
+        [("tool_result", "search-1")],
+        [("tool_use", "toolu_standup")],
+        [("tool_result", "toolu_standup"), ("text", None)],
+    ]
+    assert prisma_client.db.queries == 1

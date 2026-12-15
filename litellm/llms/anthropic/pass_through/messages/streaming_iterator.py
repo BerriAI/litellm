@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import json
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
@@ -6,6 +7,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
+import anyio
 import httpx
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
@@ -373,9 +375,11 @@ class AnthropicMessagesStreamingResponse:
         self,
         completion_stream: AsyncIterator[bytes],
         hidden_params: AnthropicMessagesStreamHiddenParams,
+        litellm_logging_obj: LiteLLMLoggingObj | None = None,
     ) -> None:
         self.completion_stream = completion_stream
         self._hidden_params = hidden_params
+        self.litellm_logging_obj: Final = litellm_logging_obj
 
     @property
     def hidden_params(self) -> AnthropicMessagesStreamHiddenParams:
@@ -400,8 +404,8 @@ class AnthropicMessagesStreamingResponse:
 
 
 _SSE_FRAME_END: Final = re.compile(rb"(?<=\n\n)|(?<=\r\n\r\n)")
-_SSE_FRAME_TERMINATORS: Final = (b"\n\n", b"\r\n\r\n")
-_SSE_TERMINATOR_OVERLAP: Final = max(len(terminator) for terminator in _SSE_FRAME_TERMINATORS) - 1
+SSE_FRAME_TERMINATORS: Final = (b"\n\n", b"\r\n\r\n")
+_SSE_TERMINATOR_OVERLAP: Final = max(len(terminator) for terminator in SSE_FRAME_TERMINATORS) - 1
 
 
 def _sse_data_payload(line: bytes) -> bytes | None:
@@ -422,7 +426,7 @@ async def _stamped_sse_frame(frame: bytes, safeguard_results: StreamedSafeguardR
 
 
 def _ends_a_frame(open_frame: bytearray, scan_from: int) -> bool:
-    return any(open_frame.find(terminator, scan_from) != -1 for terminator in _SSE_FRAME_TERMINATORS)
+    return any(open_frame.find(terminator, scan_from) != -1 for terminator in SSE_FRAME_TERMINATORS)
 
 
 async def _stamped_sse_frames(
@@ -442,15 +446,15 @@ async def _stamped_sse_frames(
         yield await _stamped_sse_frame(bytes(open_frame), safeguard_results)
 
 
-async def sse_frames(stream: AsyncIterator[bytes]) -> AsyncGenerator[bytes, None]:
+async def sse_frames_by_read(stream: AsyncIterator[bytes]) -> AsyncGenerator[tuple[bytes, ...], None]:
     open_frame: Final = bytearray()
     try:
         async for chunk in stream:
             if not isinstance(chunk, (bytes, bytearray)):  # pyright: ignore[reportUnnecessaryIsInstance]  # bridge-path chunks are not always bytes
                 if open_frame:
-                    yield bytes(open_frame)
+                    yield (bytes(open_frame),)
                     open_frame.clear()
-                yield chunk
+                yield (chunk,)
                 continue
             scan_from = max(len(open_frame) - _SSE_TERMINATOR_OVERLAP, 0)
             open_frame.extend(chunk)
@@ -458,14 +462,28 @@ async def sse_frames(stream: AsyncIterator[bytes]) -> AsyncGenerator[bytes, None
                 continue
             *frames, unterminated = _SSE_FRAME_END.split(open_frame)
             open_frame[:] = unterminated
-            for frame in frames:
-                yield bytes(frame)
+            yield tuple(bytes(frame) for frame in frames)
     except Exception:
         if open_frame:
-            yield bytes(open_frame)
+            yield (bytes(open_frame),)
         raise
     if open_frame:
-        yield bytes(open_frame)
+        yield (bytes(open_frame),)
+
+
+async def sse_frames(stream: AsyncIterator[bytes]) -> AsyncGenerator[bytes, None]:
+    reads: Final = sse_frames_by_read(stream)
+    try:
+        async for frames in reads:
+            for frame in frames:
+                yield frame
+    finally:
+        await reads.aclose()
+
+
+def inner_litellm_logging_obj(stream: object) -> LiteLLMLoggingObj | None:
+    logging_obj: Final = getattr(stream, "litellm_logging_obj", None)
+    return logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None
 
 
 class SafeguardedAnthropicSSEStream:
@@ -497,7 +515,7 @@ class BaseAnthropicMessagesStreamingIterator:
     def __init__(
         self,
         litellm_logging_obj: LiteLLMLoggingObj,
-        request_body: dict,
+        request_body: dict[str, object],
     ):
         self.litellm_logging_obj = litellm_logging_obj
         self.request_body = request_body
@@ -613,10 +631,18 @@ class BaseAnthropicMessagesStreamingIterator:
             maxsize=ANTHROPIC_MESSAGES_STREAM_RELAY_QUEUE_MAXSIZE
         )
         client_detached: Final = asyncio.Event()
+        stop_read: Final = anyio.CancelScope()
+        collected_chunks: Final[list[bytes]] = []  # mutable-ok: SSE billing buffer the pump appends to across the drain
 
-        pump_task: Final = asyncio.create_task(self._pump_upstream_to_queue(completion_stream, queue, client_detached))
+        pump_task: Final = asyncio.create_task(
+            self._pump_upstream_to_queue(completion_stream, queue, client_detached, stop_read, collected_chunks)
+        )
         _UPSTREAM_PUMP_TASKS.add(pump_task)
         pump_task.add_done_callback(_UPSTREAM_PUMP_TASKS.discard)
+        stop_on_refusal: Final = functools.partial(
+            self._stop_refused_stream, pump_task, client_detached, stop_read, collected_chunks
+        )
+        self.litellm_logging_obj.on_stream_refused = stop_on_refusal
 
         reached_end = False  # rebind-ok: flipped once the relay consumes the end-of-stream sentinel
         try:
@@ -630,8 +656,33 @@ class BaseAnthropicMessagesStreamingIterator:
                 yield item
         finally:
             client_detached.set()
+            if self.litellm_logging_obj.on_stream_refused is stop_on_refusal:
+                self.litellm_logging_obj.on_stream_refused = None
             if not reached_end:
                 self._dispatch_pending_deferred_logging()
+
+    async def _stop_refused_stream(
+        self,
+        pump_task: "asyncio.Task[None]",
+        client_detached: asyncio.Event,
+        stop_read: anyio.CancelScope,
+        collected_chunks: Sequence[bytes],
+    ) -> None:
+        """A post-call hook refused this stream, so nobody reads the rest of it: stop the provider stream, which
+        stops it generating, and bill every chunk the provider sent on the failure log."""
+        from litellm.litellm_core_utils.asyncify import asyncify
+        from litellm.proxy.pass_through_endpoints.llm_provider_handlers.anthropic_passthrough_logging_handler import (
+            AnthropicPassthroughLoggingHandler,
+        )
+
+        client_detached.set()
+        stop_read.cancel()
+        await asyncio.wait((pump_task,))
+        await asyncify(AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure)(
+            litellm_logging_obj=self.litellm_logging_obj,
+            request_body=self.request_body or {},
+            all_chunks=tuple(collected_chunks),
+        )
 
     def _dispatch_pending_deferred_logging(self) -> None:
         """Fire deferred billing that a torn-down response would otherwise drop.
@@ -711,16 +762,17 @@ class BaseAnthropicMessagesStreamingIterator:
         finally:
             if not detached_task.done():
                 detached_task.cancel()
-        if put_task.done() and not put_task.cancelled():
-            return True
-        put_task.cancel()
-        return False
+            if not put_task.done():
+                put_task.cancel()
+        return put_task.done() and not put_task.cancelled()
 
     async def _pump_upstream_to_queue(
         self,
         completion_stream: AsyncIterator[bytes | GenericStreamingChunk | ModelResponseStream | Mapping[str, object]],
         queue: "asyncio.Queue[bytes | None | BaseException]",
         client_detached: "asyncio.Event",
+        stop_read: anyio.CancelScope,
+        collected_chunks: list[bytes],  # mutable-ok: SSE billing buffer appended to across the drain
     ) -> None:
         """Drain the whole upstream into ``queue`` (backpressured) and bill once.
 
@@ -734,35 +786,38 @@ class BaseAnthropicMessagesStreamingIterator:
         """
         from litellm._logging import verbose_proxy_logger
 
-        collected_chunks: Final[list[bytes]] = []  # mutable-ok: SSE billing buffer appended to across the drain
         saw_terminal_event = False  # rebind-ok: accumulates across the upstream loop
         draining_detached = False  # rebind-ok: set once this pump claims a detached-drain slot
         try:
-            async for chunk in completion_stream:
-                if self.completion_start_time is None:
-                    self.completion_start_time = datetime.now()
-                saw_terminal_event = saw_terminal_event or _is_terminal_stream_chunk(chunk)
-                encoded_chunk = self._convert_chunk_to_sse_format(chunk)
-                collected_chunks.append(encoded_chunk)
-                if not client_detached.is_set():
-                    await self._enqueue_for_client(queue, client_detached, encoded_chunk)
-                    continue
-                if not draining_detached:
-                    if not _try_claim_detached_drain_slot():
-                        verbose_proxy_logger.warning(
-                            "async_sse_wrapper: detached-drain cap (%d) reached; billing %d partial "
-                            "chunks and aborting the upstream stream to stop provider billing",
-                            ANTHROPIC_MESSAGES_MAX_DETACHED_STREAM_DRAINS,
-                            len(collected_chunks),
-                        )
-                        await self._bill_collected_chunks(collected_chunks, stream_teardown=True)
-                        await self._abort_upstream(completion_stream)
-                        return
-                    draining_detached = True
+            with stop_read:
+                async for chunk in completion_stream:
+                    if self.completion_start_time is None:
+                        self.completion_start_time = datetime.now()
+                    saw_terminal_event = saw_terminal_event or _is_terminal_stream_chunk(chunk)
+                    encoded_chunk = self._convert_chunk_to_sse_format(chunk)
+                    collected_chunks.append(encoded_chunk)
+                    if not client_detached.is_set():
+                        await self._enqueue_for_client(queue, client_detached, encoded_chunk)
+                        continue
+                    if not draining_detached:
+                        if not _try_claim_detached_drain_slot():
+                            verbose_proxy_logger.warning(
+                                "async_sse_wrapper: detached-drain cap (%d) reached; billing %d partial "
+                                "chunks and aborting the upstream stream to stop provider billing",
+                                ANTHROPIC_MESSAGES_MAX_DETACHED_STREAM_DRAINS,
+                                len(collected_chunks),
+                            )
+                            await self._bill_collected_chunks(collected_chunks, stream_teardown=True)
+                            await self._abort_upstream(completion_stream)
+                            return
+                        draining_detached = True
         except Exception as exc:  # noqa: BLE001  # upstream errors are handled/forwarded by _handle_pump_upstream_error
             await self._handle_pump_upstream_error(queue, client_detached, collected_chunks, exc)
             return
 
+        if stop_read.cancelled_caught:
+            await self._abort_upstream(completion_stream)
+            return
         if client_detached.is_set():
             await self._bill_collected_chunks(collected_chunks, stream_teardown=True)
             return

@@ -11475,6 +11475,20 @@ PER_REQUEST_THOUGHT_SUMMARY_ASKS: Final = (
         False,
         id="effort-none-ignores-summary",
     ),
+    pytest.param(
+        "gemini-3.8-flash",
+        {"reasoning_effort": {"effort": "low", "summary": None}},
+        True,
+        False,
+        id="level-null-summary-beats-on",
+    ),
+    pytest.param(
+        "gemini-2.5-flash",
+        {"reasoning_effort": {"effort": "low", "summary": None}},
+        True,
+        False,
+        id="budget-null-summary-beats-on",
+    ),
 )
 
 
