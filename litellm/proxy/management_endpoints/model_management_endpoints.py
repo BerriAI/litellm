@@ -34,7 +34,12 @@ from litellm.constants import (
     LITELLM_PROXY_ADMIN_NAME,
     TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    decoded_json_object,
+    require_attributes,
+)
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.ptu_pricing import (
@@ -443,9 +448,30 @@ class _DumpedModelRow:
     deployment: Deployment
 
 
+def _stored_deployment(fields: Mapping[str, object]) -> Deployment:
+    """A stored row holds every string param as ciphertext, which a format check rejects, so a string param
+    that fails validation is held out and put back as stored."""
+    try:
+        return Deployment.model_validate(fields)
+    except ValidationError as error:
+        stored_params: Final = as_str_mapping(fields.get("litellm_params")) or {}
+        rejected: Final = {
+            name
+            for location in (failure["loc"] for failure in error.errors())
+            if len(location) == 2 and location[0] == "litellm_params" and isinstance(name := location[1], str)
+        }
+        as_stored: Final = {name: value for name in rejected if isinstance(value := stored_params.get(name), str)}
+        if not as_stored:
+            raise
+    validated: Final = Deployment.model_validate(
+        {**fields, "litellm_params": {name: value for name, value in stored_params.items() if name not in as_stored}}
+    )
+    return validated.model_copy(update={"litellm_params": validated.litellm_params.model_copy(update=as_stored)})
+
+
 def _dump_model_row(row: BaseModel, *, exclude_none: bool = False) -> _DumpedModelRow:
     fields: Final = row.model_dump(exclude_none=True) if exclude_none else row.model_dump()
-    return _DumpedModelRow(fields=fields, deployment=Deployment(**fields))
+    return _DumpedModelRow(fields=fields, deployment=_stored_deployment(fields))
 
 
 async def get_db_model(model_id: str, prisma_client: PrismaClient) -> Deployment | None:
@@ -1010,9 +1036,7 @@ async def _auto_router_capability_slot(
                     if current_row is not None
                     else None
                 )
-                current_model: Final = (
-                    Deployment.model_validate(current_row.model_dump()) if current_row is not None else None
-                )
+                current_model: Final = _dump_model_row(current_row).deployment if current_row is not None else None
                 if (
                     current_identity is None
                     or current_identity.created_by != member_write.actor.user_id
@@ -1991,9 +2015,13 @@ async def compare_fleet_model(
         if llm_router is not None and llm_router.registry().deployment(model_id) is not None:
             raise HTTPException(status_code=409, detail="The deployment is not stored in the database.")
         return ModelComparison(exists=False)
-    if request.desired is None:
-        return ModelComparison(exists=True)
     model: Final = _dump_model_row(row).deployment
+    ownership_matches: Final = (
+        request.ownership_marker is not None
+        and (model.model_info.model_extra or {}).get(FLEET_MODEL_OWNERSHIP_FIELD) == request.ownership_marker
+    )
+    if request.desired is None:
+        return ModelComparison(exists=True, ownership_matches=ownership_matches)
     actual: Final = _decrypted_litellm_params(model.litellm_params, exclude_unset=True)
     info: Final = model.model_info
     team_id: Final = info.team_id
@@ -2002,8 +2030,7 @@ async def compare_fleet_model(
     )
     return ModelComparison(
         exists=True,
-        ownership_matches=request.ownership_marker is not None
-        and (model.model_info.model_extra or {}).get(FLEET_MODEL_OWNERSHIP_FIELD) == request.ownership_marker,
+        ownership_matches=ownership_matches,
         name_differs=name_differs,
         team_id=team_id,
         team_model_info=(

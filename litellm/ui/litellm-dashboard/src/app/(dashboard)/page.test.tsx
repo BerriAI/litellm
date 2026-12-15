@@ -9,6 +9,7 @@ interface KeyRow {
 const { mockReplace, mockUseKeys, mockUiHref, state } = vi.hoisted(() => {
   const state = {
     search: "login=success",
+    controlPlane: false,
     userRole: "Internal User",
     keys: [] as KeyRow[],
     returnUrl: null as string | null,
@@ -35,10 +36,13 @@ vi.mock("next/navigation", () => ({
 vi.mock("@/contexts/AuthContext", () => ({
   useAuth: () => ({
     authLoading: false,
-    token: "tok",
+    token: state.controlPlane ? null : "tok",
     userRole: state.userRole,
     userID: "user-1",
   }),
+}));
+vi.mock("@/contexts/ControlPlaneContext", () => ({
+  useControlPlane: () => (state.controlPlane ? { selected: null, principal: { scopes: [] } } : null),
 }));
 vi.mock("@/app/(dashboard)/hooks/keys/useKeys", () => ({ useKeys: mockUseKeys }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
@@ -98,6 +102,7 @@ describe("dashboard landing", () => {
   afterEach(() => {
     Object.defineProperty(window, "location", { configurable: true, value: realLocation });
     state.search = "login=success";
+    state.controlPlane = false;
     state.userRole = "Internal User";
     state.keys = [];
     state.returnUrl = null;
@@ -169,6 +174,13 @@ describe("dashboard landing", () => {
   it("never looks a user's keys up to decide where the landing goes", () => {
     render(<CreateKeyPage />);
     expect(mockUseKeys).not.toHaveBeenCalled();
+  });
+
+  it("does not redirect a signed-in control-plane session to the legacy login", () => {
+    state.controlPlane = true;
+    render(<CreateKeyPage />);
+    expect(mockLocationReplace).not.toHaveBeenCalled();
+    expect(screen.getByTestId("home-page")).toBeInTheDocument();
   });
 
   it("redirects an old ?page= bookmark to its path route without rendering the keys dashboard", () => {

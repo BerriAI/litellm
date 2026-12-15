@@ -5,10 +5,12 @@ from typing import Final
 import httpx
 import pytest
 
+from litellm.constants import FLEET_MODEL_OWNERSHIP_FIELD
+from litellm.proxy.control_plane.common.fanout import Failure
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient
 from litellm.proxy.control_plane.dataplanes.credentials import ServiceTokenImpersonation
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
-from litellm.proxy.control_plane.fleet.model_dataplanes import apply_model, compare, lookup_model
+from litellm.proxy.control_plane.fleet.model_dataplanes import apply_model, compare, delete_model, lookup_model
 from litellm.proxy.control_plane.store.fleet_models import ModelTarget
 from litellm.types.proxy.control_plane.fleet_models import FleetModelConfig, ModelComparison
 from tests.integration._support.client import Gateway, object_value, string_value
@@ -97,6 +99,37 @@ async def test_fleet_team_model_rename_preserves_stored_identity_and_flags(gatew
             field: previous[field] for field in ("id", "db_model", "member_auto_router")
         }
         assert info["team_public_model_name"] == renamed.model_name
+
+
+@pytest.mark.asyncio
+async def test_fleet_delete_removes_only_the_model_its_marker_owns(gateway: Gateway) -> None:
+    identity: Final = f"fleet-owned-{uuid.uuid4().hex}"
+    marker: Final = f"marker-{uuid.uuid4().hex}"
+    with gateway.scenario() as scenario:
+        gateway.post(
+            "/model/new",
+            {
+                "model_name": identity,
+                "litellm_params": {"model": "openai/gpt-4o-mini"},
+                "model_info": {"id": identity, FLEET_MODEL_OWNERSHIP_FIELD: marker},
+            },
+        )
+        scenario.cleanups.callback(_delete_model_if_present, gateway, identity)
+        dataplane: Final = Dataplane(
+            id="local",
+            name="Local",
+            url=str(gateway.client.base_url).rstrip("/"),
+            credential=ServiceTokenImpersonation(gateway.key),
+            credential_kinds=("service_token",),
+        )
+        stored: Final = 'SELECT model_id FROM "LiteLLM_ProxyModelTable" WHERE model_id = %s'
+        async with httpx.AsyncClient() as transport:
+            client: Final = DataplaneClient(transport=transport, timeout_seconds=10)
+            refused: Final = await delete_model(client, dataplane, identity, f"other-{marker}")
+            assert isinstance(refused, Failure), refused
+            assert len(gateway.rows(stored, (identity,))) == 1
+            assert await delete_model(client, dataplane, identity, marker) is None
+        assert gateway.rows(stored, (identity,)) == []
 
 
 def test_model_deployment_can_be_used_and_deleted(gateway: Gateway) -> None:

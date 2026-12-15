@@ -2582,8 +2582,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 system_prompt_indices.append(idx)
                 system_message_block = ChatCompletionSystemMessage(**message)
                 if isinstance(system_message_block["content"], str):
-                    # Skip empty text blocks - Anthropic API raises errors for empty text
-                    if not system_message_block["content"]:
+                    if not system_message_block["content"].strip():
                         continue
                     if self.should_strip_billing_metadata() and system_message_block["content"].startswith(
                         ANTHROPIC_BILLING_METADATA_PREFIX
@@ -2598,9 +2597,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     anthropic_system_message_list.append(anthropic_system_message_content)
                 elif isinstance(message["content"], list):
                     for _content in message["content"]:
-                        # Skip empty text blocks - Anthropic API raises errors for empty text
                         text_value = _content.get("text")
-                        if _content.get("type") == "text" and not text_value:
+                        is_blank_text = not text_value.strip() if isinstance(text_value, str) else not text_value
+                        if _content.get("type") == "text" and is_blank_text:
                             continue
                         if (
                             self.should_strip_billing_metadata()
@@ -3729,13 +3728,16 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model_response.hidden_params["original_response"] = completion_response["content"]
         model_response.choices[0].finish_reason = map_finish_reason(completion_response["stop_reason"])
 
-        usage: Final = self.calculate_usage(
-            usage_object=completion_response["usage"],
-            reasoning_content=reasoning_content,
-            completion_response=completion_response,
-            speed=speed,
-        )
-        setattr(model_response, "usage", usage)
+        if "usage" in completion_response and completion_response["usage"] is not None:
+            usage: Final = self.calculate_usage(
+                usage_object=completion_response["usage"],
+                reasoning_content=reasoning_content,
+                completion_response=completion_response,
+                speed=speed,
+            )
+            setattr(model_response, "usage", usage)
+        elif hasattr(model_response, "usage"):
+            delattr(model_response, "usage")
 
         model_response.created = int(time.time())
         model_response.model = completion_response["model"]
