@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Sequence
 from itertools import count
-from typing import ClassVar, Final
+from typing import Final
 
 import pytest
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
@@ -180,36 +180,37 @@ def test_a_histogram_series_recreated_and_back_at_its_old_counts_is_read_from_ze
     }
 
 
-class _KeptValue(MutexValue):
-    """A value that survives its series being removed, as a multiprocess sample file keeps it."""
+def _kept_value_class() -> type[MutexValue]:
+    """A value class whose values survive their series being removed, as a multiprocess sample file keeps them."""
+    kept: Final[dict[tuple[str, tuple[str, ...]], float]] = {}
 
-    kept: ClassVar[dict[tuple[str, tuple[str, ...]], float]] = {}
+    class KeptValue(MutexValue):
+        def __init__(
+            self,
+            typ: str,
+            metric_name: str,
+            name: str,
+            labelnames: Sequence[str],
+            labelvalues: Sequence[str],
+            help_text: str,
+            **kwargs: object,
+        ) -> None:
+            super().__init__(typ, metric_name, name, labelnames, labelvalues, help_text, **kwargs)
+            self._series: Final = (name, tuple(labelvalues))
+            self._value = kept.get(self._series, 0.0)
 
-    def __init__(
-        self,
-        typ: str,
-        metric_name: str,
-        name: str,
-        labelnames: Sequence[str],
-        labelvalues: Sequence[str],
-        help_text: str,
-        **kwargs: object,
-    ) -> None:
-        super().__init__(typ, metric_name, name, labelnames, labelvalues, help_text, **kwargs)
-        self._series: Final = (name, tuple(labelvalues))
-        self._value = self.kept.get(self._series, 0.0)
+        def inc(self, amount: float) -> None:
+            super().inc(amount)
+            kept[self._series] = self.get()
 
-    def inc(self, amount: float) -> None:
-        super().inc(amount)
-        self.kept[self._series] = self.get()
+    return KeptValue
 
 
 @pytest.mark.usefixtures("creation_clock")
 def test_a_recreated_series_whose_value_survived_its_removal_is_read_as_its_increase(
     monkeypatch: pytest.MonkeyPatch, registry: CollectorRegistry
 ) -> None:
-    monkeypatch.setattr("prometheus_client.values.ValueClass", _KeptValue)
-    monkeypatch.setattr(_KeptValue, "kept", {})
+    monkeypatch.setattr("prometheus_client.values.ValueClass", _kept_value_class())
     failures: Final = Counter("litellm_redis_failed_requests", "Failures", ("redis",), registry=registry)
     latency: Final = Histogram("litellm_redis_latency", "Latency", ("redis",), buckets=(0.1, 1.0), registry=registry)
     reader: Final = _reader(registry)
