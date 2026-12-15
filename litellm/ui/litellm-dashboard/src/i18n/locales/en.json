@@ -591,6 +591,78 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changeRequests": {
+      "queue": {
+        "title": "Proposed agent changes",
+        "description": "Changes from team members that wait for an admin to review.",
+        "empty": "No proposed changes.",
+        "retry": "Couldn’t load agent proposals. Retry"
+      },
+      "columns": {
+        "agent": "Agent",
+        "change": "Change",
+        "proposedBy": "Proposed by",
+        "proposedAt": "Proposed",
+        "actions": "Actions"
+      },
+      "kind": {
+        "create": "New agent",
+        "update": "Update",
+        "delete": "Delete"
+      },
+      "decide": {
+        "deploy": "Deploy",
+        "reject": "Reject",
+        "confirmReject": "Confirm rejection",
+        "hiddenDestination": "Only a proxy admin can deploy this agent because its destination is hidden.",
+        "noteLabel": "Note for {{name}}",
+        "deployed": "Deployed {{name}}",
+        "rejected": "Rejected the change to {{name}}",
+        "failed": "Could not decide the change to {{name}}"
+      },
+      "mine": {
+        "title": "My agent change proposals",
+        "description": "Changes you proposed. An admin deploys or rejects each one.",
+        "empty": "You have not proposed any agent changes.",
+        "version": "Version {{version}}",
+        "status": "Status",
+        "note": "Admin note",
+        "statuses": {
+          "proposed": "Waiting for review",
+          "deployed": "Deployed",
+          "rejected": "Rejected",
+          "withdrawn": "Withdrawn"
+        },
+        "withdraw": "Withdraw",
+        "withdrawLabel": "Withdraw the change to {{name}}",
+        "withdrawn": "Withdrew the change to {{name}}",
+        "withdrawFailed": "Could not withdraw the change to {{name}}",
+        "proposeAgain": "Propose again",
+        "proposeAgainLabel": "Propose the change to {{name}} again",
+        "proposeDeletion": "Propose deletion",
+        "confirmDeletion": "Ask an admin to delete {{name}} for team {{team}}? The agent stays live until an admin approves the proposal."
+      },
+      "outOfDate": "Out of date",
+      "review": "Review {{name}}",
+      "reviewShort": "Review",
+      "hide": "Hide",
+      "diff": {
+        "live": "Live",
+        "proposed": "Proposed",
+        "none": "(none)",
+        "noChanges": "No visible differences. Hidden or omitted fields cannot be compared.",
+        "changed": {
+          "static_headers": "Static headers changed. Values are hidden.",
+          "extra_headers": "Extra headers changed. Values are hidden.",
+          "identity": "Identity settings changed. Values are hidden.",
+          "kill_switch": "Kill switch settings changed. Values are hidden.",
+          "object_permission": "Permissions changed. Values are hidden."
+        },
+        "unavailable": "Live agent unavailable",
+        "deleteNotice": "This proposal deletes the agent.",
+        "hidden": "The proxy hides secret values, so they cannot be compared with the live agent."
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
@@ -1010,6 +1082,7 @@
         "description": "Agents can authenticate with a Virtual Key or a trusted identity provider using JWT. Configure an identity binding when adding or editing an agent. JWT authentication does not require a Virtual Key."
       },
       "addAgent": "Add New Agent",
+      "proposeAgent": "Propose New Agent",
       "deleteDialog": {
         "title": "Delete Agent",
         "description": "Are you sure you want to delete agent: {{name}}? This action cannot be undone.",
@@ -1021,7 +1094,10 @@
       "toasts": {
         "loadFailed": "Failed to load agent information",
         "updated": "Agent updated successfully",
-        "updateFailed": "Failed to update agent"
+        "updateFailed": "Failed to update agent",
+        "proposed": "Change proposed. An admin will review it before it goes live.",
+        "noProposalChanges": "Nothing changed, so there is nothing to propose",
+        "proposeFailed": "Failed to propose the change"
       },
       "notFound": "Agent not found",
       "backToList": "Back to Agents List",
@@ -1100,6 +1176,10 @@
         },
         "cancel": "Cancel",
         "save": "Save Changes",
+        "propose": "Propose Changes",
+        "proposeHint": "Changes you save here go to an admin for review. Identity, headers, rate limits, access groups, MCP permissions, and the kill switch are changed by an admin. Ask an admin to change the model or costs if the agent has saved credentials.",
+        "staleRevision": "This agent has changed since your proposal. Reapply your edits to the current settings.",
+        "proposeHintProvider": "Changes you save here go to an admin for review. Identity, rate limits, access groups, MCP permissions, the kill switch, and the connection and cost settings of a {{type}} agent are changed by an admin.",
         "editHint": "Click \"Edit Settings\" to modify agent configuration."
       }
     },
@@ -1110,7 +1190,8 @@
         "governance": "Governance",
         "agentManagement": "Agent Management",
         "ready": "Ready",
-        "ariaLabel": "Agent creation steps"
+        "ariaLabel": "Agent creation steps",
+        "proposalAriaLabel": "Agent proposal steps"
       },
       "agentType": {
         "custom": "Custom / Other"
@@ -1119,6 +1200,8 @@
         "noAccessToken": "No access token available",
         "selectExistingKey": "Please select an existing key to assign",
         "buildFailed": "Failed to build agent data",
+        "proposeFailedWithError": "Failed to propose agent: {{error}}",
+        "proposeFailed": "Failed to propose agent",
         "createFailedWithError": "Failed to create agent: {{error}}",
         "createFailed": "Failed to create agent"
       },
@@ -1226,8 +1309,14 @@
             "placeholder": "Describe what this agent does…"
           }
         },
+        "revisionHint": "Review the saved fields. Enter the upstream URL and any credentials again.",
         "typeSettings": "{{type}} Settings",
-        "enterField": "Please enter {{field}}"
+        "enterField": "Please enter {{field}}",
+        "team": {
+          "label": "Team",
+          "placeholder": "Select a team",
+          "required": "Choose the team you are proposing for"
+        }
       },
       "assignKey": {
         "agentNameFallback": "your-agent",
@@ -1260,6 +1349,8 @@
       },
       "ready": {
         "title": "Agent Created!",
+        "proposedTitle": "Change Proposed",
+        "proposedHint": "An admin will review it before it goes live. Your team or API key may still need an access grant.",
         "keyAssigned": "Key <alias/> has been assigned to this agent.",
         "entraConfigured": "Microsoft Entra ID is configured. Send an authenticated agent request to verify the connection.",
         "oktaConfigured": "Okta is configured. Send an authenticated agent request to verify the connection.",
@@ -1268,11 +1359,14 @@
       "dialog": {
         "logoLabel": "Agent",
         "title": "Add New Agent",
+        "proposeTitle": "Propose New Agent",
         "back": "← Back",
         "cancel": "Cancel",
         "next": "Next →",
         "creating": "Creating...",
+        "proposing": "Proposing...",
         "create": "Create Agent →",
+        "propose": "Propose Agent →",
         "done": "Done"
       }
     }

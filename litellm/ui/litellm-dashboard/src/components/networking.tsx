@@ -140,6 +140,7 @@ import type {
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
 import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import {
+  ApiError,
   createApiClient,
   deriveErrorMessage,
   extractProxyErrorMessage,
@@ -5822,6 +5823,76 @@ export const triggerAgentKillSwitchCall = async (
     accessToken,
   });
 
+export type ChangeRequestStatus = "proposed" | "deployed" | "rejected" | "withdrawn";
+
+export interface ChangeRequest {
+  id: string;
+  resource_type: string;
+  resource_id: string;
+  made_from: number;
+  is_create: boolean;
+  out_of_date: boolean;
+  status: ChangeRequestStatus;
+  version: number | null;
+  config: Record<string, unknown> | null;
+  live_config?: Record<string, unknown> | null;
+  hidden_changes?: ("static_headers" | "extra_headers" | "identity" | "kill_switch" | "object_permission")[];
+  team_id: string | null;
+  created_by: string;
+  decided_by: string | null;
+  note: string | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export const listChangeRequestsCall = async (
+  accessToken: string,
+  status?: ChangeRequestStatus,
+  mine = false,
+): Promise<ChangeRequest[] | null> => {
+  try {
+    return await apiClient.get<ChangeRequest[]>("/v1/change_requests", {
+      accessToken,
+      query: { status, mine: mine ? "true" : undefined },
+    });
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+};
+
+export const withdrawChangeRequestCall = async (accessToken: string, proposalId: string): Promise<ChangeRequest> =>
+  await apiClient.post<ChangeRequest>(`/v1/change_requests/${encodeURIComponent(proposalId)}/withdraw`, {
+    accessToken,
+  });
+
+export const proposeAgentChangeCall = async (
+  accessToken: string,
+  proposal:
+    | { resourceId?: string; change: Record<string, unknown>; teamId?: string; expectedVersion?: number }
+    | { resourceId: string; change: null; teamId: string; expectedVersion?: number },
+): Promise<ChangeRequest> =>
+  await apiClient.post<ChangeRequest>("/v1/change_requests", {
+    accessToken,
+    body: {
+      resource_type: "agent",
+      resource_id: proposal.resourceId,
+      expected_version: proposal.expectedVersion,
+      change: proposal.change,
+      team_id: proposal.teamId,
+    },
+  });
+
+export const decideChangeRequestCall = async (
+  accessToken: string,
+  proposalId: string,
+  decision: { deploy: boolean; note?: string },
+): Promise<ChangeRequest> =>
+  await apiClient.post<ChangeRequest>(`/v1/change_requests/${encodeURIComponent(proposalId)}/decide`, {
+    accessToken,
+    body: decision,
+  });
+
 export const getGuardrailInfo = async (accessToken: string, guardrailId: string) => {
   try {
     const url = proxyBaseUrl ? `${proxyBaseUrl}/guardrails/${guardrailId}/info` : `/guardrails/${guardrailId}/info`;
@@ -5883,7 +5954,7 @@ export const patchAgentCall = async (
     }
 
     const data = await response.json();
-    return data;
+    return toAgent(data);
   } catch (error) {
     console.error("Failed to update guardrail:", error);
     throw error;

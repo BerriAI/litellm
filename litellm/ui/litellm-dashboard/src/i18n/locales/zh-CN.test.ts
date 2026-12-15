@@ -21,6 +21,21 @@ const markers = (value: string) => ({
 });
 
 describe("zh-CN locale", () => {
+  it("localizes the agent proposal action, team picker and submission feedback", () => {
+    const { panel, addForm } = zh.agents;
+    expect(panel.proposeAgent).toBe("提议添加智能体");
+    expect(addForm.configure.team).toEqual({
+      label: "团队",
+      placeholder: "选择团队",
+      required: "请选择要代表的团队",
+    });
+    expect(addForm.dialog.proposeTitle).toBe(panel.proposeAgent);
+    expect(addForm.dialog.proposing).toBe("正在提交提议...");
+    expect(addForm.dialog.propose).toBe("提交提议");
+    expect(addForm.toasts.proposeFailed).toBe("提交智能体提议失败");
+    expect(addForm.toasts.proposeFailedWithError).toBe("提交智能体提议失败：{{error}}");
+  });
+
   it("only uses English keys and keeps their placeholders, rich-text tags, references, and URLs", () => {
     const english = new Map(entries(en));
     const incompatible = entries(zh).filter(([key, value]) => {
