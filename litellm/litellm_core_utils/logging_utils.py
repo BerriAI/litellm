@@ -274,11 +274,12 @@ def strip_file_parts_from_messages(
     return [copy for copy, _ in copies]
 
 
-def logged_request_messages(
-    messages: _LoggedValue,
-) -> _LoggedValue | list[object]:  # mutable-ok: the standard logging payload holds a list
+def logged_request_messages(messages: _LoggedValue) -> _LoggedValue:
     """Return *messages* as the logging payload records them under ``litellm.strip_base64_files_from_logs``."""
-    return strip_file_parts_from_messages(messages) if litellm.strip_base64_files_from_logs is True else messages
+    if litellm.strip_base64_files_from_logs is not True:
+        return messages
+    stripped: Final = strip_file_parts_from_messages(messages)
+    return cast(_LoggedValue, stripped)  # cast-ok: a list comes back as copies of its entries minus attachments
 
 
 _StringTree = str | Sequence["_StringTree"] | Mapping[str, "_StringTree"] | None
