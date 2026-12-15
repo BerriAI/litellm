@@ -161,3 +161,33 @@ async def test_a_push_cancelled_while_waiting_on_redis_is_counted_there_once(red
     await asyncio.sleep(0)
 
     assert handle.redis == {_A: 1}
+
+
+@dataclass
+class _FailsOnceReleasedHandle(FakeUsageHandle):
+    released: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def increment_remote(self, increments: Sequence[CounterIncrement]) -> list[float] | None:  # pyright: ignore[reportIncompatibleMethodOverride]  # awaited either way
+        _ = await self.released.wait()
+        raise ConnectionError("redis went away")
+
+
+@pytest.mark.asyncio
+async def test_a_push_that_fails_after_its_caller_was_cancelled_is_still_logged(caplog: pytest.LogCaptureFixture):
+    handle: Final = _FailsOnceReleasedHandle(redis={})
+    strategy: Final = _strategy(handle)
+    await strategy._increment_value_in_current_window(_A, 1, 60)  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
+    waiting_on_redis: Final = asyncio.ensure_future(strategy._push_in_memory_increments_to_redis())  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    _ = waiting_on_redis.cancel()
+    _ = await asyncio.gather(waiting_on_redis, return_exceptions=True)
+
+    with caplog.at_level(logging.ERROR):
+        handle.released.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Error syncing in-memory cache with Redis: redis went away"
+    ]

@@ -5,7 +5,7 @@ Base class across routing strategies to abstract commmon functions like batch in
 import asyncio
 import logging
 from abc import ABC
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 from litellm._internal_context import with_service_target
@@ -27,7 +27,7 @@ class BaseRoutingStrategy(ABC):
         self._sync_task: asyncio.Task[None] | None = None
         self._retired = False
         self._flush_after_retire: asyncio.Task[None] | None = None
-        self._pushes_in_flight: frozenset[asyncio.Future[Sequence[float] | None]] = frozenset()
+        self._pushes_in_flight: frozenset[asyncio.Future[Mapping[UsageCounter, float] | None]] = frozenset()
         if should_batch_redis_writes:
             self.setup_sync_task(default_sync_interval)
 
@@ -49,7 +49,7 @@ class BaseRoutingStrategy(ABC):
         if self._sync_task is not None:
             self._sync_task.cancel()
 
-    def _forget_push(self, push: asyncio.Future[Sequence[float] | None]) -> None:
+    def _forget_push(self, push: asyncio.Future[Mapping[UsageCounter, float] | None]) -> None:
         self._pushes_in_flight -= {push}
 
     def retire(self) -> None:
@@ -131,36 +131,34 @@ class BaseRoutingStrategy(ABC):
 
         Only runs if Redis is initialized
         """
-        try:
-            if not self.usage.has_redis:
-                return  # Redis is not initialized
+        if not self.usage.has_redis:
+            return  # Redis is not initialized
 
-            if len(self.redis_increment_operation_queue) > 0:
-                queued: Final = tuple(self.redis_increment_operation_queue)
-                self.redis_increment_operation_queue = []
-                compressed_queue: Final = tuple(
-                    CounterIncrement(
-                        counter=counter,
-                        amount=sum(op.amount for op in queued if op.counter == counter),
-                        ttl=next(op.ttl for op in queued if op.counter == counter),
-                    )
-                    for counter in dict.fromkeys(op.counter for op in queued)
+        if len(self.redis_increment_operation_queue) > 0:
+            queued: Final = tuple(self.redis_increment_operation_queue)
+            self.redis_increment_operation_queue = []
+            compressed_queue: Final = tuple(
+                CounterIncrement(
+                    counter=counter,
+                    amount=sum(op.amount for op in queued if op.counter == counter),
+                    ttl=next(op.ttl for op in queued if op.counter == counter),
                 )
+                for counter in dict.fromkeys(op.counter for op in queued)
+            )
 
-                push: Final = asyncio.ensure_future(self.usage.increment_remote(compressed_queue))
-                self._pushes_in_flight |= {push}
-                push.add_done_callback(self._forget_push)
-                increment_result: Final = await asyncio.shield(push)
+            push: Final = asyncio.ensure_future(self._send_to_redis(compressed_queue))
+            self._pushes_in_flight |= {push}
+            push.add_done_callback(self._forget_push)
+            return await asyncio.shield(push)
 
-                if increment_result is not None:
-                    return_result = {op.counter: total for op, total in zip(compressed_queue, increment_result)}
-                else:
-                    return_result = {}
-                return return_result
-
+    async def _send_to_redis(self, increments: Sequence[CounterIncrement]) -> Mapping[UsageCounter, float] | None:
+        try:
+            totals: Final = await self.usage.increment_remote(increments)
         except Exception as e:
             log_redis_failure(verbose_router_logger, logging.ERROR, "Error syncing in-memory cache with Redis", e)
             self.redis_increment_operation_queue = []
+            return None
+        return {op.counter: total for op, total in zip(increments, totals or ())}
 
     def add_to_in_memory_keys_to_update(self, counter: UsageCounter):
         self.in_memory_keys_to_update.add(counter)
