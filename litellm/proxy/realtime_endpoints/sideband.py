@@ -12,7 +12,7 @@ import logging
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Protocol, TypeAlias
+from typing import Final, Protocol, TypeAlias, TypeVar
 
 from starlette.datastructures import URL, Headers
 from starlette.websockets import WebSocketDisconnect
@@ -42,6 +42,9 @@ _UNNAMED_REFUSAL_GRACE_SECONDS: Final = 3.0
 
 _SIDEBAND_TASKS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds each task until it finishes
 _SIDEBAND_SUPERVISORS: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: holds each task until it finishes
+_CLAIM_STEPS: Final[set[object]] = set()  # mutable-ok: holds each claim step until the store answers it
+
+_Answer = TypeVar("_Answer")
 
 
 def _event(data: str) -> Mapping[str, object]:
@@ -425,7 +428,8 @@ class SidebandClaims:
     The shared claim lapses after `SIDEBAND_CLAIM_TTL_SECONDS` unless its sideband renews it, so a worker that
     stops mid-call frees the call for a new attach. A renewal takes back a claim the store lost, and stops its
     sideband once another sideband holds the claim, so a call that lost its claim is metered once again. A store
-    that takes longer than `claim_wait` seconds to answer counts as unreachable. A claim held by a sideband that
+    that takes longer than `claim_wait` seconds to answer counts as unreachable, while its step runs on until the
+    store answers, so Redis's circuit breaker judges Redis on that answer. A claim held by a sideband that
     is still joining its call is waited on for up to `SIDEBAND_CLAIM_JOINING_WAIT_SECONDS` and taken once that
     sideband gives up, so an attach is refused only for a call another sideband meters.
     """
@@ -516,7 +520,7 @@ class SidebandClaims:
         if store is None:
             return
         try:
-            _ = await asyncio.wait_for(store.release(claim.key, claim.claimant), self._claim_wait)
+            _ = await _answered_within(self._claim_wait, store.release(claim.key, claim.claimant))
         except Exception as e:  # noqa: BLE001  # a claim left behind lapses once nobody renews it
             verbose_proxy_logger.warning("Realtime sideband: releasing a shared call claim failed: %s", e)
 
@@ -533,8 +537,8 @@ class SidebandClaims:
         if store is None:
             return SidebandClaimHolder(claimant=claim.claimant, joined=joined)
         try:
-            return await asyncio.wait_for(
-                store.hold(claim.key, claim.claimant, SIDEBAND_CLAIM_TTL_SECONDS, joined), self._claim_wait
+            return await _answered_within(
+                self._claim_wait, store.hold(claim.key, claim.claimant, SIDEBAND_CLAIM_TTL_SECONDS, joined)
             )
         except Exception as e:  # noqa: BLE001  # an unreachable store is an answer the caller decides on
             verbose_proxy_logger.warning("Realtime sideband: the shared call claim store is unreachable: %s", e)
@@ -557,6 +561,13 @@ class SidebandClaims:
         A store that could not say leaves the claim to the next renewal."""
         holder: Final = await self._held_by(claim, joined)
         return holder is None or holder.claimant == claim.claimant
+
+
+async def _answered_within(seconds: float, step: Coroutine[object, object, _Answer]) -> _Answer:
+    running: Final = asyncio.ensure_future(step)
+    _CLAIM_STEPS.add(running)
+    running.add_done_callback(_CLAIM_STEPS.discard)
+    return await asyncio.wait_for(asyncio.shield(running), seconds)
 
 
 def realtime_call_id(location: str | None) -> str | None:

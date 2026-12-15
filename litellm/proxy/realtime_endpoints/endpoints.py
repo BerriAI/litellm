@@ -475,14 +475,23 @@ async def _serving_deployment_id(llm_router: "Router | None", model: str, data: 
     return _deployment_id(await _serving_deployment(llm_router, model, data))
 
 
-def _backend_model(deployment: Mapping[str, object] | None) -> str | None:
-    """The provider's name for the model the deployment runs."""
+@dataclass(frozen=True, slots=True)
+class _Backend:
+    model: str
+    provider: str
+
+
+def _backend(deployment: Mapping[str, object] | None) -> _Backend | None:
+    """The provider the deployment runs on, and that provider's name for its model."""
     litellm_params: Final = None if deployment is None else as_str_mapping(deployment.get("litellm_params"))
     model: Final = None if litellm_params is None else litellm_params.get("model")
     if litellm_params is None or not isinstance(model, str):
         return None
     provider: Final = litellm_params.get("custom_llm_provider")
-    return litellm.get_llm_provider(model=model, custom_llm_provider=provider if isinstance(provider, str) else None)[0]
+    backend_model, backend_provider, _, _ = litellm.get_llm_provider(
+        model=model, custom_llm_provider=provider if isinstance(provider, str) else None
+    )
+    return _Backend(model=backend_model, provider=backend_provider)
 
 
 _TRANSLATIONS_ENDPOINT: Final = "/v1/realtime/translations"
@@ -1146,8 +1155,8 @@ async def attach_realtime_call(
     The proxy joins the call's sideband with the API key of the model's deployment and logs and bills each of
     its turns once, with the attach request's headers, such as its tags. It only listens, apart from one
     `session.update` that changes nothing, which tells it the call's model. A call that runs another model or session
-    type than the deployment answers 400, as does a model whose deployment runs neither realtime voice nor
-    translation calls, and a call the proxy already meters answers 409. It answers 400 too while
+    type than the deployment answers 400, as does a model whose deployment is not on OpenAI or runs neither
+    realtime voice nor translation calls, and a call the proxy already meters answers 409. It answers 400 too while
     `general_settings.meter_webrtc_calls` is false, since the proxy then cannot join calls.
     The proxy cannot check which OpenAI project created a call, so keep the call id as secret as the ephemeral
     key, since any key allowed on the model that holds it can attach the call.
@@ -1191,10 +1200,17 @@ async def attach_realtime_call(
             proxy_config=proxy_config,
         ),
     )
-    backend_model: Final = _backend_model(deployment)
-    if backend_model is None:
+    backend: Final = _backend(deployment)
+    if backend is None:
         raise _attach_refusal(
             http_status.HTTP_502_BAD_GATEWAY, "The proxy found no deployment of this model to join the call with"
+        )
+    if backend.provider != "openai":
+        raise _attach_refusal(
+            http_status.HTTP_400_BAD_REQUEST,
+            f"Attach joins calls created with OpenAI, so it needs an OpenAI deployment of {attach.model}, "
+            f"and the proxy picked one on {backend.provider}",
+            "model",
         )
     model_info: Final = _deployment_model_info(llm_router, deployment)
     endpoints: Final = _supported_endpoints(model_info)
@@ -1220,7 +1236,7 @@ async def attach_realtime_call(
         fall_back_here=False,
         sidebands=sidebands,
         headers=tuple(request.headers.raw),
-        backend_model=backend_model,
+        backend_model=backend.model,
     )
     return _attached(started, call_id, attach.model)
 

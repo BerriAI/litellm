@@ -2793,6 +2793,15 @@ def attach_proxy(proxy_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> FastAPI
             "litellm_params": {"model": "openai/gpt-4o-mini-transcribe", "api_key": "<API_KEY>"},
             "model_info": {"id": "deployment-s", "supported_endpoints": ["/v1/audio/transcriptions"]},
         },
+        {
+            "model_name": "azure-group",
+            "litellm_params": {
+                "model": "azure/qa-realtime-deployment",
+                "api_base": "https://realtime-qa.openai.azure.com",
+                "api_key": "<API_KEY>",
+            },
+            "model_info": {"id": "deployment-z"},
+        },
     ]
     monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=model_list))
     monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
@@ -2925,6 +2934,22 @@ async def test_an_attach_with_a_model_whose_deployment_runs_no_realtime_calls_an
 
     assert (response.status_code, response.json()["error"]["param"]) == (400, "model"), response.text
     assert "transcribe-group runs neither" in response.json()["error"]["message"]
+    assert calls.opened == []
+
+
+async def test_an_attach_with_a_model_whose_deployment_is_not_on_openai_answers_400_without_joining(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        attach_proxy.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["azure-group"]),
+    )
+    async with _running_calls() as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls), body={"model": "azure-group"})
+
+    assert (response.status_code, response.json()["error"]["param"]) == (400, "model"), response.text
+    assert "the proxy picked one on azure" in response.json()["error"]["message"]
     assert calls.opened == []
 
 

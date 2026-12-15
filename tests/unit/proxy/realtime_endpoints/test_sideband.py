@@ -11,6 +11,8 @@ import pytest
 from starlette.websockets import WebSocketDisconnect
 
 from litellm._logging import verbose_proxy_logger
+from litellm._service_logger import ServiceLogging
+from litellm.caching.redis_cache import RedisHealth, _run_under_circuit_breaker
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.realtime_errors import close_after_upstream_handshake_refusal
 from litellm.proxy.realtime_endpoints.sideband import (
@@ -21,6 +23,7 @@ from litellm.proxy.realtime_endpoints.sideband import (
     SidebandClaim,
     SidebandClaimHolder,
     SidebandClaims,
+    SidebandClaimsUnreachable,
     SidebandClientWebSocket,
     SidebandJoin,
     SidebandJoined,
@@ -32,6 +35,8 @@ from litellm.proxy.realtime_endpoints.sideband import (
     join_sideband,
     realtime_call_id,
 )
+from litellm.redis.store_settings import RedisBreakerSettings
+from litellm.rust_bridge._rust import RedisBreaker
 
 _P = ParamSpec("_P")
 
@@ -613,6 +618,63 @@ class _ClaimScripts:
         answer: Final = (claimant, "1" if joined else "0")
         return [part.encode() for part in answer] if self._encoded else list(answer)
 
+
+class _SlowRedisClaimStore:
+    """Answers each claim step through Redis's circuit breaker once `answer` is set."""
+
+    def __init__(self, health: RedisHealth) -> None:
+        self._health: Final = health
+        self.answer: Final = asyncio.Event()
+        self.answered: Final = asyncio.Event()
+
+    async def hold(self, key: str, claimant: str, ttl_seconds: int, joined: bool) -> SidebandClaimHolder:
+        _ = await _run_under_circuit_breaker(self._health, "hold", self._answered)
+        return SidebandClaimHolder(claimant=claimant, joined=joined)
+
+    async def release(self, key: str, claimant: str) -> object:
+        return await _run_under_circuit_breaker(self._health, "release", self._answered)
+
+    async def _answered(self) -> int:
+        _ = await self.answer.wait()
+        self.answered.set()
+        return 1
+
+
+async def _open_then_recovering(health: RedisHealth, recovery_timeout: float) -> None:
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    async def refused() -> None:
+        raise RedisConnectionError("refused")
+
+    with pytest.raises(RedisConnectionError):
+        await _run_under_circuit_breaker(health, "op", refused)
+    assert health.breaker.state == "open"
+    await asyncio.sleep(recovery_timeout * 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["taking a claim", "releasing a claim"])
+async def test_a_redis_that_answers_a_claim_step_after_the_claim_wait_closes_its_recovering_breaker(step: str) -> None:
+    recovery_timeout: Final = 0.01
+    health: Final = RedisHealth(
+        RedisBreaker(
+            RedisBreakerSettings(failure_threshold=1, recovery_timeout=recovery_timeout, timeout_min_duration=5.0)
+        ),
+        ServiceLogging(),
+    )
+    await _open_then_recovering(health, recovery_timeout)
+    store: Final = _SlowRedisClaimStore(health)
+    claims: Final = SidebandClaims(lambda: store, claim_wait=0.01)
+
+    if step == "taking a claim":
+        assert isinstance(await claims.claim("rtc_abc", fall_back_here=False), SidebandClaimsUnreachable)
+    else:
+        await claims.release(SidebandClaim(key="realtime_call_sideband:rtc_abc", claimant="first"))
+    store.answer.set()
+    await asyncio.wait_for(store.answered.wait(), 5)
+    await asyncio.sleep(0)
+
+    assert health.breaker.state == "closed"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("encoded", [True, False], ids=["redis-answers-bytes", "redis-decodes-its-answers"])
