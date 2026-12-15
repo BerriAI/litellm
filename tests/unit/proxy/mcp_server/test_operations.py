@@ -510,7 +510,10 @@ async def test_resource_read_uri_match_policy(
 
 
 @pytest.mark.asyncio
-async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("rename", [False, True])
+async def test_resource_read_continuation_preserves_requested_uri(
+    monkeypatch: pytest.MonkeyPatch, rename: bool
+) -> None:
     from mcp.types import ElicitResult, InputRequiredResult, ReadResourceRequest, ReadResourceRequestParams
 
     from litellm.proxy.mcp_server.contracts import WireCompat
@@ -591,6 +594,7 @@ async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: p
         MCPServer(
             server_id=f"{name}-id",
             name=name,
+            alias=f"{name}-route",
             url=f"https://{name}.example/mcp",
             transport=MCPTransport.http,
             protocol_version="2026-07-28",
@@ -607,7 +611,8 @@ async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: p
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", _mcp_rate_limited_proxy_logging())
 
     caller: Final = UserAPIKeyAuth(user_id="alice", api_key=hash_token("sk-resource-continuation"))
-    context: Final = prepare_context(caller, wire_compat=WireCompat.MODERN)
+    scope: Final = ["owner-route", "other-route"] if rename else None
+    context: Final = prepare_context(caller, mcp_servers=scope, wire_compat=WireCompat.MODERN)
     initial: Final = ReadResourceRequest(params=ReadResourceRequestParams(uri=stale_uri))
 
     suspended: Final = await GatewayOperations().execute(initial, context)
@@ -623,6 +628,17 @@ async def test_resource_read_continuation_preserves_requested_uri(monkeypatch: p
             input_responses={"confirm": ElicitResult(action="accept")},
         )
     )
+    if rename:
+        servers[0].alias = "renamed-route"
+        servers[1].alias = "owner-route"
+    with monkeypatch.context() as revoked:
+        revoked.setattr(manager, "get_allowed_mcp_servers", AsyncMock(return_value=["other-id"]))
+        with pytest.raises(HTTPException) as refusal:
+            await GatewayOperations().execute(resumed_request, context)
+        assert refusal.value.status_code == 403
+        assert refusal.value.detail == "MCP continuation target is no longer authorized"
+        assert read_calls.empty()
+
     completed: Final = await GatewayOperations().execute(resumed_request, context)
     assert completed == ReadResourceResult(contents=[TextResourceContents(uri=stale_uri, text="resumed-ok")])
     assert read_calls.get_nowait() == ("owner.example", stale_uri, "upstream-step-1")
@@ -3496,13 +3512,26 @@ async def test_a_default_client_credentials_failure_keeps_its_own_message(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sibling_timeout", [False, True])
 async def test_resource_lookup_names_the_failed_profile_when_no_other_server_owns_the_uri(
     monkeypatch: pytest.MonkeyPatch,
+    sibling_timeout: bool,
 ) -> None:
-    upstream: Final = ProfileUpstream()
+    class Sibling(ProfileUpstream):
+        def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            response: Final = super().__call__(request)
+            if (
+                sibling_timeout
+                and request.method == "POST"
+                and json.loads(request.content)["method"] == "resources/list"
+            ):
+                raise TimeoutError
+            return response
+
+    upstream: Final = Sibling()
     issuer: Final = RecordingTokenEndpoint(TokenEndpointDenied(status_code=401, detail="issuer failure"))
     manager: Final = profile_manager(tickets_server(), upstream, issuer)
-    manager.config_mcp_servers = {**manager.config_mcp_servers, "plain": plain_server()}
+    manager.config_mcp_servers = {"plain": plain_server(), **manager.config_mcp_servers}
     install_profile_manager(monkeypatch, manager)
     request: Final = ReadResourceRequest(params=ReadResourceRequestParams(uri="file:///thing"))
 
@@ -3518,9 +3547,9 @@ async def test_resource_lookup_names_the_failed_profile_when_no_other_server_own
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("grants_database")
 @pytest.mark.parametrize("on_preflight", [True, False])
-@pytest.mark.parametrize("with_sibling", [True, False])
+@pytest.mark.parametrize("sibling_pages", [0, 1, 2, "timeout", "timeout_with_completed"])
 async def test_catalog_continuation_names_a_refused_profile_unless_another_server_can_continue(
-    monkeypatch: pytest.MonkeyPatch, on_preflight: bool, with_sibling: bool
+    monkeypatch: pytest.MonkeyPatch, on_preflight: bool, sibling_pages: int | str
 ) -> None:
     from mcp.types import PaginatedRequestParams
 
@@ -3531,7 +3560,13 @@ async def test_catalog_continuation_names_a_refused_profile_unless_another_serve
             response: Final = super().__call__(request)
             if request.method == "POST" and json.loads(request.content)["method"] == "prompts/list":
                 page: Final = response.json()
-                if not json.loads(request.content).get("params", {}).get("cursor"):
+                cursor: Final = json.loads(request.content).get("params", {}).get("cursor")
+                if cursor and request.url.host == "plain.example.com" and isinstance(sibling_pages, str):
+                    raise TimeoutError("plain did not return page two")
+                has_more: Final = request.url.host != "done.example.com" and (
+                    request.url.host != "plain.example.com" or sibling_pages != 1
+                )
+                if has_more and not cursor:
                     page["result"]["nextCursor"] = "page-two"
                 return httpx2.Response(200, json=page)
             return response
@@ -3542,22 +3577,28 @@ async def test_catalog_continuation_names_a_refused_profile_unless_another_serve
     issuer: Final = AsyncMock(side_effect=[uncached] * (2 if on_preflight else 3) + [denied])
     upstream: Final = PagedUpstream()
     manager: Final = profile_manager(tickets_server(), upstream, issuer)
-    if with_sibling:
+    if sibling_pages == "timeout_with_completed":
+        done: Final = plain_server().model_copy(
+            update={"server_id": "done", "name": "done", "alias": "done", "url": "https://done.example.com/mcp"}
+        )
+        manager.config_mcp_servers = {**manager.config_mcp_servers, "done": done}
+    if sibling_pages:
         manager.config_mcp_servers = {**manager.config_mcp_servers, "plain": plain_server()}
     install_profile_manager(monkeypatch, manager)
     monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
     caller: Final = stored_caller_granted("ops")
     gateway: Final = GatewayOperations()
     first: Final = await gateway.execute(ListPromptsRequest(), prepare_context(caller))
-    assert len(first.prompts) == (2 if with_sibling else 1) and first.next_cursor
+    assert len(first.prompts) == len(manager.config_mcp_servers) and first.next_cursor
     assert issuer.await_count == 2
     request: Final = ListPromptsRequest(params=PaginatedRequestParams(cursor=first.next_cursor))
-    if not with_sibling:
+    if sibling_pages != 2:
         with pytest.raises(MCPError) as failure:
             await gateway.execute(request, prepare_context(caller))
         assert failure.value.error.code == INVALID_REQUEST
         assert failure.value.error.message == "the auth profile 'ops' of MCP server 'tickets' could not obtain a token"
-        assert len(upstream.authorizations("prompts/list")) == 1
+        if isinstance(sibling_pages, int):
+            assert len(upstream.authorizations("prompts/list")) == 1 + sibling_pages
         return
 
     second: Final = await gateway.execute(request, prepare_context(caller))

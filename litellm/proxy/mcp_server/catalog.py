@@ -663,6 +663,26 @@ def _page_has_failure(result: PaginatedResult, outcomes_key: str) -> bool:
     return any(isinstance(value, dict) and value.get("tag") != "ok" for value in outcomes.values())
 
 
+def _check_catalog_page(
+    cursor: str | None,
+    following_state: _ListingState,
+    active: Sequence[_UpstreamPosition],
+    token_failures: Sequence[Exception],
+) -> None:
+    from mcp.shared.exceptions import MCPError
+    from mcp.types import INVALID_PARAMS
+
+    no_page_returned: Final = cursor is not None and all(position.failed for position in active)
+    if token_failures and (len(token_failures) == len(active) or no_page_returned):
+        raise token_failures[0]
+    if (
+        cursor is not None
+        and following_state.positions
+        and all(position.failed for position in following_state.positions)
+    ):
+        raise MCPError(code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing")
+
+
 async def paginate_catalog(
     *,
     method: str,
@@ -672,6 +692,7 @@ async def paginate_catalog(
     server_ids: tuple[str, ...],
     fetch: Callable[[str, str | None], Awaitable[_Page]],
     now: int,
+    token_failures: Sequence[Exception] = (),
 ) -> tuple[tuple[_Page, ...], str | None, Mapping[str, JsonValue]]:
     from mcp.shared.exceptions import MCPError
     from mcp.types import INVALID_PARAMS
@@ -776,12 +797,8 @@ async def paginate_catalog(
             "failures": failures,
         }
     )
-    if (
-        cursor is not None
-        and following_state.positions
-        and all(position.failed for position in following_state.positions)
-    ):
-        raise MCPError(code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing")
+    active: Final = tuple(position for position, page in results if page is not None)
+    _check_catalog_page(cursor, following_state, active, token_failures)
     next_cursor: str | None = None
     if any(not position.complete for position in following_state.positions):
         sealed: Final = seal_state(
@@ -1322,8 +1339,6 @@ async def list_gateway_catalog(
                 )
             except (ProfileUnavailable, ProfileTokenError) as profile_error:
                 token_failures.append(profile_error)
-                if len(token_failures) == len(servers):
-                    raise token_failures[0]
                 token_outcome: Final = ServerListFault(tag="internal", status_code=profile_error.status_code)
                 return combine_optional_catalog(
                     request,
@@ -1348,6 +1363,7 @@ async def list_gateway_catalog(
             snapshot=snapshot.identity,
             server_ids=tuple(servers),
             fetch=fetch,
+            token_failures=token_failures,
             now=int(time.time()),
         )
         if params.cursor is None and servers and len(rejections) == len(servers):

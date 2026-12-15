@@ -95,6 +95,10 @@ class TestConfigAuthProfiles:
         [
             ({"additional_auth": {"id": "bots"}}, "must be a list"),
             ({"additional_auth": [{"id": "bots", "auth_type": "bearer_token"}]}, "requires authentication_token"),
+            (
+                {"additional_auth": [{"id": "bots", "auth_type": "bearer_token", "authentication_token": "   "}]},
+                "requires authentication_token",
+            ),
             ({"additional_auth": [{"id": "default", "auth_type": "bearer_token", "auth_value": "x"}]}, "default"),
             (
                 {
@@ -106,6 +110,7 @@ class TestConfigAuthProfiles:
                 "repeats",
             ),
             ({"server_id": "   "}, "non-empty string"),
+            ({"additional_auth": [], "auth_type": "oauth_delegate"}, "client-managed"),
             ({"transport": MCPTransport.stdio, "command": "run"}, "stdio, BYOK or OpenAPI"),
             ({"spec_path": "/spec.json"}, "stdio, BYOK or OpenAPI"),
             ({"auth_type": "true_passthrough"}, "client-managed"),
@@ -117,9 +122,11 @@ class TestConfigAuthProfiles:
         ids=[
             "not-a-list",
             "no-credential",
+            "blank-token",
             "reserved-id",
             "repeated-id",
             "blank-server-id",
+            "empty-on-delegated-host",
             "stdio",
             "openapi",
             "passthrough",
@@ -144,11 +151,26 @@ class TestConfigAuthProfiles:
         assert self._SECRET not in str(refused.value)
 
     @pytest.mark.asyncio
-    async def test_a_server_without_a_pinned_id_cannot_declare_profiles(
+    async def test_omitting_profiles_still_allows_an_unpinned_server(
         self, config_only_mcp_manager_factory: Callable[[], MCPServerManager]
     ) -> None:
         manager: Final = config_only_mcp_manager_factory()
-        unpinned: Final = {"url": "https://tickets.example.com/mcp", "additional_auth": [self._profile()]}
+
+        await manager.load_servers_from_config({"tickets": {"url": "https://tickets.example.com/mcp"}})
+
+        (server,) = manager.config_mcp_servers.values()
+        assert server.additional_auth is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("empty", [True, False])
+    async def test_a_server_without_a_pinned_id_cannot_declare_profiles(
+        self, config_only_mcp_manager_factory: Callable[[], MCPServerManager], empty: bool
+    ) -> None:
+        manager: Final = config_only_mcp_manager_factory()
+        unpinned: Final = {
+            "url": "https://tickets.example.com/mcp",
+            "additional_auth": [] if empty else [self._profile()],
+        }
 
         with pytest.raises(ValueError, match="pinned server_id") as refused:
             await manager.load_servers_from_config({"tickets": unpinned})

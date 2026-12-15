@@ -53,13 +53,15 @@ def parse_auth_profiles(server: str, raw: object) -> tuple[MCPAuthProfile, ...] 
     return profiles
 
 
+def supports_profile_transport(*, transport: MCPTransportType | None, is_byok: bool, spec_path: str | None) -> bool:
+    return transport != MCPTransport.stdio and not is_byok and not spec_path
+
+
 def takes_profiles(
     *, transport: MCPTransportType | None, is_byok: bool, spec_path: str | None, auth_type: MCPAuthType, delegated: bool
 ) -> bool:
     return (
-        transport != MCPTransport.stdio
-        and not is_byok
-        and not spec_path
+        supports_profile_transport(transport=transport, is_byok=is_byok, spec_path=spec_path)
         and auth_type not in (MCPAuth.true_passthrough, MCPAuth.oauth_delegate)
         and not delegated
     )
@@ -86,7 +88,8 @@ def profile_host_error(
 def _missing_credentials(profile: MCPAuthProfile) -> tuple[str, ...]:
     match profile:
         case StaticAuthProfile():
-            return () if profile.authentication_token else ("authentication_token",)
+            token: Final = profile.authentication_token
+            return () if token and token.get_secret_value().strip() else ("authentication_token",)
         case ClientCredentialsAuthProfile():
             fields: Final = (
                 ("client_id", profile.client_id),

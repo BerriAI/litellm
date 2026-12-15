@@ -3,6 +3,7 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, NamedTuple, NoReturn, Protocol, TypeAlias
 
@@ -14,7 +15,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import single_log_line
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.auth.auth_profile_grants import caller_auth_profile_grants
-from litellm.proxy.mcp_server.auth_profiles import profile_credentials_error, takes_profiles
+from litellm.proxy.mcp_server.auth_profiles import profile_credentials_error, supports_profile_transport, takes_profiles
 from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.auth_profile import (
     RESERVED_PROFILE_ID,
@@ -148,6 +149,13 @@ def select_auth_profile(server: MCPServer, carriers: Sequence[ProfileGrants]) ->
     granted: Final = next((carrier[server.server_id] for carrier in carriers if server.server_id in carrier), None)
     if granted is None or profile_id_key(granted) == RESERVED_PROFILE_ID:
         return None
+    if server.additional_auth is None and supports_profile_transport(
+        transport=server.transport, is_byok=server.is_byok, spec_path=server.spec_path
+    ):
+        if server.auth_profiles_unreadable:
+            return UnreadableProfiles(server.server_id, granted)
+        return MissingProfile(server.server_id, granted)
+
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # the manager imports this module
         is_legacy_upstream_delegate,
     )
@@ -413,21 +421,33 @@ async def resolve_effective_servers(
     if not isinstance(carriers, UnreadableGrants) and not any(carriers):
         return ServerResolutions(tuple(Resolution(server, server) for server in servers))
 
-    outcomes: Final = [Resolution(server, server) for server in servers]
     indices: Final = iter(pending)
 
-    async def resolve_pending() -> None:
-        for index in indices:
-            outcomes[index] = Resolution(
+    async def resolve_pending() -> Mapping[int, Resolution]:
+        return {
+            index: Resolution(
                 servers[index],
                 await _resolve_with_grants(servers[index], caller, carriers, preflight_token=preflight_token),
             )
+            for index in indices
+        }
 
-    if len(pending) == 1 or not preflight_token or isinstance(carriers, UnreadableGrants):
-        await resolve_pending()
-    else:
-        await asyncio.gather(*(resolve_pending() for _ in range(min(len(pending), _MAX_CONCURRENT_PREFLIGHTS))))
-    resolutions: Final = ServerResolutions(tuple(outcomes))
+    workers: Final = (
+        min(len(pending), _MAX_CONCURRENT_PREFLIGHTS)
+        if preflight_token and not isinstance(carriers, UnreadableGrants)
+        else 1
+    )
+    batches: Final = (
+        await asyncio.gather(*(resolve_pending() for _ in range(workers)))
+        if workers > 1
+        else (await resolve_pending(),)
+    )
+    outcomes: Final = dict(chain.from_iterable(batch.items() for batch in batches))
+    resolutions: Final = ServerResolutions(
+        tuple(
+            Resolution(server, server) if server.uses_auth_profile else outcomes[i] for i, server in enumerate(servers)
+        )
+    )
     left_out: Final = resolutions.left_out
     if left_out:
         verbose_proxy_logger.warning(
