@@ -56,20 +56,40 @@ class TencentChatConfig(OpenAIGPTConfig):
         thinking_value: Final = mapped_params.pop("thinking", None)
         reasoning_effort: Final = mapped_params.pop("reasoning_effort", None)
 
-        thinking: Final = self._resolve_thinking_payload(
+        forward_reasoning_effort: Final = thinking_value is None and self._is_forwardable_reasoning_effort(
             model=model,
-            thinking_value=thinking_value,  # pyright: ignore[reportUnknownArgumentType]  # value popped from the untyped provider params dict
             reasoning_effort=reasoning_effort,  # pyright: ignore[reportUnknownArgumentType]  # value popped from the untyped provider params dict
         )
-        if thinking is not None:
-            # TokenHub expects `thinking` in the request JSON body, but the
-            # OpenAI SDK's chat.completions.create() rejects unknown top-level
-            # kwargs, so it travels via `extra_body`, which the SDK merges into
-            # the payload. A plain assignment is merge-safe: get_optional_params
-            # spreads this dict into its own extra_body assembly downstream.
-            extra_body: Final[ThinkingExtraBody] = {"thinking": thinking}
-            mapped_params["extra_body"] = extra_body
+
+        if forward_reasoning_effort:
+            # TokenHub maps each of low/high/max to a distinct thinking budget
+            mapped_params["reasoning_effort"] = reasoning_effort
+        else:
+            thinking: Final = self._resolve_thinking_payload(
+                model=model,
+                thinking_value=thinking_value,  # pyright: ignore[reportUnknownArgumentType]  # value popped from the untyped provider params dict
+                reasoning_effort=reasoning_effort,  # pyright: ignore[reportUnknownArgumentType]  # value popped from the untyped provider params dict
+            )
+            if thinking is not None:
+                # TokenHub expects `thinking` in the request JSON body, but the
+                # OpenAI SDK's chat.completions.create() rejects unknown top-level
+                # kwargs, so it travels via `extra_body`, which the SDK merges into
+                # the payload. A plain assignment is merge-safe: get_optional_params
+                # spreads this dict into its own extra_body assembly downstream.
+                extra_body: Final[ThinkingExtraBody] = {"thinking": thinking}
+                mapped_params["extra_body"] = extra_body
         return mapped_params
+
+    @staticmethod
+    def _is_forwardable_reasoning_effort(model: str, reasoning_effort: object) -> bool:
+        """TokenHub only takes low/high/max as levels (anything else is a 400005).
+
+        Values outside that set keep the `thinking` conversion, as do
+        adaptive-only models, whose thinking support is type-driven.
+        """
+        if reasoning_effort not in ("low", "high", "max"):
+            return False
+        return not TencentChatConfig._is_adaptive_thinking_model(model)
 
     @classmethod
     def _resolve_thinking_payload(
