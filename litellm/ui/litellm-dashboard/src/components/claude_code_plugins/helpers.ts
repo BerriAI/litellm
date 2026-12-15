@@ -315,9 +315,10 @@ export const requiresBrowserRefConfirmation = (preview: SkillSourcePreview | nul
   );
 
 export const availableSkillUrlModes = (rawUrl: string) => {
+  if (!rawUrl.trim()) return ["import", "register"] as const;
   const url = parseSkillImportUrl(rawUrl);
   if (url?.host === "skills.sh") return ["import"] as const;
-  return url ? (["register", "import"] as const) : (["register"] as const);
+  return url ? (["import", "register"] as const) : (["register"] as const);
 };
 
 interface SkillImportSource {

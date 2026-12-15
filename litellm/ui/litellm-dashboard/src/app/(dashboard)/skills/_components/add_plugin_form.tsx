@@ -46,7 +46,7 @@ import {
 const EDIT_SKILL_SOURCES = ["metadata", "upload", "replace"] as const;
 const SUBMISSION_SOURCES = ["metadata", "upload"] as const;
 const NEW_SKILL_SOURCES = ["upload", "register"] as const;
-const URL_SKILL_SOURCES = ["register", "import"] as const;
+const URL_SKILL_SOURCES = ["import", "register"] as const;
 const GIT_HOST_OPTIONS = ["gitlab", "github"] as const;
 
 const ADVANCED_FIELDS = [
@@ -211,10 +211,22 @@ function SkillSourceFields({
   const mode = form.watch("mode");
   const sourceUrl = form.watch("url");
   const urlModes = availableSkillUrlModes(sourceUrl);
-  const changeSourceMode = (url: string) => {
+  const changeSourceMode = (previousUrl: string, nextUrl: string) => {
     if (skill) return;
-    const available = availableSkillUrlModes(url);
-    if (available.length === 1 && available[0] !== mode) changeMode(available[0]);
+    const previous = availableSkillUrlModes(previousUrl);
+    const next = availableSkillUrlModes(nextUrl);
+    if (!next.some((option) => option === mode)) {
+      changeMode(next[0]);
+      return;
+    }
+    if (!previous.some((option) => option === "import") && next[0] === "import" && mode !== "import") {
+      changeMode("import");
+    }
+  };
+  const handleUrlChange = (fieldOnChange: (value: string) => void, nextUrl: string) => {
+    const previousUrl = form.getValues("url");
+    fieldOnChange(nextUrl);
+    changeSourceMode(previousUrl, nextUrl);
   };
   if (mode === "metadata") return null;
   if (mode === "upload") {
@@ -241,13 +253,7 @@ function SkillSourceFields({
     <>
       <FormField key="url" control={form.control} name="url" label={t("skills.addForm.neutralLabels.url")}>
         {(field) => (
-          <Input
-            {...field}
-            onChange={(event) => {
-              field.onChange(event);
-              changeSourceMode(event.target.value);
-            }}
-          />
+          <Input {...field} onChange={(event) => handleUrlChange(field.onChange, event.target.value)} />
         )}
       </FormField>
       {!skill && (
@@ -414,13 +420,16 @@ export default function AddPluginForm({
       setError(err instanceof Error ? err : new Error(t("skills.addForm.toasts.registerFailed")));
     }
   };
-  const changeMode = (value: string) => {
+  const selectMode = (value: string) => {
     const nextMode = [...EDIT_SKILL_SOURCES, ...URL_SKILL_SOURCES].find((option) => option === value);
     if (!nextMode) return;
-    form.setValue("mode", nextMode === "register" ? availableSkillUrlModes(form.getValues("url"))[0] : nextMode);
+    form.setValue("mode", nextMode);
     form.setValue("archiveFile", null);
     form.clearErrors();
     setError(null);
+  };
+  const changeSourceTab = (value: string) => {
+    selectMode(value === "register" ? availableSkillUrlModes(form.getValues("url"))[0] : value);
   };
   const labels = formLabels(Boolean(skill), Boolean(submission), requiresApproval);
   const editSources = submission ? SUBMISSION_SOURCES : EDIT_SKILL_SOURCES;
@@ -439,7 +448,7 @@ export default function AddPluginForm({
               {({ value }) => (
                 <RadioGroup
                   value={value === "import" ? "register" : value}
-                  onValueChange={changeMode}
+                  onValueChange={changeSourceTab}
                   aria-label={t("skills.addForm.labels.source")}
                   className="flex flex-wrap gap-5"
                 >
@@ -453,7 +462,7 @@ export default function AddPluginForm({
               )}
             </FormField>
             <FieldGroup>
-              <SkillSourceFields form={form} skill={skill} changeMode={changeMode} />
+              <SkillSourceFields form={form} skill={skill} changeMode={selectMode} />
               <SkillMetadataFields form={form} skill={skill} />
               <SkillVersionField form={form} skill={skill} submission={submission} />
               {accessToken && <DraftSkillScan form={form} accessToken={accessToken} />}

@@ -187,7 +187,9 @@ describe("skill form validation", () => {
       mode: "import" as const,
       url: "https://gitlab.local:8443/team/sub/skills",
     };
-    expect(availableSkillUrlModes(localGitLab.url)).toEqual(["register", "import"]);
+    expect(availableSkillUrlModes("")).toEqual(["import", "register"]);
+    expect(availableSkillUrlModes("https://github.com/example/repo")).toEqual(["import", "register"]);
+    expect(availableSkillUrlModes(localGitLab.url)).toEqual(["import", "register"]);
     expect(buildSkillImport(skillFormSchema().parse(localGitLab))).toEqual({
       url: "https://gitlab.local:8443/team/sub/skills",
     });
