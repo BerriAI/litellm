@@ -2264,7 +2264,7 @@ def convert_function_to_anthropic_tool_invoke(
         _name: Final = get_attribute_or_key(function_call, "name") or ""
         _arguments: Final = get_attribute_or_key(function_call, "arguments")
 
-        tool_input: Final = parse_tool_call_arguments_object(
+        tool_input: Final = parse_tool_call_arguments(
             _arguments, tool_name=_name, context="Anthropic function to tool invoke"
         )
 

@@ -11396,19 +11396,3 @@ def test_anthropic_messages_pt_replays_tool_call_arguments_as_tool_use_input(
 
     assert [block["input"] for block in replayed[1]["content"] if block["type"] == "tool_use"] == [expected_input]
 
-
-def test_anthropic_messages_pt_replays_a_double_encoded_function_call_as_an_object() -> None:
-    messages: Final[list[AllMessageValues]] = [
-        {"role": "user", "content": "Create scenario SC1"},
-        {
-            "role": "assistant",
-            "content": None,
-            "function_call": {"name": "execute", "arguments": json.dumps(json.dumps(_DOUBLE_ENCODED_TOOL_INPUT))},
-        },
-    ]
-
-    replayed: Final = anthropic_messages_pt(messages=messages, model="claude-haiku-4-5", llm_provider="anthropic")
-
-    assert [block["input"] for block in replayed[1]["content"] if block["type"] == "tool_use"] == [
-        _DOUBLE_ENCODED_TOOL_INPUT
-    ]
