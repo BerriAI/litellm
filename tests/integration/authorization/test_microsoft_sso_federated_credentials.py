@@ -146,7 +146,10 @@ def _config(directory: Path) -> Path:
     config: Final = directory / "federated_sso_config.yaml"
     config.write_text(
         yaml.safe_dump(
-            {**stock, "general_settings": {**stock["general_settings"], "disable_password_login_when_sso_enabled": True}}
+            {
+                **stock,
+                "general_settings": {**stock["general_settings"], "disable_password_login_when_sso_enabled": True},
+            }
         )
     )
     return config
