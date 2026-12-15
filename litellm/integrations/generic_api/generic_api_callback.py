@@ -211,6 +211,7 @@ class GenericAPILogger(CustomBatchLogger):
         self._stop_flush = asyncio.Event()
         self._replacement: GenericAPILogger | None = None
         self._flush_task = asyncio.create_task(self._run_periodic_flush())
+        self._shielded_sends: set[asyncio.Task[None]] = set()
 
     async def _run_periodic_flush(self) -> None:
         while not self._stop_flush.is_set():
@@ -370,7 +371,7 @@ class GenericAPILogger(CustomBatchLogger):
                 logger.log_queue.append(standard_logging_payload)
 
             if logger._stop_flush.is_set() or len(logger.log_queue) >= logger.batch_size:
-                await logger.async_send_batch()
+                await logger._send_batch_shielded_from_caller_cancellation()
 
         except Exception as e:
             verbose_logger.exception("Generic API Logger Error - %s\n%s", e, traceback.format_exc())
@@ -405,13 +406,19 @@ class GenericAPILogger(CustomBatchLogger):
                 logger.log_queue.append(standard_logging_payload)
 
             if logger._stop_flush.is_set() or len(logger.log_queue) >= logger.batch_size:
-                await logger.async_send_batch()
+                await logger._send_batch_shielded_from_caller_cancellation()
 
         except Exception as e:
             verbose_logger.exception("Generic API Logger Error - %s\n%s", e, traceback.format_exc())
 
     async def flush_queue(self) -> None:
         await self.async_send_batch()
+
+    async def _send_batch_shielded_from_caller_cancellation(self) -> None:
+        send: Final = asyncio.create_task(self.async_send_batch())
+        self._shielded_sends.add(send)
+        send.add_done_callback(self._shielded_sends.discard)
+        await asyncio.shield(send)
 
     async def async_send_batch(self) -> None:
         async with self.flush_lock:
