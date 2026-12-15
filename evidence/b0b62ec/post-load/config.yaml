@@ -1,0 +1,10 @@
+model_list:
+  - model_name: fake
+    litellm_params:
+      model: openai/fake
+      api_base: http://127.0.0.1:16210/v1
+      api_key: os.environ/FAKE_UPSTREAM_KEY
+litellm_settings:
+  callbacks: ["otel"]
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
