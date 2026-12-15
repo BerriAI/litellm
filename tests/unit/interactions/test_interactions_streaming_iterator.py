@@ -252,3 +252,98 @@ async def test_pending_stream_success_log_survives_gc_and_is_awaited_by_shutdown
     finally:
         _ = recorder.open_gate()
         await drain_logging_tasks()
+
+
+class _CostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.costs: tuple[object, ...] = ()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.costs = (*self.costs, kwargs.get("response_cost"))
+
+
+_COST_OPT_IN_HEADER: Final = {"proxy_server_request": {"headers": {"X-LiteLLM-Include-Cost-In-Streaming-Usage": "true"}}}
+_COMPLETED_USAGE: Final = {"total_tokens": 1500, "total_input_tokens": 1000, "total_output_tokens": 500}
+
+
+async def _streamed_terminal_usage(
+    iterator_cls: type[InteractionsAPIStreamingIterator] | type[SyncInteractionsAPIStreamingIterator],
+    terminal_event: dict[str, object],
+    litellm_params: dict[str, object],
+) -> tuple[dict[str, object] | None, tuple[object, ...]]:
+    recorder: Final = _CostRecorder()
+    logging_obj: Final = LitellmLogging(
+        model="gemini/gemini-3.1-pro-preview",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acreate_interaction",
+        start_time=datetime(2026, 10, 9, 12, 0, 0),
+        litellm_call_id="interactions-stream-cost",
+        function_id="interactions-stream-cost",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="gemini/gemini-3.1-pro-preview",
+        optional_params={},
+        litellm_params=litellm_params,
+        custom_llm_provider="gemini",
+    )
+    iterator: Final = iterator_cls(
+        response=httpx.Response(200, stream=httpx.ByteStream(f"data: {json.dumps(terminal_event)}\n\n".encode())),
+        model="gemini/gemini-3.1-pro-preview",
+        interactions_api_config=GoogleAIStudioInteractionsConfig(),
+        logging_obj=logging_obj,
+    )
+    terminal: Final = await _first_event(iterator)
+    await drain_logging_tasks()
+    return (terminal.interaction or {}).get("usage") or terminal.usage, recorder.costs  # type: ignore[return-value]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iterator_cls", [InteractionsAPIStreamingIterator, SyncInteractionsAPIStreamingIterator])
+@pytest.mark.parametrize(
+    "terminal_event",
+    [
+        {"event_type": "interaction.completed", "interaction": {"status": "completed", "usage": _COMPLETED_USAGE}},
+        {"event_type": "interaction.complete", "status": "completed", "usage": _COMPLETED_USAGE},
+    ],
+    ids=["interaction_completed_event", "legacy_completed_status_chunk"],
+)
+@pytest.mark.parametrize("opt_in", ["global_flag", "request_header"])
+async def test_opted_in_stream_reports_the_logged_cost_on_its_terminal_usage(
+    iterator_cls: type[InteractionsAPIStreamingIterator] | type[SyncInteractionsAPIStreamingIterator],
+    terminal_event: dict[str, object],
+    opt_in: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", opt_in == "global_flag")
+
+    usage, logged_costs = await _streamed_terminal_usage(
+        iterator_cls, terminal_event, _COST_OPT_IN_HEADER if opt_in == "request_header" else {}
+    )
+
+    assert usage is not None
+    assert isinstance(usage.get("cost"), float) and usage["cost"] > 0, usage
+    assert {key: value for key, value in usage.items() if key != "cost"} == _COMPLETED_USAGE
+    if iterator_cls is InteractionsAPIStreamingIterator:
+        assert logged_costs == (usage["cost"],)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iterator_cls", [InteractionsAPIStreamingIterator, SyncInteractionsAPIStreamingIterator])
+async def test_stream_without_the_cost_opt_in_leaves_its_terminal_usage_untouched(
+    iterator_cls: type[InteractionsAPIStreamingIterator] | type[SyncInteractionsAPIStreamingIterator],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", False)
+
+    usage, _ = await _streamed_terminal_usage(
+        iterator_cls,
+        {"event_type": "interaction.completed", "interaction": {"status": "completed", "usage": _COMPLETED_USAGE}},
+        {},
+    )
+
+    assert usage == _COMPLETED_USAGE

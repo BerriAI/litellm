@@ -17,7 +17,13 @@ from pydantic import ConfigDict, TypeAdapter
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_SSE_DONE_STRING
 from litellm.litellm_core_utils.asyncify import run_async_function
-from litellm.litellm_core_utils.core_helpers import process_response_headers, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    process_response_headers,
+    proxy_request_headers,
+    require_attributes,
+    stream_cost_injection_requested,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.thread_pool_executor import executor
@@ -125,6 +131,7 @@ class BaseInteractionsAPIStreamingIterator:
                 ):
                     self.completed_response = streaming_response
                     self._handle_logging_completed_response()
+                    self._stamp_usage_cost(streaming_response)
 
                 return streaming_response
 
@@ -133,6 +140,21 @@ class BaseInteractionsAPIStreamingIterator:
             # If we can't parse the chunk, continue
             verbose_logger.debug("Failed to parse streaming chunk: %s...", stripped_chunk[:200])
             return None
+
+    def _stamp_usage_cost(self, terminal_event: InteractionsAPIStreamingResponse) -> None:
+        usage: Final = (terminal_event.interaction or {}).get("usage") or terminal_event.usage
+        if not isinstance(usage, dict) or not stream_cost_injection_requested(
+            proxy_request_headers(as_str_mapping(self.logging_obj.model_call_details.get("litellm_params")))
+        ):
+            return
+        billed: Final = LiteLLMLoggingObj.assemble_completed_interaction_response(terminal_event)
+        if billed is None:
+            return
+        bill: Final = self.logging_obj.response_cost_calculator(result=billed)
+        if isinstance(bill, bool) or not isinstance(bill, (int, float)):
+            return
+        if bill > 0 or (bill == 0 and self.logging_obj.is_usage_explicitly_free(billed)):
+            usage["cost"] = float(bill)
 
     def _handle_logging_completed_response(self):
         """Base implementation - should be overridden by subclasses."""
