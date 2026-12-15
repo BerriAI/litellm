@@ -108,7 +108,7 @@ async def test_discovery_and_call_send_the_configured_credential(
         assert "tools/list" in methods
         assert methods.count("tools/call") == 1
         for item in observed:
-            headers: Final = item["headers"]
+            headers = item["headers"]
             assert {key: headers[key] for key in (b"authorization", b"x-api-key") if key in headers} == expected
 
 
