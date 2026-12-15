@@ -1540,11 +1540,15 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         and the client's breakpoint count outside the message list ride on the points.
         A zero count replaces an earlier layer's stamp (the chat bridge runs behind the
         Responses layer, whose outside marks sit in the bridge's own message list) and is
-        otherwise left off. Builds copies because config-owned point dicts are shared
+        otherwise left off. Only seeding sets the base model stamp, so a copy that arrives
+        on the points is dropped. Builds copies because config-owned point dicts are shared
         across requests.
         """
-        with_dialect: Final = AnthropicCacheControlHook._stamped_with_dialect(
-            points, model, custom_llm_provider, api_base, prompt_cache_options, model_info
+        with_dialect: Final = AnthropicCacheControlHook._without(
+            AnthropicCacheControlHook._stamped_with_dialect(
+                points, model, custom_llm_provider, api_base, prompt_cache_options, model_info
+            ),
+            BASE_MODEL_STAMP,
         )
         stamped_earlier: Final = any(EXTERNAL_BREAKPOINTS_STAMP in point for point in with_dialect)
         if external_breakpoints == 0 and not stamped_earlier:
@@ -1765,7 +1769,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
             non_default_params["cache_control_injection_points"] = (
                 AnthropicCacheControlHook._stamped(with_provider, BASE_MODEL_STAMP, base_model)
                 if base_model
-                else AnthropicCacheControlHook._without(with_provider, BASE_MODEL_STAMP)
+                else with_provider
             )
             return
         points: Final = AnthropicCacheControlHook.get_default_injection_points(
