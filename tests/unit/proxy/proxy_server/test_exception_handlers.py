@@ -221,13 +221,25 @@ async def test_openai_exception_handler_keeps_a_redirect_a_guardrail_raised():
 
 
 @pytest.mark.asyncio
-async def test_openai_exception_handler_answers_500_for_a_code_no_response_can_carry():
-    exc = ProxyException(message="still working", type="server_error", param=None, code=102)
+@pytest.mark.parametrize("code", [102, 204, 205, 304])
+async def test_openai_exception_handler_answers_500_for_a_code_no_error_body_can_carry(code):
+    exc = ProxyException(message="still working", type="server_error", param=None, code=code)
 
     response = await openai_exception_handler(request=_make_request(), exc=exc)
 
     assert response.status_code == 500
     assert json.loads(response.body)["error"]["code"] == "500"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [" 429", "+429", "4_29", "429\n"])
+async def test_openai_exception_handler_reads_a_padded_code_the_way_int_does(code):
+    exc = ProxyException(message="slow down", type="rate_limit_error", param=None, code=code)
+
+    response = await openai_exception_handler(request=_make_request(), exc=exc)
+
+    assert response.status_code == 429
+    assert json.loads(response.body)["error"]["code"] == code
 
 
 @pytest.mark.asyncio
