@@ -1,0 +1,434 @@
+== a_extra  differs in ['hooks', 'spend', 'upstream']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-relay", "metadata.session_id": "lpr-sid-relay"}}
+           A8-head-on: hooks = {"pre_call_hook": {}}
+              A8-base: spend = {"session_id": "lpr-sid-relay", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<caller-trace>", "tags": [], "status": "success"}
+              A8-base: upstream = [["a2a2", "/", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["a2a2", "/", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy", null]]
+== a_static  differs in ['hooks', 'spend', 'upstream']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-relay", "metadata.session_id": "lpr-sid-relay"}}
+           A8-head-on: hooks = {"pre_call_hook": {}}
+              A8-base: spend = {"session_id": "lpr-sid-relay", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<caller-trace>", "tags": [], "status": "success"}
+              A8-base: upstream = [["a2a1", "/", "lpr.a2astatic=op", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["a2a1", "/", "lpr.a2astatic=op", [], "proxy", null]]
+== a_static_none  differs in ['spend', 'upstream']
+              A8-base: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<caller-trace>", "tags": [], "status": "success"}
+              A8-base: upstream = [["a2a1", "/", "lpr.a2astatic=op", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["a2a1", "/", "lpr.a2astatic=op", [], "proxy", null]]
+== a_tpextra  differs in ['hooks', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-relay", "metadata.session_id": "lpr-sid-relay"}}
+           A8-head-on: hooks = {"pre_call_hook": {}}
+              A8-base: spend = {"session_id": "lpr-sid-relay", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<caller-trace>", "tags": [], "status": "success"}
+== a_tpextra_none  differs in ['hooks', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-relay", "metadata.session_id": "lpr-sid-relay"}}
+           A8-head-on: hooks = {"pre_call_hook": {}}
+              A8-base: spend = {"session_id": "lpr-sid-relay", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== a_tpstatic  differs in ['hooks', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-relay", "metadata.session_id": "lpr-sid-relay"}}
+           A8-head-on: hooks = {"pre_call_hook": {}}
+              A8-base: spend = {"session_id": "lpr-sid-relay", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<caller-trace>", "tags": [], "status": "success"}
+== a_tpstatic_none  differs in ['hooks', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-relay", "metadata.session_id": "lpr-sid-relay"}}
+           A8-head-on: hooks = {"pre_call_hook": {}}
+              A8-base: spend = {"session_id": "lpr-sid-relay", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== a_tpstatic_same  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-relay", "metadata.session_id": "lpr-sid-relay"}}
+           A8-head-on: hooks = {"pre_call_hook": {}}
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-relay", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<caller-trace>", "tags": [], "status": "success"}
+== m_echo_rest  differs in ['upstream']
+              A8-base: upstream = [["mcp", "/mcp", null, [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["mcp", "/mcp", null, [], "proxy", null]]
+== m_extra_rest  differs in ['upstream']
+              A8-base: upstream = [["mcp2", "/mcp", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["mcp2", "/mcp", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy", null]]
+== m_extra_rpc  differs in ['upstream']
+              A8-base: upstream = [["mcp2", "/mcp", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", null], ["mcp2", "/mcp", null, [], "other", null]]
+           A8-head-on: upstream = [["mcp2", "/mcp", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy", null], ["mcp2", "/mcp", null, [], "other", null]]
+== m_extra_rpc_none  differs in ['upstream']
+              A8-base: upstream = [["mcp2", "/mcp", null, [], "other", null], ["mcp2", "/mcp", null, [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["mcp2", "/mcp", null, [], "other", null], ["mcp2", "/mcp", null, [], "proxy", null]]
+== m_static_rest  differs in ['upstream']
+              A8-base: upstream = [["mcp3", "/mcp", "lpr.mcpstatic=op", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["mcp3", "/mcp", "lpr.mcpstatic=op", [], "proxy", null]]
+== m_static_rpc  differs in ['upstream']
+              A8-base: upstream = [["mcp3", "/mcp", "lpr.mcpstatic=op", [], "other", null], ["mcp3", "/mcp", "lpr.mcpstatic=op", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["mcp3", "/mcp", "lpr.mcpstatic=op", [], "other", null], ["mcp3", "/mcp", "lpr.mcpstatic=op", [], "proxy", null]]
+== m_tps_rest_same  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["mcp5", "/mcp", null, [], "proxy-span@caller-trace", "ROUTE_TS"]]
+           A8-head-on: upstream = [["mcp5", "/mcp", null, [], "route-exact(=caller)", "ROUTE_TS"]]
+== m_tps_rpc_same  differs in ['upstream']
+              A8-base: upstream = [["mcp5", "/mcp", null, [], "proxy-span@caller-trace", "ROUTE_TS"], ["mcp5", "/mcp", null, [], "route-exact(=caller)", "ROUTE_TS"]]
+           A8-head-on: upstream = [["mcp5", "/mcp", null, [], "route-exact(=caller)", "ROUTE_TS"]]
+== m_tpx_rest  differs in ['upstream']
+              A8-base: upstream = [["mcp4", "/mcp", null, [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["mcp4", "/mcp", null, [], "caller-exact", "CALLER_TS"]]
+== m_tpx_rpc  differs in ['upstream']
+              A8-base: upstream = [["mcp4", "/mcp", null, [], "other", null], ["mcp4", "/mcp", null, [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["mcp4", "/mcp", null, [], "caller-exact", "CALLER_TS"], ["mcp4", "/mcp", null, [], "other", null]]
+== q_relay_with  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.req=yes", [], "proxy", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== q_relay_without  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.proj=q", [], "proxy", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_anthropic  differs in ['upstream']
+              A8-base: upstream = [["anthropic", "/v1/messages", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "caller-trace", null]]
+           A8-head-on: upstream = [["anthropic", "/v1/messages", null, [], "other", null]]
+== r_anthropic_nonascii  differs in ['error', 'status', 'upstream']
+              A8-base: error = "'ascii' codec can't encode characters in position 14-15: ordinal not in range(128)"
+           A8-head-on: error = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing t"
+              A8-base: status = 500
+           A8-head-on: status = 400
+              A8-base: upstream = []
+           A8-head-on: upstream = [["anthropic", "/v1/messages", null, [], "other", null]]
+== r_anthropic_none  differs in ['upstream']
+              A8-base: upstream = [["anthropic", "/v1/messages", null, [], "caller-trace", null]]
+           A8-head-on: upstream = [["anthropic", "/v1/messages", null, [], "other", null]]
+== r_anthropic_ts  differs in ['upstream']
+              A8-base: upstream = [["anthropic", "/v1/messages", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["anthropic", "/v1/messages", null, [], "other", null]]
+== r_anthropic_xpass  differs in ['upstream']
+              A8-base: upstream = [["anthropic", "/v1/messages", "lpr.xpass=1,session.id=lpr-sid-xpass", ["x-pass-baggage"], "caller-trace", null]]
+           A8-head-on: upstream = [["anthropic", "/v1/messages", "lpr.xpass=1,session.id=lpr-sid-xpass", ["x-pass-baggage"], "other", null]]
+== r_anthropic_xpass_tp_other  differs in ['upstream']
+              A8-base: upstream = [["anthropic", "/v1/messages", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", ["x-pass-traceparent", "x-pass-tracestate"], "xpass-exact", "XPASS_TS"]]
+           A8-head-on: upstream = [["anthropic", "/v1/messages", null, ["x-pass-traceparent", "x-pass-tracestate"], "xpass-exact", "XPASS_TS"]]
+== r_anthropic_xpass_tp_own  differs in ['upstream']
+              A8-base: upstream = [["anthropic", "/v1/messages", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", ["x-pass-traceparent"], "caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["anthropic", "/v1/messages", null, ["x-pass-traceparent"], "xpass-exact(=caller)", null]]
+== r_cursor  differs in ['upstream']
+              A8-base: upstream = [["cursor", "/v0/me", null, [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["cursor", "/v0/me", null, [], "proxy", null]]
+== r_cursor_ts  differs in ['upstream']
+              A8-base: upstream = [["cursor", "/v0/me", null, [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["cursor", "/v0/me", null, [], "proxy", null]]
+== r_dup  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.dup=first", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_dup_ts  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_forward  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_forward_notp  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_forward_ts  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_forward_ts_malformed  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_forward_tsonly  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_hdrbag  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.op=route", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", "lpr.op=route", [], "proxy", null]]
+== r_hdrbag_none  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.op=route", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", "lpr.op=route", [], "proxy", null]]
+== r_hdrbag_same  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.op=route", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", "lpr.op=route", [], "proxy", null]]
+== r_hdrbag_xpass  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.xpass=1,session.id=lpr-sid-xpass", ["x-pass-baggage"], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", "lpr.xpass=1,session.id=lpr-sid-xpass", ["x-pass-baggage"], "proxy", null]]
+== r_hdrtp_diff  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "route-exact", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact", null]]
+== r_hdrtp_same  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact(=caller)", null]]
+== r_hdrtp_same_ts  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact(=caller)", null]]
+== r_hdrtpts_diff  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "route-exact", "ROUTE_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact", "ROUTE_TS"]]
+== r_hdrtpts_malformed  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact(=caller)", "ROUTE_TS"]]
+== r_hdrtpts_same  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", "ROUTE_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact(=caller)", "ROUTE_TS"]]
+== r_hdrtpts_same_nots  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact(=caller)", "ROUTE_TS"]]
+== r_hdrtpts_samets_diff  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact(=caller)", "ROUTE_TS"]]
+== r_hdrtpts_xpass  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", ["x-pass-traceparent"], "xpass-exact", "ROUTE_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, ["x-pass-traceparent"], "xpass-exact", "ROUTE_TS"]]
+== r_hdrts_tp  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_hdrts_tpts  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_hdrts_ts  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_hostile_long  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,lpr.long=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_hostile_malformed  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "=;;,%zz,,a==b,=x,key with space=1,lpr.caller=1;prop=1", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_nonascii  differs in ['error', 'hooks', 'spend', 'status', 'upstream']
+              A8-base: error = "'ascii' codec can't encode characters in position 14-15: ordinal not in range(128)"
+           A8-head-on: error = null
+              A8-base: hooks = {"pre_call_hook": {}, "post_call_failure_hook": {}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: spend = {"session_id": "<uuid>", "tags": [], "status": "failure"}
+           A8-head-on: spend = {"session_id": "<uuid>", "tags": [], "status": "success"}
+              A8-base: status = 500
+           A8-head-on: status = 200
+              A8-base: upstream = []
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_plain  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_plain_ts  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_plain_xpass  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.xpass=1,session.id=lpr-sid-xpass", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", "lpr.xpass=1,session.id=lpr-sid-xpass", [], "proxy", null]]
+== r_plain_xpass_tp_own  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "xpass-exact(=caller)", null]]
+== r_plainhdr  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.op=plainroute", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", "lpr.op=plainroute", [], "proxy", null]]
+== r_plainhdr_same  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.op=plainroute", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", "lpr.op=plainroute", [], "proxy", null]]
+== r_plainhdrtp_same  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact(=caller)", null]]
+== r_plainhdrtp_same_ts  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact(=caller)", null]]
+== r_plainhdrtpts_same  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", "ROUTE_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact(=caller)", "ROUTE_TS"]]
+== r_plainhdrtpts_same_nots  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact(=caller)", "ROUTE_TS"]]
+== r_plainhdrtpts_samets_diff  differs in ['span_session', 'upstream']
+              A8-base: span_session = ["<hex32>"]
+           A8-head-on: span_session = []
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "route-exact(=caller)", "ROUTE_TS"]]
+== r_plainhdrts_tp  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_plainhdrts_tpts  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_stream  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_tp_only  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_upper  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+== r_xpass  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.xpass=1,session.id=lpr-sid-xpass", ["x-pass-baggage"], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", "lpr.xpass=1,session.id=lpr-sid-xpass", ["x-pass-baggage"], "proxy", null]]
+== r_xpass_only  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.xpass=1,session.id=lpr-sid-xpass", ["x-pass-baggage"], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", "lpr.xpass=1,session.id=lpr-sid-xpass", ["x-pass-baggage"], "proxy", null]]
+== r_xpass_same  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.xpass=1,session.id=lpr-sid-xpass", ["x-pass-baggage"], "proxy-span@caller-trace", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", "lpr.xpass=1,session.id=lpr-sid-xpass", ["x-pass-baggage"], "proxy", null]]
+== r_xpass_tp_other  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", ["x-pass-traceparent"], "xpass-exact", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, ["x-pass-traceparent"], "xpass-exact", null]]
+== r_xpass_tp_other_ts  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", ["x-pass-traceparent", "x-pass-tracestate"], "xpass-exact", "XPASS_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, ["x-pass-traceparent", "x-pass-tracestate"], "xpass-exact", "XPASS_TS"]]
+== r_xpass_tp_own  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", ["x-pass-traceparent"], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, ["x-pass-traceparent"], "xpass-exact(=caller)", null]]
+== r_xpass_tp_own_ts  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", ["x-pass-traceparent", "x-pass-tracestate"], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, ["x-pass-traceparent", "x-pass-tracestate"], "xpass-exact(=caller)", "CALLER_TS"]]
+== r_xpass_ts_only  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", ["x-pass-tracestate"], "proxy-span@caller-trace", "CALLER_TS"]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, ["x-pass-tracestate"], "proxy", null]]
+== s_a2a  differs in ['hooks', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-a2a", "metadata.session_id": "lpr-sid-a2a"}}
+           A8-head-on: hooks = {"pre_call_hook": {}}
+              A8-base: spend = {"session_id": "lpr-sid-a2a", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_badchars  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr sid<bad>\"q\"", "metadata.session_id": "lpr sid<bad>\"q\""}, "log_success": {"litellm_session_id": "lpr sid<bad>\"q\"", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr sid<bad>\"q\""}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr sid<bad>\"q\""]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr sid<bad>\"q\"", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_chat  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-chat", "metadata.session_id": "lpr-sid-chat"}, "log_success": {"litellm_session_id": "lpr-sid-chat", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-chat"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-chat"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-chat", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_chat_master  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-master", "metadata.session_id": "lpr-sid-master"}, "log_success": {"litellm_session_id": "lpr-sid-master", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-master"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-master"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-master", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_chat_tp  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-chattp", "metadata.session_id": "lpr-sid-chattp"}, "log_success": {"litellm_session_id": "lpr-sid-chattp", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-chattp"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<caller-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-chattp"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-chattp", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<caller-trace>", "tags": [], "status": "success"}
+== s_child  differs in ['hooks']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-parent", "metadata.session_id": "lpr-sid-parent", "metadata._complexity_router_child_session_id": "lpr-sid-child"}, "log_success": {"litellm_session_id": "lpr-sid-parent", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-parent", "metadata._complexity_router_child_session_id": "lpr-sid-child"}}
+           A8-head-on: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-parent", "metadata.session_id": "lpr-sid-parent"}, "log_success": {"litellm_session_id": "lpr-sid-parent", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-parent"}}
+== s_child_msgs  differs in ['hooks']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-parent4", "litellm_metadata.session_id": "lpr-sid-parent4", "litellm_metadata._complexity_router_child_session_id": "lpr-sid-child4"}, "log_success": {"litellm_session_id": "lpr-sid-parent4", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-parent4", "metadata._complexity_router_child_session_id": "lpr-sid-child4"}}
+           A8-head-on: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-parent4", "litellm_metadata.session_id": "lpr-sid-parent4"}, "log_success": {"litellm_session_id": "lpr-sid-parent4", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-parent4"}}
+== s_dup  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-dup2", "metadata.session_id": "lpr-sid-dup2"}, "log_success": {"litellm_session_id": "lpr-sid-dup2", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-dup2"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-dup2"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-dup2", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_dup2  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-dupB", "metadata.session_id": "lpr-sid-dupB"}, "log_success": {"litellm_session_id": "lpr-sid-dupB", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-dupB"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-dupB"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-dupB", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_long  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-long-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-long-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-long-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_meta_same  differs in ['hooks']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-same", "metadata.session_id": "lpr-sid-same"}, "log_success": {"litellm_session_id": "lpr-sid-same", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-same"}}
+           A8-head-on: hooks = {"pre_call_hook": {"metadata.session_id": "lpr-sid-same"}, "log_success": {"litellm_session_id": "lpr-sid-same", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-same"}}
+== s_msgs  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-msgs", "litellm_metadata.session_id": "lpr-sid-msgs"}, "log_success": {"litellm_session_id": "lpr-sid-msgs", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-msgs"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-msgs"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-msgs", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_msgs_tp  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-msgstp", "litellm_metadata.session_id": "lpr-sid-msgstp"}, "log_success": {"litellm_session_id": "lpr-sid-msgstp", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-msgstp"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<caller-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-msgstp"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-msgstp", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<caller-trace>", "tags": [], "status": "success"}
+== s_multi  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-m1", "metadata.session_id": "lpr-sid-m1"}, "log_success": {"litellm_session_id": "lpr-sid-m1", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-m1"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-m1"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-m1", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_none_tp  differs in ['hooks', 'spend']
+              A8-base: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<caller-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<caller-trace>", "tags": [], "status": "success"}
+== s_pct  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr%2Dsid%20pct", "metadata.session_id": "lpr%2Dsid%20pct"}, "log_success": {"litellm_session_id": "lpr%2Dsid%20pct", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr%2Dsid%20pct"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr%2Dsid%20pct"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr%2Dsid%20pct", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_prop  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-prop;p=1", "metadata.session_id": "lpr-sid-prop;p=1"}, "log_success": {"litellm_session_id": "lpr-sid-prop;p=1", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-prop;p=1"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-prop;p=1"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-prop;p=1", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_resp  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-resp", "litellm_metadata.session_id": "lpr-sid-resp"}, "log_success": {"litellm_session_id": "lpr-sid-resp", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-resp"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-resp"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-resp", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_spaces  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-spaces", "metadata.session_id": "lpr-sid-spaces"}, "log_success": {"litellm_session_id": "lpr-sid-spaces", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-spaces"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-spaces"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-spaces", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== s_stream  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-stream", "metadata.session_id": "lpr-sid-stream"}, "log_success": {"litellm_session_id": "lpr-sid-stream", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-stream"}}
+           A8-head-on: hooks = {"pre_call_hook": {}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+              A8-base: span_session = ["lpr-sid-stream"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-stream", "tags": [], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": [], "status": "success"}
+== t_chat  differs in ['hooks', 'span_session', 'spend']
+              A8-base: hooks = {"pre_call_hook": {"litellm_session_id": "lpr-sid-tag", "metadata.session_id": "lpr-sid-tag", "metadata.tags": ["proj:alpha", "env-prod"]}, "log_success": {"litellm_session_id": "lpr-sid-tag", "slo.request_tags": ["proj:alpha", "env-prod", "User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.session_id": "lpr-sid-tag", "metadata.tags": ["proj:alpha", "env-prod"]}}
+           A8-head-on: hooks = {"pre_call_hook": {"metadata.tags": ["proj:alpha", "env-prod"]}, "log_success": {"litellm_session_id": "<proxy-trace>", "slo.request_tags": ["proj:alpha", "env-prod", "User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"], "metadata.tags": ["proj:alpha", "env-prod"]}}
+              A8-base: span_session = ["lpr-sid-tag"]
+           A8-head-on: span_session = []
+              A8-base: spend = {"session_id": "lpr-sid-tag", "tags": ["env-prod", "proj:alpha"], "status": "success"}
+           A8-head-on: spend = {"session_id": "<proxy-trace>", "tags": ["env-prod", "proj:alpha"], "status": "success"}
+== t_relay  differs in ['upstream']
+              A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.proj=relay,lpr.env=prod", [], "proxy", null]]
+           A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy", null]]
+-- 101 differing cells of 159
+-- affinity A8-base: {'s_aff_': {'openai': 8}, 's_aff_ct': {'openai': 4}, 's_affh_': {'openai': 8}}
+-- affinity A8-head-on: {'s_aff_': {'openai': 4, 'openai2': 4}, 's_aff_ct': {'openai': 2, 'openai2': 2}, 's_affh_': {'openai': 8}}

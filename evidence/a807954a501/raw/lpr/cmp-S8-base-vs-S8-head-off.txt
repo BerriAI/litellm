@@ -1,0 +1,3 @@
+-- 0 differing cells of 103
+-- affinity S8-base: {'s_aff_': {}, 's_aff_ct': {}, 's_affh_': {}}
+-- affinity S8-head-off: {'s_aff_': {}, 's_aff_ct': {}, 's_affh_': {}}

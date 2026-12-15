@@ -1,0 +1,49 @@
+== r_hdrtp_diff differs in ['error', 'hooks', 'spend', 'status', 'upstream']
+        A6-base: error = "Key/team not allowed to access passthrough route /relay/hdrtp. Configure `allowed_passthro"
+        A8-base: error = null
+        A6-base: hooks = {"log_failure": {}, "post_call_failure_hook": {}}
+        A8-base: hooks = {"pre_call_hook": {}, "log_success": {"slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+        A6-base: spend = null
+        A8-base: spend = {"session_id": "<uuid>", "tags": [], "status": "success"}
+        A6-base: status = 403
+        A8-base: status = 200
+        A6-base: upstream = []
+        A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "other"]]
+== r_hdrtp_same differs in ['error', 'hooks', 'span_session', 'spend', 'status', 'upstream']
+        A6-base: error = "Key/team not allowed to access passthrough route /relay/hdrtp. Configure `allowed_passthro"
+        A8-base: error = null
+        A6-base: hooks = {"log_failure": {}, "post_call_failure_hook": {}}
+        A8-base: hooks = {"pre_call_hook": {}, "log_success": {"slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+        A6-base: span_session = []
+        A8-base: span_session = ["<hex32>"]
+        A6-base: spend = null
+        A8-base: spend = {"session_id": "<uuid>", "tags": [], "status": "success"}
+        A6-base: status = 403
+        A8-base: status = 200
+        A6-base: upstream = []
+        A8-base: upstream = [["openai", "/v1/chat/completions", "lpr.caller=1,user.id=caller-user,session.id=lpr-sid-relay,litellm.team.id=caller-team", [], "caller"]]
+== r_plainhdrtp_diff differs in ['error', 'hooks', 'spend', 'status', 'upstream']
+        A6-base: error = "Key/team not allowed to access passthrough route /relay/plainhdrtp. Configure `allowed_pas"
+        A8-base: error = null
+        A6-base: hooks = {"log_failure": {}, "post_call_failure_hook": {}}
+        A8-base: hooks = {"pre_call_hook": {}, "log_success": {"slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+        A6-base: spend = null
+        A8-base: spend = {"session_id": "<uuid>", "tags": [], "status": "success"}
+        A6-base: status = 403
+        A8-base: status = 200
+        A6-base: upstream = []
+        A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "other"]]
+== r_plainhdrtp_same differs in ['error', 'hooks', 'span_session', 'spend', 'status', 'upstream']
+        A6-base: error = "Key/team not allowed to access passthrough route /relay/plainhdrtp. Configure `allowed_pas"
+        A8-base: error = null
+        A6-base: hooks = {"log_failure": {}, "post_call_failure_hook": {}}
+        A8-base: hooks = {"pre_call_hook": {}, "log_success": {"slo.request_tags": ["User-Agent: python-httpx", "User-Agent: python-httpx/0.28.1"]}}
+        A6-base: span_session = []
+        A8-base: span_session = ["<hex32>"]
+        A6-base: spend = null
+        A8-base: spend = {"session_id": "<uuid>", "tags": [], "status": "success"}
+        A6-base: status = 403
+        A8-base: status = 200
+        A6-base: upstream = []
+        A8-base: upstream = [["openai", "/v1/chat/completions", null, [], "caller"]]
+-- 4 differing of 103 shared cells

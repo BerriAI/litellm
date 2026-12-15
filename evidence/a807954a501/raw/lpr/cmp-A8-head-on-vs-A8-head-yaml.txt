@@ -1,0 +1,3 @@
+-- 0 differing cells of 159
+-- affinity A8-head-on: {'s_aff_': {'openai': 4, 'openai2': 4}, 's_aff_ct': {'openai': 2, 'openai2': 2}, 's_affh_': {'openai': 8}}
+-- affinity A8-head-yaml: {'s_aff_': {'openai': 2, 'openai2': 6}, 's_aff_ct': {'openai': 1, 'openai2': 3}, 's_affh_': {'openai': 8}}

@@ -1,0 +1,7 @@
+litellm/integrations/otel/README.md
+litellm/integrations/otel/mount.py
+litellm/integrations/otel/plumbing/named_trace.py
+litellm/proxy/litellm_pre_call_utils.py
+litellm/proxy/mcp_server/server.py
+litellm/proxy/pass_through_endpoints/llm_passthrough_endpoints.py
+litellm/proxy/pass_through_endpoints/pass_through_endpoints.py

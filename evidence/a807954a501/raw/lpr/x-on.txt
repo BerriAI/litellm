@@ -1,0 +1,7 @@
+== r_hdrtp_same differs in ['upstream']
+     A6-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy"]]
+     A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "caller"]]
+== r_plainhdrtp_same differs in ['upstream']
+     A6-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "proxy"]]
+     A8-head-on: upstream = [["openai", "/v1/chat/completions", null, [], "caller"]]
+-- 2 differing of 103 shared cells

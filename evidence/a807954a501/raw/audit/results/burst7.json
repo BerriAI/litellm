@@ -1,0 +1,1406 @@
+{
+ "summary": {
+  "base-unset": {
+   "burst-fwd": {
+    "n": 20,
+    "status": {
+     "200": 20
+    },
+    "upstream_requests": {
+     "1": 20
+    },
+    "baggage": {
+     "caller-baggage": 20
+    },
+    "caller_values_upstream": 20,
+    "caller_marked_spans": 20,
+    "spend_found": 20,
+    "jaeger_found": 20,
+    "traceresponse": 20,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 20
+    },
+    "caller_traceparent_upstream": 20,
+    "caller_tracestate_upstream": 20
+   },
+   "burst-routebag-plain-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routebag-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured(identical to caller)": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routetp-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetp-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetpts-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetpts-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   }
+  },
+  "base-false": {
+   "burst-fwd": {
+    "n": 20,
+    "status": {
+     "200": 20
+    },
+    "upstream_requests": {
+     "1": 20
+    },
+    "baggage": {
+     "caller-baggage": 20
+    },
+    "caller_values_upstream": 20,
+    "caller_marked_spans": 20,
+    "spend_found": 20,
+    "jaeger_found": 20,
+    "traceresponse": 20,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 20
+    },
+    "caller_traceparent_upstream": 20,
+    "caller_tracestate_upstream": 20
+   },
+   "burst-routebag-plain-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routebag-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured(identical to caller)": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routetp-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetp-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetpts-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetpts-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   }
+  },
+  "base-true": {
+   "burst-fwd": {
+    "n": 20,
+    "status": {
+     "200": 20
+    },
+    "upstream_requests": {
+     "1": 20
+    },
+    "baggage": {
+     "caller-baggage": 20
+    },
+    "caller_values_upstream": 20,
+    "caller_marked_spans": 20,
+    "spend_found": 20,
+    "jaeger_found": 20,
+    "traceresponse": 20,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 20
+    },
+    "caller_traceparent_upstream": 20,
+    "caller_tracestate_upstream": 20
+   },
+   "burst-routebag-plain-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routebag-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured(identical to caller)": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routetp-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetp-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetpts-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetpts-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   }
+  },
+  "base-cfgtrue": {
+   "burst-fwd": {
+    "n": 20,
+    "status": {
+     "200": 20
+    },
+    "upstream_requests": {
+     "1": 20
+    },
+    "baggage": {
+     "caller-baggage": 20
+    },
+    "caller_values_upstream": 20,
+    "caller_marked_spans": 20,
+    "spend_found": 20,
+    "jaeger_found": 20,
+    "traceresponse": 20,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 20
+    },
+    "caller_traceparent_upstream": 20,
+    "caller_tracestate_upstream": 20
+   },
+   "burst-routebag-plain-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routebag-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured(identical to caller)": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routetp-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetp-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetpts-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetpts-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   }
+  },
+  "head-unset": {
+   "burst-fwd": {
+    "n": 20,
+    "status": {
+     "200": 20
+    },
+    "upstream_requests": {
+     "1": 20
+    },
+    "baggage": {
+     "caller-baggage": 20
+    },
+    "caller_values_upstream": 20,
+    "caller_marked_spans": 20,
+    "spend_found": 20,
+    "jaeger_found": 20,
+    "traceresponse": 20,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 20
+    },
+    "caller_traceparent_upstream": 20,
+    "caller_tracestate_upstream": 20
+   },
+   "burst-routebag-plain-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routebag-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured(identical to caller)": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routetp-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetp-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetpts-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetpts-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   }
+  },
+  "head-false": {
+   "burst-fwd": {
+    "n": 20,
+    "status": {
+     "200": 20
+    },
+    "upstream_requests": {
+     "1": 20
+    },
+    "baggage": {
+     "caller-baggage": 20
+    },
+    "caller_values_upstream": 20,
+    "caller_marked_spans": 20,
+    "spend_found": 20,
+    "jaeger_found": 20,
+    "traceresponse": 20,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 20
+    },
+    "caller_traceparent_upstream": 20,
+    "caller_tracestate_upstream": 20
+   },
+   "burst-routebag-plain-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routebag-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured(identical to caller)": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "caller(exact)": 30
+    },
+    "caller_traceparent_upstream": 30,
+    "caller_tracestate_upstream": 30
+   },
+   "burst-routetp-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetp-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "caller(exact)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 15
+   },
+   "burst-routetpts-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetpts-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "proxy-span-in-route-trace": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   }
+  },
+  "head-true": {
+   "burst-fwd": {
+    "n": 20,
+    "status": {
+     "200": 20
+    },
+    "upstream_requests": {
+     "1": 20
+    },
+    "baggage": {
+     "(none)": 20
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 20,
+    "jaeger_found": 20,
+    "traceresponse": 20,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "(none)": 20
+    },
+    "caller_traceparent_upstream": 0,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routebag-plain-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "(none)": 30
+    },
+    "caller_traceparent_upstream": 0,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routebag-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured(identical to caller)": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "(none)": 30
+    },
+    "caller_traceparent_upstream": 0,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetp-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "route-configured(exact)": 15
+    },
+    "tracestate": {
+     "(none)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetp-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "route-configured(exact)": 15
+    },
+    "tracestate": {
+     "(none)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetpts-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "route-configured(exact)": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetpts-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "route-configured(exact)": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   }
+  },
+  "head-cfgtrue": {
+   "burst-fwd": {
+    "n": 20,
+    "status": {
+     "200": 20
+    },
+    "upstream_requests": {
+     "1": 20
+    },
+    "baggage": {
+     "(none)": 20
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 20,
+    "jaeger_found": 20,
+    "traceresponse": 20,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "(none)": 20
+    },
+    "caller_traceparent_upstream": 0,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routebag-plain-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "(none)": 30
+    },
+    "caller_traceparent_upstream": 0,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routebag-same": {
+    "n": 30,
+    "status": {
+     "200": 30
+    },
+    "upstream_requests": {
+     "1": 30
+    },
+    "baggage": {
+     "route-configured(identical to caller)": 30
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 30,
+    "jaeger_found": 30,
+    "traceresponse": 30,
+    "traceparent_vs_route": {},
+    "tracestate": {
+     "(none)": 30
+    },
+    "caller_traceparent_upstream": 0,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetp-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "route-configured(exact)": 15
+    },
+    "tracestate": {
+     "(none)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetp-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "route-configured(exact)": 15
+    },
+    "tracestate": {
+     "(none)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetpts-same": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "route-configured(exact)": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   },
+   "burst-routetpts-same-plain": {
+    "n": 15,
+    "status": {
+     "200": 15
+    },
+    "upstream_requests": {
+     "1": 15
+    },
+    "baggage": {
+     "(none)": 15
+    },
+    "caller_values_upstream": 0,
+    "caller_marked_spans": 0,
+    "spend_found": 15,
+    "jaeger_found": 15,
+    "traceresponse": 15,
+    "traceparent_vs_route": {
+     "route-configured(exact)": 15
+    },
+    "tracestate": {
+     "route-configured(exact, identical to caller)": 15
+    },
+    "caller_traceparent_upstream": 15,
+    "caller_tracestate_upstream": 0
+   }
+  }
+ },
+ "verdict": {
+  "head-unset": {
+   "verdict": "PASS",
+   "reasons": [],
+   "intended": []
+  },
+  "head-false": {
+   "verdict": "PASS",
+   "reasons": [],
+   "intended": []
+  },
+  "head-true": {
+   "verdict": "PASS",
+   "reasons": [],
+   "intended": [
+    "burst-fwd: copied caller baggage dropped: base-true {'caller-baggage': 20} -> head {'(none)': 20}",
+    "burst-routetp-same: configured traceparent sent as configured: base-true {'proxy-span-in-route-trace': 15} -> head {'route-configured(exact)': 15}",
+    "burst-routetp-same-plain: configured traceparent sent as configured: base-true {'proxy-span-in-route-trace': 15} -> head {'route-configured(exact)': 15}",
+    "burst-routetpts-same: configured traceparent sent as configured: base-true {'proxy-span-in-route-trace': 15} -> head {'route-configured(exact)': 15}",
+    "burst-routetpts-same-plain: configured traceparent sent as configured: base-true {'proxy-span-in-route-trace': 15} -> head {'route-configured(exact)': 15}"
+   ]
+  },
+  "head-cfgtrue": {
+   "verdict": "PASS",
+   "reasons": [],
+   "intended": [
+    "burst-fwd: copied caller baggage dropped: base-cfgtrue {'caller-baggage': 20} -> head {'(none)': 20}",
+    "burst-routetp-same: configured traceparent sent as configured: base-cfgtrue {'proxy-span-in-route-trace': 15} -> head {'route-configured(exact)': 15}",
+    "burst-routetp-same-plain: configured traceparent sent as configured: base-cfgtrue {'proxy-span-in-route-trace': 15} -> head {'route-configured(exact)': 15}",
+    "burst-routetpts-same: configured traceparent sent as configured: base-cfgtrue {'proxy-span-in-route-trace': 15} -> head {'route-configured(exact)': 15}",
+    "burst-routetpts-same-plain: configured traceparent sent as configured: base-cfgtrue {'proxy-span-in-route-trace': 15} -> head {'route-configured(exact)': 15}"
+   ]
+  }
+ }
+}

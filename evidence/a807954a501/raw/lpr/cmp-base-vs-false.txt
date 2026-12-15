@@ -1,0 +1,3 @@
+-- 0 differing cells of 159
+-- affinity A8-base: {'s_aff_': {'openai': 8}, 's_aff_ct': {'openai': 4}, 's_affh_': {'openai': 8}}
+-- affinity A8-head-false: {'s_aff_': {'openai': 8}, 's_aff_ct': {'openai': 4}, 's_affh_': {'openai': 8}}
