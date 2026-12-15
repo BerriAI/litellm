@@ -1026,6 +1026,88 @@ async def test_a_cached_chat_stream_the_client_leaves_at_its_finish_chunk_is_log
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["gpt-4o-mini", _BRIDGED_TO_RESPONSES], ids=["plain_chat", "bridged_to_responses"])
+async def test_a_cached_chat_stream_a_guardrail_blocks_in_stream_keeps_its_free_cache_hit_row(
+    model: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)),
+    )
+    await _stream_guarded_chat(model, "full_read", _REPORTED_USAGE, respx_mock, monkeypatch)
+
+    cached: Final = await _stream_guarded_chat(
+        model, "blocked_with_custom_code_block", _REPORTED_USAGE, respx_mock, monkeypatch
+    )
+
+    assert len(respx_mock.calls) == 1
+    assert [(row["status"], row["cache_hit"], row["response_cost"]) for row in cached.rows] == [
+        ("success", True, 0.0)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_cached_anthropic_messages_stream_a_guardrail_blocks_in_stream_bills_no_failure_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
+    from litellm.llms.anthropic.messages.native.response_cache import CachedAnthropicMessagesStreamIterator
+    from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
+
+    monkeypatch.setattr(litellm, "callbacks", list(_stream_guardrails("blocked_with_custom_code_block")))
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    recorder: Final = _SpendRowRecorder()
+    logging_obj: Final = Logging(
+        model="claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="cached-messages",
+        function_id="cached-messages",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="claude-sonnet-5-5", user=None, optional_params={}, litellm_params={}, custom_llm_provider="anthropic"
+    )
+    recorded_events: Final = [
+        _frame_bytes(chunk).decode()
+        async for chunk in FakeAnthropicMessagesStreamIterator(
+            AnthropicMessagesResponse(
+                id="msg_cached",
+                type="message",
+                role="assistant",
+                model="claude-sonnet-5-5",
+                content=[{"type": "text", "text": "a pineapple grows on the ground"}],
+                stop_reason="end_turn",
+                stop_sequence=None,
+                usage={"input_tokens": 120, "output_tokens": 7},
+            )
+        )
+    ]
+    cached: Final = CachedAnthropicMessagesStreamIterator(recorded_events, logging_obj, {"model": "claude-sonnet-5-5"})
+    request_data: Final[dict[str, object]] = {"model": "claude-sonnet-5-5", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/messages")
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        cached, "anthropic_messages", user_api_key_dict, logging_obj
+    )
+    GLOBAL_LOGGING_WORKER.start()
+    running_before: Final = frozenset(asyncio.all_tasks())
+    frames: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        cached, user_api_key_dict, request_data, proxy_logging
+    )
+    wire: Final = b"".join([_frame_bytes(frame) async for frame in frames])
+    await _settle_stream_logging(running_before)
+
+    assert b"Blocked pineapple in the response" in wire
+    assert [row["status"] for row in recorder.rows if row["status"] == "failure"] == []
+    assert sum(row["response_cost"] for row in recorder.rows) == 0.0
+
+
+@pytest.mark.asyncio
 async def test_a_bridged_chat_stream_a_guardrail_error_cuts_off_leaves_no_logging_coroutine_unawaited(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

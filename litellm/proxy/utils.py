@@ -2056,6 +2056,13 @@ def _is_refused_stream(litellm_logging_obj: object) -> bool:
     )
 
 
+def _replays_cached_response(litellm_logging_obj: Logging) -> bool:
+    caching_details: Final = litellm_logging_obj.caching_details
+    return litellm_logging_obj.model_call_details.get("cache_hit") is True or (
+        caching_details is not None and caching_details.get("cache_hit") is True
+    )
+
+
 def _reached_deployment(litellm_logging_obj: Logging) -> bool:
     """A provider handoff or a cached response both mean the router selected a deployment."""
     caching_details: Final = litellm_logging_obj.caching_details
@@ -6722,11 +6729,13 @@ class ProxyLogging:
         provider_stream: object,
     ) -> bool:
         """Log a stream a guardrail refused with an in-stream error frame as the failure it would have raised.
-        Returns False when the stream was not refused that way, or when it replays a response whose success log
-        already went out, so the caller logs it as it ended and nothing is billed twice."""
+        Returns False when the stream was not refused that way, or when it replays a cached response or one whose
+        success log already went out, so the caller logs it as it ended and nothing is billed twice."""
         logging_obj: Final = request_data.get("litellm_logging_obj")
         refusal: Final = logging_obj.stream_refused_in_band if isinstance(logging_obj, Logging) else None
-        if not isinstance(logging_obj, Logging) or refusal is None or logging_obj.async_success_log_enqueued:
+        if not isinstance(logging_obj, Logging) or refusal is None:
+            return False
+        if logging_obj.async_success_log_enqueued or _replays_cached_response(logging_obj):
             return False
         fail_request: Final = partial(report_failure, refusal)
         unlogged_billing: Final = ProxyLogging._refuse_unparked_stream(request_data, refusal, read_tap, provider_stream)
