@@ -59,20 +59,25 @@ def test_lite_started_mid_upgrade_waits_for_the_upgrade_and_runs_once_more(tmp_p
 def test_lite_started_while_an_upgrade_replaces_the_update_check_waits_and_runs_once_more(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.delitem(sys.modules, "litellm.proxy.client.cli.main")
+    monkeypatch.delitem(sys.modules, "litellm.proxy.client.cli.main", raising=False)
     monkeypatch.setitem(sys.modules, "litellm.proxy.client.cli.commands.update", None)
     lock_path: Final = tmp_path / "upgrade.lock"
     stop: Final = threading.Event()
     holder, finished = _hold_upgrade_lock(lock_path, stop)
-    threading.Timer(0.5, stop.set).start()
     reruns: Final[list[bool]] = []
+
+    def load_while_the_upgrade_runs() -> Callable[[], None]:
+        try:
+            return _entry_points()[0]
+        finally:
+            threading.Timer(0.5, stop.set).start()
 
     def rerun() -> int:
         reruns.append(finished.is_set())
         return 3
 
     with pytest.raises(SystemExit) as exited:
-        run_lite(lambda: _entry_points()[0], lock_path=lock_path, may_rerun=True, rerun=rerun, timeout=30)
+        run_lite(load_while_the_upgrade_runs, lock_path=lock_path, may_rerun=True, rerun=rerun, timeout=30)
     holder.join()
     assert exited.value.code == 3
     assert reruns == [True]
