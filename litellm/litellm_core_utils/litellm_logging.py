@@ -200,6 +200,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
 from litellm.litellm_core_utils.logging_utils import (
+    logged_request_messages,
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
@@ -5882,9 +5883,11 @@ class Logging(LiteLLMLoggingBaseClass):
                     cost_for_built_in_tools_cost_usd_dollar=0.0,
                 )
 
-        self.truncated_messages_for_logging = await truncate_base64_in_messages_async(
-            StandardLoggingPayloadSetup.append_system_prompt_messages(
-                kwargs=self.model_call_details, messages=self.model_call_details.get("messages")
+        self.truncated_messages_for_logging = logged_request_messages(
+            await truncate_base64_in_messages_async(
+                StandardLoggingPayloadSetup.append_system_prompt_messages(
+                    kwargs=self.model_call_details, messages=self.model_call_details.get("messages")
+                )
             )
         )
         provider_transcription: Final = result if isinstance(result, TranscriptionResponse) else None
@@ -10199,9 +10202,11 @@ def get_standard_logging_object_payload(
             messages=(
                 logging_obj.truncated_messages_for_logging
                 if logging_obj.truncated_messages_for_logging is not None
-                else truncate_base64_in_messages(
-                    StandardLoggingPayloadSetup.append_system_prompt_messages(
-                        kwargs=kwargs, messages=kwargs.get("messages")
+                else logged_request_messages(
+                    truncate_base64_in_messages(
+                        StandardLoggingPayloadSetup.append_system_prompt_messages(
+                            kwargs=kwargs, messages=kwargs.get("messages")
+                        )
                     )
                 )
             ),

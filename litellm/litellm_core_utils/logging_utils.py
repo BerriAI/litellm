@@ -5,7 +5,7 @@ import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
 
 from litellm._logging import format_base64_size, verbose_logger
 from litellm.constants import (
@@ -15,7 +15,7 @@ from litellm.constants import (
     MAX_BASE64_LENGTH_FOR_LOGGING,
     TRUNCATED_BASE64_MARKER,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, get_litellm_metadata_from_kwargs
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, get_litellm_metadata_from_kwargs
 from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
@@ -191,6 +191,88 @@ def _copy_messages(
     except Exception as e:
         verbose_logger.debug("Failed to truncate base64 in messages: %s", e)
         return messages
+
+
+_ATTACHMENT_PART_TYPES: Final = frozenset(
+    {
+        "image_url",
+        "input_image",
+        "image",
+        "image_file",
+        "file",
+        "input_file",
+        "document",
+        "input_audio",
+        "audio",
+        "audio_url",
+        "video",
+        "video_url",
+        "input_video",
+        "media",
+        "document_url",
+        "computer_screenshot",
+        "image_generation_call",
+    }
+)
+
+
+_PART_LIST_KEYS: Final = ("content", "output")
+
+
+_LoggedValue = TypeVar("_LoggedValue")
+
+
+def _is_attachment_part(part: object) -> bool:
+    mapping: Final = as_str_mapping(part)
+    if mapping is None:
+        return False
+    part_type: Final = mapping.get("type")
+    return part_type in _ATTACHMENT_PART_TYPES if isinstance(part_type, str) else "file" in mapping
+
+
+def _copy_of(value: object) -> tuple[object, dict[str, object] | None]:  # mutable-ok: the copy is rewritten in place
+    mapping: Final = as_str_mapping(value)
+    if mapping is None:
+        return value, None
+    copy: Final = dict(mapping)
+    return copy, copy
+
+
+def strip_file_parts_from_messages(
+    messages: _LoggedValue,
+) -> _LoggedValue | list[object]:  # mutable-ok: truncate_base64_in_messages and the payload take a list
+    """
+    Return a copy of *messages* without the file, image, audio and video parts of each ``content`` or
+    ``output`` list, including the list of a kept part such as a tool result.
+    """
+    entries: Final = as_object_list(messages)
+    if entries is None:
+        return messages
+    copies: Final = tuple(_copy_of(entry) for entry in entries if not _is_attachment_part(entry))
+    stack: Final[list[dict[str, object]]] = [  # mutable-ok: explicit stack
+        holder for _, holder in copies if holder is not None
+    ]
+    while stack:
+        holder = stack.pop()
+        for key in _PART_LIST_KEYS:
+            value = holder.get(key)
+            if _is_attachment_part(value):
+                del holder[key]
+                continue
+            parts = as_object_list(value)
+            if parts is None:
+                continue
+            kept = tuple(_copy_of(part) for part in parts if not _is_attachment_part(part))
+            holder[key] = [copy for copy, _ in kept]
+            stack.extend(nested for _, nested in kept if nested is not None)
+    return [copy for copy, _ in copies]
+
+
+def logged_request_messages(
+    messages: _LoggedValue,
+) -> _LoggedValue | list[object]:  # mutable-ok: the standard logging payload holds a list
+    """Return *messages* as the logging payload records them under ``litellm.strip_base64_files_from_logs``."""
+    return strip_file_parts_from_messages(messages) if litellm.strip_base64_files_from_logs is True else messages
 
 
 _StringTree = str | Sequence["_StringTree"] | Mapping[str, "_StringTree"] | None

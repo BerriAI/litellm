@@ -7033,6 +7033,77 @@ def test_logging_preserves_missing_usage_without_accepting_request_metadata(
     assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (0, 0, 0)
 
 
+@pytest.mark.parametrize("status", ["success", "failure"])
+@pytest.mark.parametrize("strip", [True, False])
+def test_standard_logging_payload_drops_file_parts_only_under_strip_base64_files_from_logs(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, strip: bool, status: Literal["success", "failure"]
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    now: Final = datetime_unit_test(2026, 1, 1, 12, 0, 0)
+    text: Final = {"type": "text", "text": "What is in this scan"}
+    image: Final = {"type": "image_url", "image_url": {"url": "https://example.com/scan.png"}}
+    document: Final = {"type": "file", "file": {"file_id": "file-123"}}
+    request_messages: Final = [{"role": "user", "content": [image, text, document]}]
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={"messages": request_messages, "system": "Be brief"},
+        init_response_obj=ModelResponse() if status == "success" else None,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status=status,
+    )
+
+    assert payload is not None
+    assert payload["messages"] == [
+        {"role": "system", "content": "Be brief"},
+        {"role": "user", "content": [text] if strip else [image, text, document]},
+    ]
+    assert request_messages == [{"role": "user", "content": [image, text, document]}]
+
+
+class _PayloadMessagesRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[list[object]] = []  # mutable-ok: records each logged payload
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.logged.append((kwargs.get("standard_logging_object") or {}).get("messages"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strip", [True, False])
+async def test_async_success_payload_drops_file_parts_only_under_strip_base64_files_from_logs(
+    monkeypatch: pytest.MonkeyPatch, strip: bool
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    text: Final = {"type": "text", "text": "What is in this scan"}
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "QUJD" * 100}}
+    request_messages: Final = [{"role": "user", "content": [text, image]}]
+    recorder: Final = _PayloadMessagesRecorder()
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=request_messages,
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="strip-async",
+        function_id="strip-async",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True, "metadata": {}}, optional_params={})
+    now: Final = datetime.datetime(2026, 1, 1)
+
+    await logging_obj.async_success_handler(ModelResponse(id="chatcmpl-strip-async"), now, now)
+
+    logged_types: Final = [[part["type"] for part in message["content"]] for message in recorder.logged[0]]
+    assert len(recorder.logged) == 1
+    assert logged_types == ([["text"]] if strip else [["text", "image_url"]])
+    assert request_messages == [{"role": "user", "content": [text, image]}]
+
+
 @pytest.mark.parametrize("turn_off_message_logging", [True, False])
 def test_standard_logging_payload_redacts_recovered_provider_errors_when_message_logging_is_off(
     logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, turn_off_message_logging: bool
