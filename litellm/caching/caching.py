@@ -180,6 +180,7 @@ _STRUCTURED_CACHE_PARAMS: Final = frozenset(
     {"messages", "input", "system", "tools", "functions", "tool_choice", "function_call", "response_format", "text"}
 )
 _OPAQUE_CONVERSATION_FIELDS: Final = frozenset({"arguments", "input", "output", "schema", "input_schema", "parameters"})
+_CACHE_KEY_FIELD_ORDER: Final[Mapping[str, int]] = MappingProxyType({"role": 0, "type": 0, "content": 1, "text": 1})
 
 
 def _container_children(value: object) -> Iterable[object]:
@@ -218,7 +219,10 @@ def _repr_entries_fragments(
     value: Mapping[object, object], walk: frozenset[int], seen: frozenset[int], depth: int, order_objects: bool
 ) -> Iterator[str]:
     entries: Final[Iterable[tuple[object, object]]] = (
-        sorted(cast(Mapping[str, object], value).items())  # cast-ok: the guard requires exact string keys
+        sorted(
+            cast(Mapping[str, object], value).items(),  # cast-ok: the guard requires exact string keys
+            key=lambda entry: (_CACHE_KEY_FIELD_ORDER.get(entry[0], 2), entry[0]),
+        )
         if order_objects and all(type(key) is str for key in value)
         else value.items()
     )
@@ -754,7 +758,8 @@ class Cache:
         scope_excluded_params: Final[frozenset[str]] = (
             self._SEMANTIC_CACHE_SCOPE_EXCLUDED_PARAMS if is_semantic_cache else frozenset()
         )
-        for param in sorted(kwargs):
+        params: Final = sorted(kwargs) if is_semantic_cache else kwargs
+        for param in params:
             if param in scope_excluded_params:
                 continue
             if param in combined_kwargs or param in _ALWAYS_KEYED_PROVIDER_PARAMS:

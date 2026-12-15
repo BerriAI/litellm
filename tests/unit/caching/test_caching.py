@@ -804,9 +804,9 @@ def test_extra_body_cache_key_keeps_its_preimage(
     monkeypatch: pytest.MonkeyPatch, provider_specific_params_keyed: bool, extra_body: object, extra_body_preimage: str
 ) -> None:
     monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", provider_specific_params_keyed)
-    expected: Final = hashlib.sha256(extra_body_preimage.encode()).hexdigest()
+    expected: Final = hashlib.sha256(f"model: mmessages: hi{extra_body_preimage}".encode()).hexdigest()
 
-    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(extra_body=extra_body) == expected
+    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages="hi", extra_body=extra_body) == expected
 
 
 @pytest.mark.parametrize("mapping_type", [MappingProxyType, UserDict])
@@ -1233,8 +1233,8 @@ def test_get_cache_key():
             }
         )
         cache_key_str = (
-            "max_tokens: 40messages: [{'content': 'write a one sentence poem about: 7510', 'role': 'user'}]"
-            "model: gpt-3.5-turbostream: Truetemperature: 0.2"
+            "model: gpt-3.5-turbomessages: [{'role': 'user', 'content': 'write a one sentence poem about: 7510'}]"
+            "max_tokens: 40temperature: 0.2stream: True"
         )
         hash_object = hashlib.sha256(cache_key_str.encode())
         # Hexadecimal representation of the hash
@@ -1260,7 +1260,7 @@ def test_get_cache_key():
 
         print(embedding_cache_key)
 
-        embedding_cache_key_str = "input: ['hi who is ishaan']model: azure/text-embedding-ada-002"
+        embedding_cache_key_str = "model: azure/text-embedding-ada-002input: ['hi who is ishaan']"
         hash_object = hashlib.sha256(embedding_cache_key_str.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
@@ -1319,7 +1319,7 @@ def test_get_cache_key():
         )
 
         print(embedding_cache_key_2)
-        embedding_cache_key_str_2 = "input: ['hi who is ishaan']model: EMBEDDING_MODEL_GROUP"
+        embedding_cache_key_str_2 = "model: EMBEDDING_MODEL_GROUPinput: ['hi who is ishaan']"
         hash_object = hashlib.sha256(embedding_cache_key_str_2.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
@@ -1341,7 +1341,7 @@ def test_response_cache_reuses_reordered_request_objects(field: str) -> None:
 
     cache.add_cache(response, **request)
 
-    assert cache.get_cache(**{field: [reordered, second], "temperature": 0, "model": "model"}) == response
+    assert cache.get_cache(**{**request, field: [reordered, second]}) == response
     assert cache.get_cache(**{**request, field: [second, first]}) is None
     assert cache.get_cache(**{**request, field: [{**first, "content": "different"}, second]}) is None
 
@@ -1394,7 +1394,7 @@ def test_cache_reuses_reordered_structured_parameters(
 
     cache.add_cache(response, **request)
 
-    assert cache.get_cache(**{param: reordered, "messages": request["messages"], "model": "model"}) == response
+    assert cache.get_cache(**{**request, param: reordered}) == response
     assert cache.get_cache(**{**request, "model": "another-model"}) is None
     assert cache.get_cache(**{**request, param: None}) is None
     assert json.dumps(request) == serialized
@@ -2797,7 +2797,7 @@ _KEY_PREIMAGE_CASES: Final = MappingProxyType(
 @pytest.mark.parametrize("case", _KEY_PREIMAGE_CASES.values(), ids=_KEY_PREIMAGE_CASES.keys())
 def test_cache_key_preserves_the_representation_of_opaque_parameters(case: object) -> None:
     opaque_messages: Final = [{"input": case}]
-    expected: Final = hashlib.sha256(f"messages: {opaque_messages}model: mstream: True".encode()).hexdigest()
+    expected: Final = hashlib.sha256(f"model: mmessages: {opaque_messages}stream: True".encode()).hexdigest()
 
     assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages=opaque_messages, stream=True) == expected
 
@@ -2809,9 +2809,9 @@ def test_extra_body_cache_key_formats_any_accepted_value_like_the_request(
 ) -> None:
     monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", provider_specific_params_keyed)
     extra_body: Final = {"payload": case}
-    expected: Final = hashlib.sha256(f"extra_body: {extra_body}".encode()).hexdigest()
+    expected: Final = hashlib.sha256(f"model: mmessages: hiextra_body: {extra_body}".encode()).hexdigest()
 
-    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(extra_body=extra_body) == expected
+    assert Cache(type=LiteLLMCacheType.LOCAL).get_cache_key(model="m", messages="hi", extra_body=extra_body) == expected
 
 
 def test_cache_key_for_a_top_level_lone_surrogate_still_raises() -> None:
