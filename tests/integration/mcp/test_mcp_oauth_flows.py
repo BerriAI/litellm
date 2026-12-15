@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, generat
 from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
 from integration._support.database import read_rows
 from integration._support.mcp import (
+    ARTIFACT_TOOL_NAMES,
     ENTRY_POINTS,
     INITIALIZE,
     EntryPoint,
@@ -766,6 +767,37 @@ def test_reauthorization_requests_the_configured_scope_when_the_token_response_r
         assert _scopes_requested_upstream(auth) == ("read",)
 
 
+def test_reauthorization_keeps_a_prior_scope_the_server_advertises_with_a_comma_in_its_name(
+    gateway: Gateway,
+) -> None:
+    advertised: Final = ("read", "user:read,write")
+    with mcp_peer() as peer, oauth_server(scopes=advertised) as auth, gateway.scenario() as scenario:
+        alias: Final = "cs" + uuid.uuid4().hex[:8]
+        identity: Final = _register_oauth(
+            scenario,
+            peer,
+            auth,
+            alias,
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            credentials={"client_id": "cs-client", "client_secret": "cs-secret", "scopes": list(advertised)},
+        )
+        user: Final = scenario.user()
+        owner: Final = scenario.key(user_id=user, object_permission={"mcp_servers": [identity]})
+        registered: Final = gateway.client.post(
+            f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+        )
+        assert registered.status_code in (200, 201), registered.text
+        client_id: Final = str(_response_object(registered)["client_id"])
+        pkce: Final = _Pkce(secrets.token_urlsafe(32))
+        code, _ = _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope=" ".join(advertised))
+        redeemed: Final = _redeem(gateway, alias, owner, client_id, code, pkce)
+        assert redeemed.status_code == 200, redeemed.text
+        assert _scopes_requested_upstream(auth) == ("read user:read,write",)
+        _authorize_through_gateway(gateway, auth, alias, owner, client_id, pkce, scope="read")
+        assert _scopes_requested_upstream(auth) == ("read user:read,write",)
+
+
 URL_ELICITATION: Final = {
     "code": -32042,
     "message": "This request requires more information.",
@@ -1231,6 +1263,7 @@ def test_spec_client_discovers_the_aggregate_authorization_server_and_signs_in_t
         assert listed.ok, listed.raw
         open_after: Final = open_before | _open_aliases()
         assert _without_foreign_open_servers(listed.tools, open_after) == {
+            *ARTIFACT_TOOL_NAMES,
             f"{alias}-add",
             f"{alias}-multiply",
             f"{alias}-fail",
@@ -1440,6 +1473,7 @@ def test_rotated_session_refresh_token_cannot_be_replayed_after_revocation(gatew
         assert listed.ok, listed.raw
         open_after: Final = open_before | _open_aliases()
         assert _without_foreign_open_servers(listed.tools, open_after) == {
+            *ARTIFACT_TOOL_NAMES,
             f"{alias}-add",
             f"{alias}-multiply",
             f"{alias}-fail",

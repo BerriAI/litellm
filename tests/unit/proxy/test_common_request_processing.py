@@ -28,6 +28,7 @@ import respx
 from fastapi import HTTPException, Request, Response, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.testclient import TestClient
 
 import litellm
 from litellm._uuid import uuid
@@ -6869,6 +6870,77 @@ class TestDisconnectGatherCleanup:
         assert task.done()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("close_fails", (False, True))
+    @pytest.mark.parametrize("cancelled", (False, True))
+    async def test_guardrail_abort_closes_completed_llm_stream(
+        self, monkeypatch: pytest.MonkeyPatch, close_fails: bool, cancelled: bool
+    ) -> None:
+        completed: Final = asyncio.Event()
+        closed: Final = asyncio.Event()
+        rejection: Final = (
+            asyncio.CancelledError("request cancelled")
+            if cancelled
+            else HTTPException(status_code=400, detail="guardrail rejected the request")
+        )
+
+        class Stream:
+            def __aiter__(self) -> "Stream":
+                return self
+
+            async def __anext__(self) -> object:
+                raise AssertionError("a rejected stream must not be consumed")
+
+            async def aclose(self) -> None:
+                await asyncio.sleep(0)
+                closed.set()
+                if close_fails:
+                    raise RuntimeError("provider close failed")
+
+        async def provider() -> Stream:
+            task: Final = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: completed.set())
+            return Stream()
+
+        async def reject(**_kwargs: object) -> None:
+            await completed.wait()
+            raise rejection
+
+        hooks: Final = MagicMock(spec=ProxyLogging)
+        hooks.during_call_hook = reject
+        hooks._callback_capabilities_cache = {}
+        processor: Final = ProxyBaseLLMRequestProcessing(
+            data={"model": "fake-model", "stream": True, "litellm_logging_obj": MagicMock()}
+        )
+        monkeypatch.setattr(
+            litellm.proxy.common_request_processing, "route_request", AsyncMock(return_value=provider())
+        )
+        async def connected_receive() -> dict[str, object]:
+            await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
+
+        connected_request: Final = Request(
+            {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": []},
+            receive=connected_receive,
+        )
+        with pytest.raises(type(rejection)) as caught:
+            await processor.base_process_llm_request(
+                request=connected_request,
+                fastapi_response=Response(),
+                user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+                proxy_logging_obj=hooks,
+                general_settings={},
+                proxy_config=MagicMock(spec=ProxyConfig),
+                route_type="acompletion",
+                skip_pre_call_logic=True,
+            )
+        assert caught.value is rejection
+        assert not closed.is_set(), "the request must return without waiting for the upstream close"
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert closed.is_set()
+
+    @pytest.mark.asyncio
     async def test_base_process_llm_request_preserves_llm_error_after_gather(self, monkeypatch):
         import litellm.proxy.common_request_processing as cpr
         from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -7908,9 +7980,66 @@ class TestStreamingClientDisconnectLogging:
             response=mock_response,
         )
 
-        fire_spy.assert_called_once_with(request_data)
+        fire_spy.assert_called_with(request_data)
         mock_response.aclose.assert_awaited_once()
         assert request_data["metadata"]["error_information"]["error_code"] == "499"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("left_before_provider_output", "stream_refused", "expected_success_logs"),
+        [
+            pytest.param(False, False, 1, id="caller_left_mid_stream"),
+            pytest.param(True, False, 0, id="caller_left_before_provider_output"),
+            pytest.param(False, True, 0, id="guardrail_refused_the_stream"),
+        ],
+    )
+    async def test_success_log_a_stream_parks_while_cleanup_closes_it_is_fired_once(
+        self, left_before_provider_output: bool, stream_refused: bool, expected_success_logs: int
+    ) -> None:
+        from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+        success_logs: Final[list[str]] = []
+
+        async def log_success(logging_coroutine: Awaitable[None]) -> None:
+            await logging_coroutine
+
+        async def bill_what_was_read() -> None:
+            success_logs.append("billed")
+
+        logging_obj: Final = Logging(
+            model="anthropic/claude-haiku-4-5",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            call_type="anthropic_messages",
+            start_time=datetime.datetime(2026, 1, 1),
+            litellm_call_id="left-mid-stream",
+            function_id="left-mid-stream",
+        )
+        if stream_refused:
+            logging_obj.refuse_stream_success()
+        logging_obj._on_deferred_stream_complete = log_success
+
+        class StreamBillingWhenClosed:
+            async def aclose(self) -> None:
+                logging_obj._deferred_stream_complete_args = (bill_what_was_read(),)
+
+        await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+            request=None,
+            request_data={"metadata": {}, "litellm_params": {"metadata": {}}, "litellm_logging_obj": logging_obj},
+            response=StreamBillingWhenClosed(),
+            stream_completed=False,
+            client_disconnected=True,
+            left_before_provider_output=left_before_provider_output,
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        still_parked: Final = logging_obj._deferred_stream_complete_args
+        if still_parked is not None:
+            still_parked[0].close()
+
+        assert len(success_logs) == expected_success_logs
+        assert (still_parked is None) == bool(expected_success_logs)
 
     @pytest.mark.asyncio
     async def test_finalize_streaming_generator_cleanup_skips_disconnect_after_completion(self, monkeypatch):
@@ -16887,7 +17016,7 @@ class TestDetachedStreamFailureHook:
 class TestPostCallMaskedOutputReachesDeferredLogging:
     @pytest.mark.asyncio
     async def test_non_streaming_records_the_masked_response_before_deferred_logging_fires(self, monkeypatch):
-        from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+        from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
         from litellm.types.utils import Choices, Message, ModelResponse
 
         logging_obj = MagicMock()
@@ -16936,7 +17065,7 @@ class TestPostCallMaskedOutputReachesDeferredLogging:
         )
 
         assert result.choices[0].message.content == "Card: <CREDIT_CARD>"
-        assert recorded_at_enqueue[SERVED_OUTPUT_TEXTS_KEY] == ("Card: <CREDIT_CARD>",)
+        assert recorded_at_enqueue[SERVED_OUTPUT_TEXTS_KEY] == (ServedChoiceText("Card: <CREDIT_CARD>"),)
 
 
 class TestStreamingResponseHeadersFollowFallback:
@@ -19182,15 +19311,29 @@ class TestTotalTimeout:
         assert expired.param == "total_timeout"
         assert upstream_cancelled
 
-    def test_a_moderation_check_outlasting_the_budget_after_the_provider_answered_prepares_its_cost(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("upstream_streams", (False, True))
+    def test_a_moderation_check_outlasting_the_budget_costs_and_closes_the_upstream_answer(
+        self, monkeypatch: pytest.MonkeyPatch, upstream_streams: bool
     ) -> None:
-        answer: Final = litellm.ModelResponse()
-
-        async def moderation_outlasts_the_budget() -> tuple[ProxyException, MagicMock]:
+        async def moderation_outlasts_the_budget() -> ProxyException:
             answered: Final = asyncio.Event()
             moderating: Final = asyncio.Event()
             logging_objs: Final[list[MagicMock]] = []
+            closed: Final = asyncio.Event()
+
+            class Stream:
+                def __aiter__(self) -> "Stream":
+                    return self
+
+                async def __anext__(self) -> object:
+                    raise AssertionError("a timed out stream must not be consumed")
+
+                async def aclose(self) -> None:
+                    await asyncio.sleep(0)
+                    if logging_objs[0].prepared_cost is self:
+                        closed.set()
+
+            answer: Final = Stream() if upstream_streams else litellm.ModelResponse()
 
             async def provider(data: Mapping[str, object]) -> object:
                 logging_objs.append(data["litellm_logging_obj"])  # pyright: ignore[reportArgumentType]  # the harness's logging double
@@ -19208,14 +19351,17 @@ class TestTotalTimeout:
             await moderating.wait()
             with pytest.raises(ProxyException) as raised:
                 await processing
-            return raised.value, logging_objs[0]
+            costed: Final = [call.args[0] for call in logging_objs[0].prepare_response_cost.call_args_list]
+            assert costed
+            assert all(response is answer for response in costed)
+            if upstream_streams:
+                await asyncio.sleep(0)
+                assert closed.is_set(), "the upstream stream must close after cost preparation"
+            return raised.value
 
-        expired, logging_obj = _run_on_autojump_clock(moderation_outlasts_the_budget())
+        expired: Final = _run_on_autojump_clock(moderation_outlasts_the_budget())
 
-        costed: Final = [call.args[0] for call in logging_obj.prepare_response_cost.call_args_list]
         assert expired.code == "408"
-        assert costed
-        assert all(response is answer for response in costed)
 
     async def test_a_provider_timeout_inside_the_budget_is_not_turned_into_a_408(
         self, monkeypatch: pytest.MonkeyPatch
@@ -19439,6 +19585,45 @@ def test_get_custom_headers_leave_a_plain_request_without_a_fallback_reason() ->
     assert "x-litellm-fallback-reason" not in headers
 
 
+@pytest.mark.parametrize(
+    ("recovered_errors", "expected_header"),
+    [
+        (None, None),
+        ([], None),
+        (
+            [
+                {
+                    "attempt": 1,
+                    "status_code": 400,
+                    "trigger": "thinking_strip",
+                    "error_type": "invalid_request_error",
+                    "error_message": "Invalid signature",
+                }
+            ],
+            "1",
+        ),
+    ],
+)
+def test_get_custom_headers_reports_recovered_provider_errors_count(
+    recovered_errors: list[dict[str, object]] | None,
+    expected_header: str | None,
+) -> None:
+    auth: Final = ProxyUserAPIKeyAuth(api_key="test-key", tpm_limit=None, rpm_limit=None, max_budget=None)
+    logging_obj: Final = SimpleNamespace(
+        model_call_details={"recovered_provider_errors": recovered_errors} if recovered_errors is not None else {}
+    )
+
+    custom_headers: Callable[..., dict[str, str]] = ProxyBaseLLMRequestProcessing.get_custom_headers
+    headers: Final = custom_headers(
+        user_api_key_dict=auth,
+        call_id="recovered-errors-header-test",
+        request_data={"model": "claude-fable-5-2", "metadata": {}},
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert headers.get("x-litellm-recovered-provider-errors") == expected_header
+
+
 _RESPONSES_TOOL_TURN_INPUT: Final = (
     {"role": "user", "content": "What is the weather in Bogota?"},
     {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Bogota"}'},
@@ -19542,3 +19727,88 @@ async def test_pre_call_logged_input_on_responses_is_the_copy_a_guardrail_masked
     )
 
     assert logging_obj.model_call_details["messages"] == [{"role": "user", "content": "contact <EMAIL>"}]
+
+
+@pytest.mark.parametrize(
+    ("path", "call_type"),
+    [
+        ("/v1/vector_stores", "avector_store_create"),
+        ("/v1/vector_stores/vs_1/search", "avector_store_search"),
+        ("/v1/ocr", "aocr"),
+        ("/v1/videos", "avideo_generation"),
+        ("/v1/containers", "acreate_container"),
+    ],
+)
+def test_a_request_rejected_before_setup_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json={"model": 123})
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+@pytest.mark.parametrize(
+    ("path", "content", "call_type"),
+    [
+        ("/v1/embeddings", b'{"model": "tts-1", "input": [[]]}', "aembedding"),
+        ("/v1/completions", b'{"model": "tts-1", "prompt": "hi", "metadata": []}', "atext_completion"),
+    ],
+)
+def test_a_request_that_breaks_before_setup_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    content: bytes,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, content=content, headers={"Content-Type": "application/json"})
+
+    assert response.status_code == 500, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "call_type"),
+    [
+        ("/v1/responses", {"model": "tts-1", "input": "hi", "stream": True, "total_timeout": 30}, "aresponses"),
+        (
+            "/v1/responses",
+            {"model": "tts-1", "input": [{"role": "user", "content": "hi"}], "stream": True, "total_timeout": 30},
+            "aresponses",
+        ),
+        ("/v1/embeddings", {"model": "tts-1", "input": "hi", "total_timeout": 5}, "aembedding"),
+    ],
+)
+def test_a_refused_total_timeout_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    body: dict[str, object],
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json=body)
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+def test_a_refused_total_timeout_on_a_polled_background_response_logs_the_responses_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "polling_via_cache_enabled", "all")
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", MagicMock())
+
+    response: Final = admin_proxy_client.post(
+        "/v1/responses", json={"model": "tts-1", "input": "hi", "background": True, "total_timeout": 30}
+    )
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", "aresponses")
