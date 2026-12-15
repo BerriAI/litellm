@@ -7,7 +7,7 @@ Canonical definition for ``litellm_objectpermissiontable``. Re-exported from
 
 from collections.abc import Mapping, Sequence
 from enum import Enum
-from typing import Final
+from typing import Final, TypeAlias
 
 from pydantic import Field, StrictStr, TypeAdapter, ValidationError, field_validator
 
@@ -19,6 +19,16 @@ class StoredProfileGrantError(str, Enum):
 
 
 _PROFILE_GRANTS: Final = TypeAdapter(Mapping[StrictStr, StrictStr])
+DecodedProfileGrants: TypeAlias = Mapping[str, str] | StoredProfileGrantError
+
+
+def decode_profile_grants(value: object) -> DecodedProfileGrants | None:
+    if value is None:
+        return None
+    try:
+        return _PROFILE_GRANTS.validate_python(value) or None
+    except ValidationError:
+        return StoredProfileGrantError.UNREADABLE
 
 
 def _no_grants(value: object) -> bool:
@@ -44,14 +54,9 @@ class LiteLLM_ObjectPermissionTable(LiteLLMPydanticObjectBase):
     mcp_tool_search_embedding_model: str | None = None
     skills: list[str] | None = None
     apps: Sequence[str] | None = None
-    mcp_auth_profiles: Mapping[str, str] | StoredProfileGrantError | None = Field(default=None, exclude_if=_no_grants)
+    mcp_auth_profiles: DecodedProfileGrants | None = Field(default=None, exclude_if=_no_grants)
 
     @field_validator("mcp_auth_profiles", mode="before")
     @classmethod
-    def _read_profile_grants(cls, value: object) -> Mapping[str, str] | StoredProfileGrantError | None:
-        if value is None:
-            return None
-        try:
-            return _PROFILE_GRANTS.validate_python(value) or None
-        except ValidationError:
-            return StoredProfileGrantError.UNREADABLE
+    def _read_profile_grants(cls, value: object) -> DecodedProfileGrants | None:
+        return decode_profile_grants(value)
