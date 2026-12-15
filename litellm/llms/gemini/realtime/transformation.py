@@ -909,30 +909,15 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
                 )
         return setup
 
-    def unchanged_setup_session_update_rejection(
-        self, session: Mapping[str, object]
-    ) -> RealtimeSessionUpdateRejection | None:
-        declared_rate: Final = _declared_input_audio_sample_rate(session)
-        if (
-            self.drop_params
-            or not self._input_audio_sample_rate_fixed
-            or declared_rate in (None, self._input_audio_sample_rate_hz)
-        ):
-            return None
-        return RealtimeSessionUpdateRejection(
-            code="session_update_not_applied",
-            message=(
-                f"Gemini Live fixes the input sample rate at the first audio input, and this session already sent "
-                f"audio at {self._input_audio_sample_rate_hz} Hz, so this session.update was not applied. Declare "
-                "session.audio.input.format.rate before the first input_audio_buffer.append, or set drop_params "
-                "to drop it instead"
-            ),
-            param="session.audio.input.format.rate",
-        )
-
     def record_accepted_session_update(self, session: Mapping[str, object]) -> None:
         # Gemini Live closes the socket (1007) when the rate changes after the first audio input.
         if self._input_audio_sample_rate_fixed:
+            if _declared_input_audio_sample_rate(session) not in (None, self._input_audio_sample_rate_hz):
+                verbose_logger.warning(
+                    "Realtime: session.audio.input.format.rate ignored, Gemini Live keeps the %s Hz sent before "
+                    "the first input_audio_buffer.append",
+                    self._input_audio_sample_rate_hz,
+                )
             return
         self._input_audio_sample_rate_hz = (
             _declared_input_audio_sample_rate(session) or self._input_audio_sample_rate_hz

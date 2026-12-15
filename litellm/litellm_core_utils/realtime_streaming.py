@@ -1238,18 +1238,13 @@ class RealTimeStreaming:
         client_event: Final = _decode_json_object(message)
         session: Final = client_event.get("session")
         update: Final = _SESSION_FIELDS.validate_python(session) if isinstance(session, Mapping) else _NO_SESSION_FIELDS
-        unchanged_setup: Final = self._leaves_applied_setup_unchanged(update)
-        rejection: Final = (
-            provider_config.unchanged_setup_session_update_rejection(update)
-            if unchanged_setup
-            else provider_config.setup_session_update_rejection(
-                self.model, update, setup_sent=self.session_configuration_request is not None
-            )
-        )
-        if unchanged_setup and rejection is None:
+        if self._leaves_applied_setup_unchanged(update):
             provider_config.record_accepted_session_update(update)
             await self._acknowledge_session_setup(self._applied_session_fields or _NO_SESSION_FIELDS)
             return True
+        rejection: Final = provider_config.setup_session_update_rejection(
+            self.model, update, setup_sent=self.session_configuration_request is not None
+        )
         if rejection is None:
             return False
         await self.websocket.send_text(json.dumps(rejection.error_event(client_event.get("event_id"))))

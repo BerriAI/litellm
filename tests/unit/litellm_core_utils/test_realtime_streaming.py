@@ -3224,28 +3224,17 @@ async def test_default_mode_applies_an_input_rate_declared_after_the_setup_but_b
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("late_rate", "drop_params", "expected_errors"),
-    [
-        (8000, False, [("session_update_not_applied", "session.audio.input.format.rate")]),
-        (8000, True, []),
-        (16000, False, []),
-    ],
-)
-async def test_default_mode_keeps_the_input_rate_once_audio_was_sent(
-    monkeypatch, late_rate, drop_params, expected_errors
-):
+@pytest.mark.parametrize("late_rate", [8000, 16000])
+async def test_default_mode_keeps_the_input_rate_once_audio_was_sent(monkeypatch, late_rate):
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
         [_input_rate_update(16000), _AUDIO_APPEND, _AUDIO_COMMIT, _input_rate_update(late_rate), _AUDIO_APPEND],
         model="gemini-live-2.5-flash",
-        drop_params=drop_params,
     )
 
     await streaming.client_ack_messages()
 
-    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
-    assert [(error["code"], error["param"]) for error in errors] == expected_errors
+    assert [event["type"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
     assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=16000", "audio/pcm;rate=16000"]
 
 

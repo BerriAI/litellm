@@ -126,12 +126,6 @@ class BaseRealtimeConfig(ABC):
     ) -> RealtimeSessionUpdateRejection | None:
         return None
 
-    def unchanged_setup_session_update_rejection(
-        self, session: Mapping[str, object]
-    ) -> RealtimeSessionUpdateRejection | None:
-        """Rejection for an update that leaves the sent setup unchanged yet still cannot be applied."""
-        return None
-
     def record_accepted_session_update(self, session: Mapping[str, object]) -> None:
         """Called once per client session.update the proxy accepts, never for a rejected one."""
 
