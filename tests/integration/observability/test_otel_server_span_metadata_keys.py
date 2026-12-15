@@ -342,8 +342,11 @@ def _converse_body(model: str, text: str) -> dict[str, JsonValue]:
 BEDROCK_CONVERSE: Final = Route(
     "bedrock pass-through", "/bedrock/model/{model}/converse", _bedrock_model, _converse_body
 )
-BEDROCK_CONVERSE_STREAM: Final = Route(
-    "bedrock stream pass-through", "/bedrock/model/{model}/converse-stream", _bedrock_model, _converse_body
+BEDROCK_CONVERSE_FLAGGED_STREAM: Final = Route(
+    "bedrock pass-through flagged as a stream",
+    "/bedrock/model/{model}/converse",
+    _bedrock_model,
+    lambda m, t: {"stream": True, **_converse_body(m, t)},
 )
 
 
@@ -774,8 +777,8 @@ def test_a_post_call_removal_holds_on_every_route_with_a_post_call_step(rig: Rig
 
 @pytest.mark.parametrize(
     "route,marker",
-    [(BEDROCK_CONVERSE, BAD_JSON), (BEDROCK_CONVERSE_STREAM, PLAIN_TEXT)],
-    ids=["unparsable JSON body", "plain-text answer to a stream request"],
+    [(BEDROCK_CONVERSE, BAD_JSON), (BEDROCK_CONVERSE_FLAGGED_STREAM, PLAIN_TEXT)],
+    ids=["unparsable JSON body", "plain-text answer to a body flagged as a stream"],
 )
 def test_a_router_model_pass_through_answered_without_the_post_call_step_stamps_the_values(
     rig: Rig, route: Route, marker: str
