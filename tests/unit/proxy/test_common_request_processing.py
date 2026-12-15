@@ -5411,6 +5411,17 @@ class TestHandleLLMApiExceptionDictDetail:
         assert "/etc/litellm/secrets/db.yaml" not in proxy_exc.message
         assert "REDACTED" in proxy_exc.message
 
+    async def test_attribute_error_redacts_internal_details_from_client_message(self) -> None:
+        exc: Final = AttributeError(
+            "'NoneType' object has no attribute 'get' at http://10.12.0.7:8443 in /srv/app/handler.py"
+        )
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.message.startswith("Invalid request format: ")
+        assert "10.12.0.7" not in proxy_exc.message
+        assert "/srv/app/handler.py" not in proxy_exc.message
+        assert "REDACTED" in proxy_exc.message
+
     async def test_already_normalized_proxy_exception_is_honored(self):
         """A ProxyException raised mid-request (e.g. a guardrail block) is already
         the OpenAI wire format. The funnel must re-raise it untouched instead of
@@ -6406,7 +6417,7 @@ class TestHandleLLMApiExceptionFramingHeaders:
             "set-by-hook"
         ]
 
-    async def test_a_raised_proxy_errors_differently_cased_call_id_gives_way_to_the_logged_one(self) -> None:
+    async def test_a_raised_proxy_error_keeps_its_differently_cased_call_id_beside_the_logged_one(self) -> None:
         from litellm.proxy._types import ProxyException
 
         raised: Final = ProxyException(
@@ -6416,6 +6427,7 @@ class TestHandleLLMApiExceptionFramingHeaders:
         proxy_exc: Final = await self._invoke(raised, data={"litellm_call_id": "logged-call-id"})
 
         assert {name: value for name, value in proxy_exc.headers.items() if name.lower() == "x-litellm-call-id"} == {
+            "X-Litellm-Call-Id": "hook-call-id",
             "x-litellm-call-id": "logged-call-id",
         }
 

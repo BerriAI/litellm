@@ -115,7 +115,6 @@ from litellm.litellm_core_utils.core_helpers import (
     finite_cost,
     get_or_create_metadata_bucket,
     has_attributes,
-    http_error_status,
     independent_snapshot,
     is_expected_client_error,
     map_finish_reason,
@@ -6010,11 +6009,15 @@ class ProxyBaseLLMRequestProcessing:
         callback_headers: Final = await self._failure_response_headers_from_hook(user_api_key_dict, proxy_logging_obj)
         relayed_headers: Final = _relayed_failure_headers(failure)
         proxy_set_headers: Final = _safe_proxy_set_headers({**custom_headers, **callback_headers})
-        safe_headers: Final = under_caller_headers(relayed_headers, proxy_set_headers)
+        safe_headers: Final = (
+            {**relayed_headers, **proxy_set_headers}
+            if isinstance(failure, ProxyException)
+            else under_caller_headers(relayed_headers, proxy_set_headers)
+        )
 
         self._apply_router_cooldown_retry_after(safe_headers, failure)
 
-        if isinstance(failure, ProxyException) and http_error_status(failure.code) is not None:
+        if isinstance(failure, ProxyException):
             failure.headers = safe_headers
             raise failure
 
@@ -6041,7 +6044,7 @@ class ProxyBaseLLMRequestProcessing:
 
         if has_attribute_error:
             raise ProxyException(
-                message=f"Invalid request format: {error_msg}",
+                message=f"Invalid request format: {redact_internal_details_from_client_message(error_msg)}",
                 type="invalid_request_error",
                 param=None,
                 code=status.HTTP_400_BAD_REQUEST,

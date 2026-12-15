@@ -1032,7 +1032,7 @@ def test_failed_image_request_that_billed_nothing_reports_no_cost(
 
     assert response.status_code == 429, response.text
     assert "x-litellm-call-id" in response.headers
-    assert float(response.headers.get("x-litellm-response-cost", "0")) == 0
+    assert response.headers["x-litellm-response-cost"] == "0"
 
 
 @pytest.mark.parametrize(
@@ -1520,7 +1520,7 @@ def test_image_request_preserves_raised_proxy_exception_fields(
 
     assert response.status_code == 422, response.text
     assert response.headers.get("retry-after") == "9"
-    assert response.headers.get_list("x-litellm-call-id") == ["current-call"]
+    assert sorted(response.headers.get_list("x-litellm-call-id")) == ["current-call", "other-call"]
     error: Final = response.json()["error"]
     assert error["message"] == "proxy rewritten"
     assert error["provider_specific_fields"] == {"moderation_stage": "input"}

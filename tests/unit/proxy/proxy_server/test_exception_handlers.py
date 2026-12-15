@@ -184,20 +184,8 @@ async def test_openai_exception_handler_returns_mapped_payload():
 
 
 @pytest.mark.asyncio
-async def test_openai_exception_handler_invalid_empty_code_defaults_to_500():
-    """openai_exception_handler falls back to 500 when ``code`` is falsy.
-
-    Constructing via __new__ bypasses __init__ — the production __init__ always
-    coerces None to the string "None", which is truthy. To exercise the falsy
-    fallback branch we hand-craft an exception with an empty code."""
-    exc = ProxyException.__new__(ProxyException)
-    exc.message = "boom"
-    exc.type = "server_error"
-    exc.param = None
-    exc.openai_code = None
-    exc.code = ""
-    exc.headers = {}
-    exc.provider_specific_fields = None
+async def test_openai_exception_handler_answers_an_error_raised_without_a_status_as_json_500():
+    exc = ProxyException(message="guardrail rejected the prompt", type="server_error", param=None)
     request = _make_request()
 
     response = await openai_exception_handler(request=request, exc=exc)
@@ -206,10 +194,10 @@ async def test_openai_exception_handler_invalid_empty_code_defaults_to_500():
     assert response.status_code == 500
     assert body == {
         "error": {
-            "message": "boom",
+            "message": "guardrail rejected the prompt",
             "type": "server_error",
             "param": None,
-            "code": "",
+            "code": "500",
         }
     }
 
