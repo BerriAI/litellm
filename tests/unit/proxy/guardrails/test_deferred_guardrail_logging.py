@@ -437,16 +437,17 @@ async def test_deferred_anthropic_messages_bridged_to_the_responses_api_logs_the
 
 
 _REPLY_DELTAS_BEFORE_THE_SAMPLED_FINISH_CHUNK: Final = ("pi", "ne", "ap", "ple")
-_REPLY: Final = "".join(_REPLY_DELTAS_BEFORE_THE_SAMPLED_FINISH_CHUNK)
 
 
-def _responses_sse_stream(usage: Mapping[str, object]) -> httpx.Response:
+def _responses_sse_stream(
+    usage: Mapping[str, object], deltas: tuple[str, ...] = _REPLY_DELTAS_BEFORE_THE_SAMPLED_FINISH_CHUNK
+) -> httpx.Response:
     message: Final = {
         "id": "msg_bridged",
         "type": "message",
         "role": "assistant",
         "status": "completed",
-        "content": [{"type": "output_text", "text": _REPLY, "annotations": []}],
+        "content": [{"type": "output_text", "text": "".join(deltas), "annotations": []}],
     }
     completed: Final = {
         "id": "resp_bridged",
@@ -468,7 +469,7 @@ def _responses_sse_stream(usage: Mapping[str, object]) -> httpx.Response:
                 "content_index": 0,
                 "delta": delta,
             }
-            for delta in _REPLY_DELTAS_BEFORE_THE_SAMPLED_FINISH_CHUNK
+            for delta in deltas
         ),
         {"type": "response.completed", "response": completed},
     )
@@ -483,7 +484,7 @@ def _chat_delta(index: int, content: str) -> Mapping[str, str]:
     return {"role": "assistant", "content": content} if index == 0 else {"content": content}
 
 
-def _chat_sse_stream() -> httpx.Response:
+def _chat_sse_stream(deltas: tuple[str, ...] = _REPLY_DELTAS_BEFORE_THE_SAMPLED_FINISH_CHUNK) -> httpx.Response:
     chunk: Final[Mapping[str, object]] = {
         "id": "chatcmpl-plain",
         "object": "chat.completion.chunk",
@@ -493,7 +494,7 @@ def _chat_sse_stream() -> httpx.Response:
     events: Final[tuple[Mapping[str, object], ...]] = (
         *(
             {**chunk, "choices": [{"index": 0, "delta": _chat_delta(index, delta), "finish_reason": None}]}
-            for index, delta in enumerate(_REPLY_DELTAS_BEFORE_THE_SAMPLED_FINISH_CHUNK)
+            for index, delta in enumerate(deltas)
         ),
         {**chunk, "choices": [{"index": 0, "delta": {"content": None}, "finish_reason": "stop"}]},
         {**chunk, "choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18}},
@@ -792,6 +793,88 @@ async def test_a_chat_stream_a_guardrail_blocks_with_an_in_stream_error_logs_one
         for row in stream.rows
     ] == [("failure", [("block-pineapple", "guardrail_intervened")])]
     assert (stream.failures, stream.logging_worker_errors) == (("HTTPException",), ())
+
+
+_REPLY_PAST_THE_NEXT_SAMPLED_CHUNK: Final = (
+    *_REPLY_DELTAS_BEFORE_THE_SAMPLED_FINISH_CHUNK,
+    " is",
+    " a",
+    " fruit",
+    " that",
+    " grows",
+    " on",
+    " the",
+    " ground",
+)
+
+
+async def _stream_guarded_messages(
+    bridged_to: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> tuple[StandardLoggingPayload, ...]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", bridged_to == "chat_completions")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=_responses_sse_stream(_REPORTED_USAGE, _REPLY_PAST_THE_NEXT_SAMPLED_CHUNK)
+    )
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=_chat_sse_stream(_REPLY_PAST_THE_NEXT_SAMPLED_CHUNK)
+    )
+    monkeypatch.setattr(litellm, "callbacks", list(_stream_guardrails("blocked_with_custom_code_block")))
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    recorder: Final = _SpendRowRecorder()
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=f"guarded-messages-{bridged_to}",
+        function_id="guarded-messages",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/messages")
+    response: Final = await litellm.anthropic_messages(
+        model="openai/gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+        stream=True,
+        api_key="<API_KEY>",
+        litellm_logging_obj=logging_obj,
+    )
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        response, "anthropic_messages", user_api_key_dict, logging_obj
+    )
+    GLOBAL_LOGGING_WORKER.start()
+    running_before: Final = frozenset(asyncio.all_tasks())
+    frames: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        response, user_api_key_dict, request_data, proxy_logging
+    )
+    _ = [frame async for frame in frames]
+    await _settle_stream_logging(running_before)
+    return recorder.rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridged_to", ["chat_completions", "responses"])
+async def test_an_anthropic_messages_stream_a_guardrail_blocks_in_stream_bills_its_prompt_like_a_chat_stream(
+    bridged_to: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chat_rows: Final = (
+        await _stream_guarded_chat(
+            "gpt-4o-mini", "blocked_with_custom_code_block", _REPORTED_USAGE, respx_mock, monkeypatch
+        )
+    ).rows
+    messages_rows: Final = await _stream_guarded_messages(bridged_to, respx_mock, monkeypatch)
+
+    assert [(row["status"], row["prompt_tokens"]) for row in messages_rows] == [
+        (row["status"], row["prompt_tokens"]) for row in chat_rows
+    ]
+    assert [row["prompt_tokens"] > 0 for row in messages_rows] == [True]
 
 
 @pytest.mark.asyncio

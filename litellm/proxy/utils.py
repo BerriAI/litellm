@@ -112,7 +112,11 @@ from litellm.proxy.common_utils.openai_error_payload import (
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
-from litellm.responses.streaming_iterator import spawn_logging_task
+from litellm.responses.streaming_iterator import (
+    partial_responses_incomplete_event_on_disconnect,
+    spawn_logging_task,
+)
+from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.model_listing import ModelInfoResponse
 from litellm.types.utils import (
@@ -400,7 +404,7 @@ from litellm.repositories.verification_token_repository import (
 from litellm.router_attempt import for_requested_model
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES
-from litellm.types.llms.openai import ResponsesAPIResponse
+from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse
 from litellm.types.mcp import (
     MCPDuringCallResponseObject,
     MCPPreCallRequestObject,
@@ -6806,7 +6810,12 @@ class ProxyLogging:
         if read_tap is not None:
             if not ProxyLogging._refuse_messages_stream(request_data, error):
                 return None
-            return partial(ProxyLogging._bill_read_messages_stream, request_data, read_tap=read_tap)
+            return partial(
+                ProxyLogging._bill_read_messages_stream,
+                request_data,
+                read_tap=read_tap,
+                provider_stream=provider_stream,
+            )
         if not ProxyLogging._refuse_cut_off_chat_stream(request_data, error, provider_stream):
             return None
         return partial(ProxyLogging._bill_cut_off_chat_stream, provider_stream)
@@ -6906,7 +6915,47 @@ class ProxyLogging:
         return assembled if isinstance(assembled, ModelResponse) else None
 
     @staticmethod
+    def _bill_cut_off_responses_stream(cut_off: ResponseIncompleteEvent, logging_obj: Logging) -> None:
+        usage: Final = cut_off.response.usage
+        if usage is None:
+            return
+        served_tier: Final[object] = getattr(cut_off.response, "service_tier", None)
+        logging_obj.record_assembled_response_for_failure(
+            ModelResponse(
+                model=cut_off.response.model,
+                usage=ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage),
+                service_tier=served_tier if isinstance(served_tier, str) else None,
+            )
+        )
+
+    @staticmethod
     async def _bill_read_messages_stream(
+        request_data: Mapping[str, object],
+        logging_obj: Logging,
+        read_tap: "_ReadBytesTap[object]",
+        provider_stream: object,
+    ) -> None:
+        """A /v1/messages stream bridged to another API bills what its inner stream counted, since the bridge's
+        message_start reports no input tokens, and a native one bills the bytes the hooks read."""
+        try:
+            await read_tap.aclose()
+        except Exception as exc:  # noqa: BLE001  # closing is best-effort, so the refusal still reaches the client
+            verbose_proxy_logger.warning(
+                "Closing a refused /v1/messages stream failed: %s(%s)", type(exc).__name__, exc
+            )
+        cut_off_responses: Final = await offload_token_count(partial_responses_incomplete_event_on_disconnect)(
+            provider_stream
+        )
+        if cut_off_responses is not None:
+            ProxyLogging._bill_cut_off_responses_stream(cut_off_responses, logging_obj)
+            return
+        if isinstance(getattr(provider_stream, "chunks", None), list):
+            await ProxyLogging._bill_cut_off_chat_stream(provider_stream, logging_obj)
+            return
+        await ProxyLogging._bill_read_messages_bytes(request_data, logging_obj, read_tap)
+
+    @staticmethod
+    async def _bill_read_messages_bytes(
         request_data: Mapping[str, object], logging_obj: Logging, read_tap: "_ReadBytesTap[object]"
     ) -> None:
         from litellm.litellm_core_utils.asyncify import asyncify
@@ -6914,12 +6963,6 @@ class ProxyLogging:
             AnthropicPassthroughLoggingHandler,
         )
 
-        try:
-            await read_tap.aclose()
-        except Exception as exc:  # noqa: BLE001  # closing is best-effort, so the refusal still reaches the client
-            verbose_proxy_logger.warning(
-                "Closing a refused /v1/messages stream failed: %s(%s)", type(exc).__name__, exc
-            )
         pricing_request: Final[Mapping[str, object]] = (
             {"speed": request_data["speed"]} if "speed" in request_data else {}
         )
