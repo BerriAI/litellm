@@ -15,8 +15,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import single_log_line
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.mcp_server.auth.auth_profile_grants import caller_auth_profile_grants
-from litellm.proxy.mcp_server.auth_profiles import profile_credentials_error
-from litellm.types.mcp import MCPAuth, MCPTransport
+from litellm.proxy.mcp_server.auth_profiles import profile_credentials_error, supports_profile_transport, takes_profiles
+from litellm.types.mcp import MCPAuth
 from litellm.types.mcp_server.auth_profile import (
     RESERVED_PROFILE_ID,
     ClientCredentialsAuthProfile,
@@ -145,15 +145,28 @@ def has_auth_profiles(server: MCPServer) -> bool:
     return server.additional_auth is not None or server.auth_profiles_unreadable
 
 
-def _takes_profiles(server: MCPServer) -> bool:
-    return server.transport != MCPTransport.stdio and not server.is_byok and not server.spec_path
-
-
 def select_auth_profile(server: MCPServer, carriers: Sequence[ProfileGrants]) -> MCPAuthProfile | ProfileRefusal | None:
     granted: Final = next((carrier[server.server_id] for carrier in carriers if server.server_id in carrier), None)
     if granted is None or profile_id_key(granted) == RESERVED_PROFILE_ID:
         return None
-    if not _takes_profiles(server):
+    if server.additional_auth is None and supports_profile_transport(
+        transport=server.transport, is_byok=server.is_byok, spec_path=server.spec_path
+    ):
+        if server.auth_profiles_unreadable:
+            return UnreadableProfiles(server.server_id, granted)
+        return MissingProfile(server.server_id, granted)
+
+    from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # the manager imports this module
+        is_legacy_upstream_delegate,
+    )
+
+    if not takes_profiles(
+        transport=server.transport,
+        is_byok=server.is_byok,
+        spec_path=server.spec_path,
+        auth_type=server.auth_type,
+        delegated=server.is_oauth_passthrough or is_legacy_upstream_delegate(server),
+    ):
         return UnsupportedProfileHost(server.server_id, granted)
     if server.auth_profiles_unreadable:
         return UnreadableProfiles(server.server_id, granted)
