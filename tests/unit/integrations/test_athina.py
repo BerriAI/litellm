@@ -1,10 +1,15 @@
 import datetime
 import json
 import unittest
+from typing import Final
 from unittest.mock import ANY, MagicMock, patch
 
+import httpx
+import pytest
 
+import litellm
 from litellm.integrations.athina import AthinaLogger
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
 
 class TestAthinaLogger(unittest.TestCase):
@@ -209,6 +214,42 @@ class TestAthinaLogger(unittest.TestCase):
             sent_data["tools"],
             [{"type": "function", "function": {"name": "get_weather"}}],
         )
+
+
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}
+_CALL_TIME: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+def test_athina_prompt_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip_files: bool, logged_content: list[dict[str, object]]
+) -> None:
+    sent: Final[list[bytes]] = []
+
+    def athina(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, text="logged")
+
+    monkeypatch.setenv("ATHINA_API_KEY", "test-api-key")
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    monkeypatch.setattr(
+        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(athina)))
+    )
+    logged: Final[list[str]] = []
+    kwargs: Final = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}],
+        "stream": False,
+    }
+
+    AthinaLogger().log_event(kwargs, None, _CALL_TIME, _CALL_TIME, logged.append)
+
+    assert len(sent) == 1, logged
+    assert json.loads(sent[0])["prompt"] == [{"role": "user", "content": logged_content}]
 
 
 if __name__ == "__main__":

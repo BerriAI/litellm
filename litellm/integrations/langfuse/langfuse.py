@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
 
 from packaging.version import Version
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -32,6 +33,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_langfuse_environment_value,
 )
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.redact_messages import redact_user_api_key_info
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 from litellm.responses.utils import ResponseAPILoggingUtils
@@ -63,6 +65,7 @@ else:
 _DENIED_STEERING_KEYS: Final = frozenset({"headers", "endpoint", "caching_groups", "previous_models"})
 _NO_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
 _REDACTED_PROXY_HEADERS: Final[frozenset[str]] = frozenset({"authorization", "cookie", "referer"})
+_REQUEST_MESSAGES: Final = TypeAdapter(object)
 
 
 def _object_mapping(value: object) -> Mapping[str, object] | None:
@@ -553,7 +556,9 @@ class LangFuseLogger:
             metadata = self.add_metadata_from_header(litellm_params, metadata)
             optional_params: Final = safe_deep_copy(kwargs.get("optional_params", {}))
 
-            prompt: Final = {"messages": kwargs.get("messages")}
+            prompt: Final = {
+                "messages": logged_request_messages(_REQUEST_MESSAGES.validate_python(kwargs.get("messages")))
+            }
 
             functions: Final = optional_params.pop("functions", None)
             tools: Final = optional_params.pop("tools", None)

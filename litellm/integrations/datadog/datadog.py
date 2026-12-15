@@ -44,6 +44,7 @@ from litellm.integrations.datadog.datadog_mock_client import (
 )
 from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.litellm_core_utils.dd_tracing import tracer
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
@@ -726,7 +727,7 @@ class DataDogLogger(
 
         litellm_params: Final = require_get(kwargs.get("litellm_params", {}))
         metadata: Final = litellm_params.get("metadata", {}) or {}  # if litellm_params['metadata'] == None
-        messages: Final = kwargs.get("messages")
+        messages: Final = logged_request_messages(kwargs.get("messages"))
         optional_params: Final = kwargs.get("optional_params", {})
         call_type: Final = kwargs.get("call_type", "litellm.completion")
         cache_hit: Final = kwargs.get("cache_hit", False)

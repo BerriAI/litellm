@@ -2,7 +2,12 @@ import datetime
 from collections.abc import Callable
 from typing import Final
 
+from pydantic import TypeAdapter
+
 import litellm
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
+
+_REQUEST_MESSAGES: Final = TypeAdapter(object)
 
 
 class AthinaLogger:
@@ -63,7 +68,9 @@ class AthinaLogger:
                 data["response_time"] = int((end_time - start_time).total_seconds() * 1000)
 
             if "messages" in kwargs:
-                data["prompt"] = kwargs.get("messages", None)
+                data["prompt"] = logged_request_messages(
+                    _REQUEST_MESSAGES.validate_python(kwargs.get("messages", None))
+                )
 
             # Directly add tools or functions if present
             optional_params: Final = kwargs.get("optional_params", {})

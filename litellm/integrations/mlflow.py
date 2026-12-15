@@ -7,6 +7,7 @@ from typing import Final, Protocol
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, iter_items, require_attributes, require_get
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 
 
 class _ChoiceWithMessage(Protocol):
@@ -259,7 +260,7 @@ class MlflowLogger(CustomLogger):
 
     def _construct_input(self, kwargs: Mapping[str, object]) -> Mapping[str, object]:
         """Construct span inputs with optional parameters"""
-        inputs: Final = {"messages": kwargs.get("messages")}
+        inputs: Final = {"messages": logged_request_messages(kwargs.get("messages"))}
         if tools := kwargs.get("tools"):
             inputs["tools"] = tools
 

@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
 )
 from litellm.litellm_core_utils.core_helpers import safe_deep_copy
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
@@ -1069,7 +1070,7 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
             "startTime": _start,
             "endTime": _start,
             "completionStartTime": _start,
-            "messages": call_details.get("messages") or (),
+            "messages": logged_request_messages(call_details.get("messages")) or (),
             "metadata": cls._caller_metadata(user_api_key_dict),
             "status": "failure",
         }
