@@ -1322,7 +1322,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     ) -> list[PresidioAnalyzeResponseItem]:
         metadata: Final = request_data.get("metadata")
         pii_tokens: Final = metadata.get("pii_tokens") if isinstance(metadata, dict) else None
-        restored_values: Final = set(pii_tokens.values()) if isinstance(pii_tokens, dict) else set()
+        # Client-supplied metadata may hold non-string values, and only
+        # strings can be restored PII. Ignoring the rest keeps a crafted
+        # token map from crashing masking into the fail-open stream path.
+        restored_values: Final = (
+            {value for value in pii_tokens.values() if isinstance(value, str)}
+            if isinstance(pii_tokens, dict)
+            else set()
+        )
         if not restored_values:
             return analyze_results
 
@@ -1675,6 +1682,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         when multiple tokens share a common prefix.
         """
         for token, original_text in pii_tokens.items():
+            if not isinstance(original_text, str):
+                continue
             if token in text:
                 text = text.replace(token, original_text)
             else:
