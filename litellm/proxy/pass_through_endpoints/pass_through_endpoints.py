@@ -62,6 +62,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
+    PASS_THROUGH_HEADER_PREFIX,
     PASSTHROUGH_UPSTREAM_ERROR_BODY_MAX_LOG_CHARS,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_BY_LITELLM,
@@ -3212,7 +3213,9 @@ async def _relay_request_headers(
     )
     filtered_headers: Final = upstream_headers_filter(forwarded_headers)
     return (
-        filtered_headers if preserve_trace_context else _with_trace_context(filtered_headers, parent_span=parent_span)
+        filtered_headers
+        if preserve_trace_context
+        else _with_trace_context(filtered_headers, parent_span=parent_span, inbound=cached)
     )
 
 
@@ -3230,12 +3233,29 @@ def _with_caller_trace_headers(
     }
 
 
-def _with_trace_context(headers: Mapping[str, str], parent_span: object) -> dict[str, str]:
+def _with_trace_context(
+    headers: Mapping[str, str], parent_span: object, inbound: Mapping[str, str] = MappingProxyType({})
+) -> dict[str, str]:
     try:
         from litellm.integrations.otel.plumbing.context import inject_trace_context
+        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
     except ImportError:
         return dict(headers)
-    return inject_trace_context(headers, parent_span=parent_span)
+    return inject_trace_context(
+        headers,
+        parent_span=parent_span,
+        ignored=_callers_trace_context(inbound) if ignores_context_propagation() else MappingProxyType({}),
+    )
+
+
+def _callers_trace_context(inbound: Mapping[str, str]) -> Mapping[str, str]:
+    """The caller's ``traceparent`` and ``tracestate``, less any the caller also sends upstream on purpose through an
+    ``x-pass-`` header of the same name."""
+    return {
+        name: inbound[name]
+        for name in ("traceparent", "tracestate")
+        if name in inbound and PASS_THROUGH_HEADER_PREFIX + name not in inbound
+    }
 
 
 @dataclass(frozen=True, slots=True)
