@@ -185,8 +185,12 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   every HTTP server span as the root of a new trace, lets a `trace_id` in the request metadata name
   the Langfuse trace, swaps a caller `traceparent` that a pass-through relay copied upstream for
   the proxy's own, keeps the MCP SDK's spans off a message's `_meta` trace context, and runs the
-  request without the caller's `baggage` (`_WithoutCallerBaggage` in `mount.py`), so none of it becomes
-  a span attribute or the request's `user.id`. This package does **not** create
+  request without the caller's `baggage` (`_WithoutCallerBaggage` in `mount.py`), so the baggage
+  processor copies none of its entries onto spans and its `user.id` does not name the request's user.
+  LiteLLM's own request fields still read those headers as they do with the flag off: the request
+  trace ID takes the `traceparent` trace ID, a baggage `session.id` sets the session ID that spans
+  carry as `gen_ai.conversation.id`, and `request_tag_mappings` still map baggage entries to request
+  tags. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
   response header (`trace_response.py`). A relayed upstream `traceresponse` is
