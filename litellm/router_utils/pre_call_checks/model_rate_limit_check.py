@@ -42,6 +42,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     io_token_pre_call_check,
     io_token_reconcile_success,
     io_token_refund_failure,
+    pick_input_is_sized_before_the_call,
 )
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.responses.streaming_websocket import ResponsesClientWebSocket
@@ -165,7 +166,9 @@ class ModelRateLimitingCheck(CustomLogger):
         if request_kwargs.get("previous_response_id"):
             return False
         return _opens_a_socket_turn(request_kwargs) or (
-            "websocket" not in request_kwargs and any(map(request_kwargs.get, ("messages", "prompt", "input")))
+            pick_input_is_sized_before_the_call()
+            and "websocket" not in request_kwargs
+            and any(map(request_kwargs.get, ("messages", "prompt", "input")))
         )
 
     async def async_filter_deployments(

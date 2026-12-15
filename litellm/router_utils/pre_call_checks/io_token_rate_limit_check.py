@@ -17,7 +17,7 @@ import contextvars
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Generator, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from functools import partial
@@ -130,6 +130,24 @@ def set_io_token_rate_limit_request_kwargs(
     )
 
 
+_pick_input_sized_before_the_call: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "pick_input_sized_before_the_call", default=False
+)
+
+
+@contextlib.contextmanager
+def pick_input_sized_before_the_call(sized: bool) -> Generator[None]:
+    token: Final = _pick_input_sized_before_the_call.set(sized)
+    try:
+        yield
+    finally:
+        _pick_input_sized_before_the_call.reset(token)
+
+
+def pick_input_is_sized_before_the_call() -> bool:
+    return _pick_input_sized_before_the_call.get()
+
+
 def get_io_token_rate_limit_request_kwargs() -> dict[str, object] | None:
     request: Final = _io_token_rate_limit_request.get()
     return None if request is None else request.kwargs
@@ -236,6 +254,7 @@ def _estimate_input_tokens(
             request_input,
             partial(deployment_backend_models, (deployment,)),
             input_type=embedding_input_type(request_kwargs),
+            unmapped_reads_media=True,
         )
         texts: Final = _countable_texts(text)
         text_tokens: Final = (

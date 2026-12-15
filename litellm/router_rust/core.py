@@ -303,6 +303,7 @@ from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check impor
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     cache_read_tokens,
     io_token_refund_failure,
+    pick_input_sized_before_the_call,
     release_io_token_reservation,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
@@ -6178,7 +6179,8 @@ class _Driver:
         request: Final = self._request
         messages, input = self._plan.pick_input(request, for_context_window=step.get("stage") == "pre_call")
         if step.get("stage") == "callback_filters":
-            answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            with pick_input_sized_before_the_call(self._plan.sizes_itpm_before_the_call):
+                answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             if isinstance(error, Exception):
                 # The try failed with the filter's error: the level raises it if nothing else serves.
                 _ = self._pick_raised(error, logged=True)

@@ -298,6 +298,10 @@ class Plan:
     def itpm_estimated(self, named: Mapping[str, object]) -> Mapping[str, object]:
         return named if self.kind in ("text", "embedding") else {}
 
+    @property
+    def sizes_itpm_before_the_call(self) -> bool:
+        return self.kind in ("chat", "text", "embedding", "generic")
+
     def pick_input(self, request: Mapping[str, object], *, for_context_window: bool = False) -> tuple[object, object]:
         """The ``messages`` and ``input`` the endpoint's attempt helper hands its pick, which every
         selection stage reads: the pre-call checks run when either is set."""

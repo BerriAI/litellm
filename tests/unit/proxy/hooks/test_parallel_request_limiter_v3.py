@@ -1643,6 +1643,35 @@ async def test_an_image_a_jina_model_bills_by_its_pixels_is_refused_past_the_key
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "hosted_vllm/litellm-unmapped-text-embedder",
+        "openrouter/litellm-unmapped-text-embedder",
+        "litellm_proxy/litellm-unmapped-text-embedder",
+    ],
+)
+async def test_a_data_uri_to_an_embedding_model_the_cost_map_lacks_is_refused_past_the_key_tpm_limit_as_text(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.delenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", raising=False)
+    cache: Final = DualCache()
+    handler: Final = NativeLimiter(
+        internal_usage_cache=InternalUsageCache(cache), media_model_resolver=lambda _model, _team_id: (backend,)
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token(f"unmapped-{backend}"), tpm_limit=1_000),
+            cache=cache,
+            data={"model": "unmapped-embedder", "input": [_png_data_uri(40, 40, 4_800)]},
+            call_type="aembedding",
+        )
+
+    assert exc_info.value.status_code == 429
+
+
+@pytest.mark.asyncio
 async def test_a_data_uri_empiriolabs_reads_as_a_plain_string_is_refused_past_the_key_tpm_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

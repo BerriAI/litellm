@@ -6,6 +6,7 @@ import math
 import re
 import struct
 import threading
+import time
 from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -20,6 +21,7 @@ import anyio
 import anyio.lowlevel
 import httpx
 import tiktoken
+from cachetools import TTLCache
 from pydantic import BaseModel, TypeAdapter
 from tiktoken.model import MODEL_TO_ENCODING
 from typing_extensions import ParamSpec, TypeVar
@@ -276,27 +278,44 @@ def get_image_dimensions(
     Returns:
         Tuple[int, int]: The width and height of the image.
     """
-    img_data = None
     if data.startswith(("http://", "https://")):
-        try:
-            client: Final = get_httpx_client()
-            response: Final[httpx.Response] = safe_get(client, data)
-            max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
-            content_length: Final[str | None] = header_value(response.headers, "Content-Length")
-            if content_length is not None and int(content_length) > max_bytes:
-                pass  # skip download; img_data stays None
-            else:
-                body: Final = response.read()
-                if len(body) <= max_bytes:
-                    img_data = body
-        except Exception:
-            pass
-    if img_data is None:
-        # Not a URL or fetch failed — assume base64
-        _header, encoded = data.split(",", 1)
-        img_data = base64.b64decode(encoded)
+        fetched: Final = _cached_url_image_dimensions(data) or _downloaded_image_dimensions(data)
+        if fetched is not None:
+            return fetched
+    _header, encoded = data.split(",", 1)
+    return _image_dimensions_from_bytes(base64.b64decode(encoded))
 
-    return _image_dimensions_from_bytes(img_data)
+
+_IMAGE_DIMENSIONS_BY_URL: Final[TTLCache[str, tuple[int, int]]] = TTLCache(maxsize=200, ttl=600, timer=time.monotonic)
+_IMAGE_DIMENSIONS_BY_URL_LOCK: Final = threading.Lock()
+
+
+def _cached_url_image_dimensions(url: str) -> tuple[int, int] | None:
+    with _IMAGE_DIMENSIONS_BY_URL_LOCK:
+        return _IMAGE_DIMENSIONS_BY_URL.get(url)
+
+
+def _downloaded_image_dimensions(url: str) -> tuple[int, int] | None:
+    body: Final = _downloaded_image(url)
+    if body is None:
+        return None
+    dimensions: Final = _image_dimensions_from_bytes(body)
+    with _IMAGE_DIMENSIONS_BY_URL_LOCK:
+        _IMAGE_DIMENSIONS_BY_URL[url] = dimensions
+    return dimensions
+
+
+def _downloaded_image(url: str) -> bytes | None:
+    max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
+    try:
+        response: Final[httpx.Response] = safe_get(get_httpx_client(), url)
+        content_length: Final[str | None] = header_value(response.headers, "Content-Length")
+        if content_length is not None and int(content_length) > max_bytes:
+            return None
+        body: Final = response.read()
+    except Exception:
+        return None
+    return body if len(body) <= max_bytes else None
 
 
 def _image_dimensions_from_bytes(img_data: bytes) -> tuple[int, int]:
@@ -870,7 +889,7 @@ def _bedrock_data_uri_media_scope(
 
 
 def _data_uri_media_scope(
-    model: str, media: Sequence[Mapping[str, object]], input_type: str | None
+    model: str, media: Sequence[Mapping[str, object]], input_type: str | None, *, unmapped_reads_media: bool
 ) -> _DataUriMediaScope | None:
     from litellm.utils import supports_embedding_image_input
 
@@ -882,7 +901,7 @@ def _data_uri_media_scope(
         return _bedrock_data_uri_media_scope(resolved_model, media, input_type)
     if provider == "jina_ai":
         return "per_item"
-    unmapped: Final = _missing_from_model_map(model)
+    unmapped: Final = unmapped_reads_media and _missing_from_model_map(model)
     if not unmapped and not supports_embedding_image_input(model):
         return None
     match provider:
@@ -908,6 +927,8 @@ def count_embedding_input_tokens(
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None = None,
     input_type: str | None = None,
+    *,
+    unmapped_reads_media: bool = False,
 ) -> tuple[_EmbeddingInputT, int, bool]:
     """The input left to count as text, the tokens of the media priced out of it, and whether it holds media
     no deployment prices, which stays in the text."""
@@ -924,7 +945,7 @@ def count_embedding_input_tokens(
         return value, 0, read_as_text
     models: Final = tuple(media_models())
     scopes: Final[frozenset[_DataUriMediaScope | None]] = frozenset(
-        _data_uri_media_scope(model, media, input_type) for model in models
+        _data_uri_media_scope(model, media, input_type, unmapped_reads_media=unmapped_reads_media) for model in models
     )
     if not _prices_embedding_media(value, models, scopes):
         return value, 0, True
@@ -955,8 +976,12 @@ def split_embedding_input_tokens(
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None = None,
     input_type: str | None = None,
+    *,
+    unmapped_reads_media: bool = False,
 ) -> tuple[_EmbeddingInputT, int]:
-    text, media_tokens, _ = count_embedding_input_tokens(value, media_models, fallback_model, input_type)
+    text, media_tokens, _ = count_embedding_input_tokens(
+        value, media_models, fallback_model, input_type, unmapped_reads_media=unmapped_reads_media
+    )
     return text, media_tokens
 
 

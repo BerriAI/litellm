@@ -2622,6 +2622,31 @@ async def test_a_request_past_one_deployment_s_itpm_on_its_own_is_served_by_a_de
 
 
 @pytest.mark.asyncio
+async def test_an_image_prompt_past_the_first_deployment_s_itpm_still_goes_to_it_since_the_limiter_never_sizes_it() -> (
+    None
+):
+    api_key: Final = f"<API_KEY>-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": "openai/gpt-image-1-mini", "api_key": api_key, "order": order, **limits},
+                "model_info": {"id": f"{name}-{api_key}"},
+            }
+            for name, order, limits in (("itpm-100", 1, {"itpm": 100}), ("unlimited", 2, {}))
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    served: Final = [
+        await router.aimage_generation(model="limited", prompt="word " * 400, mock_response="https://example.com/i.png")
+        for _ in range(5)
+    ]
+
+    assert {response._hidden_params.get("model_id") for response in served} == {f"itpm-100-{api_key}"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("call", [_aembedding, _embedding], ids=lambda call: call.__name__)
 async def test_a_routed_embedding_is_admitted_on_a_deployment_whose_otpm_is_spent(
     call: Callable[[Router, str], Awaitable[object]],
