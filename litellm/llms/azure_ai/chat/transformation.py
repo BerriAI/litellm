@@ -235,8 +235,11 @@ def _catalog_row(key: str) -> Mapping[str, object] | None:
 def _rejects_max_completion_tokens(model: str, base_model: str | None) -> bool:
     names: Final = _capability_models(model, base_model)
     rows: Final = tuple(row for row in (_catalog_row(f"azure_ai/{name}") for name in names) if row is not None)
-    if rows:
-        return any(row.get("supports_max_completion_tokens") is False for row in rows)
+    declared: Final = tuple(
+        flag for flag in (row.get("supports_max_completion_tokens") for row in rows) if isinstance(flag, bool)
+    )
+    if declared:
+        return not all(declared)
     return any(name.rsplit("/", 1)[-1].casefold().startswith(_MISTRAL_MODEL_PREFIXES) for name in names)
 
 

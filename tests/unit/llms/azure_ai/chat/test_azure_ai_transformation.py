@@ -2823,6 +2823,32 @@ def test_a_foundry_mistral_deployment_gets_max_completion_tokens_as_max_tokens(
     assert "max_completion_tokens" not in params
 
 
+@pytest.mark.usefixtures("foundry_catalog")
+@pytest.mark.parametrize(
+    ("declared", "sent_as"),
+    [
+        (MappingProxyType({}), "max_tokens"),
+        (MappingProxyType({"supports_max_completion_tokens": False}), "max_tokens"),
+        (MappingProxyType({"supports_max_completion_tokens": True}), "max_completion_tokens"),
+    ],
+    ids=["undeclared", "declared-unsupported", "declared-supported"],
+)
+def test_a_registered_foundry_mistral_row_decides_the_token_limit_field_only_when_it_declares_support(
+    declared: MappingProxyType[str, bool], sent_as: str
+) -> None:
+    litellm.register_model({"azure_ai/mistral-qa-registered": _foundry_row(**declared)})
+
+    params: Final = litellm.get_optional_params(
+        model="mistral-qa-registered", custom_llm_provider="azure_ai", max_completion_tokens=50
+    )
+
+    assert {name: params.get(name) for name in ("max_tokens", "max_completion_tokens")} == {
+        "max_tokens": None,
+        "max_completion_tokens": None,
+        sent_as: 50,
+    }
+
+
 def test_a_foundry_deployment_outside_the_mistral_family_keeps_max_completion_tokens(
     local_model_cost_map: None,
 ) -> None:
