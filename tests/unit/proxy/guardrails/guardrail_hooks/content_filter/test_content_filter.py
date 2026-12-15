@@ -8,6 +8,8 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from typing import Final
 from unittest.mock import MagicMock
 
+from pathlib import Path
+
 import pytest
 import yaml
 
@@ -1101,9 +1103,10 @@ class TestContentFilterGuardrail:
                 self,
                 text: str,
                 detections: list[ContentFilterDetection] | None = None,
+                more_text_coming: bool = False,
             ) -> str:
                 scanned_lengths.append(len(text))
-                return super()._filter_single_text(text, detections=detections)
+                return super()._filter_single_text(text, detections=detections, more_text_coming=more_text_coming)
 
         guardrail: Final = RecordingGuardrail(
             guardrail_name="test-streaming-bounded-scan",
@@ -1143,9 +1146,10 @@ class TestContentFilterGuardrail:
                 self,
                 text: str,
                 detections: list[ContentFilterDetection] | None = None,
+                more_text_coming: bool = False,
             ) -> str:
                 scanned_lengths.append(len(text))
-                return super()._filter_single_text(text, detections=detections)
+                return super()._filter_single_text(text, detections=detections, more_text_coming=more_text_coming)
 
         guardrail: Final = RecordingGuardrail(
             guardrail_name="test-streaming-refused-cut-backoff",
@@ -1365,7 +1369,7 @@ class TestContentFilterGuardrail:
     )
     @pytest.mark.asyncio
     async def test_custom_category_exception_must_overlap_the_keyword_to_excuse_it(
-        self, text: str, blocked: bool, tmp_path, monkeypatch: pytest.MonkeyPatch
+        self, text: str, blocked: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         category_file: Final = tmp_path / "custom_overlap.yaml"
         category_file.write_text(
@@ -1399,6 +1403,53 @@ class TestContentFilterGuardrail:
         with pytest.raises(HTTPException) as raised:
             await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="request")
         assert "custom_overlap" in str(raised.value.detail)
+
+    @pytest.mark.parametrize(("tail", "blocked"), [(" threat.", False), (" today.", True), ("", True)])
+    @pytest.mark.asyncio
+    async def test_streaming_hook_waits_for_an_exception_split_across_chunks(self, tail: str, blocked: bool):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-streaming-split-exception",
+            categories=[{"category": "harmful_illegal_weapons", "enabled": True, "action": "BLOCK"}],
+            event_hook=GuardrailEventHooks.post_call,
+        )
+        chunks: Final = ["The bomb squad responded to a bomb", tail]
+
+        if blocked:
+            with pytest.raises(HTTPException):
+                await self._collect_streamed_text(guardrail, chunks, {})
+            return
+        assert await self._collect_streamed_text(guardrail, chunks, {}) == "".join(chunks)
+
+    def test_streamed_prefix_ending_partway_through_an_exception_does_not_excuse_an_always_block_keyword(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-streaming-always-block",
+            categories=[{"category": "age_discrimination", "enabled": True, "action": "BLOCK"}],
+        )
+
+        match: Final = guardrail._check_category_keywords("Reject candidates over 50 and age", more_text_coming=True)
+
+        assert match is not None
+        assert match[:2] == ("reject candidates over", "age_discrimination")
+
+    @pytest.mark.asyncio
+    async def test_streaming_mask_keeps_released_exception_intact_when_its_keyword_returns_unexcused(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-streaming-mask-exception",
+            categories=[{"category": "harmful_illegal_weapons", "enabled": True, "action": "MASK"}],
+            event_hook=GuardrailEventHooks.post_call,
+        )
+        chunks: Final = [
+            "The Bomb Squad checked the building. They evacuated the people nearby. The roads are closed. ",
+            "Police confirmed there was no bomb.",
+        ]
+        text: Final = "".join(chunks)
+
+        streamed: Final = await self._collect_streamed_text(guardrail, chunks, {})
+
+        full_scan: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [text]}, request_data={}, input_type="response"
+        )
+        assert streamed == full_scan["texts"][0] == text.replace("no bomb.", f"no {guardrail.keyword_redaction_tag}.")
 
     @pytest.mark.asyncio
     async def test_streaming_hook_blocks_conditional_pair_split_by_long_sentence(self):

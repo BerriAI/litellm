@@ -241,6 +241,10 @@ async def _stream_then_end_of_stream_chunk(
         yield held_item, False
 
 
+def _unfinished_prefix_len(text: str, phrase: str) -> int:
+    return next((size for size in range(len(phrase) - 1, 0, -1) if text.endswith(phrase[:size])), 0)
+
+
 @dataclass(frozen=True, slots=True)
 class _StreamedScanPlan:
     context_chars: int
@@ -1226,34 +1230,31 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return None
 
-    def _keyword_matches(self, keyword: str, text_lower: str) -> tuple[re.Match[str], ...]:
+    def _keyword_found(self, keyword: str, text_lower: str) -> bool:
         pattern: Final = self._keyword_to_regex_pattern(keyword)
-        return tuple(re.finditer(pattern if " " in keyword else rf"\b{pattern}\b", text_lower))
+        return re.search(pattern if " " in keyword else rf"\b{pattern}\b", text_lower) is not None
 
-    def _exception_reach(self, text_lower: str, category: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    def _without_exceptions(self, text: str, more_text_coming: bool, category: str) -> str:
         """
-        Where the category's exception phrases sit in the text: each occurrence's start, in order,
-        paired with the furthest end reached by any occurrence up to and including it.
+        The text with the category's exception phrases blanked out, keeping its length, so a keyword
+        an exception phrase overlaps is no longer found. While more text is coming, the start of a
+        phrase the text ends partway through is blanked too.
         """
         category_obj: Final = self.loaded_categories.get(category)
         if category_obj is None or not category_obj.exceptions:
-            return (), ()
+            return text
         phrases: Final = "|".join(
             re.escape(phrase) for phrase in sorted(category_obj.exceptions, key=len, reverse=True)
         )
-        spans: Final = tuple(found.span(1) for found in re.finditer(f"(?=({phrases}))", text_lower))
-        return tuple(start for start, _ in spans), tuple(itertools.accumulate((end for _, end in spans), max))
-
-    @staticmethod
-    def _has_unexcused_match(
-        matches: Iterable[re.Match[str]], starts: Sequence[int], furthest_ends: Sequence[int]
-    ) -> bool:
-        return any(
-            (before := bisect.bisect_left(starts, match.end())) == 0 or furthest_ends[before - 1] <= match.start()
-            for match in matches
+        blanked: Final = re.sub(phrases, lambda found: " " * len(found.group()), text, flags=re.IGNORECASE)
+        cut: Final = (
+            max(map(partial(_unfinished_prefix_len, text.lower()), category_obj.exceptions)) if more_text_coming else 0
         )
+        return blanked[: len(blanked) - cut] + " " * cut
 
-    def _check_category_keywords(self, text: str) -> tuple[str, str, str, ContentFilterAction] | None:
+    def _check_category_keywords(
+        self, text: str, more_text_coming: bool = False
+    ) -> tuple[str, str, str, ContentFilterAction] | None:
         """
         Check text for category keywords.
 
@@ -1262,21 +1263,22 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         Args:
             text: Text to check
+            more_text_coming: The text is a streamed prefix, so an exception phrase cut off at its end may complete
 
         Returns:
             Tuple of (keyword, category, severity, action) if match found, None otherwise
         """
         text_lower: Final = text.lower()
-        exception_reach: Final = cache(partial(self._exception_reach, text_lower))
+        unexcused_text: Final = cache(partial(self._without_exceptions, text_lower))
 
         for keyword, (category, severity, action) in self.always_block_category_keywords.items():
-            if self._keyword_matches(keyword, text_lower) and not exception_reach(category)[0]:
+            if self._keyword_found(keyword, text_lower) and unexcused_text(False, category) == text_lower:
                 verbose_proxy_logger.debug("Always-block keyword '%s' found in category '%s'", keyword, category)
                 return (keyword, category, severity, action)
 
         for keyword, (category, severity, action) in self.category_keywords.items():
-            if (matches := self._keyword_matches(keyword, text_lower)) and self._has_unexcused_match(
-                matches, *exception_reach(category)
+            if self._keyword_found(keyword, text_lower) and self._keyword_found(
+                keyword, unexcused_text(more_text_coming, category)
             ):
                 verbose_proxy_logger.debug(
                     "Category keyword '%s' found in category '%s' with severity %s", keyword, category, severity
@@ -1406,9 +1408,14 @@ class ContentFilterGuardrail(CustomGuardrail):
             )
         elif action == ContentFilterAction.MASK:
             keyword_pattern_for_masking: Final = self._keyword_to_regex_pattern(keyword)
+            unexcused_text: Final = self._without_exceptions(text, False, category_name)
             text = re.sub(
                 keyword_pattern_for_masking,
-                self.keyword_redaction_tag,
+                lambda found: (
+                    self.keyword_redaction_tag
+                    if unexcused_text[found.start() : found.end()] == found.group()
+                    else found.group()
+                ),
                 text,
                 flags=re.IGNORECASE,
             )
@@ -1530,7 +1537,9 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return text
 
-    def _filter_single_text(self, text: str, detections: list[ContentFilterDetection] | None = None) -> str:
+    def _filter_single_text(
+        self, text: str, detections: list[ContentFilterDetection] | None = None, more_text_coming: bool = False
+    ) -> str:
         """
         Apply all content filtering checks to a single text.
 
@@ -1542,6 +1551,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         Args:
             text: Text to filter
             detections: Optional list to append detection information
+            more_text_coming: The text is a streamed prefix, so an exception phrase cut off at its end may complete
 
         Returns:
             Filtered text (with masking applied if action is MASK)
@@ -1562,7 +1572,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check category keywords
-        category_keyword_match: Final = self._check_category_keywords(text)
+        category_keyword_match: Final = self._check_category_keywords(text, more_text_coming)
         if category_keyword_match:
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
@@ -2273,7 +2283,9 @@ class ContentFilterGuardrail(CustomGuardrail):
                     scan_started = time.perf_counter()
 
                     try:
-                        masked_text = self._filter_single_text(text_to_scan, detections=choice_detections)
+                        masked_text = self._filter_single_text(
+                            text_to_scan, detections=choice_detections, more_text_coming=not is_final
+                        )
                         if is_final and masked_text.endswith(" "):
                             masked_text = masked_text[:-1]
                         latest_detections = tuple(choice_detections)
