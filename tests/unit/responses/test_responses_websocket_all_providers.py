@@ -1101,6 +1101,95 @@ class TestManagedWebSocketHandlerIntegration:
 
         assert "previous_response_id" not in captured
 
+    @pytest.mark.asyncio
+    async def test_warmup_input_is_replayed_on_the_next_turn(self, monkeypatch):
+        """A generate=false prewarm's input is kept as history for the continuation (#58911)."""
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        import litellm
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import (
+            ManagedResponsesWebSocketHandler,
+        )
+
+        captured: dict = {}
+
+        async def fake_aresponses(*args, **kwargs):
+            captured.update(kwargs)
+
+            async def _empty():
+                return
+                yield
+
+            return _empty()
+
+        monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
+
+        mock_websocket = MagicMock()
+        mock_websocket.send_text = AsyncMock()
+
+        handler = ManagedResponsesWebSocketHandler(
+            websocket=mock_websocket,
+            model="bedrock_mantle/openai.gpt-5.5",
+            logging_obj=Logging(
+                model="bedrock_mantle/openai.gpt-5.5",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+            litellm_metadata={"model_group": "gpt-5.5-mantle"},
+        )
+
+        warmup_input = [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [
+                    {"type": "input_text", "text": "BASE INSTRUCTIONS"}
+                ],
+            }
+        ]
+        await handler._process_response_create(
+            json.dumps(
+                {
+                    "type": "response.create",
+                    "model": "gpt-5.5-mantle",
+                    "generate": False,
+                    "instructions": "Be terse",
+                    "input": warmup_input,
+                }
+            )
+        )
+        warmup_id = json.loads(mock_websocket.send_text.call_args_list[1].args[0])[
+            "response"
+        ]["id"]
+
+        user_input = [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Hi"}],
+            }
+        ]
+        await handler._process_response_create(
+            json.dumps(
+                {
+                    "type": "response.create",
+                    "model": "gpt-5.5-mantle",
+                    "previous_response_id": warmup_id,
+                    "input": user_input,
+                }
+            )
+        )
+
+        assert captured["input"] == [*warmup_input, *user_input]
+        assert captured["instructions"] == "Be terse"
+        assert "previous_response_id" not in captured
+
 
 class TestChunkTransformation:
     """Test chunk serialization and transformation for WebSocket streaming"""

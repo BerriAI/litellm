@@ -3796,6 +3796,7 @@ class ManagedResponsesWebSocketHandler:
         # This avoids the async DB-write race condition where spend logs haven't
         # been committed yet when the next response.create arrives.
         self._session_history: dict[str, list[dict[str, object]]] = {}
+        self._session_instructions: dict[str, str] = {}
         self._cut_off_call_ids: Mapping[str, frozenset[str]] = MappingProxyType({})
 
     # ------------------------------------------------------------------
@@ -3975,13 +3976,15 @@ class ManagedResponsesWebSocketHandler:
             },
         }
 
-    async def _send_warmup_ack(self, msg_obj: _MutableJsonObject) -> None:
+    async def _send_warmup_ack(self, msg_obj: _MutableJsonObject) -> str | None:
         """
         Acknowledge a generate=false prewarm without calling the provider.
 
         Codex blocks on the warmup turn until it receives response.created and
         response.completed over the WebSocket. Managed HTTP providers cannot
         honor an empty-input warmup, so we synthesize the completion locally.
+
+        Returns the synthetic response ID so its input can be kept as history.
         """
         response: Final = self._build_warmup_response(msg_obj)
         for event_type, status in (
@@ -3996,6 +3999,23 @@ class ManagedResponsesWebSocketHandler:
             if serialized is None:
                 continue
             await self.websocket.send_text(serialized)
+        response_id: Final = response.get("id")
+        return response_id if isinstance(response_id, str) else None
+
+    def _record_warmup_turn(self, msg_obj: _MutableJsonObject, response_id: str) -> None:
+        """
+        Keep a generate=false prewarm's input (and instructions) as the synthetic response's history.
+
+        Codex puts its base instructions in the prewarm frame's ``input`` instead of a
+        top-level ``instructions`` field, then continues from the synthetic response ID. Storing
+        that turn lets a later ``previous_response_id`` continuation prepend it to the provider
+        request (#58911).
+        """
+        source: Final = self._warmup_source_params(msg_obj)
+        self._store_history(response_id, self._input_to_messages(source.get("input")))
+        instructions: Final = source.get("instructions")
+        if isinstance(instructions, str) and instructions:
+            self._session_instructions[response_id] = instructions
 
     @staticmethod
     def _build_base_call_kwargs(msg_obj: _MutableJsonObject) -> dict[str, object]:
@@ -4024,7 +4044,12 @@ class ManagedResponsesWebSocketHandler:
         """Prepend in-memory turn history, or fall back to DB-based reconstruction."""
         if not previous_response_id:
             return
-        if self._is_warmup_response_id(previous_response_id):
+        decoded: Final = ResponsesAPIRequestUtils.decode_responses_api_response_id(previous_response_id)
+        raw_previous_id: Final = str(decoded.get("response_id", previous_response_id))
+        stored_instructions: Final = self._session_instructions.get(raw_previous_id)
+        if stored_instructions is not None and call_kwargs.get("instructions") is None:
+            call_kwargs["instructions"] = stored_instructions
+        if self._is_warmup_response_id(previous_response_id) and not prior_history:
             verbose_logger.debug(
                 "ManagedResponsesWS: ignoring synthetic warmup previous_response_id=%s",
                 previous_response_id,
@@ -4244,10 +4269,13 @@ class ManagedResponsesWebSocketHandler:
         # equivalent and the frame carries empty input. Managed providers must
         # synthesize a completion so clients like Codex can proceed.
         if self._is_warmup_frame(msg_obj):
+            warmup_id: str | None = None
             try:
-                await self._send_warmup_ack(msg_obj)
+                warmup_id = await self._send_warmup_ack(msg_obj)
             except Exception as exc:
                 verbose_logger.debug("ManagedResponsesWS: error sending warmup ack: %s", exc)
+            if warmup_id is not None:
+                self._record_warmup_turn(msg_obj, warmup_id)
             return
 
         try:
