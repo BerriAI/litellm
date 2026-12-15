@@ -2515,12 +2515,19 @@ def test_mistral_cited_answer_keeps_the_text_on_both_sides_of_a_reference_chunk(
         ),
         (
             [
-                {"type": "thinking", "thinking": [{"type": "text", "text": "Recall capitals."}]},
+                {
+                    "type": "thinking",
+                    "thinking": [
+                        {"type": "text", "text": "Recall"},
+                        {"type": "reference", "reference_ids": [0]},
+                        {"type": "text", "text": "capitals."},
+                    ],
+                },
                 {"type": "thinking", "thinking": [{"type": "text", "text": "France is in Europe."}]},
                 {"type": "text", "text": "Paris."},
             ],
             "Paris.",
-            "Recall capitals.\nFrance is in Europe.",
+            "Recall\ncapitals.\nFrance is in Europe.",
         ),
     ],
     ids=["empty-list", "plain-string-chunk", "null-text-chunk", "string-thinking-chunk", "two-thinking-chunks"],

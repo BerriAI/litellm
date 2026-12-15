@@ -482,12 +482,19 @@ async def test_mistral_chat_returns_the_joined_text_of_a_cited_answer_on_async_r
         ),
         (
             [
-                {"type": "thinking", "thinking": [{"type": "text", "text": "Recall capitals."}]},
+                {
+                    "type": "thinking",
+                    "thinking": [
+                        {"type": "text", "text": "Recall"},
+                        {"type": "reference", "reference_ids": [0]},
+                        {"type": "text", "text": "capitals."},
+                    ],
+                },
                 {"type": "thinking", "thinking": [{"type": "text", "text": "France is in Europe."}]},
                 {"type": "text", "text": "Paris."},
             ],
             "Paris.",
-            "Recall capitals.\nFrance is in Europe.",
+            "Recall\ncapitals.\nFrance is in Europe.",
         ),
     ],
     ids=["empty-list", "plain-string-chunk", "null-text-chunk", "string-thinking-chunk", "two-thinking-chunks"],

@@ -1009,7 +1009,9 @@ class MistralConfig(OpenAIGPTConfig):
         if isinstance(thinking, str):
             return thinking
         return "\n".join(
-            MistralConfig._text_chunk_text(part) for part in object_items(thinking) if is_str_keyed_dict(part)
+            MistralConfig._text_chunk_text(part)
+            for part in object_items(thinking)
+            if is_str_keyed_dict(part) and part.get("type") == "text"
         )
 
     @staticmethod
