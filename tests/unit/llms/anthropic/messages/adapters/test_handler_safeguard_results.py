@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Final, cast
 from unittest.mock import patch
 
@@ -130,6 +131,9 @@ class _ClassifierRouter:
     def __init__(self, reply: str) -> None:
         self._reply = reply
         self.calls: list[dict[str, object]] = []
+
+    def registry(self) -> SimpleNamespace:
+        return SimpleNamespace(group=lambda name, **kwargs: None)
 
     async def acompletion(self, **kwargs: object) -> ModelResponse:
         self.calls.append(kwargs)
