@@ -1571,6 +1571,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
         # Passthrough endpoint guardrails config for field targeting
         self.passthrough_guardrails_config: dict[str, object] | None = None
+        self.passthrough_forwarded_client_params: Mapping[str, object] = {}
+        self.passthrough_client_params_before_hooks: Mapping[str, object] = {}
 
         self.model_info_api_key: str | None = None
 
