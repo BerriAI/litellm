@@ -16,13 +16,17 @@ from contextlib import suppress
 from types import MappingProxyType
 from typing import Annotated, Final, NamedTuple, TypedDict
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import ValidationError
 from typing_extensions import ReadOnly, Required, assert_never
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import AGENT_HEALTH_CHECK_GATHER_TIMEOUT_SECONDS, AGENT_HEALTH_CHECK_TIMEOUT_SECONDS
+from litellm.constants import (
+    AGENT_HEALTH_CHECK_GATHER_TIMEOUT_SECONDS,
+    AGENT_HEALTH_CHECK_TIMEOUT_SECONDS,
+    AGENT_VERSION_HEADER,
+)
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy._types import (
@@ -770,6 +774,7 @@ async def create_agent(
 async def get_agent_by_id(
     agent_id: str,
     request: Request,
+    response: Response,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ) -> AgentResponse:
     """
@@ -795,15 +800,17 @@ async def get_agent_by_id(
                 detail=f"Agent '{agent_id}' is not allowed for your key/team. Contact proxy admin for access.",
             )
 
+    from litellm.proxy.change_requests.routes import change_requests_enabled
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
     try:
-        agent = AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
+        versioned: Final = change_requests_enabled() and not AGENT_REGISTRY.is_config_agent(agent_id)
+        agent = None if versioned else AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
         if agent is None:
-            agent_row: Final = await agents_table(prisma_client).find_unique(
+            agent_row: Final = await agents_table(prisma_client, use_writer=versioned).find_unique(
                 where={"agent_id": agent_id},
                 include={"object_permission": True, "identity": True},
             )
@@ -815,6 +822,8 @@ async def get_agent_by_id(
                     except Exception:
                         agent_dict["object_permission"] = agent_row.object_permission.dict()
                 agent = AgentResponse(**agent_dict)
+                if versioned:
+                    response.headers[AGENT_VERSION_HEADER] = str(agent_row.version)  # rebind-ok: FastAPI header
         else:
             # Agent found in memory — refresh spend from DB
             db_row: Final = await agents_table(prisma_client).find_unique(where={"agent_id": agent_id})

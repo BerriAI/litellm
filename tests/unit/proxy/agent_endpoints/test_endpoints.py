@@ -216,6 +216,40 @@ def test_identity_settings_edit_preserves_runtime_configuration_on_readback(
     assert {key: readback.json()[key] for key in preserved} == expected.model_dump(mode="json", include=preserved)
 
 
+def test_agent_detail_versions_the_database_agent_shadowing_a_configured_name(
+    monkeypatch: pytest.MonkeyPatch, mock_prisma_client: MagicMock
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
+    from tests.unit.proxy.agent_endpoints.test_agent_registry import _stored_agent_row
+
+    registry: Final = AgentRegistry()
+    cached: Final = _sample_agent_response()
+    registry.load_agents_from_db_and_config(
+        agent_config=[{"agent_name": cached.agent_name, "agent_card_params": {"name": "Configured"}}],
+        db_agents=[cached.model_dump()],
+    )
+    monkeypatch.setattr(agent_endpoints, "AGENT_REGISTRY", registry)
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_change_requests": True})
+    row: Final = _stored_agent_row({"agent_card_params": {"name": "Latest"}, "version": 7})
+    mock_prisma_client.writer_db.litellm_agentstable.find_unique = AsyncMock(return_value=row)
+    mock_prisma_client.db.litellm_agentstable.find_unique = AsyncMock(return_value=None)
+    mock_prisma_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+
+    stored: Final = client.get(f"/v1/agents/{cached.agent_id}")
+    assert stored.status_code == 200, stored.text
+    assert stored.headers.get("x-litellm-agent-version") == "7"
+    assert stored.json()["agent_card_params"] == {"name": "Latest"}
+
+    registry.load_agents_from_db_and_config(db_agents=[])
+    ((legacy, stable),) = registry.config_agent_legacy_ids.items()
+    configured: Final = client.get(f"/v1/agents/{legacy}")
+    assert configured.status_code == 200, configured.text
+    assert configured.json()["agent_id"] == stable
+    assert configured.json()["agent_card_params"] == {"name": "Configured"}
+    assert "x-litellm-agent-version" not in configured.headers
+
+
 def test_get_agent_by_id_not_found(mock_prisma_client, mock_user_api_key_auth, monkeypatch):
     mock_registry = MagicMock()
     mock_registry.get_agent_by_id = MagicMock(return_value=None)

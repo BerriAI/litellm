@@ -71,6 +71,7 @@ const agentPermissionSchema: z.ZodType<AgentObjectPermission | null | undefined>
   .nullish();
 
 export type Agent = Omit<ApiAgent, "litellm_params" | "agent_card_params" | "object_permission"> & {
+  resourceVersion?: number;
   litellm_params: z.output<typeof agentParamsSchema>;
   agent_card_params: z.output<typeof agentCardSchema>;
   object_permission: AgentObjectPermission | null | undefined;

@@ -5805,12 +5805,15 @@ export const getAgentsList = async (accessToken: string, healthCheck: boolean = 
 };
 
 export const getAgentInfo = async (accessToken: string, agentId: string): Promise<Agent> => {
-  const { data } = await fetchClient.GET("/v1/agents/{agent_id}", {
+  const { data, response } = await fetchClient.GET("/v1/agents/{agent_id}", {
     headers: { [globalLitellmHeaderName]: `Bearer ${accessToken}` },
     params: { path: { agent_id: agentId } },
   });
   if (!data) throw new Error("Agent response is empty");
-  return toAgent(data);
+  const version = response.headers.get("x-litellm-agent-version");
+  return version !== null && /^\d+$/.test(version)
+    ? { ...toAgent(data), resourceVersion: Number(version) }
+    : toAgent(data);
 };
 
 export type AgentKillSwitchResult = components["schemas"]["AgentKillSwitchResult"];
