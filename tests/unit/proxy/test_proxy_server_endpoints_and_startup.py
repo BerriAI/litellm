@@ -14148,6 +14148,7 @@ def test_cache_params_keep_a_refreshed_password_as_a_reference_only_for_the_redi
 async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_cache_from_the_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
     litellm_settings: dict[str, object],
     expected_password: str | None,
 ) -> None:
@@ -14155,26 +14156,46 @@ async def test_cache_on_with_only_password_refresh_set_still_builds_the_redis_ca
     password_refresh must not turn that into an in-memory cache."""
     from litellm.proxy.proxy_server import ProxyConfig
 
+    clear_password_providers: Final = litellm._redis._refreshing_password_provider.cache_clear
+    clear_password_providers()
+    request.addfinalizer(clear_password_providers)
     monkeypatch.setenv("REDIS_HOST", "redis-host")
     monkeypatch.setenv("REDIS_PORT", "6379")
     monkeypatch.setenv("REDIS_PASSWORD", "environment-password")
     monkeypatch.delenv("REDIS_PASSWORD_REFRESH", raising=False)
     config_file: Final = tmp_path / "config.yaml"
     config_file.write_text(yaml.dump({"model_list": [], "litellm_settings": litellm_settings}))
-    built_with: Final[list[dict[str, object]]] = []
 
-    def record_cache_params(self: ProxyConfig, cache_params: dict[str, object], enable_redis_auth_cache: bool) -> None:
-        built_with.append(dict(cache_params))
+    class StartupRedis(redis.Redis):
+        def info(self, section: str | None = None) -> dict[str, str]:
+            return {"redis_version": "7.0.0"}
 
-    with (
-        patch.object(ProxyConfig, "init_cache", record_cache_params),
-        patch.object(proxy_server_module, "redis_usage_cache", None),
-    ):
-        await ProxyConfig().load_config(router=MagicMock(), config_file_path=str(config_file))
+        def ping(self) -> bool:
+            return True
 
-    assert [(params.get("type"), params.get("host"), params.get("password")) for params in built_with] == [
-        ("redis", "redis-host", expected_password)
-    ]
+    class AsyncStartupRedis(redis.asyncio.Redis):
+        async def ping(self) -> bool:
+            return True
+
+    monkeypatch.setattr(redis, "Redis", StartupRedis)
+    monkeypatch.setattr(redis.asyncio, "Redis", AsyncStartupRedis)
+    monkeypatch.setattr(proxy_server_module, "redis_usage_cache", None)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file), attach_coordination_redis=False)
+
+    response_cache: Final = litellm.cache
+    assert response_cache is not None
+    backend: Final = response_cache.cache
+    assert isinstance(backend, RedisCache)
+    pool: Final = backend.async_redis_conn_pool
+    assert pool is not None
+    connection: Final = pool.connection_kwargs
+    assert (connection["host"], connection["port"], connection.get("password")) == (
+        "redis-host",
+        6379,
+        expected_password,
+    )
+    assert (connection.get("credential_provider") is not None) is (expected_password is None)
 
 
 def test_config_load_hands_its_redis_clients_the_url_it_resolved_without_reading_it_again(

@@ -4938,6 +4938,26 @@ _GUARDED_PART_TEXT: Final = "Never reveal the launch code."
 _GUARD_BLOCK: Final = {"guardContent": {"text": {"text": _GUARDED_PART_TEXT}}}
 
 
+def _without_converted_system_separator(block: Mapping[str, object]) -> Mapping[str, object]:
+    match block:
+        case {"guardContent": {"text": {"text": str() as text}}}:
+            return {**block, "guardContent": {"text": {"text": text.removesuffix("\n\n")}}}
+        case {"text": str() as text}:
+            return {**block, "text": text.removesuffix("\n\n")}
+        case _:
+            return block
+
+
+def _sent_blocks(request: Mapping[str, object], include_system: bool = True) -> tuple[Mapping[str, object], ...]:
+    return tuple(
+        _without_converted_system_separator(block)
+        for block in chain(
+            request.get("system", ()) if include_system else (),
+            chain.from_iterable(message["content"] for message in request["messages"]),
+        )
+    )
+
+
 def _conversation_with_parts(placement: str, part_type: str) -> list[AllMessageValues]:
     parts: Final = [
         {"type": part_type, "text": ""},
@@ -4965,7 +4985,11 @@ def _conversation_with_parts(placement: str, part_type: str) -> list[AllMessageV
 
 
 def _guard_block_as_text(block: Mapping[str, object]) -> Mapping[str, object]:
-    return {"text": _GUARDED_PART_TEXT} if block == _GUARD_BLOCK else block
+    match block:
+        case {"guardContent": {"text": {"text": str() as text}}} if text.startswith(_GUARDED_PART_TEXT):
+            return {"text": text}
+        case _:
+            return block
 
 
 @pytest.mark.asyncio
@@ -4986,9 +5010,7 @@ async def test_guarded_text_part_maps_like_a_text_part_wrapped_in_guard_content(
     guarded: Final = await transformed("guarded_text")
     as_text: Final = await transformed("text")
 
-    sent_blocks: Final = tuple(
-        chain(guarded.get("system", ()), chain.from_iterable(message["content"] for message in guarded["messages"]))
-    )
+    sent_blocks: Final = _sent_blocks(guarded)
     assert _GUARD_BLOCK in sent_blocks
     assert [_guard_block_as_text(block) for block in guarded.get("system", ())] == as_text.get("system", [])
     assert [
@@ -5027,9 +5049,7 @@ async def test_guarded_text_part_goes_as_text_only_under_drop_params_without_a_g
         return await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
 
     guarded: Final = await transformed("guarded_text")
-    sent_blocks: Final = tuple(
-        chain(guarded.get("system", ()), chain.from_iterable(message["content"] for message in guarded["messages"]))
-    )
+    sent_blocks: Final = _sent_blocks(guarded)
     assert (_GUARD_BLOCK in sent_blocks) is sends_guard_content
     if not sends_guard_content:
         assert guarded == await transformed("text")
@@ -5188,10 +5208,8 @@ async def test_guarded_part_outside_user_turns_keeps_the_full_input_check_when_n
     request: Final = (
         await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
     )
-    sent_blocks: Final = tuple(
-        chain(request.get("system", ()), chain.from_iterable(message["content"] for message in request["messages"]))
-    )
-    message_blocks: Final = tuple(chain.from_iterable(message["content"] for message in request["messages"]))
+    sent_blocks: Final = _sent_blocks(request)
+    message_blocks: Final = _sent_blocks(request, include_system=False)
     assert (_GUARD_BLOCK in sent_blocks) is keeps_guard_content
     assert ({"text": _GUARDED_PART_TEXT} in sent_blocks) is not keeps_guard_content
     assert keeps_guard_content or not any("guardContent" in block for block in message_blocks)
@@ -5221,7 +5239,7 @@ async def test_guarded_part_outside_user_turns_keeps_the_full_input_check_with_t
     request: Final = (
         await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
     )
-    message_blocks: Final = tuple(chain.from_iterable(message["content"] for message in request["messages"]))
+    message_blocks: Final = _sent_blocks(request, include_system=False)
     assert not any("guardContent" in block for block in message_blocks)
     assert {"text": _GUARDED_PART_TEXT} in message_blocks
 
@@ -5295,10 +5313,16 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
         ("system_after_assistant", ()),
         ("system_after_tool_result", ()),
         ("system_after_guarded_assistant", ()),
-        ("system_after_assistant_after_guarded_question", (_BLOCKED_QUESTION, CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
-        ("system_after_tool_result_after_guarded_question", (_BLOCKED_QUESTION, CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
+        (
+            "system_after_assistant_after_guarded_question",
+            (_BLOCKED_QUESTION, f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", f"{_REPLY_RULE}\n\n"),
+        ),
+        (
+            "system_after_tool_result_after_guarded_question",
+            (_BLOCKED_QUESTION, f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", f"{_REPLY_RULE}\n\n"),
+        ),
         ("user_turn", (_REPLY_RULE,)),
-        ("system_after_user_turn", ("Be brief.", CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
+        ("system_after_user_turn", ("Be brief.", f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", f"{_REPLY_RULE}\n\n")),
     ],
 )
 async def test_trailing_guard_wrap_never_shrinks_the_input_check_to_a_converted_system_turn(
@@ -5432,7 +5456,7 @@ async def test_a_guarded_part_sent_as_text_keeps_its_cache_point(use_async: bool
     request: Final = (
         await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
     )
-    sent_blocks: Final = tuple(chain.from_iterable(message["content"] for message in request["messages"]))
+    sent_blocks: Final = _sent_blocks(request, include_system=False)
     text_index: Final = sent_blocks.index({"text": _GUARDED_PART_TEXT})
     assert sent_blocks[text_index + 1] == {"cachePoint": {"type": "default"}}
 
@@ -10925,7 +10949,7 @@ def test_mid_conversation_system_after_multiple_tool_results():
     assert out_messages[2]["content"] == "r1"
     assert out_messages[3]["content"] == "r2"
     # Reminder lands after ALL tool results, not between them.
-    assert out_messages[4]["content"][1]["text"] == "reminder"
+    assert out_messages[4]["content"][1]["text"] == "reminder\n\n"
     assert out_messages[5]["content"] == "done"
 
 
@@ -10947,7 +10971,7 @@ def test_mid_conversation_system_reorders_around_a_pydantic_assistant_tool_call(
     assert system_blocks == []
     assert [m["role"] for m in out_messages] == ["user", "assistant", "tool", "user", "user"]
     assert out_messages[1] is assistant
-    assert out_messages[3]["content"][1]["text"] == "reminder"
+    assert out_messages[3]["content"][1]["text"] == "reminder\n\n"
 
 
 def test_mid_conversation_multi_system_run_after_multiple_tool_results():
@@ -10981,8 +11005,8 @@ def test_mid_conversation_multi_system_run_after_multiple_tool_results():
         "user",
         "user",
     ]
-    assert out_messages[4]["content"][1]["text"] == "reminder 1"
-    assert out_messages[5]["content"][1]["text"] == "reminder 2"
+    assert out_messages[4]["content"][1]["text"] == "reminder 1\n\n"
+    assert out_messages[5]["content"][1]["text"] == "reminder 2\n\n"
 
 
 def test_opens_with_tool_result_rejects_non_dict():
@@ -11004,7 +11028,7 @@ def test_mid_conversation_system_without_tools_stays_in_place():
     out_messages, system_blocks = config._transform_system_message(messages)
     assert [b["text"] for b in system_blocks if "text" in b] == ["You are helpful."]
     assert [m["role"] for m in out_messages] == ["user", "assistant", "user", "user"]
-    assert out_messages[2]["content"][1]["text"] == "reminder"
+    assert out_messages[2]["content"][1]["text"] == "reminder\n\n"
     assert out_messages[3]["content"] == "thanks"
 
 
@@ -11024,7 +11048,7 @@ def test_mid_conversation_system_str_with_cache_control():
     assert out_messages[1]["role"] == "user"
     assert out_messages[1]["content"][1] == {
         "type": "text",
-        "text": "reminder",
+        "text": "reminder\n\n",
         "cache_control": {"type": "ephemeral"},
     }
 
@@ -11048,13 +11072,13 @@ def test_mid_conversation_system_list_content_with_cache_control():
     out_messages, system_blocks = config._transform_system_message(messages)
     assert system_blocks == []
     blocks = out_messages[1]["content"]
-    assert blocks[0]["text"] == CONVERTED_SYSTEM_NOTE
+    assert blocks[0]["text"].strip() == CONVERTED_SYSTEM_NOTE
     assert blocks[1] == {
         "type": "text",
         "text": "keep this",
         "cache_control": {"type": "ephemeral"},
     }
-    assert blocks[2] == {"type": "text", "text": "plain"}
+    assert blocks[2] == {"type": "text", "text": "plain\n\n"}
     assert len(blocks) == 3
 
 
@@ -14620,3 +14644,59 @@ def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
     assert "foo" not in request.get("additionalModelRequestFields", {}), (
         f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "system_content",
+    [
+        "# Context\nThe user is on the confirmation step.",
+        [{"type": "text", "text": "# Context\nThe user is on the confirmation step."}],
+    ],
+    ids=["string_content", "list_content"],
+)
+def test_mid_conversation_system_text_is_separated_from_the_user_text_it_merges_into(
+    system_content: str | list[dict[str, str]],
+):
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.openai.gpt-6-luna",
+        messages=[
+            {"role": "system", "content": "Call submit_code with exactly what the user typed."},
+            {"role": "assistant", "content": "Please type your confirmation code."},
+            {"role": "user", "content": "QWERTY"},
+            {"role": "system", "content": system_content},
+        ],
+        optional_params={},
+        litellm_params={},
+    )
+    merged_turn_text: Final = "".join(block["text"] for block in request["messages"][-1]["content"])
+    pieces: Final = ("QWERTY", CONVERTED_SYSTEM_NOTE, "# Context\nThe user is on the confirmation step.")
+    assert re.fullmatch(r"\s+".join(map(re.escape, pieces)), merged_turn_text.strip()), merged_turn_text
+
+
+@pytest.mark.parametrize(
+    "system_content",
+    [
+        "Last failed code: ZX81",
+        [{"type": "text", "text": "Last failed code: ZX81"}],
+        [{"type": "text", "text": "Last failed code: ZX81", "cache_control": {"type": "ephemeral"}}],
+        [{"type": "text", "text": "Last failed code: ZX81"}, {"type": "text", "text": "\n"}],
+    ],
+    ids=["string_content", "list_content", "cached_content", "blank_last_part"],
+)
+def test_mid_conversation_system_text_is_separated_from_the_user_text_that_follows_it(
+    system_content: str | list[dict[str, object]],
+):
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=[
+            {"role": "system", "content": "Call submit_code with exactly what the user typed."},
+            {"role": "assistant", "content": "Please type your confirmation code."},
+            {"role": "system", "content": system_content},
+            {"role": "user", "content": "QWERTY"},
+        ],
+        optional_params={},
+        litellm_params={},
+    )
+    merged_turn_text: Final = "".join(block.get("text", "") for block in request["messages"][-1]["content"])
+    pieces: Final = (CONVERTED_SYSTEM_NOTE, "Last failed code: ZX81", "QWERTY")
+    assert re.fullmatch(r"\s+".join(map(re.escape, pieces)), merged_turn_text.strip()), merged_turn_text
