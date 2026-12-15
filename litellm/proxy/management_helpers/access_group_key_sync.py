@@ -70,7 +70,7 @@ _LOCK_LISTED_GROUPS: Final = (
 _ATTACH_KEY_SQL: Final = (
     _LOCK_LISTED_GROUPS + 'UPDATE "LiteLLM_AccessGroupTable" '
     'SET "assigned_key_ids" = array_append("assigned_key_ids", $1) '
-    'WHERE "access_group_id" IN (SELECT "access_group_id" FROM locked) AND NOT ($1 = ANY("assigned_key_ids")) '
+    'WHERE "access_group_id" IN (SELECT "access_group_id" FROM locked) AND array_position("assigned_key_ids", $1) IS NULL '
     'RETURNING "access_group_id"'
 )
 
@@ -101,6 +101,11 @@ async def _invalidate_moved_groups(moved_rows: Sequence[object]) -> None:
     await invalidate_access_group_caches(
         tuple(_MovedGroupRow.model_validate(row).access_group_id for row in moved_rows)
     )
+
+
+async def attach_new_key_to_groups(tx: _RawExecutor, key_token: str, access_group_ids: Sequence[str]) -> None:
+    if access_group_ids:
+        await tx.query_raw(_ATTACH_KEY_SQL, key_token, access_group_ids)
 
 
 async def _write_membership(prisma_client: object, sql: str, access_group_ids: frozenset[str], key_token: str) -> None:

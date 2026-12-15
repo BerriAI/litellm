@@ -741,6 +741,10 @@ def shares_entitlement_reads(function: Callable[_P, Awaitable[_R]]) -> Callable[
     return wrapped
 
 
+class _GrantCarrier(UserAPIKeyAuth):
+    group_servers: frozenset[str] | None = None
+
+
 class MCPRequestHandler:
     """
     Class to handle MCP request processing, including:
@@ -3855,6 +3859,7 @@ class MCPRequestHandler:
         user_id: str | None = None,
         agent_id: str | None = None,
         access_group_ids: Sequence[str] = (),
+        group_servers: frozenset[str] | None = None,
     ) -> frozenset[str]:
         from litellm.litellm_core_utils.core_helpers import as_str_mapping
         from litellm.proxy import proxy_server
@@ -3865,7 +3870,8 @@ class MCPRequestHandler:
         try:
             async with global_mcp_server_manager.catalog.operation():
                 effective_org_id: Final = await MCPRequestHandler._grant_reach_org_id(org_id, team_id)
-                carrier: Final = UserAPIKeyAuth(
+                carrier: Final = _GrantCarrier(
+                    group_servers=group_servers,
                     api_key="grant-reach" if (user_id is not None and team_id is None) else None,
                     object_permission=permission,
                     team_id=team_id,
@@ -3929,6 +3935,8 @@ class MCPRequestHandler:
                 user_api_key_cache,
             )
 
+            if isinstance(user_api_key_auth, _GrantCarrier) and user_api_key_auth.group_servers is not None:
+                return global_mcp_server_manager.expand_permission_list(list(user_api_key_auth.group_servers))
             raw_server_ids: Final = await get_mcp_server_ids_from_access_groups(
                 access_group_ids=user_api_key_auth.access_group_ids or [],
                 prisma_client=prisma_client,
