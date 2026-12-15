@@ -135724,5 +135724,21 @@
         "supports_response_schema": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true
+    },
+    "runwayml/kling_4_5": {
+        "litellm_provider": "runwayml",
+        "metadata": {"comment":"24.6 credits per second at 1080p (direct generation and draft enhancement), 6.6 at 480p (draft previews) @ $0.01 per credit = $0.246 and $0.066 per second. Rounding up to the next credit, the 74 and 20 credit minimums, and draft: true with a 1080p ratio billing at the 480p rate are not modeled"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.246,
+        "output_cost_per_second_1080p": 0.246,
+        "output_cost_per_second_480p": 0.066,
+        "source": "https://docs.dev.runwayml.com/guides/pricing/",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
