@@ -48,6 +48,26 @@ def test_an_mcp_message_reads_the_callers_trace_its_request_published() -> None:
     assert mcp_caller_trace().session_id is None
 
 
+def test_publishing_the_callers_trace_reads_no_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("opentelemetry")
+    from litellm.secret_managers import main as secret_managers
+
+    secrets_read: Final[list[str]] = []
+
+    def record_secret_read(secret_name: str, default_value: str | bool | None = None) -> str | None:
+        secrets_read.append(secret_name)
+        return None
+
+    monkeypatch.setattr(secret_managers, "get_secret_str", record_secret_read)
+    scope: Final[dict[str, object]] = {"type": "http", "method": "POST", "path": "/echo/mcp", "headers": []}
+    mcp_server._otel_publish_caller_trace_on_scope(
+        scope,  # pyright: ignore[reportArgumentType]  # minimal test ASGI scope
+        {"x-mcp-auth": "upstream-token", "x-litellm-session-id": "caller-sess-1"},
+    )
+
+    assert secrets_read == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("positional", [False, True], ids=["keyword", "positional"])
 async def test_a_nested_mcp_call_runs_in_the_session_its_raw_headers_name(positional: bool) -> None:

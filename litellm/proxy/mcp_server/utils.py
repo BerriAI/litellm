@@ -1061,7 +1061,13 @@ def _forwarded_upstream_header_names() -> frozenset[str]:
     )
 
 
-def _client_auth_and_per_server_headers(header_names: Iterable[str]) -> frozenset[str]:
+def upstream_credential_headers(header_names: Iterable[str]) -> frozenset[str]:
+    """Lowercased names of the headers in ``header_names`` that carry an upstream MCP
+    credential rather than request context: the configured client side auth header, any
+    header name a configured server forwards upstream via ``extra_headers``, and the
+    per-server ``x-mcp-{alias}-{header}`` family. ``clean_headers`` only knows the
+    credential headers of the chat completions path, so these are dropped on top of it.
+    """
     from .auth.user_api_key_auth_mcp import MCPRequestHandler
 
     non_credential: Final = frozenset(
@@ -1071,35 +1077,30 @@ def _client_auth_and_per_server_headers(header_names: Iterable[str]) -> frozense
         }
     )
     client_side_auth: Final = _mcp_client_side_auth_header_name().lower()
+    forwarded_upstream: Final = _forwarded_upstream_header_names()
     return frozenset(
         name
         for name in (raw_name.lower() for raw_name in header_names)
-        if name == client_side_auth or (name.startswith(_MCP_SERVER_AUTH_HEADER_PREFIX) and name not in non_credential)
+        if name == client_side_auth
+        or name in forwarded_upstream
+        or (name.startswith(_MCP_SERVER_AUTH_HEADER_PREFIX) and name not in non_credential)
     )
-
-
-def upstream_credential_headers(header_names: Iterable[str]) -> frozenset[str]:
-    """Lowercased names of the headers in ``header_names`` that carry an upstream MCP
-    credential rather than request context: the configured client side auth header, any
-    header name a configured server forwards upstream via ``extra_headers``, and the
-    per-server ``x-mcp-{alias}-{header}`` family. ``clean_headers`` only knows the
-    credential headers of the chat completions path, so these are dropped on top of it.
-    """
-    names: Final = frozenset(raw_name.lower() for raw_name in header_names)
-    return _client_auth_and_per_server_headers(names) | (names & _forwarded_upstream_header_names())
 
 
 def mcp_caller_trace_controls(raw_headers: Mapping[str, str] | None) -> "TraceControls":
     """The trace controls a model call sent with the MCP request's headers would carry: the
     ``langfuse_*`` headers, and the session the proxy reads from the session headers or W3C
-    baggage, with upstream credential headers left out."""
+    baggage, with the per-server ``x-mcp-*`` headers left out."""
     from litellm.integrations.otel.model.trace_controls import trace_controls_from_headers
     from litellm.proxy.litellm_pre_call_utils import get_session_id_from_headers
 
     if not raw_headers:
         return trace_controls_from_headers(None)
-    excluded: Final = _client_auth_and_per_server_headers(raw_headers.keys())
-    headers: Final = {name: value for name, value in raw_headers.items() if name.lower() not in excluded}
+    headers: Final = {
+        name: value
+        for name, value in raw_headers.items()
+        if not name.lower().startswith(_MCP_SERVER_AUTH_HEADER_PREFIX)
+    }
     return trace_controls_from_headers(headers, session_id=get_session_id_from_headers(headers))
 
 
