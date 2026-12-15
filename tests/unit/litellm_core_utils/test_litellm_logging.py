@@ -18740,8 +18740,8 @@ async def test_a_retrieve_of_an_already_charged_batch_reports_its_recorded_cost_
     await logging_obj.async_success_handler(result=batch_sent_to_the_client)
 
     assert handle_completed_batch.await_count == (1 if priced else 0)
-    assert priced or batch_sent_to_the_client.usage is None
-    assert priced or "response_cost" not in batch_sent_to_the_client._hidden_params
+    assert batch_sent_to_the_client.usage is None
+    assert "response_cost" not in batch_sent_to_the_client._hidden_params
     assert recorder.costs == (0.42,)
     assert recorder.metadata == ({},), "the recorded cost must stay out of the metadata callbacks receive"
     assert recorder.models == ("gpt-4o-mini",)
