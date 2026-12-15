@@ -445,6 +445,15 @@ def parse_form_fallbacks(field: str, raw_fallbacks: str) -> Sequence[object]:
         ) from e
 
 
+def decode_form_fallbacks(form: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        field: parse_form_fallbacks(field, value)
+        if field in _FORM_FALLBACK_FIELDS and isinstance(value, str)
+        else value
+        for field, value in form.items()
+    }
+
+
 def _parse_form_field(field: str, value: object) -> object:
     if not isinstance(value, str):
         return value
