@@ -351,3 +351,19 @@ async def test_stream_without_the_cost_opt_in_leaves_its_terminal_usage_untouche
     )
 
     assert usage == _COMPLETED_USAGE
+
+
+@pytest.mark.asyncio
+async def test_opted_in_stream_still_delivers_a_final_event_it_cannot_price(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", True)
+
+    usage, _, _ = await _streamed_terminal_usage(
+        InteractionsAPIStreamingIterator,
+        {
+            "event_type": "interaction.completed",
+            "interaction": {"status": "completed", "steps": "not-a-list", "usage": _COMPLETED_USAGE},
+        },
+        {},
+    )
+
+    assert usage == _COMPLETED_USAGE

@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Final, Protocol
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_SSE_DONE_STRING
@@ -149,7 +149,10 @@ class BaseInteractionsAPIStreamingIterator:
             proxy_request_headers(as_str_mapping(self.logging_obj.model_call_details.get("litellm_params")))
         ):
             return terminal_event
-        billed: Final = LiteLLMLoggingObj.assemble_completed_interaction_response(terminal_event)
+        try:
+            billed: Final = LiteLLMLoggingObj.assemble_completed_interaction_response(terminal_event)
+        except ValidationError:
+            return terminal_event
         if billed is None:
             return terminal_event
         bill: Final = self.logging_obj.response_cost_calculator(result=billed)
