@@ -1998,16 +1998,11 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
         await resources.enter_async_context(database_runtime.background_task(_run_pw_migration()))
 
         async def _run_agent_grant_id_migration() -> None:
-            from litellm.proxy.agent_endpoints.agent_registry import (
-                global_agent_registry,
-                object_permission_table,
-            )
+            from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
             for attempt in range(3):
                 try:
-                    result = await global_agent_registry.migrate_legacy_grant_ids(
-                        table=object_permission_table(startup_prisma)
-                    )
+                    result = await global_agent_registry.migrate_legacy_grant_ids(startup_prisma)
                     if result.rewritten:
                         verbose_proxy_logger.info(
                             "Rewrote %s object_permission rows from legacy config agent ids", result.rewritten
