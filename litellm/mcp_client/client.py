@@ -1218,6 +1218,7 @@ class MCPClient:
         # A pre-resolved httpx2.Auth (e.g. from the v2 credential resolver) attached to the
         # upstream client's auth= slot, taking precedence over the SigV4 aws_auth.
         self._resolved_auth: httpx2.Auth | None = resolved_auth
+        self.received_initialize_result: bool = False
         self._last_initialize_instructions: str | None = None
         self._sampling_callback: Callable | None = sampling_callback
         self._elicitation_callback: ElicitationCallback | None = elicitation_callback
@@ -1499,6 +1500,7 @@ class MCPClient:
                                 if isinstance(http_client, _MCPHTTPClient)
                                 else await prepare()
                             )
+                            self.received_initialize_result = True
                             instructions: Final = getattr(init_result, "instructions", None)
                             self._last_initialize_instructions = (
                                 instructions.strip() or None if isinstance(instructions, str) else None
@@ -1579,6 +1581,7 @@ class MCPClient:
         capacity_error: MCPError | None = None
         in_flight_error: BaseException | None = None
         try:
+            self.received_initialize_result = False
             self._last_initialize_instructions = None
             transport_ctx, http_client = (  # rebind-ok: retain the created client for bounded cleanup
                 self._create_transport_context(listing_session)

@@ -28,7 +28,7 @@ from collections.abc import (
 from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
-from itertools import chain, groupby
+from itertools import chain, count, groupby
 from types import EllipsisType, MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypedDict, TypeVar, cast
 from urllib.parse import ParseResult, urlparse
@@ -2207,6 +2207,12 @@ async def _gather_before_relaying_url_elicitation(tasks: Sequence[asyncio.Task[_
         raise rejection from None
 
 
+@dataclass(slots=True, repr=False)
+class _InstructionProbe:
+    task: asyncio.Task[tuple[str, str | None] | None]
+    waiters: int = 0
+
+
 class MCPServerManager:
     _STDIO_ENV_TEMPLATE_PATTERN = STDIO_ENV_TEMPLATE_PATTERN
 
@@ -2289,7 +2295,7 @@ class MCPServerManager:
         per_user_token_cache: MCPPerUserTokenCache | None = None,
         discovery_clock: Callable[[], float] = time.monotonic,
         upstream_transport: httpx2.AsyncBaseTransport | None = None,
-    ):
+    ) -> None:
         self._per_user_oauth_token_store = per_user_oauth_token_store or LazyPerUserOAuthTokenStore(
             self.get_mcp_server_by_id
         )
@@ -2359,11 +2365,19 @@ class MCPServerManager:
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
+        self.server_definition_version = 0
+        self._definition_versions: dict[str, int] = {}  # mutable-ok: last replacement per server
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
+        # Neither a restored listing nor a pre-refresh reply can replace a fresh handshake.
+        self._instruction_fallbacks: set[str] = set()  # mutable-ok: guides awaiting confirmation
         # Per-server monotonic timestamp of last upstream prefetch attempt (success,
         # empty result, or failure). Used to throttle re-probes for servers that do
         # not return instructions, and to apply a short cooldown after failures.
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
+        self._pending_instruction_probes: dict[str, _InstructionProbe] = {}  # mutable-ok: worker-local probes
+        self._instruction_probe_ids = count()
+        self._instruction_watermarks: dict[str, int] = {}  # mutable-ok: per server definition
+        self._last_instruction_reply: dict[str, str | None] = {}  # mutable-ok: per server definition
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2735,54 +2749,88 @@ class MCPServerManager:
             return current
         raise HTTPException(status_code=503, detail="OAuth metadata discovery changed repeatedly; retry shortly")
 
-    def _remember_upstream_initialize_instructions(self, server: MCPServer, client: MCPClient) -> None:
+    def _remember_upstream_initialize_instructions(
+        self, server: MCPServer, client: MCPClient, *, probe_id: int | None = None
+    ) -> None:
+        if server.uses_auth_profile:
+            return
         raw: Final[str | None] = getattr(client, "_last_initialize_instructions", None)
-        if raw and str(raw).strip() and not server.uses_auth_profile:
-            self._upstream_initialize_instructions_by_server_id[server.server_id] = str(raw).strip()
+        text: Final = str(raw).strip() if raw else ""
+        server_id: Final = server.server_id
+        if probe_id is not None:
+            minimum: Final = self._instruction_watermarks.get(server_id)
+            if minimum is None or probe_id < minimum:
+                return
+            self._instruction_watermarks[server_id] = probe_id
+            self._last_instruction_reply[server_id] = text or None
+            if not text:
+                self._instruction_fallbacks.discard(server_id)
+                self._upstream_initialize_instructions_by_server_id.pop(server_id, None)
+                return
+        if text:
+            self._instruction_fallbacks.discard(server_id)
+            self._upstream_initialize_instructions_by_server_id[server_id] = text
 
-    async def ensure_upstream_initialize_instructions_cached(self, server: MCPServer) -> None:
+    async def ensure_upstream_initialize_instructions_cached(self, server: MCPServer) -> tuple[str, str | None] | None:
         """
         Open one upstream session and cache InitializeResult.instructions if missing.
 
         No-op when:
           - YAML/DB instructions are set on the server record,
           - server is OpenAPI (spec_path),
-          - non-empty upstream instructions are already cached,
+          - an upstream handshake already supplied non-empty instructions (a
+            restored tool listing is only a fallback),
           - auth preconditions match health_check_server's skip rules
             (per-user auth / missing static auth token / static headers that
             reference a per-user env var),
-          - a prior probe attempt for this server is within
+          - a prior probe for this server finished within
             MCP_HEALTH_CHECK_TIMEOUT seconds (the probe is a health-check-shaped
             op and already uses this knob for its inner call timeout; reusing it
             as the cooldown avoids reconnecting on every gateway initialize when
-            upstream returns empty or fails).
+            upstream returns empty or fails). Concurrent initializations share the pending answer.
         """
         if server.spec_path:
-            return
+            return None
         if server.instructions and server.instructions.strip():
-            return
-        if self._upstream_initialize_instructions_by_server_id.get(server.server_id):
-            return
+            return None
+        cached: Final = self.completed_instruction_probe(server.server_id)
+        if cached is not None and cached[1]:
+            return cached
         if server.requires_per_user_auth:
-            return
+            return None
         if self._references_per_user_env_var(server):
-            return
+            return None
         if (
             server.auth_type
             and server.auth_type != MCPAuth.none
             and server.auth_type != MCPAuth.aws_sigv4
             and not server.authentication_token
         ):
-            return
+            return None
 
-        last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
+        server_id: Final = server.server_id
+        if server_id in self._pending_instruction_probes:
+            return await self._wait_for_instruction_probe(server_id)
+        last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server_id)
         if last_probed_at is not None and (time.monotonic() - last_probed_at) < MCP_HEALTH_CHECK_TIMEOUT:
-            return
+            return None
 
-        # Record the attempt up-front so that a failure / empty response does not
-        # cause every subsequent initialize request to re-open the upstream session.
-        self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
+        probe_id: Final = self.begin_instruction_read(server_id)
+        task: Final = asyncio.create_task(self._fetch_instruction_reply(server, probe_id))
+        self._pending_instruction_probes[server_id] = _InstructionProbe(task)
+        return await self._wait_for_instruction_probe(server_id)
 
+    async def _wait_for_instruction_probe(self, server_id: str) -> tuple[str, str | None] | None:
+        probe: Final = self._pending_instruction_probes[server_id]
+        # Even after the last disconnect the SDK needs the initialize reply to DELETE the session.
+        probe.waiters += 1
+        try:
+            return await asyncio.shield(probe.task)
+        finally:
+            probe.waiters -= 1
+
+    async def _fetch_instruction_reply(self, server: MCPServer, probe_id: int) -> tuple[str, str | None] | None:
+        server_id: Final = server.server_id
         try:
             resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
                 server=server,
@@ -2801,13 +2849,21 @@ class MCPServerManager:
                 return "ok"
 
             await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
-            self._remember_upstream_initialize_instructions(server, client)
+            self._remember_upstream_initialize_instructions(server, client, probe_id=probe_id)
         except Exception as e:
             verbose_logger.debug(
                 "Upstream initialize instructions prefetch failed for %s: %s",
                 server.name,
                 e,
             )
+        finally:
+            # Transport cleanup can time out via cancellation. Only a current probe owns the cooldown.
+            active: Final = self._pending_instruction_probes.get(server_id)
+            if active is not None and active.task is asyncio.current_task():
+                self._pending_instruction_probes.pop(server_id)
+                if active.waiters:
+                    self._upstream_initialize_instructions_probed_at[server_id] = time.monotonic()
+        return self.completed_instruction_probe(server_id, probe_id)
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 
@@ -2907,8 +2963,7 @@ class MCPServerManager:
             mcp_aliases: Optional dictionary mapping aliases to server names from litellm_settings
         """
         verbose_logger.debug("Loading MCP Servers from config-----")
-        self._upstream_initialize_instructions_by_server_id.clear()
-        self._upstream_initialize_instructions_probed_at.clear()
+        self.clear_initialize_instructions()
 
         # Track which aliases have been used to ensure only first occurrence is used
         used_aliases: Final = set[str]()
@@ -3224,7 +3279,7 @@ class MCPServerManager:
             _warn_legacy_delegate_auth_if_applicable(new_server, source="config")
             warn_if_claims_unenforced(new_server)
             _warn_config_id_jag_server_outruns_sso(new_server)
-            self.invalidate_server_definition_caches(server_id)
+            self.invalidate_server_definition_caches(server_id, new_server)
             self.config_mcp_servers[server_id] = new_server
             self._set_oauth_discovery_deferred(
                 server_id,
@@ -3910,7 +3965,7 @@ class MCPServerManager:
                     previous_server=self.registry[mcp_server.server_id],
                 )
                 self.assign_unique_short_prefix(new_server)
-                self.invalidate_server_definition_caches(mcp_server.server_id)
+                self.invalidate_server_definition_caches(mcp_server.server_id, new_server)
                 self.registry[mcp_server.server_id] = new_server
                 await self.maybe_register_openapi_tools(new_server)
                 if new_server.spec_path:
@@ -4922,6 +4977,7 @@ class MCPServerManager:
             oauth2_headers=oauth2_headers,
         )
         listed_generation: Final = self._listed_tools_generations.get(server.server_id, 0)
+        instruction_read: Final = self.begin_instruction_read(server.server_id)
 
         try:
             # Tool *listing* must not be blocked by missing per-user env vars —
@@ -5041,11 +5097,12 @@ class MCPServerManager:
                         raw_headers=raw_headers,
                         page_cursor=_tool_page_cursor(params),
                     ),
+                    instruction_read=instruction_read,
+                    listed_generation=listed_generation,
                     use_cache=use_tool_list_cache and extra_headers is headers_before_signing,
                     listing_session=listing_session,
                 )
                 tools = page.tools
-                self._remember_upstream_initialize_instructions(server, client)
 
             guarded_tools: Final = await self._guard_tool_catalog(
                 server=server,
@@ -5148,13 +5205,22 @@ class MCPServerManager:
         params: PaginatedRequestParams | None,
         key_for_credential: Callable[[str], _DiscoveryKey],
         *,
+        instruction_read: int,
+        listed_generation: int,
         use_cache: bool,
         listing_session: ToolListingSession | None = None,
     ) -> ListToolsResult:
         fetch_page: Final = self._tools_fetch(client, server, params, listing_session)
 
         async def fetch() -> _UpstreamToolListing:
-            return _UpstreamToolListing.fetched_by(client, await fetch_page())
+            listing: Final = _UpstreamToolListing.fetched_by(client, await fetch_page())
+            current: Final = self.registry.get(server.server_id) or self.config_mcp_servers.get(server.server_id)
+            changed_timeout: Final = current is not None and current.timeout != server.timeout
+            if getattr(client, "received_initialize_result", False) and (
+                listed_generation == self.listed_tools_generation(server.server_id) or changed_timeout
+            ):
+                self._remember_upstream_initialize_instructions(server, client, probe_id=instruction_read)
+            return listing
 
         cached_or_fresh: Final = await self._cached_or_upstream_tools(
             server, client, params, key_for_credential, fetch, use_cache
@@ -5164,16 +5230,29 @@ class MCPServerManager:
             if _needs_initial_page_refetch(listing_session, server.transport, params, cached_or_fresh.page)
             else cached_or_fresh
         )
-        self._remember_instructions_if_missing(server, listing.upstream_instructions)
+        minimum: Final = self._instruction_watermarks.get(server.server_id)
+        if (
+            minimum is not None
+            and instruction_read >= minimum
+            and listed_generation == self.listed_tools_generation(server.server_id)
+        ):
+            self._remember_instructions_if_missing(server, listing.upstream_instructions)
         return listing.page_to_serve()
 
     def _remember_instructions_if_missing(self, server: MCPServer, seen_by_this_caller: str | None) -> None:
+        if not seen_by_this_caller or server.uses_auth_profile:
+            return
+        server_id: Final = server.server_id
+        # Per-user servers skip shared probes. An empty reply can belong to a different caller.
         if (
-            seen_by_this_caller
-            and not server.uses_auth_profile
-            and not self._upstream_initialize_instructions_by_server_id.get(server.server_id)
+            not server.requires_per_user_auth
+            and self._last_instruction_reply.get(server_id, seen_by_this_caller) is None
         ):
-            self._upstream_initialize_instructions_by_server_id[server.server_id] = seen_by_this_caller
+            return
+        if self._upstream_initialize_instructions_by_server_id.get(server_id):
+            return
+        self._instruction_fallbacks.add(server_id)
+        self._upstream_initialize_instructions_by_server_id[server_id] = seen_by_this_caller
 
     async def _cached_or_upstream_tools(
         self,
@@ -5221,11 +5300,42 @@ class MCPServerManager:
             self._tool_discovery_cache.keep(key, listing)
         return listing
 
+    def begin_instruction_read(self, server_id: str) -> int:
+        sequence: Final = next(self._instruction_probe_ids)
+        self._instruction_watermarks.setdefault(server_id, sequence)
+        return sequence
+
+    def completed_instruction_probe(self, server_id: str, since: int | None = None) -> tuple[str, str | None] | None:
+        # A later handshake can finish and be evicted before this request resumes.
+        if since is not None and self._instruction_watermarks.get(server_id, -1) > since:
+            return server_id, self._last_instruction_reply.get(server_id)
+        if server_id in self._instruction_fallbacks:
+            return None
+        text: Final = self._upstream_initialize_instructions_by_server_id.get(server_id)
+        return (server_id, text) if text or self._last_instruction_reply.get(server_id, "") is None else None
+
+    def upstream_instructions(self, server_id: str, completed: Mapping[str, str | None] | None) -> str | None:
+        current: Final = self._upstream_initialize_instructions_by_server_id.get(server_id)
+        use_snapshot: Final = current is None or server_id in self._instruction_fallbacks
+        if use_snapshot and completed is not None and server_id in completed:
+            # Only a per-user listing can restore a guide after an empty handshake.
+            return self._last_instruction_reply.get(server_id) or current
+        return current
+
     def clear_initialize_instructions(self) -> None:
-        self._upstream_initialize_instructions_by_server_id.clear()
+        self._pending_instruction_probes.clear()
         self._upstream_initialize_instructions_probed_at.clear()
+        self.refresh_instruction_text()
+
+    def refresh_instruction_text(self) -> None:
+        for key in self._upstream_initialize_instructions_by_server_id.keys() - self._instruction_fallbacks:
+            self._upstream_initialize_instructions_probed_at.pop(key, None)
+        self._instruction_fallbacks.clear()
+        self._upstream_initialize_instructions_by_server_id.clear()
 
     def invalidate_discovery_lists(self, server_id: str) -> None:
+        self._pending_instruction_probes.pop(server_id, None)
+        self._instruction_fallbacks.discard(server_id)
         self._upstream_initialize_instructions_by_server_id.pop(server_id, None)
         self._upstream_initialize_instructions_probed_at.pop(server_id, None)
         self._prompt_discovery_cache.invalidate(server_id)
@@ -5233,11 +5343,22 @@ class MCPServerManager:
         self._template_discovery_cache.invalidate(server_id)
         self._tool_discovery_cache.invalidate(server_id)
 
-    def invalidate_server_definition_caches(self, server_id: str) -> None:
+    def invalidate_server_definition_caches(self, server_id: str, replacement: MCPServer | None = None) -> None:
         from litellm.proxy.mcp_server.discoverable_endpoints import (  # noqa: PLC0415  # lazy: discoverable_endpoints lazily imports this module's manager singleton
             invalidate_oauth_metadata_cache,
         )
 
+        self.server_definition_version += 1
+        self._definition_versions[server_id] = self.server_definition_version
+        previous: Final = self.registry.get(server_id) or self.config_mcp_servers.get(server_id)
+        if (
+            previous is None
+            or replacement is None
+            or replacement.model_copy(update={"timeout": previous.timeout, "updated_at": previous.updated_at})
+            != previous
+        ):
+            self._instruction_watermarks.pop(server_id, None)
+            self._last_instruction_reply.pop(server_id, None)
         self.invalidate_discovery_lists(server_id)
         self._drop_listed_tools(server_id)
         invalidate_oauth_metadata_cache(server_id)
@@ -5245,6 +5366,19 @@ class MCPServerManager:
     def _drop_listed_tools(self, server_id: str) -> None:
         self._listed_tools_by_server_id.pop(server_id, None)
         self._listed_tools_generations[server_id] = self._listed_tools_generations.get(server_id, 0) + 1
+
+    def is_current_instruction_source(self, server: MCPServer, version: int) -> bool:
+        if self._definition_versions.get(server.server_id, 0) <= version:
+            return True
+        current: Final = self.registry.get(server.server_id) or self.config_mcp_servers.get(server.server_id)
+        if current is None:
+            return False
+        if server.instructions and server.instructions.strip():
+            return all(
+                getattr(server, k) == getattr(current, k) for k in ("name", "alias", "server_name", "instructions")
+            )
+        effective: Final = self.resolve_oauth2_flow_for_request(current)
+        return effective.model_copy(update={"timeout": server.timeout, "updated_at": server.updated_at}) == server
 
     def _listed_tools_identity(self, server: MCPServer, caller: ListedToolsCaller | None) -> str | None:
         """Key the listed-tool cache by every request input that can change the served catalog.
@@ -7299,6 +7433,7 @@ class MCPServerManager:
             GuardrailRaisedException: If guardrails block the call
             HTTPException: If an HTTP error occurs
         """
+        instruction_read: Final = self.begin_instruction_read(mcp_server.server_id)
         server_auth_header: Final = _server_auth_header_for(mcp_server, mcp_server_auth_headers, mcp_auth_header)
 
         subject_token: Final = self._tool_subject_token(mcp_server, oauth2_headers, raw_headers, user_api_key_auth)
@@ -7551,7 +7686,8 @@ class MCPServerManager:
         # If proxy_logging_obj is not None, the tool call result is at index 1 (after the during hook task)
         result_index: Final = 1 if proxy_logging_obj else 0
         result: Final = mcp_responses[result_index]
-        self._remember_upstream_initialize_instructions(mcp_server, client)
+        if getattr(client, "received_initialize_result", False):
+            self._remember_upstream_initialize_instructions(mcp_server, client, probe_id=instruction_read)
 
         return (
             bind_target(result, mcp_server)
@@ -8406,6 +8542,7 @@ class MCPServerManager:
         )
         health_check_error = None
 
+        instruction_read: Final = self.begin_instruction_read(server_id)
         needs_caller: Final = isinstance(server, BuiltinLensServer) or server.requires_per_user_auth
         missing_credentials: Final = (
             server.auth_type is not None
@@ -8439,7 +8576,7 @@ class MCPServerManager:
                     client.run_with_session(_noop, quiet_on_error=True),
                     timeout=MCP_HEALTH_CHECK_TIMEOUT,
                 )
-                self._remember_upstream_initialize_instructions(server, client)
+                self._remember_upstream_initialize_instructions(server, client, probe_id=instruction_read)
                 status = "healthy"
             except asyncio.TimeoutError:
                 health_check_error = f"Health check timed out after {MCP_HEALTH_CHECK_TIMEOUT} seconds"

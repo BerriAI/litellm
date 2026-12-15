@@ -315,7 +315,7 @@ class CatalogSnapshots:
         revision: Final = await get_mcp_catalog_revision(prisma_client) if prisma_client is not None else None
         async with self._refresh_lock:
             if skip_unchanged and self._can_skip_scheduled_reload(revision):
-                self.manager.clear_initialize_instructions()
+                self.manager.refresh_instruction_text()
                 return
             await self._publish_refresh(revision)
 
@@ -578,12 +578,12 @@ class CatalogSnapshots:
 
         for server_id in previous_registry.keys() | registered_registry.keys():
             if previous_registry.get(server_id) != registered_registry.get(server_id):
-                self.manager.invalidate_server_definition_caches(server_id)
+                self.manager.invalidate_server_definition_caches(server_id, registered_registry.get(server_id))
                 self.manager.invalidate_oauth_discovery_state(server_id)
         self._database_identity = database_identity
         self.manager.registry = registered_registry
         if not reuse_unchanged:
-            self.manager.clear_initialize_instructions()
+            self.manager.refresh_instruction_text()
         warn_on_shared_identifier_prefixes(registered_registry.values())
         # A discovery task may have published into ``previous_registry`` while
         # this replacement was being staged. Reconcile every published entry
