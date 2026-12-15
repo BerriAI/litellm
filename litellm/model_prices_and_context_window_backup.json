@@ -38613,7 +38613,7 @@
         "supports_vision": true
     },
     "github_copilot/gpt-astra-latest": {
-        "alias_of": "github_copilot/gpt-6.2-astra"
+        "alias_of": "github_copilot/gpt-6.3-astra"
     },
     "github_copilot/gpt-6-luna": {
         "cache_creation_input_token_cost": 1.25e-07,
@@ -69288,7 +69288,7 @@
         "supports_web_search": true
     },
     "bedrock_mantle/gpt-astra-latest": {
-        "alias_of": "bedrock_mantle/openai.gpt-6.2-astra"
+        "alias_of": "bedrock_mantle/openai.gpt-6.3-astra"
     },
     "bedrock_mantle/openai.gpt-6-sol": {
         "input_cost_per_token": 2.2e-06,
@@ -69550,7 +69550,7 @@
         "supports_web_search": true
     },
     "bedrock/gpt-astra-latest": {
-        "alias_of": "global.openai.gpt-6.2-astra"
+        "alias_of": "global.openai.gpt-6.3-astra"
     },
     "openai.gpt-6-sol": {
         "input_cost_per_token": 2e-06,
@@ -109314,13 +109314,13 @@
     },
     "fal_ai/fal-ai/vidu/q4/image-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills; fal charges x-fal-billable-units times the pricing API unit price $0.0035, and one second is 9 units at 540p, 16 at 720p and 1080p, 32 at 2K, and 64 at 4K; all five tiers measured on image-to-video against the usage API on 2026-12-10, and 720p on reference-to-video; the page lists $0.045, $0.095, $0.12, $0.19, and $0.39 per second with a 30% promotion it says ended 2026-11-30; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.0315"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills; fal charges x-fal-billable-units times the pricing API unit price $0.005, and one second is 9 units at 540p, 16 at 720p and 1080p, 32 at 2K, and 64 at 4K; unit counts measured on 2026-12-11 on all five tiers of image-to-video, and on 720p and 2K of reference-to-video; the pricing API unit price was $0.0035 (a 30% promotion) until 2026-12-10 and is $0.005 on 2026-12-11; the page lists $0.045, $0.095, $0.12, $0.19, and $0.39 per second, which is more than the unit counts bill at 720p and above; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.045"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.056,
-        "output_cost_per_second_1080p": 0.056,
-        "output_cost_per_second_2k": 0.112,
-        "output_cost_per_second_4k": 0.224,
-        "output_cost_per_second_720p": 0.056,
+        "output_cost_per_second": 0.08,
+        "output_cost_per_second_1080p": 0.08,
+        "output_cost_per_second_2k": 0.16,
+        "output_cost_per_second_4k": 0.32,
+        "output_cost_per_second_720p": 0.08,
         "source": "https://fal.ai/models/fal-ai/vidu/q4/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -109335,13 +109335,13 @@
     },
     "fal_ai/fal-ai/vidu/q4/reference-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills; fal charges x-fal-billable-units times the pricing API unit price $0.0035, and one second is 9 units at 540p, 16 at 720p and 1080p, 32 at 2K, and 64 at 4K; all five tiers measured on image-to-video against the usage API on 2026-12-10, and 720p on reference-to-video; the page lists $0.045, $0.095, $0.12, $0.19, and $0.39 per second with a 30% promotion it says ended 2026-11-30; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.0315"},
+        "metadata": {"comment":"per second of generated video by resolution, at the rate fal bills; fal charges x-fal-billable-units times the pricing API unit price $0.005, and one second is 9 units at 540p, 16 at 720p and 1080p, 32 at 2K, and 64 at 4K; unit counts measured on 2026-12-11 on all five tiers of image-to-video, and on 720p and 2K of reference-to-video; the pricing API unit price was $0.0035 (a 30% promotion) until 2026-12-10 and is $0.005 on 2026-12-11; the page lists $0.045, $0.095, $0.12, $0.19, and $0.39 per second, which is more than the unit counts bill at 720p and above; output_cost_per_second is the default resolution 720p rate; tiers without a catalog field: 540p $0.045"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.056,
-        "output_cost_per_second_1080p": 0.056,
-        "output_cost_per_second_2k": 0.112,
-        "output_cost_per_second_4k": 0.224,
-        "output_cost_per_second_720p": 0.056,
+        "output_cost_per_second": 0.08,
+        "output_cost_per_second_1080p": 0.08,
+        "output_cost_per_second_2k": 0.16,
+        "output_cost_per_second_4k": 0.32,
+        "output_cost_per_second_720p": 0.08,
         "source": "https://fal.ai/models/fal-ai/vidu/q4/reference-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -112439,9 +112439,9 @@
     },
     "fal_ai/mirelo-ai/sfx2.0/video-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second of generated audio per sample; promotional 33% off rate through 2026-12-13 per the page; the standard rate of $0.015 per second applies from 2026-12-14 (ruling fal-ai-promotional-rates-apply-until-promotion-ends, 2026-11-10); mode and endpoint follow fal_ai/sonilo/v1.1/video-to-video-sound-effects"},
+        "metadata": {"comment":"per second of generated audio per sample; mode and endpoint follow fal_ai/sonilo/v1.1/video-to-video-sound-effects"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.01,
+        "output_cost_per_second": 0.015,
         "source": "https://fal.ai/models/mirelo-ai/sfx2.0/video-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -112449,6 +112449,84 @@
         "supported_modalities": [
             "text",
             "video"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/kling/v4.5-preview/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video, the same rate at 1080p and at 480p Draft Mode; output_cost_per_second is the default resolution 1080p rate; converting a 480p draft to 1080p with kling/v4.5-preview/draft-to-video is billed separately at $0.197 per second"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.197,
+        "output_cost_per_second_1080p": 0.197,
+        "output_cost_per_second_480p": 0.197,
+        "source": "https://fal.ai/models/kling/v4.5-preview/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/kling/v4.5-preview/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video, the same rate at 1080p and at 480p Draft Mode; output_cost_per_second is the default resolution 1080p rate; converting a 480p draft to 1080p with kling/v4.5-preview/draft-to-video is billed separately at $0.197 per second"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.197,
+        "output_cost_per_second_1080p": 0.197,
+        "output_cost_per_second_480p": 0.197,
+        "source": "https://fal.ai/models/kling/v4.5-preview/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/pixverse/v7/text-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, audio generation included at no extra charge; output_cost_per_second is the default resolution 720p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.07104,
+        "output_cost_per_second_1080p": 0.14208,
+        "output_cost_per_second_2k": 0.2664,
+        "output_cost_per_second_480p": 0.03552,
+        "output_cost_per_second_720p": 0.07104,
+        "source": "https://fal.ai/models/pixverse/v7/text-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/pixverse/v7/image-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, audio generation included at no extra charge; output_cost_per_second is the default resolution 720p rate"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.07104,
+        "output_cost_per_second_1080p": 0.14208,
+        "output_cost_per_second_2k": 0.2664,
+        "output_cost_per_second_480p": 0.03552,
+        "output_cost_per_second_720p": 0.07104,
+        "source": "https://fal.ai/models/pixverse/v7/image-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
         ],
         "supported_output_modalities": [
             "video"
@@ -135926,12 +136004,12 @@
         "input_cost_per_token": 8e-06,
         "input_cost_per_token_above_272k_tokens": 1.6e-05,
         "litellm_provider": "bedrock_converse",
-        "max_input_tokens": 922000,
-        "max_output_tokens": 128000,
+        "max_input_tokens": 920000,
+        "max_output_tokens": 130000,
         "mode": "chat",
         "output_cost_per_token": 4e-05,
         "output_cost_per_token_above_272k_tokens": 6e-05,
-        "source": "https://developers.openai.com/api/docs/pricing",
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-3-astra.html",
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
@@ -135965,12 +136043,12 @@
         "input_cost_per_token": 8.8e-06,
         "input_cost_per_token_above_272k_tokens": 1.76e-05,
         "litellm_provider": "bedrock_converse",
-        "max_input_tokens": 922000,
-        "max_output_tokens": 128000,
+        "max_input_tokens": 920000,
+        "max_output_tokens": 130000,
         "mode": "chat",
         "output_cost_per_token": 4.4e-05,
         "output_cost_per_token_above_272k_tokens": 6.6e-05,
-        "source": "https://developers.openai.com/api/docs/pricing",
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-3-astra.html",
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
@@ -136289,6 +136367,29 @@
         "supports_tool_choice": true,
         "supports_vision": true
     },
+    "github_copilot/gpt-6.3-astra": {
+        "cache_creation_input_token_cost": 1e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 2e-05,
+        "cache_read_input_token_cost": 4e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 8e-07,
+        "input_cost_per_token": 8e-06,
+        "input_cost_per_token_above_272k_tokens": 1.6e-05,
+        "litellm_provider": "github_copilot",
+        "max_input_tokens": 922000,
+        "max_output_tokens": 128000,
+        "mode": "responses",
+        "output_cost_per_token": 4e-05,
+        "output_cost_per_token_above_272k_tokens": 6e-05,
+        "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
+        "supported_endpoints": [
+            "/v1/responses"
+        ],
+        "supports_function_calling": true,
+        "supports_parallel_function_calling": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_vision": true
+    },
     "gemini/lyria-4": {
         "input_cost_per_token": 0.0,
         "litellm_provider": "gemini",
@@ -136314,6 +136415,44 @@
         "supports_system_messages": false,
         "supports_vision": false,
         "supports_web_search": false
+    },
+    "bedrock_mantle/openai.gpt-6.3-astra": {
+        "cache_creation_input_token_cost": 1.1e-05,
+        "cache_creation_input_token_cost_above_272k_tokens": 2.2e-05,
+        "cache_read_input_token_cost": 4.4e-07,
+        "cache_read_input_token_cost_above_272k_tokens": 8.8e-07,
+        "input_cost_per_token": 8.8e-06,
+        "input_cost_per_token_above_272k_tokens": 1.76e-05,
+        "litellm_provider": "bedrock_mantle",
+        "max_input_tokens": 920000,
+        "max_output_tokens": 130000,
+        "mode": "responses",
+        "output_cost_per_token": 4.4e-05,
+        "output_cost_per_token_above_272k_tokens": 6.6e-05,
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-6-3-astra.html",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_minimal_reasoning_effort": false,
+        "supports_none_reasoning_effort": false,
+        "supports_prompt_cache_breakpoint": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "supports_xhigh_reasoning_effort": true,
+        "use_openai_responses_path": true
     },
     "runwayml/kling_4_5": {
         "litellm_provider": "runwayml",
