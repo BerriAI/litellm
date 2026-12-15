@@ -732,6 +732,7 @@ class LiteLLMResponseObjectHandler:
                 usage["input_tokens_details"] = {
                     "image_tokens": 0,
                     "text_tokens": 0,
+                    "cached_tokens": 0,
                 }
             elif isinstance(usage["input_tokens_details"], dict):
                 normalized_details: Final = _FIELD_MAP.validate_python(usage["input_tokens_details"])
@@ -742,6 +743,9 @@ class LiteLLMResponseObjectHandler:
                     ),
                     "text_tokens": (
                         0 if normalized_details.get("text_tokens") is None else normalized_details["text_tokens"]
+                    ),
+                    "cached_tokens": (
+                        0 if normalized_details.get("cached_tokens") is None else normalized_details["cached_tokens"]
                     ),
                 }
 

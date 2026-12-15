@@ -49,6 +49,7 @@ def test_image_response_null_cached_tokens_match_absent(cached_fields: dict[str,
         ({"image_tokens": None, "text_tokens": None}, 0, 0, 0),
         ({"text_tokens": 168}, 0, 168, 0),
         ({"image_tokens": 50, "text_tokens": None}, 50, 0, 0),
+        ({"image_tokens": None, "text_tokens": 5, "cached_tokens": None}, 0, 5, 0),
         ({"image_tokens": None, "text_tokens": None, "cached_tokens": 12}, 0, 0, 12),
     ],
 )
@@ -95,6 +96,7 @@ def test_image_response_normalizes_empty_and_null_input_tokens_details(
         assert isinstance(prompt_details, PromptTokensDetailsWrapper)
         assert prompt_details.image_tokens == expected_image
         assert prompt_details.text_tokens == expected_text
+        assert prompt_details.cached_tokens == expected_cached
 
 
 def test_image_response_rejects_non_int_input_tokens_details() -> None:
