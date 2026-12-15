@@ -21,7 +21,8 @@ import tempfile
 from collections import OrderedDict
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from functools import partial
+from functools import lru_cache, partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Optional
 
 from pydantic import JsonValue, TypeAdapter
@@ -554,9 +555,22 @@ def _register_plugin_classes() -> None:
     )
 
     lookup: Final = get_mapping_from_secret_type_to_class()  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    plugins: Final = get_settings().plugins  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
     registered: Final = {plugin.__name__ for plugin in lookup.values()}  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # detect-secrets is not installed for type checking
-    if not registered.issuperset(get_settings().plugins):  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
-        lookup.update(get_mapping_from_secret_type_to_class.__wrapped__())  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking
+    if not registered.issuperset(plugins):  # pyright: ignore[reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+        paths: Final = frozenset(plugin["path"] for plugin in plugins.values() if "path" in plugin)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+        lookup.update(_plugin_classes(paths))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
+
+
+@lru_cache(maxsize=64)
+def _plugin_classes(paths: frozenset[str]) -> Mapping[object, object]:
+    """detect-secrets' plugin class lookup for the active settings, whose file plugin paths are
+    `paths`, built once per set of paths."""
+    from detect_secrets.core.plugins.util import (
+        get_mapping_from_secret_type_to_class,  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+    )
+
+    return MappingProxyType(get_mapping_from_secret_type_to_class.__wrapped__())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # detect-secrets is not installed for type checking
 
 
 def _scan_lines(lines: Sequence[str]) -> frozenset[tuple[str, str]]:

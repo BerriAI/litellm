@@ -20,9 +20,11 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from types import ModuleType
 from typing import Final
 
 import pytest
+from detect_secrets.core.plugins import util as detect_secrets_plugin_util
 from detect_secrets.core.plugins.util import get_mapping_from_secret_type_to_class
 from litellm_enterprise.enterprise_callbacks import secret_detection
 from litellm_enterprise.enterprise_callbacks.secret_detection import (
@@ -923,6 +925,39 @@ def test_guardrails_whose_plugins_share_a_detection_type_keep_scanning(
     for _ in range(2):
         assert custom.redact_text(text) == redacted
         assert _guardrail().redact_text(text) == redacted
+
+
+def test_alternating_guardrails_whose_plugins_share_a_detection_type_reload_no_plugin_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "custom_plugin.py"
+    plugin_file.write_text(
+        "from detect_secrets.plugins.aws import AWSKeyDetector as Base\n\n\nclass CustomDetector(Base):\n    pass\n"
+    )
+    custom: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="custom",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "CustomDetector", "path": f"file://{plugin_file}"}]},
+    )
+    default: Final = _guardrail()
+    text: Final = f"AWS_ACCESS_KEY_ID={AWS_KEY}"
+    for guardrail in (default, custom, default):
+        assert guardrail.redact_text(text) == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    imported: Final[list[str]] = []
+    import_file_as_module: Final = detect_secrets_plugin_util.import_file_as_module
+
+    def counting_import(filename: str, name: str | None = None) -> ModuleType:
+        imported.append(filename)
+        return import_file_as_module(filename, name)
+
+    monkeypatch.setattr(detect_secrets_plugin_util, "import_file_as_module", counting_import)
+
+    for guardrail in (custom, default, custom, default):
+        assert guardrail.redact_text(text) == "AWS_ACCESS_KEY_ID=[REDACTED]"
+
+    assert imported == []
 
 
 @pytest.mark.parametrize("minimum_length", ["12", 0, -1, 1.5], ids=["string", "zero", "negative", "float"])
