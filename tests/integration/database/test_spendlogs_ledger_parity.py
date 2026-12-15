@@ -20,7 +20,6 @@ from litellm.accounting.application import apply_deliveries
 from litellm.caching.dual_cache import DualCache
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.constants import BILLED_RETRY_ATTEMPT_METADATA_KEY, INTERNAL_CALL_ORIGIN_METADATA_KEY
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import note_spend_logs_delivery_stored
 from litellm.proxy.spend_tracking.spend_tracking_utils import spend_log_row_with_retained_metadata
 from litellm.proxy import proxy_server
 from litellm.proxy._types import SpendLogsMetadataFields
@@ -2009,10 +2008,10 @@ async def test_customer_budget_reset_is_not_undone_by_an_organization_alias_load
         await client.db.disconnect()
 
 
-@pytest.mark.parametrize("ledger_enabled,state,key_spend", [(False, "pending", 0.0), (True, "applied", 0.25)])
+@pytest.mark.parametrize("ledger_enabled", [False, True])
 @pytest.mark.asyncio
-async def test_spend_flush_drains_queued_deliveries_only_while_the_ledger_is_enabled(
-    parity_database: str, monkeypatch: pytest.MonkeyPatch, ledger_enabled: bool, state: str, key_spend: float
+async def test_spend_flush_drains_deliveries_stored_by_this_process_even_after_disabling_the_ledger(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, ledger_enabled: bool
 ):
     from litellm.proxy.utils import ProxyUpdateSpend
 
@@ -2023,9 +2022,8 @@ async def test_spend_flush_drains_queued_deliveries_only_while_the_ledger_is_ena
             0, client, None, proxy_server.proxy_logging_obj, _wire(client.spend_log_transactions)
         )
         monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": ledger_enabled})
-        note_spend_logs_delivery_stored()()
         await writer.db_update_spend_transaction_handler(client, 0, proxy_server.proxy_logging_obj)
     with psycopg.connect(parity_database) as connection:
         deliveries: Final = connection.execute('SELECT state::text FROM "LiteLLM_SpendLogDelivery"').fetchall()
-    assert deliveries == [(state,)]
-    assert _key_spend(parity_database) == (key_spend,)
+    assert deliveries == [("applied",)]
+    assert _key_spend(parity_database) == (0.25,)

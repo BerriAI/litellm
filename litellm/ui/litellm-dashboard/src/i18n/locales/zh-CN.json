@@ -7619,6 +7619,7 @@
       "storage": {
         "inDb": "DB 中",
         "inConfig": "配置文件中",
+        "default": "默认值",
         "notSet": "未设置"
       },
       "resetField": "重置 {{field}}",

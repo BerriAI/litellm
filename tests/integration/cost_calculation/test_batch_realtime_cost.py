@@ -200,7 +200,7 @@ def _batch_params(cases: tuple[BatchCostCase, ...]) -> tuple[ParameterSet, ...]:
     return tuple(pytest.param(case, marks=pytest.mark.covers(case.covers), id=case.name) for case in cases)
 
 
-@pytest.mark.parametrize("case", _batch_params(BATCH_CASES))
+@pytest.mark.parametrize("case", _batch_params(tuple(case for case in BATCH_CASES if case.expected.spend > 0)))
 def test_batch_costs(gateway: Gateway, case: BatchCostCase) -> None:
     with gateway.scenario() as scenario:
         key, identity, second_retrieval = _batch_retrieved_twice(gateway, scenario, case)
@@ -215,6 +215,29 @@ def test_batch_costs(gateway: Gateway, case: BatchCostCase) -> None:
         assert_exact(case.name, "application/json", case.expected, row, second_retrieval)
         time.sleep(3)
         assert len(tuple(row for row in read_rows_now(key) if row.call_type == "aretrieve_batch")) == 1
+
+
+@pytest.mark.parametrize("case", _batch_params(tuple(case for case in BATCH_CASES if case.expected.spend == 0)))
+def test_batch_with_no_billable_request_writes_one_zero_spend_row(
+    gateway: Gateway, case: BatchCostCase
+) -> None:
+    with gateway.scenario() as scenario:
+        key, identity, second_retrieval = _batch_retrieved_twice(gateway, scenario, case)
+        later_model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        later: Final = gateway.chat(later_model, key=key, text="sent after the batch retrievals")
+        assert later["usage"] == {"prompt_tokens": 20, "completion_tokens": 20, "total_tokens": 40}, later
+        rows: Final = poll_rows_where(key, 1, lambda row: row.call_type == "acompletion")
+        assert [row.spend for row in rows] == [pytest.approx(20 * 0.001 + 20 * 0.002)], rows
+        retrieval_rows: Final = poll_rows_where(key, 1, lambda row: row.call_type == "aretrieve_batch")
+        assert len(retrieval_rows) == 1, retrieval_rows
+        retrieval: Final = retrieval_rows[0]
+        assert retrieval.status == "success"
+        assert retrieval.model_id == identity
+        assert retrieval.spend == 0.0
+        assert_exact(case.name, "application/json", case.expected, retrieval, second_retrieval)
+        every_row: Final = read_rows_now(key)
+        assert [row for row in every_row if row.call_type == "aretrieve_batch"] == [retrieval]
+        assert sum(row.spend or 0.0 for row in every_row) == pytest.approx(20 * 0.001 + 20 * 0.002), every_row
 
 
 def _realtime_response(case: RealtimeCostCase) -> RealtimeResponse:
