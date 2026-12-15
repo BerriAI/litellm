@@ -131,7 +131,8 @@ You are producing plain text that will later be styled by the CLI. Follow these 
 
 _USAGE_WINDOWS: Final = ("primary", "secondary")
 _RETRY_AFTER_HEADER: Final = "retry-after"
-_LONGEST_RESET_SECONDS: Final = 7 * 24 * 60 * 60
+# The longest usage window is a week, with a day of room for clock skew and rounding.
+_LONGEST_RESET_SECONDS: Final = 8 * 24 * 60 * 60
 # A retry sleeps through a Retry-After of up to this long, which would hold the caller's request open.
 _LONGEST_RETRY_SLEEP_SECONDS: Final = 60
 _ERROR_BODY: Final = TypeAdapter(dict[str, object])

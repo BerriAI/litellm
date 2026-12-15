@@ -466,7 +466,7 @@ async def test_one_client_limit_does_not_cool_down_other_subscriptions(
             {"x-codex-primary-used-percent": "100", "x-codex-primary-reset-after-seconds": "4886"},
             {"resets_at": 1700004885000},
             4886,
-            id="reset-over-a-week-away-is-ignored",
+            id="implausibly-distant-reset-is-ignored",
         ),
         pytest.param(
             {},
