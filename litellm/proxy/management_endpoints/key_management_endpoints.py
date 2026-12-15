@@ -1345,8 +1345,8 @@ def _check_allowed_routes_caller_permission(
         status_code=403,
         detail={
             "error": (
-                "Only proxy admins can set `allowed_routes` on a key. "
-                "Use `key_type` to pick a preset route bucket instead."
+                "Only proxy admins can set `allowed_routes` or use the `management` key type on a key. "
+                "Use `key_type` `default`, `llm_api` or `read_only` instead."
             )
         },
     )

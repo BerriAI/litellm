@@ -16017,6 +16017,7 @@ class TestAllowedRoutesCallerPermission:
             )
         assert exc_info.value.status_code == 403
         assert "allowed_routes" in str(exc_info.value.detail)
+        assert "`management` key type" in str(exc_info.value.detail)
 
     def test_helper_rejects_when_provided_and_none_without_typeerror(self):
         """`_check_allowed_routes_caller_permission` returns a 403 (not a

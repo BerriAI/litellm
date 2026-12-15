@@ -1626,6 +1626,32 @@ describe("KeyEditView", () => {
     });
   });
 
+  it.each([
+    ["Internal User", true],
+    ["Admin", false],
+  ])("as %s, disabling the Management key type option is %s", async (userRole, disabled) => {
+    renderWithProviders(
+      <KeyEditView
+        keyData={MOCK_KEY_DATA}
+        onCancel={() => {}}
+        onSubmit={async () => {}}
+        accessToken={"test-token"}
+        userID={"test-user"}
+        userRole={userRole}
+        premiumUser={false}
+      />,
+    );
+
+    await userEvent.click(await screen.findByLabelText("Key Type"));
+
+    const management = await waitFor(() => {
+      const option = visibleOptions().find((el) => el.textContent?.startsWith("Management"));
+      expect(option).toBeDefined();
+      return option as HTMLElement;
+    });
+    expect(isOptionDisabled(management)).toBe(disabled);
+  });
+
   it("should display 'AI APIs' label for the llm_api key type option", async () => {
     const keyDataWithLlmApiRoutes = {
       ...MOCK_KEY_DATA,
