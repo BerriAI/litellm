@@ -13509,11 +13509,14 @@ _FORMAT_CHECKED_PARAMS: Final = (
 
 
 async def _use_stored_row_with(monkeypatch: pytest.MonkeyPatch, param: str, value: str) -> MagicMock:
-    """Stores a model the way POST /model/new does, with ``param`` encrypted, behind a fake table.
+    """Stores a model the way POST /model/new does, with ``param`` encrypted, in a fake database.
 
-    The reload scans a dozen tables, so it is replaced by its model step alone, which decrypts the row the
-    table holds and upserts it into the router the endpoints serve from."""
+    The model table answers every read with what was last written to it, so the reload each endpoint triggers
+    runs the real reconcile against the stored ciphertext. ``supported_db_objects`` limits that reload to models,
+    the same way a proxy configured with it would."""
+    from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
+    from litellm.proxy import utils as proxy_utils
     from litellm.proxy.management_endpoints import model_management_endpoints
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "stored-row-salt")
@@ -13528,29 +13531,42 @@ async def _use_stored_row_with(monkeypatch: pytest.MonkeyPatch, param: str, valu
         should_create_model_in_db=False,
     )
     assert row.litellm_params[param] != value
-    held: Final = [row]
+    table: Final = {row.model_id: row}  # mutable-ok: the fake database's model table
 
-    async def update(where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
-        held.append(LiteLLM_ProxyModelTable(**{**held[-1].model_dump(), **data}))
-        return held[-1]
+    async def find_unique(where: Mapping[str, str]) -> LiteLLM_ProxyModelTable | None:
+        stored = table.get(where["model_id"])
+        return None if stored is None else stored.model_copy(deep=True)
 
-    async def reload_held_row() -> ReconcileOutcome:
-        proxy_server.ProxyConfig()._add_deployment(db_models=[held[-1].model_copy(deep=True)])
-        return ReconcileOutcome(still_desired=None, live_after=None)
+    async def find_many() -> list[LiteLLM_ProxyModelTable]:
+        return [stored.model_copy(deep=True) for stored in table.values()]
+
+    async def update(where: Mapping[str, str], data: Mapping[str, object]) -> LiteLLM_ProxyModelTable:
+        table[where["model_id"]] = LiteLLM_ProxyModelTable(**{**table[where["model_id"]].model_dump(), **data})
+        return table[where["model_id"]].model_copy(deep=True)
+
+    async def delete(where: Mapping[str, str]) -> LiteLLM_ProxyModelTable:
+        return table.pop(where["model_id"])
 
     prisma: Final = MagicMock()
     prisma.db.query_raw = AsyncMock(return_value=[])
-    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=row)
-    prisma.db.litellm_proxymodeltable.delete = AsyncMock(return_value=row)
+    prisma.db.litellm_config.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_config.find_first = AsyncMock(return_value=None)
+    prisma.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(side_effect=find_unique)
+    prisma.db.litellm_proxymodeltable.find_many = AsyncMock(side_effect=find_many)
     prisma.db.litellm_proxymodeltable.update = AsyncMock(side_effect=update)
+    prisma.db.litellm_proxymodeltable.delete = AsyncMock(side_effect=delete)
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
-    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"supported_db_objects": ["models"], "disable_model_info_refresh": True}
+    )
     monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[]))
     monkeypatch.setattr(proxy_server, "premium_user", True)
     monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", asyncio.Lock())
-    monkeypatch.setattr(model_management_endpoints, "clear_cache", reload_held_row)
-    await reload_held_row()
+    monkeypatch.setattr(proxy_utils, "litellm_config_cache", DualCache())
+    await model_management_endpoints.clear_cache()
     return prisma
 
 
@@ -13585,7 +13601,9 @@ async def test_stored_model_with_an_encrypted_format_checked_param_can_be_update
     monkeypatch: pytest.MonkeyPatch, endpoint: str, param: str, value: str
 ) -> None:
     prisma: Final = await _use_stored_row_with(monkeypatch, param, value)
-    stored_params: Final = dict(prisma.db.litellm_proxymodeltable.find_unique.return_value.litellm_params)
+    stored_row: Final = await prisma.db.litellm_proxymodeltable.find_unique(where={"model_id": _STORED_ROW_ID})
+    assert stored_row is not None
+    stored_params: Final = dict(stored_row.litellm_params)
     new_rpm: Final = updateLiteLLMParams(rpm=7)
 
     await (
