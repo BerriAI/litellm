@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.core_helpers import iter_items, require_get, sub
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.embedding.transformation import split_extra_body
+from litellm.llms.ollama.common_utils import OllamaError
 from litellm.types.mcp import has_header
 from litellm.types.utils import EmbeddingResponse
 
@@ -30,6 +31,22 @@ class TokenEncoder(Protocol):
 
 _DECODED_JSON: Final = TypeAdapter(object)
 _TOKEN_COUNT: Final = TypeAdapter(int)
+_NON_JSON_BODY_PREVIEW_CHARS: Final = 200
+
+
+def _decode_ollama_embedding_response(response: httpx.Response) -> object:
+    try:
+        return _DECODED_JSON.validate_python(response.json())
+    except ValueError as e:
+        raise OllamaError(
+            status_code=httpx.codes.BAD_GATEWAY,
+            message=(
+                f"Ollama embedding endpoint answered HTTP {response.status_code} with a body that is not JSON, "
+                f"so api_base is probably not serving Ollama's /api/embed. "
+                f"Body starts with {response.text[:_NON_JSON_BODY_PREVIEW_CHARS]!r}"
+            ),
+            headers=response.headers,
+        ) from e
 
 
 def _prepare_ollama_embedding_payload(
@@ -117,7 +134,7 @@ async def ollama_aembeddings(
         headers=dict(_ollama_embedding_headers(api_key, headers)),
         timeout=timeout,
     )
-    response_json: Final = _DECODED_JSON.validate_python(response.json())
+    response_json: Final = _decode_ollama_embedding_response(response)
 
     return _process_ollama_embedding_response(
         response_json=response_json,
@@ -149,7 +166,7 @@ def ollama_embeddings(
         headers=dict(_ollama_embedding_headers(api_key, headers)),
         timeout=timeout,
     )
-    response_json: Final = _DECODED_JSON.validate_python(response.json())
+    response_json: Final = _decode_ollama_embedding_response(response)
 
     return _process_ollama_embedding_response(
         response_json=response_json,
