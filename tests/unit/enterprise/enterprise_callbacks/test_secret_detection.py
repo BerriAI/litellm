@@ -960,6 +960,42 @@ def test_alternating_guardrails_whose_plugins_share_a_detection_type_reload_no_p
     assert imported == []
 
 
+def test_guardrails_listing_the_same_plugin_files_in_another_order_get_their_own_plugin_classes(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    custom_aws: Final = tmp_path / "custom_aws.py"
+    custom_aws.write_text(
+        "from detect_secrets.plugins.aws import AWSKeyDetector\n\n\nclass CustomAWSDetector(AWSKeyDetector):\n    pass\n"
+    )
+    reexports_aws: Final = tmp_path / "reexports_aws.py"
+    reexports_aws.write_text(
+        "from detect_secrets.plugins import slack\n"
+        "from detect_secrets.plugins.aws import AWSKeyDetector\n\n\n"
+        "class CustomSlackDetector(slack.SlackDetector):\n    pass\n"
+    )
+    plugins: Final = {
+        "CustomAWSDetector": {"name": "CustomAWSDetector", "path": f"file://{custom_aws}"},
+        "CustomSlackDetector": {"name": "CustomSlackDetector", "path": f"file://{reexports_aws}"},
+    }
+    aws_shadowed_by_reexport: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="aws-shadowed",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [plugins["CustomAWSDetector"], plugins["CustomSlackDetector"]]},
+    )
+    aws_last: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="aws-last",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [plugins["CustomSlackDetector"], plugins["CustomAWSDetector"]]},
+    )
+
+    with pytest.raises(TypeError):
+        aws_shadowed_by_reexport.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}")
+    assert aws_last.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+
+
 @pytest.mark.parametrize("minimum_length", ["12", 0, -1, 1.5], ids=["string", "zero", "negative", "float"])
 def test_credential_keyword_detector_rejects_an_unusable_minimum_length(minimum_length):
     guardrail = _ENTERPRISE_SecretDetection(
