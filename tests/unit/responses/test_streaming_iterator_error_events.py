@@ -361,6 +361,7 @@ def test_maybe_raise_for_response_failed_event_wraps_content_policy_violation():
         ("server_error", "internal_error", litellm.InternalServerError),
         ("invalid_request_error", "invalid_prompt", litellm.BadRequestError),
         ("invalid_request_error", "model_not_found", litellm.NotFoundError),
+        ("invalid_request_error", "invalid_api_key", litellm.AuthenticationError),
         ("server_error", "vector_store_timeout", litellm.Timeout),
     ],
 )
@@ -737,6 +738,58 @@ async def test_failed_stream_bills_only_its_own_usage_over_an_earlier_attempts_s
     assert (row["prompt_tokens"], row["completion_tokens"]) == (10, 5)
     assert row["response_cost"] == pytest.approx(prompt_cost + completion_cost)
 
+
+
+@pytest.mark.asyncio
+async def test_failed_stream_usage_carries_the_tier_the_provider_served_over_the_requested_one():
+    recorder: Final = _FailureRecorder()
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-5.6",
+        messages=[],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="responses-failed-served-tier",
+        function_id="responses-failed-served-tier",
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-5.6",
+        optional_params={"service_tier": "auto"},
+        litellm_params=get_litellm_params(custom_llm_provider="openai"),
+    )
+    failed: Final = {
+        "type": "response.failed",
+        "sequence_number": 1,
+        "response": {
+            "id": "resp_failed_served_tier",
+            "object": "response",
+            "created_at": 1790000000,
+            "status": "failed",
+            "model": "gpt-5.6",
+            "output": [],
+            "service_tier": "priority",
+            "error": {"code": "server_error", "message": "boom"},
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        },
+    }
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=f"data: {json.dumps(failed)}\n\n".encode()
+        ),
+        model="gpt-5.6",
+        responses_api_provider_config=ProviderConfigManager.get_provider_responses_api_config(
+            provider="openai", model="gpt-5.6"
+        ),
+        logging_obj=logging_obj,
+        custom_llm_provider="openai",
+    )
+
+    with pytest.raises(MidStreamFallbackError):
+        await anext(aiter(iterator))
+
+    row: Final = await _first_failure_row(recorder)
+    assert row["metadata"]["usage_object"]["service_tier"] == "priority"
 
 def test_handle_logging_failed_response_without_usage_skips_recording():
     iterator = _make_iterator()

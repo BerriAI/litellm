@@ -4,17 +4,18 @@
 use std::{str::FromStr, time::Duration};
 
 use num_bigint::BigInt;
+use num_traits::FromPrimitive;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::{
-    format::fixed,
+    format::format_fixed,
     repr::{float_repr, str_repr},
 };
 
 /// `round(value, ndigits)` for a finite `float`: the exact binary value rounded half to even at
 /// `ndigits` decimals, read back as the nearest float.
 pub fn round(value: f64, ndigits: usize) -> f64 {
-    fixed(value, ndigits).parse().unwrap_or(value)
+    format_fixed(value, ndigits).parse().unwrap_or(value)
 }
 
 /// `int(text)` in base 10, or `None` where Python raises `ValueError`.
@@ -55,6 +56,12 @@ pub fn hex_int(text: &str) -> Option<BigInt> {
 /// `float(text)`, or `None` where Python raises `ValueError`.
 pub fn float(text: &str) -> Option<f64> {
     parse(text)
+}
+
+/// `int(float(text))`, or `None` where Python raises: `ValueError` for text `float` refuses or
+/// that reads as NaN, `OverflowError` for infinity.
+pub fn int_of_float_text(text: &str) -> Option<BigInt> {
+    BigInt::from_f64(float(text)?)
 }
 
 /// `sum(values)` over floats: CPython 3.12+ adds them with Neumaier compensation, so the
@@ -198,8 +205,8 @@ impl PyNumber {
     }
 
     /// `format(value, f".{precision}f")`.
-    pub fn fixed(self, precision: usize) -> String {
-        fixed(self.value(), precision)
+    pub fn format_fixed(self, precision: usize) -> String {
+        format_fixed(self.value(), precision)
     }
 }
 

@@ -71,7 +71,7 @@ CLEF_TEST_CASE: Final = TranslationTestCase(
         "messages": [],
     },
     expected_litellm_response={
-        "model": "clef",
+        "model": "cloudflare/@cf/cloudflare/clef",
         "answers": [
             {"type": "predicate", "name": "defect", "probability": 0.9345},
             {
@@ -159,7 +159,7 @@ CLEF_SYSTEMONE_TEST_CASE: Final = TranslationTestCase(
         "messages": [],
     },
     expected_litellm_response={
-        "model": "clef",
+        "model": "cloudflare/@cf/cloudflare/clef",
         "answers": {
             "defect": {"type": "noul", "noul": 0.9345},
             "severity": {

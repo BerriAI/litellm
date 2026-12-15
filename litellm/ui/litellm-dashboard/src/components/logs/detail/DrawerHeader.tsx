@@ -3,6 +3,8 @@ import { useState } from "react";
 import { Check, ChevronDown, ChevronUp, Copy, X } from "lucide-react";
 import moment from "moment";
 import { useTranslation } from "react-i18next";
+import { formatFullTimestamp } from "@/components/shared/table_cells/date_cell";
+import { useRequestLogTimeZone } from "../request/RequestLogTimeZone";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -218,16 +220,18 @@ function StatusBar({
   statusColor: "error" | "success";
   environment: string;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const start = moment(log.startTime);
+  const zone = useRequestLogTimeZone();
   return (
     <div className="flex items-center gap-3">
       <Badge variant={statusColor === "error" ? "destructive" : "secondary"}>{statusLabel}</Badge>
       <Badge variant="outline">{t("logs.detail.header.environment", { environment })}</Badge>
       <div className="flex items-center gap-2">
         <span className="text-[13px] text-muted-foreground">
-          {moment(log.startTime).format("MMM D, YYYY h:mm:ss A")}
+          {start.isValid() ? formatFullTimestamp(start.toDate(), zone, i18n.language) : "-"}
         </span>
-        <span className="text-[13px] text-muted-foreground">({moment(log.startTime).fromNow()})</span>
+        <span className="text-[13px] text-muted-foreground">({start.fromNow()})</span>
       </div>
     </div>
   );

@@ -3,21 +3,31 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use litellm_gateway_auth_core::record::Label;
 use serde_json::{Map, Value};
 
-use super::{AttemptRecord, ServedDeployment};
-use crate::{CallType, ServedCall, headers::Routing};
+use super::{AttemptRecord, CallFailure, RequestFacts, ServedDeployment, ServedMessage};
+use crate::{
+    CallType, ServedCall,
+    headers::Routing,
+    hooks::{Charge, HeldStream},
+};
 
 const MODEL: &str = "model";
+const SERVICE_TIER: &str = "service_tier";
 const STREAM: &str = "stream";
 
 /// The request body of one call. The route owns it, so it is only held while the pre-call hook
-/// runs, and what it named of the call is all that stays once it is handed back. The model and
-/// the stream flag are read from whichever is there, so a change to a held body is what every
-/// later reader sees.
+/// runs, and what it named of the call is all that stays once it is handed back. The model, the
+/// service tier, and the stream flag are read from whichever is there, so a change to a held body
+/// is what every later reader sees.
 enum Request {
     Held(Map<String, Value>),
-    Named { model: Option<String>, stream: bool },
+    Named {
+        model: Option<String>,
+        service_tier: Option<String>,
+        stream: bool,
+    },
 }
 
 impl Request {
@@ -28,6 +38,13 @@ impl Request {
         }
     }
 
+    fn service_tier(&self) -> Option<&str> {
+        match self {
+            Self::Held(body) => body.get(SERVICE_TIER).and_then(Value::as_str),
+            Self::Named { service_tier, .. } => service_tier.as_deref(),
+        }
+    }
+
     fn stream(&self) -> bool {
         match self {
             Self::Held(body) => body.get(STREAM).and_then(Value::as_bool) == Some(true),
@@ -35,9 +52,10 @@ impl Request {
         }
     }
 
-    fn named(&self) -> Self {
+    fn to_named(&self) -> Self {
         Self::Named {
             model: self.model().map(str::to_owned),
+            service_tier: self.service_tier().map(str::to_owned),
             stream: self.stream(),
         }
     }
@@ -62,6 +80,8 @@ struct ResponseHeaders {
 /// What the response to a call that ended on an error tells of how it ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ErrorResponse {
+    /// The status the call is answered with.
+    pub status: u16,
     /// The error was raised inside the route's handler, past the checks the proxy makes before
     /// it, so its response carries the proxy's error headers.
     pub in_handler: bool,
@@ -79,13 +99,26 @@ pub enum Ended {
     Failed,
 }
 
-/// Who a call is charged to, as Python's `UserAPIKeyAuth` names its caller.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Who a call is charged to, as Python's `UserAPIKeyAuth` names its caller, and what the proxy's
+/// `get_sanitized_user_information_from_key` logs of the key as `user_api_key_*` metadata.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Charged {
     /// The hash the key's row is stored under, or Python's alias for the master key.
     pub key_hash: Option<String>,
     pub key_alias: Option<String>,
     pub user_id: Option<String>,
+    pub team: Option<Label>,
+    pub org: Option<Label>,
+    pub project: Option<Label>,
+    pub end_user_id: Option<String>,
+    /// The key's `spend`, `user_api_key_spend`.
+    pub spend: Option<f64>,
+    /// The key's `max_budget`, `user_api_key_max_budget`.
+    pub max_budget: Option<f64>,
+    /// `budget_reset_at.isoformat()`, `user_api_key_budget_reset_at`.
+    pub budget_reset_at: Option<String>,
+    /// The key's `metadata` without its callback settings, `user_api_key_auth_metadata`.
+    pub metadata: Option<Map<String, Value>>,
 }
 
 /// One call as it stands.
@@ -96,6 +129,8 @@ pub struct CallState {
     pub call_id: Option<String>,
     /// Python's `litellm_trace_id`, which groups the call's spend log row as its session.
     pub trace_id: String,
+    /// The request's `user-agent` header as Starlette decodes one, each byte a character.
+    pub user_agent: Option<String>,
     /// Who the call is charged to, which the callbacks name once they begin.
     pub charged: Charged,
     start: SystemTime,
@@ -110,11 +145,13 @@ pub struct CallState {
     pub rate_limit_statuses: Option<Value>,
     response_headers: ResponseHeaders,
     served: Option<ServedCall>,
+    /// What a stream that broke part way had counted.
+    broke: Option<Charge>,
     ended: Option<Ended>,
     routing: Option<Routing>,
-    /// The deployment that served the call, which `CallState::routed` writes.
+    /// The deployment that served the call, which `CallState::record_routing` writes.
     pub served_deployment: Option<ServedDeployment>,
-    /// What the attempt that served the call recorded, which `CallState::routed` writes.
+    /// What the attempt that served the call recorded, which `CallState::record_routing` writes.
     pub attempt: Option<AttemptRecord>,
     /// What each attempt that failed recorded, in the order they failed. A call that ended on an
     /// error has every attempt here.
@@ -122,6 +159,7 @@ pub struct CallState {
     /// How the call ended, for a call that ended on an error, whose response names only what
     /// [`CallState::respond_with_error`] was told.
     error_response: Option<ErrorResponse>,
+    pub failure: Option<CallFailure>,
     /// Whether the call's attempts run under a deployment's stream timeout, by the route's own
     /// rule.
     pub stream_timeout: bool,
@@ -129,6 +167,14 @@ pub struct CallState {
     pub stream_response: bool,
     /// The time the callbacks spent on the call's hooks so far.
     pub callback_time: Duration,
+    /// The stream `routing::call` holds, until `hooks::post_call` watches it.
+    pub(crate) held: Option<HeldStream>,
+    /// What the request told of its caller as it came in, which [`super::scoped`] writes.
+    pub request_facts: RequestFacts,
+    /// What the standard logging payload logs of the request.
+    pub logged_request: super::LoggedRequest,
+    /// The answer that served a `/v1/messages` call, for its logging payload's `response`.
+    pub served_message: Option<ServedMessage>,
 }
 
 /// `at` in seconds since the Unix epoch.
@@ -143,6 +189,7 @@ impl CallState {
             call_type: None,
             call_id: None,
             trace_id,
+            user_agent: None,
             charged: Charged::default(),
             start: SystemTime::now(),
             api_call_start: None,
@@ -151,27 +198,52 @@ impl CallState {
             started: Instant::now(),
             request: Request::Named {
                 model: None,
+                service_tier: None,
                 stream: false,
             },
             rate_limit_statuses: None,
             response_headers: ResponseHeaders::default(),
             served: None,
+            broke: None,
             ended: None,
             routing: None,
             served_deployment: None,
             attempt: None,
             failed_attempts: Vec::new(),
             error_response: None,
+            failure: None,
             stream_timeout: false,
             stream_response: false,
             callback_time: Duration::ZERO,
+            held: None,
+            request_facts: RequestFacts::default(),
+            logged_request: super::LoggedRequest::default(),
+            served_message: None,
         }
+    }
+
+    /// The `tags` of every deployment the call was attempted on, each once in the order first
+    /// met. Python adds a deployment's tags to the request before each attempt and never takes
+    /// them back, so a call that retried is logged under the failed deployments' tags too.
+    pub fn deployment_tags(&self) -> Vec<String> {
+        let tags = self
+            .failed_attempts
+            .iter()
+            .chain(&self.attempt)
+            .filter_map(|attempt| attempt.deployment.params.tags.as_deref())
+            .flatten();
+        tags.fold(Vec::new(), |mut seen, tag| {
+            if !seen.contains(tag) {
+                seen.push(tag.clone());
+            }
+            seen
+        })
     }
 
     /// What the router did for the call once it served it, the deployment that served it and
     /// what the served attempt recorded. An attempt that failed is in [`Self::failed_attempts`]
     /// instead, a held stream that failed before it sent content among them.
-    pub fn routed(
+    pub fn record_routing(
         &mut self,
         routing: Routing,
         deployment: Option<ServedDeployment>,
@@ -195,7 +267,7 @@ impl CallState {
     }
 
     /// When the record was made, as the request came in on its route.
-    pub fn started(&self) -> Instant {
+    pub fn start_instant(&self) -> Instant {
         self.started
     }
 
@@ -221,7 +293,7 @@ impl CallState {
     /// The body as the pre-call hook left it, back to the route, which calls the provider with it
     /// next.
     pub fn release(&mut self) -> Map<String, Value> {
-        let named = self.request.named();
+        let named = self.request.to_named();
         match std::mem::replace(&mut self.request, named) {
             Request::Held(body) => body,
             Request::Named { .. } => Map::new(),
@@ -245,6 +317,10 @@ impl CallState {
 
     pub fn model(&self) -> Option<&str> {
         self.request.model()
+    }
+
+    pub fn service_tier(&self) -> Option<&str> {
+        self.request.service_tier()
     }
 
     pub fn stream(&self) -> bool {
@@ -301,12 +377,21 @@ impl CallState {
         self.ended = Some(Ended::Served);
     }
 
-    pub fn fail(&mut self) {
+    /// The call failed as `failure` says, `charge` being what its stream had counted, if any.
+    pub fn fail(&mut self, failure: CallFailure, charge: Option<Charge>) {
         self.end = Some(SystemTime::now());
+        self.failure = Some(failure);
+        self.broke = charge;
         self.ended = Some(Ended::Failed);
     }
 
-    pub fn served(&self) -> Option<&ServedCall> {
+    /// What a stream that broke part way had counted by then. Nothing is charged for it yet, as
+    /// a failed call writes no spend.
+    pub fn broke(&self) -> Option<&Charge> {
+        self.broke.as_ref()
+    }
+
+    pub fn served_call(&self) -> Option<&ServedCall> {
         self.served.as_ref()
     }
 
@@ -330,6 +415,25 @@ mod tests {
     }
 
     #[rstest]
+    fn each_attempted_deployments_tags_are_kept_once_in_the_order_first_met() {
+        let on = |tags: Value| {
+            let spec = serde_json::from_value(json!({
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude", "tags": tags},
+            }))
+            .unwrap();
+            AttemptRecord::on(std::sync::Arc::new(
+                litellm_router_core::Deployment::from_spec(spec).unwrap(),
+            ))
+        };
+        let mut entries = CallState::new("trace-1".to_owned());
+        entries.failed_attempts = vec![on(json!(["down", "paid", "down"])), on(json!(null))];
+        entries.attempt = Some(on(json!(["up", "paid"])));
+
+        assert_eq!(entries.deployment_tags(), ["down", "paid", "up"]);
+    }
+
+    #[rstest]
     #[case::held(false)]
     #[case::released(true)]
     fn the_model_and_the_stream_flag_outlast_the_body(#[case] released: bool) {
@@ -339,12 +443,21 @@ mod tests {
             .body_mut()
             .unwrap()
             .insert(MODEL.to_owned(), json!("claude-fallback"));
+        entries
+            .body_mut()
+            .unwrap()
+            .insert(SERVICE_TIER.to_owned(), json!("flex"));
         if released {
             entries.release();
         }
         assert_eq!(
-            (entries.model(), entries.stream(), entries.body().is_some()),
-            (Some("claude-fallback"), true, !released)
+            (
+                entries.model(),
+                entries.service_tier(),
+                entries.stream(),
+                entries.body().is_some()
+            ),
+            (Some("claude-fallback"), Some("flex"), true, !released)
         );
     }
 

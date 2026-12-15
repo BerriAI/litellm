@@ -19,19 +19,19 @@ fn deadline_flush_tag() -> Option<CallTag> {
 
 static POST_CALL_DRAIN: LazyLock<PostCallDrain> = LazyLock::new(PostCallDrain::default);
 
-/// One request's native Redis batches. Python builds one per request scope and passes it to each
+/// One request's Rust Redis batches. Python builds one per request scope and passes it to each
 /// request-aware store call.
-#[pyclass(frozen, name = "NativeRequestRedis")]
-pub(crate) struct NativeRequestRedis(pub(crate) RequestRedis);
+#[pyclass(frozen, name = "RequestRedis")]
+pub(crate) struct PyRequestRedis(pub(crate) RequestRedis);
 
 #[pymethods]
-impl NativeRequestRedis {
+impl PyRequestRedis {
     #[new]
     fn new(py: Python<'_>, post_call_deadline_seconds: f64) -> PyResult<Self> {
         let runtime = litellm_host_python::runtime_handle()?;
         let deadline = duration(post_call_deadline_seconds)?;
         Ok(Self(crate::logger::capture(py).scope(|| {
-            RequestRedis::hosted(
+            RequestRedis::for_host(
                 runtime,
                 deadline,
                 Arc::new(deadline_flush_tag),
@@ -79,14 +79,14 @@ pub(crate) fn drain_post_call_redis_batches(py: Python<'_>) -> PyResult<Bound<'_
 
 /// The Python face of `Send`: which batch a store op rides. Each variant carries exactly what it
 /// needs, so there is no phase string and no phase without a request.
-#[pyclass(frozen, name = "NativeSend")]
-pub(crate) enum NativeSend {
+#[pyclass(frozen, name = "RustSend")]
+pub(crate) enum RustSend {
     Now(),
-    PreCall(Py<NativeRequestRedis>),
-    PostCall(Py<NativeRequestRedis>),
+    PreCall(Py<PyRequestRedis>),
+    PostCall(Py<PyRequestRedis>),
 }
 
-impl NativeSend {
+impl RustSend {
     pub(crate) fn send(&self) -> Send<'_> {
         match self {
             Self::Now() => Send::Now,
