@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Iterator, Sequence
 from itertools import chain
 from typing import Final
@@ -313,6 +314,69 @@ def test_sync_text_completion_stream_maps_upstream_failure_after_content() -> No
     assert (error.value.model, error.value.llm_provider) == ("test-model", "openai")
 
 
+class _StreamWithFailedClose:
+    def __init__(self, exhausted: bool, provider_close_fails: bool) -> None:
+        self.exhausted: Final = exhausted
+        self.provider_close_fails: Final = provider_close_fails
+        self.released = False
+
+    def __iter__(self) -> "_StreamWithFailedClose":
+        return self
+
+    def __next__(self) -> ModelResponseStream:
+        if self.exhausted:
+            raise StopIteration
+        raise RuntimeError("upstream disconnected")
+
+    def __aiter__(self) -> "_StreamWithFailedClose":
+        return self
+
+    async def __anext__(self) -> ModelResponseStream:
+        if self.exhausted:
+            raise StopAsyncIteration
+        raise RuntimeError("upstream disconnected")
+
+    def close(self) -> None:
+        if self.provider_close_fails:
+            raise OSError("provider close failed")
+
+    async def aclose(self) -> None:
+        self.close()
+
+    def release(self) -> None:
+        self.released = True
+        if not self.provider_close_fails:
+            raise OSError("release callback failed")
+
+    async def arelease(self) -> None:
+        self.release()
+
+
+@pytest.mark.parametrize("exhausted", (False, True), ids=("failure", "exhaustion"))
+@pytest.mark.parametrize("provider_close_fails", (False, True), ids=("release", "provider-close"))
+def test_sync_text_stream_cleanup_cannot_replace_iteration_outcome(exhausted: bool, provider_close_fails: bool) -> None:
+    source: Final = _StreamWithFailedClose(exhausted, provider_close_fails)
+    stream: Final = TextCompletionStreamWrapper(source, model="test-model", custom_llm_provider="openai")
+    stream.set_close_callback(source.release)
+    with pytest.raises(StopIteration if exhausted else APIConnectionError, match=None if exhausted else "upstream"):
+        next(stream)
+    assert source.released
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exhausted", (False, True), ids=("failure", "exhaustion"))
+@pytest.mark.parametrize("provider_close_fails", (False, True), ids=("release", "provider-close"))
+async def test_async_text_stream_cleanup_cannot_replace_iteration_outcome(
+    exhausted: bool, provider_close_fails: bool
+) -> None:
+    source: Final = _StreamWithFailedClose(exhausted, provider_close_fails)
+    stream: Final = TextCompletionStreamWrapper(source, model="test-model")
+    stream.set_async_close_callback(source.arelease)
+    with pytest.raises(StopAsyncIteration if exhausted else RuntimeError, match=None if exhausted else "upstream"):
+        await anext(stream)
+    assert source.released
+
+
 _DEPLOYMENT_PARAMS: Final = {
     "api_base": "https://relay.example/v1",
     "metadata": {"model_group": "instruct-alias", "deployment": "text-completion-openai/gpt-instruct"},
@@ -425,3 +489,198 @@ async def test_text_completion_stream_hides_the_empty_prompt_filter_frame_when_t
         ("Hi", None),
         (None, "length"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_first_chunk", (False, True))
+async def test_async_text_completion_early_close_closes_provider_stream_before_callback(
+    read_first_chunk: bool,
+) -> None:
+    events: Final[list[str]] = []
+
+    class ProviderStream:
+        def __init__(self) -> None:
+            self._items = iter(_stream_with_trailing_usage_chunk())
+
+        def __aiter__(self) -> "ProviderStream":
+            return self
+
+        async def __anext__(self) -> ModelResponseStream:
+            try:
+                return next(self._items)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+        async def aclose(self) -> None:
+            events.append("provider_closed")
+
+    async def on_aclose() -> None:
+        events.append("callback_ran")
+
+    wrapper: Final = TextCompletionStreamWrapper(
+        completion_stream=_async_streaming(ProviderStream(), "test-model", None, _DEPLOYMENT_PARAMS),
+        model="test-model",
+    )
+    wrapper.set_async_close_callback(on_aclose)
+
+    if read_first_chunk:
+        frame: Final = await anext(wrapper)
+        assert frame.choices[0].text == "Hi"
+
+    await wrapper.aclose()
+
+    assert events == ["provider_closed", "callback_ran"]
+
+
+@pytest.mark.asyncio
+async def test_async_text_completion_cancel_closes_provider_stream() -> None:
+    waiting: Final = asyncio.Event()
+    closed: Final[list[bool]] = []
+
+    class BlockedProviderStream:
+        def __aiter__(self) -> "BlockedProviderStream":
+            return self
+
+        async def __anext__(self) -> ModelResponseStream:
+            waiting.set()
+            await asyncio.Event().wait()
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    wrapper: Final = TextCompletionStreamWrapper(
+        completion_stream=_async_streaming(BlockedProviderStream(), "test-model", None, _DEPLOYMENT_PARAMS),
+        model="test-model",
+    )
+    reader: Final = asyncio.create_task(anext(wrapper))
+    await waiting.wait()
+    reader.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_async_text_completion_end_ignores_provider_close_error() -> None:
+    closed: Final[list[bool]] = []
+
+    class FailingCloseProviderStream:
+        def __init__(self) -> None:
+            self._items = iter(_stream_with_trailing_usage_chunk()[:1])
+
+        def __aiter__(self) -> "FailingCloseProviderStream":
+            return self
+
+        async def __anext__(self) -> ModelResponseStream:
+            try:
+                return next(self._items)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+        async def aclose(self) -> None:
+            closed.append(True)
+            raise RuntimeError("close failed")
+
+    wrapper: Final = TextCompletionStreamWrapper(
+        completion_stream=_async_streaming(FailingCloseProviderStream(), "test-model", None, _DEPLOYMENT_PARAMS),
+        model="test-model",
+    )
+    frames: Final = [frame async for frame in wrapper]
+
+    assert [frame.choices[0].text for frame in frames] == ["Hi"]
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_async_text_completion_early_close_awaits_async_close_method() -> None:
+    events: Final[list[str]] = []
+
+    class AsyncCloseProviderStream:
+        def __init__(self) -> None:
+            self._items = iter(_stream_with_trailing_usage_chunk())
+
+        def __aiter__(self) -> "AsyncCloseProviderStream":
+            return self
+
+        async def __anext__(self) -> ModelResponseStream:
+            try:
+                return next(self._items)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+        async def close(self) -> None:
+            events.append("provider_async_closed")
+
+    async def on_aclose() -> None:
+        events.append("callback_ran")
+
+    wrapper: Final = TextCompletionStreamWrapper(
+        completion_stream=_async_streaming(AsyncCloseProviderStream(), "test-model", None, _DEPLOYMENT_PARAMS),
+        model="test-model",
+    )
+    wrapper.set_async_close_callback(on_aclose)
+
+    frame: Final = await anext(wrapper)
+    assert frame.choices[0].text == "Hi"
+    await wrapper.aclose()
+
+    assert events == ["provider_async_closed", "callback_ran"]
+
+
+@pytest.mark.asyncio
+async def test_async_text_completion_close_during_startup_cancels_in_flight_response() -> None:
+    started: Final = asyncio.Event()
+    cancelled: Final[list[bool]] = []
+
+    async def pending_provider_stream() -> AsyncIterator[ModelResponseStream]:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        raise AssertionError("unreachable")
+
+    wrapper: Final = TextCompletionStreamWrapper(
+        completion_stream=_async_streaming(pending_provider_stream(), "test-model", None, _DEPLOYMENT_PARAMS),
+        model="test-model",
+    )
+    reader: Final = asyncio.create_task(anext(wrapper))
+    await started.wait()
+    await wrapper.aclose()
+
+    with pytest.raises(StopAsyncIteration):
+        await reader
+
+    assert cancelled == [True]
+
+
+@pytest.mark.asyncio
+async def test_async_text_completion_cancel_during_startup_cancels_in_flight_response() -> None:
+    started: Final = asyncio.Event()
+    cancelled: Final[list[bool]] = []
+
+    async def pending_provider_stream() -> AsyncIterator[ModelResponseStream]:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        raise AssertionError("unreachable")
+
+    wrapper: Final = TextCompletionStreamWrapper(
+        completion_stream=_async_streaming(pending_provider_stream(), "test-model", None, _DEPLOYMENT_PARAMS),
+        model="test-model",
+    )
+    reader: Final = asyncio.create_task(anext(wrapper))
+    await started.wait()
+    reader.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+
+    assert cancelled == [True]

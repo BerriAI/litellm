@@ -570,6 +570,16 @@ def _done_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock |
     )
 
 
+def _raise_error_sent_in_chunk(chunk: Mapping[str, object]) -> None:
+    error: Final = chunk.get("error")
+    if error is not None:
+        raise OllamaError(
+            message=str(error),
+            status_code=500,
+            headers={"Content-Type": "application/json"},
+        )
+
+
 class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
     started_reasoning_content: bool = False
     finished_reasoning_content: bool = False
@@ -586,6 +596,7 @@ class OllamaChatCompletionResponseIterator(BaseModelResponseIterator):
             return False
 
     def chunk_parser(self, chunk: dict) -> ModelResponseStream:
+        _raise_error_sent_in_chunk(cast("Mapping[str, object]", chunk))  # cast-ok: a decoded JSON object
         try:
             """
             Expected chunk format:

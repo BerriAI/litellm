@@ -463,6 +463,105 @@ async def test_aresponses_sends_a_declared_level_the_model_map_disables(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment, base_model, reasoning, fields_reaching_azure",
+    [
+        ("responses-deployment", "azure/gpt-5.6-terra", {"effort": "low"}, {"reasoning": {"effort": "low"}}),
+        (
+            "responses-deployment",
+            "azure/gpt-5.6-terra",
+            {"effort": "none"},
+            {"reasoning": {"effort": "none"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("responses-deployment", "azure/gpt-5.6-terra", {"effort": "minimal"}, {}),
+        ("responses-deployment", "gpt-5.6-terra", {"effort": "low"}, {"reasoning": {"effort": "low"}}),
+        (
+            "responses-deployment",
+            "custom-pricing-key",
+            {"effort": "low"},
+            {"reasoning": {"effort": "low"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("responses-deployment", "azure/eu/gpt-5.2", None, {"temperature": 0.5, "top_p": 0.9}),
+        (
+            "responses-deployment",
+            "azure/us/gpt-5.4-mini",
+            {"effort": "none"},
+            {"reasoning": {"effort": "none"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("responses-deployment", "azure/eu/gpt-5.4-mini", {"effort": "low"}, {"reasoning": {"effort": "low"}}),
+        (
+            "responses-deployment",
+            "custom-pricing/gpt-5.6-terra",
+            {"effort": "low"},
+            {"reasoning": {"effort": "low"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("responses-deployment", "azure/o3", None, {"temperature": 0.5, "top_p": 0.9}),
+        (
+            "gpt-5.6-terra",
+            "azure/gpt-5",
+            {"effort": "none"},
+            {"reasoning": {"effort": "none"}, "temperature": 0.5, "top_p": 0.9},
+        ),
+        ("gpt-5-traffic-split", "azure/gpt-4.1", None, {}),
+    ],
+    ids=[
+        "alias-of-gpt-5-reasoning",
+        "alias-of-gpt-5-not-reasoning",
+        "alias-of-gpt-5-with-an-effort-it-lacks",
+        "alias-with-unprefixed-base-model",
+        "alias-with-uncatalogued-base-model",
+        "alias-of-regional-gpt-5-not-reasoning-by-default",
+        "alias-of-regional-gpt-5-not-reasoning",
+        "alias-of-regional-gpt-5-reasoning",
+        "alias-with-uncatalogued-base-model-ending-in-a-model-name",
+        "alias-of-o-series-keeps-the-name-rules",
+        "gpt-5-name-keeps-its-own-effort-levels",
+        "gpt-5-name-keeps-its-own-sampling-rules",
+    ],
+)
+@pytest.mark.parametrize("base_model_from", ["model_info", "base_model"])
+async def test_azure_responses_sampling_check_reads_the_deployment_base_model(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment: str,
+    base_model: str,
+    reasoning: dict[str, str] | None,
+    fields_reaching_azure: dict[str, object],
+    base_model_from: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "https://sampling.openai.azure.com"
+    upstream: Final = respx_mock.post(url__regex=rf"{api_base}/.*responses.*").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_azure_sampling", deployment))
+    )
+    await litellm.aresponses(
+        model=f"azure/{deployment}",
+        api_base=api_base,
+        api_version="2025-04-01-preview",
+        api_key="fake-api-key",
+        input="hi",
+        drop_params=True,
+        temperature=0.5,
+        top_p=0.9,
+        **({} if reasoning is None else {"reasoning": reasoning}),
+        **(
+            {"model_info": {"base_model": base_model}}
+            if base_model_from == "model_info"
+            else {"base_model": base_model}
+        ),
+    )
+
+    assert json.loads(upstream.calls[0].request.read()) == {
+        "model": deployment,
+        "input": "hi",
+        **fields_reaching_azure,
+    }
+
+
+@pytest.mark.asyncio
 async def test_aresponses_forwards_prompt_managed_reasoning_effort(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ):
