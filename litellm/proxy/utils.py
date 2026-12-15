@@ -32,8 +32,8 @@ from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate
-from functools import partial, reduce
-from itertools import accumulate, chain, takewhile
+from functools import partial, reduce, wraps
+from itertools import accumulate, chain, count, takewhile
 from operator import attrgetter
 from types import MappingProxyType
 from typing import (
@@ -7242,6 +7242,58 @@ def _raise_user_unique_conflict(error: "UniqueViolationError", user_id: object, 
     ) from error
 
 
+class InsertRefused(HTTPException):
+    """A declined insert, distinct from a transient driver failure."""
+
+
+class _UserInsertRefused(InsertRefused):
+    pass
+
+
+_InsertTable: TypeAlias = Literal["user", "key", "config", "spend", "team", "user_notification"]
+_InsertResult = TypeVar("_InsertResult", covariant=True)
+
+
+class _Insert(Protocol[_InsertResult]):
+    def __call__(
+        self,
+        client: "PrismaClient",
+        /,
+        data: Mapping[str, object],
+        table_name: _InsertTable,
+        *,
+        allow_existing_user: bool,
+        key_writer: "KeyWriter | None",
+    ) -> Awaitable[_InsertResult]: ...
+
+
+def _retry_insert(insert: _Insert[_T]) -> Callable[..., Awaitable[_T]]:
+    @wraps(insert)
+    async def retry(
+        self: "PrismaClient",
+        data: Mapping[str, object],
+        table_name: _InsertTable,
+        *,
+        allow_existing_user: bool = True,
+        key_writer: "KeyWriter | None" = None,
+    ) -> _T:
+        refusals: Final = count(1)
+
+        def giveup(error: Exception) -> bool:
+            if isinstance(error, _UserInsertRefused):
+                return next(refusals) >= 2
+            return isinstance(error, InsertRefused) or (isinstance(error, HTTPException) and error.status_code == 409)
+
+        attempt: Final = backoff.on_exception(
+            backoff.expo, Exception, max_tries=3, max_time=10, on_backoff=on_backoff, giveup=giveup
+        )(insert)
+        return await attempt(
+            self, data=data, table_name=table_name, allow_existing_user=allow_existing_user, key_writer=key_writer
+        )
+
+    return retry
+
+
 class KeyWriter(Protocol):
     async def __call__(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_VerificationToken": ...
 
@@ -8045,20 +8097,12 @@ class PrismaClient:
             db_data["budget_limits"] = json.dumps(db_data["budget_limits"])
         return db_data
 
-    # Define a retrying strategy with exponential backoff
-    @backoff.on_exception(
-        backoff.expo,
-        Exception,  # base exception to catch for the backoff
-        max_tries=3,  # maximum number of retries
-        max_time=10,  # maximum total time to retry for
-        on_backoff=on_backoff,  # specifying the function to call on backoff
-        giveup=lambda exc: isinstance(exc, HTTPException) and exc.status_code == 409,
-    )
+    @_retry_insert
     @log_db_metrics
     async def insert_data(
         self,
         data: Mapping[str, object],
-        table_name: Literal["user", "key", "config", "spend", "team", "user_notification"],
+        table_name: _InsertTable,
         *,
         allow_existing_user: bool = True,
         key_writer: KeyWriter | None = None,
@@ -8109,7 +8153,7 @@ class PrismaClient:
                         db_data, allow_existing=allow_existing_user
                     )
                     if new_user_row is None:
-                        raise HTTPException(
+                        raise _UserInsertRefused(
                             status_code=403,
                             detail="SSO for more than 5 users requires a LiteLLM Enterprise license. Existing users can still sign in.",
                         )
@@ -8120,7 +8164,7 @@ class PrismaClient:
                         "Foreign key constraint failed on the field: `LiteLLM_UserTable_organization_id_fkey (index)`"
                         in str(e)
                     ):
-                        raise HTTPException(
+                        raise _UserInsertRefused(
                             status_code=400,
                             detail={
                                 "error": f"Foreign Key Constraint failed. Organization ID={db_data['organization_id']} does not exist in LiteLLM_OrganizationTable. Create via `/organization/new`."
