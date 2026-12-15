@@ -343,18 +343,41 @@ def test_a_file_its_only_shard_ignores_is_not_covered_by_that_shards_glob() -> N
     assert selection.covers("tests/unit/proxy/test_update_spend.py") is False
 
 
-def test_a_deselected_file_is_treated_like_an_ignored_one() -> None:
+@pytest.mark.parametrize("suffix", ("", "::"))
+def test_a_deselected_file_is_treated_like_an_ignored_one(suffix: str) -> None:
     # --ignore is a no-op for a file the shell glob already expanded, --deselect is what drops it
     scalars: Final = (
         coverage.Scalar(
             key="test-path",
-            value="tests/unit/proxy/test_[q-z]*.py\n--deselect=tests/unit/proxy/test_update_spend.py",
+            value=f"tests/unit/proxy/test_[q-z]*.py\n--deselect=tests/unit/proxy/test_update_spend.py{suffix}",
         ),
     )
     assert coverage._invoked_test_tokens(scalars) == frozenset({"tests/unit/proxy/test_[q-z]*.py"})
     (selection,) = coverage._invoked_selections(scalars)
     assert selection.covers("tests/unit/proxy/test_route_llm_request.py") is True
     assert selection.covers("tests/unit/proxy/test_update_spend.py") is False
+
+
+@pytest.mark.parametrize("argument", (
+    "--deselect=tests/unit/proxy/test_update_spend.py::test_one",
+    '--deselect "tests/unit/proxy/test_update_spend.py::TestBudget::test_one[case]"',
+))
+def test_deselecting_a_node_does_not_deselect_its_file(argument: str) -> None:
+    path: Final = "tests/unit/proxy/test_update_spend.py"
+    (selection,) = coverage._invoked_selections(
+        (coverage.Scalar(key="test-path", value=f"tests/unit/proxy/test_*.py {argument}"),)
+    )
+    assert selection.covers(path)
+
+
+def test_a_deselected_node_does_not_count_as_an_invocation() -> None:
+    scalars: Final = (
+        coverage.Scalar(
+            key="test-path",
+            value='tests/unit/other --deselect="tests/unit/test_sample.py::test_one[a tests/unit/not_selected.py]"',
+        ),
+    )
+    assert coverage._invoked_test_tokens(scalars) == frozenset({"tests/unit/other"})
 
 
 def test_a_character_class_glob_in_a_test_path_is_one_token_that_names_only_its_letters() -> None:
