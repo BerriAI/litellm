@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     with_prompt_cache_breakpoint,
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    REASONING_SUMMARY_SEPARATOR,
     encrypted_reasoning_signature,
     responses_reasoning_items_from_thinking_blocks,
 )
@@ -80,7 +81,6 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 
-REASONING_SUMMARY_PART_SEPARATOR: Final = "\n\n"
 RESPONSES_INCLUDE_ENCRYPTED_REASONING: Final = "reasoning.encrypted_content"
 _DECODED_JSON: Final = TypeAdapter(object)
 _MCP_TOOLSET_TYPE: Final = "mcp_toolset"
@@ -665,7 +665,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         turn replays the very item OpenAI produced; without it the signature stays empty,
         since only Anthropic can sign a thinking block.
         """
-        text: Final = REASONING_SUMMARY_PART_SEPARATOR.join(
+        text: Final = REASONING_SUMMARY_SEPARATOR.join(
             part_text for part in summary if (part_text := cls._summary_part_text(part))
         )
         if not isinstance(encrypted_content, str) or not encrypted_content:
