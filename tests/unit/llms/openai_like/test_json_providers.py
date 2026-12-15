@@ -22,8 +22,8 @@ _SHIPPED_ROWS_THAT_DROP_TOOLS_WITHOUT_SAYING_SO: Final = frozenset(
     """
     empiriolabs/aplomb-1 empiriolabs/perplexity-advanced-deep-research empiriolabs/perplexity-deep-research
     empiriolabs/perplexity-pro-search empiriolabs/perplexity-sonar empiriolabs/perplexity-sonar-pro
-    empiriolabs/perplexity-sonar-reasoning-pro sarvam/sarvam-m zerogpu/LFM2.5-1.2B-Instruct
-    zerogpu/LFM2.5-1.2B-Thinking zerogpu/llama-3.2-3b-instruct-fast
+    empiriolabs/perplexity-sonar-reasoning-pro empiriolabs/qwen-audio-3-1-understanding sarvam/sarvam-m
+    zerogpu/LFM2.5-1.2B-Instruct zerogpu/LFM2.5-1.2B-Thinking zerogpu/llama-3.2-3b-instruct-fast
     """.split()
 )
 
