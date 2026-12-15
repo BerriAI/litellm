@@ -3141,7 +3141,11 @@ def _complete_hosted_vllm(ctx: CompletionDispatchContext) -> _CompletionDispatch
 def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
     if JSONProviderRegistry.exists(custom_llm_provider or ""):
         return None
-    return litellm.openai_key or get_secret_str("OPENAI_API_KEY")
+    return litellm.openai_key or _volcengine_ark_key(custom_llm_provider) or get_secret_str("OPENAI_API_KEY")
+
+
+def _volcengine_ark_key(custom_llm_provider: str | None) -> str | None:
+    return get_secret_str("ARK_API_KEY") if custom_llm_provider == "volcengine" else None
 
 
 def _missing_provider_key_error(ctx: CompletionDispatchContext) -> AuthenticationError | None:
