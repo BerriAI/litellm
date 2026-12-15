@@ -36,7 +36,7 @@ from litellm.litellm_core_utils.secret_redaction import (
 )
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsPayload
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_enabled
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_ledger_drains, spend_logs_ledger_enabled
 from litellm.rust_bridge import _native
 from litellm.types.proxy.spend_log_rows import LedgerColumns, NativeSpendLogRow
 from litellm.types.utils import LiteLLMBatch, batch_chat_usage
@@ -514,6 +514,12 @@ def uses_spend_logs_ledger() -> bool:
     from litellm.proxy.proxy_server import general_settings_view
 
     return spend_logs_ledger_enabled(general_settings_view())
+
+
+def drains_spend_logs_ledger() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return spend_logs_ledger_drains(general_settings_view(), behind_rust_gateway=False)
 
 
 @lru_cache(maxsize=8)
