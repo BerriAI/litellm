@@ -230,6 +230,28 @@ def _provider_mapped_params(
     return config.map_openai_params(response_api_optional_params=params, model=model, drop_params=drop_params)
 
 
+def _param_mapping_model(config: BaseResponsesAPIConfig, model: str, base_model: str | None) -> str:
+    """The catalogued base model of a deployment whose name says nothing about its model, else the name itself.
+
+    A GPT-5 name keeps its own rules, and so does an o-series base model, because Azure picks its o-series config
+    from the deployment name. A regional row such as azure/eu/gpt-5.2 reads as its global row, which is the one that
+    carries the reasoning flags.
+    """
+    from litellm.utils import has_catalog_entry
+
+    if not base_model or not config.deployment_names_wrap_openai_models():
+        return model
+    if litellm.AzureOpenAIGPT5Config.is_model_gpt_5_model(model):
+        return model
+    if litellm.openaiOSeriesConfig.is_model_o_series_model(model=base_model):
+        return model
+    provider: Final = config.custom_llm_provider.value
+    if not has_catalog_entry(base_model, provider):
+        return model
+    global_row: Final = base_model.rsplit("/", 1)[-1]
+    return global_row if has_catalog_entry(global_row, provider) else base_model
+
+
 class ResponsesAPIRequestUtils:
     """Helper utils for constructing ResponseAPI requests"""
 
@@ -372,6 +394,7 @@ class ResponsesAPIRequestUtils:
         allowed_openai_params: Sequence[str] | None = None,
         drop_params: bool | None = None,
         declared_reasoning_efforts: Collection[str] | None = None,
+        base_model: str | None = None,
     ) -> dict[str, object]:
         """
         Get optional parameters for the responses API.
@@ -407,7 +430,7 @@ class ResponsesAPIRequestUtils:
             _provider_mapped_params(
                 responses_api_provider_config,
                 response_api_optional_params,
-                model,
+                _param_mapping_model(responses_api_provider_config, model, base_model),
                 should_drop_params,
                 declared_reasoning_efforts,
                 allowed_openai_param_names(allowed_openai_params),
