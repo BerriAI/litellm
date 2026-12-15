@@ -7351,3 +7351,142 @@ async def test_logging_hook_masks_pii_in_speech_metadata_style_but_keeps_the_spe
         )
 
     assert logged["messages"] == _SPEECH_STYLE_MASKED_MESSAGES
+
+
+@pytest.mark.asyncio
+async def test_output_parse_pii_streams_chunks_incrementally_without_full_buffering() -> None:
+    guardrail = OPTIONAL_PresidioPIIMasking(
+        guardrail_name="test_presidio_stream_unmask",
+        output_parse_pii=True,
+        mock_testing=True,
+    )
+    release_rest = asyncio.Event()
+
+    async def upstream():
+        yield _chat_delta_chunk("Hi ")
+        yield _chat_delta_chunk("<PERSON_1>")
+        await release_rest.wait()
+        yield _chat_delta_chunk(", ")
+        yield _chat_delta_chunk("welcome")
+        yield _chat_delta_chunk("!", finish_reason="stop")
+
+    released = guardrail.async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+        response=upstream(),
+        request_data={"metadata": {"pii_tokens": {"<PERSON_1>": "Bob Stone"}}},
+    )
+
+    first = await asyncio.wait_for(anext(released), timeout=1.0)
+    second = await asyncio.wait_for(anext(released), timeout=1.0)
+    assert first.choices[0].delta.content == "Hi "
+    assert second.choices[0].delta.content == "Bob Stone"
+
+    release_rest.set()
+    rest = [chunk async for chunk in released]
+    all_chunks = [first, second, *rest]
+
+    assert len(all_chunks) == 5
+    assert "".join(c.choices[0].delta.content or "" for c in all_chunks) == "Hi Bob Stone, welcome!"
+    assert all_chunks[-1].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+async def test_output_parse_pii_unmasks_split_placeholder_across_chunks() -> None:
+    guardrail = OPTIONAL_PresidioPIIMasking(
+        guardrail_name="test_presidio_split_unmask",
+        output_parse_pii=True,
+        mock_testing=True,
+    )
+
+    async def upstream():
+        yield _chat_delta_chunk("Hello <PER")
+        yield _chat_delta_chunk("SON_1>!")
+        yield _chat_delta_chunk("", finish_reason="stop")
+
+    collected = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=upstream(),
+            request_data={"metadata": {"pii_tokens": {"<PERSON_1>": "Bob Stone"}}},
+        )
+    ]
+
+    assert [c.choices[0].delta.content for c in collected] == ["Hello ", "Bob Stone!", ""]
+    assert collected[-1].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+async def test_output_parse_pii_unmasks_reasoning_tool_calls_and_flushes_on_eof() -> None:
+    guardrail = OPTIONAL_PresidioPIIMasking(
+        guardrail_name="test_presidio_fields_eof",
+        output_parse_pii=True,
+        mock_testing=True,
+    )
+
+    async def upstream():
+        yield ModelResponseStream(
+            id="chatcmpl-1",
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        role="assistant",
+                        reasoning_content="Checking <PER",
+                        tool_calls=[
+                            ChatCompletionDeltaToolCall(
+                                index=0,
+                                id="call_1",
+                                type="function",
+                                function=Function(name="lookup", arguments='{"name": "<PER'),
+                            )
+                        ],
+                    ),
+                    finish_reason=None,
+                )
+            ],
+            created=1,
+            model="gpt-4",
+            object="chat.completion.chunk",
+        )
+        yield ModelResponseStream(
+            id="chatcmpl-1",
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(
+                        reasoning_content="SON_1> ",
+                        content="Done <PER",
+                        tool_calls=[
+                            ChatCompletionDeltaToolCall(
+                                index=0,
+                                function=Function(arguments='SON_1>"}'),
+                            )
+                        ],
+                    ),
+                    finish_reason=None,
+                )
+            ],
+            created=1,
+            model="gpt-4",
+            object="chat.completion.chunk",
+        )
+
+    collected = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=upstream(),
+            request_data={"metadata": {"pii_tokens": {"<PERSON_1>": "Bob Stone"}}},
+        )
+    ]
+
+    reasoning = "".join(getattr(c.choices[0].delta, "reasoning_content", None) or "" for c in collected)
+    content = "".join(c.choices[0].delta.content or "" for c in collected)
+    tool_args = "".join(
+        (tc.function.arguments or "") for c in collected for tc in (c.choices[0].delta.tool_calls or []) if tc.function
+    )
+
+    assert reasoning == "Checking Bob Stone "
+    assert tool_args == '{"name": "Bob Stone"}'
+    assert content == "Done <PER"

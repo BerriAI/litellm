@@ -2029,80 +2029,196 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 elif hasattr(content_block, "text") and isinstance(content_block.text, str):
                     content_block.text = self._unmask_pii_text(content_block.text, pii_tokens)
 
+    @staticmethod
+    def _unmask_streaming_text_step(
+        buffer: str,
+        incoming: str,
+        pii_tokens: dict[str, str],
+        *,
+        flush: bool = False,
+    ) -> tuple[str, str]:
+        """Unmask complete PII tokens incrementally while holding back any split-token suffix."""
+        combined = buffer + incoming
+        if not combined:
+            return "", ""
+
+        for token in sorted(pii_tokens, key=len, reverse=True):
+            if token in combined:
+                combined = combined.replace(token, pii_tokens[token])
+
+        if flush:
+            return _OPTIONAL_PresidioPIIMasking._unmask_pii_text(combined, pii_tokens), ""
+
+        holdback = 0
+        for token in pii_tokens:
+            max_prefix = min(len(token) - 1, len(combined))
+            for k in range(max_prefix, holdback, -1):
+                if token.startswith(combined[-k:]):
+                    holdback = k
+                    break
+
+        if holdback > 0:
+            return combined[:-holdback], combined[-holdback:]
+        return combined, ""
+
     async def _stream_pii_unmasking(
         self,
         response: AsyncIterable[object],
         request_data: dict,
     ) -> AsyncGenerator[object, None]:
-        """Apply PII unmasking to streaming output (output_parse_pii=True path)."""
-        from litellm.llms.base_llm.base_model_iterator import (
-            convert_model_response_to_streaming,
-        )
-        from litellm.main import stream_chunk_builder
-        from litellm.types.utils import ModelResponse
-
+        """Apply PII unmasking incrementally to streaming output (output_parse_pii=True path)."""
         metadata: Final = (request_data.get("metadata") or {}) if request_data else {}
         pii_tokens: Final = cast("dict[str, str]", metadata.get("pii_tokens", {}))  # cast-ok: this hook's map
 
-        remaining_chunks: list[ModelResponseStream] = []
-        saw_non_chat_chunk = False
+        text_buffers: dict[tuple[int, str], str] = {}
+        last_chunk_template: ModelResponseStream | None = None
+
         try:
             async for chunk in response:
                 if isinstance(chunk, ModelResponseStream):
-                    if saw_non_chat_chunk:
+                    last_chunk_template = chunk
+                    if not pii_tokens:
                         yield chunk
-                    else:
-                        remaining_chunks.append(chunk)
+                        continue
+
+                    choices = getattr(chunk, "choices", None) or []
+                    suppressed_empty_delta = False
+
+                    for choice in choices:
+                        choice_idx = getattr(choice, "index", 0)
+                        delta = getattr(choice, "delta", None)
+                        if delta is None:
+                            continue
+                        is_finish = getattr(choice, "finish_reason", None) is not None
+
+                        for field_name in ("content", "reasoning_content", "refusal"):
+                            buf_key = (choice_idx, field_name)
+                            incoming = getattr(delta, field_name, None)
+                            has_incoming = isinstance(incoming, str)
+                            if has_incoming or (is_finish and text_buffers.get(buf_key)):
+                                emitted, remaining = self._unmask_streaming_text_step(
+                                    text_buffers.get(buf_key, ""),
+                                    incoming if has_incoming else "",
+                                    pii_tokens,
+                                    flush=is_finish,
+                                )
+                                if remaining:
+                                    text_buffers[buf_key] = remaining
+                                else:
+                                    text_buffers.pop(buf_key, None)
+                                setattr(delta, field_name, emitted if (emitted or is_finish) else None)
+                                if (
+                                    field_name == "content"
+                                    and has_incoming
+                                    and not emitted
+                                    and not is_finish
+                                    and getattr(delta, "role", None) is None
+                                    and not getattr(delta, "tool_calls", None)
+                                    and getattr(delta, "function_call", None) is None
+                                    and getattr(chunk, "usage", None) is None
+                                ):
+                                    suppressed_empty_delta = True
+
+                        tool_calls = getattr(delta, "tool_calls", None) or []
+                        for tc in tool_calls:
+                            tc_idx = getattr(tc, "index", 0)
+                            func = getattr(tc, "function", None)
+                            args = getattr(func, "arguments", None) if func else None
+                            if isinstance(args, str):
+                                tc_key = (choice_idx, f"tool_call:{tc_idx}")
+                                emitted, remaining = self._unmask_streaming_text_step(
+                                    text_buffers.get(tc_key, ""),
+                                    args,
+                                    pii_tokens,
+                                    flush=is_finish,
+                                )
+                                if remaining:
+                                    text_buffers[tc_key] = remaining
+                                else:
+                                    text_buffers.pop(tc_key, None)
+                                func.arguments = emitted
+
+                        if is_finish:
+                            for buf_key in list(text_buffers):
+                                if buf_key[0] == choice_idx and buf_key[1].startswith("tool_call:"):
+                                    remaining = text_buffers.pop(buf_key)
+                                    flushed, _ = self._unmask_streaming_text_step(remaining, "", pii_tokens, flush=True)
+                                    if flushed:
+                                        tc_idx = int(buf_key[1].split(":", 1)[1])
+                                        # Attach flushed arguments to a matching delta tool_call or append one.
+                                        target_tc = next(
+                                            (tc for tc in tool_calls if getattr(tc, "index", 0) == tc_idx),
+                                            None,
+                                        )
+                                        if target_tc is not None and getattr(target_tc, "function", None) is not None:
+                                            prev = getattr(target_tc.function, "arguments", None) or ""
+                                            target_tc.function.arguments = prev + flushed
+
+                        function_call = getattr(delta, "function_call", None)
+                        fc_args = getattr(function_call, "arguments", None) if function_call else None
+                        fc_key = (choice_idx, "function_call")
+                        if isinstance(fc_args, str) or (is_finish and text_buffers.get(fc_key)):
+                            emitted, remaining = self._unmask_streaming_text_step(
+                                text_buffers.get(fc_key, ""),
+                                fc_args if isinstance(fc_args, str) else "",
+                                pii_tokens,
+                                flush=is_finish,
+                            )
+                            if remaining:
+                                text_buffers[fc_key] = remaining
+                            else:
+                                text_buffers.pop(fc_key, None)
+                            if function_call is not None:
+                                function_call.arguments = emitted
+
+                    if not suppressed_empty_delta:
+                        yield chunk
+
                 elif isinstance(chunk, bytes):
                     if pii_tokens:
                         yield self._unmask_sse_bytes_chunk(chunk, pii_tokens)
                     else:
                         yield chunk
-                    continue
                 else:
-                    # /v1/responses events: unmask response.completed text in-place.
-                    # A mixed stream can't be reassembled, so flush buffered chat
-                    # chunks in order before passthrough instead of dropping them.
-                    if remaining_chunks and not saw_non_chat_chunk:
-                        for buffered_chunk in remaining_chunks:
-                            yield buffered_chunk
-                        remaining_chunks = []
                     chunk_type = getattr(chunk, "type", None)
                     if chunk_type in ("response.completed", "response.incomplete") and pii_tokens:
                         self._unmask_responses_api_completed_chunk(chunk, pii_tokens)
-                    saw_non_chat_chunk = True
                     yield chunk
 
-            if saw_non_chat_chunk:
-                return
+            # Flush any trailing buffered text if the upstream stream ended without finish_reason.
+            if text_buffers and last_chunk_template is not None:
+                from litellm.types.utils import StreamingChoices
 
-            if not remaining_chunks:
-                return
-
-            assembled_model_response: Final = stream_chunk_builder(
-                chunks=remaining_chunks, messages=request_data.get("messages")
-            )
-
-            if not isinstance(assembled_model_response, ModelResponse):
-                for chunk in remaining_chunks:
-                    yield chunk
-                return
-
-            self._preserve_usage_from_last_chunk(assembled_model_response, remaining_chunks)
-
-            await self._process_response_for_pii(
-                response=assembled_model_response,
-                request_data=request_data,
-                mode="unmask",
-            )
-
-            mock_response_stream: Final = convert_model_response_to_streaming(assembled_model_response)
-            yield mock_response_stream
+                for (choice_idx, field_name), remaining in list(text_buffers.items()):
+                    if not remaining or field_name not in ("content", "reasoning_content", "refusal"):
+                        continue
+                    flushed, _ = self._unmask_streaming_text_step(remaining, "", pii_tokens, flush=True)
+                    if flushed:
+                        delta_kwargs = {field_name: flushed}
+                        flush_chunk = ModelResponseStream(
+                            id=getattr(last_chunk_template, "id", "chatcmpl-unmask-flush"),
+                            model=getattr(last_chunk_template, "model", ""),
+                            created=getattr(last_chunk_template, "created", 0),
+                            choices=[StreamingChoices(index=choice_idx, delta=delta_kwargs, finish_reason=None)],
+                        )
+                        yield flush_chunk
+                text_buffers.clear()
 
         except Exception as e:
             verbose_proxy_logger.error("Error in PII streaming processing: %s", e)
-            for chunk in remaining_chunks:
-                yield chunk
+            if text_buffers and last_chunk_template is not None:
+                from litellm.types.utils import StreamingChoices
+
+                for (choice_idx, field_name), remaining in text_buffers.items():
+                    if remaining and field_name in ("content", "reasoning_content", "refusal"):
+                        yield ModelResponseStream(
+                            id=getattr(last_chunk_template, "id", "chatcmpl-unmask-flush"),
+                            model=getattr(last_chunk_template, "model", ""),
+                            created=getattr(last_chunk_template, "created", 0),
+                            choices=[
+                                StreamingChoices(index=choice_idx, delta={field_name: remaining}, finish_reason=None)
+                            ],
+                        )
 
     async def async_post_call_streaming_iterator_hook(
         self,
