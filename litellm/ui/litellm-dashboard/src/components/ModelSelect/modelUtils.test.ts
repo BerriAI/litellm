@@ -86,9 +86,11 @@ describe("filterTeamModelsByOrganization", () => {
     expect(filterTeamModelsByOrganization(allProxyModels, ["openai/gpt-4.*"])).toEqual(["openai/gpt-4.1"]);
   });
 
-  it("expands grouped wildcard deployments to wildcard-served models while excluding separately deployed models outside the group", () => {
+  it("expands grouped wildcard deployments to wildcard-served models while excluding separately deployed models and narrower ungrouped wildcards", () => {
     const allProxyModels = [
       "openai/*",
+      "openai/gpt-*",
+      "openai/o1",
       "openai/gpt-4o",
       "openai/gpt-4o-separate",
       "openai/gpt-4o-grouped",
@@ -98,11 +100,11 @@ describe("filterTeamModelsByOrganization", () => {
     const accessGroupMembers = new Map<string, ReadonlySet<string>>([
       ["group-openai", new Set(["openai/*", "openai/gpt-4o-grouped"])],
     ]);
-    const deployedModelNames = new Set(["openai/*", "openai/gpt-4o-separate", "openai/gpt-4o-grouped"]);
+    const deployedModelNames = new Set(["openai/*", "openai/gpt-*", "openai/gpt-4o-separate", "openai/gpt-4o-grouped"]);
 
     expect(
       filterTeamModelsByOrganization(allProxyModels, ["group-openai"], accessGroupMembers, deployedModelNames),
-    ).toEqual(["openai/gpt-4o", "openai/gpt-4o-grouped", "group-openai"]);
+    ).toEqual(["openai/o1", "openai/gpt-4o-grouped", "group-openai"]);
   });
 
   it("falls back to literal matching when access group members are unavailable or empty", () => {
