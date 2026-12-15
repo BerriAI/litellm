@@ -3,6 +3,7 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Final
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -19,6 +20,7 @@ from litellm.proxy.common_utils.scheduled_job_stagger import (
     attach_job_timing_logger,
     offset_seconds,
     parse_stagger_settings,
+    Trigger,
     resolve_stagger_identity,
     stagger_trigger,
 )
@@ -251,7 +253,6 @@ def test_a_job_registered_after_startup_still_gets_its_offset():
     assert _fire_times(shifted, start, 2)[1] - _fire_times(shifted, start, 1)[0] == timedelta(seconds=3600)
 
 
-
 @pytest.mark.parametrize(
     "start",
     [
@@ -268,19 +269,20 @@ def test_a_job_registered_after_startup_still_gets_its_offset():
     ],
     ids=["interval", "cron"],
 )
-def test_a_staggered_job_keeps_its_period_through_a_dst_change(base, start):
-    shifted = stagger_trigger(
+def test_a_staggered_job_keeps_its_period_through_a_dst_change(base: Trigger, start: datetime) -> None:
+    shifted: Final = stagger_trigger(
         job_id="periodic_reload_job",
         trigger=base,
         period_seconds=60,
         settings=_settings(offsets={"periodic_reload_job": 20}),
         identity="pod-a:1",
     )
-    fires = tuple(moment.astimezone(timezone.utc) for moment in _fire_times(shifted, start, 5))
-    elapsed_start = start.astimezone(timezone.utc)
+    fires: Final = tuple(moment.astimezone(timezone.utc) for moment in _fire_times(shifted, start, 5))
+    elapsed_start: Final = start.astimezone(timezone.utc)
 
     assert elapsed_start < fires[0] <= elapsed_start + timedelta(seconds=60)
     assert {later - earlier for earlier, later in itertools.pairwise(fires)} == {timedelta(seconds=60)}
+
 
 @pytest.mark.parametrize(
     "raw, expected_window",

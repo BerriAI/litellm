@@ -45,6 +45,7 @@ from litellm.caching.caching import RedisCache
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.constants import MONTHLY_SPEND_REPORT_JOB_ID
+from litellm.integrations.focus.focus_logger import FocusLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
 from litellm.litellm_core_utils.get_model_cost_map import (
     GetModelCostMap,
@@ -1064,7 +1065,7 @@ async def _proxy_scheduler_on_a_host_in(monkeypatch: pytest.MonkeyPatch, zone: s
 
     monkeypatch.setenv("TZ", zone)
     tzlocal.reload_localzone()
-    mock_proxy_logging = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
     mock_proxy_logging.slack_alerting_instance = MagicMock()
     mock_proxy_logging.db_spend_update_writer = MagicMock()
     try:
@@ -1100,11 +1101,11 @@ async def test_background_jobs_on_a_dst_host_sleep_exactly_until_their_next_fire
     monkeypatch: pytest.MonkeyPatch, just_before_the_change: datetime
 ) -> None:
     async with _proxy_scheduler_on_a_host_in(monkeypatch, "Europe/Paris") as scheduler:
-        now = just_before_the_change.astimezone(scheduler.timezone)
-        next_fires = {job.id: job.trigger.get_next_fire_time(now, now) for job in scheduler.get_jobs()}
+        now: Final = just_before_the_change.astimezone(scheduler.timezone)
+        next_fires: Final = {job.id: job.trigger.get_next_fire_time(now, now) for job in scheduler.get_jobs()}
 
-    sleeps = {job_id: fire.astimezone(scheduler.timezone) - now for job_id, fire in next_fires.items() if fire}
-    real_waits = {
+    sleeps: Final = {job_id: fire.astimezone(scheduler.timezone) - now for job_id, fire in next_fires.items() if fire}
+    real_waits: Final = {
         job_id: fire.astimezone(timezone.utc) - now.astimezone(timezone.utc)
         for job_id, fire in next_fires.items()
         if fire
@@ -1115,14 +1116,44 @@ async def test_background_jobs_on_a_dst_host_sleep_exactly_until_their_next_fire
 
 @pytest.mark.asyncio
 async def test_monthly_spend_report_still_fires_at_host_midnight_on_the_first(monkeypatch: pytest.MonkeyPatch) -> None:
-    host_zone = ZoneInfo("America/Los_Angeles")
+    host_zone: Final = ZoneInfo("America/Los_Angeles")
     async with _proxy_scheduler_on_a_host_in(monkeypatch, "America/Los_Angeles") as scheduler:
-        fire = scheduler.get_job(MONTHLY_SPEND_REPORT_JOB_ID).trigger.get_next_fire_time(
+        fire: Final = scheduler.get_job(MONTHLY_SPEND_REPORT_JOB_ID).trigger.get_next_fire_time(
             None, datetime(2026, 11, 20, tzinfo=host_zone)
         )
 
-    local_fire = fire.astimezone(host_zone)
+    local_fire: Final = fire.astimezone(host_zone)
     assert (local_fire.date(), local_fire.hour) == (date(2026, 12, 1), 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("host_zone", "frequency", "cron_offset_minute", "expected_local_fire"),
+    [
+        pytest.param("America/Los_Angeles", "daily", 90, datetime(2026, 11, 21, 1, 30), id="daily"),
+        pytest.param("Asia/Kolkata", "hourly", 5, datetime(2026, 11, 20, 11, 5), id="hourly"),
+    ],
+)
+async def test_focus_exports_still_fire_at_their_configured_host_local_time(
+    monkeypatch: pytest.MonkeyPatch,
+    host_zone: str,
+    frequency: str,
+    cron_offset_minute: int,
+    expected_local_fire: datetime,
+) -> None:
+    focus_logger: Final = FocusLogger(
+        frequency=frequency,
+        cron_offset_minute=cron_offset_minute,
+        destination_config={"bucket_name": "focus-exports"},
+    )
+    monkeypatch.setattr(litellm, "callbacks", [focus_logger])
+    async with _proxy_scheduler_on_a_host_in(monkeypatch, host_zone) as scheduler:
+        (export_job,) = [job for job in scheduler.get_jobs() if job.func == focus_logger.initialize_focus_export_job]
+        now: Final = datetime(2026, 11, 20, 10, 40, tzinfo=ZoneInfo(host_zone))
+        fire: Final = export_job.trigger.get_next_fire_time(None, now)
+
+    assert fire.astimezone(ZoneInfo(host_zone)).replace(tzinfo=None) == expected_local_fire
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("proxy_batch_write_at", [10, 60])
