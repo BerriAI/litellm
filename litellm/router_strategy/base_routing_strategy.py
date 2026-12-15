@@ -156,7 +156,6 @@ class BaseRoutingStrategy(ABC):
             totals: Final = await self.usage.increment_remote(increments)
         except Exception as e:
             log_redis_failure(verbose_router_logger, logging.ERROR, "Error syncing in-memory cache with Redis", e)
-            self.redis_increment_operation_queue = []
             return None
         return {op.counter: total for op, total in zip(increments, totals or ())}
 

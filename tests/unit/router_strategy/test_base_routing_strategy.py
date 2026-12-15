@@ -173,7 +173,9 @@ class _FailsOnceReleasedHandle(FakeUsageHandle):
 
 
 @pytest.mark.asyncio
-async def test_a_push_that_fails_after_its_caller_was_cancelled_is_still_logged(caplog: pytest.LogCaptureFixture):
+async def test_a_push_that_fails_after_its_caller_was_cancelled_is_logged_and_keeps_later_increments_queued(
+    caplog: pytest.LogCaptureFixture,
+):
     handle: Final = _FailsOnceReleasedHandle(redis={})
     strategy: Final = _strategy(handle)
     await strategy._increment_value_in_current_window(_A, 1, 60)  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
@@ -183,10 +185,14 @@ async def test_a_push_that_fails_after_its_caller_was_cancelled_is_still_logged(
     _ = waiting_on_redis.cancel()
     _ = await asyncio.gather(waiting_on_redis, return_exceptions=True)
 
+    await strategy._increment_value_in_current_window(_A, 2, 60)  # pyright: ignore[reportPrivateUsage]  # a step of the sync loop the strategy runs on a timer
+
     with caplog.at_level(logging.ERROR):
         handle.released.set()
         await asyncio.sleep(0)
         await asyncio.sleep(0)
+
+    assert strategy.redis_increment_operation_queue == [CounterIncrement(counter=_A, amount=2, ttl=60)]
 
     assert [record.getMessage() for record in caplog.records] == [
         "Error syncing in-memory cache with Redis: redis went away"
