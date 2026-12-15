@@ -47,7 +47,7 @@ from litellm.llms.bedrock.common_utils import (
     is_bedrock_application_inference_profile_arn,
     strip_bedrock_routing_prefix,
 )
-from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
+from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary, serves_only_responses
 from litellm.responses.utils import auto_reasoning_summary
 
 PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy"})
@@ -830,7 +830,13 @@ class LiteLLMAnthropicMessagesAdapter:
                 reasoning_content = reasoning_content_from_thinking_blocks(thinking_blocks)
                 if reasoning_content:
                     assistant_message["reasoning_content"] = reasoning_content
-                new_messages.append(assistant_message)
+                new_messages.append(
+                    cast(  # cast-ok: phase is a LiteLLM chat field that only the Responses bridge reads
+                        AllMessageValues, {**assistant_message, "phase": "commentary"}
+                    )
+                    if len(tool_calls) > 0 and serves_only_responses(model or "", custom_llm_provider or "")
+                    else assistant_message
+                )
 
         return new_messages
 

@@ -73,6 +73,7 @@ from litellm.llms.base_llm.bridges.completion_transformation import (
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.responses.additional_tools import additional_tools_in_input
+from litellm.responses.bridge_check import serves_only_responses
 from litellm.responses.instructions_length import with_long_instructions_in_input
 from litellm.responses.litellm_completion_transformation.tool_search import is_anthropic_tool_search_chat_tool
 from litellm.responses.sse_output_recovery import (
@@ -310,8 +311,8 @@ _PREVIOUS_RESPONSE_ID_UNSUPPORTED: Final = (
 )
 
 
-def replays_responses_history(provider: str | None) -> bool:
-    return provider in _HISTORY_REPLAY_PROVIDERS
+def replays_responses_history(provider: str | None, model: str | None) -> bool:
+    return provider in _HISTORY_REPLAY_PROVIDERS or serves_only_responses(model or "", provider or "")
 
 
 def _supports_audio_input(model: str, litellm_params: Mapping[str, object]) -> bool:
@@ -1347,6 +1348,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         replay_tool_search: bool = False,
         include_namespace: bool = False,
         replay_openai_history: bool = False,
+        drops_unknown_phase: bool = False,
     ) -> tuple[list[object], str | None]:
         converted_input_items, instructions = self._convert_chat_completion_messages_to_responses_input(
             messages,
@@ -1357,6 +1359,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             replay_tool_search=replay_tool_search,
             include_namespace=include_namespace,
             replay_openai_history=replay_openai_history,
+            drops_unknown_phase=drops_unknown_phase,
         )
         return (
             converted_input_items
@@ -1376,6 +1379,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         replay_tool_search: bool = False,
         include_namespace: bool = False,
         replay_openai_history: bool = False,
+        drops_unknown_phase: bool = False,
     ) -> tuple[list[object], str | None]:
         input_items: Final[list[object]] = []
         instructions: str | None = None
@@ -1472,7 +1476,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                                 drop_params=drop_params,
                                 target_trims_breakpoints=target_trims_breakpoints,
                             ),
-                            **_assistant_phase_field(msg, replay_openai_history, drop_params),
+                            **_assistant_phase_field(msg, replay_openai_history, drop_params or drops_unknown_phase),
                         }
                     )
                 for tool_call in tool_calls:
@@ -1516,7 +1520,9 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                             drop_params=drop_params,
                             target_trims_breakpoints=target_trims_breakpoints,
                         ),
-                        **_assistant_phase_field(msg, replay_openai_history and role == "assistant", drop_params),
+                        **_assistant_phase_field(
+                            msg, replay_openai_history and role == "assistant", drop_params or drops_unknown_phase
+                        ),
                     }
                 )
             elif role == "assistant":
@@ -1704,7 +1710,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             preserve_system_instructions=preserve_system_instructions or provider not in _SYSTEM_INPUT_PROVIDERS,
             replay_tool_search=_requests_tool_search(cast(object, optional_params)),  # cast-ok: upcast
             include_namespace=True,
-            replay_openai_history=replays_responses_history(provider),
+            replay_openai_history=replays_responses_history(provider, model),
+            drops_unknown_phase=serves_only_responses(model, provider or ""),
         )
         # Keep the system text in input instead of instructions when the Responses API needs it there.
         # It rejects an empty input, and json_object requires the word "json" in input, ignoring instructions.
@@ -2086,7 +2093,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             replay_openai_history=replays_responses_history(
                 _served_provider(
                     cast("Mapping[str, object]", litellm_params)  # cast-ok: litellm_params is an untyped dict
-                )
+                ),
+                model,
             ),
             completed=raw_response.status == "completed",
             keeps_every_reasoning_item=serves_anthropic_messages(logging_obj),

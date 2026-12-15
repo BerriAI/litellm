@@ -8,8 +8,10 @@ from typing import Final
 import httpx
 import pytest
 import respx
+from google.oauth2.credentials import Credentials
 from openai.lib.streaming.chat import ChatCompletionStreamState
 from openai.types.chat import ChatCompletionChunk
+from pytest_mock import MockerFixture
 
 import litellm
 from litellm.completion_extras.litellm_responses_transformation import history
@@ -24,6 +26,10 @@ MODEL: Final = "gpt-5.6"
 OPENAI_MODEL: Final = f"openai/responses/{MODEL}"
 AZURE_MODEL: Final = f"azure/responses/{MODEL}"
 XAI_MODEL: Final = "xai/responses/grok-4.7"
+VERTEX_MUSE_URL: Final = (
+    "https://aiplatform.googleapis.com/v1/projects/unit-project/locations/global/publishers/meta/v1/responses"
+)
+VERTEX_MUSE_MODEL: Final = "vertex_ai/meta/muse-ember-1.1"
 ROUTES: Final = MappingProxyType(
     {
         "openai": (OPENAI_RESPONSES_URL, MappingProxyType({})),
@@ -32,8 +38,25 @@ ROUTES: Final = MappingProxyType(
             MappingProxyType({"api_base": AZURE_API_BASE, "api_version": "2025-04-01-preview"}),
         ),
         "xai": (XAI_API_BASE, MappingProxyType({"api_base": XAI_API_BASE})),
+        "vertex_ai": (VERTEX_MUSE_URL, MappingProxyType({"vertex_project": "unit-project"})),
     }
 )
+
+
+@pytest.fixture(autouse=True)
+def vertex_muse(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    credentials: Final = mocker.Mock(
+        spec=Credentials, token="unit-token", expired=False, quota_project_id=None, requires_scopes=False
+    )
+    mocker.patch("google.auth.default", return_value=(credentials, "unit-project"))
+    monkeypatch.delenv("VERTEXAI_CREDENTIALS", raising=False)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        VERTEX_MUSE_MODEL,
+        {"litellm_provider": "vertex_ai", "mode": "chat", "supports_native_streaming": True},
+    )
+
+
 TOOLS: Final = (
     {
         "type": "function",
@@ -103,6 +126,11 @@ REPLAYED: Final = (
     },
 )
 TOOL_RESULT: Final = {"role": "tool", "tool_call_id": "call_weather_paris", "content": "light rain"}
+TOOL_CALL: Final = {
+    "id": "call_weather_paris",
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
+}
 FOLLOW_UP: Final = {
     "type": "message",
     "id": "msg_follow_up",
@@ -269,7 +297,9 @@ def _types(items: Sequence[Mapping[str, object]]) -> list[object]:
     return [item.get("type") for item in items]
 
 
-@pytest.mark.parametrize("model", [OPENAI_MODEL, AZURE_MODEL], ids=["openai", "azure"])
+@pytest.mark.parametrize(
+    "model", [OPENAI_MODEL, AZURE_MODEL, VERTEX_MUSE_MODEL], ids=["openai", "azure", "vertex_ai_muse"]
+)
 @pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
 def test_next_turn_replays_every_item_phase_and_boundary_once_in_order(stream: bool, model: str) -> None:
     assistant: Final = _assistant_turn(OUTPUT, stream=stream, model=model)
@@ -432,6 +462,38 @@ def test_a_phase_openai_does_not_define_is_rejected_without_drop_params(model: s
     assert not upstream.called
 
 
+@pytest.mark.parametrize(
+    "history",
+    [
+        (
+            USER,
+            {"role": "assistant", "content": "Checking.", "phase": "analysis", "tool_calls": [TOOL_CALL]},
+            TOOL_RESULT,
+        ),
+        (USER, {"role": "assistant", "content": "Sunny.", "phase": "analysis"}, {"role": "user", "content": "Thanks"}),
+    ],
+    ids=["tool-call-turn", "text-only-turn"],
+)
+def test_a_phase_openai_does_not_define_is_dropped_on_vertex_muse_without_drop_params(
+    history: Sequence[Mapping[str, object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith=VERTEX_MUSE_URL).mock(
+            return_value=httpx.Response(200, json=_response((FOLLOW_UP,)))
+        )
+        litellm.completion(
+            model=VERTEX_MUSE_MODEL,
+            messages=list(history),
+            tools=list(TOOLS),
+            vertex_project="unit-project",
+            drop_params=False,
+        )
+
+    sent: Final = json.loads(upstream.calls[0].request.content)["input"]
+    assert ["phase" in item for item in sent if item.get("role") == "assistant"] == [False]
+
+
 def _phase_runs(chunks: Sequence[ModelResponseStream]) -> list[tuple[object, str]]:
     return [
         (phase, "".join(str(text) for text, _ in run))
@@ -462,11 +524,15 @@ def test_a_cached_turn_replayed_as_a_stream_labels_each_text_chunk_with_its_mess
 
     assert _phase_runs(chunks) == [("commentary", "Checking the weather."), ("final_answer", "Paris: light rain.")]
     rebuilt: Final = litellm.stream_chunk_builder(list(chunks)).choices[0].message
-    assert rebuilt.provider_specific_fields == _assistant_turn(OUTPUT, stream=False, model=model)["provider_specific_fields"]
+    assert (
+        rebuilt.provider_specific_fields
+        == _assistant_turn(OUTPUT, stream=False, model=model)["provider_specific_fields"]
+    )
 
 
+@pytest.mark.parametrize("model", [OPENAI_MODEL, VERTEX_MUSE_MODEL], ids=["openai", "vertex_ai_muse"])
 @pytest.mark.parametrize("fields", [None, ["not", "a", "mapping"]], ids=["no-fields", "malformed-fields"])
-def test_an_assistant_message_the_app_wrote_replays_without_a_phase(fields: object) -> None:
+def test_an_assistant_message_the_app_wrote_replays_without_a_phase(fields: object, model: str) -> None:
     sent: Final = _next_turn_input(
         {
             "role": "assistant",
@@ -479,7 +545,8 @@ def test_an_assistant_message_the_app_wrote_replays_without_a_phase(fields: obje
                 }
             ],
             "provider_specific_fields": fields,
-        }
+        },
+        model=model,
     )
 
     assert _types(sent[1:-1]) == ["message", "function_call"]
@@ -587,9 +654,10 @@ def _text_chunk_phases(chunks: Sequence[object]) -> list[tuple[object, object]]:
     [
         (OPENAI_MODEL, "commentary", "final_answer"),
         (AZURE_MODEL, "commentary", "final_answer"),
+        (VERTEX_MUSE_MODEL, "commentary", "final_answer"),
         (XAI_MODEL, None, None),
     ],
-    ids=["openai", "azure", "xai"],
+    ids=["openai", "azure", "vertex_ai_muse", "xai"],
 )
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 async def test_each_streamed_text_chunk_carries_the_phase_of_its_message(
@@ -641,6 +709,55 @@ def test_a_route_without_replay_ignores_a_recorded_replay() -> None:
 
     assert _types(sent[1:-1]) == ["reasoning", "reasoning", "message", "function_call"]
     assert all("phase" not in item for item in sent)
+
+
+@pytest.mark.parametrize(
+    ("model", "narration_phase"),
+    [
+        (VERTEX_MUSE_MODEL, "commentary"),
+        ("vertex_ai/responses/meta/muse-ember-1.1", "commentary"),
+        (OPENAI_MODEL, None),
+    ],
+    ids=["vertex_ai_muse", "vertex_ai_muse_responses_prefix", "openai"],
+)
+def test_a_messages_client_tool_turn_replays_as_commentary_only_on_vertex_muse(
+    model: str, narration_phase: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", model == OPENAI_MODEL)
+    upstream_url, route_params = _route(model)
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post(url__startswith=upstream_url).mock(
+            return_value=httpx.Response(200, json=_response((FOLLOW_UP,)))
+        )
+        litellm.anthropic.messages.create(
+            model=model,
+            max_tokens=64,
+            messages=[
+                {"role": "user", "content": "Is it sunny in Rome?"},
+                {"role": "assistant", "content": [{"type": "text", "text": "Yes, it is sunny."}]},
+                USER,
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Checking the weather."},
+                        {"type": "tool_use", "id": "call_weather_paris", "name": "get_weather", "input": {}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "call_weather_paris", "content": "rain"}],
+                },
+            ],
+            tools=[{"name": "get_weather", "input_schema": TOOLS[0]["function"]["parameters"]}],
+            api_key="sk-test",
+            **route_params,
+        )
+
+    sent: Final = json.loads(upstream.calls[0].request.content)["input"]
+    assert [(item["content"][0]["text"], item.get("phase")) for item in sent if item.get("role") == "assistant"] == [
+        ("Yes, it is sunny.", None),
+        ("Checking the weather.", narration_phase),
+    ]
 
 
 SECOND_THOUGHT: Final = {**SECOND_REASONING, "summary": [{"type": "summary_text", "text": "Lyon is likely dry."}]}
