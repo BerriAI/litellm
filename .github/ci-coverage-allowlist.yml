@@ -59,6 +59,12 @@ test_paths:
     paths:
       - tests/code_coverage_tests/test_aio_http_image_conversion.py
   - reason: >-
+      Tests for litellm/scripts/ci_cd/migration_impact.py, a report an operator runs by hand before
+      an upgrade. No job runs the report, so its tests stay out of the pull request jobs too. Run
+      them by hand when changing the script
+    paths:
+      - tests/code_coverage_tests/test_migration_impact.py
+  - reason: >-
       Third-party integration tests that skip themselves without OCI configuration or sandbox
       credentials, neither of which a pull request job holds
     paths:
