@@ -727,13 +727,37 @@ def _keeps_edges(text: str, copy: str) -> bool:
     return text[:1].isspace() == copy[:1].isspace() and (closing.isalnum() or copy.rstrip().endswith(closing))
 
 
-def _echoes(sent_texts: tuple[str, ...], window: tuple[str, ...], extra: tuple[str, ...]) -> bool:
-    return (
-        len(sent_texts) > 1
-        and extra == sent_texts
-        and all(map(_keeps_edges, sent_texts, window))
-        and all(map(_closely_copies, map(_masked_counts, sent_texts), map(_masked_counts, window)))
+def _echoes(sent_texts: tuple[str, ...], window: tuple[str, ...]) -> bool:
+    return all(map(_keeps_edges, sent_texts, window)) and all(
+        map(_closely_copies, map(_masked_counts, sent_texts), map(_masked_counts, window))
     )
+
+
+def _edge_windows(texts: tuple[str, ...], size: int) -> tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]:
+    return tuple(
+        (texts[start : start + size], texts[:start] + texts[start + size :]) for start in (0, len(texts) - size)
+    )
+
+
+def _echo_windows(
+    sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
+) -> tuple[tuple[tuple[str, ...], tuple[str, ...]], ...]:
+    size: Final = len(sent_texts)
+    if size < 2 or len(returned_texts) < 2 * size:
+        return ()
+    echo: Final = next(
+        (
+            start
+            for start in range(len(returned_texts) - size + 1)
+            if returned_texts[start : start + size] == sent_texts
+        ),
+        None,
+    )
+    return () if echo is None else _edge_windows(returned_texts[:echo] + returned_texts[echo + size :], size)
+
+
+def _fits_texts(sent: tuple[Mapping[str, int], ...], window: tuple[str, ...], extra: tuple[str, ...]) -> bool:
+    return _fits(sent, tuple(map(_masked_counts, window)), tuple(map(_masked_counts, extra)))
 
 
 def _masked_counts(text: str) -> Mapping[str, int]:
@@ -764,27 +788,27 @@ def _layout_changes(sent_texts: tuple[str, ...], window: tuple[str, ...]) -> int
 
 def _windowed_texts(sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> tuple[str, ...] | None:
     sent: Final = tuple(map(_masked_counts, sent_texts))
-    returned: Final = tuple(map(_masked_counts, returned_texts))
-    size: Final = len(sent_texts)
-    starts: Final = (0, len(returned_texts) - size)
-    fitting: Final = tuple(
-        start
-        for start in starts
-        if _fits(sent, returned[start : start + size], returned[:start] + returned[start + size :])
-        or _echoes(
-            sent_texts, returned_texts[start : start + size], returned_texts[:start] + returned_texts[start + size :]
-        )
+    fitting: Final = (
+        *(
+            window
+            for window, extra in _edge_windows(returned_texts, len(sent_texts))
+            if _fits_texts(sent, window, extra)
+        ),
+        *(
+            window
+            for window, extra in _echo_windows(sent_texts, returned_texts)
+            if _echoes(sent_texts, window) and _fits_texts(sent, window, extra)
+        ),
     )
-    best: Final = min(
+    return min(
         fitting,
-        key=lambda start: (
-            -_masks(returned[start : start + size]),
-            _verbatim_changes(sent_texts, returned_texts[start : start + size]),
-            _layout_changes(sent_texts, returned_texts[start : start + size]),
+        key=lambda window: (
+            -_masks(tuple(map(_masked_counts, window))),
+            _verbatim_changes(sent_texts, window),
+            _layout_changes(sent_texts, window),
         ),
         default=None,
     )
-    return None if best is None else returned_texts[best : best + size]
 
 
 def _written_indexes(returned_texts: tuple[str, ...], source: int) -> range:

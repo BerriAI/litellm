@@ -804,7 +804,11 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("masked_first", [True, False])
-    async def test_masked_copies_win_over_the_originals_the_guardrail_also_returns(self, masked_first: bool):
+    @pytest.mark.parametrize("added_at", [None, "start", "between", "end"])
+    @pytest.mark.parametrize("repeats_a_copy", [False, True])
+    async def test_masked_copies_win_over_the_originals_the_guardrail_also_returns(
+        self, masked_first: bool, added_at: Optional[str], repeats_a_copy: bool
+    ):
         def mask(text: str) -> str:
             return text.replace("Dana", "[PERSON]").replace("555-0134", "[PHONE]")
 
@@ -813,7 +817,12 @@ class TestPIIMaskingScenario:
                 self, inputs: dict, request_data: dict, input_type: str, **kwargs
             ) -> dict:
                 masked = [mask(text) for text in inputs["texts"]]
-                return {"texts": [*masked, *inputs["texts"]] if masked_first else [*inputs["texts"], *masked]}
+                returned = [*masked, *inputs["texts"]] if masked_first else [*inputs["texts"], *masked]
+                added = masked[0] if repeats_a_copy else "Reviewed by policy."
+                at = {"start": 0, "between": len(masked), "end": len(returned)}
+                return {
+                    "texts": returned if added_at is None else [*returned[: at[added_at]], added, *returned[at[added_at] :]]
+                }
 
         first = " Hi team, this is Dana at 555-0134 with the budget."
         second = " Any questions? Thanks."
