@@ -1438,8 +1438,10 @@ async def resolve_per_request_model_group_alias(
     target: Final = resolve_model_group_alias(router_settings.get("model_group_alias"), requested_model)
     if target is None or target == requested_model:
         return None
+    from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
+
     await can_key_call_resolved_model(
-        model=target,
+        model=ResolvedModelTarget(target),
         llm_model_list=llm_router.registry().all(),
         valid_token=user_api_key_dict,
         llm_router=llm_router,
@@ -4641,9 +4643,9 @@ class ProxyBaseLLMRequestProcessing:
                 llm_responses: Final = asyncio.gather(*tasks)
                 try:
                     try:
-                        # The router reads a chat stream's first chunk before create_response watches for a
-                        # disconnect (#51393).
-                        if (streams and route_type == "acompletion") or general_settings.get(
+                        # The router reads a chat or image stream's first chunk before create_response watches
+                        # for a disconnect (#51393).
+                        if (streams and route_type in ("acompletion", "aimage_edit")) or general_settings.get(
                             "cancel_on_disconnect", False
                         ):
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)

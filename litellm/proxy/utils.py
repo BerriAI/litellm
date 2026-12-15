@@ -5247,8 +5247,8 @@ class ProxyLogging:
         else:
             error_message = str(original_exception)
         if isinstance(traceback_str, str):
-            error_message += traceback_str[:1000]
-        error_message = redact_string(error_message)
+            error_message += redact_string(traceback_str)[-1000:]
+        error_message = redact_string(f"{type(original_exception).__name__}: {error_message}")
         asyncio.create_task(
             self.alerting_handler(
                 message=f"DB read/write call failed: {error_message}",
