@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from litellm_proxy_extras.migration_data_checks import pending_migrations
+from litellm_proxy_extras.migration_lock import MigrationCoordinator
+from litellm_proxy_extras.migration_recovery import DiscoveryRepairDeferred, ensure_discovery_indexes
 
 if TYPE_CHECKING:
     import psycopg
@@ -152,6 +154,16 @@ def dry_run(
     )
     if not isinstance(verified, frozenset):
         return DryRun((), None, Baseline(verified))
+    if verified:
+        import psycopg
+
+        try:
+            with connection.transaction(force_rollback=True):
+                ensure_discovery_indexes(MigrationCoordinator(connection), schema)
+        except DiscoveryRepairDeferred:
+            return DryRun((), None, Baseline("discovery indexes are locked or have conflicting definitions"))
+        except psycopg.Error as exc:
+            return DryRun((), None, Baseline(exc.diag.message_primary or "could not verify discovery indexes"))
     pending: Final = tuple(
         row for row in pending_migrations(connection, schema, migrations_dir) if row[0] not in verified
     )

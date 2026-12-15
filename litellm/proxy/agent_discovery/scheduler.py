@@ -65,7 +65,7 @@ async def attempt_scan(store: Store, work: Claim) -> Outcome | None:
         outcome: Final = await monitor(store, work, task)
     except asyncio.CancelledError:
         if dispatch.interrupted is not None:
-            await complete_cleanup(asyncio.create_task(_settle(store, work, dispatch.interrupted)), cancelling=True)
+            await _settle_on_shutdown(store, work, dispatch.interrupted)
         raise
     except (psycopg.Error, asyncio.TimeoutError, Unavailable, OSError):
         if dispatch.interrupted is None:
@@ -84,17 +84,27 @@ async def attempt_scan(store: Store, work: Claim) -> Outcome | None:
 async def execute(store: Store, work: Claim) -> None:
     outcome: Final = await attempt_scan(store, work)
     if outcome is not None:
-        await complete_cleanup(asyncio.create_task(_settle(store, work, outcome)))
+        try:
+            await _settle(store, work, outcome)
+        except asyncio.CancelledError:
+            await _settle_on_shutdown(store, work, outcome)
+            raise
+
+
+async def _settle_on_shutdown(store: Store, work: Claim, outcome: Outcome) -> None:
+    # A commit with a lost acknowledgement is safe to retry. Only the matching pending ID can settle.
+    cleanup: Final = asyncio.wait_for(_settle(store, work, outcome), timeout=10)
+    await complete_cleanup(asyncio.create_task(cleanup), cancelling=True)
 
 
 async def _settle(store: Store, work: Claim, outcome: Outcome) -> None:
-    for attempt in range(3):
+    while True:
         try:
             await finish(
                 store, work, agents=outcome.agents, failure=outcome.failure, wait=outcome.wait, receipt=outcome.receipt
             )
         except (psycopg.errors.LockNotAvailable, Expired, asyncio.TimeoutError):
-            await asyncio.sleep(0.25 * (attempt + 1))
+            await asyncio.sleep(0.25)
         else:
             return
 

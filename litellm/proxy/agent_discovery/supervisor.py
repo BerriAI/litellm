@@ -32,7 +32,7 @@ def _unexpected_exit(code: int, *, receipt: bool) -> Outcome:
 
 
 def _failure(frame: bytes) -> Outcome | None:
-    if frame.startswith((b"throttled ", b"transient ")):
+    if frame == b"throttled\n" or frame.startswith((b"throttled ", b"transient ")):
         kind, _, delay = frame.removesuffix(b"\n").partition(b" ")
         if not delay.isdigit() or len(delay) > 12:
             return Outcome("invalid", receipt=False)

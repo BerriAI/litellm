@@ -40,6 +40,7 @@ async def child(program: str):
         ("print('throttled 90')", Outcome("throttled", wait=90)),
         ("print('throttled 999999999999')", Outcome("throttled", wait=999_999_999_999)),
         ("print('transient 1000000000000')", Outcome("invalid", receipt=False)),
+        ("print('throttled')", Outcome("invalid", receipt=False)),
         ("print('throttled ')", Outcome("invalid", receipt=False)),
         ("print('throttled -1')", Outcome("invalid", receipt=False)),
         ("print('throttled 3 stray')", Outcome("invalid", receipt=False)),

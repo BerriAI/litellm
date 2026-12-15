@@ -90,7 +90,7 @@ def test_push_restores_migration_indexes_in_selected_schema(
 
 
 @pytest.mark.parametrize(
-    "initial", ["prior", "source_only", "drift", "indexed", "missing", "wrong_claim", "wrong_predicate"]
+    "initial", ["prior", "source_only", "drift", "indexed", "missing", "wrong_claim", "wrong_predicate", "duplicates"]
 )
 def test_default_adoption_only_records_verified_migrations(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, initial: str
@@ -117,6 +117,16 @@ def test_default_adoption_only_records_verified_migrations(
                 return
             if initial == "source_only":
                 db.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier("LiteLLM_ResourceDiscoveryInventory")))
+            if initial == "duplicates":
+                installation: Final = uuid4()
+                insert_source(db, installation, "duplicate", "east")
+                insert_source(db, installation, "duplicate", "west")
+                accepted, refusal = ProxyExtrasDBManager.migration_dry_run_summary()
+                assert not accepted and "discovery_name" in refusal
+                assert db.execute(
+                    "SELECT to_regclass('discovery_claim'), to_regclass('_prisma_migrations')"
+                ).fetchone() == (None, None)
+                return
             if initial in ("prior", "source_only"):
                 ok, report = ProxyExtrasDBManager.migration_dry_run_summary()
                 assert ok, report
@@ -130,12 +140,16 @@ def test_default_adoption_only_records_verified_migrations(
                     """SELECT to_regclass('"LiteLLM_ResourceDiscoverySource"') IS NOT NULL"""
                 ).fetchone()
                 assert source == (initial == "source_only",)
+                assert db.execute("SELECT to_regclass('discovery_name')").fetchone() == (None,)
             if initial in ("wrong_claim", "wrong_predicate"):
                 db.execute(
                     'CREATE UNIQUE INDEX discovery_claim ON "LiteLLM_ResourceDiscoverySource"(source_id) WHERE scan_id IS NOT NULL'
                     if initial == "wrong_claim"
                     else 'CREATE UNIQUE INDEX discovery_claim ON "LiteLLM_ResourceDiscoverySource"(installation_id) WHERE scan_id IS NULL'
                 )
+                accepted, refusal = ProxyExtrasDBManager.migration_dry_run_summary()
+                assert not accepted and "discovery" in refusal
+                assert db.execute("SELECT to_regclass('discovery_name')").fetchone() == (None,)
                 assert ProxyExtrasDBManager.setup_database(True, True)
                 assert db.execute("SELECT to_regclass('_prisma_migrations')").fetchone() == (None,)
                 db.execute("DROP INDEX discovery_claim")

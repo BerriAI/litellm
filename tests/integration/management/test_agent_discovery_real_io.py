@@ -17,7 +17,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.agent_discovery.api import access, router
 from litellm.proxy.agent_discovery.contracts import Agent, Source
-from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Unavailable
+from litellm.proxy.agent_discovery.database import Conflict, Record, Store, Transaction, Unavailable
 from litellm.proxy.agent_discovery.inventory import inventory
 from litellm.proxy.agent_discovery.registration import registration, registrations
 from litellm.proxy.agent_discovery.scans import Claim, claim, finish, purge, renew
@@ -722,6 +722,19 @@ if sys.stdin.readline():
         await child.wait()
 
 
+async def blocked_backend(blocker: Transaction, previous: int = 0) -> int:
+    while True:
+        waiting = await blocker.db.execute(
+            """SELECT pid FROM pg_locks WHERE NOT granted AND pid<>%s
+            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))""",
+            (previous,),
+        )
+        row = await waiting.fetchone()
+        if row:
+            return TypeAdapter(int).validate_python(row["pid"])
+        await asyncio.sleep(0.01)
+
+
 @pytest.mark.parametrize("cancel_renewal", [True, False])
 @pytest.mark.parametrize("lose_switch", [True, False])
 async def test_cancellation_waits_for_unused_reservation_settlement(
@@ -737,26 +750,13 @@ async def test_cancellation_waits_for_unused_reservation_settlement(
     work: Final = await require_claim(store)
     assert work.record.source_id == first.source_id
     async with store.transaction() as blocker:
-
-        async def blocked_backend(previous: int = 0) -> int:
-            while True:
-                waiting = await blocker.db.execute(
-                    """SELECT pid FROM pg_locks WHERE NOT granted AND pid<>%s
-                    AND pg_backend_pid() = ANY(pg_blocking_pids(pid))""",
-                    (previous,),
-                )
-                row = await waiting.fetchone()
-                if row:
-                    return TypeAdapter(int).validate_python(row["pid"])
-                await asyncio.sleep(0.01)
-
         task: Final = asyncio.create_task(execute(store, work))
         if cancel_renewal:
-            backend: Final = await asyncio.wait_for(blocked_backend(), 4)
+            backend: Final = await asyncio.wait_for(blocked_backend(blocker), 4)
             task.cancel()
-            await asyncio.wait_for(blocked_backend(backend), 4)
+            await asyncio.wait_for(blocked_backend(blocker, backend), 4)
         else:
-            await asyncio.wait_for(blocked_backend(), 4)
+            await asyncio.wait_for(blocked_backend(blocker), 4)
         if lose_switch:
             await blocker.db.execute('DELETE FROM "LiteLLM_Config" WHERE param_name=%s', (store.key,))
         if not (cancel_renewal and lose_switch):
@@ -770,7 +770,7 @@ async def test_cancellation_waits_for_unused_reservation_settlement(
         assert tx.get(first.source_id).pending is None
 
 
-@pytest.mark.parametrize("interrupt", ["shutdown", "stop", "both", "kill_denied"])
+@pytest.mark.parametrize("interrupt", ["shutdown", "stop", "both", "kill_denied", "contention"])
 async def test_received_throttle_survives_child_reaping(
     store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, interrupt: str
 ) -> None:
@@ -825,6 +825,12 @@ time.sleep(60)
                 assert tx.get(source.source_id).pending == work.scan_id
             assert not task.done()
             await asyncio.to_thread(kill_stray_process, child.pid)
+        elif interrupt == "contention":
+            async with store.transaction() as blocker:
+                first: Final = await asyncio.wait_for(blocked_backend(blocker), 5)
+                second: Final = await asyncio.wait_for(blocked_backend(blocker, first), 5)
+                third: Final = await asyncio.wait_for(blocked_backend(blocker, second), 5)
+                await asyncio.wait_for(blocked_backend(blocker, third), 5)
         elif interrupt != "shutdown":
             await stop(store, True, "operator")
         if interrupt in ("shutdown", "both"):

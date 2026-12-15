@@ -157,6 +157,19 @@ def apply_discovery_indexes(coordinator: MigrationCoordinator, schema: str) -> N
     )
 
 
+def ensure_discovery_indexes(coordinator: MigrationCoordinator, schema: str) -> None:
+    from psycopg import errors
+
+    if not coordinator.connection.execute(MISSING_DISCOVERY_INDEXES_SQL, (schema,)).fetchone():
+        return
+    try:
+        apply_discovery_indexes(coordinator, schema)
+    except errors.LockNotAvailable as exc:
+        raise DiscoveryRepairDeferred from exc
+    if coordinator.connection.execute(MISSING_DISCOVERY_INDEXES_SQL, (schema,)).fetchone():
+        raise DiscoveryRepairDeferred
+
+
 def verified_history(
     directory: Path, prisma_command: str, prisma_env: Mapping[str, str]
 ) -> tuple[tuple[str, str], ...]:
@@ -216,7 +229,7 @@ def baseline_current_schema(
     prisma_command: str,
     prisma_env: Mapping[str, str],
 ) -> None:
-    from psycopg import errors, sql
+    from psycopg import sql
 
     if not has_packaged_history(migrations_dir):
         raise RuntimeError("Cannot automatically baseline an existing database with custom migration history.")
@@ -238,13 +251,7 @@ def baseline_current_schema(
         ) from exc
 
     coordinator.check_connection()
-    if coordinator.connection.execute(MISSING_DISCOVERY_INDEXES_SQL, (schema,)).fetchone():
-        try:
-            apply_discovery_indexes(coordinator, schema)
-        except errors.LockNotAvailable as exc:
-            raise DiscoveryRepairDeferred from exc
-        if coordinator.connection.execute(MISSING_DISCOVERY_INDEXES_SQL, (schema,)).fetchone():
-            raise DiscoveryRepairDeferred
+    ensure_discovery_indexes(coordinator, schema)
     ledger: Final = sql.Identifier(schema, "_prisma_migrations")
     coordinator.connection.execute(
         sql.SQL(
