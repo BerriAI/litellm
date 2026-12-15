@@ -114,6 +114,7 @@ _DROP_INDEX_STATEMENT: Final = re.compile(
     r'^\s*DROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?(?:"[^"]+"\.)?"(?P<index>[^"]+)"\s*(?:CASCADE|RESTRICT)?\s*$',
     re.IGNORECASE,
 )
+_SCHEMA_TYPE_CAST: Final = re.compile(r'::"[^"]+"')
 _TABLE_KIND_SQL: Final = "SELECT c.relkind = 'p' AS partitioned FROM pg_class c WHERE c.oid = to_regclass(%s)"
 _CHILDREN_WITHOUT_THE_INDEX_SQL: Final = (
     "SELECT child.relname AS name, n.nspname AS schema, child.relkind = 'p' AS partitioned "
@@ -213,7 +214,6 @@ def ensure_request_log_indexes(
     since it is an optional dependency and no rerun on this node can change that. Never raises."""
     try:
         import psycopg
-        from psycopg import sql
     except ImportError as exc:
         logger.warning(
             "psycopg could not be imported (%s), skipping the request-log index build. %s",
@@ -225,7 +225,6 @@ def ensure_request_log_indexes(
     try:
         with connect(database_url) as connection:
             connection.execute("SET statement_timeout = 0")
-            connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
             results: Final = tuple(_ensure_index(connection, schema, index) for index in indexes)
     except psycopg.Error as exc:
         logger.warning("Could not build the request-log indexes, leaving them for the next index build: %s", exc)
@@ -295,7 +294,7 @@ def _regclass_name(connection: "psycopg.Connection[tuple[object, ...]]", schema:
 def _create_index_statement(
     connection: "psycopg.Connection[tuple[object, ...]]", prefix: "sql.Composed", definition: str
 ) -> bytes:
-    return (prefix.as_string(connection) + definition).encode()
+    return (prefix.as_string(connection) + _SCHEMA_TYPE_CAST.sub("", definition)).encode()
 
 
 def _index_state(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, index: str) -> "_IndexState | None":
@@ -314,10 +313,16 @@ def _equivalent_indexes(
 ) -> tuple[_EquivalentIndex, ...]:
     """The indexes on `table` other than `name` with the same definition: default btree
     over the same columns in the same order and the same deparsed predicate, no expression, DESC or custom
-    opclass or collation, and not attached under a partitioned index. Valid ones first."""
+    opclass or collation, and not attached under a partitioned index. Valid ones first.
+    The search path is set for this transaction only, so a transaction pooler deparses
+    the predicate's types the same way on every server connection."""
+    from psycopg import sql
     from psycopg.rows import class_row
 
-    with connection.cursor(row_factory=class_row(_EquivalentIndex)) as cursor:
+    with connection.transaction(), connection.cursor(row_factory=class_row(_EquivalentIndex)) as cursor:
+        connection.execute(
+            "SELECT set_config('search_path', %s, true)", (sql.Identifier(schema).as_string(connection),)
+        )
         return tuple(
             cursor.execute(
                 _EQUIVALENT_INDEXES_SQL,
