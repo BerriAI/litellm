@@ -124,6 +124,32 @@ class GenericGuardrailAPIOptionalParams(LiteLLMBaseModel):
         ),
     )
 
+    send_images: bool | None = Field(
+        default=None,
+        description=(
+            "If False, the top-level images field is not sent. Every image_url and video_url part and every "
+            "file part with file_data in structured_messages, remote URLs included, keeps its place but has "
+            "its URL or data replaced by '[omitted]', which covers Anthropic images and documents (PDFs) on "
+            "/v1/messages too. Audio parts and text documents are still sent, and so are texts, including "
+            "the media URLs that OCR and embeddings requests carry as texts. The guardrail cannot replace "
+            "the caller's media. A rewritten message gets the caller's media back in each part still holding "
+            "'[omitted]', and a rewrite that changes or moves a media part is rejected. An invalid value "
+            "is ignored with a warning. Defaults to True."
+        ),
+    )
+
+    exclude_payload_fields: tuple[str, ...] | None = Field(
+        default=None,
+        json_schema_extra={"ui_hidden": True},
+        description=(
+            "Config only, not shown in the Admin UI form. Top-level guardrail request fields to leave "
+            "out of the payload, e.g. ['request_headers', 'tools']. Unknown fields and an invalid value "
+            "are ignored with a warning, and input_type and litellm_call_id are always sent. A field "
+            "that is not sent (texts, structured_messages, images, tools, or tool_calls) cannot be "
+            "rewritten by the guardrail response."
+        ),
+    )
+
 
 class GenericGuardrailAPIConfigModel(
     GuardrailConfigModel[GenericGuardrailAPIOptionalParams],

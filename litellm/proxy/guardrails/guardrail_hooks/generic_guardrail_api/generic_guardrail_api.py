@@ -22,11 +22,20 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
-from litellm.llms.base_llm.guardrail_translation.utils import message_without_speech_metadata
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite, message_without_speech_metadata
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
+)
+from litellm.proxy.guardrails._content_utils import json_contained_in
+from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.payload_policy import (
+    PayloadLoss,
+    accepted_rewrites,
+    raise_if_intervention_was_refused,
+    resolve_payload_policy,
+    restore_unseen_rows,
+    shape_payload,
 )
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolParam
@@ -35,7 +44,6 @@ from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import
     GenericGuardrailAPIRequest,
     GenericGuardrailAPIResponse,
     GuardrailToolParam,
-    structured_messages_from_response,
     tool_calls_to_write_back,
 )
 from litellm.types.utils import GenericGuardrailAPIInputs
@@ -182,15 +190,23 @@ def _sanitize_inbound_headers(
     return sanitized or None
 
 
+def _header_mapping(value: object) -> Mapping[object, object] | None:
+    headers: Final = as_str_mapping(value)
+    return None if headers is None else {**headers}
+
+
+def _headers_in(container: object) -> Mapping[object, object] | None:
+    fields: Final = as_str_mapping(container)
+    return _header_mapping(fields.get("headers")) if fields is not None else None
+
+
 def _logged_inbound_headers(details: Mapping[str, object]) -> Mapping[object, object] | None:
     litellm_params: Final = as_str_mapping(details.get("litellm_params", {}))
-    metadata: Final = as_str_mapping(litellm_params.get("metadata", {})) if litellm_params is not None else None
-    headers: Final = metadata.get("headers", None) if metadata is not None else None
-    return headers if isinstance(headers, dict) else None
+    return _headers_in(litellm_params.get("metadata", {})) if litellm_params is not None else None
 
 
 def _extract_inbound_headers(
-    request_data: dict,
+    request_data: Mapping[str, object],
     logging_obj: Optional["LiteLLMLoggingObj"],
     extra_allowlist: set[str] | None = None,
 ) -> dict[str, str] | None:
@@ -203,24 +219,14 @@ def _extract_inbound_headers(
     - metadata headers captured in litellm_pre_call_utils
     - response hooks: fallback to logging_obj.model_call_details
     """
-    # 1) Most common path (proxy): full request context in proxy_server_request
-    headers = request_data.get("proxy_server_request", {}).get("headers")
-    if headers:
-        return _sanitize_inbound_headers(headers, extra_allowlist=extra_allowlist)
-
-    # 2) Some guardrails pass proxy_server_request as request_data itself
-    headers = request_data.get("headers")
-    if headers:
-        return _sanitize_inbound_headers(headers, extra_allowlist=extra_allowlist)
-
-    # 3) Pre-call: headers stored in request metadata
-    metadata_headers: Final = (request_data.get("metadata") or {}).get("headers")
-    if metadata_headers:
-        return _sanitize_inbound_headers(metadata_headers, extra_allowlist=extra_allowlist)
-
-    litellm_metadata_headers: Final = (request_data.get("litellm_metadata") or {}).get("headers")
-    if litellm_metadata_headers:
-        return _sanitize_inbound_headers(litellm_metadata_headers, extra_allowlist=extra_allowlist)
+    for headers in (
+        _headers_in(request_data.get("proxy_server_request")),
+        _header_mapping(request_data.get("headers")),
+        _headers_in(request_data.get("metadata")),
+        _headers_in(request_data.get("litellm_metadata")),
+    ):
+        if headers:
+            return _sanitize_inbound_headers(headers, extra_allowlist=extra_allowlist)
 
     # 4) Post-call: headers not present on response; fallback to logging object
     if logging_obj and getattr(logging_obj, "model_call_details", None):
@@ -235,32 +241,13 @@ def _extract_inbound_headers(
     return None
 
 
-def _is_contained_in(part: JsonValue, whole: JsonValue) -> bool:
-    pending: Final[list[tuple[JsonValue, JsonValue]]] = [(part, whole)]  # mutable-ok: worklist, recursion is banned
-    while pending:
-        match pending.pop():
-            case dict() as part_dict, dict() as whole_dict:
-                if any(value is not None and key not in whole_dict for key, value in part_dict.items()):
-                    return False
-                pending.extend((value, whole_dict.get(key)) for key, value in part_dict.items())
-            case list() as part_list, list() as whole_list:
-                if len(part_list) != len(whole_list):
-                    return False
-                pending.extend(zip(part_list, whole_list, strict=True))
-            case part_leaf, whole_leaf if part_leaf != whole_leaf:
-                return False
-            case _:
-                pass
-    return True
-
-
 def _is_shown_row(shown: AllMessageValues, returned: AllMessageValues) -> bool:
     try:
         posted: Final[JsonValue] = _JSON.validate_python(shown)
         echoed: Final[JsonValue] = _JSON.validate_python(returned)
     except ValidationError:
         return False
-    return _is_contained_in(echoed, posted) and _is_contained_in(posted, echoed)
+    return json_contained_in(echoed, posted) and json_contained_in(posted, echoed)
 
 
 def _is_echo(original: AllMessageValues, returned: AllMessageValues) -> bool:
@@ -278,7 +265,7 @@ def _is_echo(original: AllMessageValues, returned: AllMessageValues) -> bool:
         echoed: Final[JsonValue] = _JSON.validate_python(returned)
     except (ValidationError, PydanticSerializationError):
         return False
-    return _is_contained_in(echoed, sent) and _is_contained_in(declared, echoed)
+    return json_contained_in(echoed, sent) and json_contained_in(declared, echoed)
 
 
 def _structured_rows_to_write_back(
@@ -350,6 +337,8 @@ class GenericGuardrailAPI(CustomGuardrail):
         streaming_transform_mode: Literal["block_only", "incremental_diff"] | None = None,
         streaming_buffer_until_moderated: bool | None = None,
         num_retries: int | None = None,
+        send_images: bool | None = None,
+        exclude_payload_fields: Sequence[str] | None = None,
         async_handler: AsyncHTTPHandler | None = None,
         fresh_handler_factory: Callable[[], AsyncHTTPHandler] | None = None,
         **kwargs,
@@ -412,6 +401,11 @@ class GenericGuardrailAPI(CustomGuardrail):
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
 
         super().__init__(**kwargs)
+        self._payload_policy: Final = resolve_payload_policy(
+            send_images=send_images,
+            exclude_payload_fields=exclude_payload_fields,
+            guardrail_name=self.guardrail_name,
+        )
 
         verbose_proxy_logger.debug("Generic Guardrail API initialized with api_base: %s", self.api_base)
 
@@ -496,8 +490,8 @@ class GenericGuardrailAPI(CustomGuardrail):
         self,
         guardrail_request: GenericGuardrailAPIRequest,
         structured_messages: Sequence[AllMessageValues] | None,
-    ) -> Mapping[str, object]:
-        body: Final[Mapping[str, object]] = guardrail_request.model_dump(mode="json")
+    ) -> Mapping[str, JsonValue]:
+        body: Final[Mapping[str, JsonValue]] = guardrail_request.model_dump(mode="json")
         if not self.forward_messages_as_sent or structured_messages is None:
             return body
         return {
@@ -515,31 +509,47 @@ class GenericGuardrailAPI(CustomGuardrail):
         shown_messages: Sequence[AllMessageValues] | None,
         sent_tool_calls: Sequence[Mapping[str, object]] | None,
         guardrail_response: GenericGuardrailAPIResponse,
+        loss: PayloadLoss,
+        posted: Mapping[str, JsonValue],
+        input_type: Literal["request", "response"],
     ) -> GenericGuardrailAPIInputs:
         # Action is NONE or no modifications needed
         return_inputs: Final = GenericGuardrailAPIInputs(texts=texts)
-        if guardrail_response.texts:
-            return_inputs["texts"] = guardrail_response.texts
-        rewritten_tool_calls: Final = tool_calls_to_write_back(sent_tool_calls, guardrail_response.tool_calls)
+        name: Final = self.guardrail_name
+        accepted: Final = accepted_rewrites(guardrail_response, loss, guardrail_name=name)
+        if accepted.texts:
+            return_inputs["texts"] = accepted.texts
+        rewritten_tool_calls: Final = tool_calls_to_write_back(sent_tool_calls, accepted.tool_calls)
         if rewritten_tool_calls is not None:
             return_inputs["tool_calls"] = list(rewritten_tool_calls)
-        if guardrail_response.images:
-            return_inputs["images"] = guardrail_response.images
+        if accepted.images:
+            return_inputs["images"] = accepted.images
         elif images:
             return_inputs["images"] = images
-        if guardrail_response.tools:
-            return_inputs["tools"] = guardrail_response.tools
+        if accepted.tools:
+            return_inputs["tools"] = accepted.tools
         elif tools:
             return_inputs["tools"] = tools
-        compared_rows, is_echo = (
-            (structured_messages, _is_echo) if self.forward_messages_as_sent else (shown_messages, _is_shown_row)
-        )
+        is_echo: Final = _is_echo if self.forward_messages_as_sent else _is_shown_row
         rows_to_write_back: Final = (
-            _structured_rows_to_write_back(
-                structured_messages, compared_rows, guardrail_response.structured_messages, is_echo
+            restore_unseen_rows(
+                rows=_structured_rows_to_write_back(structured_messages, shown_messages, accepted.rows, is_echo),
+                caller=structured_messages,
+                sent=shown_messages,
+                loss=loss,
+                guardrail_name=name,
+                input_type=input_type,
             )
-            if guardrail_response.structured_messages
+            if accepted.rows
             else None
+        )
+        raise_if_intervention_was_refused(
+            action=guardrail_response.action,
+            accepted=accepted,
+            posted=posted,
+            rows_written_back=rows_to_write_back is not None,
+            input_type=input_type,
+            guardrail_name=name,
         )
         if rows_to_write_back is not None:
             return_inputs["structured_messages"] = list(rows_to_write_back)
@@ -671,11 +681,9 @@ class GenericGuardrailAPI(CustomGuardrail):
             )
 
             headers: Final = self._build_request_headers()
-
-            # Make the API request
-            # Use mode="json" to ensure all iterables are converted to lists
             guardrail_request_body: Final = self._request_body(guardrail_request, structured_messages)
-            response: Final = await self._post_check(guardrail_request_body, headers, self.num_retries)
+            payload: Final = shape_payload(guardrail_request_body, self._payload_policy)
+            response: Final = await self._post_check(payload.body, headers, self.num_retries)
 
             response.raise_for_status()
             response_json: Final = _DECODED_JSON.validate_python(response.json())
@@ -701,12 +709,15 @@ class GenericGuardrailAPI(CustomGuardrail):
                 images=images,
                 tools=tools,
                 structured_messages=structured_messages,
-                shown_messages=structured_messages_from_response(guardrail_request_body.get("structured_messages")),
-                sent_tool_calls=_SENT_TOOL_CALLS.validate_python(guardrail_request_body.get("tool_calls")),
+                shown_messages=payload.sent_messages,
+                sent_tool_calls=_SENT_TOOL_CALLS.validate_python(payload.body.get("tool_calls")),
                 guardrail_response=guardrail_response,
+                loss=payload.loss,
+                posted=payload.body,
+                input_type=input_type,
             )
 
-        except GuardrailRaisedException:
+        except (GuardrailRaisedException, UnappliableRequestRewrite):
             raise
         except Timeout as e:
             return self._handle_guardrail_request_error(e, inputs, input_type, logging_obj)

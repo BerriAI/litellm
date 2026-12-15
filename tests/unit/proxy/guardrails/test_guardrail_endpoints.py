@@ -30,6 +30,7 @@ from litellm.proxy.guardrails.guardrail_endpoints import (
     RegisterGuardrailRequest,
     TestCustomCodeGuardrailRequest,
     UpdateGuardrailRequest,
+    _get_fields_from_model,
     _get_guardrails_list_response,
     apply_guardrail,
     approve_guardrail_submission,
@@ -54,6 +55,7 @@ from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockG
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+from litellm.types.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPIOptionalParams
 
 MOCK_ADMIN_USER = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 from litellm.proxy.guardrails.guardrail_registry import (
@@ -901,6 +903,16 @@ def test_get_guardrails_list_response_tolerates_invalid_config_logging_only_scop
     assert response.guardrails[0].litellm_params.logging_only_scope is None
     assert response.guardrails[1].litellm_params is not None
     assert response.guardrails[1].litellm_params.logging_only_scope == "input"
+
+
+def test_exclude_payload_fields_stays_out_of_the_form_but_still_validates():
+    form_fields: Final = _get_fields_from_model(GenericGuardrailAPIOptionalParams)
+
+    assert "exclude_payload_fields" not in form_fields
+    assert "send_images" in form_fields
+    assert GenericGuardrailAPIOptionalParams(exclude_payload_fields=["request_headers"]).exclude_payload_fields == (
+        "request_headers",
+    )
 
 
 def test_get_provider_specific_params():
