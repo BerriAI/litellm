@@ -6914,7 +6914,7 @@ def test_get_final_response_obj_with_empty_response_obj_and_list_init():
 
 def test_get_final_response_obj_stores_the_text_a_post_call_guardrail_served():
     from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
 
     raw = {
         "id": "x",
@@ -6928,7 +6928,7 @@ def test_get_final_response_obj_stores_the_text_a_post_call_guardrail_served():
     }
 
     logged = StandardLoggingPayloadSetup.get_final_response_obj(
-        response_obj=raw, init_response_obj=raw, kwargs={SERVED_OUTPUT_TEXTS_KEY: ("Card: <CREDIT_CARD>",)}
+        response_obj=raw, init_response_obj=raw, kwargs={SERVED_OUTPUT_TEXTS_KEY: (ServedChoiceText("Card: <CREDIT_CARD>"),)}
     )
     untouched = StandardLoggingPayloadSetup.get_final_response_obj(response_obj=raw, init_response_obj=raw, kwargs={})
 
@@ -6941,18 +6941,27 @@ def test_get_final_response_obj_stores_the_text_a_post_call_guardrail_served():
 def test_get_final_response_obj_redacts_the_served_text_when_message_logging_is_off(monkeypatch: pytest.MonkeyPatch):
     import litellm
     from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY
+    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
 
     monkeypatch.setattr(litellm, "turn_off_message_logging", True)
     raw = {
         "id": "x",
-        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Card: 4111"}}],
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Card: 4111", "refusal": "Not 4111"},
+            }
+        ],
     }
 
     logged = StandardLoggingPayloadSetup.get_final_response_obj(
         response_obj=raw,
         init_response_obj=raw,
-        kwargs={SERVED_OUTPUT_TEXTS_KEY: ("Card: <CREDIT_CARD>",), "litellm_params": {}},
+        kwargs={
+            SERVED_OUTPUT_TEXTS_KEY: (ServedChoiceText("Card: <CREDIT_CARD>", "Not <CREDIT_CARD>"),),
+            "litellm_params": {},
+        },
     )
 
     assert isinstance(logged, dict)
@@ -19909,3 +19918,90 @@ def test_emit_guardrail_action_metrics_handles_missing_proxy_extra_and_records_w
     )
 
     assert REGISTRY.get_sample_value("litellm_guardrail_actions_total", labels) == 1.0
+
+
+def test_record_recovered_provider_errors_survives_uncopyable_retried_body(logging_obj: Logging) -> None:
+    from pydantic import BaseModel, ConfigDict, PrivateAttr
+
+    class _UncopyableMessage(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        role: str = "user"
+        content: str = "hi"
+        _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    uncopyable_msg: Final = _UncopyableMessage()
+    retried_body: Final[dict[str, object]] = {"model": "claude-sonnet-4-6", "messages": [uncopyable_msg]}
+    error: Final = {
+        "attempt": 1,
+        "status_code": 400,
+        "trigger": "thinking_strip",
+        "error_type": "invalid_request_error",
+        "error_message": "thinking not supported",
+    }
+
+    logging_obj.record_recovered_provider_errors([error], retried_request_body=retried_body)
+
+    recorded_body: Final = logging_obj.model_call_details["retried_request_body"]
+    assert recorded_body == retried_body
+    assert recorded_body is not retried_body
+    assert recorded_body["messages"][0] is uncopyable_msg
+    assert logging_obj.recovered_provider_errors == [error]
+
+
+def test_preserving_original_request_for_retry_survives_uncopyable_messages(logging_obj: Logging) -> None:
+    from pydantic import BaseModel, ConfigDict, PrivateAttr
+
+    class _UncopyableMessage(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        role: str = "user"
+        content: str = "hi"
+        _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
+
+    uncopyable_msg: Final = _UncopyableMessage()
+    original_messages: Final[list[object]] = [uncopyable_msg]
+    original_body: Final[dict[str, object]] = {
+        "model": "claude-sonnet-4-6",
+        "thinking": {"type": "enabled"},
+        "messages": original_messages,
+    }
+    retried_body: Final[dict[str, object]] = {
+        "model": "claude-sonnet-4-6",
+        "messages": [uncopyable_msg],
+    }
+    error: Final = {
+        "attempt": 1,
+        "status_code": 400,
+        "trigger": "thinking_strip",
+        "error_type": "invalid_request_error",
+        "error_message": "thinking not supported",
+    }
+
+    logging_obj.pre_call(
+        input=original_messages,
+        api_key="",
+        additional_args={"complete_input_dict": original_body},
+    )
+    with logging_obj.preserving_original_request_for_retry():
+        original_body.pop("thinking")
+        logging_obj.pre_call(
+            input=retried_body["messages"],
+            api_key="",
+            additional_args={"complete_input_dict": retried_body},
+        )
+        logging_obj.record_recovered_provider_errors([error])
+
+    logging_obj.post_call(
+        input=retried_body["messages"],
+        api_key="",
+        original_response={"id": "msg_1"},
+        additional_args={"complete_input_dict": retried_body},
+    )
+
+    assert logging_obj.model_call_details["log_event_type"] == "post_api_call"
+    preserved_body: Final = logging_obj.model_call_details["additional_args"]["complete_input_dict"]
+    assert preserved_body["thinking"] == {"type": "enabled"}
+    assert preserved_body["messages"][0] is uncopyable_msg
+    recorded_retried: Final = logging_obj.model_call_details["retried_request_body"]
+    assert "thinking" not in recorded_retried
+    assert recorded_retried["messages"][0] is uncopyable_msg
+    assert logging_obj.model_call_details["recovered_provider_errors"] == [error]

@@ -217,6 +217,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_video_input: ReadOnly[bool | None]
     supports_box_questions: ReadOnly[bool | None]
     supports_embedding_image_input: bool | None
+    supports_embedding_dimensions: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
     supports_part_media_resolution: ReadOnly[bool | None]
@@ -551,6 +552,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_runtime_chat_completions_tools_with_reasoning: ReadOnly[bool | None]
     supports_bedrock_tool_cache_point: ReadOnly[bool | None]
     supports_continuous_language_detection: ReadOnly[bool | None]
+    supports_embedding_dimensions: ReadOnly[bool | None]
     supports_fast_mode: ReadOnly[bool | None]
     supports_forced_tool_use: ReadOnly[bool | None]
     supports_image_input: ReadOnly[bool | None]
@@ -2926,18 +2928,18 @@ def _parse_image_svg_usage(value: object) -> ImageSVGUsage | None:
 
 
 class ImageUsageInputTokensDetails(BaseLiteLLMOpenAIResponseObject):
-    image_tokens: int
+    image_tokens: int = 0
     """The number of image tokens in the input prompt."""
 
-    text_tokens: int
+    text_tokens: int = 0
     """The number of text tokens in the input prompt."""
 
     cached_tokens: int = 0
     cached_tokens_details: CachedTokensDetails | None = None
 
-    @field_validator("cached_tokens", mode="before")
+    @field_validator("image_tokens", "text_tokens", "cached_tokens", mode="before")
     @classmethod
-    def normalize_null_cached_tokens(cls, value: object) -> object:
+    def normalize_null_token_counts(cls, value: object) -> object:
         return 0 if value is None else value
 
 

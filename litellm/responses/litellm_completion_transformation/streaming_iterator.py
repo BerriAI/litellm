@@ -25,7 +25,7 @@ from litellm.llms.anthropic.common_utils import (
     is_signed_or_visible_thinking_block,
 )
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
-from litellm.llms.custom_httpx.stream_close import first_output_arrived
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, close_async_stream, first_output_arrived
 from litellm.main import stream_chunk_builder
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
@@ -223,6 +223,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         compaction_summary: CompactionSummaryStream | None = None,
     ):
         self.model: str = model
+        self.async_stream_cleanup = AsyncStreamCleanup()  # pyright: ignore[reportGeneralTypeIssues]  # the parent __init__ that sets it never runs
         self.litellm_custom_stream_wrapper: litellm.CustomStreamWrapper = litellm_custom_stream_wrapper
         self.request_input: str | ResponseInputParam = request_input
         self.responses_api_request: ResponsesAPIOptionalRequestParams = responses_api_request
@@ -294,10 +295,16 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._done_tool_search_call_ids: frozenset[str] = frozenset()
 
     def close(self) -> None:
-        self.litellm_custom_stream_wrapper.close()
+        if self.async_stream_cleanup.has_callback:
+            close_async_stream(self.aclose)
+        else:
+            self.litellm_custom_stream_wrapper.close()
 
     async def aclose(self) -> None:
-        await self.litellm_custom_stream_wrapper.aclose()
+        try:
+            await self.litellm_custom_stream_wrapper.aclose()
+        finally:
+            await self.async_stream_cleanup.aclose()
 
     def outlive_consumer_until_settled(self) -> None:
         """A bridged stream has no provider Responses stream to read on; its cut is billed from what already arrived."""
@@ -1443,7 +1450,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     async def __anext__(
         self,
     ) -> ResponsesAPIStreamingResponse | ResponseCompletedEvent | BaseLiteLLMOpenAIResponseObject:
-        return self._stamp_sequence_number(await self._anext_unstamped_event())
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            return self._stamp_sequence_number(await self._anext_unstamped_event())
 
     async def _anext_unstamped_event(
         self,

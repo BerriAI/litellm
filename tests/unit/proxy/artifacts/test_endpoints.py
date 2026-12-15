@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import Final
 
 import pytest
 from fastapi import FastAPI
@@ -207,9 +208,15 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
     private = await _publish(gateway.prisma)
     public = await _publish(gateway.prisma)
     gateway.patch(f"/artifact/{public.artifact_id}", json={"visibility": "public"}).raise_for_status()
+    gateway.prisma.db.litellm_uisettings.ui_settings = {
+        "artifact_allowed_link_domains": ["*"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
+    assert gateway.get(f"/artifact/{public.artifact_id}").json()["viewer_policy"] is None
     gateway.sign_in("no user")
 
     opened = gateway.get("/public/artifact", params={"artifact_id": public.artifact_id})
+    assert opened.json()["viewer_policy"] is None
     refused = gateway.get("/public/artifact", params={"artifact_id": private.artifact_id})
     monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
     lookups_before = gateway.prisma.db.litellm_artifacttable.lookups
@@ -522,3 +529,46 @@ def test_an_id_the_database_could_not_hold_is_refused_before_it_is_looked_up(gat
     gateway.sign_in("root")
 
     assert _call(gateway, method, path).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_only_admins_see_settings_in_library_and_readers_get_current_policy_on_open(
+    gateway: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {
+            "artifacts_enabled": True,
+            "artifact_settings": {"allowed_link_domains": []},
+        },
+    )
+    saved: Final = await _publish(gateway.prisma, visibility="team")
+    path: Final = f"/artifact/{saved.artifact_id}"
+    table: Final = gateway.prisma.db.litellm_uisettings
+    table.ui_settings = {
+        "artifact_allowed_link_domains": ["*"],
+        "artifact_allowed_image_domains": ["*.example.org"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
+    expected: Final = {
+        "allowed_link_domains": [],
+        "allowed_image_domains": ["*.example.org"],
+        "allowed_data_origins": ["https://data.example.org"],
+    }
+    gateway.sign_in("mate")
+    assert gateway.get("/artifact/list?scope=library").json()["viewer_policy"] is None
+    assert gateway.get(path).json()["viewer_policy"] == expected
+    gateway.sign_in("root")
+    library: Final = gateway.get("/artifact/list?scope=library").json()
+    assert library["viewer_policy"] == expected
+    assert library["managed_viewer_fields"] == ["allowed_link_domains"]
+    assert gateway.get("/artifact/list?scope=explore").json()["viewer_policy"] is None
+    table.ui_settings = {}
+    gateway.sign_in("mate")
+    assert gateway.get(path).json()["viewer_policy"] == {
+        "allowed_link_domains": [],
+        "allowed_image_domains": [],
+        "allowed_data_origins": [],
+    }
