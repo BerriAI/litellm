@@ -1,18 +1,31 @@
 import asyncio
+import json
 import os
-from collections.abc import AsyncIterator
+import threading
+from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
 import httpx
 import pytest
 import yaml
-from integration._support.client import Gateway, eventually
+from integration._support.client import Gateway, Scenario, eventually
 from integration._support.database import scratch_database
-from integration._support.mcp import McpCaller, McpPeer, mcp_peer, paginated_mcp_peer, register_mcp, tool_calls
+from integration._support.mcp import (
+    McpCaller,
+    McpPeer,
+    call_tool,
+    mcp_peer,
+    paginated_mcp_peer,
+    register_mcp,
+    tool_calls,
+)
 from integration._support.process import owned_proxy
 from integration._support.redis_process import OwnedRedis, owned_redis
+from integration._support.wire import Reply, Request, wire_server
 from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import ListToolsResult, PaginatedRequestParams
@@ -285,3 +298,161 @@ def test_mcp_key_team_and_server_rpm_limits_share_redis(tmp_path: Path, monkeypa
                 server_rejected: Final = _call_tool(second_replica, key_three, server_id, "rpm-add")
                 _assert_rate_limit(server_rejected, "mcp_server")
                 assert tool_calls(peer.drain()) == ()
+
+
+SAMPLING_MODEL: Final = "sampling-model"
+SAMPLED_TOKENS: Final = 100_000
+
+
+@dataclass(frozen=True, slots=True)
+class SamplingProvider:
+    held: threading.Event
+    release: threading.Event
+
+    def __call__(self, request: Request) -> Reply:
+        if request.method == "GET":
+            return Reply(body=b'{"object":"list","data":[]}')
+        hold: Final = b"hold" in request.body
+        if hold:
+            self.held.set()
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": "sampled",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": SAMPLING_MODEL,
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 40_000, "completion_tokens": 60_000, "total_tokens": SAMPLED_TOKENS},
+                }
+            ).encode(),
+            gate_before_first=self.release if hold else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SamplingRig:
+    gateway: Gateway
+    server_id: str
+    provider: SamplingProvider
+
+    def key(self, scenario: Scenario, **limits: int) -> str:
+        return scenario.key(object_permission={"mcp_servers": [self.server_id]}, **limits)
+
+    def sample(self, key: str, prompt: str) -> httpx.Response:
+        return call_tool(self.gateway, key, self.server_id, "sample", {"prompt": prompt})
+
+    def slow(self, key: str) -> httpx.Response:
+        return call_tool(self.gateway, key, self.server_id, "slow", {"seconds": 1.5})
+
+    def chat(self, key: str) -> httpx.Response:
+        return self.gateway.client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": SAMPLING_MODEL, "messages": [{"role": "user", "content": "overlap"}]},
+        )
+
+
+def _sampled(response: httpx.Response) -> bool:
+    return response.status_code == 200 and not response.json().get("isError") and "sampled:ok" in response.text
+
+
+@pytest.fixture(scope="module")
+def sampling_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingRig]:
+    assert os.environ.get("DATABASE_URL"), "This integration case requires disposable-database access"
+    directory: Final = tmp_path_factory.mktemp("sampling-slot")
+    provider: Final = SamplingProvider(threading.Event(), threading.Event())
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        owned_redis(directory) as redis,
+        scratch_database() as database_url,
+        mcp_peer("sse", rich=True) as peer,
+        wire_server(provider) as upstream,
+        httpx.Client() as client,
+    ):
+        patch.setenv("DATABASE_URL", database_url)
+        seed: Final = Gateway(client, "sk-mcp-sampling-parallel-slot", peer.url)
+        config: Final = directory / "proxy.yaml"
+        config.write_text(
+            yaml.safe_dump(
+                {
+                    "model_list": [
+                        {
+                            "model_name": SAMPLING_MODEL,
+                            "litellm_params": {
+                                "model": f"openai/{SAMPLING_MODEL}",
+                                "api_base": upstream.url + "/v1",
+                                "api_key": "synthetic-provider-key",
+                            },
+                        }
+                    ],
+                    "mcp_servers": {"sampler": {**peer.registration(), "allow_sampling": True}},
+                    "litellm_settings": {"default_mcp_sampling_model": SAMPLING_MODEL},
+                    "general_settings": {
+                        "master_key": seed.key,
+                        "coordination_redis": {"host": redis.host, "port": redis.port},
+                    },
+                }
+            )
+        )
+        with owned_proxy(
+            seed,
+            directory / "proxy",
+            {"DATABASE_URL": database_url, "LITELLM_SALT_KEY": "mcp-sampling-parallel-slot"},
+            config=config,
+            remove_environment=("DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH"),
+        ) as gateway:
+            servers: Final = gateway.request("GET", "/v1/mcp/server").json()
+            yield SamplingRig(
+                gateway,
+                next(server["server_id"] for server in servers if server["server_name"] == "sampler"),
+                provider,
+            )
+
+
+@pytest.fixture
+def scenario(sampling_rig: SamplingRig) -> Iterator[Scenario]:
+    with sampling_rig.gateway.scenario() as owned:
+        yield owned
+
+
+def test_sampling_tool_call_runs_on_its_own_slot_at_one_parallel_request(
+    sampling_rig: SamplingRig, scenario: Scenario
+) -> None:
+    key: Final = sampling_rig.key(scenario, max_parallel_requests=1)
+    with ThreadPoolExecutor(1) as pool:
+        running: Final = pool.submit(sampling_rig.sample, key, "hold")
+        try:
+            eventually(lambda: sampling_rig.provider.held.is_set() or running.done(), bool, seconds=30)
+            assert sampling_rig.provider.held.is_set(), running.result().text
+            overlapping: Final = sampling_rig.chat(key)
+        finally:
+            sampling_rig.provider.release.set()
+        finished: Final = running.result()
+    assert _sampled(finished), finished.text
+    assert overlapping.status_code == 429, overlapping.text
+    assert "max_parallel_requests" in overlapping.text
+    eventually(lambda: sampling_rig.chat(key).status_code, lambda status: status == 200, seconds=20)
+
+
+def test_sampling_tool_call_gives_its_slot_back(sampling_rig: SamplingRig, scenario: Scenario) -> None:
+    key: Final = sampling_rig.key(scenario, max_parallel_requests=2)
+    sampled: Final = sampling_rig.sample(key, "once")
+    assert _sampled(sampled), sampled.text
+
+    def overlapping_pair() -> tuple[int, ...]:
+        with ThreadPoolExecutor(2) as pool:
+            calls: Final = tuple(pool.submit(sampling_rig.slow, key) for _ in range(2))
+            return tuple(call.result().status_code for call in calls)
+
+    eventually(overlapping_pair, lambda statuses: statuses == (200, 200), seconds=20)
+
+
+def test_sampling_tokens_count_against_the_keys_tpm_limit(sampling_rig: SamplingRig, scenario: Scenario) -> None:
+    key: Final = sampling_rig.key(scenario, max_parallel_requests=2, tpm_limit=SAMPLED_TOKENS // 5)
+    sampled: Final = sampling_rig.sample(key, "tokens")
+    assert _sampled(sampled), sampled.text
+    refused: Final = eventually(lambda: sampling_rig.chat(key), lambda response: response.status_code == 429, seconds=20)
+    assert "Limit type: tokens" in refused.text, refused.text

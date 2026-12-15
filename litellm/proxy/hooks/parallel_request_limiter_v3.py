@@ -9,8 +9,8 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -858,6 +858,7 @@ class RequestRateLimiterStash:
         default_factory=lambda: MappingProxyType({})
     )
     native_state: "ParallelRequestLimiterState | None" = None
+    slot_lender: "ParallelRequestLimiterState | None" = None
     native_capacity_state: "ModelCapacityState | None" = None
 
     def native_capacity(self, create: Callable[[], "ModelCapacityState"]) -> "ModelCapacityState":
@@ -924,6 +925,20 @@ def get_or_create_request_stash() -> RequestRateLimiterStash:
         stash = RequestRateLimiterStash()
         _request_stash.set(stash)
     return stash
+
+
+@contextmanager
+def borrowing_request_slot() -> Generator[None]:
+    """Model calls made inside, like MCP sampling inside a tool call, run as their own requests on the enclosing
+    request's parallel slot."""
+    lender: Final = _request_stash.get()
+    token: Final = _request_stash.set(
+        RequestRateLimiterStash(slot_lender=None if lender is None else lender.native_state)
+    )
+    try:
+        yield
+    finally:
+        _request_stash.reset(token)
 
 
 def claim_request_stash_for_data(data: Mapping[str, object]) -> RequestRateLimiterStash:

@@ -1212,14 +1212,17 @@ async def handle_sampling_create_message(
             bool(openai_tools),
         )
 
-        response: Final = require_attributes(
-            await _run_guardrails_and_call_llm(
-                completion_kwargs=completion_kwargs,
-                user_api_key_auth=user_api_key_auth,
-            ),
-            _SamplingCompletionResponse,
-            "choices",
-        )
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import borrowing_request_slot
+
+        with borrowing_request_slot():
+            response: Final = require_attributes(
+                await _run_guardrails_and_call_llm(
+                    completion_kwargs=completion_kwargs,
+                    user_api_key_auth=user_api_key_auth,
+                ),
+                _SamplingCompletionResponse,
+                "choices",
+            )
 
         result: Final = _convert_openai_response_to_mcp_result(response=response, model_name=model)
         verbose_logger.info(
