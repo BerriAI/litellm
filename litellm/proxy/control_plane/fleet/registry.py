@@ -45,7 +45,7 @@ class Fleet:
         if misses and not any(result.reached for result in gathered):
             raise ControlPlaneException(service_unavailable(f"No dataplane answered: {describe_missed(misses)}"))
         missed: Final = {miss.dataplane.id: miss.reason for miss in misses}
-        reached: Final = chain.from_iterable(result.reached for result in gathered)
+        reached: Final = tuple(chain.from_iterable(result.reached for result in gathered))
         return FleetDriftReport(
             items=tuple(chain.from_iterable(reply.value for reply in reached)),
             partial=bool(missed),

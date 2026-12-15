@@ -4994,12 +4994,10 @@ def _str_keyed(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _kept_references(
-    raw_block: Mapping[str, object], setting: object, password_key: str = "password", url_key: str = "url"
-) -> frozenset[str]:
+def _kept_references(raw_block: Mapping[str, object], setting: object, *keys: str) -> frozenset[str]:
     if not litellm._redis.password_refresh_enabled(setting):
         return frozenset()
-    return litellm._redis.refreshed_reference_keys(raw_block, password_key, url_key)
+    return litellm._redis.refreshed_reference_keys(raw_block, *keys)
 
 
 def _kept_raw_references(
