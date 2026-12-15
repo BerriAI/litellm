@@ -191,8 +191,10 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   (`_session_id_from_baggage` in `litellm/proxy/litellm_pre_call_utils.py`). Explicit choices still
   read or send it: `request_tag_mappings` still map baggage entries to request tags, and a route's
   `preserve_trace_context`, an `x-pass-baggage` header, or a `baggage` named in a route's, MCP
-  server's or A2A agent's headers still goes upstream. LiteLLM's request trace ID still takes the `traceparent`
-  trace ID, as it does with the flag off. This package does **not** create
+  server's or A2A agent's headers still goes upstream. A relay tells a copy by its value, because built-in
+  relays such as `/anthropic` hand it the caller's headers as their own, so a route's configured `baggage`
+  that matches the caller's byte for byte is dropped as well, as a matching configured `traceparent` is
+  swapped. LiteLLM's request trace ID still takes the `traceparent` trace ID, as it does with the flag off. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
   response header (`trace_response.py`). A relayed upstream `traceresponse` is
