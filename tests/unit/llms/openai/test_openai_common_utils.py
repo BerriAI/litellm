@@ -768,6 +768,30 @@ def test_drop_params_from_422_skips_non_dict_detail_entries(detail: list[object]
     assert retried == {"model": "gpt-6.1-sol", "messages": []}
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": {"message": json.dumps([{"loc": ["body", "temperature"]}, "plain string entry"])}},
+        {"error": {"message": "422"}},
+        {"error": {"message": ["plain string entry"]}},
+    ],
+    ids=["message_json_list", "message_json_number", "message_list"],
+)
+def test_drop_params_from_422_keeps_the_request_when_the_error_is_not_an_object(body: object) -> None:
+    error: Final = httpx.HTTPStatusError(
+        message="422",
+        request=httpx.Request("POST", "https://example.invalid/v1/chat/completions"),
+        response=httpx.Response(422, json=body),
+    )
+    data: Final[dict[str, object]] = {"model": "gpt-6.1-sol", "messages": [], "temperature": 0.2}
+
+    retried: Final = drop_params_from_unprocessable_entity_error(
+        error, data, model="gpt-6.1-sol", drop_params_gated=True
+    )
+
+    assert retried == data
+
+
 @pytest.mark.parametrize("upstream_body", ["upstream is down", "<html>bad gateway</html>", "[1, 2]", "12345"])
 @respx.mock
 def test_an_error_body_that_is_not_a_json_object_keeps_the_upstream_status(upstream_body: str) -> None:

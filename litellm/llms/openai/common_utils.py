@@ -427,7 +427,7 @@ def drop_params_from_unprocessable_entity_error(
                 message = _DECODED_JSON.validate_python(json.loads(message))
             except json.JSONDecodeError:
                 message = {"detail": message}
-        detail: Final = decoded_json_object(message).get("detail")
+        detail: Final = (as_str_mapping(message) or {}).get("detail")
 
         if isinstance(detail, list):
             locs: Final = [(as_str_mapping(entry) or {}).get("loc") for entry in detail]
