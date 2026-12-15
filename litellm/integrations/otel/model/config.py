@@ -30,6 +30,7 @@ from litellm.types.utils import (
 OTEL_V2_ENV: Final = "LITELLM_OTEL_V2"
 EMIT_BACKGROUND_SERVICE_SPANS_ENV: Final = "LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS"
 DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS: Final = True
+MCP_PARENT_TO_META_TRACEPARENT_ENV: Final = "LITELLM_OTEL_MCP_PARENT_TO_META_TRACEPARENT"
 _BOOLEAN_SETTING: Final = TypeAdapter(bool)
 
 
@@ -46,6 +47,15 @@ def background_service_spans_from_yaml(settings: object) -> bool | None:
         return None
     return parse_background_service_spans_setting(
         otel_settings.get("emit_background_service_spans", otel_settings.get(EMIT_BACKGROUND_SERVICE_SPANS_ENV))
+    )
+
+
+def mcp_parent_to_meta_traceparent_from_yaml(settings: object) -> bool | None:
+    otel_settings: Final = as_str_mapping(settings)
+    if otel_settings is None:
+        return None
+    return parse_background_service_spans_setting(
+        otel_settings.get("mcp_parent_to_meta_traceparent", otel_settings.get(MCP_PARENT_TO_META_TRACEPARENT_ENV))
     )
 
 
@@ -160,7 +170,10 @@ def is_unconfigured_placeholder(spec: ExporterSpec) -> bool:
     return not spec.model_fields_set
 
 
-class _EnvWithoutBareExcludedServices(PydanticBaseSettingsSource):
+_ENV_BLOCKED_BARE_FIELDS: Final = frozenset(("excluded_services", "mcp_parent_to_meta_traceparent"))
+
+
+class _EnvWithoutBareFieldNames(PydanticBaseSettingsSource):
     def __init__(self, settings_cls: type[BaseSettings], env_settings: PydanticBaseSettingsSource) -> None:
         super().__init__(settings_cls)
         self._env_settings: Final = env_settings
@@ -170,7 +183,7 @@ class _EnvWithoutBareExcludedServices(PydanticBaseSettingsSource):
 
     def __call__(self) -> dict[str, object]:
         settings: Final = self._env_settings()
-        return {key: settings[key] for key in settings if key != "excluded_services"}
+        return {key: settings[key] for key in settings if key not in _ENV_BLOCKED_BARE_FIELDS}
 
 
 class OpenTelemetryV2Config(BaseSettings):
@@ -187,7 +200,7 @@ class OpenTelemetryV2Config(BaseSettings):
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         return (
             init_settings,
-            _EnvWithoutBareExcludedServices(settings_cls, env_settings),
+            _EnvWithoutBareFieldNames(settings_cls, env_settings),
             dotenv_settings,
             file_secret_settings,
         )
@@ -244,6 +257,15 @@ class OpenTelemetryV2Config(BaseSettings):
         validation_alias=AliasChoices("emit_background_service_spans", EMIT_BACKGROUND_SERVICE_SPANS_ENV),
         description=(
             "Export service spans that start their own trace, such as background jobs and post-response cache writes"
+        ),
+    )
+    mcp_parent_to_meta_traceparent: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(MCP_PARENT_TO_META_TRACEPARENT_ENV),
+        description=(
+            "Parent MCP tool-call and list-tools spans under a valid W3C params._meta.traceparent "
+            "and link the gateway transport span instead of anchoring to the transport span. "
+            "Under ParentBased samplers, spans then follow the client traceparent sampled flag."
         ),
     )
     langfuse_span_scope: OtelSpanScope = Field(

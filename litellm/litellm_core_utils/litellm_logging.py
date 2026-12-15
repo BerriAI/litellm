@@ -7509,14 +7509,19 @@ def build_custom_logger_compatible_class(
             from litellm.integrations.otel.model.config import (
                 OpenTelemetryV2Config,
                 background_service_spans_from_yaml,
+                mcp_parent_to_meta_traceparent_from_yaml,
             )
 
-            yaml_setting: Final = background_service_spans_from_yaml((litellm.callback_settings or {}).get("otel"))
+            otel_yaml: Final = (litellm.callback_settings or {}).get("otel")
+            yaml_setting: Final = background_service_spans_from_yaml(otel_yaml)
+            mcp_parent_yaml: Final = mcp_parent_to_meta_traceparent_from_yaml(otel_yaml)
             for callback in _in_memory_loggers:
                 if isinstance(callback, OpenTelemetryV2):
                     if yaml_setting is not None:
                         callback.config.emit_background_service_spans = yaml_setting
                         callback.background_service_spans_db_override = None
+                    if mcp_parent_yaml is not None:
+                        callback.config.mcp_parent_to_meta_traceparent = mcp_parent_yaml
                     return callback
             otel_settings: Final = _get_custom_logger_settings_from_proxy_server(callback_name=logging_integration)
             otel_logger_v2: Final = build_otel_v2_logger(
@@ -8003,12 +8008,14 @@ def _maybe_construct_otel_v2(callback_name: str, _in_memory_loggers: list[Custom
     if not is_otel_v2_enabled():
         return None
     from litellm.integrations.otel.logger import OpenTelemetryV2, build_otel_v2_logger
+    from litellm.integrations.otel.model.config import mcp_parent_to_meta_traceparent_from_yaml
     from litellm.integrations.otel.plumbing.context import destination_backends
     from litellm.integrations.otel.presets import PRESET_BY_CALLBACK
 
     preset_fn: Final = PRESET_BY_CALLBACK.get(callback_name)
     if preset_fn is None:
         return None
+    mcp_parent_yaml: Final = mcp_parent_to_meta_traceparent_from_yaml((litellm.callback_settings or {}).get("otel"))
     serves_a_destination: Final = callback_name in destination_backends()
     has_v2_logger: Final = any(isinstance(callback, OpenTelemetryV2) for callback in _in_memory_loggers)
     carried: Final = serves_a_destination and has_v2_logger
@@ -8021,6 +8028,8 @@ def _maybe_construct_otel_v2(callback_name: str, _in_memory_loggers: list[Custom
         None,
     )
     if existing is not None and (serves_a_destination or not _exports_nowhere(existing.config)):
+        if mcp_parent_yaml is not None:
+            existing.config.mcp_parent_to_meta_traceparent = mcp_parent_yaml
         return existing
     try:
         built: Final = preset_fn(allow_missing_credentials=carried)
@@ -8031,8 +8040,15 @@ def _maybe_construct_otel_v2(callback_name: str, _in_memory_loggers: list[Custom
     if _is_credential_gated(built) and not carried and _only_the_placeholder_would_export(built):
         return None
     if existing is not None and _exports_nowhere(built):
+        if mcp_parent_yaml is not None:
+            existing.config.mcp_parent_to_meta_traceparent = mcp_parent_yaml
         return existing
-    config: Final = _only_the_presets_own_exporters(built, callback_name) if has_v2_logger else built
+    scoped: Final = _only_the_presets_own_exporters(built, callback_name) if has_v2_logger else built
+    config: Final = (
+        scoped.model_copy(update={"mcp_parent_to_meta_traceparent": mcp_parent_yaml})
+        if mcp_parent_yaml is not None
+        else scoped
+    )
     if _exports_nowhere(config):
         verbose_logger.warning(
             "OTel V2: no operator credentials for '%s'; only key/team destinations will receive its traces",
