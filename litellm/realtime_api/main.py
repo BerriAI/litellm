@@ -63,6 +63,7 @@ from ..llms.azure.live.handler import AzureLiveApiBaseMissing, azure_live_upstre
 from ..llms.azure.realtime.handler import AzureOpenAIRealtime, azure_realtime_protocol_for_client
 from ..llms.bedrock.realtime.handler import BedrockRealtime, raise_if_session_committed
 from ..llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, realtime_ssl_for_url
+from ..llms.dashscope.realtime.handler import dashscope_realtime, dashscope_realtime_health_check
 from ..llms.openai.common_utils import is_openai_backed_api_base
 from ..llms.openai.live.handler import (
     LiveAttach,
@@ -281,6 +282,12 @@ def _get_realtime_http_provider_config(
     Uses ProviderConfigManager so each provider keeps its credential-resolution
     and URL-construction logic in its own transformation class.
     """
+    if custom_llm_provider == LlmProviders.DASHSCOPE.value:
+        raise BadRequestError(
+            message="Use the /v1/realtime WebSocket endpoint for DashScope Realtime",
+            model=None,
+            llm_provider=custom_llm_provider,
+        )
     provider_config: BaseRealtimeHTTPConfig | None = None
     if custom_llm_provider in LlmProviders._member_map_.values():
         provider_config = ProviderConfigManager.get_provider_realtime_http_config(
@@ -1057,14 +1064,16 @@ async def _arealtime(
         return
 
     drop_params: Final = litellm.drop_params is True or normalize_drop_params(kwargs.get("drop_params")) is True
-    provider_config: BaseRealtimeConfig | None = None
-    if _custom_llm_provider in LlmProviders._member_map_.values():
-        provider_config = ProviderConfigManager.get_provider_realtime_config(
+    provider_config: Final[BaseRealtimeConfig | None] = (
+        ProviderConfigManager.get_provider_realtime_config(
             model=model,
             provider=LlmProviders(_custom_llm_provider),
             drop_params=drop_params,
             litellm_params=deployment_params,
         )
+        if _custom_llm_provider in LlmProviders._member_map_.values()
+        else None
+    )
     if provider_config is not None:
         await base_llm_http_handler.async_realtime(
             model=model,
@@ -1275,6 +1284,18 @@ async def _arealtime(
             litellm_metadata=session_litellm_metadata,
             query_params=query_params,
         )
+    elif _custom_llm_provider == "dashscope":
+        await dashscope_realtime(
+            model=model,
+            websocket=websocket,
+            logging_obj=litellm_logging_obj,
+            api_base=api_base or dynamic_api_base,
+            api_key=dynamic_api_key or api_key,
+            user_api_key_dict=kwargs.get("user_api_key_dict"),
+            litellm_metadata=session_litellm_metadata,
+            transcription_only=(query_params or {}).get("intent") == "transcription",
+            guardrails_configured=_realtime_guardrail_configured(session_litellm_metadata),
+        )
     else:
         raise ValueError(f"Unsupported model: {model}")
 
@@ -1393,6 +1414,13 @@ async def realtime_health_check(
     resolved_api_version: Final = cast(  # cast-ok: provider parameters expose optional string versions
         str | None, api_version or resolved_params.get("api_version")
     )
+    if custom_llm_provider == "dashscope":
+        return await dashscope_realtime_health_check(
+            model=model,
+            api_base=resolved_api_base,
+            api_key=resolved_api_key,
+            first_event_wait_seconds=gateway_first_event_wait_seconds,
+        )
     url: str | None = None
     openai_api_base: Final = resolved_api_base or litellm.api_base or "https://api.openai.com/"
     health_check_api_key: Final = (

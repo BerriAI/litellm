@@ -788,6 +788,85 @@ async def test_azure_health_check_resolves_stored_credentials(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flavor", ("flash", "plus"))
+@pytest.mark.parametrize("stored_credential", (True, False))
+async def test_dashscope_health_check_routes_to_the_workspace(
+    monkeypatch: pytest.MonkeyPatch, flavor: str, stored_credential: bool
+) -> None:
+    model: Final = f"qwen-audio-3.1-realtime-{flavor}"
+    host: Final = "workspace.cn-beijing.maas.aliyuncs.com"
+    base: Final = f"https://{host}/compatible-mode/v1"
+    token: Final = "test credential"
+    if stored_credential:
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [
+                CredentialItem(
+                    credential_name="voice", credential_values={"api_key": token, "api_base": base}, credential_info={}
+                )
+            ],
+        )
+    else:
+        monkeypatch.setenv("DASHSCOPE_API_KEY", token)
+        monkeypatch.setenv("DASHSCOPE_API_BASE", base)
+    connect: Final = _CapturingConnect(_ScriptedConnection(json.dumps({"type": "session.created"})))
+    params: Final = {"litellm_credential_name": "voice"} if stored_credential else None
+    with patch("websockets.asyncio.client.connect", connect):
+        healthy: Final = await realtime_main.realtime_health_check(
+            model=model, custom_llm_provider="dashscope", api_key=None, model_params=params
+        )
+    assert healthy is True
+    assert connect.url == f"wss://{host}/api-ws/v1/realtime?model={model}"
+    assert connect.kwargs["additional_headers"] == {"Authorization": f"Bearer {token}"}
+
+
+@pytest.mark.asyncio
+async def test_dashscope_voice_relays_native_session_and_audio_frames() -> None:
+    model: Final = "qwen-audio-3.1-realtime-plus"
+    session_update: Final = {
+        "type": "session.update",
+        "session": {"modalities": ["audio", "text"], "turn_detection": None},
+    }
+    audio_event: Final = {"type": "response.audio.delta", "delta": "AA=="}
+    client_frames: Final[asyncio.Queue[str]] = asyncio.Queue()
+    client_frames.put_nowait(json.dumps(session_update))
+    backend_frames: Final = iter((json.dumps(audio_event),))
+    forwarded: Final = asyncio.Event()
+
+    async def send_to_backend(message: str) -> None:
+        forwarded.set()
+
+    async def recv_from_backend() -> str:
+        await forwarded.wait()
+        frame: Final = next(backend_frames, None)
+        if frame is None:
+            raise ConnectionClosed(Close(1000, ""), None)
+        return frame
+
+    backend: Final = MagicMock(
+        send=AsyncMock(side_effect=send_to_backend), recv=AsyncMock(side_effect=recv_from_backend)
+    )
+    client: Final = MagicMock(
+        scope={"headers": ()}, receive_text=client_frames.get, send_text=AsyncMock(), close=AsyncMock()
+    )
+    connect: Final = _CapturingConnect(backend)
+    with patch("websockets.asyncio.client.connect", connect):
+        await realtime_main._arealtime.__wrapped__(
+            model=f"dashscope/{model}",
+            websocket=client,
+            api_base="https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            api_key="test credential",
+            litellm_logging_obj=_realtime_http_logging("dashscope-voice"),
+            query_params={"model": "voice-alias"},
+        )
+    assert connect.url == f"wss://workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model={model}"
+    assert connect.kwargs["additional_headers"] == {"Authorization": "Bearer test credential"}
+    assert json.loads(backend.send.await_args.args[0]) == session_update
+    assert [json.loads(call.args[0]) for call in client.send_text.await_args_list] == [audio_event]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("custom_llm_provider", "model", "expected_url"),
     [
@@ -1903,7 +1982,6 @@ async def test_vertex_health_check_keeps_tls_for_the_multi_region_host(monkeypat
     assert connect.kwargs["ssl"] is not None
 
 
-
 _VERTEX_LIVE_NOT_FOUND: Final = (
     "Publisher model `projects/proj-1/locations/us-central1/publishers/google/models/gemini-3.5-transcribe-live` "
     "not found."
@@ -2342,6 +2420,15 @@ def _realtime_http_logging(route: str) -> Logging:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ("client_secrets", "calls"))
+async def test_dashscope_http_realtime_routes_require_a_websocket(route: str) -> None:
+    with pytest.raises(litellm.BadRequestError, match="Use the /v1/realtime WebSocket endpoint"):
+        await _realtime_http_route_call(
+            route, _realtime_http_logging(route), "dashscope", "https://workspace.cn-beijing.maas.aliyuncs.com"
+        )
+
+
 _OPENAI_REALTIME_HTTP_ROUTE_PATHS: Final = {
     "client_secrets": "/v1/realtime/client_secrets",
     "translation_client_secrets": "/v1/realtime/translations/client_secrets",
@@ -2460,6 +2547,27 @@ def _block_every_request_with_a_guardrail(
         "callbacks",
         [CustomGuardrail(guardrail_name="translation-blocker", event_hook=event_hook, default_on=True)],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guarded", (False, True))
+async def test_dashscope_realtime_refuses_transcription_intent_and_guarded_sessions(
+    monkeypatch: pytest.MonkeyPatch, guarded: bool
+) -> None:
+    if guarded:
+        _block_every_request_with_a_guardrail(monkeypatch, GuardrailEventHooks.realtime_input_transcription)
+    client: Final = _RecordingClientWebSocket()
+    connect: Final = _CapturingConnect()
+    with patch("websockets.asyncio.client.connect", connect):
+        await realtime_main._arealtime.__wrapped__(
+            model="dashscope/qwen-audio-3.1-realtime-plus",
+            websocket=client,
+            litellm_logging_obj=FakeLogging(),
+            query_params=None if guarded else {"intent": "transcription"},
+        )
+    assert client.close_code == 1008
+    assert json.loads(client.sent[0])["type"] == "error"
+    assert connect.url is None
 
 
 @pytest.mark.asyncio
