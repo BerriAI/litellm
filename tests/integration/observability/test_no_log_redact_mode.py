@@ -1,4 +1,5 @@
 import json
+import re
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -26,22 +27,58 @@ _COMPLETION_TOKENS: Final = 4
 _COST: Final = _PROMPT_TOKENS * _INPUT_COST + _COMPLETION_TOKENS * _OUTPUT_COST
 _REQUESTS_METRIC: Final = "litellm_requests_metric_total"
 _REJECTED_PREFIX: Final = "rejected-"
+_MARKER: Final = re.compile(r"(?:rejected-)?prompt-marker-[0-9a-f]{32}")
 _OPT_OUT_HEADER: Final = {"litellm-disable-message-redaction": "true"}
 _STORED: Final = (
-    "SELECT s.spend AS spend, s.messages::text AS messages, s.proxy_server_request::text AS request, "
-    's.response::text AS response FROM "LiteLLM_SpendLogs" s '
+    'SELECT s.spend AS spend, row_to_json(s)::text AS stored FROM "LiteLLM_SpendLogs" s '
     'JOIN "LiteLLM_VerificationToken" k ON k.token = s.api_key WHERE k.key_alias=%s'
 )
+_KEEPS_MESSAGES: Final[JsonValue] = {
+    "logging": [
+        {
+            "callback_name": "langfuse",
+            "callback_type": "success_and_failure",
+            "callback_vars": {"turn_off_message_logging": False},
+        }
+    ]
+}
 
 
 def _upstream(request: Request) -> Reply:
-    prompt: Final = json.loads(request.body)["messages"][0]["content"]
-    if prompt.startswith(_REJECTED_PREFIX):
+    found: Final = _MARKER.search(request.body.decode())
+    marker: Final = found.group(0) if found else "nothing"
+    if marker.startswith(_REJECTED_PREFIX):
         return Reply(
             status=400,
             body=json.dumps(
                 {"error": {"message": "scripted rejection", "type": "invalid_request_error", "code": "rejected"}}
             ).encode(),
+        )
+    if request.target.endswith("/responses"):
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": "resp_" + uuid.uuid4().hex,
+                    "object": "response",
+                    "created_at": 1,
+                    "status": "completed",
+                    "model": "gpt-4o-mini",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_" + uuid.uuid4().hex,
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": f"answer to {marker}", "annotations": []}],
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": _PROMPT_TOKENS,
+                        "output_tokens": _COMPLETION_TOKENS,
+                        "total_tokens": _PROMPT_TOKENS + _COMPLETION_TOKENS,
+                    },
+                }
+            ).encode()
         )
     return Reply(
         body=json.dumps(
@@ -53,7 +90,7 @@ def _upstream(request: Request) -> Reply:
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": f"answer to {prompt}"},
+                        "message": {"role": "assistant", "content": f"answer to {marker}"},
                         "finish_reason": "stop",
                     }
                 ],
@@ -67,59 +104,14 @@ def _upstream(request: Request) -> Reply:
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _Rig:
-    proxy: Gateway
-    scenario: Scenario
-    sink: Wire
-    model: str
-    batches: list[Request]  # mutable-ok: drain() consumes the sink queue, later polls must keep earlier batches
-
-    def call(
-        self,
-        *,
-        no_log: bool,
-        rejected: bool = False,
-        headers: Mapping[str, str] = MappingProxyType({}),
-        **key_fields: JsonValue,
-    ) -> "_Call":
-        alias: Final = f"integration-no-log-mode-{uuid.uuid4().hex}"
-        marker: Final = (_REJECTED_PREFIX if rejected else "") + f"prompt-marker-{uuid.uuid4().hex}"
-        key: Final = self.scenario.key(key_alias=alias, models=[self.model], **key_fields)
-        response: Final = self.proxy.request(
-            "POST",
-            "/v1/chat/completions",
-            {
-                "model": self.model,
-                "messages": [{"role": "user", "content": marker}],
-                "cache": {"no-cache": True},
-                **({"no-log": True} if no_log else {}),
-            },
-            key=key,
-            headers=headers,
-        )
-        assert response.status_code == (400 if rejected else 200), response.text
-        return _Call(alias=alias, marker=marker, response=response)
-
-    def events(self, call: "_Call") -> tuple[Mapping[str, object], ...]:
-        self.batches.extend(self.sink.drain())
-        logged: Final = chain.from_iterable(json.loads(batch.body) for batch in self.batches)
-        return tuple(
-            event for event in logged if event.get("litellm_call_id") == call.response.headers["x-litellm-call-id"]
-        )
-
-    def counted_requests(self, call: "_Call") -> float:
-        scrape: Final = self.proxy.request("GET", "/metrics/")
-        assert scrape.status_code == 200, scrape.text
-        samples: Final = chain.from_iterable(family.samples for family in text_string_to_metric_families(scrape.text))
-        return sum(
-            sample.value
-            for sample in samples
-            if sample.name == _REQUESTS_METRIC and sample.labels.get("api_key_alias") == call.alias
-        )
-
-    def spend_row(self, call: "_Call") -> Mapping[str, object]:
-        return eventually(lambda: self.proxy.rows(_STORED, (call.alias,)), lambda rows: len(rows) == 1, seconds=70)[0]
+def _body(endpoint: str, model: str, marker: str) -> Mapping[str, JsonValue]:
+    match endpoint:
+        case "/v1/responses":
+            return {"model": model, "input": marker}
+        case "/v1/messages":
+            return {"model": model, "max_tokens": 50, "messages": [{"role": "user", "content": marker}]}
+        case _:
+            return {"model": model, "messages": [{"role": "user", "content": marker}], "cache": {"no-cache": True}}
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,28 +121,118 @@ class _Call:
     response: httpx.Response
 
 
+@dataclass(frozen=True, slots=True)
+class _Rig:
+    proxy: Gateway
+    scenario: Scenario
+    sink: Wire
+    collector: Wire
+    model: str
+    batches: list[Request]  # mutable-ok: drain() consumes the sink queue, later polls must keep earlier batches
+    exported: list[Request]  # mutable-ok: drain() consumes the collector queue, later polls must keep earlier spans
+
+    def call(
+        self,
+        *,
+        no_log: bool,
+        endpoint: str = "/v1/chat/completions",
+        rejected: bool = False,
+        headers: Mapping[str, str] = MappingProxyType({}),
+        **key_fields: JsonValue,
+    ) -> _Call:
+        alias: Final = f"integration-no-log-mode-{uuid.uuid4().hex}"
+        marker: Final = (_REJECTED_PREFIX if rejected else "") + f"prompt-marker-{uuid.uuid4().hex}"
+        key: Final = self.scenario.key(key_alias=alias, models=[self.model], **key_fields)
+        response: Final = self.proxy.request(
+            "POST",
+            endpoint,
+            {**_body(endpoint, self.model, marker), **({"no-log": True} if no_log else {})},
+            key=key,
+            headers=headers,
+        )
+        assert response.status_code == (400 if rejected else 200), response.text
+        assert rejected or marker in response.text, "the caller must still receive the answer"
+        return _Call(alias=alias, marker=marker, response=response)
+
+    def events(self, call: _Call) -> tuple[Mapping[str, object], ...]:
+        self.batches.extend(self.sink.drain())
+        logged: Final = chain.from_iterable(json.loads(batch.body) for batch in self.batches)
+        return tuple(
+            event for event in logged if event.get("litellm_call_id") == call.response.headers["x-litellm-call-id"]
+        )
+
+    def spans(self) -> str:
+        self.exported.extend(self.collector.drain())
+        return "\n".join(request.body.decode(errors="replace") for request in self.exported)
+
+    def counted_requests(self, call: _Call) -> float:
+        scrape: Final = self.proxy.request("GET", "/metrics/")
+        assert scrape.status_code == 200, scrape.text
+        samples: Final = chain.from_iterable(family.samples for family in text_string_to_metric_families(scrape.text))
+        return sum(
+            sample.value
+            for sample in samples
+            if sample.name == _REQUESTS_METRIC and sample.labels.get("api_key_alias") == call.alias
+        )
+
+    def spend_row(self, call: _Call) -> Mapping[str, object]:
+        return eventually(lambda: self.proxy.rows(_STORED, (call.alias,)), lambda rows: len(rows) == 1, seconds=70)[0]
+
+    def only_event(self, call: _Call) -> Mapping[str, object]:
+        return eventually(lambda: self.events(call), lambda found: len(found) == 1, seconds=30)[0]
+
+    def redacted_everywhere(self, call: _Call) -> None:
+        event: Final = self.only_event(call)
+        assert event["status"] == "success", event
+        assert (event["prompt_tokens"], event["completion_tokens"]) == (_PROMPT_TOKENS, _COMPLETION_TOKENS), event
+        assert event["response_cost"] == pytest.approx(_COST)
+        assert call.marker not in json.dumps(event), event
+        assert eventually(lambda: self.counted_requests(call), lambda count: count == 1, seconds=30) == 1
+        row: Final = self.spend_row(call)
+        assert float(str(row["spend"])) == pytest.approx(_COST), row
+        assert call.marker not in str(row["stored"]), row
+
+    def logged_with_content(self, call: _Call) -> None:
+        assert call.marker in json.dumps(self.only_event(call)), "an ordinary request must keep its content"
+        assert call.marker in str(self.spend_row(call)["stored"])
+
+
 @contextmanager
-def _rig(directory: Path, litellm_settings: Mapping[str, object]) -> Iterator[_Rig]:
+def _rig(directory: Path, litellm_settings: Mapping[str, object], *, legacy_otel: bool = False) -> Iterator[_Rig]:
     with (
         wire_server(_upstream) as provider,
         wire_server(lambda _: Reply()) as sink,
+        wire_server(lambda _: Reply()) as collector,
         gateway_from_environment() as gateway,
     ):
         config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
         config["litellm_settings"].update(
-            {"callbacks": ["generic_api", "prometheus"], "DEFAULT_FLUSH_INTERVAL_SECONDS": 1, **litellm_settings}
+            {
+                "callbacks": ["generic_api", "prometheus", *(["otel"] if legacy_otel else [])],
+                "DEFAULT_FLUSH_INTERVAL_SECONDS": 1,
+                **litellm_settings,
+            }
         )
         config["general_settings"]["store_prompts_in_spend_logs"] = True
         path: Final = directory / "no-log-mode.yaml"
         path.write_text(yaml.safe_dump(config))
+        otel_environment: Final = (
+            {"LITELLM_OTEL_V2": "false", "OTEL_EXPORTER": "otlp_http", "OTEL_ENDPOINT": collector.url}
+            if legacy_otel
+            else {}
+        )
         with (
-            owned_proxy(gateway, directory, {"GENERIC_LOGGER_ENDPOINT": sink.url}, config=path) as proxy,
+            owned_proxy(
+                gateway, directory, {"GENERIC_LOGGER_ENDPOINT": sink.url, **otel_environment}, config=path
+            ) as proxy,
             proxy.scenario() as scenario,
         ):
             model: Final = scenario.model(
                 api_base=provider.url + "/v1", input_cost_per_token=_INPUT_COST, output_cost_per_token=_OUTPUT_COST
             )
-            yield _Rig(proxy=proxy, scenario=scenario, sink=sink, model=model, batches=[])
+            yield _Rig(
+                proxy=proxy, scenario=scenario, sink=sink, collector=collector, model=model, batches=[], exported=[]
+            )
 
 
 @pytest.fixture(scope="module")
@@ -165,28 +247,28 @@ def default_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         yield rig
 
 
+@pytest.fixture(scope="module")
+def legacy_otel_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
+    with _rig(tmp_path_factory.mktemp("no-log-mode-legacy-otel"), {"no_log_mode": "redact"}, legacy_otel=True) as rig:
+        yield rig
+
+
+@pytest.fixture(scope="module")
+def global_disable_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
+    with _rig(
+        tmp_path_factory.mktemp("no-log-mode-global-disable"),
+        {"no_log_mode": "redact", "global_disable_no_log_param": True},
+    ) as rig:
+        yield rig
+
+
 @pytest.mark.timeout(300)
-def test_redact_mode_reports_a_no_log_request_everywhere_without_its_prompt_or_answer(redact_rig: _Rig) -> None:
-    rig: Final = redact_rig
-    plain: Final = rig.call(no_log=False)
-    no_log: Final = rig.call(no_log=True)
-
-    plain_events: Final = eventually(lambda: rig.events(plain), lambda events: len(events) == 1, seconds=30)
-    assert plain.marker in json.dumps(plain_events[0]), "the sink must carry content for an ordinary request"
-    no_log_events: Final = eventually(lambda: rig.events(no_log), lambda events: len(events) == 1, seconds=30)
-    event: Final = no_log_events[0]
-    assert event["status"] == "success"
-    assert (event["prompt_tokens"], event["completion_tokens"]) == (_PROMPT_TOKENS, _COMPLETION_TOKENS)
-    assert event["response_cost"] == pytest.approx(_COST)
-    assert no_log.marker not in json.dumps(event), event
-
-    assert eventually(lambda: rig.counted_requests(no_log), lambda count: count == 1, seconds=30) == 1
-
-    plain_row: Final = rig.spend_row(plain)
-    assert plain.marker in str(plain_row["request"]) + str(plain_row["messages"]), plain_row
-    row: Final = rig.spend_row(no_log)
-    assert float(str(row["spend"])) == pytest.approx(_COST), row
-    assert no_log.marker not in json.dumps(row), row
+@pytest.mark.parametrize("endpoint", ["/v1/chat/completions", "/v1/responses", "/v1/messages"])
+def test_redact_mode_reports_a_no_log_request_everywhere_without_its_prompt_or_answer(
+    redact_rig: _Rig, endpoint: str
+) -> None:
+    redact_rig.logged_with_content(redact_rig.call(no_log=False, endpoint=endpoint))
+    redact_rig.redacted_everywhere(redact_rig.call(no_log=True, endpoint=endpoint))
 
 
 @pytest.mark.timeout(300)
@@ -195,26 +277,45 @@ def test_redact_mode_reports_a_failed_no_log_request_without_its_prompt(redact_r
     plain: Final = rig.call(no_log=False, rejected=True)
     no_log: Final = rig.call(no_log=True, rejected=True)
 
-    assert plain.marker in str(rig.spend_row(plain)["request"]), "an ordinary failed request must keep its prompt"
-    events: Final = eventually(lambda: rig.events(no_log), lambda found: len(found) == 1, seconds=30)
-    assert events[0]["status"] == "failure"
-    assert no_log.marker not in json.dumps(events[0]), events[0]
-    row: Final = rig.spend_row(no_log)
-    assert no_log.marker not in json.dumps(row), row
+    assert plain.marker in str(rig.spend_row(plain)["stored"]), "an ordinary failed request must keep its prompt"
+    event: Final = rig.only_event(no_log)
+    assert event["status"] == "failure", event
+    assert no_log.marker not in json.dumps(event), event
+    assert no_log.marker not in str(rig.spend_row(no_log)["stored"])
 
 
 @pytest.mark.timeout(300)
 def test_redact_mode_redacts_a_no_log_request_from_a_key_allowed_to_opt_out_of_redaction(redact_rig: _Rig) -> None:
     rig: Final = redact_rig
     opt_out: Final = {"allow_client_message_redaction_opt_out": True}
-    plain: Final = rig.call(no_log=False, headers=_OPT_OUT_HEADER, metadata=opt_out)
-    no_log: Final = rig.call(no_log=True, headers=_OPT_OUT_HEADER, metadata=opt_out)
+    rig.logged_with_content(rig.call(no_log=False, headers=_OPT_OUT_HEADER, metadata=opt_out))
+    rig.redacted_everywhere(rig.call(no_log=True, headers=_OPT_OUT_HEADER, metadata=opt_out))
 
-    plain_events: Final = eventually(lambda: rig.events(plain), lambda events: len(events) == 1, seconds=30)
-    assert plain.marker in json.dumps(plain_events[0]), plain_events[0]
-    events: Final = eventually(lambda: rig.events(no_log), lambda found: len(found) == 1, seconds=30)
-    assert no_log.marker not in json.dumps(events[0]), events[0]
-    assert no_log.marker not in json.dumps(rig.spend_row(no_log))
+
+@pytest.mark.timeout(300)
+def test_redact_mode_redacts_a_no_log_request_from_a_key_that_keeps_message_logging_on(redact_rig: _Rig) -> None:
+    redact_rig.logged_with_content(redact_rig.call(no_log=False, metadata=_KEEPS_MESSAGES))
+    redact_rig.redacted_everywhere(redact_rig.call(no_log=True, metadata=_KEEPS_MESSAGES))
+
+
+@pytest.mark.timeout(300)
+def test_redact_mode_redacts_a_no_log_request_from_a_team_that_keeps_message_logging_on(redact_rig: _Rig) -> None:
+    team: Final = redact_rig.scenario.team(metadata=_KEEPS_MESSAGES, models=[redact_rig.model])
+    redact_rig.logged_with_content(redact_rig.call(no_log=False, team_id=team))
+    redact_rig.redacted_everywhere(redact_rig.call(no_log=True, team_id=team))
+
+
+@pytest.mark.timeout(300)
+def test_redact_mode_keeps_a_no_log_prompt_out_of_legacy_otel_spans(legacy_otel_rig: _Rig) -> None:
+    rig: Final = legacy_otel_rig
+    no_log: Final = rig.call(no_log=True)
+    plain: Final = rig.call(no_log=False)
+
+    exported: Final = eventually(
+        rig.spans, lambda spans: no_log.alias in spans and plain.alias in spans and plain.marker in spans, seconds=60
+    )
+    rig.redacted_everywhere(no_log)
+    assert no_log.marker not in exported + rig.spans()
 
 
 @pytest.mark.timeout(300)
@@ -223,7 +324,18 @@ def test_no_log_request_stays_out_of_callbacks_and_metrics_by_default(default_ri
     no_log: Final = rig.call(no_log=True)
     plain: Final = rig.call(no_log=False)
 
-    assert len(eventually(lambda: rig.events(plain), lambda events: len(events) == 1, seconds=30)) == 1
+    rig.logged_with_content(plain)
     assert eventually(lambda: rig.counted_requests(plain), lambda count: count == 1, seconds=30) == 1
     assert rig.events(no_log) == ()
     assert rig.counted_requests(no_log) == 0
+
+
+@pytest.mark.timeout(300)
+def test_global_disable_no_log_param_keeps_logging_a_no_log_request_in_full_under_redact_mode(
+    global_disable_rig: _Rig,
+) -> None:
+    rig: Final = global_disable_rig
+    no_log: Final = rig.call(no_log=True)
+
+    rig.logged_with_content(no_log)
+    assert eventually(lambda: rig.counted_requests(no_log), lambda count: count == 1, seconds=30) == 1
