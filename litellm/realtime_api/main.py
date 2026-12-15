@@ -1425,24 +1425,10 @@ async def realtime_health_check(
     elif custom_llm_provider == "openai":
         url = openai_realtime.construct_url(api_base=openai_api_base, query_params={"model": model})
     elif custom_llm_provider == "elevenlabs":
-        from ..llms.elevenlabs.common_utils import realtime_kind
-        from ..llms.elevenlabs.realtime.transformation import (
-            elevenlabs_realtime_health_check,
-            realtime_options_from_params,
-        )
+        from ..llms.elevenlabs.realtime.transformation import elevenlabs_realtime_config
 
-        if realtime_kind(model) == "dialogue":
-            from ..llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
-
-            return await ElevenLabsDialogueConfig.from_params(resolved_params).health_check(
-                model, resolved_api_base, health_check_api_key
-            )
-        return await elevenlabs_realtime_health_check(
-            model=model,
-            api_base=resolved_api_base,
-            api_key=health_check_api_key,
-            options=realtime_options_from_params(resolved_params),
-        )
+        config: Final = elevenlabs_realtime_config(resolved_params, model=model, drop_params=False)
+        return await config.health_check(model, resolved_api_base, health_check_api_key)
     elif custom_llm_provider == "soniox":
         return await soniox_realtime_health_check(
             model=model,

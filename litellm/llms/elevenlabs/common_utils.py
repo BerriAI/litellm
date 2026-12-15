@@ -30,4 +30,4 @@ def supports_realtime(model: str) -> bool:
 
 
 def elevenlabs_health_check_mode(model: str) -> Literal["realtime"] | None:
-    return "realtime" if supports_realtime(model) else None
+    return "realtime" if realtime_kind(model) == "transcription" else None

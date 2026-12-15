@@ -1,11 +1,14 @@
 import asyncio
 import json
+from collections import deque
 from collections.abc import Mapping
 from typing import Final, Literal
 from urllib.parse import urlencode
 
 from pydantic import JsonValue, ValidationError
 from typing_extensions import Self
+from websockets.exceptions import ConnectionClosed
+from websockets.frames import Close
 
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -29,7 +32,11 @@ from litellm.llms.elevenlabs.realtime.backend import (
     RealtimeConnect,
     open_realtime_websocket,
 )
-from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsProtocolError, realtime_api_key
+from litellm.llms.elevenlabs.realtime.transformation import (
+    ElevenLabsProtocolError,
+    SessionUpdateRejected,
+    realtime_api_key,
+)
 from litellm.llms.elevenlabs.text_to_speech.transformation import ElevenLabsTextToSpeechConfig
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.elevenlabs import ElevenLabsDialogueMessage, ElevenLabsDialogueOptions
@@ -81,7 +88,8 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         self._closing = False
         self._response_id = f"resp_{uuid.uuid4().hex}"
         self._characters = 0
-        self._flushed: tuple[int, ...] = ()
+        self._flushed: Final = deque[int]()
+        self._new_turn = False
         self._received_audio = False
         self._completed_turn = False
         self._refusal: ElevenLabsException | None = None
@@ -124,7 +132,9 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         return f"{url}?{query}"
 
     async def open_backend(self, url: str, headers: Mapping[str, str]) -> RealtimeBackend:
-        return ElevenLabsRealtimeBackend(url, headers, connect=self._connect, on_dialogue_sent=self._sent)
+        return ElevenLabsRealtimeBackend(
+            url, headers, connect=self._connect, on_dialogue_event=self._record_dialogue_event
+        )
 
     def requires_session_configuration(self) -> bool:
         return True
@@ -150,19 +160,19 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
             },
         }
 
-    def _configure(self, session: Mapping[str, JsonValue], model: str) -> None:
+    def _session_voice(self, session: Mapping[str, JsonValue], model: str) -> str | SessionUpdateRejected:
         if session.get("type") not in (None, "realtime"):
-            raise ElevenLabsProtocolError("ElevenLabs dialogue requires a realtime session")
+            return SessionUpdateRejected("ElevenLabs dialogue requires a realtime session")
         requested: Final = json_string(session.get("model"), "model")
         if requested is not None and normalize_model(requested) != normalize_model(model):
-            raise ElevenLabsProtocolError("The session model cannot be changed")
+            return SessionUpdateRejected("The session model cannot be changed")
         audio: Final = json_mapping(session.get("audio"), "audio")
         output: Final = json_mapping(audio.get("output"), "audio.output")
         voice: Final = json_string(output.get("voice", session.get("voice")), "voice")
-        if self._registered:
-            raise ElevenLabsProtocolError("ElevenLabs registers one voice per connection")
-        if voice is not None:
-            self._voice = _voice_id(voice)
+        selected: Final = self._voice if voice is None else _voice_id(voice)
+        if self._registered and self._voice != selected:
+            return SessionUpdateRejected("ElevenLabs registers one voice per connection")
+        return selected
 
     def _setup(self) -> tuple[str, ...]:
         if self._registered:
@@ -181,34 +191,78 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         event: Final = json_object(message, ElevenLabsProtocolError)
         match event:
             case {"type": "session.update"}:
-                self._configure(json_mapping(event.get("session"), "session"), model)
+                voice: Final = self._session_voice(json_mapping(event.get("session"), "session"), model)
+                if isinstance(voice, SessionUpdateRejected):
+                    raise ElevenLabsProtocolError(voice.reason)
+                self._voice = voice
                 return self._setup()
             case {"type": "conversation.item.create"}:
                 item: Final = realtime_guarded_item(event)
                 if not isinstance(item, RealtimeMessageText) or item.role != "user":
                     raise ElevenLabsProtocolError("Send a user message with input_text content")
-                inputs: Final = tuple({"text": text, "voice_id": self._voice} for text in item.texts if text)
+                texts: Final = (text for text in item.texts if text)
+                inputs: Final = tuple(
+                    {
+                        "text": text,
+                        "voice_id": self._voice,
+                        **({"new_turn": True} if self._new_turn and index == 0 else {}),
+                    }
+                    for index, text in enumerate(texts)
+                )
                 return (*self._setup(), json.dumps({"inputs": inputs}))
-            case {"type": "response.create"} | {"flush": True}:
-                return (DIALOGUE_FLUSH,) if self._characters else ()
-            case {"type": "session.close"} | {"close_socket": True}:
-                self._closing = True
-                return (*self._setup(), DIALOGUE_CLOSE)
-            case {"keep_alive": True}:
+            case {"type": "response.create"}:
+                return self._flush()
+            case {"type": "session.close"}:
+                return self._close()
+            case {"flush": True} if len(event) == 1:
+                return self._flush()
+            case {"close_socket": True} if len(event) == 1:
+                return self._close()
+            case {"keep_alive": True} if len(event) == 1:
                 return (*self._setup(), DIALOGUE_KEEP_ALIVE)
             case _:
                 raise ElevenLabsProtocolError("Unsupported ElevenLabs dialogue event")
 
-    def _sent(self, message: str) -> None:
+    def _flush(self) -> tuple[str, ...]:
+        return (DIALOGUE_FLUSH,) if self._characters else ()
+
+    def _close(self) -> tuple[str, ...]:
+        self._closing = True
+        return (*self._setup(), DIALOGUE_CLOSE)
+
+    def _reject(self, error: ElevenLabsException) -> None:
+        self._closing = True
+        if self._received_audio:
+            if self._flushed:
+                self._characters = self._flushed[0]
+                self._flushed.clear()
+            return
+        self._characters = 0
+        self._flushed.clear()
+        if not self._completed_turn and self._refusal is None:
+            self._refusal = error
+
+    def _record_dialogue_event(self, message: str | Close) -> None:
+        if isinstance(message, Close):
+            if message.code != 1000 or self._characters or self._flushed:
+                self._reject(
+                    ElevenLabsException(
+                        status_code=403 if message.code == 1008 else 502,
+                        message="ElevenLabs closed the dialogue session before completing synthesis",
+                    )
+                )
+            return
         if message == DIALOGUE_KEEP_ALIVE:
             return
         if message in (DIALOGUE_FLUSH, DIALOGUE_CLOSE):
             if self._characters:
-                self._flushed = (*self._flushed, self._characters)
+                self._flushed.append(self._characters)
+                self._new_turn = True
                 self._characters = 0
             return
         inputs: Final = json_object(message).get("inputs")
         if isinstance(inputs, list):
+            self._new_turn = False
             self._characters += sum(
                 len(text) for part in inputs if isinstance(part, dict) and isinstance(text := part.get("text"), str)
             )
@@ -233,17 +287,18 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
         remaining: Final = sum(self._flushed) + self._characters
         if self._refusal is not None or not remaining:
             return None
-        self._flushed = ()
+        self._flushed.clear()
         self._characters = 0
         return self._done(remaining, "incomplete")
 
-    def _finish_turn(self) -> tuple[OpenAIRealtimeEvents, ...]:
+    def _finish_turn(self, final: bool) -> tuple[OpenAIRealtimeEvents, ...]:
         if not self._flushed and not self._characters:
             return ()
-        characters: Final = self._flushed[0] if self._flushed else self._characters
-        if not self._flushed:
+        drain: Final = final or not self._flushed
+        characters: Final = sum(self._flushed) + self._characters if drain else self._flushed.popleft()
+        if drain:
             self._characters = 0
-        self._flushed = self._flushed[1:]
+            self._flushed.clear()
         audio_done: Final[OpenAIRealtimeResponseAudioDone] = {
             "type": "response.output_audio.done",
             "event_id": new_event_id(),
@@ -261,12 +316,7 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
     def _events(self, message: ElevenLabsDialogueMessage, model: str) -> tuple[OpenAIRealtimeEvents, ...]:
         if message.error:
             error: Final = _dialogue_error(message)
-            self._closing = True
-            if not self._received_audio:
-                self._characters = 0
-                self._flushed = ()
-                if not self._completed_turn:
-                    self._refusal = error
+            self._reject(error)
             return (
                 error_event(error.message, "server_error" if error.status_code >= 500 else "invalid_request_error"),
             )
@@ -284,10 +334,10 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 "delta": message.audio,
             }
             if message.is_final_audio_for_turn or message.is_final:
-                return (delta, *self._finish_turn())
+                return (delta, *self._finish_turn(message.is_final))
             return (delta,)
         if message.is_final_audio_for_turn or message.is_final:
-            return self._finish_turn()
+            return self._finish_turn(message.is_final)
         return ()
 
     def transform_realtime_response(
@@ -304,18 +354,34 @@ class ElevenLabsDialogueConfig(BaseRealtimeConfig):
                 **realtime_response_transform_input,
                 "response": error_event("Invalid ElevenLabs dialogue frame"),
             }
-        return {**realtime_response_transform_input, "response": list(self._events(frame, model))}
+        return {
+            **realtime_response_transform_input,
+            "response": list(self._events(frame, model)),
+            "terminal_error": bool(frame.error),
+        }
 
     async def health_check(self, model: str, api_base: str | None, api_key: str | None) -> bool:
         url: Final = self.get_complete_url(api_base, model)
         headers: Final = self.validate_environment({}, model, api_key)
         backend: Final = await self._connect(url, headers)
         async with backend:
-            await backend.send(_registration(self._voice))
-            await backend.send(DIALOGUE_CLOSE)
-            frame: Final = ElevenLabsDialogueMessage.model_validate_json(
-                await asyncio.wait_for(backend.recv(), OPEN_TIMEOUT_SECONDS)
-            )
-            if frame.error:
-                raise _dialogue_error(frame)
-            return frame.is_final
+            try:
+                return await asyncio.wait_for(self._probe(backend), OPEN_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                raise ElevenLabsException(
+                    status_code=504, message="ElevenLabs dialogue health check timed out"
+                ) from None
+            except (ConnectionClosed, ValidationError):
+                raise ElevenLabsException(status_code=502, message="ElevenLabs dialogue health check failed") from None
+
+    async def _probe(self, backend: RealtimeBackend) -> bool:
+        await backend.send(_registration(self._voice))
+        await backend.send(DIALOGUE_CLOSE)
+        while True:
+            match ElevenLabsDialogueMessage.model_validate_json(await backend.recv()):
+                case ElevenLabsDialogueMessage(error=str()) as failure:
+                    raise _dialogue_error(failure)
+                case ElevenLabsDialogueMessage(is_final=True):
+                    return True
+                case _:
+                    continue

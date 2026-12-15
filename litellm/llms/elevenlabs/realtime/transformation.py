@@ -7,7 +7,7 @@ import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, get_args
+from typing import TYPE_CHECKING, Final, get_args
 from urllib.parse import urlencode
 
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -67,6 +67,9 @@ from litellm.types.realtime import (
     RealtimeResponseTransformInput,
     RealtimeResponseTypedDict,
 )
+
+if TYPE_CHECKING:
+    from litellm.llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
 
 DEFAULT_ELEVENLABS_REALTIME_URL: Final = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
 MAX_AUDIO_CHUNK_BYTES: Final = 32_000
@@ -473,6 +476,9 @@ class ElevenLabsRealtimeConfig(BaseRealtimeConfig):
         self._config: ElevenLabsSessionConfig | None = None
         self._session_id: str | None = None
 
+    async def health_check(self, model: str, api_base: str | None, api_key: str | None) -> bool:
+        return await elevenlabs_realtime_health_check(model, api_base, api_key, self._options)
+
     def validate_environment(
         self,
         headers: dict[str, str],  # mutable-ok: BaseRealtimeConfig contract
@@ -606,7 +612,13 @@ class ElevenLabsRealtimeConfig(BaseRealtimeConfig):
         return self._config
 
 
-def elevenlabs_realtime_config(params: Mapping[str, object], *, drop_params: bool) -> ElevenLabsRealtimeConfig:
+def elevenlabs_realtime_config(
+    params: Mapping[str, object], *, drop_params: bool, model: str | None = None
+) -> "ElevenLabsRealtimeConfig | ElevenLabsDialogueConfig":
+    if model is not None and realtime_kind(model) == "dialogue":
+        from litellm.llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
+
+        return ElevenLabsDialogueConfig.from_params(params)
     return ElevenLabsRealtimeConfig(options=realtime_options_from_params(params), drop_params=drop_params)
 
 

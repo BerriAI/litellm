@@ -11,6 +11,7 @@ from websockets.asyncio.server import ServerConnection, serve
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.realtime_api.main import realtime_health_check
 from tests.integration._support.tls import server_context, write_self_signed_cert
 
 MODEL: Final = "eleven_v4_turbo"
@@ -70,7 +71,7 @@ async def test_router_streams_audio_before_flush_and_drains_a_second_turn_on_clo
         assert json.loads(await socket.recv()) == {"flush": True}
         await socket.send('{"audio":"AwQ="}')
         await socket.send('{"is_final_audio_for_turn":true}')
-        assert json.loads(await socket.recv()) == {"inputs": [{"text": "Bye.", "voice_id": VOICE}]}
+        assert json.loads(await socket.recv()) == {"inputs": [{"text": "Bye.", "voice_id": VOICE, "new_turn": True}]}
         assert json.loads(await socket.recv()) == {"close_socket": True}
         await socket.send('{"audio":"BQY="}')
         await socket.send('{"is_final":true}')
@@ -82,6 +83,7 @@ async def test_router_streams_audio_before_flush_and_drains_a_second_turn_on_clo
             model_list=[
                 {
                     "model_name": "narrator",
+                    "model_info": {"mode": "realtime"},
                     "litellm_params": {
                         "model": f"elevenlabs/{MODEL}",
                         "api_base": f"https://127.0.0.1:{port}",
@@ -131,3 +133,29 @@ async def test_router_streams_audio_before_flush_and_drains_a_second_turn_on_clo
         finally:
             session.cancel()
             await asyncio.gather(session, return_exceptions=True)
+
+
+async def test_realtime_health_check_registers_the_deployment_voice_without_sending_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cert, key = write_self_signed_cert(tmp_path)
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    monkeypatch.setattr("litellm.llms.custom_httpx.http_handler._shared_realtime_ssl_context", None)
+
+    async def provider(socket: ServerConnection) -> None:
+        assert socket.request is not None
+        assert urlsplit(socket.request.path).path == "/v1/text-to-dialogue/stream-input"
+        assert socket.request.headers["xi-api-key"] == "<API_KEY>"
+        assert json.loads(await socket.recv()) == {"voices": [VOICE]}
+        assert json.loads(await socket.recv()) == {"close_socket": True}
+        await socket.send('{"is_final":true}')
+
+    async with serve(provider, "127.0.0.1", 0, ssl=server_context(cert, key)) as server:
+        port: Final = server.sockets[0].getsockname()[1]
+        assert await realtime_health_check(
+            model=MODEL,
+            custom_llm_provider="elevenlabs",
+            api_key="<API_KEY>",
+            api_base=f"https://127.0.0.1:{port}",
+            model_params={"voice": VOICE},
+        )

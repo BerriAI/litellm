@@ -116,14 +116,14 @@ class ElevenLabsRealtimeBackend:
         *,
         connect: RealtimeConnect = open_realtime_websocket,
         on_audio_sent: Callable[[float], None] | None = None,
-        on_dialogue_sent: Callable[[str], None] | None = None,
+        on_dialogue_event: Callable[[str | Close], None] | None = None,
         keepalive_seconds: float = KEEPALIVE_SECONDS,
     ) -> None:
         self._url: Final = url
         self._headers: Final = headers
         self._connect: Final = connect
         self._on_audio_sent: Final = on_audio_sent
-        self._on_dialogue_sent: Final = on_dialogue_sent
+        self._on_dialogue_event: Final = on_dialogue_event
         self._registration: str | bytes | None = None
         self._keepalive_seconds: Final = keepalive_seconds
         self._ready: Final = asyncio.Event()
@@ -158,8 +158,8 @@ class ElevenLabsRealtimeBackend:
         if upstream is not None:
             await upstream.send(message)
             self._activity.set()
-            if self._on_dialogue_sent is not None and isinstance(message, str):
-                self._on_dialogue_sent(message)
+            if self._on_dialogue_event is not None and isinstance(message, str):
+                self._on_dialogue_event(message)
                 if message == DIALOGUE_CLOSE and self._keepalive is not None:
                     self._keepalive.cancel()
             if self._on_audio_sent is not None and isinstance(message, str):
@@ -174,7 +174,7 @@ class ElevenLabsRealtimeBackend:
             return
         if self._opening:
             raise RuntimeError("the ElevenLabs realtime session is already being configured")
-        configure: Final = _parse_configure(message) if self._on_dialogue_sent is None else None
+        configure: Final = _parse_configure(message) if self._on_dialogue_event is None else None
         url: Final = self._url if configure is None else f"{self._url}?{configure.query}"
         self._opening = True
         try:
@@ -228,7 +228,16 @@ class ElevenLabsRealtimeBackend:
         if registration is not None:
             self._registration = None
             return registration
-        return await upstream.recv(decode)
+        try:
+            return await upstream.recv(decode)
+        except ConnectionClosed as error:
+            if self._on_dialogue_event is None:
+                raise
+            close: Final = Close(error.rcvd.code if error.rcvd else 1006, "")
+            self._on_dialogue_event(close)
+            if close.code == 1000:
+                raise _normal_closure() from None
+            raise ConnectionClosedError(rcvd=close, sent=None) from None
 
     async def close(self) -> None:
         self._closed = True

@@ -12376,14 +12376,9 @@ class ProviderConfigManager:
 
             return SonioxRealtimeConfig.from_litellm_params(litellm_params, drop_params=drop_params)
         if LlmProviders.ELEVENLABS == provider:
-            from litellm.llms.elevenlabs.common_utils import realtime_kind
             from litellm.llms.elevenlabs.realtime.transformation import elevenlabs_realtime_config
 
-            if realtime_kind(model) == "dialogue":
-                from litellm.llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
-
-                return ElevenLabsDialogueConfig.from_params(litellm_params)
-            return elevenlabs_realtime_config(litellm_params, drop_params=drop_params)
+            return elevenlabs_realtime_config(litellm_params, model=model, drop_params=drop_params)
         return None
 
     @staticmethod

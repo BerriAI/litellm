@@ -566,6 +566,7 @@ class RealTimeStreaming:
         self.messages: list[object] = []
         self._backend_sent_frames: bool = False
         self._backend_sent_non_error_frames: bool = False
+        self._terminal_error_sent = False
         self._backend_error_before_session: object = None
         self.input_message: dict = {}
         self.input_messages: list[dict[str, str]] = []
@@ -736,6 +737,8 @@ class RealTimeStreaming:
         if message_fields is not None:
             self._collect_tool_calls_from_response_done(message_fields)
         if not self._should_store_message(message_obj):
+            if message_fields is not None and (characters := realtime_speech_characters(message_fields)):
+                self.messages.append({"type": "response.done", "response": {"usage": {"input_characters": characters}}})
             return
         try:
             fields: Final = decoded_json_object(message_obj)
@@ -2114,7 +2117,8 @@ class RealTimeStreaming:
             if index not in logged_before_send:
                 self.store_message(event_str)
             await self._charge_finished_turn(event)
-            await self._send_event_to_client(event, event_str)
+            if await self._send_event_to_client(event, event_str) and returned_object.get("terminal_error"):
+                self._terminal_error_sent = True
 
     def _log_audio_usage_before_sending(self, events: Sequence[object]) -> frozenset[int]:
         if self._ended_over_token_limit:
@@ -2930,7 +2934,7 @@ class RealTimeStreaming:
             close: Final = await forward_task
             if not close.ended_cleanly and self.logging_obj:
                 self.logging_obj.model_call_details[REALTIME_SESSION_ENDED_ABNORMALLY_KEY] = True
-            await self._close_client(close)
+            await self._close_client(close, notify=not self._terminal_error_sent)
         finally:
             forward_task.cancel()
             client_task.cancel()

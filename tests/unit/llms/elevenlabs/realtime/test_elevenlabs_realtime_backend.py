@@ -325,12 +325,12 @@ async def test_idle_dialogue_keeps_the_socket_open_without_sending_or_billing_au
                 await asyncio.Event().wait()
 
     upstream: Final = IdleConnection()
-    forwarded: Final = asyncio.Queue[str]()
+    forwarded: Final = asyncio.Queue[str | Close]()
     async with ElevenLabsRealtimeBackend(
         "wss://example.test",
         HEADERS,
         connect=RecordingConnect(upstream),
-        on_dialogue_sent=forwarded.put_nowait,
+        on_dialogue_event=forwarded.put_nowait,
         keepalive_seconds=0,
     ) as backend:
         await backend.send(registration)

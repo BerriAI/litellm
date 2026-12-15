@@ -14,11 +14,15 @@ model_list:
       api_key: os.environ/ELEVENLABS_API_KEY
       voice: os.environ/ELEVENLABS_VOICE_ID
       output_format: pcm_24000
+    model_info:
+      mode: realtime
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
 ```
 
-Run `LITELLM_LOCAL_MODEL_COST_MAP=True litellm --config config.yaml` to use the model catalog bundled with this checkout. The deployment also accepts `language_code`, `seed`, `apply_text_normalization`, and `enable_logging`. Use `api_base` for a regional HTTPS or WSS host.
+Run `LITELLM_LOCAL_MODEL_COST_MAP=True litellm --config config.yaml` to use the model catalog bundled with this checkout. Setting `model_info.mode` to `realtime` makes health checks register the voice and close the WebSocket without synthesizing text. Existing speech deployments keep their HTTP health check by default.
+
+The deployment also accepts `language_code`, `seed`, `apply_text_normalization`, and `enable_logging`. Use `api_base` for a regional HTTPS or WSS host.
 
 ## Stream text and play the result
 
@@ -42,7 +46,7 @@ async def synthesize():
             for text in ("Welcome to the show. ", "Here is today's first story."):
                 item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
                 await socket.send(json.dumps({"type": "conversation.item.create", "item": item}))
-            await socket.send(json.dumps({"type": "response.create"}))
+            await socket.send(json.dumps({"type": "session.close"}))
 
         with wave.open("speech.wav", "wb") as audio:
             audio.setparams((1, 2, 24000, 0, "NONE", "NONE"))
@@ -55,7 +59,6 @@ async def synthesize():
                         audio.writeframesraw(base64.b64decode(event["delta"]))
                     case "response.done":
                         print(event["response"]["usage"])
-                        await socket.send(json.dumps({"type": "session.close"}))
                     case "error":
                         raise RuntimeError(event["error"])
 
@@ -63,10 +66,10 @@ async def synthesize():
 asyncio.run(synthesize())
 ```
 
-To select a voice from the client, send `{"type":"session.update","session":{"audio":{"output":{"voice":"<VOICE_ID>"}}}}` before the first text. The proxy registers one voice per connection and sends `session.updated` after writing the registration. Without a client override it uses the deployment voice, which defaults to the LiteLLM `alloy` mapping.
+To select a voice from the client, send `{"type":"session.update","session":{"audio":{"output":{"voice":"<VOICE_ID>"}}}}` before the first text. The proxy registers one voice per connection and sends `session.updated` after writing the registration. This confirms the local configuration. ElevenLabs can still reject the session. Repeating the same voice leaves the session open. Changing voices requires a new connection. Without a client override it uses the deployment voice, which defaults to the LiteLLM `alloy` mapping.
 
-The [dialogue streaming guide](https://elevenlabs.io/docs/eleven-api/guides/how-to/websockets/realtime-tdd) describes when audio starts. The provider can return audio before `response.create`. That event sends `flush` to generate any buffered text. After `response.output_audio.done` and `response.done`, send another turn on the same socket or use `session.close` to flush and close. Keep reading until the socket closes to receive the last audio. LiteLLM sends idle keep-alives automatically. The standalone control frames `{"flush":true}`, `{"keep_alive":true}`, and `{"close_socket":true}` also work.
+The [dialogue streaming guide](https://elevenlabs.io/docs/eleven-api/guides/how-to/websockets/realtime-tdd) describes when audio starts. The provider can return audio before `response.create`. That event sends `flush` to generate any buffered text. The first text after a flush starts a new turn. LiteLLM sends `response.output_audio.done` and `response.done` when ElevenLabs marks a turn complete. To finish the session, send `session.close` without waiting for a turn marker. The final message includes any remaining usage. Keep reading until the socket closes to receive the last audio. LiteLLM sends idle keep-alives automatically. The standalone control frames `{"flush":true}`, `{"keep_alive":true}`, and `{"close_socket":true}` also work.
 
 ## Usage and cost
 
-Each `response.done` includes `response.usage.input_characters`. LiteLLM estimates spend using the number of characters forwarded, including spaces, and the model's `input_cost_per_character` rate. The WebSocket does not return a billing receipt. If a client disconnects mid-turn, the estimate includes text already sent, even if the client did not receive all the audio. Voice registration and control messages add no characters.
+Each `response.done` includes `response.usage.input_characters`. LiteLLM estimates spend using the number of characters forwarded, including spaces, and the model's `input_cost_per_character` rate. The WebSocket does not return a billing receipt. If a client disconnects mid-turn, the estimate includes text already sent, even if the client did not receive all the audio. If the provider rejects a turn before it produces audio, that turn adds no estimated spend. When the provider interrupts a turn that has already produced audio, the estimate includes that turn and excludes later queued turns. Voice registration and control messages add no characters.

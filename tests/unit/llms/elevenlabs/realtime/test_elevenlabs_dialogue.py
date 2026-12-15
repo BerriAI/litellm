@@ -107,10 +107,26 @@ def test_session_cannot_change_the_routed_model_or_registered_voice() -> None:
         config.transform_realtime_request('{"type":"session.update","session":{"model":"other"}}', MODEL)
     (registration,) = config.transform_realtime_request('{"type":"session.update","session":{"voice":"one"}}', MODEL)
     assert json.loads(registration) == {"voices": ["one"]}
+    assert config.transform_realtime_request('{"type":"session.update","session":{}}', MODEL) == ()
+    assert (
+        config.transform_realtime_request(
+            '{"type":"session.update","session":{"audio":{"output":{"voice":"one"}}}}', MODEL
+        )
+        == ()
+    )
     with pytest.raises(ElevenLabsProtocolError, match="voice"):
         config.transform_realtime_request('{"type":"session.update","session":{"voice":"two"}}', MODEL)
     (text,) = config.transform_realtime_request(_append("Hi"), MODEL)
     assert json.loads(text) == {"inputs": [{"voice_id": "one", "text": "Hi"}]}
+
+
+@pytest.mark.parametrize("control", ("keep_alive", "flush", "close_socket"))
+def test_mixed_control_frames_cannot_silently_discard_input(control: str) -> None:
+    config: Final = ElevenLabsDialogueConfig()
+    with pytest.raises(ElevenLabsProtocolError):
+        config.transform_realtime_request(json.dumps({control: True, "inputs": [{"text": "Hi"}]}), MODEL)
+    registration, text = config.transform_realtime_request(_append("Next"), MODEL)
+    assert json.loads(text)["inputs"] == [{"voice_id": json.loads(registration)["voices"][0], "text": "Next"}]
 
 
 async def test_pipelined_turns_and_interrupted_text_are_billed_once_without_audio_tokens(
@@ -134,6 +150,7 @@ async def test_pipelined_turns_and_interrupted_text_are_billed_once_without_audi
     assert interrupted["response"]["status"] == "incomplete"
     assert config.unbilled_response_on_session_close(MODEL) is None
     assert json.loads(upstream.sent[3]) == {"keep_alive": True}
+    assert json.loads(upstream.sent[4])["inputs"][0]["new_turn"] is True
     logged: Final = logger.normalize_logging_result([*first, *second, interrupted])
     assert isinstance(logged, LiteLLMRealtimeStreamLoggingObject)
     assert [
@@ -194,6 +211,7 @@ async def test_health_probe_registers_one_voice_and_closes_without_synthesizing(
     upstream: Final = FakeUpstream()
     connect: Final = RecordingConnect(upstream)
     config: Final = ElevenLabsDialogueConfig(ElevenLabsDialogueOptions(voice="probe"), connect=connect)
+    upstream.incoming.put_nowait('{"is_final_audio_for_turn":true}')
     upstream.incoming.put_nowait('{"error":"quota_exceeded","code":1008}' if refused else '{"is_final":true}')
     if refused:
         with pytest.raises(ElevenLabsException) as error:
@@ -221,3 +239,44 @@ async def test_a_rejected_followup_keeps_the_first_turn_and_does_not_bill_the_re
         assert error["type"] == "error"
     assert config.session_refusal() is None
     assert config.unbilled_response_on_session_close(MODEL) is None
+
+
+async def test_socket_final_drains_turns_without_individual_end_markers(logger: Logging) -> None:
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        await _send(config, backend, _append("First"))
+        await _send(config, backend, '{"type":"response.create"}')
+        await _send(config, backend, _append("Second"))
+        await _send(config, backend, '{"type":"session.close"}')
+        delta, audio_done, done = _events(config, logger, '{"audio":"AQI=","is_final":true}')
+    assert delta["response_id"] == audio_done["response_id"] == done["response"]["id"]
+    assert done["response"]["usage"]["input_characters"] == len("FirstSecond")
+    assert _events(config, logger, '{"is_final":true}') == ()
+    assert config.unbilled_response_on_session_close(MODEL) is None
+
+
+async def test_interrupted_audio_does_not_bill_a_queued_turn_that_never_started(logger: Logging) -> None:
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(FakeUpstream()))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        await _send(config, backend, _append("First"))
+        await _send(config, backend, '{"type":"response.create"}')
+        (delta,) = _events(config, logger, '{"audio":"AQI="}')
+        await _send(config, backend, _append("Rejected"))
+        await _send(config, backend, '{"type":"response.create"}')
+        (error,) = _events(config, logger, '{"error":"quota_exceeded","code":1008}')
+        assert error["type"] == "error"
+    interrupted: Final = config.unbilled_response_on_session_close(MODEL)
+    assert interrupted is not None
+    assert interrupted["response"]["id"] == delta["response_id"]
+    assert interrupted["response"]["usage"]["input_characters"] == len("First")
+    assert config.unbilled_response_on_session_close(MODEL) is None
+
+
+def test_adding_realtime_synthesis_preserves_the_existing_speech_health_check(local_model_cost_map: None) -> None:
+    from litellm.proxy.health_check import resolve_health_check_mode
+
+    params: Final = {"model": f"elevenlabs/{MODEL}"}
+    assert resolve_health_check_mode({}, params) == "audio_speech"
+    assert resolve_health_check_mode({"mode": "realtime"}, params) == "realtime"
