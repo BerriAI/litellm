@@ -11,19 +11,21 @@ instead, so the route table is complete before the first request.
 import asyncio
 import importlib
 import os
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Protocol
 
 from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Lifespan, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
+from litellm.proxy.route_metadata import RouteCategory, include_router, mark_routes
 from litellm.proxy.route_priority import (
     builtin_pass_through_routes_first,
     configured_pass_through_routes_first,
@@ -34,16 +36,57 @@ if TYPE_CHECKING:
     from fastapi import APIRouter, FastAPI
 
 
-def _include_router(attr_name: str = "router") -> Callable[["FastAPI", object], None]:
+class _RouterModule(Protocol):
+    @property
+    def router(self) -> "APIRouter": ...
+
+
+class _ClaudeCodeMarketplaceModule(Protocol):
+    @property
+    def claude_code_marketplace_router(self) -> "APIRouter": ...
+
+
+class _ScimModule(Protocol):
+    @property
+    def scim_router(self) -> "APIRouter": ...
+
+
+class _AsgiAppModule(Protocol):
+    @property
+    def app(self) -> ASGIApp: ...
+
+
+def _module_router(module: object) -> "APIRouter":
+    return require_attributes(module, _RouterModule, "router").router
+
+
+def _claude_code_marketplace_router(module: object) -> "APIRouter":
+    marketplace_module: Final = require_attributes(
+        module, _ClaudeCodeMarketplaceModule, "claude_code_marketplace_router"
+    )
+    return marketplace_module.claude_code_marketplace_router
+
+
+def _scim_router(module: object) -> "APIRouter":
+    return require_attributes(module, _ScimModule, "scim_router").scim_router
+
+
+def _module_app(module: object) -> ASGIApp:
+    return require_attributes(module, _AsgiAppModule, "app").app
+
+
+def _include_router(
+    router_of: Callable[[object], "APIRouter"] = _module_router,
+) -> Callable[["FastAPI", object], None]:
     def _register(app: "FastAPI", module: object) -> None:
-        app.include_router(getattr(module, attr_name))
+        app.include_router(router_of(module))
 
     return _register
 
 
-def _mount_app(prefix: str, attr_name: str = "app") -> Callable[["FastAPI", object], None]:
+def _mount_app(prefix: str, app_of: Callable[[object], ASGIApp] = _module_app) -> Callable[["FastAPI", object], None]:
     def _register(app: "FastAPI", module: object) -> None:
-        app.mount(path=prefix, app=getattr(module, attr_name))
+        app.mount(path=prefix, app=app_of(module))
 
     return _register
 
@@ -62,7 +105,8 @@ class LazyFeature:
     name: str
     module_path: str
     path_prefixes: tuple[str, ...]
-    register_fn: Callable[["FastAPI", object], None] = field(default_factory=lambda: _include_router("router"))
+    route_category: RouteCategory | None = None
+    register_fn: Callable[["FastAPI", object], None] = field(default_factory=lambda: _include_router(_module_router))
     # For routes whose path has a leading parameter (e.g. /{server}/authorize)
     # — startswith can't match those, so the matcher also checks endswith.
     path_suffixes: tuple[str, ...] = ()
@@ -77,6 +121,7 @@ class LazyFeature:
 LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
     LazyFeature(
         name="guardrails",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.guardrails.guardrail_endpoints",
         path_prefixes=(
             "/guardrails",
@@ -87,32 +132,38 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
     ),
     LazyFeature(
         name="policies",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.management_endpoints.policy_endpoints",
         # Trailing slash to avoid matching /policies/... (policy_engine).
         path_prefixes=("/policy/", "/utils/test_policies_and_guardrails"),
     ),
     LazyFeature(
         name="policy_engine",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.policy_engine.policy_endpoints",
         path_prefixes=("/policies",),
     ),
     LazyFeature(
         name="policy_resolve",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.policy_engine.policy_resolve_endpoints",
         path_prefixes=("/policies/resolve", "/policies/attachments/estimate-impact"),
     ),
     LazyFeature(
         name="agents",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.agent_endpoints.endpoints",
         path_prefixes=("/v1/agents", "/agents", "/agent/"),
     ),
     LazyFeature(
         name="gemini_agents",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.google_endpoints.agents_endpoints",
         path_prefixes=("/v1beta/agents",),
     ),
     LazyFeature(
         name="a2a",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.agent_endpoints.a2a_endpoints",
         # ``/v1/a2a/{agent_id}/message/send`` and ``/message/stream`` are caught via suffixes so the
         # ``/v1/a2a`` prefix doesn't subsume the discover prefix below.
@@ -121,22 +172,26 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
     ),
     LazyFeature(
         name="a2a_registration",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.a2a.endpoints",
         path_prefixes=("/v1/a2a/discover",),
     ),
     LazyFeature(
         name="vector_stores",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.vector_store_endpoints.endpoints",
         path_prefixes=("/v1/vector_stores", "/vector_stores", "/v1/indexes"),
     ),
     LazyFeature(
         name="vector_store_management",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.vector_store_endpoints.management_endpoints",
         # Trailing slash to avoid matching /vector_stores/... (vector_stores).
         path_prefixes=("/vector_store/", "/v1/vector_store/"),
     ),
     LazyFeature(
         name="vector_store_files",
+        route_category=RouteCategory.INFERENCE,
         # Routes appear under both /v1/vector_stores/{id}/files and the
         # un-versioned form, so both prefixes must trigger the load.
         module_path="litellm.proxy.vector_store_files_endpoints.endpoints",
@@ -144,16 +199,19 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
     ),
     LazyFeature(
         name="tools",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.management_endpoints.tool_management_endpoints",
         path_prefixes=("/v1/tool", "/tool"),
     ),
     LazyFeature(
         name="model_insights",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.management_endpoints.model_insights_endpoints",
         path_prefixes=("/model-insights",),
     ),
     LazyFeature(
         name="search_tools",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.search_endpoints.search_tool_management",
         path_prefixes=("/search_tools",),
     ),
@@ -161,6 +219,7 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
     # streaming sub-app at /mcp.
     LazyFeature(
         name="mcp_management",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.management_endpoints.mcp_management_endpoints",
         path_prefixes=("/v1/mcp/",),
     ),
@@ -172,6 +231,7 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         # /.well-known/oauth-authorization-server: the root document is the
         # gateway's own authorization server metadata (token endpoint /token).
         name="mcp_discoverable",
+        route_category=RouteCategory.AUTH,
         module_path="litellm.proxy.mcp_server.discoverable_endpoints",
         path_prefixes=(
             "/oauth/client-metadata.json",
@@ -194,11 +254,13 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         # No /mcp/oauth prefix here: the mounted /mcp sub-app would
         # shadow it, and there are no actual routes there anyway.
         name="mcp_byok_oauth",
+        route_category=RouteCategory.AUTH,
         module_path="litellm.proxy.mcp_server.byok_oauth_endpoints",
         path_prefixes=("/v1/mcp/oauth", "/.well-known/oauth-"),
     ),
     LazyFeature(
         name="mcp_rest",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.mcp_server.rest_endpoints",
         path_prefixes=("/mcp-rest",),
     ),
@@ -206,23 +268,39 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         # Hardcoded /mcp matches BASE_MCP_ROUTE; importing the constant
         # here would defeat lazy loading.
         name="mcp_app",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.mcp_server.server",
         path_prefixes=("/mcp",),
-        register_fn=_mount_app("/mcp", attr_name="app"),
+        register_fn=_mount_app("/mcp", app_of=_module_app),
         persistent_swagger_stub=True,
     ),
     LazyFeature(
         name="config_overrides",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.management_endpoints.config_override_endpoints",
         path_prefixes=("/config_overrides",),
     ),
     LazyFeature(
         name="codex_passthrough",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.pass_through_endpoints.codex_passthrough_endpoints",
         path_prefixes=("/backend-api/codex/",),
     ),
     LazyFeature(
+        name="antigravity_subscription",
+        route_category=RouteCategory.INFERENCE,
+        module_path="litellm.proxy.pass_through_endpoints.antigravity_subscription",
+        path_prefixes=("/antigravity/code-assist/",),
+    ),
+    LazyFeature(
+        name="cursor_cli_passthrough",
+        route_category=RouteCategory.INFERENCE,
+        module_path="litellm.proxy.pass_through_endpoints.cursor_cli_passthrough_endpoints",
+        path_prefixes=("/cursor-cli/",),
+    ),
+    LazyFeature(
         name="llm_passthrough",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints",
         path_prefixes=(
             "/anthropic/",
@@ -247,7 +325,6 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
             "/openai_passthrough/",
             "/tinyfish/",
             "/transcribe",
-            "/typesafe/",
             "/eu_jev/",
             "/laya/",
             "/bespoke/",
@@ -260,84 +337,106 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
     ),
     LazyFeature(
         name="realtime",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.realtime_endpoints.endpoints",
         path_prefixes=("/openai/v1/realtime", "/v1/realtime", "/realtime"),
     ),
     LazyFeature(
+        name="live_sessions",
+        route_category=RouteCategory.INFERENCE,
+        module_path="litellm.proxy.realtime_endpoints.live_endpoints",
+        path_prefixes=("/openai/v1/live", "/v1/live", "/live"),
+    ),
+    LazyFeature(
         name="anthropic_passthrough",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.anthropic_endpoints.endpoints",
         path_prefixes=("/v1/messages", "/anthropic", "/api/event_logging"),
     ),
     LazyFeature(
         name="anthropic_skills",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.anthropic_endpoints.skills_endpoints",
         path_prefixes=("/v1/skills", "/skills"),
     ),
     LazyFeature(
         name="claude_code_gateway",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.anthropic_endpoints.gateway_endpoints",
         path_prefixes=("/claude_code_gateway",),
     ),
     LazyFeature(
         name="langfuse_passthrough",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.vertex_ai_endpoints.langfuse_endpoints",
         path_prefixes=("/langfuse",),
     ),
     LazyFeature(
         name="evals",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.openai_evals_endpoints.endpoints",
         path_prefixes=("/v1/evals", "/evals"),
     ),
     LazyFeature(
         name="decisions",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.decisions_endpoints.endpoints",
         path_prefixes=("/v1/decisions", "/decisions", "/v1/systemone", "/systemone", "/v1/extraction", "/extraction"),
     ),
     LazyFeature(
         name="skill_hub",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.discovery_endpoints.skill_hub_endpoints",
         path_prefixes=("/skill-hub",),
         register_fn=_include_skill_hub,
     ),
     LazyFeature(
         name="claude_code_marketplace",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.anthropic_endpoints.claude_code_endpoints",
         path_prefixes=("/claude-code",),
-        register_fn=_include_router("claude_code_marketplace_router"),
+        register_fn=_include_router(_claude_code_marketplace_router),
     ),
     LazyFeature(
         name="scim",
+        route_category=RouteCategory.SCIM,
         module_path="litellm.proxy.management_endpoints.scim.scim_v2",
         path_prefixes=("/scim",),
-        register_fn=_include_router("scim_router"),
+        register_fn=_include_router(_scim_router),
     ),
     LazyFeature(
         name="cloudzero",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.spend_tracking.cloudzero_endpoints",
         path_prefixes=("/cloudzero",),
     ),
     LazyFeature(
         name="vantage",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.spend_tracking.vantage_endpoints",
         path_prefixes=("/vantage",),
     ),
     LazyFeature(
         name="prompts",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.prompts.prompt_endpoints",
         path_prefixes=("/prompts", "/utils/dotprompt_json_converter"),
     ),
     LazyFeature(
         name="jwt_mappings",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.management_endpoints.jwt_key_mapping_endpoints",
         path_prefixes=("/jwt/key/mapping",),
     ),
     LazyFeature(
         name="compliance",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.management_endpoints.compliance_endpoints",
         path_prefixes=("/compliance",),
     ),
     LazyFeature(
         name="access_groups",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.management_endpoints.access_group_endpoints",
         path_prefixes=("/access_group", "/v1/access_group", "/v1/unified_access_group"),
     ),
@@ -357,13 +456,13 @@ class LazyFeatureMiddleware:
         self.app = app
         self._fastapi_app = fastapi_app
         self._features = features
-        # SERVER_ROOT_PATH is a process-startup env var, cache the normalized
-        # form once instead of recomputing per request. Lazy import to avoid
+        # SERVER_ROOT_PATH is a process-startup env var, cache it
+        # once instead of recomputing per request. Lazy import to avoid
         # pulling proxy.utils into this module's import graph at startup
         # (proxy_server imports both).
         from litellm.proxy.utils import get_server_root_path
 
-        self._root_path = get_server_root_path().rstrip("/")
+        self._root_path = get_server_root_path()
         # Loaded set / per-feature locks live on app.state so the warm endpoint
         # and the middleware share them — preventing duplicate registrations
         # when both paths fire for the same feature.
@@ -388,7 +487,7 @@ class LazyFeatureMiddleware:
             # resolves SERVER_ROOT_PATHS prefixes there per request. The
             # `+ "/"` boundary prevents false-positive matches (e.g. /apiv2
             # against root /api); a pre-stripped path is left alone.
-            root_path: Final = str(_scope_value(scope, "root_path")).rstrip("/") or self._root_path
+            root_path: Final = str(_scope_value(scope, "root_path")) or self._root_path
             if root_path and path.startswith(root_path + "/"):
                 path = path[len(root_path) :]  # rebind-ok: local strip after the boundary check above
             for feat in self._features:
@@ -404,12 +503,24 @@ def _scope_value(scope: Mapping[str, object], key: str) -> object:
     return scope.get(key, "")
 
 
+class _LazySlotsState(Protocol):
+    @property
+    def lazy_slots(self) -> Mapping[str, BaseRoute | None]: ...
+
+
+class _LazyRoutesState(Protocol):
+    @property
+    def lazy_routes(self) -> Mapping[str, tuple[BaseRoute, ...]]: ...
+
+
 def _lazy_slots(app: "FastAPI") -> Mapping[str, BaseRoute | None]:
-    return app.state.lazy_slots if hasattr(app.state, "lazy_slots") else MappingProxyType({})
+    state: Final = app.state
+    return state.lazy_slots if has_attributes(state, _LazySlotsState, "lazy_slots") else MappingProxyType({})
 
 
 def _lazy_routes(app: "FastAPI") -> Mapping[str, tuple[BaseRoute, ...]]:
-    return app.state.lazy_routes if hasattr(app.state, "lazy_routes") else MappingProxyType({})
+    state: Final = app.state
+    return state.lazy_routes if has_attributes(state, _LazyRoutesState, "lazy_routes") else MappingProxyType({})
 
 
 def reserve_lazy_slot(app: "FastAPI", name: str, features: tuple[LazyFeature, ...] = LAZY_FEATURES) -> None:
@@ -519,14 +630,18 @@ def _lazy_lock(app: "FastAPI", module_path: str) -> asyncio.Lock:
     return locks.setdefault(module_path, asyncio.Lock())
 
 
-def _register_feature(app: "FastAPI", feat: LazyFeature, module: object, features: tuple[LazyFeature, ...]) -> None:
+def register_feature_routes(app: "FastAPI", feat: LazyFeature, module: object) -> tuple[BaseRoute, ...]:
     routes_before: Final = frozenset(id(route) for route in app.router.routes)
     feat.register_fn(app, module)
+    added: Final = tuple(route for route in app.router.routes if id(route) not in routes_before)
+    if feat.route_category is not None:
+        mark_routes(added, feat.route_category)
+    return added
+
+
+def _register_feature(app: "FastAPI", feat: LazyFeature, module: object, features: tuple[LazyFeature, ...]) -> None:
     lazy_routes: Final[Mapping[str, tuple[BaseRoute, ...]]] = MappingProxyType(
-        {
-            **_lazy_routes(app),
-            feat.module_path: tuple(route for route in app.router.routes if id(route) not in routes_before),
-        }
+        {**_lazy_routes(app), feat.module_path: register_feature_routes(app, feat, module)}
     )
     app.state.lazy_routes = lazy_routes  # rebind-ok: the app owns the record of which routes each feature added
     app.router.routes[:] = _route_table(  # rebind-ok: the app owns its route table
@@ -568,7 +683,7 @@ def attach_lazy_features(app: "FastAPI", features: tuple[LazyFeature, ...] = LAZ
     if lazy_routes_disabled():
         app.router.lifespan_context = _register_all_on_startup(app.router.lifespan_context, features)
         return
-    app.include_router(_make_warmup_router(app, features))
+    include_router(app, _make_warmup_router(app, features), RouteCategory.DATAPLANE_LOCAL)
     app.add_middleware(LazyFeatureMiddleware, fastapi_app=app, features=features)
 
 
@@ -669,6 +784,22 @@ def loaded_lazy_modules(app: "FastAPI") -> frozenset[str]:
     return frozenset(m for m in loaded if isinstance(m, str))
 
 
+class _SnapshotLookup(Protocol):
+    def get(self, key: str, default: object = None, /) -> object: ...
+
+
+class _SnapshotEntries(Protocol):
+    def items(self) -> Iterable[tuple[object, object]]: ...
+
+
+def _snapshot_child(node: object, key: str, default: object) -> object:
+    return require_attributes(node, _SnapshotLookup, "get").get(key, default)
+
+
+def _snapshot_entries(node: object) -> Iterable[tuple[object, object]]:
+    return require_attributes(node, _SnapshotEntries, "items").items()
+
+
 def inject_lazy_stubs(
     schema: dict,
     loaded_modules: AbstractSet[str],
@@ -689,11 +820,13 @@ def inject_lazy_stubs(
             if feat.module_path in loaded_modules and not feat.persistent_swagger_stub:
                 continue
 
-            fragment = (snapshot or {}).get(feat.name)
+            fragment = require_attributes(snapshot, _SnapshotLookup, "get").get(feat.name) if snapshot else None
             if fragment:
-                for p, ops in fragment.get("paths", {}).items():
+                for p, ops in _snapshot_entries(_snapshot_child(fragment, "paths", {})):
                     paths.setdefault(p, ops)
-                for name, sch in fragment.get("components", {}).get("schemas", {}).items():
+                for name, sch in _snapshot_entries(
+                    _snapshot_child(_snapshot_child(fragment, "components", {}), "schemas", {})
+                ):
                     schemas.setdefault(name, sch)
                 continue
 

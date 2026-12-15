@@ -1,3 +1,4 @@
+import { proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { getProxyBaseUrl, getGlobalLitellmHeaderName, deriveErrorMessage, handleError } from "@/components/networking";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -12,6 +13,7 @@ export interface AccessGroupUpdateParams {
   access_mcp_server_ids?: string[];
   access_agent_ids?: string[];
   access_skill_names?: string[];
+  access_vector_store_ids?: string[];
   assigned_team_ids?: string[];
   assigned_key_ids?: string[];
 }

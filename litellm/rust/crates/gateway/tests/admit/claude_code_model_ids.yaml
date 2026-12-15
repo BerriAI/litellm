@@ -1,0 +1,92 @@
+# Claude Code calls a model by the id `/v1/models` lists for it: a route not named after Claude in
+# hex behind `claude-router-`, and a route with a million-token window marked `[1m]`. The gateway
+# reads the id back as the route it stands for before it authenticates, as Python's auth does, so a
+# JWT's team is picked by that route and every check and the Rust call see it. A route that owns
+# the id as written keeps it, and an id no route stands for goes to Python, which refuses it.
+enterprise: true
+
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+    - model_name: fast-model
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+      model_info:
+        id: fast-a
+    - model_name: claude-router-666f6f
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  router_settings:
+    model_group_alias:
+      speedy: fast-model
+  general_settings:
+    master_key: gateway-key
+    enable_jwt_auth: true
+    litellm_jwtauth:
+      team_ids_jwt_field: groups
+
+teams:
+  team-fast: {models: [fast-model]}
+  team-other: {models: [claude]}
+
+requests:
+  - name: a route in hex
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-router-666173742d6d6f64656c, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a route in hex marked for a million tokens
+    headers: {authorization: Bearer gateway-key}
+    body: {model: "claude-router-666173742d6d6f64656c[1m]", max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a route named after claude marked for a million tokens
+    headers: {authorization: Bearer gateway-key}
+    body: {model: "claude[1M]", max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: an alias in hex
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-router-737065656479, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a deployment id, which the gateway sends to Python
+    headers: {authorization: Bearer gateway-key}
+    body: {model: fast-a, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+
+  - name: a deployment id in hex, sent to Python as the id itself is
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-router-666173742d61, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+
+  - name: a route that owns an id in hex as written
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-router-666f6f, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a name no route has, in hex
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-router-6e6f7065, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: unknown_model
+
+  - name: a route in hex spelled in capitals
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-router-666173742D6D6F64656C, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: unknown_model
+
+  - name: a JWT whose team is picked by the route a hex id stands for
+    jwt: {claims: {groups: [team-other, team-fast]}}
+    body: {model: claude-router-666173742d6d6f64656c, max_tokens: 16, messages: []}
+    expect: rust

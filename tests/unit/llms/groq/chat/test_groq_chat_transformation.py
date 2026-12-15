@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 import litellm
-from litellm.litellm_core_utils.llm_cost_calc.tool_call_cost_tracking import (
+from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
@@ -207,6 +207,13 @@ class TestGroqWebSearchUsageSignal:
         model_response = litellm.ModelResponse()
         GroqChatConfig()._add_web_search_usage(model_response=model_response)
         assert getattr(model_response, "usage", None) is None
+
+
+def test_reply_without_service_tier_is_reported_as_auto():
+    reply_without_tier: Final = {k: v for k, v in _searched_groq_response(None).items() if k != "service_tier"}
+    response: Final = _groq_completion_with_mocked_response(reply_without_tier)
+    assert response.service_tier == "auto"
+    assert response.choices[0].message.content == "Top headline: example"
 
 
 @pytest.mark.parametrize(
