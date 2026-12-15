@@ -500,6 +500,27 @@ def test_build_responses_kwargs_asks_openai_for_encrypted_reasoning_without_thin
     assert "reasoning" not in responses_kwargs
 
 
+@pytest.mark.parametrize(
+    "model, provider, asks_for_encrypted_reasoning",
+    [
+        ("openai/gpt-4o-mini", "openai", False),
+        ("azure/gpt-4o-mini", "azure", False),
+        ("openai/gpt-5.6-luna", "openai", True),
+        ("openai/my-unlisted-deployment", "openai", True),
+    ],
+)
+def test_build_responses_kwargs_asks_for_encrypted_reasoning_unless_the_model_is_known_not_to_reason(
+    model: str, provider: str, asks_for_encrypted_reasoning: bool
+) -> None:
+    responses_kwargs: Final = _build_responses_kwargs(
+        max_tokens=1024,
+        messages=MESSAGES,
+        model=model,
+        extra_kwargs={"custom_llm_provider": provider},
+    )
+    assert ("reasoning.encrypted_content" in responses_kwargs.get("include", [])) == asks_for_encrypted_reasoning
+
+
 def test_build_responses_kwargs_skips_include_for_a_responses_provider_that_rejects_it():
     responses_kwargs = _build_responses_kwargs(
         max_tokens=1024,

@@ -53,7 +53,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
 )
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat
-from litellm.utils import ProviderConfigManager
+from litellm.utils import ProviderConfigManager, is_known_non_reasoning_model
 
 from ..adapters.handler import (
     context_management_explicitly_dropped,
@@ -289,7 +289,11 @@ def _provider_returns_encrypted_reasoning(model: str, custom_llm_provider: objec
     )
     provider_model: Final = local_model_name(model, provider)
     responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(provider, provider_model)
-    return responses_config is not None and "include" in responses_config.get_supported_openai_params(provider_model)
+    return (
+        responses_config is not None
+        and "include" in responses_config.get_supported_openai_params(provider_model)
+        and not is_known_non_reasoning_model(provider_model, provider)
+    )
 
 
 def _reads_prompt_cache_breakpoint(model: str, forwarded_kwargs: Mapping[str, object]) -> bool:
