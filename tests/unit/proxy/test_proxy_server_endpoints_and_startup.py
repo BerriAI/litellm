@@ -2224,7 +2224,9 @@ async def test_proxy_startup_stops_when_the_requested_migration_fails(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_proxy_startup_stops_when_the_requested_salt_key_migration_fails(monkeypatch, tmp_path, caplog):
+async def test_proxy_startup_stops_when_the_requested_salt_key_migration_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     from fastapi import FastAPI
 
     from litellm.proxy.proxy_server import proxy_startup_event
@@ -2244,7 +2246,7 @@ async def test_proxy_startup_stops_when_the_requested_salt_key_migration_fails(m
         async with proxy_startup_event(FastAPI()):
             pass
 
-    notices = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
     assert len(notices) == 1
     assert "Could not migrate stored values from the LITELLM_MIGRATE_FROM_SALT_KEY key" in notices[0]
     assert prisma.disconnect_calls == 1
@@ -2252,8 +2254,8 @@ async def test_proxy_startup_stops_when_the_requested_salt_key_migration_fails(m
 
 @pytest.mark.asyncio
 async def test_proxy_startup_says_a_lingering_migrate_from_salt_key_variable_can_be_deleted(
-    monkeypatch, tmp_path, caplog
-):
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     from fastapi import FastAPI
 
     from litellm.proxy.proxy_server import proxy_startup_event
@@ -2267,7 +2269,7 @@ async def test_proxy_startup_says_a_lingering_migrate_from_salt_key_variable_can
         async with proxy_startup_event(FastAPI()):
             pass
 
-    notices = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
     assert len(notices) == 1
     assert "you may now delete LITELLM_MIGRATE_FROM_SALT_KEY" in notices[0]
 
