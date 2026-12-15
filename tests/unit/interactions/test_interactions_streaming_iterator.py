@@ -435,10 +435,31 @@ async def test_opted_in_stream_still_delivers_a_final_event_it_cannot_price(monk
     assert usage == _COMPLETED_USAGE
 
 
+_NO_TOKENS: Final = {"total_tokens": 0, "total_input_tokens": 0, "total_output_tokens": 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("iterator_cls", [InteractionsAPIStreamingIterator, SyncInteractionsAPIStreamingIterator])
+async def test_opted_in_stream_reports_no_cost_for_a_priced_model_that_billed_no_tokens(
+    iterator_cls: type[InteractionsAPIStreamingIterator] | type[SyncInteractionsAPIStreamingIterator],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "include_cost_in_streaming_usage", True)
+
+    usage, _, _ = await _streamed_terminal_usage(
+        iterator_cls,
+        {"event_type": "interaction.completed", "interaction": {"status": "completed", "usage": _NO_TOKENS}},
+        {},
+    )
+
+    assert usage == _NO_TOKENS
+
+
 class _HandOffExecutor:
     def __init__(self) -> None:
         self.handed_off = False
         self.priced_after_hand_off: tuple[bool, ...] = ()
+        self.cost_details_at_hand_off: tuple[object, ...] = ()
 
     def submit(self, *_args: object, **_kwargs: object) -> None:
         self.handed_off = True
@@ -467,7 +488,11 @@ def test_sync_stream_prices_its_final_event_before_the_spend_handler_gets_the_lo
         hand_off.priced_after_hand_off = (*hand_off.priced_after_hand_off, hand_off.handed_off)
         return price(*args, **kwargs)
 
+    async def recording_async_handler(*_args: object, **_kwargs: object) -> None:
+        hand_off.cost_details_at_hand_off = (*hand_off.cost_details_at_hand_off, logging_obj.cost_breakdown)
+
     monkeypatch.setattr(logging_obj, "response_cost_calculator", recording_price)
+    monkeypatch.setattr(logging_obj, "async_success_handler", recording_async_handler)
     terminal_event: Final = {
         "event_type": "interaction.completed",
         "interaction": {"status": "completed", "usage": _COMPLETED_USAGE},
@@ -485,3 +510,4 @@ def test_sync_stream_prices_its_final_event_before_the_spend_handler_gets_the_lo
     assert terminal.interaction is not None and terminal.interaction["usage"]["cost"] > 0
     assert hand_off.handed_off is True
     assert hand_off.priced_after_hand_off and not any(hand_off.priced_after_hand_off)
+    assert hand_off.cost_details_at_hand_off == (None,)
