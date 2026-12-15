@@ -20568,6 +20568,9 @@ def test_team_logging_shape_preserves_empty_and_previously_accepted_object_confi
         (["group-X"], ["all-proxy-models"], False),
         (["model-A"], ["group-X"], False),
         (["openai/*"], ["openai/gpt-4o-mini"], True),
+        (["openai/*"], ["openai/*"], True),
+        (["openai/*"], ["openai/|*"], False),
+        (["openai/*"], ["openai/gpt-*"], False),
     ],
     ids=[
         "concrete-model-in-org-access-group",
@@ -20577,6 +20580,9 @@ def test_team_logging_shape_preserves_empty_and_previously_accepted_object_confi
         "all-proxy-models-rejected-under-restricted-org",
         "group-rejected-when-org-only-lists-concrete-model",
         "wildcard-org-model-allows-matching-model",
+        "exact-wildcard-org-model-allowed",
+        "crafted-regex-wildcard-rejected",
+        "sub-wildcard-not-exact-in-org-rejected",
     ],
 )
 async def test_check_org_team_limits_expands_org_access_groups(

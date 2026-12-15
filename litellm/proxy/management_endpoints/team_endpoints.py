@@ -1405,10 +1405,15 @@ async def _check_org_team_limits(
             pass
         else:
             for m in data.models:
-                if not isinstance(m, str) or not check_model_access_helper(
-                    model=m,
-                    llm_router=llm_router,
-                    models=org_table.models,
+                is_wildcard_mismatch = isinstance(m, str) and "*" in m and m not in org_table.models
+                if (
+                    not isinstance(m, str)
+                    or is_wildcard_mismatch
+                    or not check_model_access_helper(
+                        model=m,
+                        llm_router=llm_router,
+                        models=org_table.models,
+                    )
                 ):
                     raise HTTPException(
                         status_code=400,
