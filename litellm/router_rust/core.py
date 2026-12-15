@@ -149,6 +149,7 @@ from litellm.router_rust.invoke.streaming import (
     FirstOutputMissed,
     StreamAttempt,
     answered_before,
+    answered_before_sync,
     close_unclaimed_attempt_stream,
     close_unclaimed_attempt_stream_sync,
     continuation_flag,
@@ -156,6 +157,7 @@ from litellm.router_rust.invoke.streaming import (
     first_output_deadline,
     first_output_deadline_sync,
     first_output_expiry,
+    first_output_expiry_sync,
     is_cached_stream_response,
     open_attempt_stream,
     open_attempt_stream_sync,
@@ -6139,7 +6141,10 @@ class _Driver:
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
             first_output: Final = first_output_deadline_sync(self._op, self._request, call.kwargs)
-            answered: Final = self._core._host.invoke(call.host_op)(**bounded)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
+            invoke: Final = self._core._host.invoke(call.host_op)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
+            answered: Final = answered_before_sync(lambda: invoke(**bounded), first_output)
+            if isinstance(answered, FirstOutputMissed):
+                raise first_output_expiry_sync(self._stream_attempt(step, call.kwargs), answered)
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
             if inspect.isawaitable(answered):

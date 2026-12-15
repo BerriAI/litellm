@@ -33,6 +33,7 @@ import dataclasses
 import itertools
 import json
 import math
+import socket
 import threading
 import time
 import traceback
@@ -65,8 +66,10 @@ from typing import (
 )
 
 import anyio
+import httpcore
 import httpx
 from anyio.to_thread import run_sync
+from openai import Stream as OpenAIStream
 
 import litellm
 import litellm.exceptions as litellm_exceptions
@@ -92,14 +95,17 @@ from litellm.litellm_core_utils.on_end_byte_stream import StreamClosedEarly, Str
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import chunk_has_reported_usage
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.total_deadline import TotalDeadline, under_total_deadline
+from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamIterator
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields, is_signed_or_visible_thinking_block
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
+from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCleanup,
     AsyncStreamCloser,
     SupportsAclose,
     SupportsClose,
     SyncStreamCleanup,
+    SyncStreamThatClosesItsResponse,
     aclose_if_supported,
     close_async_stream,
     close_if_supported,
@@ -681,9 +687,14 @@ class _FirstOutputReadAbandoned(BaseException):
     pass
 
 
-def _call_before(call: Callable[[], _ItemT], deadline: float, close_abandoned: Callable[[], None]) -> _ItemT:
+def _call_before(
+    call: Callable[[], _ItemT],
+    deadline: float,
+    cut: Callable[[], None],
+    close_late: Callable[[_ItemT | None], None],
+) -> _ItemT:
     if deadline - time.monotonic() <= 0:
-        close_abandoned()
+        close_late(None)
         raise _FirstOutputReadAbandoned
     answer: Final[concurrent.futures.Future[_ItemT]] = concurrent.futures.Future()
 
@@ -694,18 +705,50 @@ def _call_before(call: Callable[[], _ItemT], deadline: float, close_abandoned: C
             if answer.set_running_or_notify_cancel():
                 answer.set_exception(error)
             else:
-                close_abandoned()
+                close_late(None)
             return
         if answer.set_running_or_notify_cancel():
             answer.set_result(value)
         else:
-            close_abandoned()
+            close_late(value)
 
     threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
     _ = concurrent.futures.wait((answer,), timeout=max(0.0, deadline - time.monotonic()))
     if answer.cancel():
+        cut()
         raise _FirstOutputReadAbandoned
     return answer.result()
+
+
+def _nothing_to_cut() -> None:
+    return None
+
+
+def _source_response(source: object) -> httpx.Response | None:
+    match source:
+        case OpenAIStream():
+            return source.response
+        case AnthropicStreamIterator():
+            return source.response
+        case BaseModelResponseIterator():
+            return source.http_response
+        case SyncStreamThatClosesItsResponse():
+            return source.response
+        case _:
+            return None
+
+
+def _shut_down_connection(source: object) -> None:
+    response: Final = _source_response(source)
+    if response is None:
+        return
+    network_stream: Final[object] = response.extensions.get("network_stream")
+    if not isinstance(network_stream, httpcore.NetworkStream):
+        return
+    connection: Final = cast("object", network_stream.get_extra_info("socket"))  # cast-ok: httpcore returns Any
+    if isinstance(connection, socket.socket):
+        with contextlib.suppress(OSError):
+            socket.socket.shutdown(connection, socket.SHUT_RDWR)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -715,7 +758,12 @@ class _FirstOutputGate:
     stream: CustomStreamWrapper
 
     def __next__(self) -> object:
-        return _call_before(lambda: next(self.source), self.deadline, self.stream.close)
+        return _call_before(
+            lambda: next(self.source),
+            self.deadline,
+            lambda: _shut_down_connection(self.source),
+            lambda _late: self.stream.close(),
+        )
 
     def close(self) -> None:
         close_if_supported(self.source)
@@ -726,7 +774,7 @@ def _read_through_gate(stream: CustomStreamWrapper, deadline: float) -> _FirstCh
         stream.fetch_sync_stream()
 
     if stream.completion_stream is None and stream.make_call is not None:  # pyright: ignore[reportUnknownMemberType]  # untyped attributes
-        _call_before(fetch, deadline, stream.close)
+        _call_before(fetch, deadline, _nothing_to_cut, lambda _late: stream.close())
     source: Final = cast("object", stream.completion_stream)  # cast-ok: an untyped attribute
     if not isinstance(source, Iterator):
         return _read_until(iter(stream), _chat_chunk_is_output)
@@ -746,7 +794,9 @@ def _read_first_output_sync(
     except _FirstOutputReadAbandoned:
         raise _mid_stream_retry_trigger(
             _first_output_expiry_logged(
-                attempt, first_output.seconds, lambda timeout: _log_first_output_miss_sync(stream, timeout)
+                attempt,
+                first_output.seconds,
+                lambda timeout: _log_first_output_miss_sync(stream.logging_obj, stream.partial_response(), timeout),
             )
         ) from None
     except MidStreamFallbackError as e:
@@ -3067,6 +3117,17 @@ def first_output_deadline_sync(
     return None if seconds is None else FirstOutputDeadline(seconds=seconds, at=time.monotonic() + seconds)
 
 
+def answered_before_sync(
+    call: Callable[[], _ItemT], deadline: FirstOutputDeadline | None
+) -> "_ItemT | FirstOutputMissed":
+    if deadline is None:
+        return call()
+    try:
+        return _call_before(call, deadline.at, _nothing_to_cut, close_if_supported)
+    except _FirstOutputReadAbandoned:
+        return FirstOutputMissed(deadline)
+
+
 async def answered_before(
     pending: Awaitable[_ItemT], deadline: FirstOutputDeadline | None
 ) -> "_ItemT | FirstOutputMissed":
@@ -3133,9 +3194,11 @@ def _log_first_output_miss(attempt: StreamAttempt, timeout: Exception, cut_strea
     )
 
 
-def _log_first_output_miss_sync(stream: CustomStreamWrapper, timeout: Exception) -> None:
-    logging_obj: Final = stream.logging_obj
-    partial: Final = stream.partial_response()
+def _log_first_output_miss_sync(logging_obj: object, partial: object, timeout: Exception) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+    if not isinstance(logging_obj, LiteLLMLogging):
+        return
     if isinstance(partial, ModelResponse):
         logging_obj.record_assembled_response_for_failure(partial)
     logging_obj.clear_completion_start_time()
@@ -3144,6 +3207,16 @@ def _log_first_output_miss_sync(stream: CustomStreamWrapper, timeout: Exception)
 
 def first_output_expiry(attempt: StreamAttempt, missed: FirstOutputMissed) -> Exception:
     return _mid_stream_retry_trigger(_first_output_expired(attempt, missed.deadline.seconds, None))
+
+
+def first_output_expiry_sync(attempt: StreamAttempt, missed: FirstOutputMissed) -> Exception:
+    return _mid_stream_retry_trigger(
+        _first_output_expiry_logged(
+            attempt,
+            missed.deadline.seconds,
+            lambda timeout: _log_first_output_miss_sync(attempt.kwargs.get("litellm_logging_obj"), None, timeout),
+        )
+    )
 
 
 async def open_attempt_stream(

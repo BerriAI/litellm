@@ -1,4 +1,7 @@
 import asyncio
+import queue
+import select
+import socket
 import threading
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
@@ -8,11 +11,13 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
 
 import anyio
+import httpcore
 import httpx
 import pytest
 import pytest_asyncio
-from openai import AsyncOpenAI, AsyncStream
+from openai import AsyncOpenAI, AsyncStream, OpenAI, Stream
 from openai.types import ImageGenCompletedEvent
+from openai.types.chat import ChatCompletionChunk
 from openai.types.audio import TranscriptionStreamEvent
 
 import litellm
@@ -33,6 +38,9 @@ from litellm.interactions.streaming_iterator import (
 from litellm.litellm_core_utils.audio_utils.transcription_streaming import LoggingAsyncTranscriptionStream
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamIterator
+from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
+from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamThatClosesItsResponse,
     SupportsAclose,
@@ -1170,7 +1178,7 @@ def _chat_attempt(stream_attempt: StreamAttempt, caller: bool = False) -> Stream
 
 
 def _cached_chat_stream(
-    source: Iterator[ModelResponseStream] | str | None, fetch: object = None, provider: str = "cached_response"
+    source: object, fetch: object = None, provider: str = "cached_response"
 ) -> CustomStreamWrapper:
     return CustomStreamWrapper(
         completion_stream=source,
@@ -1236,6 +1244,112 @@ def test_a_sync_chat_stream_missing_its_first_output_deadline_raises_a_marked_ti
         assert not held.closed.is_set()
     release.set()
     assert held.closed.wait(timeout=5)
+
+
+class _ConnectionBody(httpx.SyncByteStream):
+    def __init__(self, connection: socket.socket) -> None:
+        self._connection: Final = connection
+        self.closed: Final = threading.Event()
+
+    def __iter__(self) -> Iterator[bytes]:
+        while chunk := self._connection.recv(65536):
+            yield chunk
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+class _ConnectionStream(httpcore.NetworkStream):
+    def __init__(self, connection: socket.socket) -> None:
+        self._connection: Final = connection
+
+    def get_extra_info(self, info: str) -> object:
+        return self._connection if info == "socket" else None
+
+
+def _response_over(body: _ConnectionBody, connection: socket.socket | None) -> httpx.Response:
+    return httpx.Response(
+        200,
+        stream=body,
+        request=httpx.Request("POST", "http://upstream/chat/completions"),
+        extensions={} if connection is None else {"network_stream": _ConnectionStream(connection)},
+    )
+
+
+def _http_handler_iterator(response: httpx.Response) -> BaseModelResponseIterator:
+    iterator: Final = BaseModelResponseIterator(iter_sse_lines(response.iter_text()), sync_stream=True)
+    iterator.http_response = response
+    return iterator
+
+
+def _openai_sdk_stream(response: httpx.Response) -> Stream[ChatCompletionChunk]:
+    return Stream(cast_to=ChatCompletionChunk, response=response, client=OpenAI(api_key="fake"))
+
+
+def _anthropic_iterator(response: httpx.Response) -> AnthropicStreamIterator:
+    return AnthropicStreamIterator(
+        streaming_response=iter_sse_lines(response.iter_text()), sync_stream=True, response=response
+    )
+
+
+def _bedrock_invoke_stream(response: httpx.Response) -> SyncStreamThatClosesItsResponse[bytes]:
+    return SyncStreamThatClosesItsResponse(response.iter_bytes(), response)
+
+
+@pytest.mark.parametrize(
+    "source_over",
+    (
+        _openai_sdk_stream,
+        _anthropic_iterator,
+        _http_handler_iterator,
+        _bedrock_invoke_stream,
+    ),
+    ids=("openai-sdk", "anthropic", "http-handler", "bedrock-invoke"),
+)
+def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_its_silent_connection(
+    stream_attempt: StreamAttempt, source_over: Callable[[httpx.Response], object]
+) -> None:
+    upstream, connection = socket.socketpair()
+    with upstream, connection:
+        body: Final = _ConnectionBody(connection)
+        started: Final = time.monotonic()
+
+        with pytest.raises(litellm.Timeout, match="stream_ttft_timeout"):
+            open_attempt_stream_sync(
+                _chat_attempt(stream_attempt),
+                _cached_chat_stream(source_over(_response_over(body, connection))),
+                _deadline_in(0.3),
+            )
+        readable, _, _ = select.select([upstream], [], [], 2)
+
+        assert readable, "the connection stays open 2s past the 0.3s deadline while its upstream is silent"
+        assert upstream.recv(1) == b""
+        assert time.monotonic() - started < 1.5
+        assert body.closed.wait(timeout=2)
+
+
+def test_a_sync_chat_stream_cut_at_its_first_output_deadline_without_a_reachable_connection_closes_on_its_next_read(
+    stream_attempt: StreamAttempt,
+) -> None:
+    upstream, connection = socket.socketpair()
+    with upstream, connection:
+        body: Final = _ConnectionBody(connection)
+
+        with pytest.raises(litellm.Timeout, match="stream_ttft_timeout"):
+            open_attempt_stream_sync(
+                _chat_attempt(stream_attempt),
+                _cached_chat_stream(_openai_sdk_stream(_response_over(body, None))),
+                _deadline_in(0.3),
+            )
+        upstream.settimeout(0.3)
+
+        with pytest.raises(TimeoutError):
+            upstream.recv(1)
+        assert not body.closed.is_set()
+        upstream.sendall(
+            b'data: {"id": "c-1", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": []}\n\n'
+        )
+        assert body.closed.wait(timeout=2)
 
 
 def _upstream_broke() -> Iterator[ModelResponseStream]:
@@ -1335,18 +1449,14 @@ class _FailureLog(CustomLogger):
         self.failures = (*self.failures, (payload.get("model_id"), details.get("exception")))
 
 
-@pytest.mark.parametrize("shared_logging", (False, True), ids=("own-logging", "shared-logging"))
-def test_a_sync_router_stream_past_its_first_output_deadline_is_logged_and_counted_once_and_served_by_the_fallback(
-    monkeypatch: pytest.MonkeyPatch, shared_logging: bool
-) -> None:
-    release: Final = threading.Event()
-    closed: Final = threading.Event()
-    failure_log: Final = _FailureLog()
+def _router_falling_back_from(
+    monkeypatch: pytest.MonkeyPatch, primary: litellm.CustomLLM, failure_log: CustomLogger, seconds: float
+) -> litellm.Router:
     monkeypatch.setattr(
         litellm,
         "custom_provider_map",
         [
-            {"provider": "ttft-held", "custom_handler": _ProviderHeldUntilReleased(release, closed)},
+            {"provider": "ttft-held", "custom_handler": primary},
             {"provider": "ttft-answer", "custom_handler": _ProviderAnswering()},
         ],
     )
@@ -1354,11 +1464,11 @@ def test_a_sync_router_stream_past_its_first_output_deadline_is_logged_and_count
     monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
     monkeypatch.setattr(litellm, "failure_callback", [failure_log])
     custom_llm_setup()
-    router: Final = litellm.Router(
+    return litellm.Router(
         model_list=[
             {
                 "model_name": "primary",
-                "litellm_params": {"model": "ttft-held/model", "stream_ttft_timeout": 0.05},
+                "litellm_params": {"model": "ttft-held/model", "stream_ttft_timeout": seconds},
                 "model_info": {"id": "ttft-primary"},
             },
             {"model_name": "fallback", "litellm_params": {"model": "ttft-answer/model"}, "model_info": {"id": "ttft-fallback"}},
@@ -1367,27 +1477,45 @@ def test_a_sync_router_stream_past_its_first_output_deadline_is_logged_and_count
         num_retries=0,
         allowed_fails=100,
     )
-    shared: Final = (
-        {
-            "litellm_logging_obj": Logging(
-                model="primary",
-                messages=[{"role": "user", "content": "hi"}],
-                stream=True,
-                call_type="completion",
-                start_time=datetime(2026, 1, 1),
-                litellm_call_id="shared-first-output",
-                function_id="shared-first-output",
-                supports_correlation_logging=False,
-            )
-        }
-        if shared_logging
-        else {}
+
+
+def _request_logging(shared_logging: bool) -> dict[str, Logging]:
+    if not shared_logging:
+        return {}
+    return {
+        "litellm_logging_obj": Logging(
+            model="primary",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            call_type="completion",
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id="shared-first-output",
+            function_id="shared-first-output",
+            supports_correlation_logging=False,
+        )
+    }
+
+
+def _streamed_text(stream: object) -> str:
+    assert isinstance(stream, CustomStreamWrapper), stream
+    return "".join(chunk.choices[0].delta.content or "" for chunk in stream)
+
+
+@pytest.mark.parametrize("shared_logging", (False, True), ids=("own-logging", "shared-logging"))
+def test_a_sync_router_stream_past_its_first_output_deadline_is_logged_and_counted_once_and_served_by_the_fallback(
+    monkeypatch: pytest.MonkeyPatch, shared_logging: bool
+) -> None:
+    release: Final = threading.Event()
+    closed: Final = threading.Event()
+    failure_log: Final = _FailureLog()
+    router: Final = _router_falling_back_from(
+        monkeypatch, _ProviderHeldUntilReleased(release, closed), failure_log, 0.5
     )
 
     stream: Final = router.completion(
-        model="primary", messages=[{"role": "user", "content": "hi"}], stream=True, **shared
+        model="primary", messages=[{"role": "user", "content": "hi"}], stream=True, **_request_logging(shared_logging)
     )
-    text: Final = "".join(chunk.choices[0].delta.content or "" for chunk in stream)
+    text: Final = _streamed_text(stream)
 
     assert text == "fallback"
     assert tuple((model_id, type(error)) for model_id, error in failure_log.failures) == (
@@ -1398,6 +1526,53 @@ def test_a_sync_router_stream_past_its_first_output_deadline_is_logged_and_count
     release.set()
     assert closed.wait(timeout=5)
     assert len(failure_log.failures) == 1
+
+
+class _ProviderHoldingItsAnswer(litellm.CustomLLM):
+    def __init__(self, release: threading.Event, fails_late: bool) -> None:
+        super().__init__()
+        self._release: Final = release
+        self._fails_late: Final = fails_late
+        self.closed: Final = threading.Event()
+        self.callers: Final = queue.SimpleQueue[threading.Thread]()
+
+    def streaming(self, *args: object, **kwargs: object) -> Iterator[GenericStreamingChunk]:
+        self.callers.put(threading.current_thread())
+        _ = self._release.wait(timeout=3)
+        if self._fails_late:
+            raise RuntimeError("upstream broke after the deadline")
+        return _ChunksHeldUntilReleased(self._release, self.closed)
+
+
+@pytest.mark.parametrize("fails_late", (False, True), ids=("late-answer", "late-error"))
+@pytest.mark.parametrize("shared_logging", (False, True), ids=("own-logging", "shared-logging"))
+def test_a_sync_router_call_holding_its_answer_past_the_first_output_deadline_is_cut_then_and_closes_what_comes_late(
+    monkeypatch: pytest.MonkeyPatch, shared_logging: bool, fails_late: bool
+) -> None:
+    release: Final = threading.Event()
+    held: Final = _ProviderHoldingItsAnswer(release, fails_late)
+    failure_log: Final = _FailureLog()
+    router: Final = _router_falling_back_from(monkeypatch, held, failure_log, 0.2)
+    started: Final = time.monotonic()
+
+    stream: Final = router.completion(
+        model="primary", messages=[{"role": "user", "content": "hi"}], stream=True, **_request_logging(shared_logging)
+    )
+    text: Final = _streamed_text(stream)
+    took: Final = time.monotonic() - started
+    logged_by_then: Final = tuple((model_id, type(error)) for model_id, error in failure_log.failures)
+    release.set()
+    held_call: Final = held.callers.get(timeout=5)
+
+    assert text == "fallback"
+    assert took < 1.5, f"the primary holds its answer 3s past its 0.2s stream_ttft_timeout, served after {took:.1f}s"
+    assert logged_by_then == ((("ttft-primary", litellm.Timeout),) if shared_logging else ())
+    assert router.health().failures_this_minute("ttft-primary") == 1
+    held_call.join(timeout=5)
+    assert not held_call.is_alive()
+    assert held.closed.is_set() is not fails_late
+    if shared_logging:
+        assert len(failure_log.failures) == 1
 
 
 class _AsyncFailureLog(CustomLogger):
