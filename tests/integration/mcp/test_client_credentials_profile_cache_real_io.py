@@ -5,6 +5,7 @@ from typing import Final
 
 import httpx2
 import pytest
+from integration._support.client import eventually
 from integration._support.oauth_server import oauth_server
 from integration._support.redis_process import owned_redis
 from integration._support.wire import Reply, Request, Wire, wire_server
@@ -25,17 +26,20 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("remaining", "seconds"), [(0, 0), (0.001, 0), (0.999, 0), (1, 1), (1.001, 1), (2.75, 2)])
 async def test_workers_share_only_tokens_with_whole_seconds_left_after_skew(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remaining: float, seconds: int
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", token_urlsafe())
     codec: Final = OAuthTokenCacheCodec(encrypt_value_helper, partial(decrypt_value_helper, key="mcp"))
-    short: Final = OAuthToken(access_token=token_urlsafe(), expires_at=160.999)
-    longer: Final = OAuthToken(access_token=token_urlsafe(), expires_at=162.75)
+    original: Final = OAuthToken(access_token=token_urlsafe(), expires_at=160 + remaining)
+    fresh: Final = OAuthToken(access_token=token_urlsafe(), expires_at=460)
+    tokens: Final = iter((original, fresh))
+    key: Final = "mcp:per_user_token:user:server"
 
     class Source:
         async def fetch(self, user_id: str, server_id: str) -> OAuthToken:
-            return short if server_id == "short" else longer
+            return next(tokens)
 
     with owned_redis(tmp_path) as redis, Redis(host=redis.host, port=redis.port) as client:
         shared: Final = RedisCache(host=redis.host, port=redis.port)
@@ -45,14 +49,16 @@ async def test_workers_share_only_tokens_with_whole_seconds_left_after_skew(
             store: Final = CachedOAuthTokenStore(
                 Source(), backend=writer, default_ttl_seconds=300, expiry_skew_seconds=60, clock=lambda: 100
             )
-            assert await store.fetch("user", "short") == short
-            assert "cmdstat_set" not in client.info("commandstats")
-            assert await writer.get("user", "short") is None
-            assert await reader.get("user", "short") is None
-            assert await store.fetch("user", "longer") == longer
-            assert 0 < client.pttl("mcp:per_user_token:user:longer") <= 2000
-            cached: Final = await reader.get("user", "longer")
-            assert cached is not None and cached.access_token == longer.access_token
+            assert await store.fetch("user", "server") == original
+            if seconds == 0:
+                assert "cmdstat_set" not in client.info("commandstats")
+                assert await reader.get("user", "server") is None
+            else:
+                assert 0 < client.pttl(key) <= seconds * 1000
+                cached: Final = await reader.get("user", "server")
+                assert cached is not None and cached.access_token == original.access_token
+                eventually(lambda: client.exists(key), lambda count: count == 0)
+            assert await store.fetch("user", "server") == fresh
         finally:
             await shared.disconnect()
 
