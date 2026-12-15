@@ -2675,9 +2675,12 @@ async def openai_exception_handler(request: Request, exc: ProxyException):
     headers: Final = sendable_headers(exc.headers)
     if uses_anthropic_error_envelope(request):
         return anthropic_error_json_response(exc, request)
-    status_code: Final = http_error_status(exc.code) or status.HTTP_500_INTERNAL_SERVER_ERROR
+    raised_status: Final = http_error_status(exc.code)
+    status_code: Final = raised_status or status.HTTP_500_INTERNAL_SERVER_ERROR
     error_dict: Final = with_call_id(
-        JSON_OBJECT.validate_python({**exc.to_dict(), "code": str(status_code)}),
+        JSON_OBJECT.validate_python(
+            exc.to_dict() if raised_status is not None else {**exc.to_dict(), "code": str(status_code)}
+        ),
         error_body_call_id(general_settings_view(), headers.get(LITELLM_CALL_ID_HEADER)),
     )
     _close_dangling_otel_server_span(request, status_code, exc=exc)

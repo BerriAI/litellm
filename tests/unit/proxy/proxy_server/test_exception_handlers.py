@@ -38,6 +38,7 @@ from litellm import Router
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import AwsErrorTypeProxyException, ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.openai_error_payload import OverloadedProxyException
 from litellm.proxy.proxy_server import (
     ProxyConfig,
     _close_dangling_otel_server_span,
@@ -200,6 +201,18 @@ async def test_openai_exception_handler_answers_an_error_raised_without_a_status
             "code": "500",
         }
     }
+
+
+@pytest.mark.asyncio
+async def test_openai_exception_handler_keeps_an_overloaded_errors_own_code():
+    exc = OverloadedProxyException(message="Overloaded", headers=None, provider_specific_fields=None)
+    request = _make_request()
+
+    response = await openai_exception_handler(request=request, exc=exc)
+    body = json.loads(response.body)
+
+    assert response.status_code == 503
+    assert body["error"]["code"] == "server_is_overloaded"
 
 
 def _call_id_exception(headers):
