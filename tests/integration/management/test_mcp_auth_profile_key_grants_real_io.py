@@ -5,7 +5,7 @@ import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from pathlib import Path
 from types import CoroutineType
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import psycopg
 import pytest
@@ -30,6 +30,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     generate_key_fn,
     generate_service_account_key_fn,
 )
+from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import granted_key_writer
 from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 from litellm.proxy.utils import ProxyLogging, hash_token
 from litellm.redis.stores.auth_cache import AuthObject
@@ -42,6 +43,9 @@ from tests.integration._support.client import eventually
 from tests.integration._support.database import scratch_database
 from tests.integration._support.prisma_clients import connected_proxy_prisma
 from tests.integration._support.redis_process import owned_redis
+
+if TYPE_CHECKING:
+    from prisma.models import LiteLLM_VerificationToken
 
 _LOOP: Final = "module"
 _ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
@@ -551,6 +555,72 @@ async def test_a_grant_on_a_config_server_names_a_profile_its_yaml_declares(
     )
 
     assert _stored(proxy, created.token_id) == ({"yaml-docs": "Reader"}, ["yaml-docs"])
+
+
+@pytest.mark.asyncio(loop_scope=_LOOP)
+@pytest.mark.usefixtures("tickets_group_and_project")
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        'UPDATE "LiteLLM_AccessGroupTable" SET assigned_key_ids = ARRAY[]::text[]',
+        'UPDATE "LiteLLM_ObjectPermissionTable" SET mcp_auth_profiles = NULL WHERE mcp_auth_profiles IS NOT NULL',
+        'UPDATE "LiteLLM_BudgetTable" SET soft_budget = 8 WHERE soft_budget = 3.25',
+        'UPDATE "LiteLLM_VerificationToken" SET access_group_ids = ARRAY[]::text[]',
+        'UPDATE "LiteLLM_VerificationToken" SET budget_id = NULL',
+    ],
+    ids=["unchanged", "group-membership", "grant", "budget", "key-membership", "budget-link"],
+)
+async def test_retry_after_lost_commit_reply_recovers_only_the_original_key(
+    proxy: str, change: LiteralString | None
+) -> None:
+    client: Final = proxy_server.prisma_client
+    assert client is not None
+    budget: Final = {"budget_id": "test-budget", "soft_budget": 3.25, "created_by": "admin", "updated_by": "admin"}
+    writer: Final = await granted_key_writer(
+        client,
+        {"tickets": "READER"},
+        {"mcp_servers": ["tickets"]},
+        team_id="tickets-team",
+        org_id=None,
+        user_id=None,
+        agent_id=None,
+        access_group_ids=["reader-group"],
+        budget=budget,
+    )
+    committed: list[LiteLLM_VerificationToken] = []
+
+    async def lose_first_reply(data: Mapping[str, object]) -> "LiteLLM_VerificationToken":
+        key: Final = await writer(data)
+        committed.append(key)
+        if len(committed) == 1:
+            if change is not None:
+                with psycopg.connect(proxy) as db:
+                    assert db.execute(change).rowcount == 1
+            raise ConnectionError("lost reply after commit")
+        return key
+
+    data: Final = {
+        "token": "test-key",
+        "team_id": "tickets-team",
+        "access_group_ids": ["reader-group"],
+        "budget_id": "test-budget",
+        "models": [],
+    }
+    insert: Final = client.insert_data(data=data, table_name="key", key_writer=lose_first_reply)
+    if change is None:
+        recovered: Final = await insert
+        assert committed == [recovered, recovered]
+        token: Final = hash_token("test-key")
+        assert committed[0].token == token
+        assert _stored(proxy, token) == ({"tickets": "Reader"}, ["tickets"])
+        assert _assigned_keys(proxy) == ([token],)
+    else:
+        with pytest.raises(HTTPException) as refused:
+            await insert
+        assert _refusal(refused.value) == (409, str({"error": "A key with this value already exists."}))
+        assert len(committed) == 1
+    assert _written(proxy) == (1, 1, 1)
 
 
 @pytest.mark.asyncio(loop_scope=_LOOP)

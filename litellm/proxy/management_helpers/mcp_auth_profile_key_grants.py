@@ -37,9 +37,10 @@ from litellm.repositories.mcp_auth_profile_grant_repository import (
     RawQueries,
     bounded_lock_wait,
     is_lock_contention,
+    stored_grants,
     write_grants_in,
 )
-from litellm.types.mcp_server.auth_profile import MCPAuthProfile
+from litellm.types.mcp_server.auth_profile import MCPAuthProfile, profile_id_key
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -165,11 +166,13 @@ class GrantedKeyWriter:
     async def __call__(self, data: Mapping[str, object]) -> "prisma_models.LiteLLM_VerificationToken":
         from prisma.errors import UniqueViolationError
 
-        try:
-            servers = await _group_servers(self.prisma_client.writer_db, self.groups, lock=False)
-            for _ in range(2):
-                # Resolve policy outside the transaction so a writer never waits for a second pool connection.
-                intent = await self.intent(None if servers is None else frozenset(chain.from_iterable(servers)))
+        from litellm.proxy.utils import InsertRefused
+
+        servers = await _group_servers(self.prisma_client.writer_db, self.groups, lock=False)
+        for _ in range(2):
+            # Resolve policy outside the transaction so a writer never waits for a second pool connection.
+            intent = await self.intent(None if servers is None else frozenset(chain.from_iterable(servers)))
+            try:
                 async with grant_transaction(self.prisma_client) as tx:
                     locked = await _group_servers(tx, self.groups, lock=True)
                     if locked != servers:
@@ -185,9 +188,45 @@ class GrantedKeyWriter:
                     if self.groups:
                         await tx.query_raw(_ATTACH_KEY_SQL, key.token, self.groups)
                     return key
-            raise HTTPException(status_code=409, detail={"error": GRANT_LOCK_BUSY})
-        except UniqueViolationError as error:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"error": DUPLICATE_KEY}) from error
+            except UniqueViolationError as error:
+                committed = await self._committed_key(data, intent.grants)
+                if committed is not None:
+                    return committed
+                raise InsertRefused(status_code=status.HTTP_409_CONFLICT, detail={"error": DUPLICATE_KEY}) from error
+        raise HTTPException(status_code=409, detail={"error": GRANT_LOCK_BUSY})
+
+    async def _committed_key(
+        self, data: Mapping[str, object], grants: Mapping[str, str]
+    ) -> "prisma_models.LiteLLM_VerificationToken | None":
+        token: Final = data.get("token")
+        permission_id: Final = self.owner.object_permission_id
+        if not isinstance(token, str) or permission_id is None:
+            return None
+        # Only insert retries share the permission ID. Read the entire result from one writer snapshot.
+        async with self.prisma_client.writer_db.tx(timeout=GRANT_LOCK_WAIT + GRANT_TX_MARGIN) as tx:
+            await tx.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            key: Final = await tx.litellm_verificationtoken.find_first(
+                where={"token": token, "object_permission_id": permission_id}, include={"litellm_budget_table": True}
+            )
+            if key is None or key.budget_id != data.get("budget_id"):
+                return None
+            budget: Final = key.litellm_budget_table
+            if self.budget is not None and (budget is None or budget.soft_budget != self.budget.get("soft_budget")):
+                return None
+            stored: Final = (await stored_grants(tx, (permission_id,))).get(permission_id)
+            if not isinstance(stored, Mapping) or _grant_ids(stored) != _grant_ids(grants):
+                return None
+            memberships: Final = await tx.query_raw(
+                'SELECT access_group_id FROM "LiteLLM_AccessGroupTable" WHERE $1 = ANY(assigned_key_ids)', token
+            )
+            groups: Final = set(self.groups)
+            if groups != set(key.access_group_ids or ()) or groups != {row["access_group_id"] for row in memberships}:
+                return None
+            return key
+
+
+def _grant_ids(grants: Mapping[str, str]) -> Mapping[str, str]:
+    return {server: profile_id_key(profile) for server, profile in grants.items()}
 
 
 def _written_permission_id(
