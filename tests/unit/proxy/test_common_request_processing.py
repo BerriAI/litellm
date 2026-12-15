@@ -5424,6 +5424,31 @@ class TestHandleLLMApiExceptionDictDetail:
         assert "REDACTED" in proxy_exc.message
         assert ISSUE_URL_BASE not in proxy_exc.message
 
+    async def test_a_connection_error_caused_by_an_attribute_error_answers_400(self) -> None:
+        exc: Final = litellm.APIConnectionError(message="boom", llm_provider="openai", model="gpt-5.6-luna")
+        exc.__context__ = AttributeError("'str' object has no attribute 'get'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.message.startswith("Invalid request format: ")
+
+    async def test_a_rate_limit_raised_while_handling_an_attribute_error_keeps_its_429(self) -> None:
+        exc: Final = litellm.RateLimitError(message="slow down", llm_provider="openai", model="gpt-image-2.6-flare")
+        exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "429"
+
+    async def test_a_refusal_raised_while_handling_an_attribute_error_keeps_its_provider_fields(self) -> None:
+        exc: Final = litellm.ContentPolicyViolationError(
+            message="refused",
+            model="gpt-image-2.6-flare",
+            llm_provider="openai",
+            provider_specific_fields={"moderation_categories": ["violence"]},
+        )
+        exc.__context__ = AttributeError("'NoneType' object has no attribute 'data'")
+        proxy_exc: Final = await self._invoke(exc)
+        assert proxy_exc.code == "400"
+        assert proxy_exc.provider_specific_fields == {"moderation_categories": ["violence"]}
+
     async def test_already_normalized_proxy_exception_is_honored(self):
         """A ProxyException raised mid-request (e.g. a guardrail block) is already
         the OpenAI wire format. The funnel must re-raise it untouched instead of

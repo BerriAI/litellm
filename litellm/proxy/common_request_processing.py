@@ -115,6 +115,7 @@ from litellm.litellm_core_utils.core_helpers import (
     finite_cost,
     get_or_create_metadata_bucket,
     has_attributes,
+    http_error_status,
     independent_snapshot,
     is_expected_client_error,
     map_finish_reason,
@@ -6036,13 +6037,14 @@ class ProxyBaseLLMRequestProcessing:
                 headers=safe_headers,
             )
         error_msg: Final = f"{failure}"
-        # Check for AttributeError in the exception chain.
-        # The AttributeError may be wrapped in multiple layers
-        # (e.g. AttributeError -> OpenAIException -> APIConnectionError),
-        # so walk __cause__, __context__, and original_exception recursively.
-        has_attribute_error: Final = _has_attribute_error_in_chain(failure)
+        # An AttributeError anywhere in the chain (e.g. AttributeError -> OpenAIException -> APIConnectionError)
+        # means a malformed request, unless the failure already carries a specific status of its own.
+        carries_its_own_status: Final = http_error_status(getattr(failure, "status_code", None)) not in (
+            None,
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
 
-        if has_attribute_error:
+        if not carries_its_own_status and _has_attribute_error_in_chain(failure):
             raise ProxyException(
                 message="Invalid request format: "
                 + redact_internal_details_from_client_message(strip_bug_report_notice(error_msg)),
