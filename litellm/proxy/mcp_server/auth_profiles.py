@@ -53,13 +53,15 @@ def parse_auth_profiles(server: str, raw: object) -> tuple[MCPAuthProfile, ...] 
     return profiles
 
 
+def supports_profile_transport(*, transport: MCPTransportType | None, is_byok: bool, spec_path: str | None) -> bool:
+    return transport != MCPTransport.stdio and not is_byok and not spec_path
+
+
 def takes_profiles(
     *, transport: MCPTransportType | None, is_byok: bool, spec_path: str | None, auth_type: MCPAuthType, delegated: bool
 ) -> bool:
     return (
-        transport != MCPTransport.stdio
-        and not is_byok
-        and not spec_path
+        supports_profile_transport(transport=transport, is_byok=is_byok, spec_path=spec_path)
         and auth_type not in (MCPAuth.true_passthrough, MCPAuth.oauth_delegate)
         and not delegated
     )

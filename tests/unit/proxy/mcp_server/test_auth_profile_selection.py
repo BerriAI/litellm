@@ -202,6 +202,24 @@ _UNSUPPORTED_HOSTS: Final = {
 }
 
 
+@pytest.mark.parametrize(
+    "host",
+    (
+        {"auth_type": MCPAuth.oauth_delegate},
+        {"auth_type": MCPAuth.true_passthrough},
+        _UNSUPPORTED_HOSTS["legacy passthrough"],
+        _UNSUPPORTED_HOSTS["interactive delegate"],
+    ),
+)
+def test_an_omitted_profile_list_preserves_the_missing_profile_error(host: Mapping[str, object]) -> None:
+    server: Final = _server(profiles=()).model_copy(update=host)
+    grants: Final = (_grants({"tickets": "Build"}),)
+    assert select_auth_profile(server, grants) == MissingProfile("tickets", "Build")
+    assert select_auth_profile(server, ()) is None
+    unreadable: Final = server.model_copy(update={"auth_profiles_unreadable": True})
+    assert select_auth_profile(unreadable, grants) == UnreadableProfiles("tickets", "Build")
+
+
 @pytest.mark.parametrize("host", _UNSUPPORTED_HOSTS.values(), ids=_UNSUPPORTED_HOSTS.keys())
 def test_a_named_grant_on_a_host_that_cannot_apply_profiles_is_unusable_never_the_default(
     host: Mapping[str, object],
