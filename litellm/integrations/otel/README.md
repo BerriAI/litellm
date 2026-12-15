@@ -180,7 +180,8 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
 
 - **Server spans** (one per HTTP route) are created by the
   `opentelemetry-instrumentation-fastapi` package. It stamps `http.*` attributes
-  and extracts inbound `traceparent` headers. This package does **not** create
+  and extracts inbound `traceparent` headers, unless `OTEL_IGNORE_CONTEXT_PROPAGATION=true`,
+  which starts every server span as the root of a new trace. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
   response header (`trace_response.py`). A relayed upstream `traceresponse` is

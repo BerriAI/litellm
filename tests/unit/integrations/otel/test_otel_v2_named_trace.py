@@ -456,6 +456,21 @@ def test_traceparent_wins_over_a_named_trace(proxy):
     assert OTHER_HEX not in _trace_ids(exporter, "detached")
 
 
+@pytest.mark.parametrize("setting, ignored", [("true", True), ("false", False)])
+def test_a_callers_traceparent_parents_the_request_unless_the_proxy_ignores_context_propagation(
+    monkeypatch, setting, ignored
+):
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    proxy: Final = _instrumented(monkeypatch)
+
+    proxy.client.post(PATHS[0], json={"model": "m"}, headers={"traceparent": f"00-{OTHER_HEX}-00f067aa0ba902b7-01"})
+
+    (server,) = [span for span in proxy.otel.get_finished_spans() if span.kind is SpanKind.SERVER]
+    assert (server.parent is None) is ignored
+    assert (_trace_ids(proxy.otel) != [OTHER_HEX]) is ignored
+    assert _trace_ids(proxy.otel, "llm") == _trace_ids(proxy.otel)
+
+
 def test_work_the_request_detaches_keeps_its_own_trace(proxy):
     client, exporter = proxy.client, proxy.langfuse
 

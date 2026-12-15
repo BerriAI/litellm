@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -24,13 +25,23 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 import anyio
 import anyio.to_thread
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
-from opentelemetry.trace import Link, Span, SpanKind, Tracer, TracerProvider, get_current_span
+from opentelemetry.trace import (
+    INVALID_SPAN,
+    Link,
+    Span,
+    SpanKind,
+    Tracer,
+    TracerProvider,
+    get_current_span,
+    set_span_in_context,
+)
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.integrations.langfuse.trace_id import resolve_trace_id
 from litellm.integrations.otel.model.semconv import LiteLLM
 from litellm.integrations.otel.model.utils import as_str_mapping
+from litellm.secret_managers.main import str_to_bool
 
 if TYPE_CHECKING:
     from opentelemetry.context import Context
@@ -228,7 +239,7 @@ class _ArrivalTimedTracer(Tracer):
     ) -> Span:
         return self.tracer.start_span(
             name,
-            context,
+            _server_span_context(kind, context),
             kind,
             attributes,
             links,
@@ -251,7 +262,7 @@ class _ArrivalTimedTracer(Tracer):
     ) -> _AgnosticContextManager[Span]:
         return self.tracer.start_as_current_span(
             name,
-            context,
+            _server_span_context(kind, context),
             kind,
             attributes,
             links,
@@ -264,6 +275,13 @@ class _ArrivalTimedTracer(Tracer):
 
 def _arrival(kind: SpanKind, start_time: int | None) -> int | None:
     return _request_started_ns.get() if kind is SpanKind.SERVER and start_time is None else start_time
+
+
+def _server_span_context(kind: SpanKind, context: Context | None) -> Context | None:
+    """``context`` without the caller's span for a server span when ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is true."""
+    if kind is SpanKind.SERVER and str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")):
+        return set_span_in_context(INVALID_SPAN, context)
+    return context
 
 
 def forget_named_trace() -> None:
