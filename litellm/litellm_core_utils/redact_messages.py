@@ -10,6 +10,7 @@
 import asyncio
 import copy
 import inspect
+import pickle
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
@@ -84,7 +85,18 @@ _METADATA_KEYS: Final = ("metadata", "litellm_metadata")
 
 
 def _metadata_copies(details: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: dict(metadata) for key in _METADATA_KEYS if (metadata := _as_mapping(details.get(key))) is not None}
+    return {
+        key: {name: _own_copy(value) for name, value in metadata.items()}
+        for key in _METADATA_KEYS
+        if (metadata := _as_mapping(details.get(key))) is not None
+    }
+
+
+def _own_copy(value: object) -> object:
+    try:
+        return copy.deepcopy(value)
+    except (TypeError, copy.Error, pickle.PickleError, AttributeError, RuntimeError):
+        return value
 
 
 def _redacted_streaming_response_copy(streaming_response):
