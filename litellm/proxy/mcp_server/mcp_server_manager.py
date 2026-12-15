@@ -74,7 +74,7 @@ from litellm.constants import (
 )
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
-from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object, require_get
+from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object
 from litellm.litellm_core_utils.url_utils import SSRFError, async_safe_get, validate_url
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.mcp_client.client import (
@@ -6150,7 +6150,7 @@ class MCPServerManager:
             try:
                 response = await self._fetch_oauth_discovery_url(url, server_url)
                 response.raise_for_status()
-                decoded = _UNTYPED_VALUE.validate_python(response.json())
+                data = decoded_json_object(_UNTYPED_VALUE.validate_python(response.json()))
             except SSRFError as exc:
                 verbose_logger.warning(
                     "MCP OAuth discovery: refusing to fetch authorization-server "
@@ -6168,7 +6168,15 @@ class MCPServerManager:
                 )
                 continue
 
-            data = require_get(decoded)
+            if any(
+                value is not None and not isinstance(value, str)
+                for value in (
+                    data.get("authorization_endpoint"),
+                    data.get("token_endpoint"),
+                    data.get("registration_endpoint"),
+                )
+            ):
+                continue
             claimed_issuer = data.get("issuer")
             verbose_logger.debug(
                 "Authorization server metadata from %s: issuer=%s grant_types_supported=%s "

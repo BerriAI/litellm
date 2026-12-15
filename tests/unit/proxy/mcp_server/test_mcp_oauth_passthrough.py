@@ -1022,9 +1022,12 @@ async def test_dashboard_uses_first_usable_issuer(config_only_mcp_manager_factor
 
 
 @pytest.mark.parametrize("tenant_oidc", [False, True])
+@pytest.mark.parametrize(
+    "fallback", [[], {"authorization_endpoint": "https://tools.example.com/invalid", "token_endpoint": []}]
+)
 @pytest.mark.asyncio
 async def test_dashboard_skips_default_issuer_and_tries_tenant_oidc_before_next_issuer(
-    config_only_mcp_manager_factory, delegate_upstream, tenant_oidc
+    config_only_mcp_manager_factory, delegate_upstream, tenant_oidc, fallback
 ):
     origin: Final = "https://tools.example.com"
     server: Final = MCPServer(
@@ -1040,10 +1043,9 @@ async def test_dashboard_skips_default_issuer_and_tries_tenant_oidc_before_next_
         200, json={"resource": server.url, "authorization_servers": [origin + "/first", origin + "/second"]}
     )
     discovery: Final = origin + "/.well-known/oauth-authorization-server"
-    candidates: Final = {discovery: "", discovery + "/second": "/second"}
-    if tenant_oidc:
-        candidates[discovery + "/first"] = ""
-        candidates[origin + "/first/.well-known/openid-configuration"] = "/first"
+    delegate_upstream.get(origin + "/.well-known/openid-configuration/first").respond(200, json=fallback)
+    tenant_documents: Final = {origin + "/first/.well-known/openid-configuration": "/first"} if tenant_oidc else {}
+    candidates: Final = {discovery + "/first": "", discovery: "", discovery + "/second": "/second", **tenant_documents}
     for url, path in candidates.items():
         issuer = origin + path
         delegate_upstream.get(url).respond(
