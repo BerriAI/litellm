@@ -169,7 +169,19 @@ class _ServerTool:
 
     @property
     def stand_in(self) -> Mapping[str, object]:
-        return {"name": self.stand_in_name, "input_schema": {"type": "object"}}
+        return _client_tool(self.stand_in_name)
+
+
+@dataclass(frozen=True, slots=True)
+class _ServerToolCost:
+    overhead: int
+    stand_in_name_cost: int
+
+    def input_tokens(self, forced: bool) -> int:
+        return self.overhead - self.stand_in_name_cost if forced else self.overhead
+
+
+_SERVER_TOOL_COST: Final = TypeAdapter(_ServerToolCost)
 
 
 class _CountTokensResponse(BaseModel):
@@ -190,6 +202,10 @@ class _InferenceResponse(BaseModel):
     usage: _InferenceUsage
 
 
+def _client_tool(name: str) -> Mapping[str, object]:
+    return {"name": name, "input_schema": {"type": "object"}}
+
+
 def _server_tool(tool: object) -> _ServerTool | None:
     if not isinstance(tool, dict):
         return None
@@ -206,14 +222,19 @@ def _stand_in_or_tool(tool: object) -> object:
     return tool if server_tool is None else server_tool.stand_in
 
 
-def _tool_choice_with_stand_in(tool_choice: object, server_tools: Sequence[_ServerTool]) -> object:
+def _forced_tool_name(tool_choice: object) -> object:
     if not isinstance(tool_choice, dict):
-        return tool_choice
+        return None
     fields: Final = _JSON_OBJECT.validate_python(tool_choice)
-    chosen: Final = next(
-        (tool for tool in server_tools if fields.get("type") == "tool" and fields.get("name") == tool.name), None
+    return fields.get("name") if fields.get("type") == "tool" else None
+
+
+def _tool_choice_with_stand_in(tool_choice: object, server_tools: Sequence[_ServerTool]) -> object:
+    forced_name: Final = _forced_tool_name(tool_choice)
+    chosen: Final = next((tool for tool in server_tools if tool.name == forced_name), None)
+    return (
+        tool_choice if chosen is None else {**_JSON_OBJECT.validate_python(tool_choice), "name": chosen.stand_in_name}
     )
-    return fields if chosen is None else {**fields, "name": chosen.stand_in_name}
 
 
 def _with_server_tool_stand_ins(
@@ -247,19 +268,34 @@ async def _posted_json(client: JsonPoster, url: str, headers: Mapping[str, str],
     return _DECODED_JSON.validate_python(response.json())
 
 
-async def _server_tool_overhead(
+def _count_probe(model: str, tool: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        "model": model,
+        "messages": list(_OVERHEAD_PROBE_MESSAGES),
+        "tools": [tool],
+        "tool_choice": dict(_NO_TOOL_CHOICE),
+    }
+
+
+async def _probed_input_tokens(
+    client: JsonPoster, url: str, headers: Mapping[str, str], body: Mapping[str, object]
+) -> int:
+    return _CountTokensResponse.model_validate(await _posted_json(client, url, headers, body)).input_tokens
+
+
+async def _server_tool_cost(
     client: JsonPoster,
     endpoints: CountTokensEndpoints,
     headers: Mapping[str, str],
     model: str,
     tool: _ServerTool,
     overheads: ServerToolOverheads,
-) -> int:
+) -> _ServerToolCost:
     cache_key: Final = f"{endpoints.inference_url}|{tool.type}|{tool.name}"
     cached: Final = overheads.get_cache(cache_key)
     if cached is not None:
-        return _INPUT_TOKENS.validate_python(cached)
-    billed, counted = await asyncio.gather(
+        return _SERVER_TOOL_COST.validate_python(cached)
+    billed, stand_in_count, same_name_count = await asyncio.gather(
         _posted_json(
             client,
             endpoints.inference_url,
@@ -272,24 +308,15 @@ async def _server_tool_overhead(
                 "max_tokens": 1,
             },
         ),
-        _posted_json(
-            client,
-            endpoints.count_url,
-            headers,
-            {
-                "model": model,
-                "messages": list(_OVERHEAD_PROBE_MESSAGES),
-                "tools": [tool.stand_in],
-                "tool_choice": dict(_NO_TOOL_CHOICE),
-            },
-        ),
+        _probed_input_tokens(client, endpoints.count_url, headers, _count_probe(model, tool.stand_in)),
+        _probed_input_tokens(client, endpoints.count_url, headers, _count_probe(model, _client_tool(tool.name))),
     )
-    overhead: Final = (
-        _InferenceResponse.model_validate(billed).usage.input_tokens
-        - _CountTokensResponse.model_validate(counted).input_tokens
+    cost: Final = _ServerToolCost(
+        overhead=_InferenceResponse.model_validate(billed).usage.input_tokens - stand_in_count,
+        stand_in_name_cost=stand_in_count - same_name_count,
     )
-    overheads.set_cache(cache_key, overhead)
-    return overhead
+    overheads.set_cache(cache_key, cost)
+    return cost
 
 
 async def count_input_tokens(
@@ -310,13 +337,16 @@ async def count_input_tokens(
             count_tokens_request_body(counted_request, model, drop_params),
         )
     )
-    overheads: Final = await asyncio.gather(
+    costs: Final = await asyncio.gather(
         *(
-            _server_tool_overhead(client, endpoints, _authorization(access_token), model, tool, server_tool_overheads)
+            _server_tool_cost(client, endpoints, _authorization(access_token), model, tool, server_tool_overheads)
             for tool in server_tools
         )
     )
-    return _INPUT_TOKENS.validate_python(counted.get("input_tokens", 0)) + sum(overheads)
+    forced_name: Final = _forced_tool_name(request_data.get("tool_choice"))
+    return _INPUT_TOKENS.validate_python(counted.get("input_tokens", 0)) + sum(
+        cost.input_tokens(forced=tool.name == forced_name) for tool, cost in zip(server_tools, costs, strict=True)
+    )
 
 
 class VertexAIPartnerModelsTokenCounter(VertexBase):

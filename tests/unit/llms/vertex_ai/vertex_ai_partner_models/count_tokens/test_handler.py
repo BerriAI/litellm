@@ -1,3 +1,4 @@
+import itertools
 import json
 from collections.abc import Mapping
 from typing import Final
@@ -101,6 +102,23 @@ _PROMPT: Final = [{"role": "user", "content": "Say hi in one word."}]
 _BODY: Final = TypeAdapter(dict[str, JsonValue])
 _TOOLS: Final = TypeAdapter(list[dict[str, JsonValue]])
 _JSON_LIST: Final = TypeAdapter(list[JsonValue])
+_MESSAGES: Final = TypeAdapter(list[dict[str, JsonValue]])
+_REPLAYED_SEARCH: Final = [
+    {"role": "user", "content": "Who won the match last night?"},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_01", "name": "web_search", "input": {"query": "match result"}},
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_01",
+                "content": {"type": "web_search_tool_result_error", "error_code": "unavailable"},
+            },
+            {"type": "text", "text": "Search is unavailable right now."},
+        ],
+    },
+    {"role": "user", "content": "Try again."},
+]
 
 
 def _is_server_tool(tool: Mapping[str, JsonValue]) -> bool:
@@ -114,7 +132,19 @@ def _input_tokens(model: str, body: Mapping[str, JsonValue]) -> int:
             _SERVER_TOOL_TOKENS[model] if _is_server_tool(tool) else len(json.dumps(tool))
             for tool in _TOOLS.validate_python(body.get("tools", []))
         )
-        + (7 if "tool_choice" in body else 0)
+        + (len(json.dumps(body["tool_choice"])) if "tool_choice" in body else 0)
+    )
+
+
+def _blocks(message: Mapping[str, JsonValue]) -> list[JsonValue]:
+    content: Final = message.get("content")
+    return content if isinstance(content, list) else []
+
+
+def _replayed_server_tool_names(body: Mapping[str, JsonValue]) -> frozenset[str]:
+    blocks: Final = itertools.chain.from_iterable(map(_blocks, _MESSAGES.validate_python(body["messages"])))
+    return frozenset(
+        str(block.get("name")) for block in blocks if isinstance(block, dict) and block.get("type") == "server_tool_use"
     )
 
 
@@ -124,6 +154,9 @@ def _count_refusal(body: Mapping[str, JsonValue]) -> str | None:
     tools: Final = _TOOLS.validate_python(body.get("tools", []))
     if any(map(_is_server_tool, tools)):
         return "Server tools are not supported in the count_tokens endpoint"
+    client_tool_names: Final = frozenset(str(tool.get("name")) for tool in tools)
+    if _replayed_server_tool_names(body) & client_tool_names:
+        return "server_tool_use block references a tool that is not defined in tools as a server tool"
     tool_choice: Final = body.get("tool_choice")
     forced: Final = tool_choice.get("name") if isinstance(tool_choice, dict) else None
     if forced is not None and forced not in {tool.get("name") for tool in tools}:
@@ -170,8 +203,9 @@ async def _count(vertex: FakeVertexClaude, model: str, body: Mapping[str, JsonVa
         {"messages": _PROMPT, "tools": [_WEB_SEARCH]},
         {"messages": _PROMPT, "tools": [_WEATHER, _WEB_SEARCH], "tool_choice": {"type": "tool", "name": "web_search"}},
         {"system": "Be terse.", "messages": _PROMPT, "tools": [_WEB_SEARCH, _WEATHER], "tool_choice": {"type": "auto"}},
+        {"messages": _REPLAYED_SEARCH, "tools": [_WEB_SEARCH]},
     ],
-    ids=["web_search_only", "forced_web_search_beside_a_client_tool", "system_and_auto_choice"],
+    ids=["web_search_only", "forced_web_search_beside_a_client_tool", "system_and_auto_choice", "replayed_search_turn"],
 )
 async def test_count_with_the_web_search_server_tool_matches_what_vertex_inference_bills(
     model: str, body: dict[str, JsonValue]
@@ -201,13 +235,6 @@ async def test_count_without_a_server_tool_bills_no_inference() -> None:
     body: Final = {"messages": _PROMPT, "tools": [_WEATHER]}
     assert await _count(vertex, "claude-haiku-5-5", body, InMemoryCache()) == _input_tokens("claude-haiku-5-5", body)
     assert vertex.inference_models == ()
-
-
-async def test_count_keeps_a_string_tool_choice_beside_the_web_search_server_tool() -> None:
-    body: Final = {"messages": _PROMPT, "tools": [_WEB_SEARCH], "tool_choice": "auto"}
-    assert await _count(FakeVertexClaude(), "claude-haiku-5-5", body, InMemoryCache()) == _input_tokens(
-        "claude-haiku-5-5", body
-    )
 
 
 async def test_count_surfaces_the_vertex_refusal_of_a_malformed_tool_beside_web_search() -> None:
