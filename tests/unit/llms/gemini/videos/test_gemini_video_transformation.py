@@ -5,13 +5,15 @@ Tests for Gemini (Veo) video generation transformation.
 import io
 import json
 import os
+from typing import Final
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
 import pytest
 
+from litellm.cost.video.pricing import video_generation_cost
+from litellm.exceptions import UnsupportedParamsError
 from litellm.llms.gemini.videos.transformation import GeminiVideoConfig
-from litellm.llms.openai.cost_calculation import video_generation_cost
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.videos.main import VideoObject
 
@@ -842,3 +844,17 @@ class TestGeminiVideoCostTracking:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_scalar_provider_parameters_are_preserved(drop_params: bool) -> None:
+    params: Final = {"seed": 0, "duration": 6, "aspect_ratio": "1:1", "generate_audio": False}
+    assert GeminiVideoConfig().map_openai_params(params, "veo-3.1-generate-preview", drop_params) == params
+
+
+@pytest.mark.parametrize("field", ["frame_images", "input_references"])
+def test_first_class_video_fields_are_rejected_or_dropped(field: str) -> None:
+    config: Final = GeminiVideoConfig()
+    with pytest.raises(UnsupportedParamsError, match=field):
+        config.map_openai_params({field: 1}, "video-model", False)
+    assert config.map_openai_params({field: 1}, "video-model", True) == config.map_openai_params({}, "video-model", True)

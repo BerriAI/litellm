@@ -1,18 +1,20 @@
 # What is this?
 ## Main file for assistants API logic
+from __future__ import annotations
+
 import asyncio
 import contextvars
 import os
 from collections.abc import Coroutine, Iterable, Mapping, Sequence
 from functools import partial
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 import httpx
 from openai import AsyncOpenAI, OpenAI
-from openai.types.beta.assistant import Assistant
-from openai.types.beta.assistant_deleted import AssistantDeleted
+from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import float_of, require_attributes
 from litellm.types.router import GenericLiteLLMParams
 from litellm.utils import (
     exception_type,
@@ -23,14 +25,45 @@ from litellm.utils import (
 )
 
 from ..llms.azure.assistants import AzureAssistantsAPI
+from ..llms.azure.common_utils import resolve_azure_api_key
 from ..llms.openai.openai import OpenAIAssistantsAPI
 from ..types.llms.openai import *
 from ..types.router import *
 from .utils import get_optional_params_add_message
 
+if TYPE_CHECKING:
+    from openai.types.beta.assistant_deleted import AssistantDeleted
+
+    from litellm.types.llms.openai import (
+        Assistant,
+        AssistantEventHandler,
+        AssistantStreamManager,
+        AssistantToolParam,
+        AsyncAssistantEventHandler,
+        AsyncAssistantStreamManager,
+        OpenAICreateThreadParamsMessage,
+        OpenAIMessage,
+        Run,
+    )
+
 ####### ENVIRONMENT VARIABLES ###################
 openai_assistants_api: Final = OpenAIAssistantsAPI()
 azure_assistants_api: Final = AzureAssistantsAPI()
+_EXTRA_BODY: Final = TypeAdapter(object)
+
+
+class _PopsKeys(Protocol):
+    def pop(self, key: str, default: None, /) -> object: ...
+
+
+def _pop_azure_ad_token(extra_body: object) -> object:
+    return require_attributes(extra_body, _PopsKeys, "pop").pop("azure_ad_token", None)
+
+
+def _popped_azure_ad_token(extra_body: object) -> str | None:
+    token: Final = _pop_azure_ad_token(extra_body)
+    return token if isinstance(token, str) else None
+
 
 ### ASSISTANTS ###
 
@@ -38,7 +71,7 @@ azure_assistants_api: Final = AzureAssistantsAPI()
 async def aget_assistants(
     custom_llm_provider: Literal["openai", "azure"],
     client: AsyncOpenAI | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> AsyncCursorPage[Assistant]:
     loop: Final = asyncio.get_event_loop()
     ### PASS ARGS TO GET ASSISTANTS ###
@@ -76,9 +109,9 @@ def get_assistants(
     api_key: str | None = None,
     api_base: str | None = None,
     api_version: str | None = None,
-    **kwargs,
-) -> SyncCursorPage[Assistant]:
-    aget_assistants: Final[bool | None] = kwargs.pop("aget_assistants", None)
+    **kwargs: object,
+) -> SyncCursorPage[Assistant] | Coroutine[None, None, AsyncCursorPage[Assistant]]:
+    aget_assistants: Final = kwargs.pop("aget_assistants", None)
     if aget_assistants is not None and not isinstance(aget_assistants, bool):
         raise Exception("Invalid value passed in for aget_assistants. Only bool or None allowed")
     optional_params: Final = GenericLiteLLMParams(api_key=api_key, api_base=api_base, api_version=api_version, **kwargs)
@@ -96,11 +129,11 @@ def get_assistants(
         read_timeout: Final = timeout.read or 600
         timeout = read_timeout  # default 10 min timeout
     elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-        timeout = float(timeout)
+        timeout = float_of(timeout)
     elif timeout is None:
         timeout = 600.0
 
-    response: SyncCursorPage[Assistant] | None = None
+    response: SyncCursorPage[Assistant] | Coroutine[None, None, AsyncCursorPage[Assistant]] | None = None
     if custom_llm_provider == "openai":
         api_base = (
             optional_params.api_base  # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
@@ -138,18 +171,12 @@ def get_assistants(
 
         api_version = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
-        extra_body: Final = optional_params.get("extra_body", {})
+        extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
         if extra_body is not None:
-            azure_ad_token = extra_body.pop("azure_ad_token", None)
+            azure_ad_token = _popped_azure_ad_token(extra_body)
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
@@ -244,9 +271,9 @@ def create_assistants(
     api_key: str | None = None,
     api_base: str | None = None,
     api_version: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> Assistant | Coroutine[None, None, Assistant]:
-    async_create_assistants: Final[bool | None] = kwargs.pop("async_create_assistants", None)
+    async_create_assistants: Final = kwargs.pop("async_create_assistants", None)
     if async_create_assistants is not None and not isinstance(async_create_assistants, bool):
         raise ValueError("Invalid value passed in for async_create_assistants. Only bool or None allowed")
     optional_params: Final = GenericLiteLLMParams(api_key=api_key, api_base=api_base, api_version=api_version, **kwargs)
@@ -264,7 +291,7 @@ def create_assistants(
         read_timeout: Final = timeout.read or 600
         timeout = read_timeout  # default 10 min timeout
     elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-        timeout = float(timeout)
+        timeout = float_of(timeout)
     elif timeout is None:
         timeout = 600.0
 
@@ -323,18 +350,12 @@ def create_assistants(
 
         api_version = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
-        extra_body: Final = optional_params.get("extra_body", {})
+        extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
         if extra_body is not None:
-            azure_ad_token = extra_body.pop("azure_ad_token", None)
+            azure_ad_token = _popped_azure_ad_token(extra_body)
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
@@ -376,7 +397,7 @@ def create_assistants(
 async def adelete_assistant(
     custom_llm_provider: Literal["openai", "azure"],
     client: AsyncOpenAI | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> AssistantDeleted:
     loop: Final = asyncio.get_event_loop()
     ### PASS ARGS TO GET ASSISTANTS ###
@@ -416,13 +437,13 @@ def delete_assistant(
     api_key: str | None = None,
     api_base: str | None = None,
     api_version: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> AssistantDeleted | Coroutine[None, None, AssistantDeleted]:
     optional_params: Final = GenericLiteLLMParams(api_key=api_key, api_base=api_base, api_version=api_version, **kwargs)
 
     litellm_params_dict: Final = get_litellm_params(**kwargs)
 
-    async_delete_assistants: Final[bool | None] = kwargs.pop("async_delete_assistants", None)
+    async_delete_assistants: Final = kwargs.pop("async_delete_assistants", None)
     if async_delete_assistants is not None and not isinstance(async_delete_assistants, bool):
         raise ValueError("Invalid value passed in for async_delete_assistants. Only bool or None allowed")
 
@@ -438,7 +459,7 @@ def delete_assistant(
         read_timeout: Final = timeout.read or 600
         timeout = read_timeout  # default 10 min timeout
     elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-        timeout = float(timeout)
+        timeout = float_of(timeout)
     elif timeout is None:
         timeout = 600.0
 
@@ -473,18 +494,12 @@ def delete_assistant(
 
         api_version = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
-        extra_body: Final = optional_params.get("extra_body", {})
+        extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
         if extra_body is not None:
-            azure_ad_token = extra_body.pop("azure_ad_token", None)
+            azure_ad_token = _popped_azure_ad_token(extra_body)
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
@@ -526,7 +541,7 @@ def delete_assistant(
 ### THREADS ###
 
 
-async def acreate_thread(custom_llm_provider: Literal["openai", "azure"], **kwargs) -> Thread:
+async def acreate_thread(custom_llm_provider: Literal["openai", "azure"], **kwargs: object) -> Thread:
     loop: Final = asyncio.get_event_loop()
     ### PASS ARGS TO GET ASSISTANTS ###
     kwargs["acreate_thread"] = True
@@ -564,7 +579,7 @@ def create_thread(
     tool_resources: OpenAICreateThreadParamsToolResources | None = None,
     client: OpenAI | None = None,
     **kwargs,
-) -> Thread:
+) -> Thread | Coroutine[None, None, Thread]:
     """
     - get the llm provider
     - if openai - route it there
@@ -603,14 +618,14 @@ def create_thread(
         read_timeout: Final = timeout.read or 600
         timeout = read_timeout  # default 10 min timeout
     elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-        timeout = float(timeout)
+        timeout = float_of(timeout)
     elif timeout is None:
         timeout = 600.0
 
     api_base: str | None = None
     api_key: str | None = None
 
-    response: Thread | None = None
+    response: Thread | Coroutine[None, None, Thread] | None = None
     if custom_llm_provider == "openai":
         api_base = (
             optional_params.api_base  # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
@@ -647,20 +662,14 @@ def create_thread(
     elif custom_llm_provider == "azure":
         api_base = optional_params.api_base or litellm.api_base or get_secret("AZURE_API_BASE")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
         api_version: str | None = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        extra_body: Final = optional_params.get("extra_body", {})
+        extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
         if extra_body is not None:
-            azure_ad_token = extra_body.pop("azure_ad_token", None)
+            azure_ad_token = _popped_azure_ad_token(extra_body)
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
@@ -698,7 +707,7 @@ async def aget_thread(
     custom_llm_provider: Literal["openai", "azure"],
     thread_id: str,
     client: AsyncOpenAI | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> Thread:
     loop: Final = asyncio.get_event_loop()
     ### PASS ARGS TO GET ASSISTANTS ###
@@ -735,7 +744,7 @@ def get_thread(
     thread_id: str,
     client=None,
     **kwargs,
-) -> Thread:
+) -> Thread | Coroutine[None, None, Thread]:
     """Get the thread object, given a thread_id"""
     aget_thread: Final = kwargs.pop("aget_thread", None)
     optional_params: Final = GenericLiteLLMParams(**kwargs)
@@ -752,12 +761,12 @@ def get_thread(
         read_timeout: Final = timeout.read or 600
         timeout = read_timeout  # default 10 min timeout
     elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-        timeout = float(timeout)
+        timeout = float_of(timeout)
     elif timeout is None:
         timeout = 600.0
     api_base: str | None = None
     api_key: str | None = None
-    response: Thread | None = None
+    response: Thread | Coroutine[None, None, Thread] | None = None
     if custom_llm_provider == "openai":
         api_base = (
             optional_params.api_base  # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
@@ -796,18 +805,12 @@ def get_thread(
 
         api_version: str | None = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
-        extra_body: Final = optional_params.get("extra_body", {})
+        extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
         if extra_body is not None:
-            azure_ad_token = extra_body.pop("azure_ad_token", None)
+            azure_ad_token = _popped_azure_ad_token(extra_body)
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
@@ -849,9 +852,9 @@ async def a_add_message(
     role: Literal["user", "assistant"],
     content: str,
     attachments: list[Attachment] | None = None,
-    metadata: dict | None = None,
-    client=None,
-    **kwargs,
+    metadata: dict[str, object] | None = None,
+    client: object | None = None,
+    **kwargs: object,
 ) -> OpenAIMessage:
     loop: Final = asyncio.get_event_loop()
     ### PASS ARGS TO GET ASSISTANTS ###
@@ -900,10 +903,10 @@ def add_message(
     role: Literal["user", "assistant"],
     content: str,
     attachments: list[Attachment] | None = None,
-    metadata: dict | None = None,
+    metadata: dict[str, object] | None = None,
     client=None,
     **kwargs,
-) -> OpenAIMessage:
+) -> OpenAIMessage | Coroutine[None, None, OpenAIMessage]:
     ### COMMON OBJECTS ###
     a_add_message: Final = kwargs.pop("a_add_message", None)
     _message_data: Final = MessageData(role=role, content=content, attachments=attachments, metadata=metadata)
@@ -930,12 +933,12 @@ def add_message(
         read_timeout: Final = timeout.read or 600
         timeout = read_timeout  # default 10 min timeout
     elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-        timeout = float(timeout)
+        timeout = float_of(timeout)
     elif timeout is None:
         timeout = 600.0
     api_key: str | None = None
     api_base: str | None = None
-    response: OpenAIMessage | None = None
+    response: OpenAIMessage | Coroutine[None, None, OpenAIMessage] | None = None
     if custom_llm_provider == "openai":
         api_base = (
             optional_params.api_base  # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
@@ -974,18 +977,12 @@ def add_message(
 
         api_version: str | None = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
-        extra_body: Final = optional_params.get("extra_body", {})
+        extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
         if extra_body is not None:
-            azure_ad_token = extra_body.pop("azure_ad_token", None)
+            azure_ad_token = _popped_azure_ad_token(extra_body)
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
@@ -1021,7 +1018,7 @@ async def aget_messages(
     custom_llm_provider: Literal["openai", "azure"],
     thread_id: str,
     client: AsyncOpenAI | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> AsyncCursorPage[OpenAIMessage]:
     loop: Final = asyncio.get_event_loop()
     ### PASS ARGS TO GET ASSISTANTS ###
@@ -1065,7 +1062,7 @@ def get_messages(
     thread_id: str,
     client: Any | None = None,
     **kwargs,
-) -> SyncCursorPage[OpenAIMessage]:
+) -> SyncCursorPage[OpenAIMessage] | Coroutine[None, None, AsyncCursorPage[OpenAIMessage]]:
     aget_messages: Final = kwargs.pop("aget_messages", None)
     optional_params: Final = GenericLiteLLMParams(**kwargs)
     litellm_params_dict: Final = get_litellm_params(**kwargs)
@@ -1082,11 +1079,11 @@ def get_messages(
         read_timeout: Final = timeout.read or 600
         timeout = read_timeout  # default 10 min timeout
     elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-        timeout = float(timeout)
+        timeout = float_of(timeout)
     elif timeout is None:
         timeout = 600.0
 
-    response: SyncCursorPage[OpenAIMessage] | None = None
+    response: SyncCursorPage[OpenAIMessage] | Coroutine[None, None, AsyncCursorPage[OpenAIMessage]] | None = None
     api_key: str | None = None
     api_base: str | None = None
     if custom_llm_provider == "openai":
@@ -1126,18 +1123,12 @@ def get_messages(
 
         api_version: str | None = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
-        extra_body: Final = optional_params.get("extra_body", {})
+        extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token: str | None = None
         if extra_body is not None:
-            azure_ad_token = extra_body.pop("azure_ad_token", None)
+            azure_ad_token = _popped_azure_ad_token(extra_body)
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
@@ -1184,12 +1175,12 @@ async def arun_thread(
     assistant_id: str,
     additional_instructions: str | None = None,
     instructions: str | None = None,
-    metadata: dict | None = None,
+    metadata: dict[str, str] | None = None,
     model: str | None = None,
     stream: bool | None = None,
     tools: Iterable[AssistantToolParam] | None = None,
     client: object | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> Run:
     loop: Final = asyncio.get_event_loop()
     ### PASS ARGS TO GET ASSISTANTS ###
@@ -1249,14 +1240,14 @@ def run_thread(
     assistant_id: str,
     additional_instructions: str | None = None,
     instructions: str | None = None,
-    metadata: dict | None = None,
+    metadata: dict[str, str] | None = None,
     model: str | None = None,
     stream: bool | None = None,
     tools: Iterable[AssistantToolParam] | None = None,
     client: object | None = None,
     event_handler: AssistantEventHandler | None = None,  # for stream=True calls
     **kwargs,
-) -> Run:
+) -> Run | Coroutine[None, None, Run]:
     """Run a given thread + assistant."""
     arun_thread: Final = kwargs.pop("arun_thread", None)
     optional_params: Final = GenericLiteLLMParams(**kwargs)
@@ -1274,11 +1265,11 @@ def run_thread(
         read_timeout: Final = timeout.read or 600
         timeout = read_timeout  # default 10 min timeout
     elif timeout is not None and not isinstance(timeout, httpx.Timeout):
-        timeout = float(timeout)
+        timeout = float_of(timeout)
     elif timeout is None:
         timeout = 600.0
 
-    response: Run | None = None
+    response: Run | Coroutine[None, None, Run] | None = None
     if custom_llm_provider == "openai":
         api_base = (
             optional_params.api_base  # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
@@ -1325,18 +1316,12 @@ def run_thread(
 
         api_version = optional_params.api_version or litellm.api_version or get_secret("AZURE_API_VERSION")
 
-        api_key = (
-            optional_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret("AZURE_OPENAI_API_KEY")
-            or get_secret("AZURE_API_KEY")
-        )
+        api_key = resolve_azure_api_key(optional_params.api_key, optional_params)
 
-        extra_body: Final = optional_params.get("extra_body", {})
+        extra_body: Final = _EXTRA_BODY.validate_python(optional_params.get("extra_body", {}))
         azure_ad_token = None
         if extra_body is not None:
-            azure_ad_token = extra_body.pop("azure_ad_token", None)
+            azure_ad_token = _pop_azure_ad_token(extra_body)
         else:
             azure_ad_token = get_secret("AZURE_AD_TOKEN")
 
@@ -1371,3 +1356,9 @@ def run_thread(
             ),
         )
     return response
+
+
+def __getattr__(name: str) -> object:
+    from litellm._lazy_imports import resolve_lazy_attribute
+
+    return resolve_lazy_attribute(__name__, name)
