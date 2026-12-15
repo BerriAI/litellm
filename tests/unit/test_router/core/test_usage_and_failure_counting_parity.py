@@ -50,20 +50,20 @@ async def settle() -> None:
 
 
 class SharedLoggingHost(EndpointHost):
-    """``EndpointHost`` that logs on a shared logging object as litellm does: every attempt that reaches its
-    provider stamps its marker, and only the first failure runs the failure callbacks. ``_arealtime``
-    answers ``None``."""
+    """``EndpointHost`` that logs on a shared logging object as litellm does: every attempt stamps its marker
+    unless its model is in ``unstamped_models``, and only the first failure runs the failure callbacks.
+    ``_arealtime`` answers ``None``."""
 
-    __slots__ = ("fails_before_provider_call", "timeout_cause")
+    __slots__ = ("timeout_cause", "unstamped_models")
 
     def __init__(self) -> None:
         super().__init__()
         self.timeout_cause: BaseException | None = None
-        self.fails_before_provider_call: frozenset[str] = frozenset()
+        self.unstamped_models: frozenset[str] = frozenset()
 
     async def _answer_async(self, op: str, args: tuple[object, ...], kwargs: Mapping[str, object]) -> object:
         logging_obj: Final = kwargs.get("litellm_logging_obj")
-        if isinstance(logging_obj, LiteLLMLogging) and kwargs.get("model") not in self.fails_before_provider_call:
+        if isinstance(logging_obj, LiteLLMLogging) and kwargs.get("model") not in self.unstamped_models:
             logging_obj.model_call_details["current_attempt_api_call_start_time"] = object()
         return await super()._answer_async(op, args, kwargs)
 
@@ -278,11 +278,31 @@ async def test_a_target_failing_before_its_provider_call_is_cooled_down_past_a_l
 ) -> None:
     core: Final = make_core(model_list=model_list, fallbacks=fallbacks, num_retries=2, cooldown_time=60)
     host.answer("*", fresh(auth_error))
-    host.fails_before_provider_call = frozenset({"openai/b"})
+    host.unstamped_models = frozenset({"openai/b"})
 
     _ = await attempt(core, model, litellm_logging_obj=request_logging())
 
     assert sorted(cooled_down(core, ["a", "b"])) == ["a", "b"]
+
+
+async def test_a_generate_content_fallback_target_is_cooled_down_past_a_logged_failure(
+    make_core: MakeCore, host: SharedLoggingHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_direct_endpoints(monkeypatch, host)
+    core: Final = make_core(
+        model_list=[deployment("a", "a"), deployment("b", "b", order=1), deployment("b", "c", order=2)],
+        fallbacks=[{"a": ["b"]}],
+        num_retries=0,
+        allowed_fails=0,
+        cooldown_time=60,
+    )
+    host.answer("openai/a", fresh(server_error))
+    host.answer("openai/b", fresh(rate_limited))
+    host.unstamped_models = frozenset({"openai/a", "openai/b"})
+
+    _ = await core.agenerate_content(model="a", contents=[], litellm_logging_obj=request_logging())  # pyright: ignore[reportAttributeAccessIssue]  # see above
+
+    assert sorted(cooled_down(core, ["a", "b", "c"])) == ["a", "b"]
 
 
 def test_a_sync_failure_counts_no_request(make_core: MakeCore, host: SharedLoggingHost) -> None:
