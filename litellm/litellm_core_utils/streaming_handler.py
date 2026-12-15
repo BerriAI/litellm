@@ -1709,6 +1709,7 @@ class CustomStreamWrapper:
                     self._finish_sibling_choice(model_response.choices[0], sibling_finish_reason)
                 elif response_obj.get("is_finished"):
                     self._apply_finish_choice_fields(model_response.choices[0], VLLM_FINISH_CHOICE_FIELDS)
+                self._finish_batched_sibling_choices(model_response, response_obj)
                 self._optional_combine_thinking_block_in_choices(model_response=model_response)
 
                 return model_response
@@ -1718,7 +1719,9 @@ class CustomStreamWrapper:
             sibling_chunk: Final = _choice_fields_chunk(
                 model_response, _response_choice_index(response_obj), chunk_choice_fields
             )
+            sibling_chunk.choices[0].delta = Delta(content=None)
             self._finish_sibling_choice(sibling_chunk.choices[0], sibling_finish_reason)
+            self._finish_batched_sibling_choices(sibling_chunk, response_obj)
             return sibling_chunk
         elif self.received_finish_reason is not None:
             chunk_upstream_index: Final = _response_choice_index(response_obj)
@@ -1791,6 +1794,7 @@ class CustomStreamWrapper:
                     and _response_choice_index(response_obj) == model_response.choices[0].index
                 ):
                     _apply_choice_fields(model_response.choices[0], chunk_choice_fields)
+                    self._finish_batched_sibling_choices(model_response, response_obj)
 
                 self.sent_last_chunk = True
 
@@ -2116,8 +2120,10 @@ class CustomStreamWrapper:
             if hasattr(cached_chunk, "system_fingerprint"):
                 self.system_fingerprint = cached_chunk.system_fingerprint
             self._record_finishes(cached_chunk)
-            if response_obj["is_finished"]:
+            if response_obj["is_finished"] and _upstream_choice_index(cached_chunk) == _CLOSING_CHOICE_INDEX:
                 self.received_finish_reason = response_obj["finish_reason"]
+            elif response_obj["is_finished"]:
+                response_obj["sibling_finish_reason"] = response_obj["finish_reason"]
         else:  # openai / azure chat model
             self.uses_openai_chat_stream = True
             if isinstance(chunk, (ChatCompletionChunk, ModelResponseStream)):
@@ -2559,6 +2565,19 @@ class CustomStreamWrapper:
     def _finish_sibling_choice(self, choice: StreamingChoices, finish_reason: str) -> None:
         choice.finish_reason = map_finish_reason(finish_reason)  # rebind-ok: chunks are built in place here
         self._apply_finish_choice_fields(choice)
+
+    def _finish_batched_sibling_choices(
+        self, model_response: ModelResponseStream, response_obj: Mapping[str, object]
+    ) -> None:
+        emitted: Final = {choice.index: choice for choice in model_response.choices}
+        for index, finish_reason in _finish_reasons_by_index(response_obj.get("original_chunk")).items():
+            if index in (_CLOSING_CHOICE_INDEX, model_response.choices[0].index):
+                continue
+            choice = emitted.get(index)
+            if choice is None:
+                choice = StreamingChoices(index=index, delta=Delta(content=None))
+                model_response.choices.append(choice)
+            self._finish_sibling_choice(choice, finish_reason)
 
     def _streams_past_the_pending_finish(
         self, model_response: ModelResponseStream, response_obj: Mapping[str, object], upstream_index: int

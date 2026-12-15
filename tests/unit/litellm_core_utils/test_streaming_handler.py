@@ -731,7 +731,7 @@ def test_finish_chunk_of_another_choice_leaves_the_role_for_the_first_content_ch
 
     assert [
         (chunk.choices[0].delta.content, chunk.choices[0].delta.role) for chunk in emitted if chunk.choices
-    ] == [("A", "assistant"), ("", None), ("B", "assistant"), (None, None)], emitted
+    ] == [("A", "assistant"), (None, None), ("B", "assistant"), (None, None)], emitted
 
 
 def test_finish_only_stream_keeps_mcp_list_tools_next_to_the_assistant_role(logging_obj: Logging) -> None:
@@ -5901,6 +5901,39 @@ async def test_cached_response_without_choices_streams_a_single_stop_chunk(
     assert len(chunks) == 1
     assert tuple(choice.finish_reason for chunk in chunks for choice in chunk.choices) == ("stop",)
     assert all(choice.delta.content in (None, "") for chunk in chunks for choice in chunk.choices)
+
+
+@pytest.mark.parametrize("replay_order", [(0, 1), (1, 0)], ids=["zero-then-one", "one-then-zero"])
+def test_cached_stream_with_two_choices_finishes_each_choice_once_with_its_own_reason(
+    logging_obj: Logging, replay_order: tuple[int, int]
+) -> None:
+    cached_reasons: Final = {0: "stop", 1: "length"}
+    emitted: Final = tuple(
+        CustomStreamWrapper(
+            completion_stream=iter(
+                [
+                    ModelResponseStream(
+                        id="chatcmpl-cache-two-choices",
+                        choices=[
+                            StreamingChoices(
+                                index=index, delta=Delta(content="Hi"), finish_reason=cached_reasons[index]
+                            )
+                        ],
+                    )
+                    for index in replay_order
+                ]
+            ),
+            model="test-model",
+            logging_obj=logging_obj,
+            custom_llm_provider="cached_response",
+        )
+    )
+
+    assert sorted(
+        (choice.index, choice.finish_reason)
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.finish_reason
+    ) == [(0, "stop"), (1, "length")], emitted
 
 
 def test_dispatch_vertex_ai_legacy_text_and_finish_reason(
@@ -12347,6 +12380,8 @@ def test_openai_stream_with_two_choices_keeps_the_other_choices_reason_on_the_wi
     [
         pytest.param(((0,), (1,)), id="zero-then-one"),
         pytest.param(((1,), (0,)), id="one-then-zero"),
+        pytest.param(((0, 1),), id="same-chunk-zero-first"),
+        pytest.param(((1, 0),), id="same-chunk-one-first"),
     ],
 )
 def test_openai_stream_with_two_choices_finishes_each_choice_once_with_its_own_reason(
