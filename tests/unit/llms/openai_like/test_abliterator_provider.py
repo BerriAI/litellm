@@ -16,7 +16,7 @@ ABLITERATOR_MODEL: Final = f"abliterator/{ABLITERATOR_MODEL_ID}"
 
 
 def test_abliterator_resolves_environment_and_explicit_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ABL_API_KEY", "fake-environment-key")
+    monkeypatch.setenv("ABLITERATOR_API_KEY", "fake-environment-key")
     assert get_llm_provider(model=ABLITERATOR_MODEL) == (
         ABLITERATOR_MODEL_ID,
         "abliterator",

@@ -77,7 +77,7 @@
   },
   "abliterator": {
     "base_url": "https://abliterator.ai/v1",
-    "api_key_env": "ABL_API_KEY",
+    "api_key_env": "ABLITERATOR_API_KEY",
     "supported_endpoints": [
       "/v1/chat/completions",
       "/v1/messages"

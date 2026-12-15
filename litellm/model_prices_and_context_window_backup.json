@@ -358,13 +358,13 @@
         ]
     },
     "abliterator/deepseek-v4.1-flash-abliterated": {
-        "cache_read_input_token_cost": 1e-07,
-        "input_cost_per_token": 1e-06,
+        "cache_read_input_token_cost": 1.9e-08,
+        "input_cost_per_token": 1.2e-07,
         "litellm_provider": "abliterator",
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 2e-06,
+        "output_cost_per_token": 4.5e-07,
         "source": "https://abliterator.ai/pricing",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
