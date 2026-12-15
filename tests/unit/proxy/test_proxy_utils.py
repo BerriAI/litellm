@@ -4976,6 +4976,59 @@ async def test_a_failure_waiting_for_a_streams_success_log_leaves_the_logging_wo
     assert spend_row_hook.ran_after_the_success_log == [True]
 
 
+@pytest.mark.asyncio
+async def test_a_charged_failure_behind_a_streams_success_log_sends_one_spend_tracked_alert_once_that_log_is_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.responses.streaming_iterator import drain_logging_tasks
+
+    success_log_done: Final = asyncio.Event()
+    spend_row_hook: Final = _SpendRowFailureHook(success_log_done)
+    monkeypatch.setattr(litellm, "callbacks", [CustomLogger(), spend_row_hook])
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging.slack_alerting_instance.update_values(alerting=["webhook"])
+    alerted_after_the_success_log: Final[list[bool]] = []
+    sent_webhooks: Final = AsyncMock(
+        side_effect=lambda **_: alerted_after_the_success_log.append(success_log_done.is_set()) or True
+    )
+    monkeypatch.setattr(proxy_logging.slack_alerting_instance, "send_webhook_alert", sent_webhooks)
+    logging_obj: Final = _logging_obj_with_a_success_log_held_until(success_log_done, call_type="acompletion")
+    logging_obj.model_call_details["standard_logging_object"] = {
+        "id": "held-success-log",
+        "model": "openai/gpt-test",
+        "model_id": "dep-chat",
+        "custom_llm_provider": "openai",
+        "status": "failure",
+        "cost_finalized": True,
+        "response_cost": 0.4,
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    }
+
+    try:
+        await proxy_logging.post_call_failure_hook(
+            request_data={"litellm_logging_obj": logging_obj, "model": "chat-group", "metadata": {}},
+            original_exception=GuardrailRaisedException(guardrail_name="output-check", message="blocked the answer"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", key_alias="key-alias", end_user_id="end-user-1"),
+        )
+        await drain_logging_tasks()
+        alerts_while_the_success_log_is_held: Final = list(alerted_after_the_success_log)
+    finally:
+        success_log_done.set()
+    await _eventually(lambda: bool(spend_row_hook.ran_after_the_success_log))
+    await drain_logging_tasks()
+
+    sent_events: Final = [call.kwargs["webhook_event"] for call in sent_webhooks.await_args_list]
+    assert alerts_while_the_success_log_is_held == []
+    assert [(event.customer_id, event.spend, event.event) for event in sent_events] == [
+        ("end-user-1", 0.4, "spend_tracked")
+    ]
+    assert alerted_after_the_success_log == [True]
+
+
 class _SpendRowMetadataRecorder(_SpendRowFailureHook):
     def __init__(self, success_log_done: asyncio.Event) -> None:
         super().__init__(success_log_done)
