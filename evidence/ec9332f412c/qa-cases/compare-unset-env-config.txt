@@ -1,0 +1,97 @@
+base_off_ec9332f412c vs head_off_ec9332f412c: 36 cases identical, 4 differ
+--- relay_plain
+  spans_under_caller_trace:
+    base_off_ec9332f412c: 4
+    head_off_ec9332f412c: 3
+--- relay_preserve
+  spans_under_caller_trace:
+    base_off_ec9332f412c: 3
+    head_off_ec9332f412c: 4
+--- burst_05_messages
+  spans_under_caller_trace:
+    base_off_ec9332f412c: 6
+    head_off_ec9332f412c: 5
+--- burst_07_messages
+  spans_under_caller_trace:
+    base_off_ec9332f412c: 5
+    head_off_ec9332f412c: 6
+base_off_ec9332f412c vs head_off_ec9332f412c: 5 cells identical, 3 differ
+--- chat
+  spans_under_caller_trace:
+    base_off_ec9332f412c: 9
+    head_off_ec9332f412c: 8
+--- realtime_ws
+  spans_under_caller_trace:
+    base_off_ec9332f412c: 7
+    head_off_ec9332f412c: 3
+--- _service_sweep
+  sweep:
+    base_off_ec9332f412c: {"litellm.team.id=team-from-caller": {"traces": 7, "spans": 17}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 7, "spans": 17}}
+    head_off_ec9332f412c: {"litellm.team.id=team-from-caller": {"traces": 7, "spans": 12}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 7, "spans": 12}}
+head_env_ec9332f412c vs head_cfg_ec9332f412c: 39 cases identical, 1 differ
+--- burst_09_messages
+  attr_keys:
+    head_env_ec9332f412c: {"POST": ["gen_ai.request.model", "http.flavor", "http.host", "http.method", "http.scheme", "http.server_name", "http.status_code", "http.target", "http.url", "http.user_agent", "internal.span.format", "litellm.api_key.hash", "litellm.call_id", "litellm.metadata.user_api_key_user_id", "net.host.port", "net.peer.ip", "net.peer.port", "otel.scope.name", "otel.scope.version", "span.kind"], "auth /v1/messages": ["internal.span.format", "otel.scope.name", "otel.scope.version", "span.kind"], "chat live-nano": ["gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.response.
+    head_cfg_ec9332f412c: {"POST /v1/messages": ["gen_ai.request.model", "http.flavor", "http.host", "http.method", "http.route", "http.scheme", "http.server_name", "http.status_code", "http.target", "http.url", "http.user_agent", "internal.span.format", "litellm.api_key.hash", "litellm.call_id", "litellm.metadata.user_api_key_user_id", "net.host.port", "net.peer.ip", "net.peer.port", "otel.scope.name", "otel.scope.version", "span.kind"], "auth /v1/messages": ["internal.span.format", "otel.scope.name", "otel.scope.version", "span.kind"], "chat live-nano": ["gen_ai.operation.name", "gen_ai.provider.name", "gen_ai.reques
+  proxy_trace_tree:
+    head_env_ec9332f412c: [["POST", "server", "ROOT"], ["auth /v1/messages", "internal", "POST"], ["chat live-nano", "client", "POST"], ["route live-nano", "internal", "POST"]]
+    head_cfg_ec9332f412c: [["POST /v1/messages", "server", "ROOT"], ["auth /v1/messages", "internal", "POST /v1/messages"], ["chat live-nano", "client", "POST /v1/messages"], ["route live-nano", "internal", "POST /v1/messages"]]
+head_env_ec9332f412c vs head_cfg_ec9332f412c: 8 cells identical, 0 differ
+base_env_ec9332f412c vs base_cfg_ec9332f412c: 32 cases identical, 8 differ
+--- burst_02_chat
+  spans_under_caller_trace:
+    base_env_ec9332f412c: 4
+    base_cfg_ec9332f412c: 7
+--- burst_03_messages
+  attr_keys:
+    base_env_ec9332f412c: {"POST": ["gen_ai.request.model", "http.flavor", "http.host", "http.method", "http.scheme", "http.server_name", "http.status_code", "http.target", "http.url", "http.user_agent", "internal.span.format", "litellm.api_key.hash", "litellm.call_id", "litellm.metadata.user_api_key_user_id", "net.host.port", "net.peer.ip", "net.peer.port", "otel.scope.name", "otel.scope.version", "span.kind", "w3c.tracestate"], "auth /v1/messages": ["internal.span.format", "otel.scope.name", "otel.scope.version", "span.kind", "w3c.tracestate"], "chat live-nano": ["gen_ai.operation.name", "gen_ai.provider.name", "gen_
+    base_cfg_ec9332f412c: {"POST /v1/messages": ["gen_ai.request.model", "http.flavor", "http.host", "http.method", "http.route", "http.scheme", "http.server_name", "http.status_code", "http.target", "http.url", "http.user_agent", "internal.span.format", "litellm.api_key.hash", "litellm.call_id", "litellm.metadata.user_api_key_user_id", "net.host.port", "net.peer.ip", "net.peer.port", "otel.scope.name", "otel.scope.version", "span.kind", "w3c.tracestate"], "auth /v1/messages": ["internal.span.format", "otel.scope.name", "otel.scope.version", "span.kind", "w3c.tracestate"], "chat live-nano": ["gen_ai.operation.name", "g
+  proxy_trace_tree:
+    base_env_ec9332f412c: [["POST", "server", "CALLER"], ["auth /v1/messages", "internal", "POST"], ["chat live-nano", "client", "POST"], ["route live-nano", "internal", "POST"]]
+    base_cfg_ec9332f412c: [["POST /v1/messages", "server", "CALLER"], ["auth /v1/messages", "internal", "POST /v1/messages"], ["chat live-nano", "client", "POST /v1/messages"], ["route live-nano", "internal", "POST /v1/messages"]]
+  spans_under_caller_trace:
+    base_env_ec9332f412c: 6
+    base_cfg_ec9332f412c: 4
+--- burst_04_chat
+  spans_under_caller_trace:
+    base_env_ec9332f412c: 7
+    base_cfg_ec9332f412c: 6
+--- burst_06_chat
+  spans_under_caller_trace:
+    base_env_ec9332f412c: 6
+    base_cfg_ec9332f412c: 5
+--- burst_07_messages
+  spans_under_caller_trace:
+    base_env_ec9332f412c: 6
+    base_cfg_ec9332f412c: 5
+--- burst_09_messages
+  attr_keys:
+    base_env_ec9332f412c: {"POST": ["gen_ai.request.model", "http.flavor", "http.host", "http.method", "http.scheme", "http.server_name", "http.status_code", "http.target", "http.url", "http.user_agent", "internal.span.format", "litellm.api_key.hash", "litellm.call_id", "litellm.metadata.user_api_key_user_id", "net.host.port", "net.peer.ip", "net.peer.port", "otel.scope.name", "otel.scope.version", "span.kind", "w3c.tracestate"], "auth /v1/messages": ["internal.span.format", "otel.scope.name", "otel.scope.version", "span.kind", "w3c.tracestate"], "chat live-nano": ["gen_ai.operation.name", "gen_ai.provider.name", "gen_
+    base_cfg_ec9332f412c: {"POST /v1/messages": ["gen_ai.request.model", "http.flavor", "http.host", "http.method", "http.route", "http.scheme", "http.server_name", "http.status_code", "http.target", "http.url", "http.user_agent", "internal.span.format", "litellm.api_key.hash", "litellm.call_id", "litellm.metadata.user_api_key_user_id", "net.host.port", "net.peer.ip", "net.peer.port", "otel.scope.name", "otel.scope.version", "span.kind", "w3c.tracestate"], "auth /v1/messages": ["internal.span.format", "otel.scope.name", "otel.scope.version", "span.kind", "w3c.tracestate"], "chat live-nano": ["gen_ai.operation.name", "g
+  proxy_trace_tree:
+    base_env_ec9332f412c: [["POST", "server", "CALLER"], ["auth /v1/messages", "internal", "POST"], ["chat live-nano", "client", "POST"], ["route live-nano", "internal", "POST"]]
+    base_cfg_ec9332f412c: [["POST /v1/messages", "server", "CALLER"], ["auth /v1/messages", "internal", "POST /v1/messages"], ["chat live-nano", "client", "POST /v1/messages"], ["route live-nano", "internal", "POST /v1/messages"]]
+  spans_under_caller_trace:
+    base_env_ec9332f412c: 6
+    base_cfg_ec9332f412c: 4
+--- burst_16_chat
+  spans_under_caller_trace:
+    base_env_ec9332f412c: 4
+    base_cfg_ec9332f412c: 6
+--- burst_18_chat
+  spans_under_caller_trace:
+    base_env_ec9332f412c: 6
+    base_cfg_ec9332f412c: 4
+base_env_ec9332f412c vs base_cfg_ec9332f412c: 5 cells identical, 3 differ
+--- chat
+  spans_under_caller_trace:
+    base_env_ec9332f412c: 8
+    base_cfg_ec9332f412c: 9
+--- realtime_ws
+  spans_under_caller_trace:
+    base_env_ec9332f412c: 3
+    base_cfg_ec9332f412c: 7
+--- _service_sweep
+  sweep:
+    base_env_ec9332f412c: {"litellm.team.id=team-from-caller": {"traces": 7, "spans": 12}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 7, "spans": 12}}
+    base_cfg_ec9332f412c: {"litellm.team.id=team-from-caller": {"traces": 7, "spans": 17}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 7, "spans": 17}}
