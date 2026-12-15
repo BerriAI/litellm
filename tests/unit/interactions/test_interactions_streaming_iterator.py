@@ -438,6 +438,7 @@ async def test_opted_in_stream_still_delivers_a_final_event_it_cannot_price(monk
 class _HandOffExecutor:
     def __init__(self) -> None:
         self.handed_off = False
+        self.priced_after_hand_off: tuple[bool, ...] = ()
 
     def submit(self, *_args: object, **_kwargs: object) -> None:
         self.handed_off = True
@@ -462,10 +463,8 @@ def test_sync_stream_prices_its_final_event_before_the_spend_handler_gets_the_lo
         model="gemini/gemini-3.1-pro-preview", optional_params={}, litellm_params={}, custom_llm_provider="gemini"
     )
     price: Final = logging_obj.response_cost_calculator
-    priced_after_hand_off: list[bool] = []
-
     def recording_price(*args: object, **kwargs: object) -> float | None:
-        priced_after_hand_off.append(hand_off.handed_off)
+        hand_off.priced_after_hand_off = (*hand_off.priced_after_hand_off, hand_off.handed_off)
         return price(*args, **kwargs)
 
     monkeypatch.setattr(logging_obj, "response_cost_calculator", recording_price)
@@ -485,4 +484,4 @@ def test_sync_stream_prices_its_final_event_before_the_spend_handler_gets_the_lo
 
     assert terminal.interaction is not None and terminal.interaction["usage"]["cost"] > 0
     assert hand_off.handed_off is True
-    assert priced_after_hand_off and not any(priced_after_hand_off)
+    assert hand_off.priced_after_hand_off and not any(hand_off.priced_after_hand_off)
