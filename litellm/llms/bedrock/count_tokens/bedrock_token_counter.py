@@ -38,6 +38,7 @@ from litellm.llms.bedrock.count_tokens.handler import (
     BedrockCountTokensCredentialsError,
     BedrockCountTokensHandler,
     BedrockCountTokensRequestError,
+    cannot_count_model,
     is_caller_refusal,
 )
 from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountTokensHandler
@@ -159,11 +160,15 @@ def _runtime_rejected_claude_model(outcome: CountTokensOutcome, resolved_model: 
     )
 
 
-def _mantle_retry_outcome(
-    runtime: CountTokensOutcome, mantle: CountTokensOutcome, carried_edits: bool
-) -> CountTokensOutcome:
+def _only_mantle_could_count(runtime: CountTokensFailure, mantle: CountTokensFailure) -> bool:
+    return (runtime.status_code == 404 or cannot_count_model(runtime.message)) and mantle.status_code != 404
+
+
+def _mantle_retry_outcome(runtime: CountTokensOutcome, mantle: CountTokensOutcome) -> CountTokensOutcome:
     match runtime, mantle:
-        case CountTokensFailure(status_code=400), CountTokensFailure(status_code=404) if carried_edits:
+        case CountTokensFailure() as refused, CountTokensFailure() as retried if not _only_mantle_could_count(
+            refused, retried
+        ):
             return runtime
         case _:
             return mantle
@@ -387,7 +392,6 @@ class BedrockTokenCounter(BaseTokenCounter):
                 await self._count_with(
                     self._mantle_handler, MANTLE_TOKENIZER_TYPE, mantle_request, litellm_params, resolved_model
                 ),
-                carried_edits=bool(native_context_management),
             )
             if not use_mantle and _runtime_rejected_claude_model(primary, resolved_model)
             else primary

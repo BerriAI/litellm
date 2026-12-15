@@ -44,15 +44,21 @@ MESSAGES: Final = [{"role": "user", "content": "The quick brown fox jumps over t
 _JSON_BODY: Final = TypeAdapter(dict[str, JsonValue])
 
 
+BedrockAnswer = tuple[int, Mapping[str, object]] | httpx.TransportError
+
+
 class _Bedrock:
-    def __init__(self, runtime: tuple[int, Mapping[str, object]], mantle: tuple[int, Mapping[str, object]]) -> None:
+    def __init__(self, runtime: BedrockAnswer, mantle: BedrockAnswer) -> None:
         self.runtime: Final = runtime
         self.mantle: Final = mantle
         self.requests: tuple[httpx.Request, ...] = ()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests = (*self.requests, request)
-        status_code, body = self.mantle if request.url.path.endswith("/messages/count_tokens") else self.runtime
+        answer: Final = self.mantle if request.url.path.endswith("/messages/count_tokens") else self.runtime
+        if isinstance(answer, httpx.TransportError):
+            raise answer
+        status_code, body = answer
         return httpx.Response(status_code, json=dict(body), request=request)
 
     def posted_hosts(self) -> tuple[str, ...]:
@@ -358,27 +364,70 @@ async def test_runtime_count_sends_a_response_tool_call_object_the_way_it_sends_
     ]
 
 
+def _mantle_error(status_code: int, error_type: str, message: str) -> BedrockAnswer:
+    return (status_code, {"type": "error", "error": {"type": error_type, "message": message}})
+
+
+RUNTIME_BODY_REJECTION: Final = (400, {"message": "tools.0.custom.eager_input_streaming: Extra inputs are not permitted"})
+RUNTIME_INVALID_MODEL_ID: Final = (400, {"message": "The provided model identifier is invalid."})
+MANTLE_NOT_FOUND: Final = _mantle_error(404, "not_found_error", "The model 'anthropic.claude-sonnet-4-6' does not exist")
+MANTLE_BODY_REJECTION: Final = _mantle_error(400, "invalid_request_error", "tools.0.custom: Extra inputs are not allowed")
+MANTLE_DENIED: Final = _mantle_error(403, "permission_error", "Not authorized to perform bedrock-mantle:CountTokens")
+MANTLE_THROTTLED: Final = _mantle_error(429, "rate_limit_error", "Too many requests")
+MANTLE_UNAVAILABLE: Final = _mantle_error(503, "overloaded_error", "Service unavailable")
+MANTLE_UNREACHABLE: Final = httpx.ConnectError("bedrock-mantle is not served in this region")
+
+
 @pytest.mark.asyncio
-async def test_mantle_failure_is_reported_with_its_status() -> None:
-    bedrock: Final = _Bedrock(
-        runtime=(404, UNSUPPORTED),
-        mantle=(404, {"type": "error", "error": {"type": "not_found_error", "message": "does not exist"}}),
-    )
+@pytest.mark.parametrize(
+    ("runtime", "mantle", "reported"),
+    (
+        (RUNTIME_BODY_REJECTION, MANTLE_NOT_FOUND, "runtime"),
+        (RUNTIME_BODY_REJECTION, MANTLE_BODY_REJECTION, "runtime"),
+        (RUNTIME_BODY_REJECTION, MANTLE_DENIED, "runtime"),
+        (RUNTIME_BODY_REJECTION, MANTLE_UNAVAILABLE, "runtime"),
+        (RUNTIME_BODY_REJECTION, MANTLE_UNREACHABLE, "runtime"),
+        (RUNTIME_INVALID_MODEL_ID, MANTLE_NOT_FOUND, "runtime"),
+        ((400, UNSUPPORTED), MANTLE_NOT_FOUND, "runtime"),
+        ((404, UNSUPPORTED), MANTLE_NOT_FOUND, "runtime"),
+        ((400, UNSUPPORTED), MANTLE_BODY_REJECTION, "mantle"),
+        ((400, UNSUPPORTED), MANTLE_DENIED, "mantle"),
+        ((400, UNSUPPORTED), MANTLE_THROTTLED, "mantle"),
+        ((400, UNSUPPORTED), MANTLE_UNAVAILABLE, "mantle"),
+        ((404, UNSUPPORTED), MANTLE_BODY_REJECTION, "mantle"),
+    ),
+)
+async def test_failed_mantle_retry_reports_the_runtime_error_unless_only_mantle_could_count_the_model(
+    caplog: pytest.LogCaptureFixture,
+    runtime: tuple[int, Mapping[str, object]],
+    mantle: BedrockAnswer,
+    reported: str,
+) -> None:
+    bedrock: Final = _Bedrock(runtime=runtime, mantle=mantle)
 
-    result: Final = await _counter(bedrock).count_tokens(
-        model_to_use="global.anthropic.claude-sonnet-5-5",
-        messages=MESSAGES,
-        contents=None,
-        deployment=DEPLOYMENT,
-        request_model="claude-sonnet-5-5",
-    )
+    with caplog.at_level(logging.WARNING):
+        result: Final = await _counter(bedrock).count_tokens(
+            model_to_use="us.anthropic.claude-sonnet-4-6",
+            messages=MESSAGES,
+            contents=None,
+            deployment=DEPLOYMENT,
+            request_model="claude-sonnet-4-6",
+        )
 
+    reported_answer: Final = runtime if reported == "runtime" else mantle
+    assert not isinstance(reported_answer, httpx.TransportError)
+    reported_status, reported_body = reported_answer
+    reported_tokenizer: Final = "bedrock_api" if reported == "runtime" else "bedrock_mantle_api"
     assert result is not None
-    assert result.error is True
-    assert result.status_code == 404
-    assert result.tokenizer_type == "bedrock_mantle_api"
-    assert "does not exist" in (result.error_message or "")
-    assert bedrock.posted_hosts() == (RUNTIME_HOST, MANTLE_HOST)
+    assert (result.error, result.status_code, result.tokenizer_type) == (True, reported_status, reported_tokenizer)
+    assert _JSON_BODY.validate_json(result.error_message or "") == reported_body
+    assert bedrock.posted_hosts()[:2] == (RUNTIME_HOST, MANTLE_HOST)
+    assert [(record.levelno, record.getMessage()) for record in _count_failure_warnings(caplog)] == [
+        (
+            logging.WARNING,
+            f"{reported_tokenizer} CountTokens API error: status={reported_status}, message={result.error_message}",
+        )
+    ]
 
 
 @pytest.fixture
@@ -624,28 +673,6 @@ async def test_runtime_rejection_of_an_edit_stands_when_mantle_does_not_serve_th
     assert result.status_code == 400
     assert result.tokenizer_type == "bedrock_api"
     assert rejection in (result.error_message or "")
-    assert bedrock.posted_hosts() == (RUNTIME_HOST, MANTLE_HOST)
-
-
-@pytest.mark.asyncio
-async def test_runtime_400_without_an_edit_still_reports_the_mantle_failure() -> None:
-    bedrock: Final = _Bedrock(
-        runtime=(400, {"message": "The provided model identifier is invalid."}),
-        mantle=(404, {"type": "error", "error": {"type": "not_found_error", "message": "does not exist"}}),
-    )
-
-    result: Final = await _counter(bedrock).count_tokens(
-        model_to_use="us.anthropic.claude-haiku-4-5-20251001-v1:0",
-        messages=MESSAGES,
-        contents=None,
-        deployment=DEPLOYMENT,
-        request_model="claude-haiku-4-5",
-    )
-
-    assert result is not None
-    assert result.status_code == 404
-    assert result.tokenizer_type == "bedrock_mantle_api"
-    assert "does not exist" in (result.error_message or "")
     assert bedrock.posted_hosts() == (RUNTIME_HOST, MANTLE_HOST)
 
 

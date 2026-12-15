@@ -44,8 +44,12 @@ def _bedrock_error_message(body: str) -> str | None:
         return None
 
 
+def cannot_count_model(body: str) -> bool:
+    return _bedrock_error_message(body) == _CANNOT_COUNT_MODEL_MESSAGE
+
+
 def is_caller_refusal(status_code: int, body: str, invalid_request: bool) -> bool:
-    return invalid_request or status_code == 429 or _bedrock_error_message(body) == _CANNOT_COUNT_MODEL_MESSAGE
+    return invalid_request or status_code == 429 or cannot_count_model(body)
 
 
 class BedrockCountTokensCredentialsError(BedrockError):
