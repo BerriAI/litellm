@@ -10,7 +10,7 @@ from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, subscript
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.cohere.embed.transformation import cohere_embedding_request
+from litellm.llms.cohere.embed.transformation import CohereBilledUnits, cohere_embedding_request
 from litellm.llms.custom_httpx.http_handler import header_value
 from litellm.types.llms.bedrock import (
     CohereEmbeddingRequest,
@@ -81,11 +81,17 @@ class CohereEmbeddingConfig:
         return self._transform_request(model, input, inference_params)
 
     def _calculate_usage(
-        self, input: list[str], encoding: _SupportsEncode, meta: dict, billed_input_tokens: int | None = None
+        self,
+        input: list[str],
+        encoding: _SupportsEncode,
+        meta: Mapping[str, object],
+        billed_input_tokens: int | None = None,
     ) -> Usage:
-        text_tokens: Final[int | None] = meta.get("billed_units", {}).get("input_tokens")
-
-        image_tokens: Final[int | None] = meta.get("billed_units", {}).get("images")
+        billed_units: Final = CohereBilledUnits.model_validate(meta.get("billed_units", {}))
+        text_tokens: Final = billed_units.input_tokens
+        image_tokens: Final = (
+            billed_units.image_tokens if billed_units.image_tokens is not None else billed_units.images
+        )
 
         if image_tokens is None and text_tokens is None:
             counted_tokens: Final = (

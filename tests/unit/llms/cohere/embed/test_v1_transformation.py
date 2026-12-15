@@ -175,6 +175,34 @@ class TestCohereEmbeddingV1Transform:
         assert result.usage.prompt_tokens_details.text_tokens == 5
         assert result.usage.prompt_tokens_details.image_tokens == 100
 
+    def test_transform_response_counts_the_billed_image_tokens_of_a_mixed_list(self):
+        mock_response = MagicMock()
+        mock_response.json = MagicMock(
+            return_value={
+                "embeddings": [[0.1, 0.2], [0.3, 0.4]],
+                "meta": {"billed_units": {"input_tokens": 9, "image_tokens": 27}},
+            }
+        )
+        mock_response.headers = httpx.Headers()
+        input_data = ["data:image/png;base64,aGVsbG8=", "a caption"]
+
+        result = self.config.transform_response(
+            response=mock_response,
+            api_key="test-api-key",
+            logging_obj=self.logging_obj,
+            data={"inputs": [], "input_type": "search_document"},
+            model_response=EmbeddingResponse(),
+            model=self.model,
+            encoding=self.encoding,
+            input=input_data,
+        )
+
+        assert result.usage is not None
+        assert (result.usage.prompt_tokens, result.usage.total_tokens) == (36, 36)
+        assert result.usage.prompt_tokens_details is not None
+        assert result.usage.prompt_tokens_details.text_tokens == 9
+        assert result.usage.prompt_tokens_details.image_tokens == 27
+
     def test_transform_response_fallback_token_counting(self):
         """Test that token counting falls back to encoding when billed_units not present"""
         # Mock httpx.Response

@@ -504,16 +504,17 @@ async def test_cohere_embed_sends_a_non_image_data_uri_as_text(
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=False)
 @pytest.mark.parametrize("embed_input", [[ONE_PIXEL_PNG, "a red pixel"], ["a red pixel", ONE_PIXEL_PNG]])
+@pytest.mark.parametrize("model", ["embed-english-v3.0", "embed-multilingual-light-v3.0", "embed-english-v2.0"])
 async def test_cohere_embed_v3_answers_400_for_a_mixed_image_and_text_list_without_calling_cohere(
-    respx_mock: respx.MockRouter, embed_input: list[str]
+    respx_mock: respx.MockRouter, embed_input: list[str], model: str
 ) -> None:
     route: Final = respx_mock.post(COHERE_V2_EMBED_URL)
 
     with pytest.raises(litellm.UnsupportedParamsError) as exc_info:
-        await litellm.aembedding(model="cohere/embed-english-v3.0", api_key="cohere-test-key", input=embed_input)
+        await litellm.aembedding(model=f"cohere/{model}", api_key="cohere-test-key", input=embed_input)
 
     assert exc_info.value.status_code == 400
-    assert "embed-english-v3.0 does not support image and text input in the same request" in str(exc_info.value)
+    assert f"{model} does not support image and text input in the same request" in str(exc_info.value)
     assert not route.called
 
 

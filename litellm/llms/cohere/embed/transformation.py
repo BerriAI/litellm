@@ -45,7 +45,7 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_i
 _DECODED_JSON: Final = TypeAdapter(object)
 COHERE_DEFAULT_EMBED_URL: Final = "https://api.cohere.ai/v2/embed"
 _COHERE_ROUTE_SUFFIX: Final = re.compile(r"(?:/v\d+)?(?:/(?:chat|rerank))?/*$", re.IGNORECASE)
-_COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT: Final = re.compile(r"-v[23]\b")
+_COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT: Final = re.compile(r"embed-(?:english|multilingual)(?:-light)?-v[23]\b")
 
 
 def _embed_url_from_cohere_api_base(cohere_api_base: str) -> str:
@@ -72,7 +72,7 @@ class CohereEmbeddingRowShape(Enum):
     TYPED = "typed"
 
 
-class _CohereBilledUnits(BaseModel):
+class CohereBilledUnits(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     input_tokens: int | None = None
@@ -83,7 +83,7 @@ class _CohereBilledUnits(BaseModel):
 class _CohereEmbedMeta(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
-    billed_units: _CohereBilledUnits = Field(default_factory=_CohereBilledUnits)
+    billed_units: CohereBilledUnits = Field(default_factory=CohereBilledUnits)
 
 
 _CohereEmbeddings: TypeAlias = Mapping[str, Sequence[object]] | Sequence[object]
@@ -123,7 +123,7 @@ def _prompt_usage(prompt_tokens: int, prompt_tokens_details: PromptTokensDetails
     )
 
 
-def _billed_usage(billed_units: _CohereBilledUnits, image_billing: CohereImageTokenBilling) -> Usage:
+def _billed_usage(billed_units: CohereBilledUnits, image_billing: CohereImageTokenBilling) -> Usage:
     match image_billing:
         case CohereImageTokenBilling.SEPARATE_FROM_INPUT_TOKENS:
             image_units: Final = (billed_units.image_tokens or 0) + (billed_units.images or 0)
@@ -140,7 +140,7 @@ def _billed_usage(billed_units: _CohereBilledUnits, image_billing: CohereImageTo
 
 
 def _cohere_embed_usage(
-    billed_units: _CohereBilledUnits,
+    billed_units: CohereBilledUnits,
     input_texts: Iterable[str],
     encoding: _SupportsEncode,
     image_billing: CohereImageTokenBilling,
