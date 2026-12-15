@@ -18817,6 +18817,7 @@
         "output_cost_per_token": 0.0,
         "output_vector_size": 2048,
         "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": true,
         "source": "https://cohere.com/pricing",
         "input_cost_per_image_token": 4e-07
     },
@@ -18828,6 +18829,7 @@
         "output_cost_per_token": 0.0,
         "output_vector_size": 2048,
         "supports_embedding_image_input": true,
+        "supports_embedding_mixed_input": true,
         "source": "https://cohere.com/pricing",
         "input_cost_per_image_token": 4e-07
     },

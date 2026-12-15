@@ -25,6 +25,7 @@ import litellm
 from litellm import COHERE_DEFAULT_EMBEDDING_INPUT_TYPE
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import is_base64_data_uri
 from litellm.llms.base_llm import BaseEmbeddingConfig
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.bedrock import (
@@ -37,7 +38,7 @@ from litellm.types.llms.bedrock import (
 )
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse, PromptTokensDetailsWrapper, Usage
-from litellm.utils import is_base64_encoded, is_explicitly_disabled_factory, supports_factory
+from litellm.utils import is_explicitly_disabled_factory, supports_factory
 
 from ..common_utils import CohereError
 
@@ -173,7 +174,11 @@ def _cohere_embedding_content(item: str, is_image: bool) -> CohereEmbeddingTextC
     return CohereEmbeddingTextContent(type="text", text=item)
 
 
-def _takes_mixed_input(model: str, custom_llm_provider: str) -> bool:
+def is_cohere_embedding_image(item: object) -> bool:
+    return isinstance(item, str) and is_base64_data_uri(item)
+
+
+def takes_mixed_input(model: str, custom_llm_provider: str) -> bool:
     if supports_factory(model, custom_llm_provider, _MIXED_INPUT_FLAG):
         return True
     if is_explicitly_disabled_factory(model, custom_llm_provider, _MIXED_INPUT_FLAG):
@@ -184,18 +189,18 @@ def _takes_mixed_input(model: str, custom_llm_provider: str) -> bool:
 def cohere_embedding_request(
     model: str, input: Sequence[str], custom_llm_provider: str
 ) -> CohereEmbeddingRequestWithModel:
-    image_flags: Final = tuple(map(is_base64_encoded, input))
+    image_flags: Final = tuple(map(is_cohere_embedding_image, input))
     if not any(image_flags):
         return CohereEmbeddingRequestWithModel(
             model=model, texts=list(input), input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE
         )
     if all(image_flags):
         return CohereEmbeddingRequestWithModel(model=model, images=list(input), input_type="image")
-    if not _takes_mixed_input(model, custom_llm_provider):
+    if not takes_mixed_input(model, custom_llm_provider):
         raise UnsupportedParamsError(
             message=(
                 f"{model} does not support image and text input in the same request. "
-                "Use a Cohere Embed v4 model, or send the images and the texts in separate requests"
+                "Send the images and the texts in separate requests"
             ),
             model=model,
         )

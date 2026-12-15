@@ -8,6 +8,7 @@ from litellm.types.utils import EmbeddingResponse
 
 IMAGE = "data:image/png;base64," + "iVBORw0KGgo" * 400
 
+
 class TestCohereEmbeddingV1Transform:
     def setup_method(self):
         self.config = CohereEmbeddingConfig()
