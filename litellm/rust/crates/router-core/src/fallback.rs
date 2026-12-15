@@ -213,6 +213,15 @@ impl Fallbacks {
         })
     }
 
+    /// An explicit `{"__no_fallback__": []}` entry: the error class this list serves opts out
+    /// of fallbacks altogether when no chain in the list matches the failed group.
+    pub fn opts_out(&self) -> bool {
+        self.0.iter().any(|entry| match entry {
+            Entry::Dict(dict) => matches!(dict.get("__no_fallback__"), Some(Value::Array(targets)) if targets.is_empty()),
+            _ => false,
+        })
+    }
+
     /// `_has_default_fallbacks`: some entry keys `"*"`.
     pub fn has_star(&self) -> bool {
         self.0

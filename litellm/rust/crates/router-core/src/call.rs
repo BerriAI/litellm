@@ -112,6 +112,9 @@ struct FallbackChain {
     /// The order tier the chain's latest hop serves, of whichever group walked it, unset when
     /// that hop is a fallback group.
     last_hop_tier: Option<(String, i64)>,
+    /// A level's error matched its class's `__no_fallback__` opt-out: the walk ends with that
+    /// error, whichever hop raised it, instead of trying the chain's remaining targets.
+    opted_out: bool,
 }
 
 impl FallbackChain {
@@ -575,8 +578,12 @@ impl<H: RouterHost> Call<'_, H> {
             self.level_failed(&level, &raised, true);
             return Err(raised);
         }
-        let (targets, order_path) =
+        let (targets, order_path, opted_out) =
             self.fallback_targets(&level, routed.as_deref(), served_as.as_deref(), &error);
+        if opted_out {
+            level.chain.opted_out = true;
+            return Err(error);
+        }
         if !order_path {
             self.host.observe(&RouterEvent::FallingBack {
                 level: at.level,
@@ -610,7 +617,7 @@ impl<H: RouterHost> Call<'_, H> {
             match self.run_fallbacks(&mut level, vec![failover]).await {
                 Ok(response) => return Ok(response),
                 Err(Some(raised))
-                    if ends_call(&raised) || level.chain.guardrail_blocked_a_retry =>
+                    if ends_call(&raised) || level.chain.guardrail_blocked_a_retry || level.chain.opted_out =>
                 {
                     return Err(raised);
                 }
@@ -637,7 +644,7 @@ impl<H: RouterHost> Call<'_, H> {
         };
         let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
             Ok(response) => return Ok(response),
-            Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
+            Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry || level.chain.opted_out => {
                 return Err(raised);
             }
             Err(raised) => raised,
@@ -937,7 +944,7 @@ impl<H: RouterHost> Call<'_, H> {
                     Err(raised)
                         if ends_call(&raised)
                             || may_have_created(&raised)
-                            || chain.guardrail_blocked_a_retry =>
+                            || chain.guardrail_blocked_a_retry || chain.opted_out =>
                     {
                         return Err(Some(raised));
                     }
@@ -1047,15 +1054,17 @@ impl<H: RouterHost> Call<'_, H> {
         })
     }
 
-    /// The fallback targets for a failure, or `None` when it must be raised as is
-    /// (`async_function_with_fallbacks_common_utils`).
+    /// The fallback targets for a failure, whether they are the order path, and whether the
+    /// error's own list opts the class out of fallbacks (`{"__no_fallback__": []}` with no
+    /// chain matching the group), in which case the error is raised as is and no order tier
+    /// or regular fallback is tried (`async_function_with_fallbacks_common_utils`).
     fn fallback_targets(
         &self,
         level: &Level<'_>,
         routed: Option<&str>,
         served_as: Option<&str>,
         error: &Error,
-    ) -> (Option<Vec<Next>>, bool) {
+    ) -> (Option<Vec<Next>>, bool, bool) {
         let Level {
             snapshot,
             request,
@@ -1105,6 +1114,11 @@ impl<H: RouterHost> Call<'_, H> {
             };
         let error_specific_targets =
             error_specific_list.and_then(|list| list.lookup_groups(&lookup, lists.keys));
+        if error_specific_targets.is_none()
+            && error_specific_list.is_some_and(|list| list.opts_out())
+        {
+            return (None, false, true);
+        }
         if error_specific_targets.is_none() {
             // A routing group's members, with a priority group's priorities as their order.
             let listing_team = request.listing_team_id.as_deref();
@@ -1140,13 +1154,14 @@ impl<H: RouterHost> Call<'_, H> {
                     ));
                 }
                 if !targets.is_empty() {
-                    return (Some(targets), true);
+                    return (Some(targets), true, false);
                 }
             }
         }
         if let Some(targets) = error_specific_targets {
             return (
                 Some(fallbacks_of(targets, error_specific_router_owned)),
+                false,
                 false,
             );
         }
@@ -1156,6 +1171,7 @@ impl<H: RouterHost> Call<'_, H> {
             return (
                 Some(fallbacks_of(list.as_chain(), regular_router_owned)),
                 false,
+                false,
             );
         }
         (
@@ -1163,6 +1179,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .fallbacks
                 .and_then(|list| list.lookup_groups(&lookup, lists.keys))
                 .map(|targets| fallbacks_of(targets, regular_router_owned)),
+            false,
             false,
         )
     }
