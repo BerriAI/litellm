@@ -418,8 +418,12 @@ lives in [`plumbing/`](./plumbing):
   moderations, speech, transcription, rerank and the realtime routes, after the pre-call
   guardrails of a pass-through route, after an MCP tool call, and when a request that passed auth fails.
   Every route that runs the guardrails is covered, embeddings, images, files, batches and
-  A2A included. A span attribute can't be removed, so a value a guardrail removes during a
-  stream, or after a pass-through's pre-call guardrails, stays. A dotted key reads a nested
+  A2A included. A post-call guardrail that does not check the stream itself runs after a
+  streamed chat completion is sent, and a legacy SSE MCP tool call is answered before the
+  tool runs, so neither reaches the span. Values are sent whole, and
+  `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` caps them. A span attribute can't be removed, so a
+  value a guardrail removes during a stream, or after a pass-through's pre-call
+  guardrails, stays. A dotted key reads a nested
   value, an escaped dot (`a\.b`) reads a key that holds the dot and keeps the backslash in
   the attribute name, numbers and booleans are stamped as text, and a request refused at
   auth gets none of them. An entry not written `spend_logs_metadata.<key>` is logged and

@@ -4493,6 +4493,20 @@ def test_server_span_metadata_values_that_are_stamped(
     assert _stamped_spend_logs_metadata(span) == stamped
 
 
+def test_the_sdk_attribute_length_limit_caps_a_stamped_value(monkeypatch: pytest.MonkeyPatch):
+    from litellm.integrations.otel import runtime
+
+    monkeypatch.setenv("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "16")
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+    runtime.stamp_server_span_metadata({"metadata": {"spend_logs_metadata": {"decision": "x" * 4096}}})
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == {_STAMPED_PREFIX + "decision": "x" * 16}
+
+
 def test_an_escaped_dot_reads_the_key_that_holds_the_dot(monkeypatch: pytest.MonkeyPatch):
     from litellm.integrations.otel import runtime
 
