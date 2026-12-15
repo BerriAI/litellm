@@ -194,7 +194,7 @@ class _CostRecorder(CustomLogger):
         super().__init__()
         self.costs: list[float | None] = []  # mutable-ok: test probe accumulates logged costs
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook signature
         self.costs.append(kwargs.get("response_cost"))
 
 
