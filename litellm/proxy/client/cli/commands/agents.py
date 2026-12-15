@@ -1187,12 +1187,20 @@ def _opencode_server_fingerprint(env: Mapping[str, str], config: str) -> str:
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def _no_service_record(fingerprint: str) -> str:
-    return f"{fingerprint} no-service"
+def _no_service_record(fingerprint: str, installed: str) -> str:
+    return f"{fingerprint} no-service {installed}"
 
 
 def _served_record(fingerprint: str, server_id: str | None) -> str:
     return f"{fingerprint} {server_id or 'unknown'}"
+
+
+def opencode_binary_identity(binary: str) -> str:
+    try:
+        installed: Final = os.stat(binary)
+    except OSError:
+        return "unreadable"
+    return f"{installed.st_dev}:{installed.st_ino}:{installed.st_size}:{installed.st_mtime_ns}:{installed.st_ctime_ns}"
 
 
 class _OpenCodeServiceState(LiteLLMBaseModel):
@@ -1268,6 +1276,7 @@ def restart_opencode_service(
     env: Mapping[str, str],
     args: Sequence[str],
     *,
+    installed: str,
     run: Callable[..., subprocess.CompletedProcess[str]],
     fingerprint_path: Callable[[], Path],
     server_id: Callable[[Mapping[str, str]], str | None],
@@ -1281,7 +1290,7 @@ def restart_opencode_service(
     recorded: Final = _read_fingerprint(fingerprint_path)
     if recorded == _served_record(fingerprint, running_server):
         return False
-    if running_server is None and recorded == _no_service_record(fingerprint):
+    if running_server is None and recorded == _no_service_record(fingerprint, installed):
         return False
     status: Final = _run_opencode(
         binary, ("service", "status"), env, run=run, stdout=subprocess.PIPE, timeout=_OPENCODE_STATUS_TIMEOUT_SECONDS
@@ -1290,7 +1299,7 @@ def restart_opencode_service(
         warn(_restart_failed(status))
         return False
     if status.returncode != 0:
-        _write_fingerprint(fingerprint_path, _no_service_record(fingerprint))
+        _write_fingerprint(fingerprint_path, _no_service_record(fingerprint, installed))
         return False
     stopped: Final = status.stdout.strip() == "stopped"
     action: Final = "start" if stopped else "restart"
@@ -1317,6 +1326,7 @@ def load_opencode_launch_config(
     env: Mapping[str, str],
     args: Sequence[str],
     *,
+    installed: str,
     server_replaced: bool,
     run: Callable[..., subprocess.CompletedProcess[str]],
     fingerprint_path: Callable[[], Path],
@@ -1331,7 +1341,7 @@ def load_opencode_launch_config(
     config: Final = _served_config(env, args)
     if config is None or not (server_replaced or _has_opencode_flag(args, _OPENCODE_PROMPT_FLAGS)):
         return
-    if _read_fingerprint(fingerprint_path) == _no_service_record(_opencode_server_fingerprint(env, config)):
+    if _read_fingerprint(fingerprint_path) == _no_service_record(_opencode_server_fingerprint(env, config), installed):
         return
     _ = _run_opencode(
         binary,
@@ -1521,6 +1531,7 @@ def run_agent(
     run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     opencode_fingerprint_path: Callable[[], Path] = opencode_service_fingerprint_path,
     opencode_service_id: Callable[[Mapping[str, str]], str | None] = running_opencode_server_id,
+    opencode_installed: Callable[[str], str] = opencode_binary_identity,
 ) -> None:
     """Validate, wire the environment, and hand off to the agent.
 
@@ -1603,10 +1614,12 @@ def run_agent(
     )
     args: Final = (*extra_args, *settings_args, *forwarded)
     if os.path.basename(command[0]) == "opencode":
+        installed: Final = opencode_installed(binary)
         server_replaced: Final = restart_opencode_service(
             binary,
             env,
             args,
+            installed=installed,
             run=run,
             fingerprint_path=opencode_fingerprint_path,
             server_id=opencode_service_id,
@@ -1616,6 +1629,7 @@ def run_agent(
             binary,
             env,
             args,
+            installed=installed,
             server_replaced=server_replaced,
             run=run,
             fingerprint_path=opencode_fingerprint_path,

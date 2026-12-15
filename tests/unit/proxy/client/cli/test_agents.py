@@ -2668,9 +2668,10 @@ _MODELS = ("/usr/local/bin/opencode", "models")
 
 
 class _OpencodeService:
-    def __init__(self, status=(0, _RUNNING), restart=0, start=0, models=0, readable_state=True):
+    def __init__(self, status=(0, _RUNNING), restart=0, start=0, models=0, readable_state=True, installed="opencode"):
         self.outcomes = {"status": status, "restart": restart, "start": start, "models": models}
         self.calls = []
+        self.installed = installed
         self.readable_state = readable_state
         self.running = status == (0, _RUNNING)
         self.started = 0
@@ -2720,6 +2721,7 @@ def _launch_recording_order(
         run=recording_run,
         opencode_fingerprint_path=fingerprint_path,
         opencode_service_id=run.server_id,
+        opencode_installed=lambda binary: run.installed,
     )
     return events
 
@@ -2903,6 +2905,16 @@ class TestOpencodeServiceRestart:
         assert upgraded.calls == [_STATUS, _RESTART, _MODELS]
         assert events[1][2]["OPENAI_API_KEY"] == "sk-current"
         assert _kinds(_launch_recording_order(["opencode"], upgraded, fingerprint[1])) == ["launch"]
+
+    @pytest.mark.parametrize("user_args", [["run", "x"], [], ["-p", "x"]], ids=["run", "tui", "prompt"])
+    def test_an_upgraded_opencode_has_its_stopped_server_started_with_the_launch_env(self, user_args, fingerprint):
+        _launch_recording_order(["opencode"], _OpencodeService(status=(1, ""), installed="1.x"), fingerprint[1])
+        upgraded = _OpencodeService(status=(0, "stopped\n"), installed="2.x")
+        status, start, load, launch = _launch_recording_order(["opencode", *user_args], upgraded, fingerprint[1])
+        assert upgraded.calls == [_STATUS, _START, _MODELS]
+        assert start[2] == load[2] == launch[2] and launch[2]["OPENAI_API_KEY"] == "sk-current"
+        assert _kinds(_launch_recording_order(["opencode"], upgraded, fingerprint[1])) == ["launch"]
+        assert _kinds(_launch_recording_order(["opencode", "run", "x"], upgraded, fingerprint[1])) == ["launch"]
 
     def test_a_launch_with_the_same_server_env_does_not_restart_it_again(self, fingerprint):
         path, path_of = fingerprint

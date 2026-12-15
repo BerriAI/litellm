@@ -188,6 +188,26 @@ def test_a_server_running_after_opencode_had_none_is_restarted_with_the_launch_k
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
+def test_an_upgraded_opencode_has_its_stopped_server_started_before_a_run(
+    launch_lite_opencode: _Launch, tmp_path: Path
+):
+    (tmp_path / "state" / "opencode" / "service.json").unlink()
+    assert launch_lite_opencode("sk-key", status_exit=1)[0] == [_service("status", "sk-key"), _launch("sk-key")]
+    opencode: Final = tmp_path / "bin" / "opencode"
+    upgrade: Final = tmp_path / "bin" / "opencode.new"
+    upgrade.write_text(opencode.read_text())
+    upgrade.chmod(0o700)
+    upgrade.replace(opencode)
+    assert launch_lite_opencode("sk-key", "run", "x", status="stopped")[0] == [
+        _service("status", "sk-key"),
+        _service("start", "sk-key"),
+        _load_config("sk-key", tmp_path),
+        _launch("sk-key", "run", "x"),
+    ]
+    assert launch_lite_opencode("sk-key")[0] == [_launch("sk-key")]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in opencode is a POSIX shell script")
 def test_a_background_server_restarted_outside_lite_is_restarted_by_the_next_same_key_launch(
     launch_lite_opencode: _Launch, tmp_path: Path, opencode_server_url: str
 ):
