@@ -1,0 +1,57 @@
+base_off_4de629315c4 vs head_off_4de629315c4: 37 cases identical, 3 differ
+--- chat
+  header_names:
+    base_off_4de629315c4: ["content-length", "content-security-policy", "content-type", "date", "llm_provider-access-control-expose-headers", "llm_provider-alt-svc", "llm_provider-cf-cache-status", "llm_provider-cf-ray", "llm_provider-content-type", "llm_provider-date", "llm_provider-openai-organization", "llm_provider-openai-processing-ms", "llm_provider-openai-project", "llm_provider-openai-version", "llm_provider-request-id", "llm_provider-server", "llm_provider-strict-transport-security", "llm_provider-transfer-encoding", "llm_provider-vary", "llm_provider-x-content-type-options", "llm_provider-x-openai-proxy-wasm"
+    head_off_4de629315c4: ["content-length", "content-security-policy", "content-type", "date", "llm_provider-access-control-expose-headers", "llm_provider-alt-svc", "llm_provider-cf-cache-status", "llm_provider-cf-ray", "llm_provider-content-type", "llm_provider-date", "llm_provider-openai-organization", "llm_provider-openai-processing-ms", "llm_provider-openai-project", "llm_provider-openai-version", "llm_provider-request-id", "llm_provider-server", "llm_provider-set-cookie", "llm_provider-strict-transport-security", "llm_provider-transfer-encoding", "llm_provider-vary", "llm_provider-x-content-type-options", "llm_pr
+--- burst_05_messages
+  spans_under_caller_trace:
+    base_off_4de629315c4: 5
+    head_off_4de629315c4: 6
+--- burst_08_chat
+  spans_under_caller_trace:
+    base_off_4de629315c4: 5
+    head_off_4de629315c4: 6
+base_off_4de629315c4 vs head_off_4de629315c4: 6 cells identical, 2 differ
+--- chat
+  spans_under_caller_trace:
+    base_off_4de629315c4: 8
+    head_off_4de629315c4: 9
+--- realtime_ws
+  spans_under_caller_trace:
+    base_off_4de629315c4: 8
+    head_off_4de629315c4: 7
+head_off_4de629315c4 vs head_1_4de629315c4: 3 cells identical, 5 differ
+--- chat
+  spans_under_caller_trace:
+    head_off_4de629315c4: 9
+    head_1_4de629315c4: 11
+--- messages
+  own_team_spans:
+    head_off_4de629315c4: ["POST /v1/messages", "chat live-nano", "route live-nano"]
+    head_1_4de629315c4: ["POST", "chat live-nano", "route live-nano"]
+  spans:
+    head_off_4de629315c4: ["{\"alias\": \"CALLER\", \"attrs_holding_caller_values\": [\"litellm.metadata.user_api_key_alias\", \"litellm.team.id\"], \"kind\": \"internal\", \"parent\": \"POST /v1/messages\", \"span\": \"auth /v1/messages\", \"team\": \"CALLER\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [\"gen_ai.conversation.id\"], \"kind\": \"client\", \"parent\": \"POST /v1/messages\", \"span\": \"chat live-nano\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [\"langfuse.trace.tags\", \"session.id\"], \"kind\": \"server\", \"parent\": \"CALLER\", \"span\": \"POST /v1/messages\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"internal\", \"parent\": \"POST /v1/messages\", \"span\": \"route live-nano\", \"team\": \"own-team\"}"]
+    head_1_4de629315c4: ["{\"alias\": \"CALLER\", \"attrs_holding_caller_values\": [\"litellm.metadata.user_api_key_alias\", \"litellm.team.id\"], \"kind\": \"internal\", \"parent\": \"POST\", \"span\": \"auth /v1/messages\", \"team\": \"CALLER\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [\"gen_ai.conversation.id\"], \"kind\": \"client\", \"parent\": \"POST\", \"span\": \"chat live-nano\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [\"langfuse.trace.tags\", \"session.id\"], \"kind\": \"server\", \"parent\": \"CALLER\", \"span\": \"POST\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"internal\", \"parent\": \"POST\", \"span\": \"route live-nano\", \"team\": \"own-team\"}"]
+--- mcp_call
+  spans:
+    head_off_4de629315c4: ["{\"alias\": \"CALLER\", \"attrs_holding_caller_values\": [\"litellm.metadata.user_api_key_alias\", \"litellm.team.id\"], \"kind\": \"internal\", \"parent\": \"POST /mcp\", \"span\": \"auth /mcp\", \"team\": \"CALLER\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"client\", \"parent\": \"POST /mcp\", \"span\": \"tools/call add\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"client\", \"parent\": \"tools/call qa_math-add\", \"span\": \"MCP send initialize\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"client\", \"parent\": \"tools/call qa_math-add\", \"span\": \"MCP send tools/call add\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"client\", \"parent\": \"tools/call qa_math-add\", 
+    head_1_4de629315c4: ["{\"alias\": \"CALLER\", \"attrs_holding_caller_values\": [\"litellm.metadata.user_api_key_alias\", \"litellm.team.id\"], \"kind\": \"internal\", \"parent\": \"POST /mcp\", \"span\": \"auth /mcp\", \"team\": \"CALLER\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"client\", \"parent\": \"POST /mcp\", \"span\": \"MCP send initialize\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"client\", \"parent\": \"POST /mcp\", \"span\": \"tools/call add\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"client\", \"parent\": \"tools/call qa_math-add\", \"span\": \"MCP send initialize\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"client\", \"parent\": \"tools/call qa_math-add\", \"span\": \"MCP s
+  spans_under_caller_trace:
+    head_off_4de629315c4: 11
+    head_1_4de629315c4: 12
+--- realtime_ws
+  spans_under_caller_trace:
+    head_off_4de629315c4: 7
+    head_1_4de629315c4: 3
+--- _service_sweep
+  sweep:
+    head_off_4de629315c4: {"litellm.team.id=team-from-caller": {"traces": 7, "spans": 17}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 7, "spans": 17}}
+    head_1_4de629315c4: {"litellm.team.id=team-from-caller": {"traces": 7, "spans": 15}, "user.id=user-from-caller": {"traces": 0, "spans": 0}, "litellm.metadata.user_api_key_alias=alias-from-caller": {"traces": 7, "spans": 15}}
+head_on_4de629315c4 vs head_TRUE_4de629315c4: 7 cells identical, 1 differ
+--- messages
+  own_team_spans:
+    head_on_4de629315c4: ["POST /v1/messages", "chat live-nano", "route live-nano"]
+    head_TRUE_4de629315c4: ["POST", "chat live-nano", "route live-nano"]
+  spans:
+    head_on_4de629315c4: ["{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [\"gen_ai.conversation.id\"], \"kind\": \"client\", \"parent\": \"POST /v1/messages\", \"span\": \"chat live-nano\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [\"langfuse.trace.tags\", \"session.id\"], \"kind\": \"server\", \"parent\": \"ROOT\", \"span\": \"POST /v1/messages\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"internal\", \"parent\": \"POST /v1/messages\", \"span\": \"route live-nano\", \"team\": \"own-team\"}", "{\"attrs_holding_caller_values\": [], \"kind\": \"internal\", \"parent\": \"POST /v1/messages\", \"span\": \"auth /v1/messages\"}"]
+    head_TRUE_4de629315c4: ["{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [\"gen_ai.conversation.id\"], \"kind\": \"client\", \"parent\": \"POST\", \"span\": \"chat live-nano\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [\"langfuse.trace.tags\", \"session.id\"], \"kind\": \"server\", \"parent\": \"ROOT\", \"span\": \"POST\", \"team\": \"own-team\"}", "{\"alias\": \"own-alias\", \"attrs_holding_caller_values\": [], \"kind\": \"internal\", \"parent\": \"POST\", \"span\": \"route live-nano\", \"team\": \"own-team\"}", "{\"attrs_holding_caller_values\": [], \"kind\": \"internal\", \"parent\": \"POST\", \"span\": \"auth /v1/messages\"}"]
