@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple, Optional
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm._logging import verbose_router_logger
-from litellm.constants import DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
+from litellm.constants import DEFAULT_AUTO_ROUTER_INPUT_TRUNCATION, DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS
 from litellm.exceptions import Timeout as LiteLLMTimeout
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, iter_items
@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     parent_session_kwargs,
 )
 from litellm.router_deprecated import RenamedRouterAttribute, renamed_router_param
+from litellm.types.litellm_params import AutoRouterInputTruncation
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import (
     AUTOROUTER_CLASSIFIER_CALL_ORIGIN,
@@ -107,6 +108,7 @@ class AutoRouter(CustomLogger):
         auto_router_config_path: str | None = None,
         auto_router_config: str | None = None,
         max_input_chars: int = DEFAULT_AUTO_ROUTER_MAX_INPUT_CHARS,
+        input_truncation: AutoRouterInputTruncation = DEFAULT_AUTO_ROUTER_INPUT_TRUNCATION,
     ):
         """
         Auto-Router class that uses a semantic router to route requests to the appropriate model.
@@ -121,11 +123,17 @@ class AutoRouter(CustomLogger):
             max_input_chars: Longest prompt, in characters, handed to the embedding model. Longer
                 prompts are cut to this length so an embedding context window far smaller than the
                 routed model's never fails the request.
+            input_truncation: Which end of an over-long prompt to preserve when cutting to
+                ``max_input_chars`` (``"head"`` or ``"tail"``, defaulting to ``"head"``).
         """
         from semantic_router.routers import SemanticRouter
 
-        from litellm.router_strategy.auto_router.litellm_encoder import LiteLLMRouterEncoder
+        from litellm.router_strategy.auto_router.litellm_encoder import (
+            LiteLLMRouterEncoder,
+            validate_auto_router_input_truncation,
+        )
 
+        validated_truncation: Final = validate_auto_router_input_truncation(input_truncation)
         self.model_name: Final = model_name
         self.auto_router_config_path: str | None = auto_router_config_path
         self.auto_router_config: str | None = auto_router_config
@@ -137,11 +145,13 @@ class AutoRouter(CustomLogger):
         self.default_model = default_model
         self.embedding_model: str = embedding_model
         self.max_input_chars: int = max_input_chars
+        self.input_truncation: AutoRouterInputTruncation = validated_truncation
         self.ctx: Final = ctx
         self.encoder: LiteLLMRouterEncoder = LiteLLMRouterEncoder(
             ctx=ctx,
             model_name=embedding_model,
             max_input_chars=max_input_chars,
+            input_truncation=validated_truncation,
         )
 
     def _load_semantic_routing_routes(self) -> list[Route]:

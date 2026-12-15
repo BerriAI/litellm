@@ -118,6 +118,7 @@ def test_classify_strategy_router_model(model, expected):
         ("auto_router/my-router", frozenset({"auto_router_config"}), "requires"),
         ("auto_router/adaptive_router", frozenset(), "requires"),
         ("auto_router/quality_router", frozenset(), "requires"),
+        ("openai/gpt-4o-mini", frozenset({"auto_router_input_truncation"}), "does not start with"),
     ],
 )
 def test_validate_rejects_incoherent_writes(model, present_fields, expected_fragment):
@@ -142,6 +143,7 @@ def test_validate_rejects_incoherent_writes(model, present_fields, expected_frag
                     "auto_router_config_path",
                     "auto_router_default_model",
                     "auto_router_embedding_model",
+                    "auto_router_input_truncation",
                 }
             ),
         ),
@@ -583,19 +585,27 @@ def test_strategy_router_write_dependencies_return_invalid_config_failure(params
         ("adaptive_router", {"available_models": ["first"]}, (StrategyRouterDependency("first", "tier"),)),
         ("quality_router", {"available_models": ["first"]}, (StrategyRouterDependency("first", "tier"),)),
         ("complexity_router", {"tiers": {"SIMPLE": "first"}}, (StrategyRouterDependency("first", "tier"),)),
-        ("switchyard", {"models": {"capable": "first", "efficient": "second"}}, (
-            StrategyRouterDependency("first", "tier"), StrategyRouterDependency("second", "tier"),
-        )),
+        (
+            "switchyard",
+            {"models": {"capable": "first", "efficient": "second"}},
+            (
+                StrategyRouterDependency("first", "tier"),
+                StrategyRouterDependency("second", "tier"),
+            ),
+        ),
     ],
 )
 def test_nonsemantic_write_dependencies_ignore_semantic_config_path(
     kind: str, config: Mapping[str, object], expected: tuple[StrategyRouterDependency, ...]
 ) -> None:
     config_field: Final = "switchyard_router_config" if kind == "switchyard" else f"{kind}_config"
-    assert strategy_router_dependencies(
-        {"model": f"auto_router/{kind}", config_field: config, "auto_router_config_path": "/unused/routes.json"},
-        include_inline_targets=True,
-    ) == expected
+    assert (
+        strategy_router_dependencies(
+            {"model": f"auto_router/{kind}", config_field: config, "auto_router_config_path": "/unused/routes.json"},
+            include_inline_targets=True,
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize(
