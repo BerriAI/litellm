@@ -149,6 +149,38 @@ def test_a_jwt_issuer_must_name_an_audience_or_opt_out_of_one_but_never_both(
         JWTIssuerConfig(**fields)
 
 
+@pytest.mark.parametrize("trust_domain", ("example.org", "a-b_c.0-9"))
+def test_a_spiffe_issuer_loads_with_a_bare_lowercase_trust_domain(trust_domain):
+    from litellm.proxy._types import JWTIssuerConfig
+
+    config = JWTIssuerConfig(issuer="https://spire.example", audience="litellm", spiffe_trust_domain=trust_domain)
+
+    assert config.spiffe_trust_domain == trust_domain
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    (
+        pytest.param({"spiffe_trust_domain": "spiffe://example.org"}, "lowercase SPIFFE trust domain", id="spiffe_id"),
+        pytest.param({"spiffe_trust_domain": "Example.org"}, "lowercase SPIFFE trust domain", id="uppercase"),
+        pytest.param({"spiffe_trust_domain": ""}, "lowercase SPIFFE trust domain", id="empty"),
+        pytest.param({"spiffe_trust_domain": "example.org:8443"}, "lowercase SPIFFE trust domain", id="port"),
+        pytest.param({"spiffe_trust_domain": "example.org\n"}, "lowercase SPIFFE trust domain", id="newline"),
+        pytest.param({"spiffe_trust_domain": "a" * 256}, "lowercase SPIFFE trust domain", id="too_long"),
+        pytest.param(
+            {"spiffe_trust_domain": "example.org", "audience": None, "disable_audience_validation": True},
+            "needs audience validation",
+            id="audience_validation_off",
+        ),
+    ),
+)
+def test_a_spiffe_issuer_that_cannot_be_trusted_fails_to_load(fields, message):
+    from litellm.proxy._types import JWTIssuerConfig
+
+    with pytest.raises(ValidationError, match=message):
+        JWTIssuerConfig(**{"issuer": "https://spire.example", "audience": "litellm", **fields})
+
+
 @pytest.mark.parametrize("sent", (True, False))
 def test_a_boolean_spend_reset_is_refused_rather_than_read_as_a_number(sent):
     with pytest.raises(ValidationError):

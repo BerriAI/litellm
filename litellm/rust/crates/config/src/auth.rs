@@ -1,4 +1,5 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
+use spiffe::TrustDomain;
 
 use crate::AdditionalFields;
 
@@ -209,6 +210,25 @@ pub struct JwtIssuerConfig {
     pub unregistered_jwt_client_behavior: Option<UnregisteredJwtClientBehavior>,
     pub agent_identity_provider: Option<AgentIdentityProvider>,
     pub okta_org: Option<String>,
+    /// Makes the issuer a SPIFFE trust domain, whose tokens must be JWT-SVIDs for workloads in it.
+    #[serde(deserialize_with = "trust_domain_name")]
+    pub spiffe_trust_domain: Option<TrustDomain>,
+}
+
+/// A trust domain spelled as its bare, lowercase name, so `spiffe://td/path` or `TD` is refused
+/// at load instead of being read as some other trust domain.
+fn trust_domain_name<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TrustDomain>, D::Error> {
+    let Some(name) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match TrustDomain::new(&name) {
+        Ok(trust_domain) if trust_domain.as_str() == name => Ok(Some(trust_domain)),
+        _ => Err(D::Error::custom(format!(
+            "spiffe_trust_domain must be a lowercase SPIFFE trust domain name, got {name:?}"
+        ))),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -407,5 +427,49 @@ impl JwtAuthSettings {
         self.issuer(issuer)
             .and_then(|config| config.unregistered_jwt_client_behavior)
             .unwrap_or(self.unregistered_jwt_client_behavior)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::JwtIssuerConfig;
+
+    fn trust_domain(value: serde_json::Value) -> Result<Option<String>, String> {
+        serde_json::from_value::<JwtIssuerConfig>(
+            json!({"issuer": "https://spire.example", "spiffe_trust_domain": value}),
+        )
+        .map(|config| config.spiffe_trust_domain.map(|td| td.as_str().to_owned()))
+        .map_err(|error| error.to_string())
+    }
+
+    #[rstest]
+    #[case::name("example.org")]
+    #[case::every_allowed_character("a-b_c.0-9")]
+    fn a_bare_lowercase_trust_domain_loads(#[case] name: &str) {
+        assert_eq!(trust_domain(json!(name)), Ok(Some(name.to_owned())));
+    }
+
+    #[test]
+    fn an_unset_trust_domain_leaves_the_issuer_outside_spiffe() {
+        assert_eq!(trust_domain(json!(null)), Ok(None));
+    }
+
+    #[rstest]
+    #[case::spiffe_id("spiffe://example.org")]
+    #[case::spiffe_id_with_path("spiffe://example.org/workload")]
+    #[case::uppercase("Example.org")]
+    #[case::empty("")]
+    #[case::port("example.org:8443")]
+    #[case::percent_encoded("example%2eorg")]
+    #[case::space("example org")]
+    fn a_trust_domain_that_is_not_a_bare_lowercase_name_fails_to_load(#[case] name: &str) {
+        let error = trust_domain(json!(name)).unwrap_err();
+        assert!(
+            error.contains("spiffe_trust_domain must be a lowercase SPIFFE trust domain name"),
+            "{error}"
+        );
     }
 }
