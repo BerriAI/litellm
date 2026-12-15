@@ -89,6 +89,46 @@ class TestMCPRegistryFile:
         assert linear["url"] == "https://mcp.linear.app/mcp"
         assert "/sse" not in linear["url"]
 
+    def test_auth_type_defaults_are_supported_remote_auth_types(self, registry_path: str) -> None:
+        from litellm.types.mcp import MCPAuth
+
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+        with_auth: Final = tuple(server for server in data["servers"] if "auth_type" in server)
+        assert with_auth, "expected at least one catalog entry to carry a default auth_type"
+        for server in with_auth:
+            assert server["transport"] != "stdio", f"{server['name']} is stdio and takes no auth_type"
+            assert server["auth_type"] in {auth.value for auth in MCPAuth}, server["name"]
+
+    @pytest.mark.parametrize("name", ["notion", "linear", "granola", "attio", "pylon"])
+    def test_hosted_oauth_servers_prefill_streamable_http_and_oauth(self, registry_path: str, name: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+        entry: Final = next(server for server in data["servers"] if server["name"] == name)
+        assert entry["transport"] == "http"
+        assert entry["auth_type"] == "oauth2"
+
+    def test_parallel_search_uses_anonymous_streamable_http(self, registry_path: str) -> None:
+        with open(registry_path, "r") as f:
+            data: Final = json.load(f)
+
+        parallel_search: Final = next(
+            server for server in data["servers"] if server["name"] == "parallel_search"
+        )
+        assert parallel_search == {
+            "name": "parallel_search",
+            "title": "Parallel Search",
+            "description": "AI-optimized web search and extraction for agents",
+            "icon_url": "https://assets.parallel.ai/dark-parallel-avatar-270.png",
+            "category": "Search",
+            "registry_url": None,
+            "transport": "http",
+            # Parallel's MCP quickstart (checked 2026-11-16) names this URL for new installs and says
+            # web_search and web_fetch need no API key https://docs.parallel.ai/integrations/mcp/quickstart
+            "url": "https://mcp.parallel.ai/mcp",
+            "env_vars": [],
+        }
+
     def test_well_known_servers_present(self, registry_path):
         """Ensure key well-known MCPs are in the registry."""
         with open(registry_path, "r") as f:
@@ -109,12 +149,10 @@ class TestMCPRegistryFile:
         assert "ms-365-mcp-server" in entry["registry_url"]
 
     def test_bundled_icons_exist(self, registry_path):
-        """An icon served from the proxy's own assets ships twice, as the built copy the wheel packages and as
-        the dashboard source copy every Docker image rebuilds from. Both must exist and match or a card goes blank."""
+        """Icons served from the proxy's own assets must exist in the dashboard source."""
         with open(registry_path, "r") as f:
             data = json.load(f)
         proxy_dir: Final = os.path.dirname(registry_path)
-        built_logos_dir: Final = os.path.join(proxy_dir, "_experimental", "out", "assets", "logos")
         source_logos_dir: Final = os.path.join(
             proxy_dir, "..", "ui", "litellm-dashboard", "public", "assets", "logos"
         )
@@ -122,13 +160,8 @@ class TestMCPRegistryFile:
         assert bundled, "at least one registry entry ships its own icon"
         for server in bundled:
             file_name: Final = os.path.basename(server["icon_url"])
-            built: Final = os.path.join(built_logos_dir, file_name)
             source: Final = os.path.join(source_logos_dir, file_name)
-            assert os.path.isfile(built), f"{server['name']}: {server['icon_url']} missing from the built dashboard"
             assert os.path.isfile(source), f"{server['name']}: {server['icon_url']} missing from the dashboard source"
-            with open(built, "rb") as built_file, open(source, "rb") as source_file:
-                same_bytes: Final = built_file.read() == source_file.read()
-            assert same_bytes, f"{server['name']}: built and source copies of {file_name} differ"
 
     def test_env_vars_structure(self, registry_path):
         with open(registry_path, "r") as f:

@@ -75,6 +75,15 @@ if TYPE_CHECKING:
 
     class PrismaBatchSession(Protocol):
         @property
+        def litellm_customermembertable(self) -> PrismaBatchActions: ...
+
+        @property
+        def litellm_customerteamtable(self) -> PrismaBatchActions: ...
+
+        @property
+        def litellm_customerorganizationtable(self) -> PrismaBatchActions: ...
+
+        @property
         def litellm_agentstable(self) -> PrismaBatchActions: ...
 
         @property
@@ -156,6 +165,9 @@ if TYPE_CHECKING:
         def litellm_mcpuserenvvars(self) -> TableActions[prisma_models.LiteLLM_MCPUserEnvVars]: ...
 
         @property
+        def litellm_modeltable(self) -> TableActions[prisma_models.LiteLLM_ModelTable]: ...
+
+        @property
         def litellm_objectpermissiontable(self) -> TableActions[prisma_models.LiteLLM_ObjectPermissionTable]: ...
 
         @property
@@ -230,10 +242,11 @@ class _PrismaEngine(Protocol):
 
 
 class _PrismaClient(Protocol):
-    _Prisma__engine: _PrismaEngine
-
     @property
     def _engine(self) -> _PrismaEngine: ...
+
+    @_engine.setter
+    def _engine(self, engine: _PrismaEngine) -> None: ...
 
 
 class _PrismaDrainTracker:
@@ -266,7 +279,7 @@ class _PrismaDrainTracker:
         await self._drained.wait()
 
 
-_EngineResponseT: Final = TypeVar("_EngineResponseT")
+_EngineResponseT = TypeVar("_EngineResponseT")
 
 
 class _TrackedPrismaEngine:
@@ -431,6 +444,7 @@ class PrismaWrapper:
             )
         )
         self._original_prisma = original_prisma
+        self._engine_db_url: str | None = None
 
         # Per-connection knobs so the same wrapper can be used for the writer
         # (defaults: DATABASE_URL env, IAM endpoint from DATABASE_HOST/etc.,
@@ -447,7 +461,7 @@ class PrismaWrapper:
         self._log_prefix = f"{log_prefix} " if log_prefix else ""
 
         # Background token refresh task management
-        self._token_refresh_task: asyncio.Task | None = None
+        self._token_refresh_task: asyncio.Task[None] | None = None
         self._reconnection_lock = asyncio.Lock()
         self._last_refresh_time: datetime | None = None
         self._active_drain_tracker = self._instrument_prisma_client(original_prisma)
@@ -494,7 +508,7 @@ class PrismaWrapper:
 
     @staticmethod
     def _write_engine(prisma_client: _PrismaClient, engine: _PrismaEngine) -> None:
-        prisma_client._Prisma__engine = engine
+        prisma_client._engine = engine
 
     def _instrument_prisma_client(self, prisma_client: "Prisma | _PrismaClient") -> _PrismaDrainTracker | None:
         from prisma.errors import ClientNotConnectedError
@@ -555,8 +569,40 @@ class PrismaWrapper:
     def _retirement_finished(self, retirement_task: asyncio.Task[None]) -> None:
         self._retirement_tasks = self._retirement_tasks.difference((retirement_task,))
 
+    def _refresh_inherited_token(self) -> None:
+        if (
+            self._token_auth is None
+            or self._recreate_uses_datasource
+            or self._token_refresh_not_needed(os.getenv(self._db_url_env_var))
+        ):
+            return
+        try:
+            self.get_rds_iam_token()
+        except Exception as e:  # noqa: BLE001 - the inherited URL may still work, and the fallback refresh covers it
+            verbose_proxy_logger.warning(
+                "%sCould not mint a %s before connecting, using the inherited URL: %s",
+                self._log_prefix,
+                self.token_label,
+                e,
+            )
+            return
+        verbose_proxy_logger.info(
+            "%sMinted a fresh %s before connecting, since the inherited one was about to expire",
+            self._log_prefix,
+            self.token_label,
+        )
+
+    def _engine_token_url(self) -> str | None:
+        return self._engine_db_url if self._engine_db_url is not None else os.getenv(self._db_url_env_var)
+
+    def is_connected(self) -> bool:
+        return self._original_prisma.is_connected()
+
     async def connect(self, timeout: int | timedelta | None = None) -> None:
+        self._refresh_inherited_token()
+        db_url: Final = os.getenv(self._db_url_env_var)
         await self._connect_prisma(self._original_prisma, timeout)
+        self._engine_db_url = db_url
         self._active_drain_tracker = self._instrument_prisma_client(self._original_prisma)
 
     @staticmethod
@@ -654,7 +700,7 @@ class PrismaWrapper:
             cannot spin the loop.
             Returns FALLBACK_REFRESH_INTERVAL_SECONDS if parsing fails.
         """
-        db_url: Final = os.getenv(self._db_url_env_var)
+        db_url: Final = self._engine_token_url()
         token: Final = self._extract_token_from_db_url(db_url)
         expiration_time: Final = self._parse_token_expiration(token)
 
@@ -861,6 +907,7 @@ class PrismaWrapper:
             self._original_prisma = Prisma()
 
         await self._connect_prisma(self._original_prisma)
+        self._engine_db_url = new_db_url
         self._active_drain_tracker = self._instrument_prisma_client(self._original_prisma)
         self._engine_generation += 1
 
@@ -903,6 +950,7 @@ class PrismaWrapper:
             self._expected_engine_deaths.add(old_engine_pid)
 
         self._original_prisma = replacement_prisma
+        self._engine_db_url = new_db_url
         self._active_drain_tracker = replacement_drain_tracker
         self._engine_generation += 1
 
@@ -1024,7 +1072,7 @@ class PrismaWrapper:
             # refreshed while we waited. Recreating again would needlessly kill
             # the engine that refresh just spawned (issue #29176), so coalesce
             # by skipping when the current token still has comfortable runway.
-            if self._token_refresh_not_needed(os.getenv(self._db_url_env_var)):
+            if self._token_refresh_not_needed(self._engine_token_url()):
                 verbose_proxy_logger.debug(
                     "%s%s still fresh; skipping redundant refresh.",
                     self._log_prefix,
@@ -1075,13 +1123,13 @@ class PrismaWrapper:
 
     if TYPE_CHECKING:
 
-        def is_connected(self) -> bool: ...
-
         async def disconnect(self, timeout: float | timedelta | None = None) -> None: ...
 
         async def execute_raw(self, query: str, *args: object) -> int: ...
 
         async def query_first(self, query: str, *args: object) -> Mapping[str, object] | None: ...
+
+        async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]: ...
 
         def tx(
             self, *, max_wait: int | timedelta = _DEFAULT_TX_MAX_WAIT, timeout: int | timedelta = _DEFAULT_TX_TIMEOUT
@@ -1123,7 +1171,7 @@ class PrismaWrapper:
         original_attr = getattr(self._original_prisma, name)
 
         if self.iam_token_db_auth:
-            db_url: Final = os.getenv(self._db_url_env_var)
+            db_url: Final = self._engine_token_url()
 
             # Check if token is expired (should be rare if background task is running)
             if self.is_token_expired(db_url):
@@ -1281,6 +1329,7 @@ class PrismaManager:
                     from litellm_proxy_extras.utils import ProxyExtrasDBManager
 
                     ProxyExtrasDBManager.raise_if_lens_rename_pending()
+                    ProxyExtrasDBManager.raise_if_customer_member_budget_rename_pending()  # pyright: ignore[reportUnknownMemberType]  # litellm-proxy-extras is an optional install
                     PrismaManager._raise_if_partitioned_spend_logs()
                     run_prisma(
                         [

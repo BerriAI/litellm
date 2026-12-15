@@ -17,7 +17,10 @@ use crate::{
     eligibility::eligible_deployments,
     error::Error,
     host_index::{pattern_to_regex, regex_match},
-    registry::{Deployment, DeploymentSpec, Registry, Resolution, ResolveKind, routed_deployment},
+    registry::{
+        Deployment, DeploymentSpec, Registry, Resolution, ResolveKind, filled_deployment,
+        routed_deployment,
+    },
     select::is_strategy_marker,
 };
 
@@ -37,11 +40,18 @@ pub struct Caller<'a> {
     /// `f"{provider}/{model}"`, the spelling `PatternMatchRouter.get_pattern` tries when no
     /// pattern matches the name itself.
     pub wildcard_request: Option<&'a str>,
+    /// The router's `enable_cross_model_group_collision_check`: a litellm model string whose
+    /// eligible deployments span several model groups is refused instead of balanced across them.
+    pub refuse_cross_group_litellm_model: bool,
 }
 
 /// `_core_should_include_deployment`: the team's own deployment under its public name, or a
 /// deployment named `model_name` the team may use.
-fn included(deployment: &Deployment, model_name: &str, team_id: Option<&str>) -> bool {
+fn core_should_include_deployment(
+    deployment: &Deployment,
+    model_name: &str,
+    team_id: Option<&str>,
+) -> bool {
     let info = &deployment.model_info;
     if team_id.is_some()
         && info.team_id.as_deref() == team_id
@@ -51,6 +61,37 @@ fn included(deployment: &Deployment, model_name: &str, team_id: Option<&str>) ->
     }
     deployment.model_name == model_name
         && (team_id.is_none() || info.team_id.is_none() || info.team_id.as_deref() == team_id)
+}
+
+/// The model group a deployment serves: a team deployment's internal name is unique per
+/// deployment, so its team and public name stand for the group.
+fn logical_group(deployment: &Deployment) -> (Option<&str>, &str) {
+    let info = &deployment.model_info;
+    match info.team_public_model_name.as_deref() {
+        Some(public) => (info.team_id.as_deref(), public),
+        None => (None, deployment.model_name.as_str()),
+    }
+}
+
+fn refuse_cross_group(
+    model: &str,
+    deployments: Vec<Arc<Deployment>>,
+    caller: Caller<'_>,
+) -> Result<Vec<Arc<Deployment>>, Error> {
+    if !caller.refuse_cross_group_litellm_model {
+        return Ok(deployments);
+    }
+    let groups: BTreeSet<(Option<&str>, &str)> = deployments
+        .iter()
+        .filter(|d| d.usable_by_team(caller.team_id))
+        .map(|d| logical_group(d))
+        .collect();
+    if groups.len() > 1 {
+        return Err(Error::MultipleModelGroups {
+            model: model.to_owned(),
+        });
+    }
+    Ok(deployments)
 }
 
 /// `_core_get_all_deployments(model_name, team_id)`: the team's deployments under that public
@@ -64,7 +105,7 @@ pub fn all_deployments(
     let keep = |deployments: Vec<Arc<Deployment>>| -> Vec<Arc<Deployment>> {
         deployments
             .into_iter()
-            .filter(|d| included(d, model_name, team_id))
+            .filter(|d| core_should_include_deployment(d, model_name, team_id))
             .collect()
     };
     // A written index position past the model list raises `IndexError` where it is read.
@@ -85,9 +126,14 @@ pub fn all_deployments(
     if registry.name_index_overflows(model_name) {
         return Err(out_of_range());
     }
-    Ok(match registry.named(model_name) {
+    Ok(match registry.core_deployments_named(model_name) {
         Some(named) => keep(named),
-        None if team_id.is_some() => keep(registry.all().to_vec()),
+        None if team_id.is_some() => registry
+            .all()
+            .iter()
+            .filter(|d| core_should_include_deployment(d, model_name, team_id))
+            .cloned()
+            .collect(),
         None => Vec::new(),
     })
 }
@@ -116,7 +162,7 @@ fn across_teams(registry: &Registry, model: &str) -> Result<Vec<Arc<Deployment>>
 /// The access groups of the rows `_core_get_model_list(model_name, team_id)` lists: the
 /// group's deployments, an alias's target deployments, a routing group's rows (which carry no
 /// access groups), and only when there are none of those, the wildcard's deployments.
-fn model_access_groups(
+pub fn model_access_groups(
     registry: &Registry,
     model: &str,
     team_id: Option<&str>,
@@ -145,7 +191,7 @@ fn model_access_groups(
 
 fn routing_group_rows(
     registry: &Registry,
-    group: &crate::registry::RoutingGroupSpec,
+    group: &litellm_router_types::RoutingGroupSpec,
     team_id: Option<&str>,
 ) -> Vec<Arc<Deployment>> {
     crate::routing_groups::members(group, |member| {
@@ -157,7 +203,7 @@ fn routing_group_rows(
 /// markers is refused), those that refuse the caller's endpoint dropped (`_drop_strategy_markers`),
 /// then the deployments an active access window withholds; when that leaves nothing, the window
 /// is named in the refusal.
-fn reserved(
+fn filter_reserved_deployments(
     model: &str,
     deployments: Vec<Arc<Deployment>>,
     caller: Caller<'_>,
@@ -216,24 +262,90 @@ fn wildcard_route(
     route(model).or_else(|| route(wildcard_request?))
 }
 
+fn own_patterns(deployment: &Deployment) -> impl Iterator<Item = &str> {
+    [
+        deployment.model_info.team_public_model_name.as_deref(),
+        Some(deployment.model_name.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|pattern| pattern.contains('*'))
+}
+
+fn filled_from_own_pattern(deployment: &Arc<Deployment>, spellings: &[&str]) -> Arc<Deployment> {
+    own_patterns(deployment)
+        .find_map(|pattern| {
+            let regex = pattern_to_regex(pattern);
+            spellings.iter().find_map(|request| {
+                regex_match(&regex, request)
+                    .map(|groups| filled_deployment(deployment, &groups, request, &[]))
+            })
+        })
+        .unwrap_or_else(|| deployment.clone())
+}
+
+fn filled_from_own_patterns(
+    deployments: Vec<Arc<Deployment>>,
+    name: &str,
+    wildcard_request: Option<&str>,
+) -> Vec<Arc<Deployment>> {
+    if !deployments.iter().any(|d| d.params.model.contains('*')) {
+        return deployments;
+    }
+    let spellings: Vec<&str> = [Some(name), wildcard_request]
+        .into_iter()
+        .flatten()
+        .collect();
+    deployments
+        .iter()
+        .map(|deployment| filled_from_own_pattern(deployment, &spellings))
+        .collect()
+}
+
+fn misses_first_own_pattern(deployment: &Deployment, name: &str) -> bool {
+    deployment.params.model.contains('*')
+        && own_patterns(deployment)
+            .next()
+            .is_some_and(|pattern| regex_match(&pattern_to_regex(pattern), name).is_none())
+}
+
 /// The name resolution would look for under its provider (`get_pattern`'s second spelling), which
 /// only the host can infer: one that reaches the pattern routers and that no pattern matches as
-/// spelled.
+/// spelled, or one that names (by id, group, routing group, or an alias to either) a wildcard
+/// deployment whose first own pattern misses it as spelled.
 pub(crate) fn wildcard_name<'a>(
     registry: &'a Registry,
     name: &'a str,
     specific_deployment: bool,
     team_id: Option<&str>,
 ) -> Option<&'a str> {
-    let model = registry.alias_of(name).unwrap_or(name);
+    if specific_deployment {
+        return None;
+    }
+    if !registry.has_name(name)
+        && let Some(deployment) = registry.deployment(name)
+    {
+        return misses_first_own_pattern(&deployment, name).then_some(name);
+    }
     let lookup = crate::lookup::Lookup::new(registry);
     let team_patterns = team_id.is_some_and(|team| lookup.has_team_wildcards(team));
+    if !team_patterns && !registry.has_wildcards() {
+        return None;
+    }
+    let model = registry.alias_of(name).unwrap_or(name);
+    let listed = match registry.routing_group_named(model) {
+        Some(group) => routing_group_rows(registry, group, team_id),
+        None => all_deployments(registry, model, team_id).unwrap_or_default(),
+    };
+    if !listed.is_empty() {
+        return listed
+            .iter()
+            .any(|deployment| misses_first_own_pattern(deployment, name))
+            .then_some(name);
+    }
     let team_misses = || team_id.is_none_or(|team| lookup.team_wildcard(model, team).is_empty());
     let global_misses = || registry.has_wildcards() && registry.wildcard_for(model).is_none();
-    ((team_patterns || registry.has_wildcards())
-        && !specific_deployment
-        && !registry.has_name(model)
-        && (registry.has_name(name) || registry.deployment(name).is_none())
+    (!registry.has_name(model)
         && registry.routing_group_named(model).is_none()
         && team_misses()
         && (team_patterns || global_misses()))
@@ -270,6 +382,7 @@ pub fn routable(
     registry: &Registry,
     dynamic: &crate::config::RouterDynamicConfig,
     request: &crate::host::RouterRequest,
+    refuse_cross_group_litellm_model: bool,
 ) -> Vec<Arc<Deployment>> {
     let caller = Caller {
         team_id: request.team_id.as_deref(),
@@ -278,6 +391,7 @@ pub fn routable(
         endpoint: request.endpoint.as_deref(),
         requested: &request.model,
         wildcard_request: request.wildcard_request.as_deref(),
+        refuse_cross_group_litellm_model,
     };
     match resolve_request(
         registry,
@@ -318,7 +432,11 @@ pub fn resolve_request(
             .filter(|d| d.params.model == name)
             .cloned()
             .collect();
-        let kept = reserved(name, matching, caller, now)?;
+        let kept = refuse_cross_group(
+            name,
+            filter_reserved_deployments(name, matching, caller, now)?,
+            caller,
+        )?;
         return resolved(ResolveKind::SpecificDeployment, name, kept);
     }
     if !registry.has_name(name)
@@ -326,8 +444,19 @@ pub fn resolve_request(
     {
         let group = deployment.model_name.clone();
         let litellm_model = deployment.params.model.clone();
-        let kept = reserved(&litellm_model, vec![deployment], caller, now)?;
-        return resolved(ResolveKind::Id, &group, kept);
+        let accessible = if caller.allowed_models.iter().any(|m| m == name) {
+            vec![deployment]
+        } else {
+            filter_by_access_groups(&group, vec![deployment], caller.allowed_models, || {
+                model_access_groups(registry, &group, team_id)
+            })
+        };
+        if accessible.is_empty() {
+            return Ok(None);
+        }
+        let kept = filter_reserved_deployments(&litellm_model, accessible, caller, now)?;
+        let served = filled_from_own_patterns(kept, name, caller.wildcard_request);
+        return resolved(ResolveKind::Id, &group, served);
     }
     let aliased = registry.alias_of(name);
     let model = aliased.unwrap_or(name);
@@ -342,8 +471,9 @@ pub fn resolve_request(
         }
         .filter(|deployments| !deployments.is_empty());
         if let Some(deployments) = early {
-            let kept = reserved(model, deployments, caller, now)?;
-            return resolved(ResolveKind::Group, model, kept);
+            let kept = filter_reserved_deployments(model, deployments, caller, now)?;
+            let served = filled_from_own_patterns(kept, name, caller.wildcard_request);
+            return resolved(ResolveKind::Group, model, served);
         }
         // `_core_wildcard_route_deployments`: the team's own pattern, else the proxy-wide one,
         // each tried as spelled and then under the name's provider (`get_pattern`).
@@ -361,13 +491,13 @@ pub fn resolve_request(
                 let pattern = public.unwrap_or(request);
                 routed_wildcard(pattern, request, std::slice::from_ref(deployment))
             });
-            let kept = reserved(model, routed.collect(), caller, now)?;
+            let kept = filter_reserved_deployments(model, routed.collect(), caller, now)?;
             return resolved(ResolveKind::Wildcard, model, kept);
         }
         if let Some((pattern, deployments)) =
             wildcard_route(registry, model, caller.wildcard_request)
         {
-            let kept = reserved(model, deployments, caller, now)?;
+            let kept = filter_reserved_deployments(model, deployments, caller, now)?;
             return resolved(ResolveKind::Wildcard, &pattern, kept);
         }
         match default_deployment {
@@ -378,7 +508,7 @@ pub fn resolve_request(
             }
             Some(DefaultDeployment::Spec(spec)) => {
                 if let Some(deployment) = default_for(spec, model) {
-                    let kept = reserved(model, vec![deployment], caller, now)?;
+                    let kept = filter_reserved_deployments(model, vec![deployment], caller, now)?;
                     return resolved(ResolveKind::Default, model, kept);
                 }
             }
@@ -400,12 +530,13 @@ pub fn resolve_request(
         let allowed = filter_by_access_groups(model, deployments, caller.allowed_models, || {
             model_access_groups(registry, model, team_id)
         });
-        reserved(model, allowed, caller, now)
+        filter_reserved_deployments(model, allowed, caller, now)
     };
     let listed_any = !listed.is_empty();
     let deployments = narrow(model, listed)?;
     if !deployments.is_empty() {
-        return resolved(kind, model, deployments);
+        let served = filled_from_own_patterns(deployments, name, caller.wildcard_request);
+        return resolved(kind, model, served);
     }
     let mut access_emptied = listed_any;
     if !listed_any {
@@ -417,7 +548,7 @@ pub fn resolve_request(
             .cloned()
             .collect();
         let found = !by_model.is_empty();
-        let deployments = narrow(model, by_model)?;
+        let deployments = refuse_cross_group(model, narrow(model, by_model)?, caller)?;
         if !deployments.is_empty() {
             return resolved(ResolveKind::Group, model, deployments);
         }
@@ -440,7 +571,7 @@ pub fn resolve_request(
 mod tests {
     use std::collections::BTreeMap;
 
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
     use serde_json::{Value, json};
 
     use super::*;
@@ -481,6 +612,97 @@ mod tests {
             Timestamp::now(),
         );
         assert_eq!(ids(by_model.unwrap()), ["b"]);
+    }
+
+    #[fixture]
+    fn shared_group() -> Registry {
+        registry(json!([
+            {"model_name": "shared", "litellm_params": {"model": "openai/pub"}, "model_info": {"id": "pub", "access_groups": ["public"]}},
+            {"model_name": "shared", "litellm_params": {"model": "openai/priv"}, "model_info": {"id": "priv", "access_groups": ["private"]}},
+        ]))
+    }
+
+    #[rstest]
+    #[case::access_group_pins_its_own_deployment(&["public"], "pub", &["pub"])]
+    #[case::access_group_cannot_pin_another_groups_deployment(&["public"], "priv", &[])]
+    #[case::the_other_access_group_pins_its_deployment(&["private"], "priv", &["priv"])]
+    #[case::the_owning_group_pins_any_of_its_deployments(&["shared"], "priv", &["priv"])]
+    #[case::an_exact_id_grant_beside_another_access_group(&["public", "priv"], "priv", &["priv"])]
+    #[case::an_unrestricted_caller_pins_any_deployment(&[], "priv", &["priv"])]
+    #[case::every_model_pins_any_deployment(&["*"], "priv", &["priv"])]
+    #[case::every_proxy_model_pins_any_deployment(&["all-proxy-models"], "priv", &["priv"])]
+    #[case::the_group_name_stays_kept_to_the_callers_access_group(&["public"], "shared", &["pub"])]
+    #[case::every_model_beside_an_access_group_keeps_the_whole_group(&["public", "*"], "shared", &["pub", "priv"])]
+    #[case::every_proxy_model_beside_an_access_group_keeps_the_whole_group(&["public", "all-proxy-models"], "shared", &["pub", "priv"])]
+    fn pinned_deployment_respects_caller_access_groups(
+        shared_group: Registry,
+        #[case] allowed: &[&str],
+        #[case] name: &str,
+        #[case] expected: &[&str],
+    ) {
+        let allowed_models: Vec<String> = allowed.iter().map(|m| (*m).to_owned()).collect();
+        let caller = Caller {
+            allowed_models: &allowed_models,
+            ..Caller::default()
+        };
+        let resolved = resolve_request(
+            &shared_group,
+            name,
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::UNIX_EPOCH,
+        );
+        assert_eq!(ids(resolved.unwrap()), expected);
+    }
+
+    #[test]
+    fn a_team_lists_its_public_name_after_deployments_are_added_edited_and_deleted() {
+        let team_deployment = |id: &str, team: &str, public: &str| -> DeploymentSpec {
+            serde_json::from_value(json!({
+                "model_name": format!("m-{id}"),
+                "litellm_params": {"model": format!("openai/{id}")},
+                "model_info": {"id": id, "team_id": team, "team_public_model_name": public},
+            }))
+            .unwrap()
+        };
+        let listed = |registry: &Registry, team: &str| -> Vec<String> {
+            all_deployments(registry, "pub", Some(team))
+                .unwrap()
+                .iter()
+                .map(|d| d.id.clone())
+                .collect()
+        };
+        let mut registry = Registry::build(
+            vec![
+                team_deployment("t1", "T", "pub"),
+                team_deployment("o1", "U", "pub"),
+                team_deployment("t2", "T", "other"),
+            ],
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        registry
+            .push_built(team_deployment("t3", "T", "pub"), true)
+            .unwrap();
+        assert_eq!(listed(&registry, "T"), ["t1", "t3"]);
+        let edited = registry
+            .apply(
+                &crate::registry::ChangeSet {
+                    upserts: vec![
+                        team_deployment("t2", "T", "pub"),
+                        team_deployment("o1", "T", "pub"),
+                    ],
+                    deletes: vec!["t1".to_owned()],
+                    ..crate::registry::ChangeSet::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(listed(&edited, "T"), ["t3", "t2", "o1"]);
+        assert!(listed(&edited, "U").is_empty());
     }
 
     #[test]
@@ -580,6 +802,223 @@ mod tests {
         assert_eq!(resolution.deployments[0].params.model, "openai/gpt-4o");
     }
 
+    fn ids_of_wildcards() -> Registry {
+        registry(json!([
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/az-*"},
+             "model_info": {"id": "openai/myid"}},
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "gpt-4o"}},
+            {"model_name": "g", "litellm_params": {"model": "openai/g"}, "model_info": {"id": "plain"}},
+        ]))
+    }
+
+    #[rstest]
+    #[case::matched_as_spelled("openai/myid", None)]
+    #[case::missed_as_spelled("gpt-4o", Some("gpt-4o"))]
+    #[case::not_a_wildcard("plain", None)]
+    fn a_wildcard_deployments_id_is_tried_under_its_provider_when_its_pattern_misses(
+        #[case] id: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            wildcard_name(&ids_of_wildcards(), id, false, None),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::as_spelled("openai/myid", None, "openai/az-myid")]
+    #[case::under_its_provider("gpt-4o", Some("openai/gpt-4o"), "openai/gpt-4o")]
+    #[case::unmatched("gpt-4o", None, "openai/*")]
+    #[case::not_a_wildcard("plain", None, "openai/g")]
+    fn a_deployment_named_by_id_is_filled_from_its_own_pattern(
+        #[case] id: &str,
+        #[case] wildcard_request: Option<&str>,
+        #[case] expected_model: &str,
+    ) {
+        let caller = Caller {
+            wildcard_request,
+            ..Caller::default()
+        };
+        let resolution = resolve_request(
+            &ids_of_wildcards(),
+            id,
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolution.kind, ResolveKind::Id);
+        assert_eq!(resolution.deployments[0].params.model, expected_model);
+    }
+
+    #[rstest]
+    fn a_team_pattern_matching_under_the_provider_fills_before_the_deployments_own_name() {
+        let registry = registry(json!([
+            {"model_name": "gpt-*", "litellm_params": {"model": "azure/*"},
+             "model_info": {"id": "gpt-4o-mini", "team_id": "T", "team_public_model_name": "openai/*"}},
+        ]));
+        assert_eq!(
+            wildcard_name(&registry, "gpt-4o-mini", false, Some("T")),
+            Some("gpt-4o-mini")
+        );
+        let caller = Caller {
+            team_id: Some("T"),
+            wildcard_request: Some("openai/gpt-4o-mini"),
+            ..Caller::default()
+        };
+        let resolution = resolve_request(
+            &registry,
+            "gpt-4o-mini",
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolution.kind, ResolveKind::Id);
+        assert_eq!(resolution.deployments[0].params.model, "azure/gpt-4o-mini");
+    }
+
+    fn wildcard_with_its_own_cache_flags(aliases: &[(&str, &str)]) -> Registry {
+        let specs: Vec<DeploymentSpec> = serde_json::from_value(json!([
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/gpt-5.6-*"},
+             "model_info": {"id": "openai/luna", "supports_prompt_caching": false,
+                            "supports_openai_prompt_cache_breakpoint": true}},
+        ]))
+        .unwrap();
+        let aliases = aliases
+            .iter()
+            .map(|(alias, target)| ((*alias).to_owned(), (*target).to_owned()))
+            .collect();
+        Registry::build(specs, aliases, Vec::new()).unwrap()
+    }
+
+    #[rstest]
+    #[case::by_id("openai/luna", &[], None, ResolveKind::Id, "openai/gpt-5.6-luna")]
+    #[case::by_an_alias_to_its_group(
+        "luna",
+        &[("luna", "openai/*")],
+        Some("openai/luna"),
+        ResolveKind::Alias,
+        "openai/gpt-5.6-luna"
+    )]
+    fn a_wildcard_served_under_another_name_is_filled_and_keeps_its_own_cache_flags(
+        #[case] name: &str,
+        #[case] aliases: &[(&str, &str)],
+        #[case] wildcard_request: Option<&str>,
+        #[case] kind: ResolveKind,
+        #[case] expected_model: &str,
+    ) {
+        let registry = wildcard_with_its_own_cache_flags(aliases);
+        let caller = Caller {
+            wildcard_request,
+            ..Caller::default()
+        };
+        let resolution =
+            resolve_request(&registry, name, false, caller, None, None, Timestamp::now())
+                .unwrap()
+                .unwrap();
+        let served = &resolution.deployments[0];
+        assert_eq!(resolution.kind, kind);
+        assert_eq!(served.params.model, expected_model);
+        assert_eq!(
+            served.model_info.raw.get("supports_prompt_caching"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            served
+                .model_info
+                .raw
+                .get("supports_openai_prompt_cache_breakpoint"),
+            Some(&json!(true))
+        );
+    }
+
+    #[rstest]
+    #[case::misses_as_spelled(&[("luna", "openai/*")], "luna", Some("luna"))]
+    #[case::matches_as_spelled(&[("openai/luna-2", "openai/*")], "openai/luna-2", None)]
+    fn an_alias_to_a_wildcard_group_is_tried_under_its_provider_when_its_pattern_misses(
+        #[case] aliases: &[(&str, &str)],
+        #[case] name: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(
+            wildcard_name(
+                &wildcard_with_its_own_cache_flags(aliases),
+                name,
+                false,
+                None
+            ),
+            expected
+        );
+    }
+
+    fn wildcards_behind_groups(aliases: &[(&str, &str)], group_name: &str) -> Registry {
+        let specs: Vec<DeploymentSpec> = serde_json::from_value(json!([
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "w"}},
+            {"model_name": "model_name_T_1", "litellm_params": {"model": "azure/*"},
+             "model_info": {"id": "tw", "team_id": "T", "team_public_model_name": "team-a/*"}},
+        ]))
+        .unwrap();
+        let group: litellm_router_types::RoutingGroupSpec = serde_json::from_value(json!({
+            "group_name": group_name, "models": ["openai/*"], "routing_strategy": "simple-shuffle",
+        }))
+        .unwrap();
+        let aliases = aliases
+            .iter()
+            .map(|(alias, target)| ((*alias).to_owned(), (*target).to_owned()))
+            .collect();
+        Registry::build(specs, aliases, vec![group]).unwrap()
+    }
+
+    #[rstest]
+    #[case::a_routing_group("gpt-4o", &[], "gpt-4o", None, Some("gpt-4o"), "openai/gpt-4o")]
+    #[case::an_alias_to_a_routing_group("gpt-4o", &[("gpt-4o", "rg")], "rg", None, Some("gpt-4o"), "openai/gpt-4o")]
+    #[case::an_alias_to_a_team_wildcard(
+        "team-a/fast-alias",
+        &[("team-a/fast-alias", "team-a/*")],
+        "rg",
+        Some("T"),
+        None,
+        "azure/fast-alias"
+    )]
+    fn a_wildcard_reached_through_a_group_is_filled_from_the_requested_name(
+        #[case] name: &str,
+        #[case] aliases: &[(&str, &str)],
+        #[case] group_name: &str,
+        #[case] team_id: Option<&str>,
+        #[case] expected_wildcard_name: Option<&str>,
+        #[case] expected_model: &str,
+    ) {
+        let registry = wildcards_behind_groups(aliases, group_name);
+        let asked = wildcard_name(&registry, name, false, team_id);
+        assert_eq!(asked, expected_wildcard_name);
+        let provider_spelling = asked.map(|asked| format!("openai/{asked}"));
+        let caller = Caller {
+            team_id,
+            wildcard_request: provider_spelling.as_deref(),
+            ..Caller::default()
+        };
+        let resolution =
+            resolve_request(&registry, name, false, caller, None, None, Timestamp::now())
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            resolution
+                .deployments
+                .iter()
+                .map(|d| d.params.model.as_str())
+                .collect::<Vec<_>>(),
+            [expected_model]
+        );
+    }
+
     #[rstest]
     fn a_bare_name_is_tried_under_its_provider_against_the_teams_own_wildcard() {
         let registry = registry(json!([
@@ -639,5 +1078,205 @@ mod tests {
             refused,
             Err(Error::EndpointNotSupported { model, .. }) if model == "openai/a"
         ));
+    }
+
+    #[rstest]
+    #[case::stops_before_lf("openai/*", "openai/*", "openai/gpt-4o\nfoo", Some("openai/gpt-4o"))]
+    #[case::keeps_cr_before_lf(
+        "team-a/*",
+        "azure/*",
+        "team-a/gpt-4o\r\nX-Inject: 1",
+        Some("azure/gpt-4o\r")
+    )]
+    #[case::cannot_cross_lf("*-mini", "openai/*", "a\nb-mini", None)]
+    #[case::multi_wildcard_with_captured_asterisk(
+        "p/*/s/*",
+        "upstream/*/s/*",
+        "p/a*b/s/c",
+        Some("upstream/a*b/s/c")
+    )]
+    fn resolve_request_applies_python_wildcard_substitution_and_newline_rules(
+        #[case] pattern: &str,
+        #[case] target: &str,
+        #[case] request: &str,
+        #[case] expected_model: Option<&str>,
+    ) {
+        let registry = registry(json!([
+            {"model_name": pattern, "litellm_params": {"model": target}, "model_info": {"id": "w"}},
+        ]));
+        let resolved = resolve_request(
+            &registry,
+            request,
+            false,
+            Caller::default(),
+            None,
+            None,
+            Timestamp::now(),
+        )
+        .unwrap();
+        let actual = resolved.map(|r| r.deployments[0].params.model.clone());
+        assert_eq!(actual.as_deref(), expected_model);
+    }
+
+    #[fixture]
+    fn colliding() -> Registry {
+        let specs: Vec<DeploymentSpec> = serde_json::from_value(json!([
+            {"model_name": "chain-a", "litellm_params": {"model": "openai/shared"}, "model_info": {"id": "a"}},
+            {"model_name": "chain-b", "litellm_params": {"model": "openai/shared"}, "model_info": {"id": "b"}},
+            {"model_name": "solo", "litellm_params": {"model": "openai/solo"}, "model_info": {"id": "s1"}},
+            {"model_name": "solo", "litellm_params": {"model": "openai/solo"}, "model_info": {"id": "s2"}},
+        ]))
+        .unwrap();
+        let aliases = BTreeMap::from([("alias-a".to_owned(), "chain-a".to_owned())]);
+        Registry::build(specs, aliases, Vec::new()).unwrap()
+    }
+
+    fn resolve_checked(
+        registry: &Registry,
+        name: &str,
+        specific_deployment: bool,
+        caller: Caller<'_>,
+    ) -> Result<Option<Resolution>, Error> {
+        resolve_request(
+            registry,
+            name,
+            specific_deployment,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        )
+    }
+
+    fn checking<'a>() -> Caller<'a> {
+        Caller {
+            refuse_cross_group_litellm_model: true,
+            ..Caller::default()
+        }
+    }
+
+    fn refused_as_ambiguous(resolved: &Result<Option<Resolution>, Error>, model: &str) -> bool {
+        matches!(resolved, Err(Error::MultipleModelGroups { model: named }) if named == model)
+    }
+
+    #[rstest]
+    #[case::raw_fallback(false)]
+    #[case::specific_deployment(true)]
+    fn a_litellm_model_shared_across_groups_spans_them_by_default(
+        colliding: Registry,
+        #[case] specific_deployment: bool,
+    ) {
+        let resolved = resolve_checked(
+            &colliding,
+            "openai/shared",
+            specific_deployment,
+            Caller::default(),
+        );
+        assert_eq!(ids(resolved.unwrap()), ["a", "b"]);
+    }
+
+    #[rstest]
+    #[case::raw_fallback(false)]
+    #[case::specific_deployment(true)]
+    fn the_collision_check_refuses_a_litellm_model_shared_across_groups(
+        colliding: Registry,
+        #[case] specific_deployment: bool,
+    ) {
+        let resolved =
+            resolve_checked(&colliding, "openai/shared", specific_deployment, checking());
+        assert!(refused_as_ambiguous(&resolved, "openai/shared"));
+    }
+
+    #[rstest]
+    #[case::one_group_raw_fallback("openai/solo", false, &["s1", "s2"])]
+    #[case::one_group_specific_deployment("openai/solo", true, &["s1", "s2"])]
+    #[case::named_group("chain-a", false, &["a"])]
+    #[case::deployment_id("b", false, &["b"])]
+    #[case::alias("alias-a", false, &["a"])]
+    #[case::no_match("openai/none", false, &[])]
+    fn the_collision_check_keeps_unambiguous_requests(
+        colliding: Registry,
+        #[case] name: &str,
+        #[case] specific_deployment: bool,
+        #[case] expected: &[&str],
+    ) {
+        let resolved = resolve_checked(&colliding, name, specific_deployment, checking());
+        assert_eq!(ids(resolved.unwrap()), expected);
+    }
+
+    #[fixture]
+    fn team_collision() -> Registry {
+        registry(json!([
+            {"model_name": "chain-a", "litellm_params": {"model": "openai/shared"}, "model_info": {"id": "a"}},
+            {"model_name": "model_name_T2_1", "litellm_params": {"model": "openai/shared"}, "model_info": {
+                "id": "t2-1", "team_id": "T2", "team_public_model_name": "chain-b",
+            }},
+            {"model_name": "model_name_T2_2", "litellm_params": {"model": "openai/shared"}, "model_info": {
+                "id": "t2-2", "team_id": "T2", "team_public_model_name": "chain-b",
+            }},
+        ]))
+    }
+
+    #[rstest]
+    #[case::no_team(None, Some(&["a", "t2-1", "t2-2"][..]))]
+    #[case::a_team_that_owns_none_of_them(Some("T9"), Some(&["a", "t2-1", "t2-2"][..]))]
+    #[case::the_team_that_may_use_both_groups(Some("T2"), None)]
+    fn the_collision_check_counts_only_groups_the_callers_team_may_use(
+        team_collision: Registry,
+        #[case] team_id: Option<&str>,
+        #[case] expected: Option<&[&str]>,
+    ) {
+        let caller = Caller {
+            team_id,
+            ..checking()
+        };
+        let resolved = resolve_checked(&team_collision, "openai/shared", false, caller);
+        match expected {
+            Some(expected) => assert_eq!(ids(resolved.unwrap()), expected),
+            None => assert!(refused_as_ambiguous(&resolved, "openai/shared")),
+        }
+    }
+
+    #[rstest]
+    fn a_teams_internal_names_under_one_public_name_are_one_group() {
+        let registry = registry(json!([
+            {"model_name": "model_name_T2_1", "litellm_params": {"model": "openai/shared"}, "model_info": {
+                "id": "t2-1", "team_id": "T2", "team_public_model_name": "chain-b",
+            }},
+            {"model_name": "model_name_T2_2", "litellm_params": {"model": "openai/shared"}, "model_info": {
+                "id": "t2-2", "team_id": "T2", "team_public_model_name": "chain-b",
+            }},
+        ]));
+        let caller = Caller {
+            team_id: Some("T2"),
+            ..checking()
+        };
+        let resolved = resolve_checked(&registry, "openai/shared", true, caller);
+        assert_eq!(ids(resolved.unwrap()), ["t2-1", "t2-2"]);
+    }
+
+    #[rstest]
+    #[case::any_endpoint(None, None)]
+    #[case::an_endpoint_one_group_refuses(Some("/v1/chat/completions"), Some(&["a"][..]))]
+    fn the_collision_check_counts_only_groups_left_after_endpoint_filtering(
+        #[case] endpoint: Option<&str>,
+        #[case] expected: Option<&[&str]>,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "chain-a", "litellm_params": {"model": "openai/shared"}, "model_info": {"id": "a"}},
+            {"model_name": "chain-b", "litellm_params": {"model": "openai/shared"}, "model_info": {
+                "id": "b", "enforce_supported_endpoints": true, "supported_endpoints": ["/v1/embeddings"],
+            }},
+        ]));
+        let caller = Caller {
+            endpoint,
+            requested: "openai/shared",
+            ..checking()
+        };
+        let resolved = resolve_checked(&registry, "openai/shared", false, caller);
+        match expected {
+            Some(expected) => assert_eq!(ids(resolved.unwrap()), expected),
+            None => assert!(refused_as_ambiguous(&resolved, "openai/shared")),
+        }
     }
 }
