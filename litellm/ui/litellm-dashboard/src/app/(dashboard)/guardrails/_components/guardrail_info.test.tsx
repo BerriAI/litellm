@@ -413,6 +413,30 @@ describe("Guardrail Info when the guardrail cannot be loaded", () => {
       fireEvent.click(confirmButton);
     };
 
+    it.each(["presidio", "custom_code"])("keeps %s details read-only for an admin viewer", async (guardrail) => {
+      mockDbGuardrail();
+      vi.mocked(networking.getGuardrailInfo).mockResolvedValue({
+        ...dbGuardrail,
+        litellm_params: { ...dbGuardrail.litellm_params, guardrail, custom_code: "pass" },
+      });
+      render(
+        <GuardrailInfoView
+          guardrailId="123"
+          onClose={() => {}}
+          onDeleted={() => {}}
+          accessToken="123"
+          isAdmin
+          isViewOnly
+        />,
+      );
+
+      expect(await screen.findByRole("tab", { name: "Overview" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Edit Code" })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+      expect(await screen.findByText("Guardrail Settings")).toBeVisible();
+      expect(screen.queryByRole("button", { name: /Edit Settings|Edit Code|Delete/ })).not.toBeInTheDocument();
+    });
+
     it("deletes the guardrail and calls onDeleted once the admin types its name", async () => {
       mockDbGuardrail();
       vi.mocked(networking.deleteGuardrailCall).mockResolvedValue({});
