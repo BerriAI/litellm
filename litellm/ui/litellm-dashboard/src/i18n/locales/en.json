@@ -7900,6 +7900,7 @@
       "storage": {
         "inDb": "In DB",
         "inConfig": "In Config",
+        "default": "Default",
         "notSet": "Not Set"
       },
       "resetField": "Reset {{field}}",
