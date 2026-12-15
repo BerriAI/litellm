@@ -343,7 +343,8 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
     )
 
     error: Final = refusal if isinstance(refusal, ProxyException) else status_typed_proxy_exception(refusal)
-    status_code: Final = http_response_status(error.code) or status.HTTP_500_INTERNAL_SERVER_ERROR
+    raised_status: Final = http_response_status(error.code)
+    status_code: Final = raised_status or status.HTTP_500_INTERNAL_SERVER_ERROR
     _close_dangling_otel_server_span(request, status_code, exc=refusal)
     return JSONResponse(
         content={
@@ -352,7 +353,11 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
             "error": {
                 "code": -32000,
                 "message": error.message,
-                "data": {"type": error.type, "param": error.param, "code": str(status_code)},
+                "data": {
+                    "type": error.type,
+                    "param": error.param,
+                    "code": error.code if raised_status is not None else str(status_code),
+                },
             },
         },
         status_code=status_code,
