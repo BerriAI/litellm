@@ -211,7 +211,7 @@ class GenericAPILogger(CustomBatchLogger):
         self._stop_flush = asyncio.Event()
         self._replacement: GenericAPILogger | None = None
         self._flush_task = asyncio.create_task(self._run_periodic_flush())
-        self._shielded_sends: set[asyncio.Task[None]] = set()
+        self._shielded_sends: set[asyncio.Task[None]] = set()  # mutable-ok: strong references keep sends alive after their caller is cancelled
 
     async def _run_periodic_flush(self) -> None:
         while not self._stop_flush.is_set():
