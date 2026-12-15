@@ -638,7 +638,7 @@ class OtlpMetricsPusher:
         self._interval_seconds: Final = interval_seconds
         self._resource: Final = _worker_resource(instance_id or _worker_instance_id())
         self._stopped: Final = threading.Event()
-        self._stop_lock: Final = threading.Lock()
+        self._stop_lock: Final = threading.RLock()
         self._push_lock: Final = threading.Lock()
         self._thread: Final = threading.Thread(target=self._run, name="litellm-otlp-metrics-push", daemon=True)
 

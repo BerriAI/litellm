@@ -1,6 +1,6 @@
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import chain
 from typing import Final
@@ -298,6 +298,33 @@ def test_a_stop_called_while_the_exporter_is_shutting_down_waits_for_the_shutdow
     second.join(10)
 
     assert was_waiting, "the second stop returned before the exporter had shut down"
+    assert exporter.shutdowns == 1
+
+
+def test_a_stop_reentered_on_the_stopping_thread_returns_instead_of_deadlocking() -> None:
+    """A signal handler can call stop on the thread that is already inside it."""
+
+    class ReenteringExporter(RecordingExporter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reenter: Callable[[], None] = lambda: None
+
+        def export(self, metrics_data: MetricsData) -> MetricExportResult:
+            self.reenter()
+            return super().export(metrics_data)
+
+    store: Final = PushedSeriesStore()
+    exporter: Final = ReenteringExporter()
+    pusher: Final = _pusher(store, exporter)
+    exporter.reenter = pusher.stop
+    PushedCounter("t_stop_reentered", "s", push_store=store, keeps_prometheus=False).inc(2)
+    stopping: Final = threading.Thread(target=pusher.stop, daemon=True)
+
+    stopping.start()
+    stopping.join(5)
+
+    assert not stopping.is_alive(), "stop deadlocked on its own lock"
+    assert len(exporter.pushes) == 1
     assert exporter.shutdowns == 1
 
 
