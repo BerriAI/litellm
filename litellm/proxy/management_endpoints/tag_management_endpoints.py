@@ -62,7 +62,6 @@ from litellm.types.tag_management import (
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_BudgetTable as PrismaBudgetTable
-    from prisma.models import LiteLLM_ProxyModelTable as PrismaProxyModelTable
     from prisma.models import LiteLLM_TagTable as PrismaTagTable
     from prisma.models import LiteLLM_VerificationToken as PrismaVerificationToken
 
@@ -102,10 +101,6 @@ class _TagTableClient(Protocol):
     async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> "PrismaTagTable": ...
 
     async def delete(self, where: Mapping[str, object]) -> "PrismaTagTable | None": ...
-
-
-class _ModelTableClient(Protocol):
-    async def find_many(self, where: Mapping[str, object] | None = None) -> "Sequence[PrismaProxyModelTable]": ...
 
 
 class _TaggableModelRow(Protocol):
@@ -168,10 +163,6 @@ def _table(repository: DailyTagSpendRepository) -> "_DailyTagSpendTableClient": 
 
 
 @overload
-def _table(repository: ModelRepository) -> "_ModelTableClient": ...
-
-
-@overload
 def _table(repository: TagRepository) -> "_TagTableClient": ...
 
 
@@ -180,7 +171,7 @@ def _table(repository: VerificationTokenRepository) -> "_VerificationTokenTableC
 
 
 def _table(
-    repository: DailyTagSpendRepository | ModelRepository | TagRepository | VerificationTokenRepository,
+    repository: DailyTagSpendRepository | TagRepository | VerificationTokenRepository,
 ) -> object:
     prisma_table: Final[object] = repository.table
     return prisma_table
@@ -261,7 +252,9 @@ async def get_tag_daily_activity_api_key_filter(
 async def _get_model_names(prisma_client: "PrismaClient", model_ids: Sequence[str]) -> dict[str, str]:
     """Helper function to get model names from model IDs"""
     try:
-        models: Final = await _table(ModelRepository(prisma_client)).find_many(where={"model_id": {"in": model_ids}})
+        models: Final = await ModelRepository(prisma_client).writer_table.find_many(
+            where={"model_id": {"in": model_ids}}
+        )
         return {model.model_id: model.model_name for model in models}
     except Exception as e:
         verbose_proxy_logger.error("Error getting model names: %s", e)

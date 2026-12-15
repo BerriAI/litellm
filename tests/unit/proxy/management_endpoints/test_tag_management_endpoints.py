@@ -964,6 +964,7 @@ async def test_new_tag_naming_a_model_without_a_database_row_leaves_nothing_behi
 
     assert after_failed_create == ({}, {"db-model": {"model": "gpt-4"}}, 0)
     assert list(db.litellm_tagtable.rows_by_name) == ["retry-tag"]
+    assert json.loads(db.litellm_tagtable.rows_by_name["retry-tag"].model_info) == {"db-model": "db-model"}
     assert db.litellm_proxymodeltable.params_by_model_id == {"db-model": {"model": "gpt-4", "tags": ["retry-tag"]}}
     assert len(db.litellm_budgettable.rows) == 1
 
