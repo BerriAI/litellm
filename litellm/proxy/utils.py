@@ -7535,7 +7535,7 @@ class PrismaClient:
                 self.db,
                 f"""
                 WITH existing_views AS (
-                    SELECT viewname
+                    SELECT DISTINCT viewname
                     FROM pg_views
                     WHERE schemaname = ANY(current_schemas(false)) AND viewname IN (
                         {expected_views_str}

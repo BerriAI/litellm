@@ -17,6 +17,12 @@ SCRATCH_ONLY: Final = ("DATABASE_URL_READ_REPLICA",)
 VIEWS_FOUND: Final = "All necessary views exist!"
 VIEWS_MISSING: Final = "Not all views exist in db"
 VIEW_CHECK_SECONDS: Final = 60
+SHADOW_ONE_VIEW_IN_USER_SCHEMA: Final = """
+DO $$ BEGIN
+    EXECUTE format('CREATE SCHEMA %I', current_user);
+    EXECUTE format('CREATE VIEW %I."DailyTagSpend" AS SELECT 1 AS shadow', current_user);
+END $$
+"""
 
 
 def _config(directory: Path) -> Path:
@@ -113,7 +119,7 @@ def test_restart_finds_the_spend_views_behind_a_schema_named_after_the_database_
             database_url,
             database_url,
             DEFAULT_SCHEMA,
-            before_restart="CREATE SCHEMA AUTHORIZATION CURRENT_USER",
+            before_restart=SHADOW_ONE_VIEW_IN_USER_SCHEMA,
         )
     assert VIEWS_MISSING not in log, log[-4000:]
     assert VIEWS_FOUND in log, log[-4000:]
