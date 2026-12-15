@@ -757,6 +757,7 @@ def test_redact_mode_counts_and_redacts_every_no_log_request_of_a_burst_through_
         ) as rig,
     ):
         key: Final = rig.new_key()
+        cleanups_left_to_the_dropped_database: Final = rig.scenario.cleanups.pop_all()
         warm: Final = tuple(rig.call(extra=_NOTHING, key=key) for _ in range(4))
         assert {call.status for call in warm} == {200}, [call.text for call in warm]
         eventually(lambda: rig.rows(key[0]), lambda found: len(found) == len(warm), seconds=70)
@@ -790,7 +791,7 @@ def test_redact_mode_counts_and_redacts_every_no_log_request_of_a_burst_through_
         assert {event["status"] for event in events} == {"success"}, events
         assert not [call.marker for call in burst if call.marker in json.dumps(events)], "no prompt may be logged"
 
-        control: Final = rig.call(extra=_NOTHING)
+        control: Final = rig.call(extra=_NOTHING, key=key)
         assert control.status == 200, control.text
         spans: Final = eventually(rig.spans, lambda text: control.marker in text, seconds=60)
         uploaded: Final = eventually(rig.uploaded, lambda text: str(control.call_id) in text, seconds=60)

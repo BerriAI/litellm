@@ -51,13 +51,14 @@ from litellm.integrations.custom_logger import CustomLogger
 _CAPTURED = Path(__file__).with_name("raw_capture.jsonl")
 
 
-def _record(kwargs):
+def _record(kwargs, response_obj):
     record = {
         "call_id": kwargs.get("litellm_call_id"),
         "raw_request": (kwargs.get("additional_args") or {}).get("complete_input_dict"),
         "raw_response": kwargs.get("original_response"),
         "served_output": kwargs.get("served_output_texts"),
         "hidden_params": ((kwargs.get("litellm_params") or {}).get("metadata") or {}).get("hidden_params"),
+        "response_hidden_params": getattr(response_obj, "_hidden_params", None),
     }
     with _CAPTURED.open("a") as captured:
         captured.write(json.dumps(record, default=str) + "\\n")
@@ -65,10 +66,10 @@ def _record(kwargs):
 
 class RawCapture(CustomLogger):
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        _record(kwargs)
+        _record(kwargs, response_obj)
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
-        _record(kwargs)
+        _record(kwargs, response_obj)
 
 
 capture = RawCapture()
@@ -511,7 +512,9 @@ def test_redact_mode_keeps_the_answer_of_a_no_log_text_completion_out_of_a_custo
 
     plain_record: Final = eventually(lambda: rig.raw_records(plain), lambda found: len(found) == 1, seconds=60)[0]
     no_log_record: Final = eventually(lambda: rig.raw_records(no_log), lambda found: len(found) == 1, seconds=60)[0]
-    assert f"answer to {plain.marker}" in plain_record, "an ordinary text completion must reach it with its answer"
+    assert f"answer to {plain.marker}" in json.dumps(json.loads(plain_record)["response_hidden_params"]), (
+        "an ordinary text completion must reach it with the raw provider response kept on the response"
+    )
     assert no_log.marker not in no_log_record, no_log_record
     rig.assert_redacted_everywhere(no_log)
 
@@ -528,9 +531,10 @@ def test_redact_mode_keeps_a_raw_provider_payload_of_a_no_log_request_out_of_a_c
 
     plain_record: Final = eventually(lambda: rig.raw_records(plain), lambda found: len(found) == 1, seconds=60)[0]
     no_log_record: Final = eventually(lambda: rig.raw_records(no_log), lambda found: len(found) == 1, seconds=60)[0]
-    assert f"answer to {plain.marker}" in json.dumps(json.loads(plain_record)["hidden_params"]), (
-        "an ordinary request must reach it with the provider payload kept in hidden_params"
-    )
+    assert all(
+        f"answer to {plain.marker}" in json.dumps(json.loads(plain_record)[field])
+        for field in ("hidden_params", "response_hidden_params")
+    ), "an ordinary request must reach it with the provider payload kept in both hidden_params copies"
     assert no_log.marker not in no_log_record, no_log_record
     assert no_log.marker not in str(rig.spend_row(no_log)["stored"])
 

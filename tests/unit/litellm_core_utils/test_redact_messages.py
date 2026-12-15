@@ -29,6 +29,7 @@ import litellm
 from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE, REDACTED_BY_LITELLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2 import Field, Patch
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.redact_messages import (
     TokenDataCheckedFields,
@@ -1948,6 +1949,71 @@ def test_redaction_drops_the_raw_provider_request_and_response_of_a_no_log_reque
         {"raw_request_api_base": "https://api.openai.com/v1", "raw_request_body": logged[0]},
         logged[3],
     )
+
+
+_RESPONSE_HIDDEN_PARAMS: Final = MappingProxyType(
+    {
+        "model_id": "deployment",
+        "provider_response_model": "gpt-4o-2024-08-06",
+        "response_cost": 0.25,
+        "region_name": None,
+        "original_response": _RAW_RESPONSE,
+        "scaledown_response": {"summary": "secret answer"},
+        "provider_native_response": {"pages": [{"markdown": "secret answer"}]},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "logged"),
+    [
+        pytest.param(
+            "redact",
+            {"no-log": True},
+            {
+                **_RESPONSE_HIDDEN_PARAMS,
+                "original_response": REDACTED_BY_LITELLM,
+                "scaledown_response": REDACTED_BY_LITELLM,
+                "provider_native_response": REDACTED_BY_LITELLM,
+            },
+            id="redacted-no-log-request",
+        ),
+        pytest.param("redact", {}, _RESPONSE_HIDDEN_PARAMS, id="request-without-no-log"),
+        pytest.param("skip", {"no-log": True}, _RESPONSE_HIDDEN_PARAMS, id="skip-mode"),
+    ],
+)
+@pytest.mark.parametrize(
+    "make_response",
+    [
+        lambda: ModelResponse(choices=[{"index": 0, "message": {"role": "assistant", "content": SECRET}}]),
+        lambda: TextCompletionResponse(choices=[{"index": 0, "text": SECRET, "finish_reason": "stop"}]),
+    ],
+    ids=["chat", "text-completion"],
+)
+def test_redaction_drops_the_raw_provider_payloads_a_logged_no_log_response_keeps_in_its_hidden_params(
+    monkeypatch: pytest.MonkeyPatch,
+    no_log_mode: str,
+    client_body: Mapping[str, object],
+    logged: Mapping[str, object],
+    make_response: Callable[[], ModelResponse | TextCompletionResponse],
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    response: Final = make_response()
+    set_hidden_params(response, {**_RESPONSE_HIDDEN_PARAMS})
+    details: Final[dict[str, object]] = {
+        "litellm_params": {
+            "no-log": False,
+            "metadata": {},
+            "proxy_server_request": {"body": {"model": "gpt-4o", **client_body}},
+        },
+    }
+
+    redacted: Final = perform_redaction(details, response)
+
+    assert (dict(get_hidden_params(redacted) or {}), dict(get_hidden_params(response) or {})) == (
+        logged,
+        _RESPONSE_HIDDEN_PARAMS,
+    ), "only the logged copy loses the raw provider payloads"
 
 
 @pytest.mark.parametrize("callback_only", (False, True))

@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     has_attributes,
 )
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, keeps_original_output
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.llms.vertex_ai.common_utils import (
@@ -928,6 +929,7 @@ _REDACTED_REQUEST_FIELDS: Final = (
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
 _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG: Final = ("model", "tools", "toolConfig", "tool_choice")
 _HIDDEN_PARAMS_KEPT_FOR_NO_LOG: Final = frozenset(StandardLoggingHiddenParams.__annotations__)
+_RAW_PROVIDER_PAYLOAD_HIDDEN_PARAMS: Final = ("original_response", "scaledown_response", "provider_native_response")
 
 
 def _redacted_recovered_provider_errors(entries: object, redacted_str: str) -> Sequence[object] | None:
@@ -1114,6 +1116,14 @@ def _redact_hidden_params_content(params: Mapping[str, object]) -> None:
             metadata["hidden_params"] = redacted
 
 
+def _redact_raw_provider_payloads_in_hidden_params(response: object) -> None:
+    """Redact the raw provider payloads a logged response copy keeps in its own hidden params."""
+    hidden_params: Final = get_hidden_params(response) or {}
+    for field in _RAW_PROVIDER_PAYLOAD_HIDDEN_PARAMS:
+        if hidden_params.get(field) is not None:
+            set_hidden_param(response, field, REDACTED_BY_LITELLM)
+
+
 def redacted_litellm_params(params: Mapping[str, object], *, redact_request_body: bool = True) -> dict[str, object]:
     """
     Copy of litellm_params without classifier audit fields or baseline route request parameters.
@@ -1213,6 +1223,8 @@ def perform_redaction(
                     _redact_choice_content(choice)
             _redact_prompt_derived_fields(_result)
             _redact_bedrock_guardrail_trace(_result)
+            if params is not None and is_redacted_no_log_call(params):
+                _redact_raw_provider_payloads_in_hidden_params(_result)
         elif isinstance(_result, dict) and "choices" in _result:
             # Handle dict representation of ModelResponse (e.g., from model_dump())
             if _result.get("choices") is not None:
