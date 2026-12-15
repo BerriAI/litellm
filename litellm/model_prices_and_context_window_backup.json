@@ -136645,5 +136645,39 @@
         "supports_xhigh_reasoning_effort": true,
         "thinking_always_on": false,
         "thinking_on_by_default": true
+    },
+    "vertex_ai/gemini-decision-2": {
+        "input_cost_per_token": 1e-07,
+        "input_cost_per_token_priority": 1.8e-07,
+        "litellm_provider": "vertex_ai",
+        "max_input_tokens": 262144,
+        "mode": "decisions",
+        "output_cost_per_token": 0.0,
+        "regional_endpoint_uplift_multiplier": 1.1,
+        "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing",
+        "supported_endpoints": [
+            "/v1/decisions"
+        ],
+        "supported_modalities": [
+            "text",
+            "image",
+            "audio",
+            "video"
+        ],
+        "supports_audio_input": true,
+        "supports_audio_output": false,
+        "supports_computer_use": false,
+        "supports_function_calling": false,
+        "supports_parallel_function_calling": false,
+        "supports_pdf_input": true,
+        "supports_prompt_caching": false,
+        "supports_reasoning": false,
+        "supports_response_schema": false,
+        "supports_system_messages": false,
+        "supports_tool_choice": false,
+        "supports_url_context": false,
+        "supports_video_input": true,
+        "supports_vision": true,
+        "supports_web_search": false
     }
 }
