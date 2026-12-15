@@ -67,7 +67,11 @@ Every test under `tests/e2e/mcp/` must exercise the proxy against the real Datad
 
 Get repository agreement in the first hosted PR before setting `E2E_MCP_HOSTED=1`. In live mode only, `mcp_hosted` tests may read pre-provisioned, read-only sandbox connections for Linear, GitHub, Notion, Atlassian Rovo, and Slack. Use one dedicated member key per connection. Verify the server ID and alias through the shared transport. Only native discovery and invocation use the MCP SDK in `mcp_native_read.py`. Keep Datadog as the default.
 
-For Linear, set `LITELLM_PROXY_URL` and supply `E2E_MCP_LINEAR_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `ISSUE_ID`, and `DESCRIPTION_MARKER`. Verify the candidate `get_issue` mapping in the approved sandbox first. Run `pytest tests/e2e/mcp -m mcp_hosted --reruns 0`. A matching read proves gateway delivery. Fresh consent and upstream execution need separate observations.
+For Linear, set `LITELLM_PROXY_URL` and supply `E2E_MCP_LINEAR_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `ISSUE_ID`, and `DESCRIPTION_MARKER`. Verify the candidate `get_issue` mapping in the approved sandbox first. Run `pytest tests/e2e/mcp/test_linear_native_e2e.py --reruns 0` for Linear alone.
+
+For GitHub, supply `E2E_MCP_GITHUB_` variables ending in `KEY`, `SERVER_ID`, `ALIAS`, `OWNER`, `REPO`, `PATH`, `COMMIT`, and `SHA256`. Use a lowercase owner, a full lowercase commit SHA, and the independently seeded lowercase digest of a tiny UTF-8 file with a trailing newline. Choose a commit where the file differs from the default branch. Confirm the sandbox exposes `get_file_contents` with a commit-pinned text resource before running it.
+
+Run `pytest tests/e2e/mcp -m mcp_hosted --reruns 0` with every hosted fixture configured. A matching read proves gateway delivery. Fresh consent and upstream execution need separate observations.
 
 ## Codex compatibility table
 
