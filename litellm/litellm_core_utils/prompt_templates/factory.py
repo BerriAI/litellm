@@ -109,6 +109,7 @@ from .common_utils import (
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
+from .tool_call_json_repair import parse_tool_call_arguments_object
 
 if TYPE_CHECKING:
     from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -2570,7 +2571,12 @@ def _anthropic_tool_inputs(
     arguments: str | None, tool_name: str, tool_id: str, split_tool_use_ids: Mapping[str, tuple[str, ...]]
 ) -> tuple[tuple[str, object], ...]:
     try:
-        return ((tool_id, parse_tool_call_arguments(arguments, tool_name=tool_name, context="Anthropic tool invoke")),)
+        return (
+            (
+                tool_id,
+                parse_tool_call_arguments_object(arguments, tool_name=tool_name, context="Anthropic tool invoke"),
+            ),
+        )
     except ValueError:
         objects: Final = salvage_concatenated_tool_arguments(arguments) if isinstance(arguments, str) else ()
         tool_use_ids: Final = (tool_id, *split_tool_use_ids.get(tool_id, ()))

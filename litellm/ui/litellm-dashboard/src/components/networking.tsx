@@ -2715,7 +2715,7 @@ export const teamMemberAddCall = async (accessToken: string, teamId: string, for
         console.warn("Failed to parse error body as JSON:", errorText);
       }
 
-      const rawMessage = parsedError?.detail?.error || "Failed to add team member";
+      const rawMessage = parsedError?.detail?.error || parsedError?.error?.message || "Failed to add team member";
       const err = new Error(rawMessage);
       (err as any).raw = parsedError;
       throw err;
@@ -2773,7 +2773,7 @@ export const teamBulkMemberAddCall = async (
         console.warn("Failed to parse error body as JSON:", errorText);
       }
 
-      const rawMessage = parsedError?.detail?.error || "Failed to bulk add team members";
+      const rawMessage = parsedError?.detail?.error || parsedError?.error?.message || "Failed to bulk add team members";
       const err = new Error(rawMessage);
       (err as any).raw = parsedError;
       throw err;

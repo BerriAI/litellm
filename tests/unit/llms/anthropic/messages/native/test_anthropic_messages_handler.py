@@ -3007,8 +3007,16 @@ async def test_native_non_claude_messages_stream_carries_the_verdict_in_the_fina
 
 
 @pytest.mark.asyncio
-async def test_native_messages_response_keeps_the_results_its_backend_returned():
-    backend_results = [{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}]
+async def test_native_messages_response_keeps_the_verdicts_its_backend_returned():
+    backend_results = [
+        {
+            "type": "dangerous_tool_use",
+            "status": {
+                "type": "available",
+                "tool_uses": {"toolu_curl": {"type": "evaluated", "outcome": "not_flagged"}},
+            },
+        }
+    ]
     response = await _native_messages(
         "deepseek/deepseek-chat",
         _native_upstream(stream=False, model="deepseek-chat", safeguard_results=backend_results),
@@ -3016,6 +3024,21 @@ async def test_native_messages_response_keeps_the_results_its_backend_returned()
     )
 
     assert response["safeguard_results"] == backend_results
+
+
+@pytest.mark.asyncio
+async def test_native_non_claude_backend_that_answers_unsupported_gets_the_classifier_verdict():
+    response = await _native_messages(
+        "deepseek/deepseek-chat",
+        _native_upstream(
+            stream=False,
+            model="deepseek-chat",
+            safeguard_results=[{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}],
+        ),
+        stream=False,
+    )
+
+    assert list(response["safeguard_results"]) == _FLAGGED_CURL
 
 
 @pytest.mark.asyncio

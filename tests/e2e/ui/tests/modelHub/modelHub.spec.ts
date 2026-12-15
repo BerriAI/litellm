@@ -83,6 +83,8 @@ test.describe("AI Hub (internal admin view)", () => {
 });
 
 test.describe("Public model hub (/ui/model_hub_table)", () => {
+  test.describe.configure({ mode: "default" });
+
   test("shows the Model Hub and Skills Hub catalogs", async ({ page }) => {
     await page.goto("/ui/model_hub_table");
     await dismissFeedbackPopup(page);
@@ -157,19 +159,47 @@ test.describe("Public model hub (/ui/model_hub_table)", () => {
     }
   });
 
-  test("retired catalog links return to Models and clear the old selection", async ({
+  test("disabled catalog links return to Models and clear the old selection", async ({
     page,
   }) => {
     for (const tab of ["agents", "mcp"]) {
       await page.goto(
-        `/ui/model_hub_table?tab=${tab}&open=retired-entry&key=preserved`,
+        `/ui/model_hub_table?tab=${tab}&open=retired-entry&openId=old-id&key=preserved`,
       );
       await dismissFeedbackPopup(page);
       await expect(
         page.getByRole("tab", { name: "Model Hub", exact: true }),
       ).toHaveAttribute("aria-selected", "true");
-      await expect(page).toHaveURL(/model_hub_table\?key=preserved$/);
+      await expect(page).toHaveURL(/model_hub_table\/?\?key=preserved$/);
       await expect(page.getByRole("dialog")).toHaveCount(0);
+    }
+  });
+
+  test("shows Agent Hub and MCP Hub once an admin turns them on", async ({
+    page,
+    request,
+  }) => {
+    const setCatalogs = (visible: boolean) =>
+      request.patch("/update/ui_settings", {
+        headers: { Authorization: `Bearer ${masterKey()}` },
+        data: { show_agents_and_mcp_on_public_ai_hub: visible },
+      });
+    await expect(await setCatalogs(true)).toBeOK();
+    try {
+      await page.goto("/ui/model_hub_table?tab=agents");
+      await dismissFeedbackPopup(page);
+      await expect(page.getByRole("tab")).toHaveText([
+        "Model Hub",
+        "Agent Hub",
+        "MCP Hub",
+        "Skills Hub",
+      ]);
+      await expect(page.getByRole("textbox", { name: "Search agents" })).toBeVisible();
+      await page.getByRole("tab", { name: "MCP Hub" }).click();
+      await expect(page.getByRole("textbox", { name: "Search MCP servers" })).toBeVisible();
+      await expect(page).toHaveURL(/tab=mcp$/);
+    } finally {
+      await expect(await setCatalogs(false)).toBeOK();
     }
   });
 });

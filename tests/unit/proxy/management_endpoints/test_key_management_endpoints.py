@@ -10704,6 +10704,31 @@ async def test_explicit_shorter_member_duration_takes_precedence_at_generation(
         )
 
 
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        pytest.param(None, None, id="no-duration-requested"),
+        pytest.param("7d", datetime(2026, 2, 12, 12, tzinfo=timezone.utc), id="7d-requested"),
+    ],
+)
+@pytest.mark.parametrize("cleared", ["", "  "])
+async def test_cleared_team_member_key_duration_leaves_the_requested_expiry(
+    monkeypatch: pytest.MonkeyPatch, cleared: str, requested: str | None, expected: datetime | None
+) -> None:
+    import time_machine
+
+    team: Final = LiteLLM_TeamTableCachedObj(team_id="team", metadata={"team_member_key_duration": cleared})
+    _wire_key_generation_prisma(monkeypatch)
+    with time_machine.travel(datetime(2026, 2, 5, 12, tzinfo=timezone.utc), tick=False):
+        result: Final = await _common_key_generation_helper(
+            data=GenerateKeyRequest(user_id="member", team_id=team.team_id, duration=requested),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"),
+            litellm_changed_by=None,
+            team_table=team,
+        )
+    assert result.expires == expected
+
+
 async def test_team_member_key_keeps_the_expiry_approved_by_its_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     import time_machine
 
@@ -19399,6 +19424,80 @@ async def test_update_key_non_admin_omits_permissions_succeeds(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [{}, {"allow_pii_controls": True}, None], ids=["empty", "non_empty", "null_column"])
+async def test_update_key_non_admin_resending_stored_permissions_succeeds(monkeypatch, stored):
+    mock_prisma_client = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    existing_key_row = _make_personal_key_row_for_alice()
+    existing_key_row.permissions = stored
+
+    raised: HTTPException | None = None
+    try:
+        await _validate_update_key_data(
+            data=UpdateKeyRequest(key="sk-alice-personal", tpm_limit=42, permissions=dict(stored or {})),
+            existing_key_row=existing_key_row,
+            user_api_key_dict=_make_alice_internal_user(),
+            llm_router=None,
+            premium_user=True,
+            prisma_client=mock_prisma_client,
+            user_api_key_cache=MagicMock(),
+        )
+    except HTTPException as exc:
+        raised = exc
+    assert raised is None, f"resending stored permissions {stored!r} was rejected: {raised.detail}"
+
+
+@pytest.mark.asyncio
+async def test_prepare_key_update_data_does_not_rewrite_resent_stored_permissions():
+    existing_key_row = _make_personal_key_row_for_alice()
+    existing_key_row.permissions = {"allow_pii_controls": True}
+
+    prepared = await prepare_key_update_data(
+        data=UpdateKeyRequest(key="sk-alice-personal", tpm_limit=42, permissions={"allow_pii_controls": True}),
+        existing_key_row=existing_key_row,
+    )
+
+    assert prepared["tpm_limit"] == 42
+    assert "permissions" not in prepared
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "sent"),
+    [
+        ({"allow_pii_controls": True}, {"allow_pii_controls": False}),
+        ({"allow_pii_controls": True}, {"allow_pii_controls": 1}),
+        ({"allow_pii_controls": True}, {}),
+        ({}, {"allow_pii_controls": True}),
+        ({}, None),
+    ],
+    ids=["value_changed", "int_for_bool", "cleared", "added", "null"],
+)
+async def test_update_key_non_admin_changing_stored_permissions_rejected(monkeypatch, stored, sent):
+    mock_prisma_client = AsyncMock()
+    mock_prisma_client.jsonify_object = lambda data: data
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
+
+    existing_key_row = _make_personal_key_row_for_alice()
+    existing_key_row.permissions = stored
+
+    with pytest.raises(HTTPException) as exc:
+        await _validate_update_key_data(
+            data=UpdateKeyRequest(key="sk-alice-personal", permissions=sent),
+            existing_key_row=existing_key_row,
+            user_api_key_dict=_make_alice_internal_user(),
+            llm_router=None,
+            premium_user=True,
+            prisma_client=mock_prisma_client,
+            user_api_key_cache=MagicMock(),
+        )
+    assert exc.value.status_code == 403
+    assert exc.value.detail == {"error": "Only proxy admins can set `permissions`."}
+
+
+@pytest.mark.asyncio
 async def test_update_key_admin_can_set_permissions(monkeypatch):
     """`_validate_update_key_data` accepts a PROXY_ADMIN caller for every
     shape of `permissions` in the request body."""
@@ -21726,7 +21825,7 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ) as invalidate_cache,
     ):
@@ -21756,10 +21855,7 @@ async def test_update_key_syncs_access_group_assigned_key_ids_in_both_directions
             (_DETACH_KEY_SQL, ACCESS_GROUP_SYNC_TOKEN, ["ag-drop"]),
         ]
     )
-    assert {call.args[0] for call in invalidate_cache.call_args_list} == {
-        "ag-drop",
-        "ag-add",
-    }
+    assert sorted(tuple(call.args[0]) for call in invalidate_cache.await_args_list) == [("ag-add",), ("ag-drop",)]
 
     authorized_models = await _authorized_models_for_key(
         access_groups,
@@ -21861,7 +21957,7 @@ async def test_bulk_update_keys_syncs_access_group_assigned_key_ids(monkeypatch)
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
         patch(
@@ -21928,7 +22024,7 @@ async def test_delete_key_withdraws_token_from_its_access_groups(monkeypatch):
     mock_cache.delete_cache = MagicMock()
 
     with patch(
-        "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+        "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
         new_callable=AsyncMock,
     ):
         await delete_verification_tokens(
@@ -21974,7 +22070,7 @@ async def test_generate_key_records_token_in_its_access_groups(monkeypatch):
     monkeypatch.setattr("litellm.store_audit_logs", False)
 
     with patch(
-        "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+        "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
         new_callable=AsyncMock,
     ):
         await generate_key_helper_fn(
@@ -22041,7 +22137,7 @@ async def test_regenerate_key_repoints_access_group_assigned_key_ids(monkeypatch
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22117,7 +22213,7 @@ async def test_key_write_paths_revoke_the_key_cache_before_syncing_access_groups
             side_effect=lambda **kwargs: order.append("revoke_key_cache"),
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22181,7 +22277,7 @@ async def test_update_key_syncs_many_access_groups_in_one_statement_per_directio
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):
@@ -22268,7 +22364,7 @@ async def test_regenerate_key_repoints_live_membership_not_the_key_row_it_read(
             new_callable=AsyncMock,
         ),
         patch(
-            "litellm.proxy.management_helpers.access_group_key_sync._invalidate_access_group_cache",
+            "litellm.proxy.management_helpers.access_group_key_sync.invalidate_access_group_caches",
             new_callable=AsyncMock,
         ),
     ):

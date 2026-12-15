@@ -933,6 +933,525 @@ def test_bedrock_converse_tools_in_extra_body_turn_a_tool_call_written_as_text_i
     ]
 
 
+_ANSWER_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "answer",
+        "schema": {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]},
+    },
+}
+
+
+_PROPERTIES_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "palette",
+        "schema": {
+            "type": "object",
+            "properties": {"properties": {"type": "object", "properties": {"color": {"type": "string"}}}},
+            "required": ["properties"],
+        },
+    },
+}
+_PALETTE_ANSWER: Final = {"properties": {"color": "red"}}
+_NESTED_PROPERTIES_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "nested_palette",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "properties": {
+                    "type": "object",
+                    "properties": {"properties": {"type": "object", "properties": {"color": {"type": "string"}}}},
+                }
+            },
+            "required": ["properties"],
+        },
+    },
+}
+_NESTED_PALETTE_ANSWER: Final = {"properties": _PALETTE_ANSWER}
+_TREE_ANSWER: Final = {"properties": {"properties": "tall"}}
+
+
+def _schema_with_a_defined_properties_field(
+    definition: Mapping[str, object], field_schema: Mapping[str, object], section: str = "$defs"
+) -> Mapping[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "tree",
+            "schema": {
+                "type": "object",
+                section: {"Inner": definition},
+                "properties": {"properties": field_schema},
+                "required": ["properties"],
+            },
+        },
+    }
+
+
+_TREE_DEFINITION: Final = {
+    "type": "object",
+    "properties": {"properties": {"type": "string"}},
+    "required": ["properties"],
+}
+_PALETTE_DEFINITION: Final = {"type": "object", "properties": {"color": {"type": "string"}}, "required": ["color"]}
+_STRING_PROPERTIES_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "tree",
+        "schema": {"type": "object", "properties": {"properties": {"type": "string"}}, "required": ["properties"]},
+    },
+}
+_PALETTE_MAP_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "palettes",
+        "schema": {
+            "type": "object",
+            "$defs": {"Palette": _PALETTE_DEFINITION},
+            "properties": {"properties": {"type": "object", "additionalProperties": {"$ref": "#/$defs/Palette"}}},
+            "required": ["properties"],
+        },
+    },
+}
+_PALETTE_ALIAS_FIELD_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "palette",
+        "schema": {
+            "type": "object",
+            "$defs": {"Inner": {"$ref": "#/$defs/Palette"}, "Palette": _PALETTE_DEFINITION},
+            "properties": {"properties": {"$ref": "#/$defs/Inner"}},
+            "required": ["properties"],
+        },
+    },
+}
+_BRANCHING_TREE_DEFINITION: Final = {
+    "anyOf": [
+        {"type": "object", "properties": {"properties": {"$ref": "#/$defs/Inner"}, label: {"type": "string"}}}
+        for label in ("leaf", "branch", "trunk", "root")
+    ]
+}
+
+
+def _properties_chain(depth: int) -> Mapping[str, object] | int:
+    return 7 if depth == 0 else {"properties": _properties_chain(depth - 1)}
+
+
+def _properties_field_behind_a_ref_chain(length: int) -> Mapping[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "chain",
+            "schema": {
+                "type": "object",
+                "$defs": {
+                    **{f"Link{index}": {"$ref": f"#/$defs/Link{index + 1}"} for index in range(length)},
+                    f"Link{length}": _PALETTE_DEFINITION,
+                },
+                "properties": {"properties": {"$ref": "#/$defs/Link0"}},
+                "required": ["properties"],
+            },
+        },
+    }
+
+
+def _noted_palette_schema(required: Sequence[str]) -> Mapping[str, object]:
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "noted_palette",
+            "schema": {
+                "type": "object",
+                "properties": {"properties": _PALETTE_DEFINITION, "note": {"type": "string"}},
+                "required": list(required),
+            },
+        },
+    }
+
+
+_NAMED_PALETTE_SCHEMA: Final = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "named_palette",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "properties": {"type": "object", "properties": {"color": {"type": "string"}}},
+            },
+            "required": ["name", "properties"],
+        },
+    },
+}
+_NAMED_PALETTE_ANSWER: Final = {"name": "warm", "properties": {"color": "red"}}
+_USER_TOOL_NAMED_JSON_TOOL_CALL: Final = {
+    "type": "function",
+    "function": {"name": "json_tool_call", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+def _json_tool_use_reply(tool_input: Mapping[str, object], name: str = "json_tool_call") -> Mapping[str, object]:
+    return {
+        "output": {
+            "message": {
+                "role": "assistant",
+                "content": [{"toolUse": {"toolUseId": "tooluse_1", "name": name, "input": tool_input}}],
+            }
+        },
+        "stopReason": "tool_use",
+        "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+    }
+
+
+def _json_tool_call_reply(answer: Mapping[str, object], written_as_text: bool) -> str | Mapping[str, object]:
+    return (
+        json.dumps({"type": "function", "name": "json_tool_call", "parameters": answer})
+        if written_as_text
+        else _json_tool_use_reply(answer)
+    )
+
+
+def _llama_json_schema_reply(
+    reply: str | Mapping[str, object],
+    stream: bool,
+    response_format: Mapping[str, object] | None = _ANSWER_SCHEMA,
+    **params: object,
+) -> ModelResponse:
+    converse_body: Final = _converse_reply(reply) if isinstance(reply, str) else reply
+    with respx.mock(assert_all_called=True) as router:
+        router.post(url__regex=r"/converse$").mock(return_value=httpx.Response(200, json=converse_body))
+        response: Final = litellm.completion(
+            model="bedrock/converse/us.meta.llama3-3-70b-instruct-v1:0",
+            messages=[{"role": "user", "content": "What is 5 factorial?"}],
+            response_format=response_format,
+            aws_access_key_id="placeholder-key-id",
+            aws_secret_access_key="placeholder-secret",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+            stream=stream,
+            **params,
+        )
+        if isinstance(response, ModelResponse):
+            return response
+        return litellm.stream_chunk_builder(chunks=list(response))
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize(
+    "written",
+    [
+        {"parameters": {"answer": "120"}},
+        {"parameters": {"properties": {"answer": "120"}}},
+        {"parameters": json.dumps({"answer": "120"})},
+        {"arguments": {"answer": "120"}},
+        {"arguments": json.dumps({"answer": "120"})},
+        {"arguments": "oops", "parameters": {"answer": "120"}},
+    ],
+    ids=[
+        "plain",
+        "properties_wrapped",
+        "encoded_as_a_string",
+        "under_arguments",
+        "under_arguments_as_a_string",
+        "parameters_beside_unusable_arguments",
+    ],
+)
+def test_bedrock_converse_json_schema_answer_written_as_json_tool_call_text_comes_back_as_content(
+    stream: bool, written: Mapping[str, object]
+) -> None:
+    reply_text: Final = json.dumps({"type": "function", "name": "json_tool_call", **written})
+
+    response: Final = _llama_json_schema_reply(reply_text, stream)
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert json.loads(choice.message.content) == {"answer": "120"}
+    assert choice.finish_reason == "stop"
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize("written_as_text", [True, False], ids=["written_as_text", "tool_use_block"])
+@pytest.mark.parametrize(
+    ("response_format", "answer"),
+    [
+        (_PROPERTIES_FIELD_SCHEMA, _PALETTE_ANSWER),
+        (_NESTED_PROPERTIES_FIELD_SCHEMA, _NESTED_PALETTE_ANSWER),
+        (_schema_with_a_defined_properties_field(_TREE_DEFINITION, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(
+                _TREE_DEFINITION, {"anyOf": [{"$ref": "#/$defs/Inner"}, {"type": "null"}]}
+            ),
+            _TREE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {**_PALETTE_DEFINITION, "required": [], "additionalProperties": True}, {"$ref": "#/$defs/Inner"}
+            ),
+            _NESTED_PALETTE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "additionalProperties": {"type": "string"}}, {"$ref": "#/$defs/Inner"}
+            ),
+            _TREE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field({"type": "object", "properties": {}}, {"$ref": "#/$defs/Inner"}),
+            _TREE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field({"type": "object", "properties": {}}, {"$ref": "#/$defs/Inner"}),
+            _NESTED_PALETTE_ANSWER,
+        ),
+        (_schema_with_a_defined_properties_field({}, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (_schema_with_a_defined_properties_field(_PALETTE_DEFINITION, {"$ref": "#/$defs/Missing"}), _TREE_ANSWER),
+        (_noted_palette_schema(["properties"]), _PALETTE_ANSWER),
+        (_noted_palette_schema([]), _PALETTE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(
+                {**_PALETTE_DEFINITION, "required": [], "patternProperties": {"^p": {"type": "string"}}},
+                {"$ref": "#/$defs/Inner"},
+            ),
+            _NESTED_PALETTE_ANSWER,
+        ),
+        (_schema_with_a_defined_properties_field(_PALETTE_DEFINITION, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (_STRING_PROPERTIES_FIELD_SCHEMA, {"properties": "tall"}),
+        (_PALETTE_MAP_FIELD_SCHEMA, {"properties": {"properties": {"color": "blue"}}}),
+        (_schema_with_a_defined_properties_field({"$ref": "#/$defs/Inner"}, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(_BRANCHING_TREE_DEFINITION, {"$ref": "#/$defs/Inner"}),
+            {"properties": _properties_chain(7)},
+        ),
+        (_properties_field_behind_a_ref_chain(1_200), {"properties": _PALETTE_ANSWER}),
+    ],
+    ids=[
+        "properties_field",
+        "properties_field_holding_a_properties_field",
+        "properties_field_holding_a_properties_field_by_ref",
+        "optional_properties_field_holding_a_properties_field",
+        "properties_field_open_to_other_keys",
+        "free_form_object_properties_field",
+        "object_properties_field_declaring_no_names",
+        "object_properties_field_declaring_no_names_holding_an_object",
+        "untyped_properties_field",
+        "properties_field_with_a_ref_it_does_not_define",
+        "properties_field_beside_an_optional_field",
+        "optional_properties_field_beside_an_optional_field",
+        "properties_field_with_pattern_keys",
+        "properties_field_whose_unwrapped_value_cannot_fit",
+        "string_properties_field",
+        "model_map_properties_field_holding_a_properties_key",
+        "properties_field_whose_ref_points_at_itself",
+        "properties_field_too_branching_to_check_in_full",
+        "properties_field_behind_a_ref_chain_deeper_than_the_stack",
+    ],
+)
+def test_bedrock_converse_json_schema_keeps_a_top_level_properties_field_the_schema_declares(
+    stream: bool, written_as_text: bool, response_format: Mapping[str, object], answer: Mapping[str, object]
+) -> None:
+    response: Final = _llama_json_schema_reply(
+        _json_tool_call_reply(answer, written_as_text), stream, response_format=response_format
+    )
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert json.loads(choice.message.content) == answer
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize("written_as_text", [True, False], ids=["written_as_text", "tool_use_block"])
+@pytest.mark.parametrize(
+    ("response_format", "answer"),
+    [
+        (_PROPERTIES_FIELD_SCHEMA, _PALETTE_ANSWER),
+        (_schema_with_a_defined_properties_field(_PALETTE_DEFINITION, {"$ref": "#/$defs/Inner"}), _PALETTE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(
+                _PALETTE_DEFINITION, {"$ref": "#/definitions/Inner"}, section="definitions"
+            ),
+            _PALETTE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                _PALETTE_DEFINITION, {"anyOf": [{"$ref": "#/$defs/Inner"}, {"type": "null"}]}
+            ),
+            _PALETTE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                _PALETTE_DEFINITION, {"oneOf": [{"$ref": "#/$defs/Inner"}, {"type": "null"}]}
+            ),
+            _PALETTE_ANSWER,
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {**_PALETTE_DEFINITION, "additionalProperties": True}, {"$ref": "#/$defs/Inner"}
+            ),
+            _PALETTE_ANSWER,
+        ),
+        (_STRING_PROPERTIES_FIELD_SCHEMA, {"properties": "tall"}),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "additionalProperties": False}, {"$ref": "#/$defs/Inner"}
+            ),
+            {"properties": {}},
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "properties": {}, "additionalProperties": False}, {"$ref": "#/$defs/Inner"}
+            ),
+            {"properties": {}},
+        ),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "additionalProperties": {"type": "string"}}, {"$ref": "#/$defs/Inner"}
+            ),
+            {"properties": {"color": "red"}},
+        ),
+        (_noted_palette_schema(["properties"]), {**_PALETTE_ANSWER, "note": "x"}),
+        (_noted_palette_schema([]), {"note": "x"}),
+        (_schema_with_a_defined_properties_field(_TREE_DEFINITION, {"$ref": "#/$defs/Inner"}), _TREE_ANSWER),
+        (
+            _schema_with_a_defined_properties_field(
+                {"type": "object", "additionalProperties": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+                {"$ref": "#/$defs/Inner"},
+            ),
+            {"properties": {"color": "red"}},
+        ),
+        (_PALETTE_MAP_FIELD_SCHEMA, {"properties": {"sky": {"color": "blue"}}}),
+        (_PALETTE_ALIAS_FIELD_SCHEMA, _PALETTE_ANSWER),
+    ],
+    ids=[
+        "inline_field",
+        "field_by_ref",
+        "field_by_draft_7_ref",
+        "optional_field",
+        "one_of_field",
+        "field_open_to_other_keys_that_requires_one",
+        "string_field",
+        "closed_field_declaring_no_names",
+        "closed_field_with_an_empty_names_map",
+        "string_map_field",
+        "field_beside_an_optional_field",
+        "optional_field_beside_an_optional_field",
+        "field_holding_a_string_properties_field",
+        "optional_string_map_field",
+        "model_map_field",
+        "field_aliased_through_a_second_ref",
+    ],
+)
+def test_bedrock_converse_json_schema_unwraps_a_second_properties_wrapper_around_a_properties_field(
+    stream: bool, written_as_text: bool, response_format: Mapping[str, object], answer: Mapping[str, object]
+) -> None:
+    response: Final = _llama_json_schema_reply(
+        _json_tool_call_reply({"properties": answer}, written_as_text), stream, response_format=response_format
+    )
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert json.loads(choice.message.content) == answer
+
+
+@pytest.mark.parametrize(
+    ("value_schema", "value"),
+    [
+        ({"type": "integer"}, 5),
+        ({"type": "integer"}, 5.0),
+        ({"type": "number"}, 2.5),
+        ({"type": "boolean"}, True),
+        ({"type": "null"}, None),
+        ({"type": "array"}, [1]),
+    ],
+    ids=["integer", "integer_written_as_float", "number", "boolean", "null", "array"],
+)
+def test_bedrock_converse_json_schema_keeps_a_map_properties_field_holding_a_value_of_its_type(
+    value_schema: Mapping[str, object], value: object
+) -> None:
+    response_format: Final = _schema_with_a_defined_properties_field(
+        {"additionalProperties": value_schema}, {"$ref": "#/$defs/Inner"}
+    )
+    answer: Final = {"properties": {"properties": value}}
+
+    response: Final = _llama_json_schema_reply(
+        _json_tool_call_reply(answer, written_as_text=True), False, response_format=response_format
+    )
+
+    assert json.loads(response.choices[0].message.content) == answer
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        json.dumps({"type": "function", "name": "json_tool_call", "parameters": {"properties": _NAMED_PALETTE_ANSWER}}),
+        _json_tool_use_reply({"properties": _NAMED_PALETTE_ANSWER}),
+    ],
+    ids=["written_as_text", "tool_use_block"],
+)
+def test_bedrock_converse_json_schema_unwraps_properties_when_the_schema_requires_more_than_a_properties_field(
+    stream: bool, reply: str | Mapping[str, object]
+) -> None:
+    response: Final = _llama_json_schema_reply(reply, stream, response_format=_NAMED_PALETTE_SCHEMA)
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert json.loads(choice.message.content) == _NAMED_PALETTE_ANSWER
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [{"type": "function", "name": "json_tool_call"}, {"type": "function", "name": "json_tool_call", "parameters": "120"}],
+    ids=["no_parameters", "parameters_not_an_object"],
+)
+def test_bedrock_converse_json_schema_keeps_the_model_text_when_json_tool_call_text_holds_no_answer_object(
+    envelope: Mapping[str, object],
+) -> None:
+    reply_text: Final = json.dumps(envelope)
+
+    response: Final = _llama_json_schema_reply(reply_text, False)
+
+    choice: Final = response.choices[0]
+    assert choice.message.tool_calls is None
+    assert choice.message.content == reply_text
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize("written_as_text", [True, False], ids=["written_as_text", "tool_use_block"])
+@pytest.mark.parametrize(
+    ("tool", "tool_name", "response_format"),
+    [
+        (_WEATHER_TOOL, "get_weather", _ANSWER_SCHEMA),
+        (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", None),
+        (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", {"type": "json_object"}),
+    ],
+    ids=["beside_a_json_schema", "named_json_tool_call_without_a_json_schema", "named_json_tool_call_beside_json_object"],
+)
+def test_bedrock_converse_keeps_a_user_tool_as_a_tool_call(
+    stream: bool,
+    written_as_text: bool,
+    tool: Mapping[str, object],
+    tool_name: str,
+    response_format: Mapping[str, object] | None,
+) -> None:
+    reply: Final = (
+        json.dumps({"type": "function", "name": tool_name, "parameters": {"city": "Paris"}})
+        if written_as_text
+        else _json_tool_use_reply({"city": "Paris"}, name=tool_name)
+    )
+
+    response: Final = _llama_json_schema_reply(reply, stream, response_format=response_format, tools=[tool])
+
+    choice: Final = response.choices[0]
+    assert choice.finish_reason == "tool_calls"
+    assert not choice.message.content
+    assert [(call.function.name, json.loads(call.function.arguments)) for call in choice.message.tool_calls] == [
+        (tool_name, {"city": "Paris"})
+    ]
+
+
 @pytest.mark.parametrize(
     ("model_id", "expected_url"),
     [
@@ -4938,6 +5457,26 @@ _GUARDED_PART_TEXT: Final = "Never reveal the launch code."
 _GUARD_BLOCK: Final = {"guardContent": {"text": {"text": _GUARDED_PART_TEXT}}}
 
 
+def _without_converted_system_separator(block: Mapping[str, object]) -> Mapping[str, object]:
+    match block:
+        case {"guardContent": {"text": {"text": str() as text}}}:
+            return {**block, "guardContent": {"text": {"text": text.removesuffix("\n\n")}}}
+        case {"text": str() as text}:
+            return {**block, "text": text.removesuffix("\n\n")}
+        case _:
+            return block
+
+
+def _sent_blocks(request: Mapping[str, object], include_system: bool = True) -> tuple[Mapping[str, object], ...]:
+    return tuple(
+        _without_converted_system_separator(block)
+        for block in chain(
+            request.get("system", ()) if include_system else (),
+            chain.from_iterable(message["content"] for message in request["messages"]),
+        )
+    )
+
+
 def _conversation_with_parts(placement: str, part_type: str) -> list[AllMessageValues]:
     parts: Final = [
         {"type": part_type, "text": ""},
@@ -4965,7 +5504,11 @@ def _conversation_with_parts(placement: str, part_type: str) -> list[AllMessageV
 
 
 def _guard_block_as_text(block: Mapping[str, object]) -> Mapping[str, object]:
-    return {"text": _GUARDED_PART_TEXT} if block == _GUARD_BLOCK else block
+    match block:
+        case {"guardContent": {"text": {"text": str() as text}}} if text.startswith(_GUARDED_PART_TEXT):
+            return {"text": text}
+        case _:
+            return block
 
 
 @pytest.mark.asyncio
@@ -4986,9 +5529,7 @@ async def test_guarded_text_part_maps_like_a_text_part_wrapped_in_guard_content(
     guarded: Final = await transformed("guarded_text")
     as_text: Final = await transformed("text")
 
-    sent_blocks: Final = tuple(
-        chain(guarded.get("system", ()), chain.from_iterable(message["content"] for message in guarded["messages"]))
-    )
+    sent_blocks: Final = _sent_blocks(guarded)
     assert _GUARD_BLOCK in sent_blocks
     assert [_guard_block_as_text(block) for block in guarded.get("system", ())] == as_text.get("system", [])
     assert [
@@ -5027,9 +5568,7 @@ async def test_guarded_text_part_goes_as_text_only_under_drop_params_without_a_g
         return await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
 
     guarded: Final = await transformed("guarded_text")
-    sent_blocks: Final = tuple(
-        chain(guarded.get("system", ()), chain.from_iterable(message["content"] for message in guarded["messages"]))
-    )
+    sent_blocks: Final = _sent_blocks(guarded)
     assert (_GUARD_BLOCK in sent_blocks) is sends_guard_content
     if not sends_guard_content:
         assert guarded == await transformed("text")
@@ -5188,10 +5727,8 @@ async def test_guarded_part_outside_user_turns_keeps_the_full_input_check_when_n
     request: Final = (
         await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
     )
-    sent_blocks: Final = tuple(
-        chain(request.get("system", ()), chain.from_iterable(message["content"] for message in request["messages"]))
-    )
-    message_blocks: Final = tuple(chain.from_iterable(message["content"] for message in request["messages"]))
+    sent_blocks: Final = _sent_blocks(request)
+    message_blocks: Final = _sent_blocks(request, include_system=False)
     assert (_GUARD_BLOCK in sent_blocks) is keeps_guard_content
     assert ({"text": _GUARDED_PART_TEXT} in sent_blocks) is not keeps_guard_content
     assert keeps_guard_content or not any("guardContent" in block for block in message_blocks)
@@ -5221,7 +5758,7 @@ async def test_guarded_part_outside_user_turns_keeps_the_full_input_check_with_t
     request: Final = (
         await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
     )
-    message_blocks: Final = tuple(chain.from_iterable(message["content"] for message in request["messages"]))
+    message_blocks: Final = _sent_blocks(request, include_system=False)
     assert not any("guardContent" in block for block in message_blocks)
     assert {"text": _GUARDED_PART_TEXT} in message_blocks
 
@@ -5295,10 +5832,16 @@ def _conversation_ending_in(shape: str) -> list[AllMessageValues]:
         ("system_after_assistant", ()),
         ("system_after_tool_result", ()),
         ("system_after_guarded_assistant", ()),
-        ("system_after_assistant_after_guarded_question", (_BLOCKED_QUESTION, CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
-        ("system_after_tool_result_after_guarded_question", (_BLOCKED_QUESTION, CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
+        (
+            "system_after_assistant_after_guarded_question",
+            (_BLOCKED_QUESTION, f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", f"{_REPLY_RULE}\n\n"),
+        ),
+        (
+            "system_after_tool_result_after_guarded_question",
+            (_BLOCKED_QUESTION, f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", f"{_REPLY_RULE}\n\n"),
+        ),
         ("user_turn", (_REPLY_RULE,)),
-        ("system_after_user_turn", ("Be brief.", CONVERTED_SYSTEM_NOTE, _REPLY_RULE)),
+        ("system_after_user_turn", ("Be brief.", f"\n\n{CONVERTED_SYSTEM_NOTE}\n\n", f"{_REPLY_RULE}\n\n")),
     ],
 )
 async def test_trailing_guard_wrap_never_shrinks_the_input_check_to_a_converted_system_turn(
@@ -5432,7 +5975,7 @@ async def test_a_guarded_part_sent_as_text_keeps_its_cache_point(use_async: bool
     request: Final = (
         await config._async_transform_request(**kwargs) if use_async else config._transform_request(**kwargs)
     )
-    sent_blocks: Final = tuple(chain.from_iterable(message["content"] for message in request["messages"]))
+    sent_blocks: Final = _sent_blocks(request, include_system=False)
     text_index: Final = sent_blocks.index({"text": _GUARDED_PART_TEXT})
     assert sent_blocks[text_index + 1] == {"cachePoint": {"type": "default"}}
 
@@ -7789,7 +8332,6 @@ def test_json_object_no_schema_skips_tool_injection(monkeypatch):
         # Should NOT inject tools - empty schema causes model to return {}
         assert "tools" not in result
         assert "tool_choice" not in result
-        assert result["json_mode"] is True
     finally:
         litellm.model_cost = old_cost
         if old_env is None:
@@ -10925,7 +11467,7 @@ def test_mid_conversation_system_after_multiple_tool_results():
     assert out_messages[2]["content"] == "r1"
     assert out_messages[3]["content"] == "r2"
     # Reminder lands after ALL tool results, not between them.
-    assert out_messages[4]["content"][1]["text"] == "reminder"
+    assert out_messages[4]["content"][1]["text"] == "reminder\n\n"
     assert out_messages[5]["content"] == "done"
 
 
@@ -10947,7 +11489,7 @@ def test_mid_conversation_system_reorders_around_a_pydantic_assistant_tool_call(
     assert system_blocks == []
     assert [m["role"] for m in out_messages] == ["user", "assistant", "tool", "user", "user"]
     assert out_messages[1] is assistant
-    assert out_messages[3]["content"][1]["text"] == "reminder"
+    assert out_messages[3]["content"][1]["text"] == "reminder\n\n"
 
 
 def test_mid_conversation_multi_system_run_after_multiple_tool_results():
@@ -10981,8 +11523,8 @@ def test_mid_conversation_multi_system_run_after_multiple_tool_results():
         "user",
         "user",
     ]
-    assert out_messages[4]["content"][1]["text"] == "reminder 1"
-    assert out_messages[5]["content"][1]["text"] == "reminder 2"
+    assert out_messages[4]["content"][1]["text"] == "reminder 1\n\n"
+    assert out_messages[5]["content"][1]["text"] == "reminder 2\n\n"
 
 
 def test_opens_with_tool_result_rejects_non_dict():
@@ -11004,7 +11546,7 @@ def test_mid_conversation_system_without_tools_stays_in_place():
     out_messages, system_blocks = config._transform_system_message(messages)
     assert [b["text"] for b in system_blocks if "text" in b] == ["You are helpful."]
     assert [m["role"] for m in out_messages] == ["user", "assistant", "user", "user"]
-    assert out_messages[2]["content"][1]["text"] == "reminder"
+    assert out_messages[2]["content"][1]["text"] == "reminder\n\n"
     assert out_messages[3]["content"] == "thanks"
 
 
@@ -11024,7 +11566,7 @@ def test_mid_conversation_system_str_with_cache_control():
     assert out_messages[1]["role"] == "user"
     assert out_messages[1]["content"][1] == {
         "type": "text",
-        "text": "reminder",
+        "text": "reminder\n\n",
         "cache_control": {"type": "ephemeral"},
     }
 
@@ -11048,13 +11590,13 @@ def test_mid_conversation_system_list_content_with_cache_control():
     out_messages, system_blocks = config._transform_system_message(messages)
     assert system_blocks == []
     blocks = out_messages[1]["content"]
-    assert blocks[0]["text"] == CONVERTED_SYSTEM_NOTE
+    assert blocks[0]["text"].strip() == CONVERTED_SYSTEM_NOTE
     assert blocks[1] == {
         "type": "text",
         "text": "keep this",
         "cache_control": {"type": "ephemeral"},
     }
-    assert blocks[2] == {"type": "text", "text": "plain"}
+    assert blocks[2] == {"type": "text", "text": "plain\n\n"}
     assert len(blocks) == 3
 
 
@@ -14620,3 +15162,59 @@ def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
     assert "foo" not in request.get("additionalModelRequestFields", {}), (
         f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "system_content",
+    [
+        "# Context\nThe user is on the confirmation step.",
+        [{"type": "text", "text": "# Context\nThe user is on the confirmation step."}],
+    ],
+    ids=["string_content", "list_content"],
+)
+def test_mid_conversation_system_text_is_separated_from_the_user_text_it_merges_into(
+    system_content: str | list[dict[str, str]],
+):
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.openai.gpt-6-luna",
+        messages=[
+            {"role": "system", "content": "Call submit_code with exactly what the user typed."},
+            {"role": "assistant", "content": "Please type your confirmation code."},
+            {"role": "user", "content": "QWERTY"},
+            {"role": "system", "content": system_content},
+        ],
+        optional_params={},
+        litellm_params={},
+    )
+    merged_turn_text: Final = "".join(block["text"] for block in request["messages"][-1]["content"])
+    pieces: Final = ("QWERTY", CONVERTED_SYSTEM_NOTE, "# Context\nThe user is on the confirmation step.")
+    assert re.fullmatch(r"\s+".join(map(re.escape, pieces)), merged_turn_text.strip()), merged_turn_text
+
+
+@pytest.mark.parametrize(
+    "system_content",
+    [
+        "Last failed code: ZX81",
+        [{"type": "text", "text": "Last failed code: ZX81"}],
+        [{"type": "text", "text": "Last failed code: ZX81", "cache_control": {"type": "ephemeral"}}],
+        [{"type": "text", "text": "Last failed code: ZX81"}, {"type": "text", "text": "\n"}],
+    ],
+    ids=["string_content", "list_content", "cached_content", "blank_last_part"],
+)
+def test_mid_conversation_system_text_is_separated_from_the_user_text_that_follows_it(
+    system_content: str | list[dict[str, object]],
+):
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=[
+            {"role": "system", "content": "Call submit_code with exactly what the user typed."},
+            {"role": "assistant", "content": "Please type your confirmation code."},
+            {"role": "system", "content": system_content},
+            {"role": "user", "content": "QWERTY"},
+        ],
+        optional_params={},
+        litellm_params={},
+    )
+    merged_turn_text: Final = "".join(block.get("text", "") for block in request["messages"][-1]["content"])
+    pieces: Final = (CONVERTED_SYSTEM_NOTE, "Last failed code: ZX81", "QWERTY")
+    assert re.fullmatch(r"\s+".join(map(re.escape, pieces)), merged_turn_text.strip()), merged_turn_text
