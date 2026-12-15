@@ -183,6 +183,10 @@ _OPAQUE_CONVERSATION_FIELDS: Final = frozenset({"arguments", "input", "output", 
 _CACHE_KEY_FIELD_ORDER: Final[Mapping[str, int]] = MappingProxyType({"role": 0, "type": 0, "content": 1, "text": 1})
 
 
+def _cache_key_entry_order(entry: tuple[str, object]) -> tuple[int, str]:
+    return _CACHE_KEY_FIELD_ORDER.get(entry[0], 2), entry[0]
+
+
 def _container_children(value: object) -> Iterable[object]:
     match value:
         case dict():
@@ -221,7 +225,7 @@ def _repr_entries_fragments(
     entries: Final[Iterable[tuple[object, object]]] = (
         sorted(
             cast(Mapping[str, object], value).items(),  # cast-ok: the guard requires exact string keys
-            key=lambda entry: (_CACHE_KEY_FIELD_ORDER.get(entry[0], 2), entry[0]),
+            key=_cache_key_entry_order,
         )
         if order_objects and all(type(key) is str for key in value)
         else value.items()
