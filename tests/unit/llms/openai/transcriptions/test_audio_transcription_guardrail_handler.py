@@ -6,12 +6,12 @@ import random
 import re
 from functools import reduce
 from itertools import chain
-from typing import List, Optional, Tuple
+from typing import Final, Literal
 
 import pytest
 
-
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms import get_guardrail_translation_mapping
 from litellm.llms.openai.transcriptions.guardrail_translation.handler import (
     OpenAIAudioTranscriptionHandler,
@@ -20,7 +20,7 @@ from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_fil
     ContentFilterGuardrail,
 )
 from litellm.types.guardrails import BlockedWord, ContentFilterAction
-from litellm.types.utils import CallTypes
+from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 from litellm.utils import TranscriptionResponse
 
 
@@ -329,7 +329,7 @@ class TestPIIMaskingScenario:
         ],
     )
     async def test_a_name_masked_across_words_puts_the_mask_in_the_first_of_those_words(
-        self, spoken: List[str], masked_words: List[str]
+        self, spoken: list[str], masked_words: list[str]
     ):
         class NameMaskingGuardrail(CustomGuardrail):
             async def apply_guardrail(
@@ -389,7 +389,7 @@ class TestPIIMaskingScenario:
         ],
     )
     async def test_a_segment_with_a_line_break_keeps_its_own_text_and_timings(
-        self, masked: Optional[str], expected_texts: List[str]
+        self, masked: str | None, expected_texts: list[str]
     ):
         class LineMaskingGuardrail(CustomGuardrail):
             async def apply_guardrail(
@@ -452,7 +452,7 @@ class TestPIIMaskingScenario:
 
     @staticmethod
     def _whisper_claim_response() -> TranscriptionResponse:
-        spoken = (
+        spoken: Final = (
             "Hi this is Dana calling about my claim "
             "I spoke with your office last week about the delay "
             "Please call me back today"
@@ -481,14 +481,18 @@ class TestPIIMaskingScenario:
     async def test_a_guardrail_collapsing_whitespace_keeps_each_segment_its_own_text(self):
         class WhitespaceNormalizingNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [" ".join(text.replace("Dana", "[PERSON]").split()) for text in inputs["texts"]]}
 
-        response = self._whisper_claim_response()
-        spoken = [word["word"] for word in response.words]
+        response: Final = self._whisper_claim_response()
+        spoken: Final = [word["word"] for word in response.words]
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, WhitespaceNormalizingNameMask(guardrail_name="ws_normalize")
         )
 
@@ -501,12 +505,16 @@ class TestPIIMaskingScenario:
     async def test_a_guardrail_collapsing_whitespace_keeps_its_mask_punctuation_on_unpunctuated_segments(self):
         class WhitespaceNormalizingInitialMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [" ".join(text.replace("Dana", "D.").split()) for text in inputs["texts"]]}
 
-        segments = ("please call Dana", "she is out")
-        response = TranscriptionResponse(
+        segments: Final = ("please call Dana", "she is out")
+        response: Final = TranscriptionResponse(
             text=" ".join(segments),
             segments=[
                 {"id": index, "start": float(index), "end": index + 1.0, "text": text}
@@ -514,7 +522,7 @@ class TestPIIMaskingScenario:
             ],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, WhitespaceNormalizingInitialMask(guardrail_name="ws_initial")
         )
 
@@ -524,15 +532,19 @@ class TestPIIMaskingScenario:
     async def test_a_guardrail_returning_only_the_masked_first_text_masks_every_segment_and_word(self):
         class FirstTextOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace("Dana", "[PERSON]")]}
 
-        response = self._whisper_claim_response()
-        spoken = [word["word"] for word in response.words]
-        timings = [(word["start"], word["end"]) for word in response.words]
+        response: Final = self._whisper_claim_response()
+        spoken: Final = [word["word"] for word in response.words]
+        timings: Final = [(word["start"], word["end"]) for word in response.words]
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlyNameMask(guardrail_name="first_text_only")
         )
 
@@ -547,23 +559,27 @@ class TestPIIMaskingScenario:
     def _first_text_only_name_mask() -> CustomGuardrail:
         class FirstTextOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace("Dana", "[PERSON]")]}
 
         return FirstTextOnlyNameMask(guardrail_name="first_text_only")
 
     @pytest.mark.asyncio
     async def test_words_only_a_copy_has_are_dropped_when_the_guardrail_returns_only_the_masked_first_text(self):
-        spoken = ["Hi", "this", "is", "Dana", "Whitfield"]
-        response = TranscriptionResponse(
+        spoken: Final = ["Hi", "this", "is", "Dana", "Whitfield"]
+        response: Final = TranscriptionResponse(
             text="Hi, this is Dana.",
             segments=[{"id": 0, "start": 0.0, "end": 1.5, "text": " Hi, this is Dana Whitfield."}],
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
-        timings = [(word["start"], word["end"]) for word in response.words]
+        timings: Final = [(word["start"], word["end"]) for word in response.words]
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, self._first_text_only_name_mask()
         )
 
@@ -576,13 +592,13 @@ class TestPIIMaskingScenario:
     async def test_sub_word_tokens_spelling_a_text_word_keep_their_own_text_when_only_the_masked_first_text_returns(
         self,
     ):
-        spoken = ["Hi", "this", "is", "Dana", "about", "my", "cl", "aim"]
-        response = TranscriptionResponse(
+        spoken: Final = ["Hi", "this", "is", "Dana", "about", "my", "cl", "aim"]
+        response: Final = TranscriptionResponse(
             text="Hi, this is Dana about my claim.",
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, self._first_text_only_name_mask()
         )
 
@@ -594,13 +610,13 @@ class TestPIIMaskingScenario:
     async def test_words_split_at_inner_punctuation_keep_their_own_text_when_only_the_masked_first_text_returns(
         self,
     ):
-        spoken = ["Dana", "paid", "12", "000", "for", "the", "follow", "up", "at", "9", "30"]
-        response = TranscriptionResponse(
+        spoken: Final = ["Dana", "paid", "12", "000", "for", "the", "follow", "up", "at", "9", "30"]
+        response: Final = TranscriptionResponse(
             text="Dana paid $12,000 for the follow-up at 9:30.",
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, self._first_text_only_name_mask()
         )
 
@@ -612,17 +628,21 @@ class TestPIIMaskingScenario:
     async def test_punctuated_words_keep_the_punctuation_after_a_masked_full_name(self):
         class FullNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [text.replace("Dana Whitfield", "[PERSON]") for text in inputs["texts"]]}
 
-        spoken = ["Hi,", "this", "is", "Dana", "Whitfield,", "and", "I", "called."]
-        response = TranscriptionResponse(
+        spoken: Final = ["Hi,", "this", "is", "Dana", "Whitfield,", "and", "I", "called."]
+        response: Final = TranscriptionResponse(
             text="Hi, this is Dana Whitfield, and I called.",
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FullNameMask(guardrail_name="full_name")
         )
 
@@ -632,8 +652,12 @@ class TestPIIMaskingScenario:
     async def test_a_guardrail_keeping_line_breaks_keeps_each_segment_its_own_sentence(self):
         class NameAndAddressMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {
                     "texts": [
                         text.replace("Dana", "[PERSON NAME]").replace("Main Street", "[ADDRESS]")
@@ -641,7 +665,7 @@ class TestPIIMaskingScenario:
                     ]
                 }
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="Hi, this is Dana calling about my claim. Please send the papers to Main Street today.",
             segments=[
                 {"id": 0, "start": 0.0, "end": 2.4, "text": " Hi, this is Dana calling about my claim."},
@@ -649,7 +673,7 @@ class TestPIIMaskingScenario:
             ],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameAndAddressMask(guardrail_name="name_and_address")
         )
 
@@ -662,17 +686,21 @@ class TestPIIMaskingScenario:
     async def test_a_whole_extra_text_the_guardrail_returns_lands_in_no_word(self):
         class ApproveWithNote(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [*inputs["texts"], "Reviewed by policy."]}
 
-        spoken = ["thanks", "a", "lot", "and", "talk", "soon"]
-        response = TranscriptionResponse(
+        spoken: Final = ["thanks", "a", "lot", "and", "talk", "soon"]
+        response: Final = TranscriptionResponse(
             text="Thanks a lot, and talk soon.",
             words=[{"word": word, "start": index * 0.4, "end": index * 0.4 + 0.4} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, ApproveWithNote(guardrail_name="approve_with_note")
         )
 
@@ -687,13 +715,17 @@ class TestPIIMaskingScenario:
     ):
         class NameMaskWithNote(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                masked = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
                 return {"texts": [note, *masked] if note_first else [*masked, note]}
 
-        spoken = ["Hi", "this", "is", "Dana", "calling", "about", "my", "claim", "thanks"]
-        response = TranscriptionResponse(
+        spoken: Final = ["Hi", "this", "is", "Dana", "calling", "about", "my", "claim", "thanks"]
+        response: Final = TranscriptionResponse(
             text="Hi, this is Dana calling about my claim. Thanks.",
             segments=[
                 {"id": 0, "start": 0.0, "end": 2.4, "text": " Hi, this is Dana calling about my claim."},
@@ -702,7 +734,7 @@ class TestPIIMaskingScenario:
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameMaskWithNote(guardrail_name="name_mask_with_note")
         )
 
@@ -716,19 +748,23 @@ class TestPIIMaskingScenario:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("note_first", [False, True])
     async def test_a_note_made_of_words_the_transcript_also_says_lands_in_no_field(self, note_first: bool):
-        note = "The names in this meeting were masked by the team."
+        note: Final = "The names in this meeting were masked by the team."
 
         class NameMaskWithCommonWordNote(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                masked = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
                 return {"texts": [note, *masked] if note_first else [*masked, note]}
 
-        first = " Hi team, this is Dana with the notes from the meeting."
-        second = " The names in the budget were checked by finance. Thanks."
-        spoken = [word.strip(",.") for word in f"{first}{second}".split()]
-        response = TranscriptionResponse(
+        first: Final = " Hi team, this is Dana with the notes from the meeting."
+        second: Final = " The names in the budget were checked by finance. Thanks."
+        spoken: Final = [word.strip(",.") for word in f"{first}{second}".split()]
+        response: Final = TranscriptionResponse(
             text=f"{first}{second}".strip(),
             segments=[
                 {"id": 0, "start": 0.0, "end": 3.0, "text": first},
@@ -737,7 +773,7 @@ class TestPIIMaskingScenario:
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameMaskWithCommonWordNote(guardrail_name="name_mask_with_common_word_note")
         )
 
@@ -748,23 +784,27 @@ class TestPIIMaskingScenario:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("note_first", [False, True])
     async def test_a_note_sharing_most_words_of_a_short_clip_lands_in_no_field(self, note_first: bool):
-        note = "The names in this meeting were masked by the team."
+        note: Final = "The names in this meeting were masked by the team."
 
         class NameMaskWithCommonWordNote(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                masked = [text.replace("Dana Whitfield", "[PERSON]") for text in inputs["texts"]]
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = [text.replace("Dana Whitfield", "[PERSON]") for text in inputs["texts"]]
                 return {"texts": [note, *masked] if note_first else [*masked, note]}
 
-        spoken = ["The", "team", "met", "Dana", "Whitfield", "in", "last", "meeting"]
-        response = TranscriptionResponse(
+        spoken: Final = ["The", "team", "met", "Dana", "Whitfield", "in", "last", "meeting"]
+        response: Final = TranscriptionResponse(
             text="The team met Dana Whitfield in last meeting.",
             segments=[{"id": 0, "start": 0.0, "end": 3.0, "text": " The team met Dana Whitfield in last meeting."}],
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameMaskWithCommonWordNote(guardrail_name="name_mask_with_common_word_note")
         )
 
@@ -777,15 +817,19 @@ class TestPIIMaskingScenario:
     async def test_a_masked_copy_the_guardrail_returns_twice_lands_once_in_its_own_field(self, repeated: str):
         class NameMaskRepeatingOneCopy(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                masked = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
                 return {"texts": [masked[0], *masked] if repeated == "first" else [*masked, masked[-1]]}
 
-        first = " Hi team, this is Dana with the budget."
-        second = " Any questions? Thanks."
-        spoken = [word.strip(",.?") for word in f"{first}{second}".split()]
-        response = TranscriptionResponse(
+        first: Final = " Hi team, this is Dana with the budget."
+        second: Final = " Any questions? Thanks."
+        spoken: Final = [word.strip(",.?") for word in f"{first}{second}".split()]
+        response: Final = TranscriptionResponse(
             text=f"{first}{second}".strip(),
             segments=[
                 {"id": 0, "start": 0.0, "end": 3.0, "text": first},
@@ -794,7 +838,7 @@ class TestPIIMaskingScenario:
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameMaskRepeatingOneCopy(guardrail_name="name_mask_repeating_one_copy")
         )
 
@@ -807,27 +851,31 @@ class TestPIIMaskingScenario:
     @pytest.mark.parametrize("added_at", [None, "start", "between", "end"])
     @pytest.mark.parametrize("repeats_a_copy", [False, True])
     async def test_masked_copies_win_over_the_originals_the_guardrail_also_returns(
-        self, masked_first: bool, added_at: Optional[str], repeats_a_copy: bool
+        self, masked_first: bool, added_at: str | None, repeats_a_copy: bool
     ):
         def mask(text: str) -> str:
             return text.replace("Dana", "[PERSON]").replace("555-0134", "[PHONE]")
 
         class NameMaskReturningOriginals(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                masked = [mask(text) for text in inputs["texts"]]
-                returned = [*masked, *inputs["texts"]] if masked_first else [*inputs["texts"], *masked]
-                added = masked[0] if repeats_a_copy else "Reviewed by policy."
-                at = {"start": 0, "between": len(masked), "end": len(returned)}
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = [mask(text) for text in inputs["texts"]]
+                returned: Final = [*masked, *inputs["texts"]] if masked_first else [*inputs["texts"], *masked]
+                added: Final = masked[0] if repeats_a_copy else "Reviewed by policy."
+                at: Final = {"start": 0, "between": len(masked), "end": len(returned)}
                 return {
                     "texts": returned if added_at is None else [*returned[: at[added_at]], added, *returned[at[added_at] :]]
                 }
 
-        first = " Hi team, this is Dana at 555-0134 with the budget."
-        second = " Any questions? Thanks."
-        spoken = [word.strip(",.?") for word in f"{first}{second}".split()]
-        response = TranscriptionResponse(
+        first: Final = " Hi team, this is Dana at 555-0134 with the budget."
+        second: Final = " Any questions? Thanks."
+        spoken: Final = [word.strip(",.?") for word in f"{first}{second}".split()]
+        response: Final = TranscriptionResponse(
             text=f"{first}{second}".strip(),
             segments=[
                 {"id": 0, "start": 0.0, "end": 3.0, "text": first},
@@ -836,7 +884,7 @@ class TestPIIMaskingScenario:
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameMaskReturningOriginals(guardrail_name="name_mask_returning_originals")
         )
 
@@ -856,20 +904,24 @@ class TestPIIMaskingScenario:
         ],
     )
     async def test_masked_copies_win_over_the_originals_on_a_clip_that_mostly_says_what_was_masked(
-        self, masked_first: bool, text: str, spoken: Optional[List[str]]
+        self, masked_first: bool, text: str, spoken: list[str] | None
     ):
         def mask(sent: str) -> str:
             return sent.replace("Dana Whitfield", "[PERSON]").replace("555-0142", "[PHONE NUMBER]")
 
         class PIIMaskReturningOriginals(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                masked = [mask(sent) for sent in inputs["texts"]]
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = [mask(sent) for sent in inputs["texts"]]
                 return {"texts": [*masked, *inputs["texts"]] if masked_first else [*inputs["texts"], *masked]}
 
-        segments = [{"id": 0, "start": 0.0, "end": 2.0, "text": f" {text}"}]
-        response = (
+        segments: Final = [{"id": 0, "start": 0.0, "end": 2.0, "text": f" {text}"}]
+        response: Final = (
             TranscriptionResponse(text=text, segments=segments)
             if spoken is None
             else TranscriptionResponse(
@@ -879,7 +931,7 @@ class TestPIIMaskingScenario:
             )
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, PIIMaskReturningOriginals(guardrail_name="pii_mask_returning_originals")
         )
 
@@ -903,18 +955,22 @@ class TestPIIMaskingScenario:
     ):
         class FlagEveryText(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                notes = [note for _ in inputs["texts"]]
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                notes: Final = [note for _ in inputs["texts"]]
                 return {"texts": [*notes, *inputs["texts"]] if note_first else [*inputs["texts"], *notes]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text=text,
             segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": segment}],
             words=[{"word": "Dana", "start": 0.0, "end": 1.0}, {"word": "Whitfield", "start": 1.0, "end": 2.0}],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FlagEveryText(guardrail_name="flag_every_text")
         )
 
@@ -933,16 +989,20 @@ class TestPIIMaskingScenario:
             ("Dana Whitfield", "Dana Whitfield", ["Dana", "Whitfield."]),
         ],
     )
-    async def test_a_repeated_first_copy_changes_no_field(self, text: str, segment: str, spoken: List[str]):
+    async def test_a_repeated_first_copy_changes_no_field(self, text: str, segment: str, spoken: list[str]):
         class PIIMask(CustomGuardrail):
-            def __init__(self, repeat_first: bool, **kwargs):
-                super().__init__(**kwargs)
+            def __init__(self, repeat_first: bool, guardrail_name: str) -> None:
+                super().__init__(guardrail_name=guardrail_name)
                 self.repeat_first = repeat_first
 
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                masked = [
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = [
                     sent.replace("Dana Whitfield", "[PERSON]").replace("555-0134", "[PHONE NUMBER]")
                     for sent in inputs["texts"]
                 ]
@@ -955,9 +1015,9 @@ class TestPIIMaskingScenario:
                 words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
             )
 
-        handler = OpenAIAudioTranscriptionHandler()
-        once = await handler.process_output_response(transcript(), PIIMask(False, guardrail_name="pii_mask"))
-        repeated = await handler.process_output_response(transcript(), PIIMask(True, guardrail_name="pii_mask"))
+        handler: Final = OpenAIAudioTranscriptionHandler()
+        once: Final = await handler.process_output_response(transcript(), PIIMask(False, guardrail_name="pii_mask"))
+        repeated: Final = await handler.process_output_response(transcript(), PIIMask(True, guardrail_name="pii_mask"))
 
         assert "Dana" not in once.text and "555" not in once.text
         assert repeated.text == once.text
@@ -967,17 +1027,21 @@ class TestPIIMaskingScenario:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("note_first", [False, True])
     async def test_a_bracketed_note_beside_every_masked_copy_lands_in_no_field(self, note_first: bool):
-        note = "[Reviewed by policy]"
+        note: Final = "[Reviewed by policy]"
 
         class NameMaskWithBracketedNote(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                masked = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = [text.replace("Dana", "[PERSON]") for text in inputs["texts"]]
                 return {"texts": [note, *masked] if note_first else [*masked, note]}
 
-        spoken = ["Hi", "this", "is", "Dana", "calling", "about", "my", "claim", "thanks"]
-        response = TranscriptionResponse(
+        spoken: Final = ["Hi", "this", "is", "Dana", "calling", "about", "my", "claim", "thanks"]
+        response: Final = TranscriptionResponse(
             text="Hi, this is Dana calling about my claim. Thanks.",
             segments=[
                 {"id": 0, "start": 0.0, "end": 2.4, "text": " Hi, this is Dana calling about my claim."},
@@ -986,7 +1050,7 @@ class TestPIIMaskingScenario:
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameMaskWithBracketedNote(guardrail_name="name_mask_with_bracketed_note")
         )
 
@@ -1002,18 +1066,22 @@ class TestPIIMaskingScenario:
     async def test_a_note_beside_copies_the_guardrail_rewords_around_a_mask_lands_in_no_field(self, note_first: bool):
         class RewordingNameMaskWithNote(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                masked = [text.replace("It's Dana", "This is [NAME]") for text in inputs["texts"]]
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = [text.replace("It's Dana", "This is [NAME]") for text in inputs["texts"]]
                 return {"texts": ["Reviewed by policy.", *masked] if note_first else [*masked, "Reviewed by policy."]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="It's Dana.",
             segments=[{"id": 0, "start": 0.0, "end": 1.0, "text": " It's Dana."}],
             words=[{"word": "It's", "start": 0.0, "end": 0.5}, {"word": "Dana", "start": 0.5, "end": 1.0}],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, RewordingNameMaskWithNote(guardrail_name="rewording_name_mask_with_note")
         )
 
@@ -1028,18 +1096,22 @@ class TestPIIMaskingScenario:
     ):
         class NameMaskWithNote(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                masked = [text.replace("Dana Whitfield", "[PERSON]") for text in inputs["texts"]]
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                masked: Final = [text.replace("Dana Whitfield", "[PERSON]") for text in inputs["texts"]]
                 return {"texts": ["Reviewed by policy.", *masked] if note_first else [*masked, "Reviewed by policy."]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="Dana Whitfield.",
             segments=[{"id": 0, "start": 0.0, "end": 1.0, "text": " Dana Whitfield."}],
             words=[{"word": "Dana", "start": 0.0, "end": 0.5}, {"word": "Whitfield", "start": 0.5, "end": 1.0}],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameMaskWithNote(guardrail_name="name_mask_with_note")
         )
 
@@ -1050,22 +1122,26 @@ class TestPIIMaskingScenario:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("masked_texts", ["every", "first", "last"])
     async def test_a_long_transcript_that_repeats_one_passage_is_masked_in_every_field(self, masked_texts: str):
-        passage = (
+        passage: Final = (
             " Thanks for calling. This is Dana Whitfield from the billing team, and I can help with your"
             " invoice today. Please hold while I pull up the account details for you."
         )
-        repeats = 8
-        spoken = [word.strip(",.") for word in passage.split()] * repeats
+        repeats: Final = 8
+        spoken: Final = [word.strip(",.") for word in passage.split()] * repeats
 
         class NameMaskOnSomeTexts(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
-                texts = inputs["texts"]
-                chosen = {"every": texts, "first": texts[:1], "last": texts[-1:]}[masked_texts]
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                texts: Final = inputs["texts"]
+                chosen: Final = {"every": texts, "first": texts[:1], "last": texts[-1:]}[masked_texts]
                 return {"texts": [text.replace("Dana Whitfield", "[PERSON]") for text in chosen]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text=(passage * repeats).strip(),
             segments=[
                 {"id": index, "start": index * 9.0, "end": index * 9.0 + 9.0, "text": passage}
@@ -1074,11 +1150,11 @@ class TestPIIMaskingScenario:
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameMaskOnSomeTexts(guardrail_name="name_mask_on_some_texts")
         )
 
-        masked_passage = passage.replace("Dana Whitfield", "[PERSON]")
+        masked_passage: Final = passage.replace("Dana Whitfield", "[PERSON]")
         assert result.text == (masked_passage * repeats).strip()
         assert [segment["text"] for segment in result.segments] == [masked_passage] * repeats
         assert [word["word"] for word in result.words] == [
@@ -1102,11 +1178,15 @@ class TestPIIMaskingScenario:
     ):
         class NameMaskInMoreTexts(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": returned(inputs["texts"][0].replace("Dana", "[PERSON]"))}
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             TranscriptionResponse(text=text), NameMaskInMoreTexts(guardrail_name="name_mask_in_more_texts")
         )
 
@@ -1116,11 +1196,15 @@ class TestPIIMaskingScenario:
     async def test_a_note_never_replaces_a_transcript_the_guardrail_masked_whole(self):
         class WholeMaskAfterNote(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": ["Reviewed by policy.", "[PERSON]."]}
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             TranscriptionResponse(text="Dana."), WholeMaskAfterNote(guardrail_name="whole_mask_after_note")
         )
 
@@ -1131,15 +1215,19 @@ class TestPIIMaskingScenario:
     @pytest.mark.parametrize("note", ["[flagged]", "[flagged]."])
     @pytest.mark.parametrize("segment", [None, "Dana Whitfield."])
     async def test_one_bracketed_note_never_replaces_a_transcript_the_guardrail_left_alone(
-        self, note_first: bool, note: str, segment: Optional[str]
+        self, note_first: bool, note: str, segment: str | None
     ):
         class BracketedNote(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [note, *inputs["texts"]] if note_first else [*inputs["texts"], note]}
 
-        response = (
+        response: Final = (
             TranscriptionResponse(text="Dana Whitfield.")
             if segment is None
             else TranscriptionResponse(
@@ -1148,7 +1236,7 @@ class TestPIIMaskingScenario:
             )
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, BracketedNote(guardrail_name="bracketed_note")
         )
 
@@ -1176,18 +1264,22 @@ class TestPIIMaskingScenario:
     ):
         class FirstTextOnlyMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace(name, mask) + note]}
 
-        sentence = " ".join(spoken) + "."
-        response = TranscriptionResponse(
+        sentence: Final = " ".join(spoken) + "."
+        response: Final = TranscriptionResponse(
             text=sentence,
             segments=[{"id": 0, "start": 0.0, "end": 1.2, "text": f" {sentence}"}],
             words=[{"word": word, "start": index * 0.4, "end": index * 0.4 + 0.4} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlyMask(guardrail_name="first_text_short")
         )
 
@@ -1198,18 +1290,22 @@ class TestPIIMaskingScenario:
     async def test_a_masked_punctuation_only_token_is_masked_in_every_copy_when_the_guardrail_returns_one_text(self):
         class FirstTextOnlySecretMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace("@#$%", "****")]}
 
-        spoken = ["My", "password", "is", "@#$%", "today"]
-        response = TranscriptionResponse(
+        spoken: Final = ["My", "password", "is", "@#$%", "today"]
+        response: Final = TranscriptionResponse(
             text="My password is @#$% today.",
             segments=[{"id": 0, "start": 0.0, "end": 1.5, "text": " My password is @#$% today."}],
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlySecretMask(guardrail_name="first_text_secret")
         )
 
@@ -1219,17 +1315,21 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     async def test_a_one_text_reply_replacing_the_transcript_leaves_no_part_of_it_in_segments_or_words(self):
-        refusal = "Sorry, I can't help with that. The model response has a violation score of 0.91."
+        refusal: Final = "Sorry, I can't help with that. The model response has a violation score of 0.91."
 
         class ReplaceWithRefusal(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [refusal]}
 
-        response = self._whisper_claim_response()
+        response: Final = self._whisper_claim_response()
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, ReplaceWithRefusal(guardrail_name="passthrough_refusal")
         )
 
@@ -1241,14 +1341,18 @@ class TestPIIMaskingScenario:
     async def test_segments_keep_their_punctuation_when_the_guardrail_returns_only_the_masked_word_list(self):
         class LastTextOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][-1].replace("Dana", "[PERSON]")]}
 
-        response = self._whisper_claim_response()
-        spoken = [word["word"] for word in response.words]
+        response: Final = self._whisper_claim_response()
+        spoken: Final = [word["word"] for word in response.words]
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, LastTextOnlyNameMask(guardrail_name="last_text_only")
         )
 
@@ -1263,17 +1367,21 @@ class TestPIIMaskingScenario:
     async def test_a_full_name_masked_only_in_the_word_list_keeps_the_sentence_end_in_text_and_segments(self):
         class LastTextOnlyFullNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [re.sub(r"\bDana(?: Whitfield)?\b", "[PERSON]", inputs["texts"][-1])]}
 
-        masked_segments = [
+        masked_segments: Final = [
             " Hello, my name is [PERSON].",
             " I spoke with your office last week.",
             " Please call [PERSON] back today.",
         ]
-        spoken = "Hello my name is Dana Whitfield I spoke with your office last week Please call Dana back today".split()
-        response = TranscriptionResponse(
+        spoken: Final = "Hello my name is Dana Whitfield I spoke with your office last week Please call Dana back today".split()
+        response: Final = TranscriptionResponse(
             text="Hello, my name is Dana Whitfield. I spoke with your office last week. Please call Dana back today.",
             segments=[
                 {"id": 0, "start": 0.0, "end": 2.0, "text": " Hello, my name is Dana Whitfield."},
@@ -1283,7 +1391,7 @@ class TestPIIMaskingScenario:
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, LastTextOnlyFullNameMask(guardrail_name="last_text_full_name")
         )
 
@@ -1292,21 +1400,25 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     async def test_a_one_text_refusal_sharing_words_with_the_word_list_still_replaces_the_text(self):
-        refusal = "Sorry, blocked. Call back"
+        refusal: Final = "Sorry, blocked. Call back"
 
         class ReplaceWithRefusal(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [refusal]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="Call me back.",
             segments=[{"id": 0, "start": 0.0, "end": 1.0, "text": " Call me back."}],
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(("Call", "me", "back"))],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, ReplaceWithRefusal(guardrail_name="passthrough_refusal")
         )
 
@@ -1332,17 +1444,21 @@ class TestPIIMaskingScenario:
     ):
         class ReplaceWithRefusal(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [refusal]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text=text,
             segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": f" {text}"}],
             words=[{"word": word, "start": index * 0.5, "end": index * 0.5 + 0.5} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, ReplaceWithRefusal(guardrail_name="passthrough_refusal")
         )
 
@@ -1352,12 +1468,16 @@ class TestPIIMaskingScenario:
     async def test_entries_emptied_by_a_mask_carry_no_stray_spaces_or_punctuation(self):
         class FirstTextOnlyFullNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace("Dana Smith", "[PERSON]")]}
 
-        spoken = ["Hi", "this", "is", "Dana", "Smith", "then", "Dana", "Smith", "spoke", "with", "you"]
-        response = TranscriptionResponse(
+        spoken: Final = ["Hi", "this", "is", "Dana", "Smith", "then", "Dana", "Smith", "spoke", "with", "you"]
+        response: Final = TranscriptionResponse(
             text="Hi this is Dana Smith. then Dana Smith spoke with you.",
             segments=[
                 {"id": 0, "start": 0.0, "end": 1.5, "text": " Hi this is Dana Smith."},
@@ -1366,7 +1486,7 @@ class TestPIIMaskingScenario:
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlyFullNameMask(guardrail_name="full_name")
         )
 
@@ -1382,11 +1502,15 @@ class TestPIIMaskingScenario:
     async def test_segments_a_whole_transcript_mask_empties_come_back_empty(self):
         class WholeTranscriptMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": ["[REDACTED TRANSCRIPT]" for _ in inputs["texts"]]}
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             self._whisper_claim_response(), WholeTranscriptMask(guardrail_name="whole_transcript")
         )
 
@@ -1396,23 +1520,27 @@ class TestPIIMaskingScenario:
     def _every_text_replaced_by(message: str) -> CustomGuardrail:
         class EveryTextReplaced(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [message for _ in inputs["texts"]]}
 
         return EveryTextReplaced(guardrail_name="every_text_replaced")
 
     @pytest.mark.asyncio
     async def test_a_chinese_refusal_sharing_the_last_words_comes_back_whole_in_the_first_word(self):
-        refusal = "抱歉，根据政策，这段录音不能显示，请稍后回电话。"
-        spoken = ("你好", "我是", "李", "明", "有", "事", "请", "稍后", "回", "电话。")
-        response = TranscriptionResponse(
+        refusal: Final = "抱歉，根据政策，这段录音不能显示，请稍后回电话。"
+        spoken: Final = ("你好", "我是", "李", "明", "有", "事", "请", "稍后", "回", "电话。")
+        response: Final = TranscriptionResponse(
             text="你好，我是李明，有事请稍后回电话。",
             segments=[{"id": 0, "start": 0.0, "end": 3.0, "text": "你好，我是李明，有事请稍后回电话。"}],
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, self._every_text_replaced_by(refusal)
         )
 
@@ -1432,12 +1560,12 @@ class TestPIIMaskingScenario:
         ],
     )
     async def test_a_short_clip_masked_almost_whole_keeps_its_masks_and_other_words_in_place(
-        self, spoken: tuple[str, ...], masked: str, masked_words: List[str]
+        self, spoken: tuple[str, ...], masked: str, masked_words: list[str]
     ):
-        response = TranscriptionResponse(text=" ".join(spoken))
+        response: Final = TranscriptionResponse(text=" ".join(spoken))
         response["words"] = [{"word": word, "start": float(i), "end": float(i + 1)} for i, word in enumerate(spoken)]
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, self._every_text_replaced_by(masked)
         )
 
@@ -1466,12 +1594,12 @@ class TestPIIMaskingScenario:
         ],
     )
     async def test_text_a_guardrail_adds_between_or_around_the_words_stays_on_the_nearest_word(
-        self, spoken: tuple[str, ...], guardrailed: str, guardrailed_words: List[str]
+        self, spoken: tuple[str, ...], guardrailed: str, guardrailed_words: list[str]
     ):
-        response = TranscriptionResponse(text=" ".join(spoken))
+        response: Final = TranscriptionResponse(text=" ".join(spoken))
         response["words"] = [{"word": word, "start": float(i), "end": float(i + 1)} for i, word in enumerate(spoken)]
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, self._every_text_replaced_by(guardrailed)
         )
 
@@ -1479,9 +1607,9 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     async def test_a_chinese_block_message_comes_back_whole_in_the_first_caption(self):
-        block = "抱歉，此内容已被屏蔽。"
-        captions = ("你好，我是李明。", "今天下午我会给张明打电话。", "请注意接听，谢谢。")
-        response = TranscriptionResponse(
+        block: Final = "抱歉，此内容已被屏蔽。"
+        captions: Final = ("你好，我是李明。", "今天下午我会给张明打电话。", "请注意接听，谢谢。")
+        response: Final = TranscriptionResponse(
             text="".join(captions),
             segments=[
                 {"id": index, "start": index * 2.0, "end": index * 2.0 + 2.0, "text": caption}
@@ -1489,7 +1617,7 @@ class TestPIIMaskingScenario:
             ],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, self._every_text_replaced_by(block)
         )
 
@@ -1501,11 +1629,15 @@ class TestPIIMaskingScenario:
     ):
         class FirstTextGuardrail(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": inputs["texts"][:1]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="hello there. how are you",
             polished_text="Hello there. How are you?",
             segments=[
@@ -1520,9 +1652,9 @@ class TestPIIMaskingScenario:
                 {"word": "you", "start": 1.6, "end": 2.0},
             ],
         )
-        before = response.model_dump_json()
+        before: Final = response.model_dump_json()
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextGuardrail(guardrail_name="scan_first")
         )
 
@@ -1532,11 +1664,15 @@ class TestPIIMaskingScenario:
     async def test_a_mask_equal_to_another_copy_is_still_applied(self):
         class BlankEveryTextGuardrail(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": ["" for _ in inputs["texts"]]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="call 555-1234",
             segments=[{"id": 0, "start": 0.0, "end": 1.0, "text": ""}],
             words=[
@@ -1545,7 +1681,7 @@ class TestPIIMaskingScenario:
             ],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, BlankEveryTextGuardrail(guardrail_name="blank_all")
         )
 
@@ -1555,11 +1691,15 @@ class TestPIIMaskingScenario:
     async def test_a_guardrail_returning_no_texts_leaves_the_transcript_unchanged(self):
         class NoTextsGuardrail(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="hello there",
             segments=[{"id": 0, "start": 0.0, "end": 1.0, "text": "hello there"}],
             words=[
@@ -1567,9 +1707,9 @@ class TestPIIMaskingScenario:
                 {"word": "there", "start": 0.5, "end": 1.0},
             ],
         )
-        before = response.model_dump_json()
+        before: Final = response.model_dump_json()
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NoTextsGuardrail(guardrail_name="noop")
         )
 
@@ -1579,11 +1719,15 @@ class TestPIIMaskingScenario:
     async def test_an_empty_polished_text_stays_empty_when_the_guardrail_drops_empty_texts(self):
         class EmptyDroppingNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [text.replace("John Smith", "[PERSON]") for text in inputs["texts"] if text]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="Hi, this is John Smith. Talk soon.",
             polished_text="",
             segments=[
@@ -1592,7 +1736,7 @@ class TestPIIMaskingScenario:
             ],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, EmptyDroppingNameMask(guardrail_name="drop_empty")
         )
 
@@ -1605,12 +1749,16 @@ class TestPIIMaskingScenario:
     async def test_a_blank_one_text_reply_leaves_no_transcript_word_beside_an_empty_polished_text(self, reply: str):
         class BlankReply(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [reply]}
 
-        spoken = "hi this is john smith talk soon"
-        response = TranscriptionResponse(
+        spoken: Final = "hi this is john smith talk soon"
+        response: Final = TranscriptionResponse(
             text=spoken,
             polished_text="",
             segments=[
@@ -1623,11 +1771,11 @@ class TestPIIMaskingScenario:
             ],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, BlankReply(guardrail_name="blank")
         )
 
-        fields = (
+        fields: Final = (
             result.text,
             result.polished_text,
             *(segment["text"] for segment in result.segments),
@@ -1642,21 +1790,25 @@ class TestPIIMaskingScenario:
     ):
         class EveryTextNameEdit(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [text.replace(name, replacement) for text in inputs["texts"]]}
 
-        segment = " Hi, my name is Dana Whitfield and I am calling about my claim."
-        spoken = ["Hi", "my", "name", "is", "Dana", "Whitfield", "and", "I", "am", "calling", "about", "my", "claim"]
-        response = TranscriptionResponse(
+        segment: Final = " Hi, my name is Dana Whitfield and I am calling about my claim."
+        spoken: Final = ["Hi", "my", "name", "is", "Dana", "Whitfield", "and", "I", "am", "calling", "about", "my", "claim"]
+        response: Final = TranscriptionResponse(
             text=segment.strip(),
             polished_text=segment.strip(),
             segments=[{"id": 0, "start": 0.0, "end": 4.0, "text": segment}],
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
-        name_words = name.split()
+        name_words: Final = name.split()
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, EveryTextNameEdit(guardrail_name="every_text_edit")
         )
 
@@ -1670,17 +1822,21 @@ class TestPIIMaskingScenario:
     async def test_a_guardrail_deleting_names_side_by_side_leaves_what_remains_on_its_own_word(self):
         class EveryTextNameDelete(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [text.replace("Whitfield", "").replace("Dana", "") for text in inputs["texts"]]}
 
-        spoken = ["Call", "Whitfield", "Dana's", "line."]
-        response = TranscriptionResponse(
+        spoken: Final = ["Call", "Whitfield", "Dana's", "line."]
+        response: Final = TranscriptionResponse(
             text=" ".join(spoken),
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, EveryTextNameDelete(guardrail_name="every_text_delete")
         )
 
@@ -1690,11 +1846,15 @@ class TestPIIMaskingScenario:
     async def test_a_guardrail_adding_line_breaks_keeps_each_segment_its_own_sentences(self):
         class NameMaskOneSentencePerLine(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [text.replace("Dana", "[PERSON]").replace(". ", ".\n") for text in inputs["texts"]]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="Hi, I am Dana. I have a claim. Please call back.",
             segments=[
                 {"id": 0, "start": 0.0, "end": 2.0, "text": " Hi, I am Dana. I have a claim."},
@@ -1702,7 +1862,7 @@ class TestPIIMaskingScenario:
             ],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameMaskOneSentencePerLine(guardrail_name="name_mask_line_per_sentence")
         )
 
@@ -1713,7 +1873,7 @@ class TestPIIMaskingScenario:
 
     @staticmethod
     def _claim_with_phone_response() -> TranscriptionResponse:
-        spoken = (
+        spoken: Final = (
             "Hi this is Dana Whitfield calling about my insurance claim from last week "
             "You can reach me at 555-0100 any time this afternoon"
         ).split()
@@ -1741,17 +1901,21 @@ class TestPIIMaskingScenario:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("collapse_whitespace", [False, True])
     async def test_masks_that_keep_the_word_count_still_mask_each_segment_in_place(self, collapse_whitespace: bool):
-        masked = self._name_and_phone_masked
+        masked: Final = self._name_and_phone_masked
 
         class NameAndPhoneMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 if collapse_whitespace:
                     return {"texts": [" ".join(masked(text).split()) for text in inputs["texts"]]}
                 return {"texts": [masked(inputs["texts"][0])]}
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             self._claim_with_phone_response(), NameAndPhoneMask(guardrail_name="name_and_phone")
         )
 
@@ -1765,18 +1929,22 @@ class TestPIIMaskingScenario:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("every_text", [False, True])
     async def test_masks_that_keep_the_word_count_mask_each_word_in_place(self, every_text: bool):
-        masked = self._name_and_phone_masked
+        masked: Final = self._name_and_phone_masked
 
         class NameAndPhoneMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [masked(text) for text in inputs["texts"][: None if every_text else 1]]}
 
-        response = self._claim_with_phone_response()
-        spoken = [word["word"] for word in response.words]
+        response: Final = self._claim_with_phone_response()
+        spoken: Final = [word["word"] for word in response.words]
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameAndPhoneMask(guardrail_name="name_and_phone")
         )
 
@@ -1805,13 +1973,17 @@ class TestPIIMaskingScenario:
     ):
         class FirstTextOnlyChineseNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace("王晓明", "[PERSON]")]}
 
-        texts = [text for text, _ in sentences]
-        spoken = [word for _, words in sentences for word in words]
-        response = TranscriptionResponse(
+        texts: Final = [text for text, _ in sentences]
+        spoken: Final = [word for _, words in sentences for word in words]
+        response: Final = TranscriptionResponse(
             text=" ".join(texts),
             segments=[
                 {"id": index, "start": float(index), "end": index + 1.0, "text": text}
@@ -1820,7 +1992,7 @@ class TestPIIMaskingScenario:
             words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlyChineseNameMask(guardrail_name="first_text_zh")
         )
 
@@ -1833,17 +2005,21 @@ class TestPIIMaskingScenario:
     async def test_a_masked_symbol_only_word_in_words_finer_than_the_text_is_not_left_readable(self):
         class FirstTextOnlySecretMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace("@#$%", "****")]}
 
-        spoken = ["我的", "密码", "是@#$%", "谢谢", "你"]
-        response = TranscriptionResponse(
+        spoken: Final = ["我的", "密码", "是@#$%", "谢谢", "你"]
+        response: Final = TranscriptionResponse(
             text="我的密码是 @#$% 谢谢你",
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlySecretMask(guardrail_name="first_text_secret_zh")
         )
 
@@ -1892,16 +2068,20 @@ class TestPIIMaskingScenario:
     ):
         class FirstTextOnlySecretMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace(secret, "[SECRET]")]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text=text,
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlySecretMask(guardrail_name="first_text_secret")
         )
 
@@ -1995,11 +2175,15 @@ class TestPIIMaskingScenario:
     ):
         class FirstTextOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace(name, mask)]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="".join(sentences),
             segments=[
                 {"id": index, "start": float(index), "end": index + 1.0, "text": text}
@@ -2008,7 +2192,7 @@ class TestPIIMaskingScenario:
             words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlyNameMask(guardrail_name="first_text_name")
         )
 
@@ -2019,20 +2203,24 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     async def test_a_long_transcript_survives_a_one_text_guardrail_that_drops_every_space(self):
-        spoken = tuple("Dana" if index == 1990 else f"word{index % 7}" for index in range(2000))
+        spoken: Final = tuple("Dana" if index == 1990 else f"word{index % 7}" for index in range(2000))
 
         class FirstTextOnlySquash(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace("Dana", "[PERSON]").replace(" ", "")]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text=" ".join(spoken),
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlySquash(guardrail_name="first_text_squash")
         )
 
@@ -2041,24 +2229,28 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     async def test_a_repeated_sentence_in_word_pieces_keeps_every_masked_name_when_the_guardrail_returns_one_text(self):
-        sentence = (
+        sentence: Final = (
             "Maria", " agreed", " and", " noted", " that", " the", " travel", " policy", " still", " needs",
             " one", " more", " review", " before", " anyone", " signs", " off", " on", " it.",
         )
-        spoken = (*sentence, " John", "ny.", " Maria", *sentence[1:], " John", " thank", "s.")
+        spoken: Final = (*sentence, " John", "ny.", " Maria", *sentence[1:], " John", " thank", "s.")
 
         class FirstTextOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace("John", "[PERSON]")]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="".join(spoken),
             words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlyNameMask(guardrail_name="first_text_name")
         )
 
@@ -2088,16 +2280,20 @@ class TestPIIMaskingScenario:
     ):
         class FirstTextOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace(name, "[PERSON]")]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="".join(spoken),
             words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlyNameMask(guardrail_name="first_text_name")
         )
 
@@ -2106,24 +2302,28 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     async def test_a_long_chinese_transcript_keeps_its_words_when_the_guardrail_returns_one_text(self):
-        vocabulary = ("你好", "我们", "保险", "理赔", "办公室", "今天", "下午", "电话", "请", "的")
-        choices = random.Random(0)
-        spoken = tuple(
+        vocabulary: Final = ("你好", "我们", "保险", "理赔", "办公室", "今天", "下午", "电话", "请", "的")
+        choices: Final = random.Random(0)
+        spoken: Final = tuple(
             "王晓明" if index % 25 == 0 else "嗯" if index % 10 == 3 else choices.choice(vocabulary) for index in range(400)
         )
 
         class FirstTextOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace("王晓明", "[PERSON]")]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text="".join(word for word in spoken if word != "嗯"),
             words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlyNameMask(guardrail_name="first_text_name")
         )
 
@@ -2132,13 +2332,13 @@ class TestPIIMaskingScenario:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("names_at", [(0,), (99,), (199,), (60, 140), (0, 99, 199), (50, 51, 150)])
     async def test_a_long_chinese_word_list_keeps_its_words_when_the_guardrail_drops_the_spaces_between_them(
-        self, names_at: Tuple[int, ...]
+        self, names_at: tuple[int, ...]
     ):
-        choices = random.Random(1)
-        filler = tuple(choices.choice("我们今天下午开会讨论项目进度请大家准时参加") for _ in range(199))
-        cuts = (0, *names_at, len(filler))
-        stretches = [filler[start:end] for start, end in zip(cuts, cuts[1:])]
-        spoken = (*chain.from_iterable((*stretch, "李", "培") for stretch in stretches[:-1]), *stretches[-1])
+        choices: Final = random.Random(1)
+        filler: Final = tuple(choices.choice("我们今天下午开会讨论项目进度请大家准时参加") for _ in range(199))
+        cuts: Final = (0, *names_at, len(filler))
+        stretches: Final = [filler[start:end] for start, end in zip(cuts, cuts[1:])]
+        spoken: Final = (*chain.from_iterable((*stretch, "李", "培") for stretch in stretches[:-1]), *stretches[-1])
 
         class UnspacedNameMask(CustomGuardrail):
             async def apply_guardrail(
@@ -2151,7 +2351,7 @@ class TestPIIMaskingScenario:
             words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, UnspacedNameMask(guardrail_name="unspaced_name")
         )
 
@@ -2208,9 +2408,9 @@ class TestPIIMaskingScenario:
         ],
     )
     async def test_a_chinese_word_list_the_guardrail_unspaces_keeps_each_returned_word_in_its_place(
-        self, spoken: Tuple[str, ...], person: str, note: str, expected: List[str]
+        self, spoken: tuple[str, ...], person: str, note: str, expected: list[str]
     ):
-        masks = {
+        masks: Final = {
             "李培": "[人名]",
             "李名": "[人名]",
             "张名": "[人名]",
@@ -2224,21 +2424,25 @@ class TestPIIMaskingScenario:
             return re.sub(r"(?<=[一-鿿（）]) (?=[一-鿿（）])", "", text)
 
         def masked(text: str) -> str:
-            named = re.sub(r"Dana(?: Whitfield)?", person, unspaced(text))
+            named: Final = re.sub(r"Dana(?: Whitfield)?", person, unspaced(text))
             return re.sub("|".join(masks), lambda match: masks[match.group()], named)
 
         class UnspacedNameMaskWithNote(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [masked(text) + note for text in inputs["texts"]]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text=unspaced(" ".join(spoken)),
             words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, UnspacedNameMaskWithNote(guardrail_name="unspaced_name_note")
         )
 
@@ -2317,16 +2521,20 @@ class TestPIIMaskingScenario:
     ):
         class FirstTextOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [reduce(lambda masked, name: masked.replace(*name), masks.items(), inputs["texts"][0])]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text=text,
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlyNameMask(guardrail_name="first_text_name")
         )
 
@@ -2353,12 +2561,16 @@ class TestPIIMaskingScenario:
     ):
         class WordListOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][-1].replace(name, mask)]}
 
-        sentences = ("我的名字是约翰·史密斯。", "昨天我们在北京开会讨论了明年的预算和计划。", "谢谢大家今天来参加这个会议。")
-        response = TranscriptionResponse(
+        sentences: Final = ("我的名字是约翰·史密斯。", "昨天我们在北京开会讨论了明年的预算和计划。", "谢谢大家今天来参加这个会议。")
+        response: Final = TranscriptionResponse(
             text="".join(sentences),
             segments=[
                 {"id": index, "start": float(index), "end": index + 1.0, "text": sentence}
@@ -2387,12 +2599,12 @@ class TestPIIMaskingScenario:
             ) -> dict:
                 return {"texts": [re.sub("(?i)john smith", "[PERSON]", inputs["texts"][-1])]}
 
-        sentences = (
+        sentences: Final = (
             " Please call John Smith today.",
             " Send it to john.smith at example.com.",
             " The Smith-Jones account is overdue.",
         )
-        spoken = "Please call John Smith today Send it to john smith at example com The Smith Jones account is overdue"
+        spoken: Final = "Please call John Smith today Send it to john smith at example com The Smith Jones account is overdue"
         response = TranscriptionResponse(
             text="".join(sentences).strip(),
             segments=[
@@ -2441,7 +2653,7 @@ class TestPIIMaskingScenario:
             ) -> dict:
                 return {"texts": [inputs["texts"][0].replace("Dana Whitfield", "[PERSON]")]}
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             TranscriptionResponse(text=text, polished_text=polished),
             FirstTextOnlyFullNameMask(guardrail_name="first_text_full_name"),
         )
@@ -2450,7 +2662,7 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     async def test_a_name_masked_among_repeated_words_is_masked_in_place_when_the_guardrail_returns_one_text(self):
-        spoken = ["bye", "Dana", "bye", "bye", "Dana", "bye"]
+        spoken: Final = ["bye", "Dana", "bye", "bye", "Dana", "bye"]
         response = TranscriptionResponse(
             text=" ".join(spoken),
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
@@ -2464,23 +2676,27 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     async def test_a_name_masked_in_a_recording_played_several_times_is_masked_in_place_in_every_play(self):
-        recording = tuple(
+        recording: Final = tuple(
             "dana" if index == 75 else "whitfield" if index == 76 else f"word{index}" for index in range(150)
         )
-        spoken = recording * 4
+        spoken: Final = recording * 4
 
         class FullNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [text.replace("dana whitfield", "[PERSON]") for text in inputs["texts"]]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text=" ".join(spoken),
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FullNameMask(guardrail_name="full_name")
         )
 
@@ -2534,11 +2750,15 @@ class TestPIIMaskingScenario:
     ):
         class FirstTextOnlyValueMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace(value, mask)]}
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             TranscriptionResponse(text=text, polished_text=polished),
             FirstTextOnlyValueMask(guardrail_name="first_text_value"),
         )
@@ -2549,11 +2769,15 @@ class TestPIIMaskingScenario:
     async def test_text_keeps_a_word_the_guardrail_kept_in_the_polished_copy_it_returned_alone(self):
         class PolishedOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][-1].replace("John Smith", "[PERSON]")]}
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             TranscriptionResponse(
                 text="Hi, my name is John Smith. My email is john.smith at example.com. Thanks.",
                 polished_text="Hi, my name is John Smith. My email is john.smith@example.com. Thanks.",
@@ -2571,12 +2795,16 @@ class TestPIIMaskingScenario:
     ):
         class SegmentsOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][-1].replace("John Smith", "[PERSON]")]}
 
-        captions = (" Hi,", " my name is John Smith.", " My email is john.smith at example.com.", " Thanks.")
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        captions: Final = (" Hi,", " my name is John Smith.", " My email is john.smith at example.com.", " Thanks.")
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             TranscriptionResponse(
                 text=f"Hi, my name is John Smith. My email is {spoken_email} at example.com. Thanks.",
                 segments=[
@@ -2606,11 +2834,15 @@ class TestPIIMaskingScenario:
     ):
         class PolishedOnlyNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][-1].replace(name, "[PERSON]")]}
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             TranscriptionResponse(text=text, polished_text=polished),
             PolishedOnlyNameMask(guardrail_name="polished_only_name"),
         )
@@ -2631,15 +2863,19 @@ class TestPIIMaskingScenario:
     ):
         class FirstTextOnlyFullNameMask(CustomGuardrail):
             async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][0].replace("Dana Whitfield", "[PERSON]")]}
 
-        response = TranscriptionResponse(
+        response: Final = TranscriptionResponse(
             text=segment.strip(), segments=[{"id": 0, "start": 0.0, "end": 3.0, "text": segment}]
         )
 
-        result = await OpenAIAudioTranscriptionHandler().process_output_response(
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, FirstTextOnlyFullNameMask(guardrail_name="first_text_full_name")
         )
 
