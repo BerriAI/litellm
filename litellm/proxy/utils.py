@@ -6949,10 +6949,17 @@ class ProxyLogging:
         if cut_off_responses is not None:
             ProxyLogging._bill_cut_off_responses_stream(cut_off_responses, logging_obj)
             return
-        if isinstance(getattr(provider_stream, "chunks", None), list):
+        if ProxyLogging._holds_chat_chunks(provider_stream):
             await ProxyLogging._bill_cut_off_chat_stream(provider_stream, logging_obj)
             return
         await ProxyLogging._bill_read_messages_bytes(request_data, logging_obj, read_tap)
+
+    @staticmethod
+    def _holds_chat_chunks(provider_stream: object) -> bool:
+        chunks: Final = getattr(provider_stream, "chunks", None)
+        return isinstance(chunks, list) and all(
+            isinstance(chunk, ModelResponseStream) for chunk in object_items(chunks)
+        )
 
     @staticmethod
     async def _bill_read_messages_bytes(

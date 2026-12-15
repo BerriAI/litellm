@@ -878,6 +878,61 @@ async def test_an_anthropic_messages_stream_a_guardrail_blocks_in_stream_bills_i
 
 
 @pytest.mark.asyncio
+async def test_a_replayed_anthropic_messages_stream_a_guardrail_blocks_in_stream_bills_the_usage_it_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
+    from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMessagesResponse
+
+    monkeypatch.setattr(litellm, "callbacks", list(_stream_guardrails("blocked_with_custom_code_block")))
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    recorder: Final = _SpendRowRecorder()
+    logging_obj: Final = Logging(
+        model="claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="replayed-messages",
+        function_id="replayed-messages",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(
+        model="claude-sonnet-5-5", user=None, optional_params={}, litellm_params={}, custom_llm_provider="anthropic"
+    )
+    request_data: Final[dict[str, object]] = {"model": "claude-sonnet-5-5", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/messages")
+    replayed: Final = FakeAnthropicMessagesStreamIterator(
+        AnthropicMessagesResponse(
+            id="msg_replayed",
+            type="message",
+            role="assistant",
+            model="claude-sonnet-5-5",
+            content=[{"type": "text", "text": "a pineapple grows on the ground"}],
+            stop_reason="end_turn",
+            stop_sequence=None,
+            usage={"input_tokens": 120, "output_tokens": 7},
+        )
+    )
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        replayed, "anthropic_messages", user_api_key_dict, logging_obj
+    )
+    GLOBAL_LOGGING_WORKER.start()
+    running_before: Final = frozenset(asyncio.all_tasks())
+    frames: Final = ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+        replayed, user_api_key_dict, request_data, proxy_logging
+    )
+    _ = [frame async for frame in frames]
+    await _settle_stream_logging(running_before)
+
+    assert [(row["status"], row["prompt_tokens"], row["response_cost"] > 0) for row in recorder.rows] == [
+        ("failure", 120, True)
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "cached_call_types", "filled_by"),
     [
