@@ -35,7 +35,9 @@ from litellm.proxy.prompts.prompt_registry import (
     get_version_number,
     prompt_environment_or_default,
 )
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.table_repositories import PromptRepository
+from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.prompts.init_prompts import (
     ListPromptsResponse,
     PromptInfo,
@@ -76,7 +78,7 @@ class _PromptRow(Protocol):
     def model_dump(self) -> Mapping[str, object]: ...
 
 
-class _PromptRowData(BaseModel):
+class _PromptRowData(LiteLLMBaseModel):
     prompt_id: str
     version: int = 1
     environment: str = "development"
@@ -190,7 +192,7 @@ def create_versioned_prompt_spec(db_prompt: _PromptRow) -> PromptSpec:
     )
 
 
-class Prompt(BaseModel):
+class Prompt(LiteLLMBaseModel):
     prompt_id: str
     litellm_params: PromptLiteLLMParams
     prompt_info: PromptInfo | None = None
@@ -211,7 +213,7 @@ def is_ambiguous_keyed_prompt_data(litellm_params: PromptLiteLLMParams) -> bool:
     return bool(prompt_data) and "content" not in prompt_data
 
 
-class PatchPromptRequest(BaseModel):
+class PatchPromptRequest(LiteLLMBaseModel):
     litellm_params: PromptLiteLLMParams | None = None
     prompt_info: PromptInfo | None = None
 
@@ -274,7 +276,7 @@ async def list_prompts(
             all_prompts = get_latest_prompt_versions(prompts=allowed_prompts)
             if environment:
                 all_prompts = [p for p in all_prompts if p.environment == environment]
-            prompt_list: Final = []
+            prompt_list: Final[list[PromptSpec]] = []
             for original_prompt in all_prompts:
                 # Create a copy with base prompt_id (without version suffix)
                 prompt_copy = PromptSpec(
@@ -296,7 +298,7 @@ async def list_prompts(
             all_prompts = [p for p in all_prompts if p.environment == environment]
         latest_prompts: Final = get_latest_prompt_versions(prompts=all_prompts)
         # Create copies with base prompt_id (without version suffix) for display
-        prompts_for_display: Final = []
+        prompts_for_display: Final[list[PromptSpec]] = []
         for original_prompt in latest_prompts:
             prompt_copy = PromptSpec(
                 prompt_id=get_base_prompt_id(prompt_id=original_prompt.prompt_id),
@@ -367,7 +369,7 @@ async def get_prompt_versions(
     base_prompt_id: Final = get_base_prompt_id(prompt_id=prompt_id)
 
     # Query DB for versions
-    versioned_prompts: Final = []
+    versioned_prompts: Final[list[PromptSpec]] = []
     if prisma_client is not None:
         where_clause: Final[dict[str, str]] = {"prompt_id": base_prompt_id}
         if environment:
@@ -429,15 +431,15 @@ def _get_prompt_template(prompt_spec: PromptSpec, base_prompt_id: str) -> Prompt
         dotprompt_content: Final = prompt_spec.litellm_params.dotprompt_content
         if dotprompt_content:
             from litellm.integrations.dotprompt import (
-                _get_prompt_data_from_dotprompt_content,
+                get_prompt_data_from_dotprompt_content,
             )
 
-            parsed: Final = _get_prompt_data_from_dotprompt_content(dotprompt_content)
+            parsed: Final = get_prompt_data_from_dotprompt_content(dotprompt_content)
             if parsed:
                 return PromptTemplateBase(
                     litellm_prompt_id=base_prompt_id,
-                    content=parsed.get("content", ""),
-                    metadata=parsed.get("metadata"),
+                    content=cast(str, parsed.get("content", "")),
+                    metadata=cast(dict[str, object] | None, parsed.get("metadata")),
                 )
         else:
             prompt_callback: Final = IN_MEMORY_PROMPT_REGISTRY.get_prompt_callback_for_prompt(prompt=prompt_spec)
@@ -1009,6 +1011,7 @@ async def patch_prompt(
 
 @router.post(
     "/prompts/test",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["Prompt Management"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -1039,7 +1042,6 @@ async def test_prompt(
         }'
     ```
     """
-    from pydantic import BaseModel
 
     from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
     from litellm.integrations.dotprompt.prompt_manager import (
@@ -1064,13 +1066,14 @@ async def test_prompt(
     try:
         # Parse the dotprompt content and create PromptTemplate
         prompt_manager: Final = PromptManager()
-        frontmatter, template_content = prompt_manager._parse_frontmatter(content=request.dotprompt_content)
+        frontmatter, template_content = prompt_manager.parse_frontmatter(content=request.dotprompt_content)
 
         # Create PromptTemplate to leverage existing parameter extraction logic
         template: Final = PromptTemplate(content=template_content, metadata=frontmatter, template_id="test_prompt")
 
         # Extract model from template
-        if not template.model:
+        model_name: Final[object] = template.model
+        if not model_name:
             raise HTTPException(status_code=400, detail="Model is required in dotprompt metadata")
 
         # Always render the template to extract system messages and other metadata
@@ -1101,7 +1104,7 @@ async def test_prompt(
 
         # Build request data for chat completion
         data: Final = {
-            "model": template.model,
+            "model": model_name,
             "messages": messages,
         }
         data.update(optional_params)
@@ -1111,6 +1114,7 @@ async def test_prompt(
             general_settings=general_settings,
             llm_router=llm_router,
             model=data.get("model", ""),
+            team_id=user_api_key_dict.team_id,
         )
 
         # Use ProxyBaseLLMRequestProcessing to go through all proxy logic
@@ -1150,6 +1154,7 @@ async def test_prompt(
 
 @router.post(
     "/utils/dotprompt_json_converter",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["prompts", "utils"],
     dependencies=[Depends(user_api_key_auth)],
 )
