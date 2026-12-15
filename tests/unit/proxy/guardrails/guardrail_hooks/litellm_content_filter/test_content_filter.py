@@ -2104,3 +2104,53 @@ async def test_streaming_masks_a_pattern_in_a_note_released_after_the_answer(not
     assert [fields for chunk in delivered if (fields := chunk.choices[0].delta.provider_specific_fields)] == [
         {"commentary": "Mailing [EMAIL_REDACTED] now"}
     ]
+
+
+async def _note_then_its_citations(note: str) -> AsyncIterator[ModelResponseStream]:
+    yield ModelResponseStream(
+        choices=[StreamingChoices(delta=Delta(content="", provider_specific_fields={"commentary": note}))]
+    )
+    yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="Paris is the capital."))])
+    yield ModelResponseStream(
+        choices=[
+            StreamingChoices(
+                delta=Delta(provider_specific_fields={"commentary_annotations": [{"start_index": 0, "end_index": 7}]}),
+                finish_reason="stop",
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("note", "delivered_citations"),
+    [
+        ("Mailing first@example.com now", None),
+        ("Checking the atlas now", [{"start_index": 0, "end_index": 7}]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_streaming_drops_later_citations_only_for_a_note_the_filter_rewrote(
+    note: str, delivered_citations: list[dict[str, int]] | None
+) -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-note",
+        event_hook=GuardrailEventHooks.post_call,
+        patterns=[
+            ContentFilterPattern(pattern_type="prebuilt", pattern_name="email", action=ContentFilterAction.MASK)
+        ],
+    )
+
+    delivered: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=_note_then_its_citations(note),
+            request_data={},
+        )
+    ]
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in delivered) == "Paris is the capital."
+    assert delivered[-1].choices[0].finish_reason == "stop"
+    assert (delivered[-1].choices[0].delta.provider_specific_fields or {}).get(
+        "commentary_annotations"
+    ) == delivered_citations

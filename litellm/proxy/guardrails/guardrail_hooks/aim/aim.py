@@ -21,6 +21,8 @@ from litellm._version import version as litellm_version
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.core_helpers import SupportsGet, require_attributes, require_get, subscript
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    chunk_notes,
+    drop_citations_of_rewritten_notes,
     message_commentary,
     message_text_fields,
     write_message_commentary,
@@ -457,15 +459,18 @@ class AimGuardrail(CustomGuardrail):
             ),
         ) as websocket:
             sender: Final = asyncio.create_task(self.forward_the_stream_to_aim(websocket, response))
+            rewritten_notes: frozenset[object] = frozenset()  # rebind-ok: the choices whose note Aim rewrote
             while True:
                 result: SupportsGet = require_get(_DECODED_JSON.validate_python(json.loads(await websocket.recv())))
                 if verified_chunk := result.get("verified_chunk"):
                     try:
-                        yield await self._checked_stream_commentary(
-                            ModelResponseStream.model_validate(verified_chunk),
-                            request_data,
-                            user_api_key_dict.key_alias,
+                        chunk = ModelResponseStream.model_validate(verified_chunk)
+                        notes_before = chunk_notes(chunk)
+                        checked = await self._checked_stream_commentary(
+                            chunk, request_data, user_api_key_dict.key_alias
                         )
+                        rewritten_notes = drop_citations_of_rewritten_notes(checked, notes_before, rewritten_notes)
+                        yield checked
                     except Exception:
                         sender.cancel()
                         raise

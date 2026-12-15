@@ -299,6 +299,27 @@ def drop_commentary_annotations(message: object) -> None:
         fields.pop("commentary_annotations", None)
 
 
+def chunk_notes(chunk: object) -> Mapping[object, str | None]:
+    return MappingProxyType(
+        {
+            stream_item_field(choice, "index"): message_commentary(stream_item_field(choice, "delta"))
+            for choice in stream_item_items(chunk, "choices")
+        }
+    )
+
+
+def drop_citations_of_rewritten_notes(
+    chunk: object, notes_before: Mapping[object, str | None], rewritten_before: frozenset[object]
+) -> frozenset[object]:
+    rewritten: Final = rewritten_before | frozenset(
+        index for index, note in chunk_notes(chunk).items() if note != notes_before.get(index)
+    )
+    for choice in stream_item_items(chunk, "choices"):
+        if stream_item_field(choice, "index") in rewritten:
+            drop_commentary_annotations(stream_item_field(choice, "delta"))
+    return rewritten
+
+
 def message_with_commentary(message: Mapping[str, object], text: str) -> Mapping[str, object]:
     if message_commentary(message) == text:
         return message

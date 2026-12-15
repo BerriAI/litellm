@@ -37,6 +37,8 @@ from litellm.llms.anthropic.common_utils import (
     write_anthropic_server_tool_call_arguments,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    chunk_notes,
+    drop_citations_of_rewritten_notes,
     hosted_web_tool_arguments,
     message_commentary,
     with_web_search_call_arguments,
@@ -718,14 +720,17 @@ class CatoNetworksGuardrail(CustomGuardrail):
             **self._ws_connect_ssl_kwargs,
         ) as websocket:
             sender: Final = asyncio.create_task(self.forward_the_stream_to_cato(websocket, response))
+            rewritten_notes: frozenset[object] = frozenset()  # rebind-ok: the choices whose note Cato rewrote
             try:
                 while True:
                     raw_message = await self._await_cato_message(websocket, sender)
                     result: SupportsGet = require_get(_DECODED_JSON.validate_python(json.loads(raw_message)))
                     if verified_chunk := result.get("verified_chunk"):
-                        yield await self._checked_stream_commentary(
-                            ModelResponseStream.model_validate(verified_chunk), request_data, user_api_key_dict
-                        )
+                        chunk = ModelResponseStream.model_validate(verified_chunk)
+                        notes_before = chunk_notes(chunk)
+                        checked = await self._checked_stream_commentary(chunk, request_data, user_api_key_dict)
+                        rewritten_notes = drop_citations_of_rewritten_notes(checked, notes_before, rewritten_notes)
+                        yield checked
                         continue
                     if result.get("done"):
                         return

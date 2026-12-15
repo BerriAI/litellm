@@ -33,7 +33,12 @@ from litellm.constants import (
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
-from litellm.llms.base_llm.guardrail_translation.utils import message_commentary, write_message_commentary
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    chunk_notes,
+    drop_citations_of_rewritten_notes,
+    message_commentary,
+    write_message_commentary,
+)
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.path_utils import is_within, try_safe_join
 from litellm.proxy.guardrails.content_filter_data import (
@@ -2289,6 +2294,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         masked_entity_count: Final[dict[str, int]] = {}
         status: GuardrailStatus = "success"
         exception_str: str = ""
+        rewritten_notes: frozenset[object] = frozenset()  # rebind-ok: the choices whose note this stream rewrote
 
         verbose_proxy_logger.info(
             "ContentFilterGuardrail: Starting robust streaming masking for model %s", request_data.get("model")
@@ -2298,6 +2304,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             async for item, stream_ended in _stream_then_end_of_stream_chunk(
                 response, lambda last_item: _end_of_stream_chunk(last_item, state_by_choice)
             ):
+                notes_before = chunk_notes(item)
                 for choice, field, new_content in _streamed_texts(item):
                     choice_index = getattr(choice, "index", 0)
                     if not isinstance(choice_index, int):
@@ -2359,6 +2366,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                     state_by_choice[state_key] = self._trim_streamed_choice_buffer(next_state, masked_text, plan)
                     scan_seconds += time.perf_counter() - trim_started
 
+                rewritten_notes = drop_citations_of_rewritten_notes(item, notes_before, rewritten_notes)
                 if stream_ended and not any(text for _, _, text in _streamed_texts(item)):
                     continue
                 yield item

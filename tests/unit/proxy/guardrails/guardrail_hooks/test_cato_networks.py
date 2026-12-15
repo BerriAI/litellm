@@ -3027,3 +3027,86 @@ async def test_cato_protects_separated_commentary(hook: str, action: str, monkey
                 "note secret" == item.get("content")
                 for item in json.loads(route.calls.last.request.content)["messages"]
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("note", "delivered_citations"),
+    [("note secret", None), ("note public", [{"start_index": 0, "end_index": 4}])],
+)
+async def test_cato_streaming_drops_later_citations_only_for_a_note_cato_rewrote(
+    note: str, delivered_citations: list[dict[str, int]] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    import httpx
+    import respx
+
+    guard: Final = CatoNetworksGuardrail(
+        api_key="test", api_base="https://cato.test", guardrail_name="cato", event_hook="post_call"
+    )
+    note_chunk: Final = {"choices": [{"index": 0, "delta": {"provider_specific_fields": {"commentary": note}}}]}
+    citation_chunk: Final = {
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"provider_specific_fields": {"commentary_annotations": [{"start_index": 0, "end_index": 4}]}},
+                "finish_reason": "stop",
+            }
+        ]
+    }
+
+    async def upstream():
+        yield note_chunk
+        yield citation_chunk
+
+    class VerifiedSocket:
+        def __init__(self) -> None:
+            self.replies = iter(
+                (
+                    json.dumps({"verified_chunk": note_chunk}),
+                    json.dumps({"verified_chunk": citation_chunk}),
+                    json.dumps({"done": True}),
+                )
+            )
+
+        async def recv(self) -> str:
+            return next(self.replies)
+
+        async def send(self, value: object) -> None:
+            pass
+
+    @contextlib.asynccontextmanager
+    async def connect_mock(*args: object, **kwargs: object):
+        yield VerifiedSocket()
+
+    monkeypatch.setattr("litellm.proxy.guardrails.guardrail_hooks.cato_networks.cato_networks.connect", connect_mock)
+
+    def verdict(request: httpx.Request) -> httpx.Response:
+        inspected: Final = json.loads(request.content)["messages"]
+        return httpx.Response(
+            200,
+            json={
+                "required_action": {"action_type": "anonymize_action"},
+                "redacted_chat": {
+                    "all_redacted_messages": [
+                        {**item, "content": "[MASKED]" if item.get("content") == "note secret" else item.get("content")}
+                        for item in inspected
+                    ]
+                },
+            },
+        )
+
+    async with httpx.AsyncClient() as client:
+        guard.async_handler.client = client
+        with respx.mock(assert_all_called=True) as router:
+            router.post("https://cato.test/fw/v1/analyze").mock(side_effect=verdict)
+            delivered: Final = [
+                chunk async for chunk in guard.async_post_call_streaming_iterator_hook(UserAPIKeyAuth(), upstream(), {})
+            ]
+
+    assert len(delivered) == 2
+    assert delivered[-1].choices[0].finish_reason == "stop"
+    assert (delivered[-1].choices[0].delta.provider_specific_fields or {}).get(
+        "commentary_annotations"
+    ) == delivered_citations
