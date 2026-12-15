@@ -1841,10 +1841,12 @@ _PROVIDER_REQUEST: Final = {
     "messages": [{"role": "user", "content": "secret prompt"}],
     "tools": [{"type": "function", "function": {"name": "lookup"}}],
     "max_tokens": 5,
+    "extra_body": {"tool_choice": "auto", "metadata": {"note": "secret prompt"}},
 }
 _PROVIDER_REQUEST_WITHOUT_CONTENT: Final = {
     "model": "gpt-4o",
     "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    "extra_body": {"tool_choice": "auto"},
 }
 _RAW_RESPONSE: Final = '{"choices": [{"message": {"content": "secret answer"}}]}'
 

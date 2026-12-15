@@ -925,7 +925,7 @@ _REDACTED_REQUEST_FIELDS: Final = (
     *RETRIEVAL_QUERY_PARAMS,
 )
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
-_PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG: Final = ("model", "tools", "toolConfig")
+_PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG: Final = ("model", "tools", "toolConfig", "tool_choice")
 
 
 def _redacted_recovered_provider_errors(entries: object, redacted_str: str) -> Sequence[object] | None:
@@ -1221,13 +1221,34 @@ def perform_redaction(
         return _result
 
 
+def _provider_request_without_content(provider_request: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = _as_mapping(provider_request.get("extra_body"))
+    return {
+        **{
+            field: provider_request[field]
+            for field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG
+            if field in provider_request
+        },
+        **(
+            {
+                "extra_body": {
+                    field: extra_body[field]
+                    for field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG
+                    if field in extra_body
+                }
+            }
+            if extra_body is not None
+            else {}
+        ),
+    }
+
+
 def _no_log_request_redactions(model_call_details: Mapping[str, object]) -> Mapping[str, object]:
     """The raw provider request and response of a ``"no-log": true`` request that ``no_log_mode: redact`` logs."""
     if not is_redacted_no_log_call(model_call_details.get("litellm_params")):
         return {}
     additional_args: Final = _as_mapping(model_call_details.get("additional_args"))
     provider_request: Final = (additional_args or {}).get("complete_input_dict")
-    provider_request_fields: Final = _as_mapping(provider_request) or {}
     return {
         **(
             {"original_response": REDACTED_BY_LITELLM}
@@ -1238,11 +1259,7 @@ def _no_log_request_redactions(model_call_details: Mapping[str, object]) -> Mapp
             {
                 "additional_args": {
                     **additional_args,
-                    "complete_input_dict": {
-                        field: provider_request_fields[field]
-                        for field in _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG
-                        if field in provider_request_fields
-                    },
+                    "complete_input_dict": _provider_request_without_content(_as_mapping(provider_request) or {}),
                 }
             }
             if additional_args is not None and provider_request is not None
