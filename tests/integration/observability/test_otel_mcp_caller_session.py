@@ -7,17 +7,18 @@ import json
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, cast
 
 import pytest
+import yaml
 from integration._support.client import Gateway, eventually, gateway_from_environment, held
 from integration._support.mcp import INITIALIZE, EntryPoint, McpCaller, echo_tool, register_mcp, scripted_peer
 from integration._support.otlp_sink import AuditConfigWriter, Span, SpanSinks, recorded_spans, spans_for_trace
 from integration._support.process import OwnedProxy, owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
-from pydantic import JsonValue
+from pydantic import JsonValue, TypeAdapter
 
 SESSION: Final = "session.id"
 CONVERSATION: Final = "gen_ai.conversation.id"
@@ -34,6 +35,8 @@ CHAT_COMPLETION: Final = {
     "usage": {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9},
 }
 SESSION_HEADERS: Final = ("x-litellm-session-id", "langfuse_session_id", "x-claude-code-session-id")
+MODERN_PROTOCOL: Final = "2026-07-28"
+_CONFIG: Final = TypeAdapter(dict[str, JsonValue])
 on_every_backend: Final = pytest.mark.parametrize("traced_proxy", ["langfuse_otel", "otel"], indirect=True)
 on_langfuse: Final = pytest.mark.parametrize("traced_proxy", ["langfuse_otel"], indirect=True)
 on_a_collector: Final = pytest.mark.parametrize("traced_proxy", ["otel"], indirect=True)
@@ -46,13 +49,7 @@ def _session() -> str:
 def _traced(caller: McpCaller) -> tuple[McpCaller, str]:
     trace_id: Final = uuid.uuid4().hex
     return (
-        McpCaller(
-            caller.gateway,
-            caller.key,
-            caller.entry,
-            caller.alias,
-            headers={**caller.headers, "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01"},
-        ),
+        replace(caller, headers={**caller.headers, "traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01"}),
         trace_id,
     )
 
@@ -196,17 +193,62 @@ def traced_proxy(
 ) -> Iterator[tuple[Gateway, str]]:
     callback: Final = cast("str", request.param)
     directory: Final = tmp_path_factory.mktemp("mcp-caller-session")
-    langfuse: Final = {
+    with _booted(
+        directory,
+        otel_audit_config(directory, {"callbacks": [callback]}),
+        _langfuse_environment(audit_sinks) if callback == "langfuse_otel" else {},
+    ) as owned:
+        yield owned.gateway, callback
+
+
+@pytest.fixture(scope="module")
+def modern_proxy(
+    audit_sinks: SpanSinks, otel_audit_config: AuditConfigWriter, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("mcp-caller-session-modern")
+    config: Final = otel_audit_config(directory, {"callbacks": ["langfuse_otel"]})
+    written: Final = _CONFIG.validate_python(yaml.safe_load(config.read_text()))
+    general: Final = _CONFIG.validate_python(written.get("general_settings", {}))
+    config.write_text(
+        yaml.safe_dump(
+            {**written, "general_settings": {**general, "mcp_advertised_versions": ["2025-11-25", MODERN_PROTOCOL]}}
+        )
+    )
+    with _booted(directory, config, _langfuse_environment(audit_sinks)) as owned:
+        yield owned.gateway
+
+
+def _langfuse_environment(audit_sinks: SpanSinks) -> dict[str, str]:
+    return {
         "LANGFUSE_HOST": audit_sinks.operator,
         "LANGFUSE_PUBLIC_KEY": "-".join(("pk", "lf", uuid.uuid4().hex)),
         "LANGFUSE_SECRET_KEY": "-".join(("sk", "lf", uuid.uuid4().hex)),
     }
-    with _booted(
-        directory,
-        otel_audit_config(directory, {"callbacks": [callback]}),
-        langfuse if callback == "langfuse_otel" else {},
-    ) as owned:
-        yield owned.gateway, callback
+
+
+@pytest.mark.parametrize("header", SESSION_HEADERS)
+def test_an_mcp_request_on_the_modern_protocol_carries_the_callers_session(
+    header: str, modern_proxy: Gateway, audit_sinks: SpanSinks
+) -> None:
+    session: Final = _session()
+    alias: Final = f"sessmcp{uuid.uuid4().hex[:8]}"
+    with scripted_peer(echo_tool("echo")) as peer, modern_proxy.scenario() as scenario:
+        server_id: Final = register_mcp(scenario, peer, alias)
+        key: Final = scenario.key(object_permission={"mcp_servers": [server_id]})
+        caller: Final = McpCaller(
+            modern_proxy, key, "mcp", alias, headers={header: session}, protocol_version=MODERN_PROTOCOL
+        )
+        listing, listing_trace = _traced(caller)
+        assert listing.list_tools().error is None
+        calling, calling_trace = _traced(caller)
+        outcome: Final = calling.call(f"{alias}-echo", {"note": "hi"})
+        assert outcome.error is None, outcome.raw
+        listed_spans: Final = _settled(audit_sinks.operator, listing_trace, _is_transport, _is_tool_listing)
+        called_spans: Final = _settled(audit_sinks.operator, calling_trace, _is_transport, _is_tool_call)
+
+    assert _sessions(listed_spans, _is_transport, _is_tool_listing) == [session, session]
+    assert _identities(called_spans, _is_tool_call) == [(session, session)]
+    assert _sessions(called_spans, _is_transport) == [session]
 
 
 @on_langfuse
