@@ -484,16 +484,6 @@ def serves_only_responses(model: str, custom_llm_provider: str) -> bool:
     return custom_llm_provider == LlmProviders.VERTEX_AI.value and is_vertex_muse_model(model)
 
 
-def is_unpinned_perplexity_agent_api_model(
-    provider_local_model: str, custom_llm_provider: str, deployment_model_info: Mapping[str, object] | None
-) -> bool:
-    return (
-        custom_llm_provider == LlmProviders.PERPLEXITY.value
-        and is_perplexity_agent_api_model(provider_local_model)
-        and deployment_routing_mode(deployment_model_info, custom_llm_provider) != "chat"
-    )
-
-
 def responses_api_bridge_check(
     model: str,
     custom_llm_provider: str,
@@ -504,7 +494,10 @@ def responses_api_bridge_check(
     api_base: str | None = None,
     deployment_model_info: Mapping[str, object] | None = None,
     base_model: str | None = None,
+    model_is_provider_local: bool = False,
 ) -> tuple[dict[str, object], str]:
+    """``model_is_provider_local`` says the provider prefix is already stripped, which lets a Perplexity id be told
+    apart by its shape alone, where ``perplexity/sonar`` is an Agent API model and ``sonar`` a chat one."""
     model_info: dict[str, object] = {}
 
     # Global flag: route ALL OpenAI chat completions through Responses API.
@@ -531,6 +524,14 @@ def responses_api_bridge_check(
         model_info["mode"] = "responses"
     elif pinned_mode == "chat" and backend_serves_chat_completions(model_info):
         model_info["mode"] = "chat"
+
+    is_perplexity_agent_api_id: Final = (
+        model_is_provider_local
+        and custom_llm_provider == LlmProviders.PERPLEXITY.value
+        and is_perplexity_agent_api_model(model)
+    )
+    if is_perplexity_agent_api_id and pinned_mode != "chat":
+        model_info["mode"] = "responses"
 
     if custom_llm_provider == LlmProviders.AZURE_AI.value and is_foundry_project_agent(model):
         model_info["mode"] = "responses"
