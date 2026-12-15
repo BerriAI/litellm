@@ -14,6 +14,7 @@ from typing import Final
 import httpx
 from pydantic import ValidationError
 
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.oci.common_utils import (
     OCIError,
     resolve_oci_schema_anyof,
@@ -318,9 +319,9 @@ def handle_generic_response(
         completion_response: Final = OCICompletionResponse(**json_data)
     except (TypeError, ValidationError) as e:
         raise OCIError(
-            message=f"Response cannot be casted to OCICompletionResponse: {e}",
+            message=f"Response cannot be casted to OCICompletionResponse: {parse_failure_reason(e)}",
             status_code=raw_response.status_code,
-        )
+        ) from None
 
     iso_str: Final = completion_response.chatResponse.timeCreated
     dt: Final = datetime.datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
@@ -380,8 +381,8 @@ def handle_generic_stream_chunk(dict_chunk: Mapping) -> ModelResponseStream:
     except (TypeError, ValidationError) as e:
         raise OCIError(
             status_code=500,
-            message=f"Chunk cannot be parsed as OCIStreamChunk: {e}",
-        )
+            message=f"Chunk cannot be parsed as OCIStreamChunk: {parse_failure_reason(e)}",
+        ) from None
 
     if typed_chunk.index is None:
         typed_chunk.index = 0

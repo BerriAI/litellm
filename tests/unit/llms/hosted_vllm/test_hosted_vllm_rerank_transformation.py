@@ -1,6 +1,8 @@
 import json
 import os
 import sys
+import traceback
+from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -8,6 +10,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.hosted_vllm.rerank.transformation import HostedVLLMRerankConfig
 from litellm.rerank_api.rerank_utils import get_optional_rerank_params
@@ -207,7 +210,7 @@ class TestHostedVLLMRerankTransform:
 
     def test_transform_response_missing_results(self):
         response_dict = {"id": "abc123", "usage": {"total_tokens": 10}}
-        with pytest.raises(ValueError, match="No results found in the response="):
+        with pytest.raises(ValueError, match=r"^No results found in the response$"):
             self.config._transform_response(response_dict)
 
     def test_transform_response_missing_required_fields(self):
@@ -216,7 +219,7 @@ class TestHostedVLLMRerankTransform:
             "results": [{"relevance_score": 0.5}],
             "usage": {"total_tokens": 10},
         }
-        with pytest.raises(ValueError, match="Missing required fields in the result="):
+        with pytest.raises(ValueError, match=r"^Missing required fields"):
             self.config._transform_response(response_dict)
 
 
@@ -400,3 +403,72 @@ class TestHostedVLLMRerankTruncationParams:
         assert mock_post.call_args.kwargs["url"] == "http://vllm.local:8000/rerank"
         assert sent_body["truncate_prompt_tokens"] == 512
         assert sent_body["truncation_side"] == "left"
+
+
+def test_hosted_vllm_rerank_unparseable_reply_stays_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    raw_response: Final = httpx.Response(
+        200,
+        content=f'{{"results": [{{"index": 0, "document": {{"text": "{reply_text}'.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid/rerank"),
+    )
+    logging_obj: Final = Logging(
+        model="hosted-vllm-model",
+        messages=[],
+        stream=False,
+        call_type="rerank",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="hosted-vllm-rerank-transform",
+        function_id="hosted-vllm-rerank-transform",
+    )
+
+    with pytest.raises(ValueError, match="200 response could not be parsed") as raised:
+        HostedVLLMRerankConfig().transform_rerank_response(
+            model="hosted-vllm-model",
+            raw_response=raw_response,
+            model_response=RerankResponse(),
+            logging_obj=logging_obj,
+        )
+
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ({"id": "abc123", "note": "CANARY-REPLY-TEXT"}, r"^No results found in the response$"),
+        (
+            {"results": [{"index": 0, "document": {"text": "CANARY-REPLY-TEXT"}}]},
+            r"^Missing required fields \(index, relevance_score\) in a rerank result$",
+        ),
+    ],
+    ids=["no_results", "result_missing_fields"],
+)
+def test_hosted_vllm_rerank_reply_missing_fields_stays_out_of_the_error(body: dict[str, object], message: str) -> None:
+    raw_response: Final = httpx.Response(
+        200,
+        json=body,
+        request=httpx.Request("POST", "https://example.invalid/rerank"),
+    )
+    logging_obj: Final = Logging(
+        model="hosted-vllm-model",
+        messages=[],
+        stream=False,
+        call_type="rerank",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="hosted-vllm-rerank-transform",
+        function_id="hosted-vllm-rerank-transform",
+    )
+
+    with pytest.raises(ValueError, match=message) as raised:
+        HostedVLLMRerankConfig().transform_rerank_response(
+            model="hosted-vllm-model",
+            raw_response=raw_response,
+            model_response=RerankResponse(),
+            logging_obj=logging_obj,
+        )
+
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))

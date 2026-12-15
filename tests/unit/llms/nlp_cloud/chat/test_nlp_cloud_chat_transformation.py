@@ -1,3 +1,4 @@
+import traceback
 from datetime import datetime, timezone
 from typing import Final
 
@@ -55,9 +56,13 @@ def test_init_called_again_with_none_keeps_the_value_stored_earlier() -> None:
 
 
 def _transform(body: object) -> ModelResponse:
+    return _transform_reply(httpx.Response(200, json=body))
+
+
+def _transform_reply(reply: httpx.Response) -> ModelResponse:
     return NLPCloudConfig().transform_response(
         model="finetuned-llama-3-70b",
-        raw_response=httpx.Response(200, json=body),
+        raw_response=reply,
         model_response=ModelResponse(),
         logging_obj=Logging(
             model="finetuned-llama-3-70b",
@@ -97,3 +102,20 @@ def test_transform_response_without_usable_generated_text_raises_an_nlp_cloud_er
         _transform(body)
 
     assert raised.value.status_code == 200
+
+
+def test_transform_response_with_a_truncated_body_raises_without_echoing_the_reply() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"generated_text": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+
+    with pytest.raises(NLPCloudError) as raised:
+        _transform_reply(reply)
+
+    assert raised.value.status_code == 200
+    assert "200 response could not be parsed" in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))

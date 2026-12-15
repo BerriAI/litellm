@@ -8,7 +8,7 @@ from itertools import chain
 from typing import Final
 
 import pytest
-from pydantic import BaseModel, ConfigDict, TypeAdapter, create_model
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, create_model
 
 from litellm.types.llms.base import LiteLLMBaseModel, StrAsGiven
 from litellm.types.llms.base_model import LiteLLMRootModel
@@ -239,3 +239,14 @@ def test_str_as_given_keeps_a_marked_str_and_reads_a_str_enum_as_its_value():
 
     assert TypeAdapter(StrAsGiven).validate_python(marked) is marked
     assert f"Bearer {TypeAdapter(StrAsGiven).validate_python(_KeyName.PROD)}" == "Bearer sk-prod"
+
+
+def test_a_responses_api_reply_that_fails_validation_stays_out_of_the_error() -> None:
+    from litellm.types.llms.openai import ResponsesAPIResponse
+
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    with pytest.raises(ValidationError) as raised:
+        ResponsesAPIResponse.model_validate({"id": [reply_text], "created_at": 1, "output": [], "object": "response"})
+
+    assert raised.value.error_count() >= 1
+    assert reply_text not in str(raised.value)

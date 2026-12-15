@@ -233,10 +233,10 @@ class VertexAIMultimodalEmbeddingConfig(BaseEmbeddingConfig):
         _json_response: Final[MultimodalPredictions] = raw_response.json()
         if "predictions" not in _json_response:
             raise InternalServerError(
-                message=f"embedding response does not contain 'predictions', got {_json_response}",
+                message="embedding response does not contain 'predictions'",
                 llm_provider="vertex_ai",
                 model=model,
-            )
+            ) from None
         _predictions: Final = _json_response["predictions"]
         vertex_predictions: Final = MultimodalPredictions(predictions=_predictions)
         model_response.data = self.transform_embedding_response_to_openai(predictions=vertex_predictions)

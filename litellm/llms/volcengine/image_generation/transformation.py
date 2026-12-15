@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
 )
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.volcengine.common_utils import VolcEngineError
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
@@ -240,12 +241,12 @@ def _provider_specific_fields(
 def ark_image_response(raw_response: httpx.Response) -> ImageResponse:
     try:
         parsed: Final = _ARK_RESPONSE.validate_json(raw_response.content)
-    except ValidationError:
+    except ValidationError as e:
         raise VolcEngineError(
             status_code=raw_response.status_code,
-            message=raw_response.text,
+            message=unparseable_response_message(raw_response, e),
             headers=raw_response.headers,
-        )
+        ) from None
 
     if raw_response.status_code >= 400 or (parsed.error is not None and not parsed.data):
         message: Final = (

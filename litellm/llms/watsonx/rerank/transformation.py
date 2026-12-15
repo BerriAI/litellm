@@ -28,8 +28,8 @@ from ..common_utils import IBMWatsonXMixin, generate_watsonx_token, get_api_para
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
-_OPTIONAL_INT: Final[TypeAdapter[int | None]] = TypeAdapter(int | None)
-_STR: Final = TypeAdapter(str)
+_OPTIONAL_INT: Final[TypeAdapter[int | None]] = TypeAdapter(int | None, config=ConfigDict(hide_input_in_errors=True))
+_STR: Final = TypeAdapter(str, config=ConfigDict(hide_input_in_errors=True))
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -182,7 +182,7 @@ class IBMWatsonXRerankConfig(IBMWatsonXMixin, BaseRerankConfig):
         payload: Final = _JSON_OBJECT.validate_python(raw_response_json)
         _results: Final = payload.get("results")
         if _results is None:
-            raise ValueError(f"No results found in the response={raw_response_json}")
+            raise ValueError("No results found in the response")
 
         transformed_results: Final = []
 

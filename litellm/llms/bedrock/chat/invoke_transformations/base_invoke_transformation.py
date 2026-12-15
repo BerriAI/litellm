@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
 from litellm.llms.bedrock.common_utils import BEDROCK_SERVICE_TIER_HEADER, BedrockError
 from litellm.llms.bedrock.request_metadata import (
@@ -372,12 +373,12 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
     ) -> ModelResponse:
         try:
             completion_response: Final = raw_response.json()
-        except Exception:
+        except Exception as e:
             raise BedrockError(
-                message=raw_response.text,
+                message=unparseable_response_message(raw_response, e),
                 status_code=raw_response.status_code,
                 headers=raw_response.headers,
-            )
+            ) from None
         verbose_logger.debug(
             "bedrock invoke response % s",
             json.dumps(completion_response, indent=4, default=str),
@@ -447,10 +448,10 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
                 outputText = titan_response.get("results")[0].get("outputText")
         except Exception as e:
             raise BedrockError(
-                message=f"Error processing={raw_response.text}, Received error={e}",
+                message=unparseable_response_message(raw_response, e),
                 status_code=422,
                 headers=raw_response.headers,
-            )
+            ) from None
 
         try:
             if (

@@ -3,7 +3,7 @@ from typing import Final
 
 import pytest
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm.types.rerank import RerankResponse
 
@@ -83,3 +83,12 @@ def test_rerank_response_accepts_a_malformed_provider_usage_by_dropping_it(malfo
 
     assert response.provider_usage is None
     assert response.model_dump(by_alias=True) == payload
+
+
+def test_a_rerank_reply_that_fails_validation_stays_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    with pytest.raises(ValidationError) as raised:
+        RerankResponse.model_validate({"id": [reply_text], "results": []})
+
+    assert raised.value.error_count() >= 1
+    assert reply_text not in str(raised.value)

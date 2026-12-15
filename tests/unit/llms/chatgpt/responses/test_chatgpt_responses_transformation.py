@@ -6,6 +6,7 @@ Source: litellm/llms/chatgpt/responses/transformation.py
 
 import base64
 import json
+import traceback
 from collections.abc import Generator
 from pathlib import Path
 from typing import Final
@@ -863,3 +864,25 @@ def test_non_stream_chat_cut_off_by_max_tokens_returns_the_partial_answer() -> N
 
     assert response.choices[0].finish_reason == "length"
     assert response.choices[0].message.content == '{"capitals": ["Paris", "Ber'
+
+
+def test_sse_reply_without_a_completed_event_keeps_the_streamed_text_out_of_the_error() -> None:
+    canary: Final = "CANARY-REPLY-TEXT"
+    sse_body: Final = f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': canary})}\n\n"
+
+    with pytest.raises(OpenAIError) as exc_info:
+        ChatGPTResponsesAPIConfig().transform_response_api_response(
+            model="chatgpt/gpt-6.1-sol",
+            raw_response=httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text=sse_body,
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
+            logging_obj=MagicMock(),
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "200 response" in str(exc_info.value)
+    assert canary not in str(exc_info.value)
+    assert canary not in "".join(traceback.format_exception(exc_info.value))

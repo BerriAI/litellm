@@ -907,7 +907,7 @@ def process_embed_content_response(
         EmbeddingResponse with single embedding
     """
     if not json_contains(response_json, "embedding"):
-        raise ValueError(f"embedContent response missing 'embedding' field: {response_json}")
+        raise ValueError("embedContent response missing 'embedding' field") from None
 
     embedding_data: Final = subscript(response_json, "embedding")
 

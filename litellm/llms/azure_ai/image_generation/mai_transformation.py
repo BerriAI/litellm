@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
 )
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.types.llms.openai import OpenAIImageGenerationOptionalParams
 from litellm.types.utils import ImageResponse
@@ -320,8 +321,10 @@ class AzureFoundryMAIImageGenerationConfig(BaseImageGenerationConfig):
     ) -> ImageResponse:
         try:
             response_json: Final = _MAI_IMAGE_RESPONSE_ADAPTER.validate_python(raw_response.json())
-        except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         response: Final = (
             {

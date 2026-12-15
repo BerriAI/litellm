@@ -1,5 +1,6 @@
 import datetime
 import json
+import traceback
 from collections.abc import Callable
 from typing import Final
 
@@ -339,6 +340,44 @@ async def test_a_failed_synthesis_or_download_raises_a_dashscope_error(
 
     assert failed.value.status_code == status
     assert message in failed.value.message
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "message"),
+    (
+        pytest.param(
+            {"output": {"audio": {"url": ["CANARY-REPLY-TEXT"]}}},
+            502,
+            "Unexpected DashScope text-to-speech response",
+            id="audio-url-not-a-string",
+        ),
+        pytest.param(
+            {"request_id": "CANARY-REPLY-TEXT"},
+            400,
+            "200 response could not be parsed",
+            id="no-output-code-or-message",
+        ),
+    ),
+)
+def test_a_success_reply_without_usable_audio_raises_without_echoing_it(
+    body: dict[str, object], status: int, message: str
+) -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=json.dumps(body).encode(),
+        headers={"content-type": "application/json"},
+        request=API_REQUEST,
+    )
+
+    with pytest.raises(DashScopeError) as failed:
+        DashScopeTextToSpeechConfig().transform_text_to_speech_response(
+            model="qwen3-tts-flash", raw_response=reply, logging_obj=_logging()
+        )
+
+    assert failed.value.status_code == status
+    assert message in failed.value.message
+    assert "CANARY-REPLY-TEXT" not in str(failed.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(failed.value))
 
 
 async def test_provider_token_usage_rides_on_the_audio_so_token_priced_speech_is_billed() -> None:

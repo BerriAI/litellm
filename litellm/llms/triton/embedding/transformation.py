@@ -9,6 +9,7 @@ from litellm.llms.base_llm.embedding.transformation import (
     BaseEmbeddingConfig,
     LiteLLMLoggingObj,
 )
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.types.llms.openai import AllEmbeddingInputValues
 from litellm.types.utils import EmbeddingResponse, Usage
 from litellm.utils import token_counter
@@ -92,8 +93,10 @@ class TritonEmbeddingConfig(BaseEmbeddingConfig):
     ) -> EmbeddingResponse:
         try:
             raw_response_json: Final[_TritonEmbeddingResponse] = raw_response.json()
-        except Exception:
-            raise TritonError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise TritonError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         _embedding_output: Final[list[dict[str, object]]] = []
 

@@ -33,10 +33,10 @@ class VertexImageGeneration(VertexLLM):
     ) -> ImageResponse:
         if not json_contains(json_response, "predictions"):
             raise litellm.InternalServerError(
-                message=f"image generation response does not contain 'predictions', got {json_response}",
+                message="image generation response does not contain 'predictions'",
                 llm_provider="vertex_ai",
                 model=model,
-            )
+            ) from None
 
         predictions: Final = _PREDICTIONS.validate_python(subscript(json_response, "predictions"))
         response_data: Final[list[Image]] = []

@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Final
 
 import httpx
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -17,6 +17,7 @@ from litellm.llms.anthropic.common_utils import AnthropicError
 from litellm.llms.anthropic.count_tokens.transformation import (
     AnthropicCountTokensConfig,
 )
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 
 _COUNT_RESPONSE: Final = TypeAdapter(dict[str, JsonValue])
@@ -111,7 +112,13 @@ class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
                     message=error_text,
                 )
 
-            anthropic_response: Final = _COUNT_RESPONSE.validate_json(response.content)
+            try:
+                anthropic_response: Final = _COUNT_RESPONSE.validate_json(response.content)
+            except ValidationError as e:
+                raise AnthropicError(
+                    status_code=500,
+                    message=f"CountTokens processing error: {parse_failure_reason(e)}",
+                ) from None
 
             verbose_logger.debug("Anthropic response: %s", anthropic_response)
 

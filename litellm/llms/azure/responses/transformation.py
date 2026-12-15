@@ -21,6 +21,7 @@ from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
 from litellm.llms.base_llm.responses.transformation import SUMMARY_ONLY_REASONING_FIELD_VALUES, ReasoningFieldValues
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig, list_input_items_query_params
 from litellm.types.llms.openai import *
 from litellm.types.responses.main import *
@@ -440,8 +441,10 @@ class AzureOpenAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
         """
         try:
             raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception:
+        except Exception as e:
             from litellm.llms.azure.chat.gpt_transformation import AzureOpenAIError
 
-            raise AzureOpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+            raise AzureOpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         return ResponsesAPIResponse.model_validate(raw_response_json)

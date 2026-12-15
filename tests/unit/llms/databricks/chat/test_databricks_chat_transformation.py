@@ -1,6 +1,8 @@
 import copy
 import json
+import traceback
 from collections.abc import AsyncIterator, Iterator
+from datetime import datetime, timezone
 from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +16,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.exceptions import BadRequestError
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.constants import (
@@ -30,7 +33,7 @@ from litellm.llms.databricks.chat.transformation import (
     _sanitize_empty_content,
 )
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import ModelResponseStream, StreamingChoices
+from litellm.types.utils import ModelResponse, ModelResponseStream, StreamingChoices
 import asyncio
 from unittest.mock import Mock
 from litellm._version import version
@@ -3314,3 +3317,56 @@ def test_completion_sends_extra_body_tools_and_max_tokens_to_databricks_unchange
     request_body: Final = json.loads(upstream.calls[0].request.read())
     assert request_body["tools"] == tools
     assert request_body["max_tokens"] == 60
+
+
+_CANARY: Final = "CANARY-REPLY-TEXT"
+
+
+def test_transform_response_keeps_an_unparseable_reply_out_of_the_error() -> None:
+    truncated: Final = httpx.Response(
+        200,
+        content=f'{{"id": "c1", "choices": [{{"index": 0, "message": {{"content": "{_CANARY}'.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="databricks-claude-sonnet-4-5",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+    with pytest.raises(DatabricksException) as exc_info:
+        DatabricksConfig().transform_response(
+            model="databricks-claude-sonnet-4-5",
+            raw_response=truncated,
+            model_response=ModelResponse(),
+            logging_obj=logging_obj,
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "200 response could not be parsed" in str(exc_info.value)
+    assert _CANARY not in str(exc_info.value)
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))
+
+
+def test_databricks_stream_chunk_missing_a_field_keeps_the_chunk_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    chunk: Final = {"created": 1797000000, "model": "m", "choices": [{"index": 0, "delta": {"content": reply_text}}]}
+    iterator: Final = DatabricksChatResponseIterator(streaming_response=iter([f"data: {json.dumps(chunk)}"]), sync_stream=True)
+
+    with pytest.raises(DatabricksException) as raised:
+        next(iterator)
+
+    assert raised.value.status_code == 400
+    assert "KeyError: 'id'" in str(raised.value)
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))

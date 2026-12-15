@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.types.llms.openai import AllMessageValues
 from litellm.utils import ModelResponse, Usage
 
@@ -206,8 +207,10 @@ class NLPCloudConfig(BaseConfig):
         ## RESPONSE OBJECT
         try:
             completion_response: Final = raw_response.json()
-        except Exception:
-            raise NLPCloudError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise NLPCloudError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         if "error" in completion_response:
             raise NLPCloudError(
                 message=completion_response["error"],

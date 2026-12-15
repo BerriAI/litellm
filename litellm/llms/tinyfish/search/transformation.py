@@ -22,6 +22,7 @@ from litellm.llms.base_llm.search.transformation import (
     BaseSearchConfig,
     SearchResponse,
 )
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 
 _UrlEncodableParams: Final = TypeAdapter(dict[str, str | int | float | bool])
@@ -225,12 +226,12 @@ class TinyfishSearchConfig(BaseSearchConfig):
 
         try:
             raw_json: Final = _DecodedJson.validate_python(raw_response.json())
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as e:
             raise self._wrap_error(
-                error_message=f"Expected JSON response, got: {raw_response.text[:200]}",
+                error_message=unparseable_response_message(raw_response, e),
                 status_code=raw_response.status_code,
                 headers=dict(raw_response.headers),
-            )
+            ) from None
 
         _default_missing_result_fields(raw_json)
 
@@ -238,10 +239,10 @@ class TinyfishSearchConfig(BaseSearchConfig):
             parsed: Final = SearchResponse.model_validate(raw_json)
         except ValidationError as e:
             raise self._wrap_error(
-                error_message=(f"Response shape does not match LiteLLM's SearchResponse schema: {e}"),
+                error_message=f"Response shape does not match LiteLLM's SearchResponse schema: {parse_failure_reason(e)}",
                 status_code=raw_response.status_code,
                 headers=dict(raw_response.headers),
-            )
+            ) from None
 
         _emit_parameter_warnings(parsed)
 

@@ -1,6 +1,10 @@
+import traceback
+from typing import Final
+
 import pytest
 from pydantic import ValidationError
 
+import litellm
 from litellm.llms.vertex_ai.image_generation.image_generation_handler import VertexImageGeneration
 from litellm.types.utils import ImageResponse
 
@@ -41,3 +45,15 @@ def test_process_image_generation_response_rejects_malformed_predictions(predict
 def test_process_image_generation_response_requires_the_encoded_bytes_key():
     with pytest.raises(KeyError):
         _process({"predictions": [{"mimeType": "image/png"}]})
+
+
+def test_process_image_generation_response_without_predictions_names_the_field_without_echoing_the_reply():
+    reply: Final = {"deployedModelId": "CANARY-REPLY-TEXT"}
+
+    with pytest.raises(litellm.InternalServerError) as exc_info:
+        _process(reply)
+
+    assert exc_info.value.status_code == 500
+    assert "'predictions'" in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

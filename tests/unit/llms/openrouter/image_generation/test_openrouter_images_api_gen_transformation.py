@@ -1,3 +1,5 @@
+import json
+import traceback
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -182,3 +184,35 @@ def test_images_api_response_that_is_not_json_keeps_the_provider_status() -> Non
         )
 
     assert exc_info.value.status_code == 502
+
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+
+
+@pytest.mark.parametrize(
+    "usage", [{"prompt_tokens": _REPLY_TEXT}, {"cost": _REPLY_TEXT}], ids=["prompt-tokens", "cost"]
+)
+def test_unreadable_usage_leaves_the_reply_out_of_the_error(usage: dict[str, object]) -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=json.dumps({"data": [], "usage": usage}).encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+
+    with pytest.raises(OpenRouterException) as exc_info:
+        OpenRouterImagesAPIGenerationConfig().transform_image_generation_response(
+            model=IMAGES_API_ONLY_MODEL,
+            raw_response=reply,
+            model_response=ImageResponse(data=[]),
+            logging_obj=None,
+            request_data={},
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 500
+    assert str(exc_info.value).startswith("Error transforming OpenRouter image generation response: ")
+    assert _REPLY_TEXT not in str(exc_info.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(exc_info.value))

@@ -28,14 +28,16 @@ class TogetherAIRerankConfig:
         _results: Final[list[dict] | None] = response.get("results")
 
         if _results is None:
-            raise ValueError(f"No results found in the response={response}")
+            raise ValueError("No results found in the response, it has no 'results' field") from None
 
         rerank_results: Final[list[RerankResponseResult]] = []
 
         for result in _results:
             # Validate required fields exist
             if not all(key in result for key in ["index", "relevance_score"]):
-                raise ValueError(f"Missing required fields in the result={result}")
+                raise ValueError(
+                    "Missing required fields in a result, each needs 'index' and 'relevance_score'"
+                ) from None
 
             # Get document data if it exists
             document_data = result.get("document", {})

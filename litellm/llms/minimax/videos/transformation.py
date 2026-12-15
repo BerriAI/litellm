@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.url_utils import (
     safe_get,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.base_llm.videos.async_task_utils import video_image_params
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
 from litellm.llms.custom_httpx.http_handler import (
@@ -198,7 +199,7 @@ def _parse_response(adapter: TypeAdapter[_ParsedT], raw_response: httpx.Response
     try:
         return adapter.validate_python(raw_response.json())
     except ValueError as e:
-        raise _minimax_error(502, f"Unexpected MiniMax video response: {raw_response.text}") from e
+        raise _minimax_error(502, unparseable_response_message(raw_response, e)) from None
 
 
 def _parse_task_response(raw_response: httpx.Response) -> _MiniMaxTask:

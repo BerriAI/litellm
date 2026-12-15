@@ -133,7 +133,7 @@ class SagemakerEmbeddingConfig(BaseEmbeddingConfig):
         if not isinstance(embeddings, list):
             raise SagemakerError(
                 status_code=422,
-                message=f"HF response not in expected format - {embeddings}",
+                message="HF response not in expected format, 'embedding' is not a list",
             )
 
         output_data: Final = []

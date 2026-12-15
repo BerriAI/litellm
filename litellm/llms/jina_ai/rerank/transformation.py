@@ -28,7 +28,7 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_i
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
 _BILLED_UNITS: Final = TypeAdapter(RerankBilledUnits)
 _TOKENS: Final = TypeAdapter(RerankTokens)
-_STR: Final = TypeAdapter(str)
+_STR: Final = TypeAdapter(str, config=ConfigDict(hide_input_in_errors=True))
 
 
 class JinaAIRerankConfig(BaseRerankConfig):
@@ -114,7 +114,7 @@ class JinaAIRerankConfig(BaseRerankConfig):
         _results: Final = _json_response.get("results")
 
         if _results is None:
-            raise ValueError(f"No results found in the response={_json_response}")
+            raise ValueError("No results found in the response, it has no 'results' field") from None
 
         # Transform Jina AI's response format to match LiteLLM's expected format
         # Jina AI returns: {"index": 0, "relevance_score": 0.72, "document": "hello"}

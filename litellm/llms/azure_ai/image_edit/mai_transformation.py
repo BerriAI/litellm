@@ -14,6 +14,7 @@ from litellm.llms.azure_ai.common_utils import (
 from litellm.llms.azure_ai.image_generation.mai_transformation import (
     AzureFoundryMAIImageGenerationConfig,
 )
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.image_edit.transformation import OpenAIImageEditConfig
 from litellm.secret_managers.main import get_secret_str
@@ -137,8 +138,10 @@ class AzureFoundryMAIImageEditConfig(OpenAIImageEditConfig):
     ) -> ImageResponse:
         try:
             response: Final = decoded_json(raw_response)
-        except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         if json_contains(response, "usage"):
             set_item(

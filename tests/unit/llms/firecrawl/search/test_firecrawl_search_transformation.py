@@ -147,7 +147,7 @@ def test_firecrawl_entry_with_several_fields_of_wrong_type_reports_every_field(s
         (("url",), None),
         (("snippet",), ["Request timed out"]),
     ]
-    assert "Request timed out" in str(exc_info.value)
+    assert "Request timed out" not in str(exc_info.value)
 
 
 def test_firecrawl_news_entry_with_non_string_date_reports_the_date_next_to_the_other_fields():

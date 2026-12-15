@@ -1,4 +1,5 @@
 import datetime
+import traceback
 from typing import Final
 from unittest.mock import Mock
 
@@ -7,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.cohere.common_utils import CohereError
 from litellm.llms.cohere.rerank.transformation import CohereRerankConfig
 from litellm.types.rerank import RerankResponse
 
@@ -106,3 +108,22 @@ def test_transform_rerank_response_preserves_response_shape() -> None:
         "results": [{"index": 2, "relevance_score": 0.995, "document": {"text": "Paris"}}],
         "meta": {"api_version": {"version": "2"}, "billed_units": {"search_units": 1}},
     }
+
+
+def test_transform_rerank_response_keeps_a_truncated_reply_out_of_the_error():
+    with pytest.raises(CohereError) as exc_info:
+        CohereRerankConfig().transform_rerank_response(
+            model="rerank-english-v3.0",
+            raw_response=httpx.Response(
+                200,
+                content=b'{"results": [{"document": {"text": "CANARY-REPLY-TEXT',
+                headers={"content-type": "application/json"},
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
+            model_response=RerankResponse(),
+            logging_obj=Mock(),
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

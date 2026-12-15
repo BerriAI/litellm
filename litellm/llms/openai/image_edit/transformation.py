@@ -15,6 +15,7 @@ from litellm.images.utils import ImageEditRequestUtils
 from litellm.litellm_core_utils.core_helpers import as_object_list, keyword_arguments
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import ImageEditOptionalRequestParams
 from litellm.types.llms.openai import FileTypes
@@ -237,8 +238,10 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
         """No transform applied since outputs are in OpenAI spec already"""
         try:
             raw_response_json: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         return ImageResponse(**_ImageResponseFields(**keyword_arguments(raw_response_json, ImageResponse)))
 
     def validate_environment(

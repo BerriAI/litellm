@@ -111,7 +111,7 @@ class BedrockRerankConfig:
             ]
 
         if _results is None:
-            raise ValueError(f"No results found in the response={response}")
+            raise ValueError("No results found in the response, its 'results' field is missing or empty") from None
 
         return RerankResponse(
             id=response.get("id") or str(uuid.uuid4()),

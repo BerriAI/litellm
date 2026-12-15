@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse, SearchResult
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -133,9 +134,9 @@ class WebIQSearchConfig(BaseSearchConfig):
         except ValidationError as exc:
             raise BaseLLMException(
                 status_code=502,
-                message=f"Microsoft Web IQ returned an invalid search response: {exc}",
+                message=f"Microsoft Web IQ returned an invalid search response: {parse_failure_reason(exc)}",
                 headers=dict(raw_response.headers),
-            ) from exc
+            ) from None
         return SearchResponse.model_validate(
             {
                 **_extra_fields(parsed, SearchResponse.model_fields),

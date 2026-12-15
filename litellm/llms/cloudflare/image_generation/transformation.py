@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from litellm.images.fan_out import image_request_count
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_generation.transformation import BaseImageGenerationConfig
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.cloudflare.chat.transformation import CloudflareError
 from litellm.llms.cloudflare.common_utils import (
     CLOUDFLARE_MISSING_API_BASE_MESSAGE,
@@ -33,6 +34,28 @@ class _WorkersAIImageResult(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     image: str
+
+
+class _WorkersAIError(BaseModel):
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    message: str
+
+
+class _WorkersAIErrorEnvelope(BaseModel):
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    errors: tuple[_WorkersAIError, ...] = ()
+
+
+def _no_image_reason(raw_response: httpx.Response, error: Exception) -> str:
+    try:
+        errors: Final = _WorkersAIErrorEnvelope.model_validate_json(raw_response.content).errors
+    except ValidationError:
+        return unparseable_response_message(raw_response, error)
+    return "; ".join(cloudflare_error.message for cloudflare_error in errors) or unparseable_response_message(
+        raw_response, error
+    )
 
 
 def _size_to_dimensions(size: object) -> Mapping[str, int]:
@@ -142,7 +165,7 @@ class CloudflareImageGenerationConfig(BaseImageGenerationConfig):
             return _WorkersAIImageResult.model_validate(unwrap_workers_ai_result(raw_response.json())).image
         except (ValueError, ValidationError) as e:
             raise self.get_error_class(
-                error_message=f"Cloudflare Workers AI returned no image: {raw_response.text[:_ERROR_BODY_LIMIT]}",
+                error_message=f"Cloudflare Workers AI returned no image: {_no_image_reason(raw_response, e)[:_ERROR_BODY_LIMIT]}",
                 status_code=raw_response.status_code if raw_response.is_error else httpx.codes.BAD_GATEWAY,
                 headers=raw_response.headers,
-            ) from e
+            ) from None

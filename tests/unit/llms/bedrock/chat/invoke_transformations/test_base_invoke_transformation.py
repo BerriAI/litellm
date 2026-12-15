@@ -1,8 +1,10 @@
 import base64
 import json
 import struct
+import traceback
 from binascii import crc32
 from collections.abc import Mapping
+from datetime import datetime
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -12,6 +14,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
     AmazonInvokeConfig,
 )
@@ -786,3 +789,45 @@ def test_transform_response_without_token_count_headers_leaves_out_the_audio_it_
         )
 
     assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)
+
+
+@pytest.mark.parametrize(
+    ("body", "status_code"),
+    [
+        pytest.param(b'{"generation": "CANARY-REPLY-TEXT', 200, id="not-json"),
+        pytest.param(b'{"generation": ["CANARY-REPLY-TEXT"]}', 422, id="unexpected-shape"),
+    ],
+)
+def test_reply_that_fails_to_parse_keeps_the_reply_text_out_of_the_error(body: bytes, status_code: int) -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=body,
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="bedrock/meta.llama3-8b-instruct-v1:0",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="unparseable-reply",
+        function_id="unparseable-reply",
+    )
+
+    with pytest.raises(BedrockError) as exc_info:
+        AmazonInvokeConfig().transform_response(
+            model=LLAMA_INVOKE_MODEL,
+            raw_response=reply,
+            model_response=litellm.ModelResponse(),
+            logging_obj=logging_obj,
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == status_code
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

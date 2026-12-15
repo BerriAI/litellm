@@ -1,3 +1,4 @@
+import traceback
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -108,11 +109,11 @@ def test_transform_rerank_response_rejects_malformed_payloads(payload: object):
         _transform(payload)
 
 
-def test_transform_rerank_response_without_results_raises_value_error_naming_the_body():
+def test_transform_rerank_response_without_results_raises_value_error_naming_the_missing_field():
     with pytest.raises(ValueError, match="No results found") as exc_info:
         _transform({"id": "rerank-1"})
 
-    assert str(exc_info.value) == "No results found in the response={'id': 'rerank-1'}"
+    assert str(exc_info.value) == "No results found in the response, it has no 'results' field"
 
 
 def test_transform_rerank_response_result_without_score_raises_key_error():
@@ -132,3 +133,21 @@ def test_transform_rerank_response_shape_errors_do_not_echo_the_payload():
         _transform({"results": [["leaked document text"]]})
 
     assert "leaked document text" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("payload", "error", "names"),
+    [
+        pytest.param({"id": "CANARY-REPLY-TEXT"}, ValueError, "'results'", id="no-results"),
+        pytest.param({"id": ["CANARY-REPLY-TEXT"], "results": []}, ValidationError, "string_type", id="id-not-a-string"),
+    ],
+)
+def test_transform_rerank_response_keeps_the_reply_out_of_the_error(
+    payload: dict[str, object], error: type[Exception], names: str
+):
+    with pytest.raises(error) as exc_info:
+        _transform(payload)
+
+    assert names in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

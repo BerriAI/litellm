@@ -8,7 +8,10 @@ for every SageMaker embedding config.
 
 import asyncio
 import json
+import traceback
 from collections.abc import Mapping
+from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -17,6 +20,7 @@ from botocore.exceptions import ClientError, ConnectionClosedError
 
 import litellm
 from litellm import Router
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.sagemaker.common_utils import SagemakerError
 from litellm.llms.sagemaker.completion.handler import SagemakerLLM
 from litellm.llms.sagemaker.embedding.openai_transformation import (
@@ -186,6 +190,35 @@ class TestSagemakerOpenAIEmbeddingConfig:
 
         assert exc_info.value.status_code == 500
         assert "'data'" in exc_info.value.message
+
+    def test_response_that_fails_validation_keeps_the_reply_out_of_the_error(self):
+        reply_text: Final = "CANARY-REPLY-TEXT"
+        raw: Final = httpx.Response(
+            200,
+            json={"data": [{"index": 0, "embedding": [reply_text]}]},
+            request=httpx.Request("POST", "https://example.invalid"),
+        )
+
+        with pytest.raises(SagemakerError) as exc_info:
+            self.config.transform_embedding_response(
+                model="my-embed-endpoint",
+                raw_response=raw,
+                model_response=EmbeddingResponse(),
+                logging_obj=Logging(
+                    model="my-embed-endpoint",
+                    messages=[],
+                    stream=False,
+                    call_type="embedding",
+                    start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    litellm_call_id="sagemaker-embedding-transform",
+                    function_id="sagemaker-embedding-transform",
+                ),
+            )
+
+        assert exc_info.value.status_code == 500
+        assert "rows: ValidationError" in exc_info.value.message
+        assert reply_text not in str(exc_info.value)
+        assert reply_text not in "".join(traceback.format_exception(exc_info.value))
 
 
 class TestSagemakerEmbeddingInferenceComponents:
@@ -376,3 +409,29 @@ class TestSagemakerOpenAIEmbeddingSdkCalls:
         assert (kwargs["EndpointName"], kwargs["InferenceComponentName"]) == ("my-embed-endpoint", "my-component")
         assert json.loads(kwargs["Body"]) == EXPECTED_BODY
         assert [row["index"] for row in result.data] == [0, 1]
+
+
+def test_hf_embedding_reply_whose_embedding_is_not_a_list_stays_out_of_the_error() -> None:
+    with pytest.raises(SagemakerError, match=r"^HF response not in expected format, 'embedding' is not a list$") as exc_info:
+        SagemakerEmbeddingConfig().transform_embedding_response(
+            model="my-embed-endpoint",
+            raw_response=httpx.Response(
+                200,
+                json={"embedding": "CANARY-REPLY-TEXT"},
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
+            model_response=EmbeddingResponse(),
+            logging_obj=Logging(
+                model="my-embed-endpoint",
+                messages=[],
+                stream=False,
+                call_type="embedding",
+                start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                litellm_call_id="sagemaker-hf-embedding-transform",
+                function_id="sagemaker-hf-embedding-transform",
+            ),
+        )
+
+    assert exc_info.value.status_code == 422
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

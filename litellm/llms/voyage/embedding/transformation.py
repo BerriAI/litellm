@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.voyage.common_utils import get_voyage_api_base, get_voyage_api_key, to_voyage_encoding_format
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse, Usage
@@ -125,8 +126,10 @@ class VoyageEmbeddingConfig(BaseEmbeddingConfig):
     ) -> EmbeddingResponse:
         try:
             raw_response_json: Final = raw_response.json()
-        except Exception:
-            raise VoyageError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise VoyageError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         # model_response.usage
         model_response.model = raw_response_json.get("model")

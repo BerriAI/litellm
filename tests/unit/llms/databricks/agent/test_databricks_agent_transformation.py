@@ -1,5 +1,7 @@
 import json
+import traceback
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -10,6 +12,7 @@ import responses
 import respx
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.databricks.agent.responses_output import (
     AgentResponse,
     DatabricksAgentResponsesIterator,
@@ -756,3 +759,49 @@ async def test_acompletion_resolves_os_environ_api_base_and_api_key(
     )
     assert route.calls.last.request.headers["Authorization"] == "Bearer pat-from-env"
     assert response.choices[0].message.content == "pong"
+
+
+_CANARY: Final = "CANARY-REPLY-TEXT"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f'{{"object": "response", "output": [{{"type": "message", "content": [{{"text": "{_CANARY}'.encode(),
+        f'{{"object": "response", "output": "{_CANARY}"}}'.encode(),
+    ],
+    ids=["truncated_json", "output_not_a_list"],
+)
+def test_transform_response_keeps_the_reply_out_of_a_not_a_responses_agent_error(body: bytes) -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=body,
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", INVOCATIONS_URL),
+    )
+    logging_obj: Final = Logging(
+        model="my-agent",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+    with pytest.raises(DatabricksException, match="not a ResponsesAgent response: ValidationError") as exc_info:
+        DatabricksAgentConfig().transform_response(
+            model="my-agent",
+            raw_response=reply,
+            model_response=ModelResponse(),
+            logging_obj=logging_obj,
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 502
+    assert _CANARY not in str(exc_info.value)
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

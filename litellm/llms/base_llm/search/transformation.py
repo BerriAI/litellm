@@ -61,7 +61,7 @@ class SearchResult(LiteLLMPydanticObjectBase):
     date: str | None = None
     last_updated: str | None = None
 
-    model_config = {"extra": "allow"}
+    model_config = {"extra": "allow", "hide_input_in_errors": True}
 
 
 class SearchResponse(LiteLLMPydanticObjectBase):
@@ -73,7 +73,7 @@ class SearchResponse(LiteLLMPydanticObjectBase):
     results: list[SearchResult]
     object: str = "search"
 
-    model_config = {"extra": "allow"}
+    model_config = {"extra": "allow", "hide_input_in_errors": True}
 
     # Define private attributes using PrivateAttr
     _hidden_params: dict[str, builtins.object] = PrivateAttr(default_factory=dict)

@@ -1,6 +1,13 @@
+import traceback
+from datetime import datetime, timezone
+
+import httpx
 import pytest
 
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.watsonx.common_utils import WatsonXAIError
 from litellm.llms.watsonx.completion.transformation import IBMWatsonXAIConfig
+from litellm.types.utils import ModelResponse
 
 
 @pytest.mark.parametrize(
@@ -58,3 +65,35 @@ def test_init_called_again_with_none_keeps_the_value_stored_earlier() -> None:
     ScopedWatsonXConfig(top_k=None, top_p=0.5)
 
     assert ScopedWatsonXConfig.get_config() == {"top_k": 40, "top_p": 0.5, "kwargs": {}}
+
+
+def test_transform_response_without_results_names_the_field_without_echoing_the_reply():
+    with pytest.raises(WatsonXAIError) as exc_info:
+        IBMWatsonXAIConfig().transform_response(
+            model="ibm/granite-4-h-small",
+            raw_response=httpx.Response(
+                200,
+                json={"model_id": "ibm/granite-4-h-small", "system": {"warnings": [{"message": "CANARY-REPLY-TEXT"}]}},
+                request=httpx.Request("POST", "https://us-south.ml.cloud.ibm.com/ml/v1/text/generation"),
+            ),
+            model_response=ModelResponse(),
+            logging_obj=Logging(
+                model="ibm/granite-4-h-small",
+                messages=[{"role": "user", "content": "hello"}],
+                stream=False,
+                call_type="completion",
+                start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                litellm_call_id="watsonx-transform",
+                function_id="watsonx-transform",
+            ),
+            request_data={},
+            messages=[{"role": "user", "content": "hello"}],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 500
+    assert "'results'" in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import time
+import traceback
 from collections.abc import Mapping
 from typing import Final, cast
 from unittest.mock import Mock
@@ -39,14 +40,12 @@ PNG_BYTES = base64.b64decode(
 API_BASE = "https://api.minimax.io"
 
 
-def _mock_response(payload: dict) -> Mock:
-    mock_response = Mock(spec=httpx.Response)
-    mock_response.json.return_value = payload
-    return mock_response
+def _json_response(payload: dict) -> httpx.Response:
+    return httpx.Response(200, json=payload, request=httpx.Request("GET", API_BASE))
 
 
-def _query_response(task: dict) -> Mock:
-    return _mock_response({"task": task})
+def _query_response(task: dict) -> httpx.Response:
+    return _json_response({"task": task})
 
 
 class TestMinimaxVideoCreateRequest:
@@ -405,7 +404,7 @@ class TestMinimaxVideoCreateResponse:
         later status/content/remix calls can route back to minimax."""
         video_obj = MinimaxVideoConfig().transform_video_create_response(
             model="MiniMax-H3",
-            raw_response=_mock_response({"task_id": "424010985738629"}),
+            raw_response=_json_response({"task_id": "424010985738629"}),
             logging_obj=None,
             custom_llm_provider="minimax",
             request_data={"model": "MiniMax-H3", "content": [], "resolution": "2K", "duration": 5, "ratio": "16:9"},
@@ -422,7 +421,7 @@ class TestMinimaxVideoCreateResponse:
     def test_usage_carries_cost_inputs(self):
         video_obj = MinimaxVideoConfig().transform_video_create_response(
             model="MiniMax-H3",
-            raw_response=_mock_response({"task_id": "t1"}),
+            raw_response=_json_response({"task_id": "t1"}),
             logging_obj=None,
             custom_llm_provider="minimax",
             request_data={"resolution": "768P", "duration": 4},
@@ -436,7 +435,7 @@ class TestMinimaxVideoCreateResponse:
         before: Final = int(time.time())
         video_obj = MinimaxVideoConfig().transform_video_create_response(
             model="MiniMax-H3",
-            raw_response=_mock_response({"task_id": "t1"}),
+            raw_response=_json_response({"task_id": "t1"}),
             logging_obj=None,
             custom_llm_provider="minimax",
             request_data={"duration": 4},
@@ -605,7 +604,7 @@ class TestMinimaxVideoStatus:
         with pytest.raises(MinimaxVideoError) as raised:
             MinimaxVideoConfig().transform_video_create_response(
                 model="MiniMax-H3",
-                raw_response=_mock_response(payload),
+                raw_response=_json_response(payload),
                 logging_obj=None,
                 custom_llm_provider="minimax",
                 request_data={"resolution": "768P", "duration": 5},
@@ -617,7 +616,7 @@ class TestMinimaxVideoStatus:
     def test_status_without_a_task_fails_closed(self, payload):
         with pytest.raises(MinimaxVideoError) as raised:
             MinimaxVideoConfig().transform_video_status_retrieve_response(
-                raw_response=_query_response(payload["task"]) if "task" in payload else _mock_response(payload),
+                raw_response=_query_response(payload["task"]) if "task" in payload else _json_response(payload),
                 logging_obj=None,
                 custom_llm_provider="minimax",
             )
@@ -627,7 +626,7 @@ class TestMinimaxVideoStatus:
     def test_delete_without_a_task_id_fails_closed(self):
         with pytest.raises(MinimaxVideoError):
             MinimaxVideoConfig().transform_video_delete_response(
-                raw_response=_mock_response({"status": "cancelled"}),
+                raw_response=_json_response({"status": "cancelled"}),
                 logging_obj=None,
             )
 
@@ -839,7 +838,7 @@ class TestMinimaxVideoList:
 
     def test_response_adopts_openai_list_shape_with_encoded_ids(self):
         response = MinimaxVideoConfig().transform_video_list_response(
-            raw_response=_mock_response(
+            raw_response=_json_response(
                 {
                     "items": [
                         {"id": "424635601932571", "model": "MiniMax-H3", "status": "succeeded", "duration": 5},
@@ -866,7 +865,7 @@ class TestMinimaxVideoList:
         """The caller polls the ids a list hands back, and the proxy resolves a poll by the model in the id, so a
         task MiniMax leaves `model` off would come back as an id that no longer resolves."""
         response = MinimaxVideoConfig().transform_video_list_response(
-            raw_response=_mock_response(
+            raw_response=_json_response(
                 {
                     "items": [
                         {"id": "424635601932571", "model": "MiniMax-H3", "status": "succeeded"},
@@ -906,7 +905,7 @@ class TestMinimaxVideoRemix:
     def test_remix_response_is_rejected(self):
         with pytest.raises(UnsupportedParamsError, match="remix is not supported by MiniMax") as raised:
             MinimaxVideoConfig().transform_video_remix_response(
-                raw_response=_mock_response({}),
+                raw_response=_json_response({}),
                 logging_obj=None,
             )
 
@@ -927,7 +926,7 @@ class TestMinimaxVideoDelete:
         assert data == {}
 
         video_obj = MinimaxVideoConfig().transform_video_delete_response(
-            raw_response=_mock_response({"task_id": "424010985738629", "action": "cancelled", "status": "cancelled"}),
+            raw_response=_json_response({"task_id": "424010985738629", "action": "cancelled", "status": "cancelled"}),
             logging_obj=None,
         )
         assert video_obj.status == "cancelled"
@@ -1226,7 +1225,7 @@ class TestMinimaxVideoInputBilling:
         ]
         video_obj = MinimaxVideoConfig().transform_video_create_response(
             model=model,
-            raw_response=_mock_response({"task_id": "t1"}),
+            raw_response=_json_response({"task_id": "t1"}),
             logging_obj=None,
             custom_llm_provider="minimax",
             request_data={"model": model, "content": content, "duration": 5, "resolution": "768P"},
@@ -1422,3 +1421,34 @@ def test_aspect_ratio_preserves_native_ratio_precedence_over_size(drop_params: b
     assert config.map_openai_params(
         cast(VideoCreateOptionalRequestParams, {"size": "1280x720", "ratio": "9:16"}), "MiniMax-H3", drop_params,
     ) == {"ratio": "9:16"}
+
+
+_CANARY: Final = "CANARY-REPLY-TEXT"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [f'{{"task_id": "{_CANARY}'.encode(), f'{{"task_id": ["{_CANARY}"]}}'.encode()],
+    ids=["truncated_json", "task_id_not_a_string"],
+)
+def test_create_response_keeps_an_unparseable_reply_out_of_the_error(body: bytes) -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=body,
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", f"{API_BASE}/v1/video_generation"),
+    )
+
+    with pytest.raises(MinimaxVideoError) as exc_info:
+        MinimaxVideoConfig().transform_video_create_response(
+            model="MiniMax-H3",
+            raw_response=reply,
+            logging_obj=None,
+            custom_llm_provider="minimax",
+            request_data={},
+        )
+
+    assert exc_info.value.status_code == 502
+    assert "200 response could not be parsed" in str(exc_info.value)
+    assert _CANARY not in str(exc_info.value)
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

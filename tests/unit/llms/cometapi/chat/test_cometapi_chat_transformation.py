@@ -5,6 +5,7 @@ Tests the CometAPIChatConfig class methods using mocks
 """
 
 import json
+import traceback
 from typing import Final
 
 import httpx
@@ -217,6 +218,20 @@ def test_completion_uses_custom_api_base(respx_mock: respx.MockRouter) -> None:
 
 
 # Integration test example (requires real API key)
+
+
+def test_cometapi_stream_chunk_missing_a_field_keeps_the_chunk_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    chunk: Final = {"created": 1797000000, "model": "m", "choices": [{"index": 0, "delta": {"content": reply_text}}]}
+    iterator: Final = CometAPIChatCompletionStreamingHandler(streaming_response=iter([f"data: {json.dumps(chunk)}"]), sync_stream=True)
+
+    with pytest.raises(CometAPIException) as raised:
+        next(iterator)
+
+    assert raised.value.status_code == 400
+    assert "KeyError: 'id'" in str(raised.value)
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))
 
 
 if __name__ == "__main__":

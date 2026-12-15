@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Final
 import httpx
 
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.openai.chat.gpt_transformation import (
     OpenAIChatCompletionStreamingHandler,
     OpenAIGPTConfig,
@@ -139,10 +140,10 @@ class VertexAILlama3Config(OpenAIGPTConfig):
         except Exception as e:
             response_headers: Final = getattr(raw_response, "headers", None)
             raise VertexAIError(
-                message=f"Unable to get json response - {e}, Original Response: {raw_response.text}",
+                message=unparseable_response_message(raw_response, e),
                 status_code=raw_response.status_code,
                 headers=response_headers,
-            )
+            ) from None
         body: Final[Mapping[str, object]] = payload
         if body.get("object") == "error":
             error_code: Final = body.get("code")

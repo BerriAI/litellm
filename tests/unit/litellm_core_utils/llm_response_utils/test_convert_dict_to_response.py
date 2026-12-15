@@ -1,16 +1,17 @@
 import asyncio
 import importlib
 import json
+import traceback
 from collections.abc import Mapping
 from datetime import datetime, timedelta
-from typing import Final
+from typing import Final, Literal
 
 import pytest
 
 import litellm
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler, convert_to_model_response_object, convert_to_streaming_response, handle_invalid_parallel_tool_calls, safe_convert_created_field, should_convert_tool_call_to_json_mode
-from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatCompletionMessageToolCall, Choices, CompletionTokensDetailsWrapper, Function, ImageObject, ImageResponse, Message, ModelResponse, PromptTokensDetailsWrapper, Usage
+from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatCompletionMessageToolCall, Choices, CompletionTokensDetailsWrapper, Function, ImageObject, ImageResponse, Message, ModelResponse, PromptTokensDetailsWrapper, TranscriptionResponse, Usage
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 FIXED_TIME: Final[datetime] = datetime(2025, 1, 1, 12, 0, 0)
@@ -2042,6 +2043,71 @@ def test_error_message_includes_function_args():
     assert "received_args=" in error_msg
     assert "response_object" in error_msg
     assert "response_type" in error_msg
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+
+
+@pytest.mark.parametrize(
+    ("response_object", "model_response_object", "response_type"),
+    [
+        pytest.param(
+            {"choices": [{"index": 0, "text": _REPLY_TEXT}]},
+            ModelResponse(),
+            "completion",
+            id="chat-choice-without-message",
+        ),
+        pytest.param(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": _REPLY_TEXT, "tool_calls": _REPLY_TEXT},
+                    }
+                ]
+            },
+            ModelResponse(),
+            "completion",
+            id="chat-malformed-tool-calls",
+        ),
+        pytest.param(
+            {
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": _REPLY_TEXT},
+            },
+            ModelResponse(),
+            "completion",
+            id="chat-usage-echoed-by-validation",
+        ),
+        pytest.param(
+            {"data": [{"url": {"nested": _REPLY_TEXT}}]},
+            ImageResponse(),
+            "image_generation",
+            id="image-echoed-by-validation",
+        ),
+        pytest.param(
+            {"text": "ok", "usage": {"type": "duration", "seconds": _REPLY_TEXT}},
+            TranscriptionResponse(),
+            "audio_transcription",
+            id="transcription-echoed-by-validation",
+        ),
+    ],
+)
+def test_a_reply_that_fails_conversion_stays_out_of_the_exception(
+    response_object: dict[str, object],
+    model_response_object: ModelResponse | ImageResponse | TranscriptionResponse,
+    response_type: Literal["completion", "image_generation", "audio_transcription"],
+):
+    with pytest.raises(Exception, match="Invalid response object") as exc_info:
+        convert_to_model_response_object(
+            response_object=response_object,
+            model_response_object=model_response_object,
+            response_type=response_type,
+        )
+
+    rendered: Final = "".join(traceback.format_exception(exc_info.value))
+    assert f"'response_type': '{response_type}'" in rendered
+    assert _REPLY_TEXT not in rendered
 
 @pytest.mark.parametrize("falsy_id", [None, ""])
 def test_convert_to_model_response_object_falsy_id_preserves_auto_generated(falsy_id):

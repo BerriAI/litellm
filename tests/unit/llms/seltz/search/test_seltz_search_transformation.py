@@ -1,12 +1,17 @@
 import json
+import traceback
 from collections.abc import Iterator
+from datetime import datetime
 from typing import Final
 
+import httpx
 import openai
 import pytest
 import respx
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.llms.seltz.search.transformation import SeltzSearchConfig
 
@@ -361,3 +366,28 @@ async def test_router_resolves_named_seltz_tool_and_forwards_its_configuration(
         "scope": "web",
         "fields": {"content": {"max_characters_per_result": 4096}},
     }
+
+
+def test_reply_that_fails_schema_validation_keeps_the_reply_text_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"documents": [{"url": ["CANARY-REPLY-TEXT"]}]}',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="seltz",
+        messages=[],
+        stream=False,
+        call_type="search",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="unparseable-reply",
+        function_id="unparseable-reply",
+    )
+
+    with pytest.raises(BaseLLMException) as exc_info:
+        SeltzSearchConfig().transform_search_response(reply, logging_obj=logging_obj)
+
+    assert exc_info.value.status_code == 502
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

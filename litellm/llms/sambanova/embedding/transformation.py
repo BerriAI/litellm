@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse, Usage
@@ -117,12 +118,12 @@ class SambaNovaEmbeddingConfig(BaseEmbeddingConfig):
     ) -> EmbeddingResponse:
         try:
             raw_response_json: Final = raw_response.json()
-        except Exception:
+        except Exception as e:
             raise SambaNovaError(
-                message=raw_response.text,
+                message=unparseable_response_message(raw_response, e),
                 status_code=raw_response.status_code,
                 headers=raw_response.headers,
-            )
+            ) from None
 
         model_response.model = raw_response_json.get("model")
         model_response.data = raw_response_json.get("data")

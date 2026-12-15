@@ -32,6 +32,7 @@ import litellm
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.oci.common_utils import (
     OCI_API_VERSION,
     OCIError,
@@ -285,8 +286,8 @@ class OCIEmbedConfig(BaseEmbeddingConfig):
         except Exception as e:
             raise OCIError(
                 status_code=500,
-                message=f"OCI embed response does not match expected schema: {e}",
-            )
+                message=f"OCI embed response does not match expected schema: {parse_failure_reason(e)}",
+            ) from None
 
         model_response.model = parsed.modelId
         model_response.data = [

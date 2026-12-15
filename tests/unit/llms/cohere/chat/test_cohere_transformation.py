@@ -2,6 +2,7 @@ import functools
 import itertools
 import json
 import logging
+import traceback
 from collections.abc import Callable, Iterator, Mapping
 from typing import Final
 from unittest.mock import MagicMock
@@ -23,6 +24,8 @@ from litellm.constants import (
 )
 from litellm.llms.cohere.chat.transformation import CohereChatConfig
 from litellm.llms.cohere.chat.v2_transformation import CohereV2ChatConfig
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.types.utils import ModelResponse
 from unittest.mock import AsyncMock, patch
 
 COHERE_V1_CHAT_URL: Final = "https://api.cohere.ai/v1/chat"
@@ -2234,3 +2237,37 @@ def test_cohere_v2_pre_call_checks_skip_a_deployment_without_json_mode() -> None
     )
 
     assert picked["litellm_params"]["model"] == f"cohere_chat/{JSON_SCHEMA_MODEL}"
+
+
+@pytest.mark.parametrize(
+    ("config", "body", "status_code"),
+    [
+        (CohereChatConfig(), b'{"text": "CANARY-REPLY-TEXT', 200),
+        (CohereV2ChatConfig(), b'{"message": {"content": [{"text": "CANARY-REPLY-TEXT', 200),
+        (CohereV2ChatConfig(), b'["CANARY-REPLY-TEXT"]', 422),
+    ],
+)
+def test_cohere_reply_that_fails_to_parse_stays_out_of_the_error(
+    config: CohereChatConfig | CohereV2ChatConfig, body: bytes, status_code: int
+) -> None:
+    with pytest.raises(BaseLLMException) as exc_info:
+        config.transform_response(
+            model="command-r-plus",
+            raw_response=httpx.Response(
+                200,
+                content=body,
+                headers={"content-type": "application/json"},
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
+            model_response=ModelResponse(),
+            logging_obj=MagicMock(),
+            request_data={},
+            messages=[{"role": "user", "content": "hi"}],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == status_code
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

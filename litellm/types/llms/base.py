@@ -39,7 +39,7 @@ class LiteLLMPydanticObjectBase(LiteLLMBaseModel):
 
 
 class BaseLiteLLMOpenAIResponseObject(LiteLLMBaseModel):
-    model_config = ConfigDict(extra="allow", protected_namespaces=())
+    model_config = ConfigDict(extra="allow", protected_namespaces=(), hide_input_in_errors=True)
 
     def __getitem__(self, key: str) -> object:
         return _ATTRIBUTE_VALUE.validate_python(self.__dict__[key])

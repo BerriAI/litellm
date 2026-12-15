@@ -10,6 +10,7 @@ Covers:
 
 import asyncio
 import json
+import traceback
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Final
@@ -1874,3 +1875,17 @@ class TestTextContentBlocks:
 
         assert short.prompt_tokens + long.prompt_tokens == 600
         assert short.prompt_tokens * 100 < long.prompt_tokens
+
+
+def test_embed_content_reply_without_embedding_names_the_field_without_echoing_the_reply():
+    with pytest.raises(ValueError, match="embedContent response missing") as exc_info:
+        process_embed_content_response(
+            input="a short caption",
+            model_response=EmbeddingResponse(),
+            model="gemini-embedding-2",
+            response_json={"usageMetadata": {"promptTokenCount": 3}, "note": "CANARY-REPLY-TEXT"},
+        )
+
+    assert "'embedding'" in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

@@ -109,7 +109,10 @@ class AmazonTitanV2Config:
                 # Fallback to legacy embedding field
                 embedding_data = _parsed_response["embedding"]
             else:
-                raise ValueError(f"No embedding data found in response: {response}")
+                raise ValueError(
+                    "No embedding data found in response, it has no 'embeddingsByType' binary or float list "
+                    "and no 'embedding' field"
+                ) from None
 
             transformed_responses.append(
                 Embedding(

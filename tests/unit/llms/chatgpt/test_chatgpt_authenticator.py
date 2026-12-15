@@ -1,6 +1,8 @@
 import base64
 import json
 import time
+import traceback
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
@@ -18,7 +20,15 @@ from litellm.llms.chatgpt.authenticator import (
     get_cached_authenticator,
     get_chatgpt_auth_file,
 )
-from litellm.llms.chatgpt.common_utils import GetAccessTokenError
+from litellm.llms.chatgpt.common_utils import (
+    CHATGPT_DEVICE_CODE_URL,
+    CHATGPT_DEVICE_TOKEN_URL,
+    CHATGPT_OAUTH_TOKEN_URL,
+    ChatGPTAuthError,
+    GetAccessTokenError,
+    GetDeviceCodeError,
+    RefreshAccessTokenError,
+)
 from litellm.types.router import GenericLiteLLMParams
 
 
@@ -309,3 +319,67 @@ def test_refresh_keeps_saved_workspace(tmp_path: Path, monkeypatch: pytest.Monke
         assert authenticator.get_access_token() == token
     assert authenticator.get_account_id(token) == "acct-selected-workspace"
     assert json.loads(auth_file.read_text())["refresh_token"] == "example-rotated-refresh"
+
+
+CANARY: Final = "CANARY-REPLY-TEXT"
+DEVICE_CODE: Final = {"device_auth_id": "device-1", "user_code": "ABCD-1234", "interval": "0"}
+AUTHORIZATION_CODE: Final = {
+    "authorization_code": "code-1",
+    "code_challenge": "challenge-1",
+    "code_verifier": "verifier-1",
+}
+
+
+@pytest.mark.parametrize(
+    ("url", "reply", "sign_in_step", "error_class"),
+    [
+        (CHATGPT_DEVICE_CODE_URL, [CANARY], lambda auth: auth._request_device_code(), GetDeviceCodeError),
+        (
+            CHATGPT_DEVICE_CODE_URL,
+            {"device_auth_id": CANARY},
+            lambda auth: auth._request_device_code(),
+            GetDeviceCodeError,
+        ),
+        (
+            CHATGPT_DEVICE_TOKEN_URL,
+            [CANARY],
+            lambda auth: auth._poll_for_authorization_code(DEVICE_CODE),
+            GetAccessTokenError,
+        ),
+        (
+            CHATGPT_OAUTH_TOKEN_URL,
+            [CANARY],
+            lambda auth: auth._exchange_code_for_tokens(AUTHORIZATION_CODE),
+            GetAccessTokenError,
+        ),
+        (
+            CHATGPT_OAUTH_TOKEN_URL,
+            {"access_token": CANARY},
+            lambda auth: auth._exchange_code_for_tokens(AUTHORIZATION_CODE),
+            GetAccessTokenError,
+        ),
+        (CHATGPT_OAUTH_TOKEN_URL, [CANARY], lambda auth: auth._refresh_tokens("refresh-1"), RefreshAccessTokenError),
+        (
+            CHATGPT_OAUTH_TOKEN_URL,
+            {"access_token": CANARY},
+            lambda auth: auth._refresh_tokens("refresh-1"),
+            RefreshAccessTokenError,
+        ),
+    ],
+)
+def test_sign_in_reply_that_fails_to_parse_stays_out_of_the_error(
+    tmp_path: Path,
+    url: str,
+    reply: object,
+    sign_in_step: Callable[[Authenticator], object],
+    error_class: type[ChatGPTAuthError],
+) -> None:
+    authenticator: Final = Authenticator(auth_file=str(tmp_path / "auth.json"))
+    with respx.mock as transport:
+        transport.post(url).mock(return_value=httpx.Response(200, json=reply))
+        with pytest.raises(error_class) as exc_info:
+            sign_in_step(authenticator)
+
+    assert exc_info.value.status_code == 400
+    assert CANARY not in str(exc_info.value)
+    assert CANARY not in "".join(traceback.format_exception(exc_info.value))

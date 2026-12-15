@@ -293,4 +293,4 @@ def test_transform_search_response_reports_every_field_of_wrong_type(position):
         (("url",), None),
         (("snippet",), ["Request timed out"]),
     ]
-    assert "Request timed out" in str(exc_info.value)
+    assert "Request timed out" not in str(exc_info.value)

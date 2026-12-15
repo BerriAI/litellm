@@ -315,8 +315,8 @@ class IBMWatsonXAIConfig(IBMWatsonXMixin, BaseConfig):
         if "results" not in json_resp:
             raise WatsonXAIError(
                 status_code=500,
-                message=f"Error: Invalid response from Watsonx.ai API: {json_resp}",
-            )
+                message="Error: Invalid response from Watsonx.ai API, it has no 'results' field",
+            ) from None
         if model_response is None:
             model_response = ModelResponse(model=json_resp.get("model_id", None))
         generated_text: Final = json_resp["results"][0]["generated_text"]

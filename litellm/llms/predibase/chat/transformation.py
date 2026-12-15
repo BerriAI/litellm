@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
 
@@ -168,8 +169,8 @@ class PredibaseConfig(BaseConfig):
         )
         try:
             completion_response: Final = _DECODED_JSON.validate_python(raw_response.json())
-        except Exception:
-            raise PredibaseError(message=raw_response.text, status_code=422)
+        except Exception as e:
+            raise PredibaseError(message=unparseable_response_message(raw_response, e), status_code=422) from None
 
         if json_contains(completion_response, "error"):
             raise PredibaseError(
@@ -179,12 +180,12 @@ class PredibaseConfig(BaseConfig):
         elif not isinstance(completion_response, dict):
             raise PredibaseError(
                 status_code=422,
-                message=f"'completion_response' is not a dictionary - {completion_response}",
+                message=f"'completion_response' is not a dictionary, got {type(completion_response).__name__}",
             )
         elif "generated_text" not in completion_response:
             raise PredibaseError(
                 status_code=422,
-                message=f"'generated_text' is not a key response dictionary - {completion_response}",
+                message="'generated_text' is not a key in the response dictionary",
             )
 
         if len(completion_response["generated_text"]) > 0:

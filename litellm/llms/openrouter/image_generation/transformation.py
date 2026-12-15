@@ -39,6 +39,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
 )
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.openrouter.common_utils import OpenRouterException, OpenRouterModelInfo
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -411,10 +412,10 @@ class OpenRouterImageGenerationConfig(BaseImageGenerationConfig):
 
         except Exception as e:
             raise OpenRouterException(
-                message=f"Error transforming OpenRouter image generation response: {e}",
+                message=f"Error transforming OpenRouter image generation response: {parse_failure_reason(e)}",
                 status_code=500,
                 headers={},
-            )
+            ) from None
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers

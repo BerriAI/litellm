@@ -11,6 +11,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.rerank import (
     RerankBilledUnits,
@@ -304,12 +305,12 @@ class NvidiaNimRerankConfig(BaseRerankConfig):
         """
         try:
             raw_response_json: Final = raw_response.json()
-        except Exception:
+        except Exception as e:
             raise BaseLLMException(
                 status_code=raw_response.status_code,
-                message=raw_response.text,
+                message=unparseable_response_message(raw_response, e),
                 headers=raw_response.headers,
-            )
+            ) from None
 
         # Parse as NvidiaNimRerankResponse
         nvidia_response: Final[NvidiaNimRerankResponse] = raw_response_json

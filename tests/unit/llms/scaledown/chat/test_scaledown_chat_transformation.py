@@ -1,4 +1,5 @@
 import json
+import traceback
 from collections.abc import Mapping
 from queue import SimpleQueue
 from typing import Final, Literal
@@ -1211,3 +1212,49 @@ def test_pydantic_response_format_does_not_silently_claim_strict_support():
             response_format=Invoice,
         )
     assert not route.called
+
+
+_CANARY: Final = "CANARY-REPLY-TEXT"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [f'{{"compressed_prompt": "{_CANARY}'.encode(), f'["{_CANARY}"]'.encode()],
+    ids=["truncated_json", "not_an_object"],
+)
+def test_transform_response_keeps_an_unparseable_reply_out_of_the_error(
+    config: ScaleDownChatConfig, body: bytes
+) -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=body,
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", f"{BASE}/compress/raw"),
+    )
+
+    with pytest.raises(ScaleDownError) as exc_info:
+        config.transform_response(
+            model="scaledown/compress",
+            raw_response=reply,
+            model_response=ModelResponse(),
+            logging_obj=None,
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 502
+    assert "200 response could not be parsed" in str(exc_info.value)
+    assert _CANARY not in str(exc_info.value)
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))
+
+
+def test_decisions_reply_without_answers_stays_out_of_the_error(config: ScaleDownChatConfig) -> None:
+    with pytest.raises(ScaleDownError, match=r"^ScaleDown decisions response contained no answers$") as exc_info:
+        _transform_response(config, "scaledown/decisions", {"model": "classify-1", "note": _CANARY})
+
+    assert exc_info.value.status_code == 500
+    assert _CANARY not in str(exc_info.value)
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

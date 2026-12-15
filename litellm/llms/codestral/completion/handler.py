@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     prompt_factory,
     render_custom_prompt_template,
 )
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
@@ -191,8 +192,11 @@ class CodestralTextCompletion:
             )
         try:
             completion_response: Final = response.json()
-        except Exception:
-            raise TextCompletionCodestralError(message=response.text, status_code=422)
+        except Exception as e:
+            raise TextCompletionCodestralError(
+                message=f"Codestral's {response.status_code} response could not be parsed: {parse_failure_reason(e)}",
+                status_code=422,
+            ) from None
 
         _original_choices: Final = completion_response.get("choices", [])
         _choices: Final[list[TextChoices]] = []

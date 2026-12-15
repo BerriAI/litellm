@@ -4,7 +4,8 @@ import asyncio
 import json
 import os
 import time
-from collections.abc import Mapping
+import traceback
+from collections.abc import Callable, Mapping
 from typing import Final
 from unittest.mock import ANY, MagicMock, patch
 
@@ -791,3 +792,95 @@ def test_azure_chat_stream_reassembles_tool_call_arguments():
     assert tool_call.function.name == "get_current_weather"
     assert json.loads(tool_call.function.arguments) == {"city": "Boston"}
     assert response.choices[0].finish_reason == "tool_calls"
+
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+_AZURE_ENDPOINT: Final = "https://canary-reply.openai.azure.com"
+
+
+def _non_json_reply(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, content=_REPLY_TEXT.encode(), headers={"content-type": "text/plain"})
+
+
+def _sync_azure_client() -> AzureOpenAI:
+    return AzureOpenAI(
+        api_key="test-key",
+        api_version="2024-10-21",
+        azure_endpoint=_AZURE_ENDPOINT,
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(_non_json_reply)),
+    )
+
+
+def _async_azure_client() -> AsyncAzureOpenAI:
+    return AsyncAzureOpenAI(
+        api_key="test-key",
+        api_version="2024-10-21",
+        azure_endpoint=_AZURE_ENDPOINT,
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_non_json_reply)),
+    )
+
+
+def _completion() -> object:
+    return litellm.completion(
+        model="azure/gpt-5.4-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base=_AZURE_ENDPOINT,
+        api_key="test-key",
+        api_version="2024-10-21",
+        client=_sync_azure_client(),
+    )
+
+
+def _acompletion() -> object:
+    return asyncio.run(
+        litellm.acompletion(
+            model="azure/gpt-5.4-mini",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base=_AZURE_ENDPOINT,
+            api_key="test-key",
+            api_version="2024-10-21",
+            client=_async_azure_client(),
+        )
+    )
+
+
+def _embedding() -> object:
+    return litellm.embedding(
+        model="azure/text-embedding-3-small",
+        input=["hi"],
+        encoding_format="float",
+        api_base=_AZURE_ENDPOINT,
+        api_key="test-key",
+        api_version="2024-10-21",
+        client=_sync_azure_client(),
+    )
+
+
+def _aembedding() -> object:
+    return asyncio.run(
+        litellm.aembedding(
+            model="azure/text-embedding-3-small",
+            input=["hi"],
+            encoding_format="float",
+            api_base=_AZURE_ENDPOINT,
+            api_key="test-key",
+            api_version="2024-10-21",
+            client=_async_azure_client(),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "send",
+    [_completion, _acompletion, _embedding, _aembedding],
+    ids=["completion", "acompletion", "embedding", "aembedding"],
+)
+def test_non_json_azure_reply_keeps_the_reply_out_of_the_error(send: Callable[[], object]) -> None:
+    with pytest.raises(litellm.APIError) as raised:
+        send()
+
+    assert _REPLY_TEXT not in str(raised.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))
+    assert "Unexpected" in str(raised.value)

@@ -1,3 +1,6 @@
+import traceback
+from datetime import datetime
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
@@ -8,6 +11,7 @@ from litellm.cost.image.providers.azure_ai import (
     cost_calculator as azure_ai_image_cost_calculator,
 )
 from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.azure.azure import AzureChatCompletion
 from litellm.llms.azure.image_generation import get_azure_image_generation_config
 from litellm.llms.azure.image_generation.http_utils import (
@@ -17,6 +21,7 @@ from litellm.llms.azure_ai.image_generation import (
     AzureFoundryMAIImageGenerationConfig,
     get_azure_ai_image_generation_config,
 )
+from litellm.llms.openai.common_utils import OpenAIError
 from litellm.types.utils import (
     ImageObject,
     ImageResponse,
@@ -569,3 +574,37 @@ class TestAzureMAIImageGeneration:
 
         assert cost == len(image_response.data or []) * model_info["output_cost_per_image"]
         assert cost > 0
+
+
+def test_generation_reply_that_fails_to_parse_keeps_the_reply_text_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"data": [{"b64_json": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="azure_ai/MAI-Image-2.5",
+        messages=[],
+        stream=False,
+        call_type="image_generation",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="unparseable-reply",
+        function_id="unparseable-reply",
+    )
+
+    with pytest.raises(OpenAIError) as exc_info:
+        AzureFoundryMAIImageGenerationConfig().transform_image_generation_response(
+            model="MAI-Image-2.5",
+            raw_response=reply,
+            model_response=ImageResponse(),
+            logging_obj=logging_obj,
+            request_data={"prompt": "A red fox"},
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

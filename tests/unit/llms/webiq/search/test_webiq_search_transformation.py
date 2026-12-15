@@ -1,12 +1,17 @@
 import json
+import traceback
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from typing import Final
 
+import httpx
 import openai
 import pytest
 import respx
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.llms.webiq.search.transformation import WebIQSearchConfig
 
@@ -349,3 +354,39 @@ async def test_router_resolves_named_webiq_tool_and_forwards_its_configuration(
         "maxLength": 1500,
         "maxResults": 2,
     }
+
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f'{{"webResults": [{{"title": "{_REPLY_TEXT}',
+        json.dumps({"webResults": [{"title": "first", "url": "https://example.com", "content": [_REPLY_TEXT]}]}),
+    ],
+    ids=["truncated-json", "fails-validation"],
+)
+def test_invalid_search_reply_stays_out_of_the_error(body: str) -> None:
+    raw_response: Final = httpx.Response(
+        200,
+        content=body.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", f"{WebIQSearchConfig.DEFAULT_API_BASE}/search/web"),
+    )
+    logging_obj: Final = Logging(
+        model="webiq",
+        messages=[],
+        stream=False,
+        call_type="search",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="webiq-search-transform",
+        function_id="webiq-search-transform",
+    )
+
+    with pytest.raises(BaseLLMException, match="invalid search response: ValidationError") as raised:
+        WebIQSearchConfig().transform_search_response(raw_response, logging_obj)
+
+    assert raised.value.status_code == 502
+    assert _REPLY_TEXT not in str(raised.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))

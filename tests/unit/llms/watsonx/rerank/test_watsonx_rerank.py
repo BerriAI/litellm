@@ -4,13 +4,17 @@ Tests for IBM watsonx.ai rerank transformation functionality.
 
 import json
 import re
+import traceback
 import uuid
+from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.watsonx.common_utils import (
     WatsonXAIError,
 )
@@ -322,3 +326,40 @@ def test_transform_rerank_response_rejects_malformed_payloads(payload: object):
 def test_transform_rerank_response_requires_index_and_score_on_each_result():
     with pytest.raises(KeyError):
         _transform({"results": [{"index": 0}]})
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ({"model": "ms-marco-minilm-l-12-v2", "note": "CANARY-REPLY-TEXT"}, r"^No results found in the response$"),
+        ({"results": [], "input_token_count": "CANARY-REPLY-TEXT"}, r"\[type=int_parsing"),
+        ({"results": [], "id": ["CANARY-REPLY-TEXT"]}, r"\[type=string_type"),
+    ],
+    ids=["no_results", "token_count_not_a_number", "id_not_a_string"],
+)
+def test_reply_with_the_wrong_shape_stays_out_of_the_error(body: dict[str, object], message: str) -> None:
+    raw_response: Final = httpx.Response(
+        200,
+        json=body,
+        request=httpx.Request("POST", "https://us-south.ml.cloud.ibm.com/ml/v1/text/rerank"),
+    )
+    logging_obj: Final = Logging(
+        model="watsonx/cross-encoder/ms-marco-minilm-l-12-v2",
+        messages=[],
+        stream=False,
+        call_type="rerank",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="watsonx-rerank-transform",
+        function_id="watsonx-rerank-transform",
+    )
+
+    with pytest.raises(ValueError, match=message) as raised:
+        IBMWatsonXRerankConfig().transform_rerank_response(
+            model="watsonx/cross-encoder/ms-marco-minilm-l-12-v2",
+            raw_response=raw_response,
+            model_response=RerankResponse(),
+            logging_obj=logging_obj,
+        )
+
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))

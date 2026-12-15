@@ -7,9 +7,17 @@ transformations for the Responses API.
 Source: litellm/llms/manus/responses/transformation.py
 """
 
+import traceback
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Final
 
+import httpx
+import pytest
 
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.manus.responses.transformation import ManusResponsesAPIConfig
+from litellm.llms.openai.common_utils import OpenAIError
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
 
@@ -70,3 +78,48 @@ def test_get_response_request_encodes_response_id():
 
     assert url == "https://api.manus.im/v1/responses/..%2F..%2Ffiles%3Fx%3D1%23frag"
     assert params == {}
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        pytest.param(
+            lambda reply, logging_obj: ManusResponsesAPIConfig().transform_response_api_response(
+                model="manus-1.6", raw_response=reply, logging_obj=logging_obj
+            ),
+            id="create",
+        ),
+        pytest.param(
+            lambda reply, logging_obj: ManusResponsesAPIConfig().transform_get_response_api_response(
+                raw_response=reply, logging_obj=logging_obj
+            ),
+            id="get",
+        ),
+    ],
+)
+def test_a_truncated_success_body_raises_without_echoing_the_reply(
+    transform: Callable[[httpx.Response, Logging], object],
+) -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"id": "resp_1", "output": [{"content": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="manus-1.6",
+        messages=[],
+        stream=False,
+        call_type="responses",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="manus-unparseable",
+        function_id="manus-unparseable",
+    )
+
+    with pytest.raises(OpenAIError) as raised:
+        transform(reply, logging_obj)
+
+    assert raised.value.status_code == 200
+    assert "200 response could not be parsed" in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))

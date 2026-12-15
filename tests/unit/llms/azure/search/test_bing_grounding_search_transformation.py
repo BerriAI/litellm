@@ -1,11 +1,17 @@
 import json, litellm
+import traceback
+from datetime import datetime
 from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
+
 import pytest
 
 from litellm.llms.azure.search.transformation import BingGroundingSearchConfig
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 REAL_FIXTURE = json.loads((Path(__file__).parent / "foundry_responses_web_search_fixture.json").read_text())
@@ -619,3 +625,28 @@ class TestBingGroundingSearchTransformation:
 
         # Grounding with Bing Search (G1 SKU): $14 per 1,000 transactions, https://www.microsoft.com/en-us/bing/apis, checked 2026-09-24
         assert response._hidden_params["response_cost"] == pytest.approx(0.014)
+
+
+def test_reply_that_fails_schema_validation_keeps_the_reply_text_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"output": "CANARY-REPLY-TEXT"}',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="bing_grounding",
+        messages=[],
+        stream=False,
+        call_type="search",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="unparseable-reply",
+        function_id="unparseable-reply",
+    )
+
+    with pytest.raises(BaseLLMException) as exc_info:
+        _config().transform_search_response(reply, logging_obj=logging_obj)
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

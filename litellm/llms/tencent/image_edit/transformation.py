@@ -10,6 +10,7 @@ from typing_extensions import override
 from litellm.images.utils import image_to_data_url
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.tencent.image_generation.transformation import (
     TOKENHUB_IMAGE_PARAMS,
     tokenhub_image_headers,
@@ -141,7 +142,7 @@ class TencentImageEditConfig(BaseImageEditConfig):
         if image_response is None:
             raise BaseLLMException(
                 status_code=raw_response.status_code,
-                message=raw_response.text,
+                message=unparseable_response_message(raw_response, "not a TokenHub image response"),
                 headers=raw_response.headers,
-            )
+            ) from None
         return image_response

@@ -1,4 +1,6 @@
 import json
+import traceback
+from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -7,6 +9,7 @@ import pytest
 
 
 from litellm.llms.vertex_ai.common_utils import VertexAIError
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.vertex_ai.vertex_ai_partner_models.llama.transformation import (
     VertexAILlama3Config,
     VertexAILlama3StreamingHandler,
@@ -296,3 +299,42 @@ class TestVertexAILlama3StreamingHandler:
         }
         result = handler.chunk_parser(chunk)
         assert result.choices[0].delta.role == "assistant"
+
+
+_CANARY: Final = "CANARY-REPLY-TEXT"
+
+
+def test_transform_response_keeps_an_unparseable_reply_out_of_the_error() -> None:
+    truncated: Final = httpx.Response(
+        200,
+        content=f'{{"id": "c1", "choices": [{{"index": 0, "message": {{"content": "{_CANARY}'.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="vertex_ai/meta/llama-4-maverick-17b-128e-instruct-maas",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="call-id",
+        function_id="function-id",
+    )
+
+    with pytest.raises(VertexAIError) as exc_info:
+        VertexAILlama3Config().transform_response(
+            model="meta/llama-4-maverick-17b-128e-instruct-maas",
+            raw_response=truncated,
+            model_response=ModelResponse(),
+            logging_obj=logging_obj,
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "200 response could not be parsed" in str(exc_info.value)
+    assert _CANARY not in str(exc_info.value)
+    assert _CANARY not in "".join(traceback.format_exception(exc_info.value))

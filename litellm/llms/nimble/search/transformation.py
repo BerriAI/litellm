@@ -20,6 +20,7 @@ from litellm.llms.base_llm.search.transformation import (
     SearchResponse,
     SearchResult,
 )
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -188,10 +189,10 @@ class NimbleSearchConfig(BaseSearchConfig):
             parsed: Final = _NimbleSearchResponse.model_validate_json(raw_response.content)
         except ValidationError as e:
             raise self.get_error_class(
-                error_message=f"response does not match the documented /v2/search schema: {e}",
+                error_message=f"response does not match the documented /v2/search schema: {parse_failure_reason(e)}",
                 status_code=raw_response.status_code,
                 headers=dict(raw_response.headers),
-            )
+            ) from None
 
         return SearchResponse(
             results=[

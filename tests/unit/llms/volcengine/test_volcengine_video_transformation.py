@@ -1,7 +1,8 @@
 import base64
 import io
 import json
-from collections.abc import Mapping
+import traceback
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final, cast
 from unittest.mock import Mock
@@ -1257,3 +1258,48 @@ def test_aspect_ratio_preserves_native_ratio_precedence_over_size(drop_params: b
     assert config.map_openai_params(
         cast(VideoCreateOptionalRequestParams, {"size": "1280x720", "ratio": "9:16"}), SEEDANCE_2_5, drop_params,
     ) == {"ratio": "9:16", "resolution": "720p"}
+
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda reply: VolcEngineVideoConfig().transform_video_create_response(
+            model=SEEDANCE_2_5,
+            raw_response=reply,
+            logging_obj=None,  # pyright: ignore[reportArgumentType]  # the transform only reads litellm_params off it
+            custom_llm_provider="volcengine",
+            request_data={},
+        ),
+        lambda reply: VolcEngineVideoConfig().transform_video_status_retrieve_response(
+            raw_response=reply,
+            logging_obj=None,  # pyright: ignore[reportArgumentType]  # the transform only reads litellm_params off it
+            custom_llm_provider="volcengine",
+        ),
+        lambda reply: VolcEngineVideoConfig().transform_video_list_response(
+            raw_response=reply,
+            logging_obj=None,  # pyright: ignore[reportArgumentType]  # the transform only reads litellm_params off it
+            custom_llm_provider="volcengine",
+        ),
+    ],
+    ids=["create", "poll", "list"],
+)
+def test_an_unreadable_task_reply_is_left_out_of_the_error(transform: Callable[[httpx.Response], object]) -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=json.dumps(
+            {"id": [_REPLY_TEXT], "status": "queued", "items": [{"id": [_REPLY_TEXT], "status": "queued"}]}
+        ).encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("GET", TASKS_URL),
+    )
+
+    with pytest.raises(VolcEngineVideoError) as exc_info:
+        transform(reply)
+
+    assert exc_info.value.status_code == 502
+    assert str(exc_info.value).startswith("Unexpected Volcengine video response: ValidationError")
+    assert _REPLY_TEXT not in str(exc_info.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(exc_info.value))

@@ -1,5 +1,7 @@
 import json
+import traceback
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,6 +15,7 @@ from pydantic import TypeAdapter
 
 import litellm
 import litellm.main
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.multimodal_embeddings.transformation import (
     VertexAIMultimodalEmbeddingConfig,
@@ -313,3 +316,34 @@ async def test_multimodal_embedding_sends_identity_labels_a_caller_cannot_forge(
 
     assert body["instances"] == TODAYS_INSTANCES
     assert list(SENT_LABELS.validate_python(body["labels"]).items()) == list(expected_labels)
+
+
+def test_transform_embedding_response_without_predictions_names_the_field_without_echoing_the_reply():
+    with pytest.raises(litellm.InternalServerError) as exc_info:
+        VertexAIMultimodalEmbeddingConfig().transform_embedding_response(
+            model="multimodalembedding@001",
+            raw_response=httpx.Response(
+                200,
+                json={"deployedModelId": "CANARY-REPLY-TEXT"},
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
+            model_response=litellm.EmbeddingResponse(),
+            logging_obj=Logging(
+                model="multimodalembedding@001",
+                messages=[],
+                stream=False,
+                call_type="embedding",
+                start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                litellm_call_id="vertex-multimodal-embedding",
+                function_id="vertex-multimodal-embedding",
+            ),
+            api_key=None,
+            request_data={"instances": [{"text": "hello"}]},
+            optional_params={},
+            litellm_params={},
+        )
+
+    assert exc_info.value.status_code == 500
+    assert "'predictions'" in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

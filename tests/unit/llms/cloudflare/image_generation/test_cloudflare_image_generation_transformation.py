@@ -1,4 +1,5 @@
 import base64
+import traceback
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -166,3 +167,24 @@ def test_response_without_an_image_reports_the_cloudflare_error_text():
     )
     with pytest.raises(BaseLLMException, match="prompt was flagged"):
         _transform(response)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"result": {"description": "CANARY-REPLY-TEXT',
+        b'{"result": {"description": "CANARY-REPLY-TEXT"}, "success": true, "errors": []}',
+    ],
+)
+def test_reply_without_an_image_keeps_the_reply_text_out_of_the_error(body: bytes):
+    response: Final = httpx.Response(
+        200,
+        content=body,
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    with pytest.raises(BaseLLMException, match="returned no image") as raised:
+        _transform(response)
+    assert raised.value.status_code == 502
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))

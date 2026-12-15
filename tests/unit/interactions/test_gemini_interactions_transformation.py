@@ -8,6 +8,10 @@ Covers:
 - transform_request: response_mime_type coalescing, image_config migration
 """
 
+import traceback
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -16,6 +20,7 @@ import pytest
 from litellm.interactions.litellm_responses_transformation.streaming_iterator import (
     LiteLLMResponsesInteractionsStreamingIterator,
 )
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.gemini.common_utils import GeminiError
 from litellm.llms.gemini.interactions.transformation import (
     GoogleAIStudioInteractionsConfig,
@@ -640,3 +645,50 @@ class TestTransformRequestSchemaCoalescing:
                 litellm_params=GenericLiteLLMParams(),
                 headers={},
             )
+
+
+_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda config, raw, logging_obj: config.transform_response(
+            model="gemini-2.5-flash", raw_response=raw, logging_obj=logging_obj
+        ),
+        lambda config, raw, logging_obj: config.transform_get_interaction_response(
+            raw_response=raw, logging_obj=logging_obj
+        ),
+        lambda config, raw, logging_obj: config.transform_cancel_interaction_response(
+            raw_response=raw, logging_obj=logging_obj
+        ),
+    ],
+    ids=["create", "get", "cancel"],
+)
+def test_unparseable_2xx_interaction_keeps_the_reply_out_of_the_error(
+    config: GoogleAIStudioInteractionsConfig,
+    transform: Callable[[GoogleAIStudioInteractionsConfig, httpx.Response, Logging], object],
+) -> None:
+    raw_response: Final = httpx.Response(
+        200,
+        content=f'{{"id": "interaction-1", "outputs": [{{"text": "{_REPLY_TEXT}'.encode(),
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="gemini-2.5-flash",
+        messages=[{"role": "user", "content": "Hi"}],
+        stream=False,
+        call_type="interactions",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="gemini-interactions-transform",
+        function_id="gemini-interactions-transform",
+    )
+
+    with pytest.raises(GeminiError) as raised:
+        transform(config, raw_response, logging_obj)
+
+    assert raised.value.status_code == 200
+    assert "could not be parsed" in str(raised.value)
+    assert _REPLY_TEXT not in str(raised.value)
+    assert _REPLY_TEXT not in "".join(traceback.format_exception(raised.value))

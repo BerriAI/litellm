@@ -142,7 +142,7 @@ def provider_usage_or_none(value: object) -> Mapping[str, object] | None:
 
 
 class RerankResponse(LiteLLMBaseModel):  # frozen-ok: existing conversion updates supplied response objects in place
-    model_config = ConfigDict(validate_by_name=True)
+    model_config = ConfigDict(validate_by_name=True, hide_input_in_errors=True)
 
     id: str | None = None
     results: list[RerankResponseResult] | None = None  # Contains index and relevance_score

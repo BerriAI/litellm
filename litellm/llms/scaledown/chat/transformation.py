@@ -11,6 +11,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
@@ -64,7 +65,7 @@ class ScaleDownError(BaseLLMException):
 
 def _reject(message: str, status_code: int = 400) -> NoReturn:
     """The single place this adapter raises its own errors."""
-    raise ScaleDownError(status_code=status_code, message=message)
+    raise ScaleDownError(status_code=status_code, message=message) from None
 
 
 class ScaleDownChatConfig(BaseConfig):
@@ -226,9 +227,9 @@ class ScaleDownChatConfig(BaseConfig):
     ) -> ModelResponse:
         try:
             raw: Final = JSON_OBJECT.validate_json(raw_response.content)
-        except ValueError:
+        except ValueError as e:
             _reject(
-                f"ScaleDown returned a non-JSON response: {raw_response.text[:500]}",
+                f"ScaleDown returned a non-JSON response: {unparseable_response_message(raw_response, e)[:500]}",
                 raw_response.status_code if raw_response.is_error else 502,
             )
 
@@ -571,7 +572,7 @@ def _native_response(
     """
     if not isinstance(raw, Mapping) or not raw:
         _reject(
-            f"ScaleDown '{operation}' returned an empty or malformed response: {json.dumps(raw)[:500]}",
+            f"ScaleDown '{operation}' returned an empty or malformed {type(raw).__name__} response",
             500,
         )
 
@@ -603,7 +604,7 @@ def _native_response(
 def _decisions_response(operation: str, raw: JsonValue, model_response: ModelResponse) -> ModelResponse:
     answers: Final = raw.get("answers") if isinstance(raw, Mapping) else None
     if answers is None:
-        _reject(f"ScaleDown decisions response contained no answers: {json.dumps(raw)[:500]}", 500)
+        _reject("ScaleDown decisions response contained no answers", 500)
 
     model_response.id = f"chatcmpl-{uuid.uuid4().hex}"  # rebind-ok: LiteLLM fills the response object it passes in
     model_response.created = int(time.time())  # rebind-ok: LiteLLM fills the response object it passes in

@@ -1,3 +1,4 @@
+import traceback
 from datetime import datetime
 from io import BufferedReader, BytesIO
 from pathlib import Path
@@ -11,6 +12,7 @@ from litellm import image_edit
 from litellm.images.utils import ImageEditRequestUtils
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.azure.image_edit.transformation import AzureImageEditConfig
+from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.image_edit.transformation import OpenAIImageEditConfig
 from litellm.types.router import GenericLiteLLMParams
 
@@ -680,3 +682,32 @@ async def test_aimage_edit_reads_path_uploads_into_multipart_files(tmp_path: Pat
     assert b'name="markup"; filename="' + expected_markup_name + b'"' in body
     assert body.count(png) == 3
     assert str(tmp_path).encode() not in body
+
+
+def test_transform_image_edit_response_keeps_a_truncated_reply_out_of_the_error(
+    image_edit_config: OpenAIImageEditConfig,
+) -> None:
+    logging_obj: Final = Logging(
+        model="gpt-image-2",
+        messages=[],
+        stream=False,
+        call_type="image_edit",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="edit",
+        function_id="edit",
+    )
+    with pytest.raises(OpenAIError) as exc_info:
+        image_edit_config.transform_image_edit_response(
+            model="gpt-image-2",
+            raw_response=httpx.Response(
+                200,
+                content=b'{"data": [{"revised_prompt": "CANARY-REPLY-TEXT',
+                headers={"content-type": "application/json"},
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
+            logging_obj=logging_obj,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

@@ -8,6 +8,9 @@ truncate. Two defects are covered here:
 """
 
 import json
+import traceback
+from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -15,6 +18,8 @@ import pytest
 from pydantic import ValidationError
 
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.nvidia_nim.rerank.ranking_transformation import (
     NvidiaNimRankingConfig,
 )
@@ -325,3 +330,33 @@ def test_map_cohere_rerank_params_passes_provider_params_through_and_maps_top_n(
         "top_k": 1,
         "truncate": "END",
     }
+
+
+def test_transform_rerank_response_unparseable_reply_stays_out_of_the_error():
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    with pytest.raises(BaseLLMException) as raised:
+        NvidiaNimRerankConfig().transform_rerank_response(
+            model="nvidia/llama-3_2-nv-rerankqa-1b-v2",
+            raw_response=httpx.Response(
+                200,
+                content=f'{{"rankings": [{{"index": 0, "text": "{reply_text}'.encode(),
+                headers={"content-type": "application/json"},
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
+            model_response=RerankResponse(),
+            logging_obj=Logging(
+                model="nvidia/llama-3_2-nv-rerankqa-1b-v2",
+                messages=[],
+                stream=False,
+                call_type="rerank",
+                start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                litellm_call_id="nvidia-nim-rerank-transform",
+                function_id="nvidia-nim-rerank-transform",
+            ),
+            request_data={"passages": [{"text": "first"}]},
+        )
+
+    assert raised.value.status_code == 200
+    assert "could not be parsed" in str(raised.value)
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))

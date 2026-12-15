@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.databricks.agent.responses_output import (
     AgentResponse,
     DatabricksAgentResponsesIterator,
@@ -387,8 +388,11 @@ class DatabricksAgentConfig(BaseConfig):
         except ValidationError as e:
             raise DatabricksException(
                 status_code=502,
-                message=f"Databricks agent returned a response that is not a ResponsesAgent response: {e}",
-            )
+                message=(
+                    "Databricks agent returned a response that is not a ResponsesAgent response: "
+                    f"{parse_failure_reason(e)}"
+                ),
+            ) from None
 
         content: Final = output_text(agent_response.output)
         message: Final = Message(

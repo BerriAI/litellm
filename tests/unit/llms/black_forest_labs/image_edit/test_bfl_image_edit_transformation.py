@@ -8,14 +8,17 @@ since polling logic was moved to the handler.
 import base64
 import json
 import time
+import traceback
+from datetime import datetime, timezone
 from io import BytesIO
-from typing import Dict, List
+from typing import Dict, Final, List
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
 
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.black_forest_labs.image_edit import (
     transformation as bfl_transformation,
 )
@@ -375,3 +378,30 @@ async def test_async_transform_image_edit_request_downloads_only_the_first_url_o
 
     assert fetched == ["https://cdn.example/a.png"]
     assert base64.b64decode(data["input_image"]) == b"first-bytes"
+
+
+def test_polled_result_that_fails_validation_stays_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    raw_response: Final = httpx.Response(
+        200,
+        json={"status": "Ready", "result": {"sample": [reply_text]}},
+        request=httpx.Request("GET", "https://api.bfl.ai/v1/get_result"),
+    )
+    logging_obj: Final = Logging(
+        model="flux-kontext-pro",
+        messages=[],
+        stream=False,
+        call_type="image_edit",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="bfl-image-edit-transform",
+        function_id="bfl-image-edit-transform",
+    )
+
+    with pytest.raises(BlackForestLabsError, match="200 response could not be parsed") as raised:
+        BlackForestLabsImageEditConfig().transform_image_edit_response(
+            model="flux-kontext-pro", raw_response=raw_response, logging_obj=logging_obj
+        )
+
+    assert raised.value.status_code == 500
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))

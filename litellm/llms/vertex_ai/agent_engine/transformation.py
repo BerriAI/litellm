@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.llms.vertex_ai.agent_engine.sse_iterator import (
     VertexAgentEngineResponseIterator,
@@ -346,11 +347,11 @@ class VertexAgentEngineConfig(BaseConfig, VertexBase):
             return model_response
 
         except Exception as e:
-            verbose_logger.error("Error processing Vertex Agent Engine response: %s", e)
+            verbose_logger.error("Error processing Vertex Agent Engine response: %s", parse_failure_reason(e))
             raise VertexAgentEngineError(
-                message=f"Error processing response: {e}",
+                message=f"Error processing response: {parse_failure_reason(e)}",
                 status_code=raw_response.status_code,
-            )
+            ) from None
 
     def get_streaming_response(
         self,

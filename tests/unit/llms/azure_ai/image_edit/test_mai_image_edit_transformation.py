@@ -1,6 +1,8 @@
 import io
 import re
+import traceback
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs
@@ -10,6 +12,7 @@ import pytest
 
 import litellm
 from litellm.images.utils import ImageEditRequestUtils
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.azure_ai.image_edit import (
     AzureFoundryMAIImageEditConfig,
     get_azure_ai_image_edit_config,
@@ -18,6 +21,7 @@ from litellm.llms.azure_ai.image_generation.mai_transformation import (
     AzureFoundryMAIImageGenerationConfig,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.openai.common_utils import OpenAIError
 
 
 class TestAzureMAIImageEdit:
@@ -235,3 +239,30 @@ def test_mai_validate_environment_with_entra_token(monkeypatch, no_ambient_azure
     )
 
     assert headers == {"Authorization": "Bearer entra-token"}
+
+
+def test_edit_reply_that_fails_to_parse_keeps_the_reply_text_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"data": [{"b64_json": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="azure_ai/MAI-Image-2.5",
+        messages=[],
+        stream=False,
+        call_type="image_edit",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="unparseable-reply",
+        function_id="unparseable-reply",
+    )
+
+    with pytest.raises(OpenAIError) as exc_info:
+        AzureFoundryMAIImageEditConfig().transform_image_edit_response(
+            model="MAI-Image-2.5", raw_response=reply, logging_obj=logging_obj
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

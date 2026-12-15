@@ -325,8 +325,8 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 if not isinstance(response, BaseModel):
                     raise AzureOpenAIError(
                         status_code=500,
-                        message=f"Unexpected response from Azure: {response!r:.500}",
-                    )
+                        message="Unexpected response from Azure: not a chat completion",
+                    ) from None
                 stringified_response: Final = model_dump_provider_response(response)
                 ## LOGGING
                 logging_obj.post_call(
@@ -421,8 +421,8 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             if not isinstance(response, BaseModel):
                 raise AzureOpenAIError(
                     status_code=500,
-                    message=f"Unexpected response from Azure: {response!r:.500}",
-                )
+                    message="Unexpected response from Azure: not a chat completion",
+                ) from None
             stringified_response: Final = model_dump_provider_response(response)
             logging_obj.post_call(
                 input=data["messages"],
@@ -682,8 +682,8 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             if isinstance(response, str):
                 raise AzureOpenAIError(
                     status_code=raw_response.status_code or 500,
-                    message=f"Unexpected string response from Azure: {response[:500]}",
-                )
+                    message="Unexpected string response from Azure instead of an embedding response",
+                ) from None
             stringified_response: Final = response.model_dump()
 
             ## LOGGING
@@ -789,8 +789,8 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             if isinstance(response, str):
                 raise AzureOpenAIError(
                     status_code=raw_response.status_code or 500,
-                    message=f"Unexpected string response from Azure: {response[:500]}",
-                )
+                    message="Unexpected string response from Azure instead of an embedding response",
+                ) from None
             ## LOGGING
             logging_obj.post_call(
                 input=input,

@@ -1,6 +1,8 @@
 import json
+import traceback
 from collections.abc import Callable
 from copy import deepcopy
+from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +15,8 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm.constants import AZURE_DEFAULT_RESPONSES_API_VERSION
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.azure.common_utils import AzureOpenAIError
 from litellm.llms.azure.responses.o_series_transformation import (
     AzureOpenAIOSeriesResponsesAPIConfig,
 )
@@ -1987,3 +1991,30 @@ def test_azure_reasoning_replay_drops_status_always_and_content_under_drop_param
 
     assert request["input"] == [replayable if drop_params else {**replayable, "content": saved_content}]
     assert history == original
+
+
+def test_cancel_reply_that_fails_to_parse_keeps_the_reply_text_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"id": "resp_1", "status": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="azure/responses-deployment",
+        messages=[],
+        stream=False,
+        call_type="cancel_responses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="unparseable-reply",
+        function_id="unparseable-reply",
+    )
+
+    with pytest.raises(AzureOpenAIError) as exc_info:
+        AzureOpenAIResponsesAPIConfig().transform_cancel_response_api_response(
+            raw_response=reply, logging_obj=logging_obj
+        )
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

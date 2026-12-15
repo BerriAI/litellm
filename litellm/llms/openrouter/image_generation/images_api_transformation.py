@@ -12,6 +12,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm.litellm_core_utils.url_utils import ensure_api_route
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.openrouter.common_utils import OpenRouterException
 from litellm.llms.openrouter.image_generation.transformation import OpenRouterImageGenerationConfig
 from litellm.secret_managers.main import get_secret_str
@@ -174,9 +175,9 @@ class OpenRouterImagesAPIGenerationConfig(OpenRouterImageGenerationConfig):
             )
         except (ValueError, TypeError, AttributeError) as e:
             raise OpenRouterException(
-                message=f"Error transforming OpenRouter image generation response: {e}",
+                message=f"Error transforming OpenRouter image generation response: {parse_failure_reason(e)}",
                 status_code=500,
                 headers={},
-            )
+            ) from None
 
         return model_response

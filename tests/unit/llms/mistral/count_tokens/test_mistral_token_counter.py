@@ -1,4 +1,5 @@
 import json
+import logging
 from collections.abc import Mapping
 from typing import Final
 
@@ -8,6 +9,7 @@ import respx
 from pydantic import JsonValue, TypeAdapter
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.llms.anthropic.messages.adapters.transformation import AnthropicAdapter
 from litellm.llms.mistral.chat.transformation import MistralConfig
@@ -1275,3 +1277,31 @@ async def test_anthropic_count_rejects_an_unknown_tool_choice_before_calling_mis
     assert result is not None
     assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
     assert not route.called
+
+
+@pytest.mark.asyncio
+async def test_count_reply_without_integer_input_tokens_falls_back_without_logging_the_reply(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with respx.mock, caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            respx.post(COUNT_URL).mock(
+                return_value=httpx.Response(
+                    200, json={"object": "response.input_tokens", "input_tokens": "CANARY-REPLY-TEXT"}
+                )
+            )
+            result: Final = await MistralTokenCounter().count_tokens(
+                model_to_use="mistral-large-4",
+                messages=[{"role": "user", "content": "Hello"}],
+                contents=None,
+                deployment={"litellm_params": {"api_key": "test-key"}},
+                request_model="mistral/mistral-large-4",
+            )
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    assert result is None
+    assert "Mistral count response had no integer input_tokens (got str), falling back to local" in caplog.messages
+    assert "CANARY-REPLY-TEXT" not in caplog.text

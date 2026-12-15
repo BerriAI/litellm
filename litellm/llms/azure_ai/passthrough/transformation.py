@@ -23,6 +23,7 @@ from litellm.llms.base_llm.passthrough.transformation import (
     relayed_body,
     strip_leading_model_segment,
 )
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.llms.cohere.embed.transformation import (
     CohereEmbeddingRowShape,
     CohereImageTokenBilling,
@@ -207,7 +208,9 @@ class AzureAIPassthroughConfig(AzureFoundryModelInfo, BasePassthroughConfig):
             ocr_response: Final = OCRResponse.model_validate(result) if result is not None else None
         except (ValueError, RuntimeError) as error:
             verbose_logger.warning(
-                "azure_ai passthrough: OCR body from %s is not costable: %s", httpx_response.request.url, error
+                "azure_ai passthrough: OCR body from %s is not costable: %s",
+                httpx_response.request.url,
+                parse_failure_reason(error),
             )
             return None
         if ocr_response is None:

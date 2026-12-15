@@ -483,7 +483,10 @@ class MistralTokenCounter(BaseTokenCounter):
         else:
             input_tokens: Final = None if result is None else decoded_json_object(result).get("input_tokens")
             if not isinstance(input_tokens, int) or isinstance(input_tokens, bool):
-                verbose_logger.warning("Mistral count response had no input_tokens, falling back to local: %s", result)
+                verbose_logger.warning(
+                    "Mistral count response had no integer input_tokens (got %s), falling back to local",
+                    type(input_tokens).__name__,
+                )
                 return None
             return TokenCountResponse.model_validate(
                 {

@@ -1,6 +1,6 @@
 import json
 import traceback
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -8,6 +8,8 @@ import httpx
 import litellm
 import pytest
 
+from litellm.llms.triton.common_utils import TritonError
+from litellm.llms.triton.completion.transformation import TritonGenerateConfig, TritonInferConfig
 from litellm.llms.triton.embedding.transformation import TritonEmbeddingConfig
 
 
@@ -305,3 +307,57 @@ def test_triton_generate_raw_request(monkeypatch, respx_mock):
         )
     except Exception as e:
         pytest.fail(f"Error occurred: {e}")
+
+
+def _generate(reply: httpx.Response) -> object:
+    return TritonGenerateConfig().transform_response(
+        model="triton-model",
+        raw_response=reply,
+        model_response=litellm.ModelResponse(),
+        logging_obj=None,
+        request_data={},
+        messages=[],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+
+def _infer(reply: httpx.Response) -> object:
+    return TritonInferConfig().transform_response(
+        model="triton-model",
+        raw_response=reply,
+        model_response=litellm.ModelResponse(),
+        logging_obj=None,
+        request_data={},
+        messages=[],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+
+def _embed(reply: httpx.Response) -> object:
+    return TritonEmbeddingConfig().transform_embedding_response(
+        model="triton-model",
+        raw_response=reply,
+        model_response=litellm.EmbeddingResponse(),
+        logging_obj=None,
+    )
+
+
+@pytest.mark.parametrize("transform", [_generate, _infer, _embed], ids=["generate", "infer", "embedding"])
+def test_unparseable_reply_is_left_out_of_the_error(transform: Callable[[httpx.Response], object]) -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"text_output": "CANARY-REPLY-TEXT',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+
+    with pytest.raises(TritonError) as exc_info:
+        transform(reply)
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

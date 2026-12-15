@@ -6,6 +6,7 @@ import httpx
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.extraction import ExtractionRequestBody, ExtractionResponse
 
@@ -68,14 +69,17 @@ class BaseExtractionConfig(ABC):
         custom_llm_provider: str,
         raw_response: httpx.Response,
     ) -> ExtractionResponse:
-        payload: Final[object] = _PAYLOAD_ADAPTER.validate_json(raw_response.content)
         try:
+            payload: Final[object] = _PAYLOAD_ADAPTER.validate_json(raw_response.content)
             return _RESPONSE_ADAPTER.validate_python(self.unwrap_response(payload))
         except ValidationError as error:
             raise BaseLLMException(
                 status_code=500,
-                message=f"Extraction provider '{custom_llm_provider}' returned an unexpected response: {error}",
-            ) from error
+                message=(
+                    f"Extraction provider '{custom_llm_provider}' returned an unexpected response: "
+                    f"{parse_failure_reason(error)}"
+                ),
+            ) from None
 
     def get_error_class(
         self,

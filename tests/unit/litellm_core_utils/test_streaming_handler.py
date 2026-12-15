@@ -7,6 +7,7 @@ import queue
 import sys
 import threading
 import time
+import traceback
 from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
@@ -6054,7 +6055,7 @@ def test_dispatch_text_completion_codestral_requires_string(
     is a programming error and must surface loudly."""
     initialized_custom_stream_wrapper.custom_llm_provider = "text-completion-codestral"
 
-    with pytest.raises(ValueError, match="chunk is not a string: \\{'not': 'a string'\\}"):
+    with pytest.raises(ValueError, match=r"^chunk is not a string: dict$"):
         _run_dispatch(initialized_custom_stream_wrapper, {"not": "a string"})
 
 
@@ -12564,3 +12565,104 @@ async def test_async_stream_end_logs_a_provider_billed_stream_when_the_client_di
 
     assert client_scope.cancel_called
     assert len(recorder.responses) == 1
+
+
+_STREAM_REPLY_TEXT: Final = "CANARY-REPLY-TEXT"
+
+
+@dataclass(frozen=True, slots=True)
+class _FinishReasonName:
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class _VertexCandidate:
+    finish_reason: _FinishReasonName
+    content: str
+
+
+@dataclass(frozen=True, slots=True)
+class _SafetyBlockedVertexChunk:
+    candidates: tuple[_VertexCandidate, ...]
+
+    @property
+    def text(self) -> str:
+        raise ValueError("Multiple content parts are not supported.")
+
+
+def _error_finish_chunk(content: str) -> ChatCompletionChunk:
+    return ChatCompletionChunk.construct(
+        id="chatcmpl-canary",
+        object="chat.completion.chunk",
+        created=1741037890,
+        model="test-model",
+        choices=[{"index": 0, "delta": {"content": content}, "finish_reason": "error"}],
+    )
+
+
+@pytest.mark.parametrize(
+    ("custom_llm_provider", "chunks", "names_the_failure"),
+    [
+        ("nlp_cloud", [f'{{"generated_text": "{_STREAM_REPLY_TEXT}'], "An unknown error occurred with the stream"),
+        (
+            "aleph_alpha",
+            [f'{{"completions": [{{"text": "{_STREAM_REPLY_TEXT}"}}]}}'.encode()],
+            "Unable to parse response. KeyError",
+        ),
+        ("replicate", [f"{_STREAM_REPLY_TEXT} output"], "Unable to parse response. TypeError"),
+        ("triton", [[_STREAM_REPLY_TEXT]], "Unable to parse response. Unexpected chunk type: list"),
+        ("text-completion-codestral", [[_STREAM_REPLY_TEXT]], "chunk is not a string: list"),
+        (
+            "vertex_ai",
+            [_SafetyBlockedVertexChunk((_VertexCandidate(_FinishReasonName("SAFETY"), _STREAM_REPLY_TEXT),))],
+            "The response was blocked by VertexAI",
+        ),
+        ("openai", [_error_finish_chunk(_STREAM_REPLY_TEXT)], "finish_reason: error"),
+        (
+            "openai",
+            [_make_chunk(_STREAM_REPLY_TEXT) for _ in range(litellm.REPEATED_STREAMING_CHUNK_LIMIT + 1)],
+            "repeating the same chunk",
+        ),
+    ],
+    ids=[
+        "nlp_cloud",
+        "aleph_alpha",
+        "replicate",
+        "triton",
+        "codestral",
+        "vertex_ai_safety",
+        "finish_reason_error",
+        "repeated",
+    ],
+)
+def test_stream_chunk_that_fails_keeps_the_reply_out_of_the_error(
+    custom_llm_provider: str, chunks: list[object], names_the_failure: str
+) -> None:
+    logging_obj: Final = Logging(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id=f"canary-stream-{custom_llm_provider}",
+        function_id=f"canary-stream-{custom_llm_provider}",
+    )
+    logging_obj.update_environment_variables(
+        model="test-model",
+        optional_params={},
+        litellm_params=get_litellm_params(custom_llm_provider=custom_llm_provider),
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=iter(chunks),
+        model="test-model",
+        logging_obj=logging_obj,
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    with pytest.raises(MidStreamFallbackError) as raised:
+        list(wrapper)
+
+    assert _STREAM_REPLY_TEXT not in str(raised.value)
+    assert _STREAM_REPLY_TEXT not in "".join(traceback.format_exception(raised.value))
+    assert names_the_failure in str(raised.value)
+    assert raised.value.status_code == 500

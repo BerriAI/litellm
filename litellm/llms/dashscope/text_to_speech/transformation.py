@@ -17,6 +17,7 @@ from litellm.llms.base_llm.text_to_speech.transformation import (
     BaseTextToSpeechConfig,
     TextToSpeechRequestData,
 )
+from litellm.llms.base_llm.unparseable_response import parse_failure_reason, unparseable_response_message
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -120,9 +121,9 @@ def _speech_response(raw_response: httpx.Response) -> _SpeechResponse:
     except ValidationError as e:
         raise DashScopeError(
             status_code=502,
-            message=f"Unexpected DashScope text-to-speech response: {e}",
+            message=f"Unexpected DashScope text-to-speech response: {parse_failure_reason(e)}",
             headers=raw_response.headers,
-        ) from e
+        ) from None
 
 
 def _https_on_aliyun(url: str) -> str:
@@ -137,7 +138,9 @@ def _audio_url(raw_response: httpx.Response) -> tuple[str, _Usage | None]:
     if parsed.output is None:
         raise DashScopeError(
             status_code=max(raw_response.status_code, 400),
-            message=parsed.message or parsed.code or raw_response.text,
+            message=parsed.message
+            or parsed.code
+            or unparseable_response_message(raw_response, "no audio in the response"),
             headers=raw_response.headers,
         )
     return _https_on_aliyun(parsed.output.audio.url), parsed.usage

@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     safe_convert_created_field,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig, list_input_items_query_params
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
@@ -261,8 +262,10 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
             raw_response_json: Final = self._parsed_response_body(raw_response)
             if "created_at" in raw_response_json:
                 raw_response_json["created_at"] = safe_convert_created_field(raw_response_json["created_at"])
-        except Exception:
-            raise VolcEngineError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise VolcEngineError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         raw_response_headers: Final = dict(raw_response.headers)
         processed_headers: Final = process_response_headers(raw_response_headers)
@@ -300,8 +303,10 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
     ) -> DeleteResponseResult:
         try:
             raw_response_json: Final = self._parsed_response_body(raw_response)
-        except Exception:
-            raise VolcEngineError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise VolcEngineError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
         try:
             return DeleteResponseResult.model_validate(raw_response_json)
         except Exception:
@@ -333,8 +338,10 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
     ) -> ResponsesAPIResponse:
         try:
             raw_response_json: Final = self._parsed_response_body(raw_response)
-        except Exception:
-            raise VolcEngineError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise VolcEngineError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         raw_response_headers: Final = dict(raw_response.headers)
         processed_headers: Final = process_response_headers(raw_response_headers)
@@ -370,8 +377,10 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
     ) -> dict[str, object]:
         try:
             return self._parsed_response_body(raw_response)
-        except Exception:
-            raise VolcEngineError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise VolcEngineError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
     #########################################################
     ########## CANCEL RESPONSE API TRANSFORMATION ##########
@@ -395,8 +404,10 @@ class VolcEngineResponsesAPIConfig(OpenAIResponsesAPIConfig):
     ) -> ResponsesAPIResponse:
         try:
             raw_response_json: Final = self._parsed_response_body(raw_response)
-        except Exception:
-            raise VolcEngineError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise VolcEngineError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         raw_response_headers: Final = dict(raw_response.headers)
         processed_headers: Final = process_response_headers(raw_response_headers)

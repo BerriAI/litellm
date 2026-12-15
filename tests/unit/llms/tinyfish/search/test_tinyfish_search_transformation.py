@@ -3,6 +3,7 @@ Tests for TinyFish Search API integration.
 """
 
 import os
+import traceback
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
@@ -10,6 +11,8 @@ import httpx
 import pytest
 
 import litellm
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.tinyfish.search.transformation import TinyfishSearchConfig
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 MOCK_TINYFISH_RESPONSE = {
@@ -334,3 +337,25 @@ def _vcr_outcome_gate(request, vcr):
     install_live_call_probe(request, vcr)
     yield
     record_vcr_outcome(request, vcr)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b'{"results": [{"title": "CANARY-REPLY-TEXT', b'{"results": "CANARY-REPLY-TEXT"}'],
+)
+def test_unparseable_search_reply_stays_out_of_the_error(body: bytes):
+    with pytest.raises(BaseLLMException) as exc_info:
+        TinyfishSearchConfig().transform_search_response(
+            raw_response=httpx.Response(
+                200,
+                content=body,
+                headers={"content-type": "application/json"},
+                request=httpx.Request("GET", "https://example.invalid"),
+            ),
+            logging_obj=None,
+        )
+
+    assert exc_info.value.status_code == 200
+    assert str(exc_info.value).startswith("TinyFish Search: ")
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))

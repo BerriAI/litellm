@@ -11,6 +11,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_generation.transformation import (
     BaseImageGenerationConfig,
 )
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -202,7 +203,7 @@ class TencentImageGenerationConfig(BaseImageGenerationConfig):
         if image_response is None:
             raise BaseLLMException(
                 status_code=raw_response.status_code,
-                message=raw_response.text,
+                message=unparseable_response_message(raw_response, "not a TokenHub image response"),
                 headers=raw_response.headers,
-            )
+            ) from None
         return image_response

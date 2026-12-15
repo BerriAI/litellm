@@ -1,3 +1,4 @@
+import traceback
 from datetime import datetime, timezone
 from typing import Final
 
@@ -5,6 +6,7 @@ import httpx
 import pytest
 
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.huggingface.common_utils import HuggingFaceError
 from litellm.llms.huggingface.embedding.transformation import HuggingFaceEmbeddingConfig
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
@@ -149,3 +151,51 @@ def test_tgi_estimated_usage_leaves_out_the_audio_it_never_sends() -> None:
         )
 
     assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)
+
+
+def test_tgi_unparseable_reply_stays_out_of_the_error() -> None:
+    reply_text: Final = "CANARY-REPLY-TEXT"
+    with pytest.raises(HuggingFaceError) as raised:
+        HuggingFaceEmbeddingConfig().transform_response(
+            model="tgi-endpoint",
+            raw_response=httpx.Response(
+                200,
+                content=f'[{{"generated_text": "{reply_text}'.encode(),
+                headers={"content-type": "application/json"},
+                request=httpx.Request("POST", "https://example.invalid"),
+            ),
+            model_response=ModelResponse(),
+            logging_obj=Logging(
+                model="tgi-endpoint",
+                messages=[{"role": "user", "content": "Capital of France?"}],
+                stream=False,
+                call_type="completion",
+                start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                litellm_call_id="huggingface-transform",
+                function_id="huggingface-transform",
+            ),
+            request_data={"inputs": "Capital of France?"},
+            messages=[{"role": "user", "content": "Capital of France?"}],
+            optional_params={},
+            litellm_params={},
+            encoding=None,
+        )
+
+    assert raised.value.status_code == 200
+    assert "could not be parsed" in str(raised.value)
+    assert reply_text not in str(raised.value)
+    assert reply_text not in "".join(traceback.format_exception(raised.value))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"note": "CANARY-REPLY-TEXT"}, ["CANARY-REPLY-TEXT"]],
+    ids=["no_generated_text", "not_an_object"],
+)
+def test_tgi_reply_with_the_wrong_shape_stays_out_of_the_error(body: object) -> None:
+    with pytest.raises(HuggingFaceError, match=r"^response is not in expected format") as raised:
+        _transform(body)
+
+    assert raised.value.status_code == 422
+    assert "CANARY-REPLY-TEXT" not in str(raised.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(raised.value))

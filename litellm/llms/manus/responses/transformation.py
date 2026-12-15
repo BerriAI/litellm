@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     safe_convert_created_field,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
+from litellm.llms.base_llm.unparseable_response import unparseable_response_message
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.secret_managers.main import get_secret_str
@@ -194,8 +195,10 @@ class ManusResponsesAPIConfig(OpenAIResponsesAPIConfig):
             # Ensure created_at is set
             if "created_at" in raw_response_json:
                 raw_response_json["created_at"] = safe_convert_created_field(raw_response_json["created_at"])
-        except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         raw_response_headers: Final = dict(raw_response.headers)
         processed_headers: Final = process_response_headers(raw_response_headers)
@@ -286,8 +289,10 @@ class ManusResponsesAPIConfig(OpenAIResponsesAPIConfig):
             # Ensure created_at is set
             if "created_at" in raw_response_json:
                 raw_response_json["created_at"] = safe_convert_created_field(raw_response_json["created_at"])
-        except Exception:
-            raise OpenAIError(message=raw_response.text, status_code=raw_response.status_code)
+        except Exception as e:
+            raise OpenAIError(
+                message=unparseable_response_message(raw_response, e), status_code=raw_response.status_code
+            ) from None
 
         raw_response_headers: Final = dict(raw_response.headers)
         processed_headers: Final = process_response_headers(raw_response_headers)

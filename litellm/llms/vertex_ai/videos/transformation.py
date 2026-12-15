@@ -475,7 +475,7 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
 
         operation_name: Final = response_data.get("name")
         if not operation_name:
-            raise ValueError(f"No operation name in Veo response: {response_data}")
+            raise ValueError("No operation name in Veo response, it has no 'name' field") from None
 
         if custom_llm_provider:
             video_id = encode_video_id_with_provider(operation_name, custom_llm_provider, model)
@@ -853,7 +853,7 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
 
         operation_name: Final = response_data.get("name")
         if not operation_name:
-            raise ValueError(f"No operation name in Veo edit response: {response_data}")
+            raise ValueError("No operation name in Veo edit response, it has no 'name' field") from None
 
         model: Final = self.extract_model_from_operation_name(operation_name) or ""
 

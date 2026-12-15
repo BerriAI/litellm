@@ -1,9 +1,16 @@
 import json, litellm
+import traceback
+from datetime import datetime
+from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
 
 import pytest
 
 from litellm.llms.nimble.search.transformation import NimbleSearchConfig
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
@@ -385,3 +392,28 @@ class TestNimbleSearchTransformation:
             response = litellm.search(query="pricing check", search_provider="nimble")
 
         assert response._hidden_params["response_cost"] == pytest.approx(0.005)
+
+
+def test_reply_that_fails_schema_validation_keeps_the_reply_text_out_of_the_error() -> None:
+    reply: Final = httpx.Response(
+        200,
+        content=b'{"results": "CANARY-REPLY-TEXT"}',
+        headers={"content-type": "application/json"},
+        request=httpx.Request("POST", "https://example.invalid"),
+    )
+    logging_obj: Final = Logging(
+        model="nimble",
+        messages=[],
+        stream=False,
+        call_type="search",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="unparseable-reply",
+        function_id="unparseable-reply",
+    )
+
+    with pytest.raises(BaseLLMException) as exc_info:
+        _config().transform_search_response(reply, logging_obj=logging_obj)
+
+    assert exc_info.value.status_code == 200
+    assert "CANARY-REPLY-TEXT" not in str(exc_info.value)
+    assert "CANARY-REPLY-TEXT" not in "".join(traceback.format_exception(exc_info.value))
