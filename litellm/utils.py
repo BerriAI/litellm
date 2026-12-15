@@ -9472,13 +9472,13 @@ def _get_codex_reset_after_seconds(response_headers: Mapping[str, str]) -> int |
         _get_header_ci(response_headers, "x-codex-secondary-used-percent")
     )
 
+    exhausted_resets: list[int] = []
     if primary_used is not None and primary_used >= 100 and primary_reset is not None:
-        return primary_reset
+        exhausted_resets.append(primary_reset)
     if secondary_used is not None and secondary_used >= 100 and secondary_reset is not None:
-        return secondary_reset
-    if primary_reset is not None:
-        return primary_reset
-    return secondary_reset
+        exhausted_resets.append(secondary_reset)
+
+    return max(exhausted_resets) if exhausted_resets else None
 
 
 def _get_retry_after_from_exception_header(

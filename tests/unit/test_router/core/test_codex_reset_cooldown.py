@@ -28,6 +28,36 @@ def test_codex_secondary_reset_header_used_when_secondary_exhausted() -> None:
     assert _get_retry_after_from_exception_header(headers) == 449237
 
 
+def test_codex_both_windows_exhausted_returns_max_reset() -> None:
+    headers = {
+        "x-codex-primary-used-percent": "100",
+        "x-codex-secondary-used-percent": "100",
+        "x-codex-primary-reset-after-seconds": "4886",
+        "x-codex-secondary-reset-after-seconds": "449237",
+    }
+    assert _get_retry_after_from_exception_header(headers) == 449237
+
+
+def test_codex_neither_window_exhausted_returns_none_for_normal_cooldown() -> None:
+    headers = {
+        "x-codex-primary-used-percent": "25",
+        "x-codex-secondary-used-percent": "41",
+        "x-codex-primary-reset-after-seconds": "4886",
+        "x-codex-secondary-reset-after-seconds": "449237",
+    }
+    assert _get_retry_after_from_exception_header(headers) == -1
+
+    req = httpx.Request("POST", "https://chatgpt.com/backend-api/codex/responses")
+    resp = httpx.Response(429, headers=headers, request=req)
+    err = litellm.RateLimitError(
+        message="Too many concurrent requests",
+        llm_provider="chatgpt",
+        model="gpt-6.1-terra",
+        response=resp,
+    )
+    assert retry_after_seconds(err) is None
+
+
 def test_retry_after_header_takes_precedence_over_codex_headers() -> None:
     headers = {
         "retry-after": "12",
