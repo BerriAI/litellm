@@ -45,7 +45,7 @@ impl LiveRow {
     }
 }
 
-/// A row's string keys and the values JSON can hold. Other keys are left out, as values main could not price
+/// A row's string keys and the values JSON can hold. Other keys are left out, as values Python could not price
 pub(crate) fn row_fields(row: &Bound<'_, PyMapping>) -> PyResult<Fields> {
     Ok(row
         .items()?
@@ -57,6 +57,14 @@ pub(crate) fn row_fields(row: &Bound<'_, PyMapping>) -> PyResult<Fields> {
             Some((key.to_str().ok()?.to_owned(), json_from_py(&value).ok()?))
         })
         .collect())
+}
+
+/// The group the index lists a row under, its `litellm_provider` when that is a string
+pub(crate) fn provider(row: &Bound<'_, PyAny>) -> Option<String> {
+    row.cast::<PyDict>()
+        .ok()
+        .and_then(|row| row.get_item("litellm_provider").ok().flatten())
+        .and_then(|provider| provider.extract::<String>().ok())
 }
 
 impl LiveDict {
@@ -110,12 +118,7 @@ impl Rows for LiveDict {
                 let Ok(key) = key.extract::<String>() else {
                     continue;
                 };
-                let provider = row
-                    .cast::<PyDict>()
-                    .ok()
-                    .and_then(|row| row.get_item("litellm_provider").ok().flatten())
-                    .and_then(|provider| provider.extract::<String>().ok());
-                visit(&key, provider.as_deref());
+                visit(&key, provider(&row).as_deref());
             }
         });
     }

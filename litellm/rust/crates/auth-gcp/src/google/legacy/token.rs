@@ -87,7 +87,7 @@ impl HeldToken {
 
 /// A backwards-compat login: something that grants a Google access token.
 pub(crate) trait CompatLogin: Send + Sync + 'static {
-    fn token(&self) -> impl Future<Output = Result<SecretValue, GoogleLoginFailure>> + Send;
+    fn fetch_token(&self) -> impl Future<Output = Result<SecretValue, GoogleLoginFailure>> + Send;
 }
 
 /// A backwards-compat login, as the shared loader's token sources and as the source credentials
@@ -101,7 +101,7 @@ impl<T> std::fmt::Debug for Compat<T> {
 }
 
 impl<T: CompatLogin> GcpTokenSource for Compat<T> {
-    fn project_id(&self) -> GcpAuthFuture<'_, String> {
+    fn fetch_project_id(&self) -> GcpAuthFuture<'_, String> {
         Box::pin(async {
             Err(Error::CredentialAcquisition(ErrorDetail::Unresolved {
                 subject: "GCP resource project",
@@ -109,8 +109,8 @@ impl<T: CompatLogin> GcpTokenSource for Compat<T> {
         })
     }
 
-    fn token(&self) -> GcpAuthFuture<'_, SecretValue> {
-        Box::pin(async { self.0.token().await.map_err(Error::from) })
+    fn fetch_token(&self) -> GcpAuthFuture<'_, SecretValue> {
+        Box::pin(async { self.0.fetch_token().await.map_err(Error::from) })
     }
 }
 
@@ -119,7 +119,7 @@ impl<T: CompatLogin> CredentialsProvider for Compat<T> {
         &self,
         _extensions: Extensions,
     ) -> Result<CacheableResource<HeaderMap>, CredentialsError> {
-        let token = self.0.token().await.map_err(|failure| {
+        let token = self.0.fetch_token().await.map_err(|failure| {
             let transient = failure.exception == PythonException::Transport;
             CredentialsError::from_source(transient, failure)
         })?;

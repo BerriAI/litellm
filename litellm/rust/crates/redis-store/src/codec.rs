@@ -46,7 +46,7 @@ mod tests {
     use super::{number, python_value};
     use crate::Number;
 
-    // Expected values are the repr of main's RedisCache._get_cache_logic on these bytes
+    // Expected values are the repr of Python's RedisCache._get_cache_logic on these bytes
     #[rstest]
     #[case::nan(b"NaN", "nan")]
     #[case::infinity(b"Infinity", "inf")]
