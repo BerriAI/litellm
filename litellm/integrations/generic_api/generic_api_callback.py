@@ -418,6 +418,9 @@ class GenericAPILogger(CustomBatchLogger):
     async def flush_queue(self) -> None:
         await self.async_send_batch()
 
+    async def async_close_proxy(self) -> None:
+        await self.flush_queue()
+
     def _send_full_queue_in_background(self) -> asyncio.Task[None]:
         if self._full_queue_send is None or self._full_queue_send.done():
             self._full_queue_send = asyncio.create_task(self._send_until_queue_is_below_batch_size())
