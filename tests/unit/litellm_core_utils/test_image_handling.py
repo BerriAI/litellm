@@ -863,8 +863,11 @@ async def _streamed(chunks: Iterable[bytes]):
         yield chunk
 
 
-def _serve_streamed_png(monkeypatch, mode: str, content_encoding: str | None, chunks: Callable[[], Iterable[bytes]]):
-    headers: Final = {"content-type": "image/png", **({"content-encoding": content_encoding} if content_encoding else {})}
+def _serve_streamed_png(
+    monkeypatch, mode: str, content_encoding: str | tuple[str, ...] | None, chunks: Callable[[], Iterable[bytes]]
+):
+    encodings: Final = (content_encoding,) if isinstance(content_encoding, str) else content_encoding or ()
+    headers: Final = [("content-type", "image/png"), *(("content-encoding", coding) for coding in encodings)]
     fetched: Final[list[str]] = []
 
     def serve(request: Request) -> Response:
@@ -960,6 +963,7 @@ def _gzip_over_zstd(data: bytes) -> bytes:
         ("gzip, identity", gzip.compress),
         ("compress", _unencoded),
         ("x-compress", _unencoded),
+        ("compress, gzip", gzip.compress),
         ("zstd", _zstd),
         ("br", _brotli),
         ("gzip, gzip", _gzip_twice),
@@ -1000,12 +1004,19 @@ async def test_a_download_with_a_byte_limit_decodes_a_zstd_body_of_1024_frames(m
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
-async def test_a_download_with_a_byte_limit_refuses_a_zstd_body_of_more_than_1024_frames(monkeypatch, mode):
-    body: Final = _zstd(b"") * 1024 + _zstd(PNG_BODY)
+async def test_a_download_with_a_byte_limit_reads_a_zstd_body_that_fills_its_limit_then_skips_a_long_frame_quickly(
+    monkeypatch, mode
+):
+    limit: Final = 2 * 1024**2
+    skippable_frame: Final = struct.pack("<II", 0x184D2A50, limit) + bytes(limit)
+    body: Final = _zstd(bytes(limit - 1)) + skippable_frame
     url, _ = _serve_streamed_png(monkeypatch, mode, "zstd", lambda: (body,))
+    started: Final = time.monotonic()
 
-    with pytest.raises(litellm.ImageFetchError, match="more than 1024 frames"):
-        await _convert_url(mode, url, max_bytes=len(PNG_BODY))
+    assert await _convert_url(mode, url, max_bytes=limit) == (
+        f"data:image/png;base64,{base64.b64encode(bytes(limit - 1)).decode()}"
+    )
+    assert time.monotonic() - started < 1
 
 
 @dataclass(frozen=True)
@@ -1066,14 +1077,29 @@ async def test_a_download_with_a_byte_limit_refuses_a_body_in_a_coding_no_instal
     assert fetched == [url]
 
 
-@pytest.mark.parametrize("mode", ("sync", "async"))
-@pytest.mark.parametrize("encoding", ("compress", "x-compress"))
-async def test_a_download_with_a_byte_limit_refuses_an_lzw_body_it_cannot_decode(monkeypatch, mode, encoding):
-    body: Final = b"\x1f\x9d\x90" + PNG_BODY
-    url, _ = _serve_streamed_png(monkeypatch, mode, encoding, lambda: (body,))
+_LZW_BODY: Final = b"\x1f\x9d\x90" + PNG_BODY
 
-    with pytest.raises(litellm.ImageFetchError, match=f"no {encoding} decoder"):
-        await _convert_url(mode, url, max_bytes=len(body))
+
+@pytest.mark.parametrize("mode", ("sync", "async"))
+@pytest.mark.parametrize(
+    ("content_encodings", "encode", "lzw_coding"),
+    (
+        (("compress",), _unencoded, "compress"),
+        (("x-compress",), _unencoded, "x-compress"),
+        (("compress, identity",), _unencoded, "compress"),
+        (("gzip, compress",), _unencoded, "compress"),
+        (("compress, gzip",), gzip.compress, "compress"),
+        (("x-compress, gzip, gzip",), _gzip_twice, "x-compress"),
+        (("compress", "gzip"), gzip.compress, "compress"),
+    ),
+)
+async def test_a_download_with_a_byte_limit_refuses_an_lzw_body_it_cannot_decode(
+    monkeypatch, mode, content_encodings, encode, lzw_coding
+):
+    url, _ = _serve_streamed_png(monkeypatch, mode, content_encodings, lambda: (encode(_LZW_BODY),))
+
+    with pytest.raises(litellm.ImageFetchError, match=f"no {lzw_coding} decoder"):
+        await _convert_url(mode, url, max_bytes=len(_LZW_BODY))
 
 
 @pytest.mark.parametrize("mode", ("sync", "async"))
