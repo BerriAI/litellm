@@ -18,6 +18,7 @@ from litellm.proxy.common_request_processing import (
     proxy_exception_from_http_exception,
     resolve_litellm_call_id,
 )
+from litellm.proxy.common_utils.google_error_payload import google_error_body
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
@@ -145,20 +146,6 @@ def _input_schema(declaration: _GoogleCountTokensFunctionDeclaration) -> object:
 
 
 _COUNT_REQUEST_FIELDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
-_GOOGLE_RPC_STATUS: Final = MappingProxyType(
-    {
-        400: "INVALID_ARGUMENT",
-        401: "UNAUTHENTICATED",
-        403: "PERMISSION_DENIED",
-        404: "NOT_FOUND",
-        409: "ABORTED",
-        429: "RESOURCE_EXHAUSTED",
-        499: "CANCELLED",
-        501: "UNIMPLEMENTED",
-        503: "UNAVAILABLE",
-        504: "DEADLINE_EXCEEDED",
-    }
-)
 
 
 def _google_error_response(request: Request, error: ProxyException) -> JSONResponse:
@@ -168,10 +155,9 @@ def _google_error_response(request: Request, error: ProxyException) -> JSONRespo
 
     status_code: Final = int(error.code) if error.code is not None and error.code.isdigit() else 500
     _close_dangling_otel_server_span(request, status_code, exc=error)
-    status: Final = _GOOGLE_RPC_STATUS.get(status_code, "INTERNAL" if status_code >= 500 else "FAILED_PRECONDITION")
     return JSONResponse(
         status_code=status_code,
-        content={"error": {"code": status_code, "message": error.message, "status": status}},
+        content=google_error_body(status_code, error.message),
         headers=error.headers,
     )
 

@@ -205,7 +205,8 @@ async def log_billed_background_response(billed: BilledBackgroundResponse) -> Bi
     GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
         async_coroutine=logging_obj.async_success_handler(
             result=unpriced, start_time=logging_obj.start_time, end_time=end_time
-        )
+        ),
+        on_discard=logging_obj.release_held_sync_success,
     )
     logging_obj.handle_sync_success_callbacks_for_async_calls(
         result=unpriced, start_time=logging_obj.start_time, end_time=end_time

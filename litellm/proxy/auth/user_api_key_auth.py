@@ -2075,7 +2075,7 @@ async def _preflight_failure_request_data(
     from litellm.proxy.litellm_pre_call_utils import (
         _drop_client_session_metadata,  # pyright: ignore[reportPrivateUsage]  # share the post-body rule for proxy-set session keys
         get_chain_id_from_headers,
-        key_and_team_logging_fields,
+        refused_request_logging_fields,
     )
     from litellm.proxy.proxy_server import proxy_config
     from litellm.proxy.utils import (
@@ -2095,7 +2095,7 @@ async def _preflight_failure_request_data(
         **({"metadata": _preflight_failure_trace_metadata(request, body, chain_id)} if chain_id else {}),
         "litellm_call_id": resolve_litellm_call_id(request.headers.get("x-litellm-call-id")),
         "call_type": call_type,
-        **key_and_team_logging_fields(user_api_key_dict=cached_key, proxy_config=proxy_config),
+        **refused_request_logging_fields(user_api_key_dict=cached_key, proxy_config=proxy_config),
     }
 
 
