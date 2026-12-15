@@ -440,11 +440,15 @@ def test_cancel__vertex_ai_dispatch(seams):
 
 
 def test_cancel__unsupported_provider_raises_badrequest(seams):
-    with pytest.raises(litellm.exceptions.BadRequestError):
+    with pytest.raises(litellm.exceptions.BadRequestError) as exc_info:
         bm.cancel_batch(batch_id="batch-1", custom_llm_provider="cohere")
 
     for m in _all_seam_methods(seams, "cancel_batch"):
         m.assert_not_called()
+    assert exc_info.value.message == (
+        "litellm.BadRequestError: LiteLLM doesn't support cohere for 'cancel_batch'. "
+        "Supported providers: azure, bedrock, hosted_vllm, litellm_proxy, openai, vertex_ai, xai."
+    )
 
 
 def test_cancel__async_flag_propagates_is_async(seams):

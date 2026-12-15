@@ -5060,6 +5060,16 @@ ListBatchesSupportedProvider = Literal["openai", "azure", "hosted_vllm", "litell
 
 LIST_BATCHES_SUPPORTED_PROVIDERS: Final[frozenset[str]] = frozenset(get_args(ListBatchesSupportedProvider))
 
+CANCEL_BATCH_SUPPORTED_PROVIDERS: Final[frozenset[str]] = frozenset(
+    {
+        *OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
+        LlmProviders.AZURE.value,
+        LlmProviders.VERTEX_AI.value,
+        LlmProviders.BEDROCK.value,
+        LlmProviders.XAI.value,
+    }
+)
+
 
 class SearchProviders(str, Enum):
     """
