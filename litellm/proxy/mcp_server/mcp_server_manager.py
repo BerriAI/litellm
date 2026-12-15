@@ -8125,27 +8125,17 @@ class MCPServerManager:
     def is_mcp_server_public(self, server_id: str, *, public_ids: Container[str] | None = None) -> bool:
         server: Final = self.registry.get(server_id) or self.config_mcp_servers.get(server_id)
         published_ids: Final = (litellm.public_mcp_servers or ()) if public_ids is None else public_ids
-        return server is not None and (
-            server_id in published_ids
-            or (not litellm.public_mcp_hub_strict_whitelist and server.available_on_public_internet)
-        )
+        return server is not None and server_id in published_ids
 
     def get_public_mcp_servers(self) -> list[MCPServer]:
         """
         Return the MCP servers published to the AI Hub via /v1/mcp/make_public.
 
-        Default (litellm.public_mcp_hub_strict_whitelist=True): mirrors
-        /public/model_hub and /public/agent_hub — gates strictly on the
+        Mirrors /public/model_hub and /public/agent_hub — gates strictly on the
         litellm.public_mcp_servers whitelist. Returns an empty list when no
         servers have been published. The per-server available_on_public_internet
         flag is unrelated — it governs IP-based access in
         _is_server_accessible_from_ip, not hub visibility.
-
-        Legacy (litellm.public_mcp_hub_strict_whitelist=False): preserves the
-        pre-fix behavior where any server with available_on_public_internet=True
-        is also included. Intended as a one-release migration window for
-        deployments that relied on the OR-with-default semantics; will be
-        removed in a future release.
         """
         public_ids: Final = frozenset(litellm.public_mcp_servers or ())
         return [

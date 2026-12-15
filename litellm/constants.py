@@ -32,6 +32,7 @@ RESPONSE_CACHE_EXCLUDED_PROVIDERS: Final = frozenset({"microsoft_365_copilot", "
 GATEWAY_CLIENT_HEADER: Final = "x-gateway-client"
 CONTROL_PLANE_FLEET_RECONCILE_SECONDS: Final = 5
 CONTROL_PLANE_FLEET_CONCURRENCY: Final = 4
+FLEET_MODEL_OWNERSHIP_FIELD: Final = "fleet_ownership_marker"
 CLAUDE_CODE_CLIENT: Final = "claude-code"
 MICROSOFT_365_COPILOT_DEFAULT_TIME_ZONE: Final = "UTC"
 GITHUB_COPILOT_PER_USER_AUTH_TYPE: Final = "per_user_oauth"
@@ -501,6 +502,7 @@ REALTIME_CREDENTIAL_RESOLUTION_TIMEOUT_SECONDS: Final = get_env_float(
 BEDROCK_REALTIME_CLOSE_TIMEOUT_SECONDS: Final = get_env_float("BEDROCK_REALTIME_CLOSE_TIMEOUT_SECONDS", 5.0)
 REALTIME_LAZY_SETUP_DEADLINE_SECONDS: Final = 240.0
 REALTIME_LAZY_SETUP_CONTENT_GRACE_SECONDS: Final = 1.0
+REALTIME_OPEN_RESPONSE_USAGE_WAIT_SECONDS: Final = get_env_float("REALTIME_OPEN_RESPONSE_USAGE_WAIT_SECONDS", 5.0)
 REALTIME_OVER_LIMIT_USAGE_WAIT_SECONDS: Final = get_env_float("REALTIME_OVER_LIMIT_USAGE_WAIT_SECONDS", 30.0)
 REALTIME_OVER_TOKEN_LIMIT_CLOSE_CODE: Final = 1013
 
@@ -520,6 +522,7 @@ BEDROCK_REALTIME_SDK_DISTRIBUTION: Final = "aws-sdk-bedrock-runtime"
 BEDROCK_REALTIME_SDK_SUPPORTED_RANGE: Final = ">=0.10.0,<0.12.0"
 CLIENT_REQUESTED_MODEL_SCOPE_KEY: Final = "litellm.client_requested_model"
 MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY: Final = "litellm.model_group_alias_resolved"
+URL_MODEL_ALIAS_TARGET_SCOPE_KEY: Final = "litellm.url_model_alias_target"
 MCP_PEEKED_BODY_SCOPE_KEY: Final = "litellm_mcp_peeked_body"
 MCP_ADMISSION_BODY_PEEK_TIMEOUT_SECONDS: Final = 5.0
 REALTIME_SESSION_SUCCESS_LOGGED_KEY: Final = "realtime_session_success_logged"
@@ -534,6 +537,7 @@ OPENAI_LIVE_TERMINAL_RESPONSE_EVENT_TYPES: Final = frozenset(
 )
 REALTIME_SESSION_FAILURE_LOGGED_KEY: Final = "realtime_session_failure_logged"
 REALTIME_SESSION_ENDED_ABNORMALLY_KEY: Final = "realtime_session_ended_abnormally"
+REALTIME_SESSION_SLOT_RELEASED_KEY: Final = "realtime_session_slot_released"
 REALTIME_SESSION_REFUSAL_KEY: Final = "realtime_session_refusal"
 
 # SSL/TLS cipher configuration for faster handshakes
@@ -699,6 +703,7 @@ AZURE_DOCUMENT_INTELLIGENCE_DEFAULT_DPI: Final = get_env_int("AZURE_DOCUMENT_INT
 REDIS_SOCKET_TIMEOUT: Final = get_env_float("REDIS_SOCKET_TIMEOUT", 5.0)
 CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS: Final[float] = 5.0
 REDIS_CONNECTION_POOL_TIMEOUT: Final = get_env_int("REDIS_CONNECTION_POOL_TIMEOUT", 5)
+DEFAULT_REDIS_PASSWORD_REFRESH_SECONDS: Final = 30.0
 REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD: Final = get_env_int("REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD", 5)
 REDIS_CIRCUIT_BREAKER_RECOVERY_TIMEOUT: Final = get_env_int("REDIS_CIRCUIT_BREAKER_RECOVERY_TIMEOUT", 60)
 REDIS_CIRCUIT_BREAKER_ENABLED: Final = os.getenv("REDIS_CIRCUIT_BREAKER_ENABLED", "true").lower() == "true"
@@ -807,6 +812,8 @@ VLLM_STREAM_PROMPT_FIELDS: Final = ("prompt_token_ids", "prompt_text")
 STREAM_USAGE_METRICS_FIELD: Final = "metrics"
 VLLM_PROMPT_DERIVED_FIELDS: Final = (*VLLM_STREAM_PROMPT_FIELDS, "prompt_logprobs")
 VLLM_PROMPT_FIELD_REQUEST_PARAMS: Final = ("prompt_logprobs", "return_prompt_text", "return_token_ids")
+CACHE_HIT_MAY_KEEP_PROMPT_FIELDS: Final = "cache_hit_may_keep_prompt_fields"
+CACHE_ENTRY_PROMPT_FOLLOWS_KEY: Final = "litellm_prompt_follows_cache_key"
 ### SPEND TRACKING ###
 DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND: Final = get_env_float(
     "DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND", 0.001400
@@ -2612,6 +2619,12 @@ AWS_COST_EXPLORER_SIGNING_REGION: Final[str] = "us-east-1"
 BEDROCK_COST_EXPLORER_DEFAULT_SERVICES: Final[tuple[str, ...]] = ("Amazon Bedrock",)
 # Buckets per page the OpenAI costs endpoint allows (1 to 180, default 7), 2026-09-24
 OPENAI_ORGANIZATION_COSTS_PAGE_LIMIT: Final[int] = 180
+ANTHROPIC_ADMIN_API_DEFAULT_BASE: Final[str] = "https://api.anthropic.com/v1"
+ANTHROPIC_ADMIN_API_VERSION: Final[str] = "2023-06-01"
+ANTHROPIC_ANALYTICS_COST_BETA_HEADER: Final[str] = "analytics-usage-cost-2026-08-24"
+# The cost endpoint allows a 31 day span and 1 to 1,000 rows per page (default 20), 2026-12-12
+ANTHROPIC_ANALYTICS_COST_MAX_QUERY_DAYS: Final[int] = 31
+ANTHROPIC_ANALYTICS_COST_PAGE_LIMIT: Final[int] = 1000
 PROVIDER_BILLING_TIMEOUT_SECONDS: Final[float] = 30.0
 # Slack allowed when deciding a sentinel row is stale. The row's updated_at and the
 # run's cutoff are stamped by different hosts, so clock skew between them must not let

@@ -17,6 +17,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.search_endpoints.search_tool_registry import (
     SearchToolRegistry,
     keep_loaded_search_tools_that_do_not_decrypt,
@@ -608,6 +609,7 @@ class TestSearchToolConnectionRequest(LiteLLMBaseModel):
 
 @router.post(
     "/search_tools/test_connection",
+    openapi_extra=route_category(RouteCategory.CONNECTION_TEST),
     tags=["Search Tools"],
     dependencies=[Depends(user_api_key_auth)],
 )

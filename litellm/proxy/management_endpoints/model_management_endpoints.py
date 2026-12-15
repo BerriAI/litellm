@@ -29,8 +29,17 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
-from litellm.constants import LITELLM_PROXY_ADMIN_NAME, TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS
-from litellm.litellm_core_utils.core_helpers import as_object_list, decoded_json_object, require_attributes
+from litellm.constants import (
+    FLEET_MODEL_OWNERSHIP_FIELD,
+    LITELLM_PROXY_ADMIN_NAME,
+    TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
+)
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    decoded_json_object,
+    require_attributes,
+)
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.ptu_pricing import (
@@ -180,6 +189,12 @@ from litellm.router_strategy.complexity_router import (
 from litellm.router_strategy.complexity_router.config import resolve_complexity_router_config_write
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AwsSessionTag
+from litellm.types.proxy.control_plane.fleet_models import (
+    ModelComparison,
+    ModelComparisonRequest,
+    TeamModelRenameInfo,
+    model_public_name,
+)
 from litellm.types.proxy.management_endpoints.model_management_endpoints import (
     AutoRouterClassifierDefaultPromptResponse,
     PatchModelRequest,
@@ -433,9 +448,30 @@ class _DumpedModelRow:
     deployment: Deployment
 
 
+def _stored_deployment(fields: Mapping[str, object]) -> Deployment:
+    """A stored row holds every string param as ciphertext, which a format check rejects, so a string param
+    that fails validation is held out and put back as stored."""
+    try:
+        return Deployment.model_validate(fields)
+    except ValidationError as error:
+        stored_params: Final = as_str_mapping(fields.get("litellm_params")) or {}
+        rejected: Final = {
+            name
+            for location in (failure["loc"] for failure in error.errors())
+            if len(location) == 2 and location[0] == "litellm_params" and isinstance(name := location[1], str)
+        }
+        as_stored: Final = {name: value for name in rejected if isinstance(value := stored_params.get(name), str)}
+        if not as_stored:
+            raise
+    validated: Final = Deployment.model_validate(
+        {**fields, "litellm_params": {name: value for name, value in stored_params.items() if name not in as_stored}}
+    )
+    return validated.model_copy(update={"litellm_params": validated.litellm_params.model_copy(update=as_stored)})
+
+
 def _dump_model_row(row: BaseModel, *, exclude_none: bool = False) -> _DumpedModelRow:
     fields: Final = row.model_dump(exclude_none=True) if exclude_none else row.model_dump()
-    return _DumpedModelRow(fields=fields, deployment=Deployment(**fields))
+    return _DumpedModelRow(fields=fields, deployment=_stored_deployment(fields))
 
 
 async def get_db_model(model_id: str, prisma_client: PrismaClient) -> Deployment | None:
@@ -687,8 +723,10 @@ def _dump_without_none(model: BaseModel) -> Mapping[str, object]:
     return model.model_dump(exclude_none=True)
 
 
-def _decrypted_litellm_params(litellm_params: GenericLiteLLMParams) -> Mapping[str, object]:
-    dumped: Final = _dump_without_none(litellm_params)
+def _decrypted_litellm_params(
+    litellm_params: GenericLiteLLMParams, *, exclude_unset: bool = False
+) -> Mapping[str, object]:
+    dumped: Final = litellm_params.model_dump(exclude_none=True, exclude_unset=exclude_unset)
     return MappingProxyType(
         {
             name: (
@@ -998,9 +1036,7 @@ async def _auto_router_capability_slot(
                     if current_row is not None
                     else None
                 )
-                current_model: Final = (
-                    Deployment.model_validate(current_row.model_dump()) if current_row is not None else None
-                )
+                current_model: Final = _dump_model_row(current_row).deployment if current_row is not None else None
                 if (
                     current_identity is None
                     or current_identity.created_by != member_write.actor.user_id
@@ -1948,6 +1984,63 @@ async def get_kubernetes_pods(
         pod_ips=tuple(lookup.pod_ips),
         pod_count=len(lookup.pod_ips),
         error=lookup.error,
+    )
+
+
+_fleet_compare_auth: Final = Depends(
+    cast(Callable[..., Awaitable[UserAPIKeyAuth]], user_api_key_auth)  # cast-ok: tracer preserves callable signature
+)
+
+
+@router.post(
+    "/model/{model_id}/fleet/compare",
+    include_in_schema=False,
+    tags=["model management"],
+)
+async def compare_fleet_model(
+    model_id: str,
+    request: ModelComparisonRequest,
+    user_api_key_dict: UserAPIKeyAuth = _fleet_compare_auth,
+) -> ModelComparison:
+    from litellm.proxy.proxy_server import llm_router, prisma_client, store_model_in_db
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy administrators can compare fleet deployments.")
+    if prisma_client is None or not store_model_in_db:
+        raise HTTPException(status_code=503, detail="Database-backed model management is required.")
+    row: Final = await ModelRepository(WriterPinnedClient(prisma_client.db)).table.find_unique(
+        where={"model_id": model_id}
+    )
+    if row is None:
+        if llm_router is not None and llm_router.registry().deployment(model_id) is not None:
+            raise HTTPException(status_code=409, detail="The deployment is not stored in the database.")
+        return ModelComparison(exists=False)
+    model: Final = _dump_model_row(row).deployment
+    ownership_matches: Final = (
+        request.ownership_marker is not None
+        and (model.model_info.model_extra or {}).get(FLEET_MODEL_OWNERSHIP_FIELD) == request.ownership_marker
+    )
+    if request.desired is None:
+        return ModelComparison(exists=True, ownership_matches=ownership_matches)
+    actual: Final = _decrypted_litellm_params(model.litellm_params, exclude_unset=True)
+    info: Final = model.model_info
+    team_id: Final = info.team_id
+    name_differs: Final = (
+        model_public_name(model.model_name, team_id, info.team_public_model_name) != request.desired.model_name
+    )
+    return ModelComparison(
+        exists=True,
+        ownership_matches=ownership_matches,
+        name_differs=name_differs,
+        team_id=team_id,
+        team_model_info=(
+            TeamModelRenameInfo(id=info.id, db_model=info.db_model, member_auto_router=info.member_auto_router)
+            if name_differs and team_id is not None
+            else None
+        ),
+        differing_params=tuple(
+            key for key, value in request.desired.managed_params().items() if actual.get(key) != value
+        ),
     )
 
 
