@@ -97,6 +97,12 @@ class DeliveryStorage(BaseModel):
     table_bytes: int
 
 
+class _CleanedUp(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    deleted: int
+
+
 _DELIVERIES: Final = TypeAdapter(tuple[_Delivery, ...])
 _CLAIMED: Final = TypeAdapter(tuple[_ClaimedDelivery, ...])
 _PAYLOAD: Final = TypeAdapter(dict[str, object])
@@ -147,6 +153,20 @@ WHERE state IN ('pending', 'parked')"""
 _STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery"
         WHERE is_batch AND right(delivery_id, char_length($1::text)) <> $1::text) AS batch_count,
     pg_total_relation_size('"LiteLLM_SpendLogDelivery"') AS table_bytes"""
+_CLEAN_UP_APPLIED: Final = """WITH deleted AS (
+    DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id IN (
+        SELECT delivery_id FROM "LiteLLM_SpendLogDelivery"
+        WHERE state = 'applied' AND (NOT is_batch OR right(request_id, char_length($3::text)) = $3::text)
+        AND applied_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => $1::integer)
+        ORDER BY applied_at, delivery_id LIMIT $2::integer FOR UPDATE SKIP LOCKED)
+    RETURNING request_id
+), settled AS (
+    INSERT INTO "LiteLLM_BackgroundResponseSettlement" (response_id)
+    SELECT left(request_id, -char_length($3::text)) FROM deleted
+    WHERE right(request_id, char_length($3::text)) = $3::text
+    ON CONFLICT (response_id) DO NOTHING
+)
+SELECT COUNT(*)::integer AS deleted FROM deleted"""
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
 SET state = 'parked', attempts = attempts + 1, last_error = 'UndecodablePayload'
 WHERE delivery_id = ANY($1::text[]) AND state = 'pending'"""
@@ -351,16 +371,13 @@ class AccountingDeliveryRepository:
         if retention_days < 1 or batch_size < 1:
             raise ValueError("Delivery retention and cleanup batch size must be positive")
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
-            return await transaction.execute_raw(
-                'DELETE FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id IN ('
-                'SELECT delivery_id FROM "LiteLLM_SpendLogDelivery" '
-                "WHERE state = 'applied' AND (NOT is_batch OR right(request_id, char_length($3::text)) = $3::text) "
-                "AND applied_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => $1::integer) "
-                "ORDER BY applied_at, delivery_id LIMIT $2::integer FOR UPDATE SKIP LOCKED)",
-                retention_days,
-                batch_size,
-                BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX,
-            )
+            return _CleanedUp.model_validate(
+                (
+                    await transaction.query_raw(
+                        _CLEAN_UP_APPLIED, retention_days, batch_size, BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
+                    )
+                )[0]
+            ).deleted
 
     async def apply_pending(
         self,

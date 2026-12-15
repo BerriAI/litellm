@@ -54,6 +54,9 @@ def delivery_database(request: pytest.FixtureRequest) -> Iterator[psycopg.Connec
             updated_at timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
         connection.execute((_MIGRATIONS / "20261103010000_spendlogs_accounting_delivery/migration.sql").read_text())
+        connection.execute(
+            (_MIGRATIONS / "20261029000000_add_background_response_settlement/migration.sql").read_text()
+        )
         yield connection
 
 
@@ -1326,6 +1329,39 @@ async def test_retention_keeps_only_batch_receipts_indefinitely(delivery_databas
     storage: Final = await repository.storage()
     assert storage.batch_count == 1
     assert storage.table_bytes > 0
+
+
+@pytest.mark.asyncio
+async def test_cleaned_up_background_delivery_keeps_its_response_settled(delivery_database, delivery_client):
+    from types import SimpleNamespace
+
+    from litellm.proxy.pass_through_endpoints.background_response_settlement import (
+        Claimed,
+        ClaimedBefore,
+        PrismaBackgroundResponseSettlementStore,
+    )
+    from litellm.repositories.spend_logs_repository import SpendLogsRepository
+
+    writer: Final = SpendLogsRepository(SimpleNamespace(db=delivery_client, writer_db=delivery_client))
+    assert (
+        await writer.insert_with_deliveries(
+            (
+                _with_payload(
+                    {**_row("resp_abc_background_cost"), "call_type": "pass_through_endpoint", "status": "success"}
+                ),
+            )
+        )
+        == 1
+    )
+    delivery_database.execute(
+        "UPDATE \"LiteLLM_SpendLogDelivery\" SET state='applied', applied_at=CURRENT_TIMESTAMP - INTERVAL '2 days'"
+    )
+    assert await AccountingDeliveryRepository(delivery_client).cleanup_applied() == 1
+    settlements: Final = PrismaBackgroundResponseSettlementStore(
+        table=lambda: delivery_client.litellm_backgroundresponsesettlement
+    )
+    assert isinstance(await settlements.claim_outcome("resp_abc"), ClaimedBefore)
+    assert isinstance(await settlements.claim_outcome("resp_def"), Claimed)
 
 
 @pytest.mark.parametrize("disabled", [False, True])
