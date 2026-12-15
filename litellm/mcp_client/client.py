@@ -836,6 +836,24 @@ class ToolListingSession:
         listing_session_tracker().pause_expiration(key, self.page)
         self._reattached_key = key
 
+    @staticmethod
+    async def cursor_expired(
+        sessions: Sequence["ToolListingSession | None"], coordinator: ToolListingSessionLeaseCoordinator | None
+    ) -> bool:
+        keys: Final = tuple(
+            session._reattached_key
+            for session in sessions
+            if session is not None and session.requires_retention and session._reattached_key is not None
+        )
+        if not keys or coordinator is None:
+            return any(not listing_session_tracker().is_retained_or_active(key) for key in keys)
+        try:
+            return bool(await asyncio.wait_for(coordinator.filter_closed(keys), 1.0))
+        except Exception as error:
+            raise MCPToolListingSessionError(
+                code=INTERNAL_ERROR, message="Listing coordination unavailable; retry the same cursor"
+            ) from error
+
     @property
     def pending_aggregate(self) -> bool:
         return self._pending_retry_window is not None
