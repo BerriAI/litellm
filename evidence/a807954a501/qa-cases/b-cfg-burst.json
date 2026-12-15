@@ -1,0 +1,67 @@
+{
+ "leg": "b-cfg",
+ "n": 60,
+ "wall_s": 37.42,
+ "routes": {
+  "/relay/eq": {
+   "sent": 20,
+   "statuses": {
+    "200": 20
+   },
+   "upstream_seen": 20,
+   "traceparent": {
+    "caller trace, new span": 20
+   },
+   "tracestate": {
+    "configured=caller": 20
+   },
+   "baggage": {
+    "configured=caller": 20
+   },
+   "latency_s": {
+    "p50": 5.473,
+    "max": 37.366
+   }
+  },
+  "/relay/eq-plain": {
+   "sent": 20,
+   "statuses": {
+    "200": 20
+   },
+   "upstream_seen": 20,
+   "traceparent": {
+    "caller trace, new span": 20
+   },
+   "tracestate": {
+    "configured=caller": 20
+   },
+   "baggage": {
+    "configured=caller": 20
+   },
+   "latency_s": {
+    "p50": 5.46,
+    "max": 37.275
+   }
+  },
+  "/relay/forward": {
+   "sent": 20,
+   "statuses": {
+    "200": 20
+   },
+   "upstream_seen": 20,
+   "traceparent": {
+    "caller trace, new span": 20
+   },
+   "tracestate": {
+    "caller": 20
+   },
+   "baggage": {
+    "caller": 20
+   },
+   "latency_s": {
+    "p50": 5.348,
+    "max": 37.362
+   }
+  }
+ }
+}
