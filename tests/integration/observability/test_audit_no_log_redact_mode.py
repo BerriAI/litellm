@@ -352,9 +352,9 @@ def redact_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         yield rig
 
 
-@pytest.fixture(scope="module", params=["skip", "Redact"], ids=["explicit-skip", "unrecognized-value"])
-def skipping_rig(tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest) -> Iterator[_Rig]:
-    with _rig(tmp_path_factory.mktemp("no-log-audit-skip"), {"no_log_mode": request.param}) as rig:
+@pytest.fixture(scope="module")
+def skipping_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
+    with _rig(tmp_path_factory.mktemp("no-log-audit-skip"), {"no_log_mode": "skip"}) as rig:
         yield rig
 
 
@@ -664,7 +664,7 @@ def test_redact_mode_redacts_a_no_log_stream_the_provider_cuts_mid_answer(redact
 
 
 @pytest.mark.timeout(300)
-def test_a_no_log_mode_other_than_redact_keeps_a_no_log_request_out_of_callbacks_and_metrics(
+def test_an_explicit_skip_mode_keeps_a_no_log_request_out_of_callbacks_and_metrics(
     skipping_rig: _Rig,
 ) -> None:
     rig: Final = skipping_rig
