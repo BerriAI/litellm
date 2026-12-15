@@ -688,8 +688,11 @@ def image_generation(
             # Forward OpenAI organization if present (set by proxy pre-call utils)
             organization: Final = str_param(kwargs, "organization")
             sdk_max_retries: Final = 0 if is_router_call else max_retries
-            sdk_optional_params: Final = _with_only_caller_extra_headers_in_extra_body(
-                optional_params, kwargs.get("extra_body")
+            # A LiteLLM proxy reads extra_headers from the JSON body and forwards them to its provider
+            sdk_optional_params: Final = (
+                optional_params
+                if custom_llm_provider == LlmProviders.LITELLM_PROXY.value
+                else _with_only_caller_extra_headers_in_extra_body(optional_params, kwargs.get("extra_body"))
             )
             return openai_chat_completions.image_generation(
                 model=model,

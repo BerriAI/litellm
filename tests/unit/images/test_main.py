@@ -334,6 +334,30 @@ async def test_image_generation_sends_extra_headers_as_headers_and_never_in_the_
     assert sent.headers["x-gateway-marker"] == "from-extra-headers"
 
 
+def test_image_generation_to_a_litellm_proxy_keeps_extra_headers_in_the_json_body_for_it_to_forward(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"http://localhost:12347/.*images/generations.*").mock(
+        return_value=httpx.Response(status_code=200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
+    )
+
+    litellm.image_generation(
+        model="litellm_proxy/my-image-model",
+        prompt="a red circle",
+        api_base="http://localhost:12347",
+        api_key="synthetic-image-key",
+        extra_headers={"x-gateway-marker": "from-extra-headers"},
+    )
+
+    sent: Final = route.calls[0].request
+    assert json.loads(sent.content) == {
+        "model": "my-image-model",
+        "prompt": "a red circle",
+        "extra_headers": {"x-gateway-marker": "from-extra-headers"},
+    }
+    assert sent.headers["x-gateway-marker"] == "from-extra-headers"
+
+
 @pytest.mark.parametrize("model", ["openai/gpt-image-1", "azure/my-dalle", "azure_ai/flux"])
 def test_image_generation_keeps_an_extra_headers_field_the_caller_put_in_extra_body(
     respx_mock: respx.MockRouter, model: str
