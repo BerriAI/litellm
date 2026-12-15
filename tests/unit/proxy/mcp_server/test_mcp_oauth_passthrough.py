@@ -10,6 +10,7 @@ Covers:
 import asyncio
 import gzip
 import time
+from itertools import count
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1129,8 +1130,8 @@ async def test_dashboard_keeps_issuer_order_after_slow_or_malformed_fallbacks(
             200, json={"authorization_endpoint": "https://[invalid]/authorize", "token_endpoint": origin + "/bad-token"}
         )
     loop: Final = asyncio.get_running_loop()
-    ticks: Final[list[float]] = [loop.time()]
-    monkeypatch.setattr(loop, "time", lambda: ticks[0])
+    clock: Final = count(loop.time(), 0.01)
+    monkeypatch.setattr(loop, "time", clock.__next__)
     monkeypatch.setattr(mcp_server_manager, "MCP_METADATA_TIMEOUT", 10.0)
 
     async def slow_missing(request: httpx.Request) -> httpx.Response:
@@ -1142,10 +1143,9 @@ async def test_dashboard_keeps_issuer_order_after_slow_or_malformed_fallbacks(
     resolution: Final = asyncio.create_task(
         manager.ensure_oauth_metadata_discovered(server, needed_endpoint=lambda current: current.effective_token_url)
     )
-    for _ in range(240):
+    for _ in range(1200):
         if resolution.done():
             break
-        ticks[0] += 0.05
         await asyncio.sleep(0)
     assert resolution.done()
     resolved: Final = resolution.result()
