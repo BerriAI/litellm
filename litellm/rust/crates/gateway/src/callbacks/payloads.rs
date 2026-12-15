@@ -53,7 +53,7 @@ impl RustPayloads {
 
     /// How many payloads are held.
     #[cfg(test)]
-    pub fn held(&self) -> usize {
+    pub fn held_count(&self) -> usize {
         self.held.lock().len()
     }
 
@@ -212,7 +212,7 @@ mod tests {
             null_keys: nulled.iter().map(|key| (*key).to_owned()).collect(),
         };
         let bytes = reference.render(options).now_or_never().unwrap().unwrap();
-        assert_eq!(payloads.held(), 1);
+        assert_eq!(payloads.held_count(), 1);
         serde_json::from_slice(&bytes).unwrap()
     }
 
@@ -292,7 +292,7 @@ mod tests {
         reference.release();
         assert_eq!(
             (
-                payloads.held(),
+                payloads.held_count(),
                 payloads.rendered(handle, &RenderOptions::default())
             ),
             (0, Err("the payload was already released".to_owned()))

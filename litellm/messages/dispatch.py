@@ -1,5 +1,5 @@
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding selects a sync result or an async awaitable
 
@@ -106,6 +106,7 @@ def _route_target(
     model_info: object,
     api_base: str | None,
     compacting: bool,
+    stop_sequences: Sequence[str] | None = None,
 ) -> Target:
     if provider_messages_config(model, provider, api_base) is not None:
         return Target.MESSAGES
@@ -116,6 +117,7 @@ def _route_target(
         requested_model,
         model,
         model_info,
+        stop_sequences=stop_sequences,
         native_deferred_tools=usable_deferred_tools_mode(model_info, provider) == "native",
     ):
         return Target.RESPONSES
@@ -134,9 +136,17 @@ def _target(request: NativeCall, model: str, provider: str | None) -> Target:
     )
 
 
-def messages_target(model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None) -> Target:
+def messages_target(
+    model: str,
+    custom_llm_provider: str | None,
+    model_info: object,
+    api_base: str | None,
+    stop_sequences: Sequence[str] | None = None,
+) -> Target:
     resolved_model, resolved_provider = _resolved_model(model, custom_llm_provider)
-    return _route_target(model, resolved_model, resolved_provider, model_info, api_base, compacting=False)
+    return _route_target(
+        model, resolved_model, resolved_provider, model_info, api_base, compacting=False, stop_sequences=stop_sequences
+    )
 
 
 _NATIVE_COMMON_FEATURES: Final = frozenset(
@@ -238,15 +248,24 @@ async def _python_anthropic_messages(*args: object, **kwargs: object) -> Message
     return await _PYTHON_AMESSAGES(*args, **kwargs)
 
 
+def _positionals_as_keywords(
+    legacy: inspect.Signature, args: tuple[object, ...], kwargs: Mapping[str, object]
+) -> tuple[tuple[object, ...], Mapping[str, object]]:
+    if not args or bind(legacy, args, kwargs) is None:
+        return args, kwargs
+    return (), {**legacy.bind_partial(*args).arguments, **kwargs}
+
+
 def anthropic_messages_handler(
     *args: object,
     **kwargs: object,  # kwargs-ok: preserve the public Anthropic Messages call shape
 ) -> MessagesResult | Coroutine[object, object, MessagesResult]:
     if _FLAG.requested(kwargs):
         return anthropic_messages(**_FLAG.keywords(args, kwargs))
+    call_args, call_kwargs = _positionals_as_keywords(_MESSAGES, args, _FLAG.dropped(kwargs))
     return _DISPATCH.run(
-        args,
-        _FLAG.dropped(kwargs),
+        call_args,
+        call_kwargs,
         python=_python_messages_handler,
         binding=NATIVE_MESSAGES,
         native=native_call_hook,
@@ -254,9 +273,10 @@ def anthropic_messages_handler(
 
 
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
+    call_args, call_kwargs = _positionals_as_keywords(_AMESSAGES, args, _FLAG.dropped(kwargs))
     return await _ADISPATCH.arun(
-        args,
-        _FLAG.dropped(kwargs),
+        call_args,
+        call_kwargs,
         python=_python_anthropic_messages,
         binding=NATIVE_AMESSAGES,
         native=native_acall_hook,

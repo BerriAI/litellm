@@ -4,6 +4,7 @@ import pathlib
 import traceback
 from typing import Final
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -146,23 +147,41 @@ def test_get_complete_url_with_multiple_params():
     assert url.startswith("https://api.deepgram.com/v1/listen?")
 
 
-def test_get_complete_url_with_language_parameter():
-    """Test that language parameter is excluded from query string (handled separately)"""
-    handler = DeepgramAudioTranscriptionConfig()
-    url = handler.get_complete_url(
+@pytest.mark.parametrize("language", ["en", "es", "multi"])
+def test_get_complete_url_forwards_language_as_a_query_parameter(language: str):
+    url = DeepgramAudioTranscriptionConfig().get_complete_url(
         api_base=None,
         api_key=None,
-        model="nova-2",
-        optional_params={
-            "language": "en",
-            "punctuate": True,
-        },
+        model="nova-3",
+        optional_params={"language": language, "punctuate": True},
         litellm_params={},
     )
-    expected_url = "https://api.deepgram.com/v1/listen?model=nova-2&punctuate=true"
-    assert url == expected_url
-    # Language should NOT appear in URL as it's handled separately
-    assert "language=" not in url
+    assert parse_qs(urlsplit(url).query) == {"model": ["nova-3"], "language": [language], "punctuate": ["true"]}
+
+
+@pytest.mark.parametrize("language", [None, ""])
+def test_get_complete_url_leaves_out_an_unset_language(language: str | None):
+    url = DeepgramAudioTranscriptionConfig().get_complete_url(
+        api_base=None,
+        api_key=None,
+        model="nova-3",
+        optional_params={"language": language, "punctuate": True},
+        litellm_params={},
+    )
+    assert parse_qs(urlsplit(url).query, keep_blank_values=True) == {"model": ["nova-3"], "punctuate": ["true"]}
+
+
+def test_get_complete_url_keeps_a_language_already_set_in_the_api_base_query():
+    url = DeepgramAudioTranscriptionConfig().get_complete_url(
+        api_base="https://api.deepgram.com/v1/listen?model=nova-3&language=multi&keyterm=litellm&_=",
+        api_key=None,
+        model="nova-3",
+        optional_params={"language": "en", "keyterm": "deepgram"},
+        litellm_params={},
+    )
+    query = parse_qs(urlsplit(url).query)
+    assert query["language"] == ["multi"]
+    assert query["keyterm"] == ["litellm", "deepgram"]
 
 
 def test_get_complete_url_with_custom_api_base():

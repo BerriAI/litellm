@@ -8,6 +8,7 @@ from pydantic import TypeAdapter
 from litellm.litellm_core_utils.audio_utils.subtitle_utils import SUBTITLE_RESPONSE_FORMATS
 from litellm.litellm_core_utils.audio_utils.utils import (
     normalize_transcription_language_to_bcp47,
+    parse_google_duration_seconds,
     process_audio_file,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -242,17 +243,8 @@ def _annotation_to_word(annotation: GeminiTranscriptionWordAnnotation) -> Mappin
         return None
     entries: Final = (
         ("word", annotation.text),
-        ("start", _parse_offset_seconds(annotation.start_offset)),
-        ("end", _parse_offset_seconds(annotation.end_offset)),
+        ("start", parse_google_duration_seconds(annotation.start_offset)),
+        ("end", parse_google_duration_seconds(annotation.end_offset)),
         ("speaker", annotation.speaker),
     )
     return {key: value for key, value in entries if value is not None}
-
-
-def _parse_offset_seconds(offset: str | None) -> float | None:
-    if offset is None or not offset.endswith("s"):
-        return None
-    try:
-        return float(offset[:-1])
-    except ValueError:
-        return None
