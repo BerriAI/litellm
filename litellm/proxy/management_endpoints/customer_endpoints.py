@@ -259,7 +259,8 @@ async def unblock_user(data: BlockUsers) -> UnblockUsersResponse:
             atomicity="per_chunk_ok",
         )
         await _evict_end_user_cache_keys(_end_user_cache_keys(data.user_ids))
-    still_listed: Final = [entry for entry in _listed_entries() if entry not in data.user_ids]
+    unblocked: Final = frozenset(data.user_ids)
+    still_listed: Final = [entry for entry in _listed_entries() if not isinstance(entry, str) or entry not in unblocked]
     if isinstance(litellm.blocked_user_list, list):
         litellm.blocked_user_list[:] = still_listed
     return UnblockUsersResponse(blocked_users=[entry for entry in still_listed if isinstance(entry, str)])
