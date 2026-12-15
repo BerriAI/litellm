@@ -7104,6 +7104,20 @@ def test_field_count_limit_sends_the_json_tool_only_on_the_bedrock_native_key(
     assert ("outputConfig" in past_limit) is native_past_limit
 
 
+@pytest.mark.parametrize(
+    "profile",
+    ["in.anthropic.claude-sonnet-5", "in.anthropic.claude-opus-5", "ca.anthropic.claude-haiku-5-5"],
+)
+def test_geo_inference_profile_sends_native_output_past_the_field_limit_like_the_global_profile(profile: str) -> None:
+    schema: Final = _flat_schema({"type": "string"}, BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES + 1, True)
+    global_profile: Final = "global." + profile.split(".", 1)[1]
+
+    request: Final = _converse_request_for_schema(profile, schema)
+
+    assert request == _converse_request_for_schema(global_profile, schema)
+    assert "outputConfig" in request
+
+
 NUMERIC_FORMAT_SCHEMA: Final = {
     "type": "object",
     "properties": {
@@ -12163,7 +12177,7 @@ def test_converse_carries_prompt_cache_breakpoint_to_cache_point():
 
 
 def test_india_inference_profile_takes_prompt_cache_breakpoints_like_the_global_profile():
-    def transform(model: str) -> dict:
+    def transform(model: str) -> RequestObject:
         return litellm.AmazonConverseConfig()._transform_request(
             model=model,
             messages=[
