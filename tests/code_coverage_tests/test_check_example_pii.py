@@ -1,0 +1,198 @@
+"""Regression tests for tests/code_coverage_tests/check_example_pii.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import subprocess
+import sys
+from pathlib import Path
+from typing import Final
+
+import pytest
+
+SCRIPT_PATH: Final = Path(__file__).resolve().parent / "check_example_pii.py"
+_SPEC: Final = importlib.util.spec_from_file_location("check_example_pii", SCRIPT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+checks = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = checks
+_SPEC.loader.exec_module(checks)
+
+TEAM_EMAIL: Final = "jane" + "@" + "berri.ai"
+ENCODED_TEAM_EMAIL: Final = "jane" + "%40" + "berri.ai"
+GMAIL: Final = "jane.doe" + "@" + "gmail.com"
+LOOKALIKE_NOREPLY: Final = "user" + "@" + "evilnoreply.github.com"
+REAL_PHONE: Final = "+1 412-" + "612-9992"
+REAL_KEY: Final = "sk-" + "tXL0wt5lOOVK" + "9sfY2UacA"
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+
+def _init_repo(root: Path) -> None:
+    _git(root, "init", "-q")
+    _git(root, "config", "user.name", "test")
+    _git(root, "config", "user.email", "test@example.com")
+
+
+def _commit_all(root: Path, message: str = "base") -> None:
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", message, "--allow-empty")
+
+
+def _write(root: Path, rel_path: str, content: str) -> None:
+    target: Final = root / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+
+
+def test_team_personal_and_percent_encoded_addresses_are_flagged() -> None:
+    assert checks.example_pii_kinds(f'-d \'{{"user_email": "{TEAM_EMAIL}"}}\'') == ("email address",)
+    assert checks.example_pii_kinds(f"contact {GMAIL}") == ("email address",)
+    assert checks.example_pii_kinds(
+        f"curl -X GET 'http://localhost:4000/user/info?user_id={ENCODED_TEAM_EMAIL}'"
+    ) == ("email address",)
+    assert checks.example_pii_kinds(f"author {LOOKALIKE_NOREPLY}") == ("email address",)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "alice@example.com",
+        "bob@sub.example.org",
+        "a@team.test",
+        "x@host.invalid",
+        "support@berri.ai",
+        "http://localhost:4000/user/info?user_id=alice%40example.com",
+        "git clone git@github.com:BerriAI/litellm.git",
+        "1+someone@users.noreply.github.com",
+        "postgresql://<user>:<password>@db.internal.svc:5432/litellm",
+        "redis://default:s3cret@cache.internal.net:6379",
+        '@router.post("/key/generate")',
+    ],
+)
+def test_example_domains_public_inboxes_and_connection_strings_pass(line: str) -> None:
+    assert checks.example_pii_kinds(line) == (), line
+
+
+def test_addresses_in_url_path_or_query_are_flagged() -> None:
+    assert checks.example_pii_kinds(f"https://dashboard.example.com/users/{TEAM_EMAIL}") == ("email address",)
+    assert checks.example_pii_kinds(f"https://app.example.com/invite?email={GMAIL}") == ("email address",)
+
+
+def test_real_phone_numbers_are_flagged_and_555_numbers_pass() -> None:
+    assert checks.example_pii_kinds(f"call {REAL_PHONE}") == ("phone number",)
+    assert checks.example_pii_kinds("call +1 202-555-0123 or (202) 555-0199") == ()
+    assert checks.example_pii_kinds("call 555-123-4567 or (555) 987-6543") == ()
+
+
+def test_random_looking_keys_are_flagged_and_placeholders_pass() -> None:
+    assert checks.example_pii_kinds(f'"key": "{REAL_KEY}"') == ("key",)
+    for line in (
+        "sk-your-key",
+        "sk-your-virtual-key-here",
+        "sk-test-example-key-123",
+        "sk-ant-api03-YOUR-KEY-HERE",
+        "sk-proj-XXXXXXXXXXXXXXXX1a",
+    ):
+        assert checks.example_pii_kinds(line) == (), line
+
+
+def test_marker_skips_the_line() -> None:
+    assert checks.example_pii_kinds(f'"{TEAM_EMAIL}"  # keep-example-pii') == ()
+
+
+def test_only_added_lines_in_proxy_and_generated_types_are_reported(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "litellm/proxy/_types.py", f'OLD = "{TEAM_EMAIL}"\n')
+    _write(tmp_path, "litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts", f"/** Old {TEAM_EMAIL} */\n")
+    _write(tmp_path, "litellm/proxy/_lazy_openapi_snapshot.json", '{"paths": {}}\n')
+    _commit_all(tmp_path)
+
+    _write(tmp_path, "litellm/proxy/_types.py", f'OLD = "{TEAM_EMAIL}"\nNEW = "{GMAIL}"\n')
+    _write(
+        tmp_path,
+        "litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts",
+        f"/** Old {TEAM_EMAIL} */\n/** New {REAL_KEY} */\n",
+    )
+    _write(
+        tmp_path,
+        "litellm/proxy/_lazy_openapi_snapshot.json",
+        f'{{"description": "Contact {TEAM_EMAIL}"}}\n',
+    )
+    _write(tmp_path, "litellm/proxy/_experimental/out/chunk.js", f'const x = "{GMAIL}";\n')
+    _write(tmp_path, "litellm/proxy/new_endpoint.py", f'"""Key {REAL_KEY}"""\n')
+
+    findings: Final = checks.example_pii_findings("HEAD", checks.DEFAULT_ROOTS, repo_root=tmp_path)
+    locations: Final = sorted((f.path, f.line_no, f.kind) for f in findings)
+    assert locations == [
+        ("litellm/proxy/_lazy_openapi_snapshot.json", 1, "email address"),
+        ("litellm/proxy/_types.py", 2, "email address"),
+        ("litellm/proxy/new_endpoint.py", 1, "key"),
+        ("litellm/ui/litellm-dashboard/src/lib/http/schema.d.ts", 2, "key"),
+    ]
+
+
+def test_added_lines_starting_with_plus_signs_are_checked(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write(tmp_path, "litellm/proxy/endpoints.py", '"""Doc"""\n')
+    _commit_all(tmp_path)
+
+    _write(tmp_path, "litellm/proxy/endpoints.py", f'"""Doc\n++ {GMAIL}\nNew {TEAM_EMAIL}\n"""\n')
+    findings: Final = checks.example_pii_findings("HEAD", ("litellm/proxy",), repo_root=tmp_path)
+    assert sorted((f.path, f.line_no) for f in findings) == [
+        ("litellm/proxy/endpoints.py", 2),
+        ("litellm/proxy/endpoints.py", 3),
+    ]
+
+
+@pytest.mark.parametrize("setting", ["diff.noprefix", "diff.mnemonicPrefix"])
+def test_diff_prefix_settings_do_not_hide_added_lines(tmp_path: Path, setting: str) -> None:
+    _init_repo(tmp_path)
+    _git(tmp_path, "config", setting, "true")
+    _write(tmp_path, "litellm/proxy/endpoints.py", '"""Doc"""\n')
+    _commit_all(tmp_path)
+
+    _write(tmp_path, "litellm/proxy/endpoints.py", f'"""Doc\nNew {GMAIL}\n"""\n')
+    findings: Final = checks.example_pii_findings("HEAD", ("litellm/proxy",), repo_root=tmp_path)
+    assert [(f.path, f.line_no) for f in findings] == [("litellm/proxy/endpoints.py", 2)]
+
+
+def test_filenames_with_spaces_accents_tabs_and_quotes_are_checked(tmp_path: Path) -> None:
+    names: Final = ("with space.py", "caf\u00e9.py", "tab\there.py", 'quote"name.py')
+    _init_repo(tmp_path)
+    for name in names:
+        _write(tmp_path, f"litellm/proxy/{name}", '"""Doc"""\n')
+    _commit_all(tmp_path)
+
+    for name in names:
+        _write(tmp_path, f"litellm/proxy/{name}", f'"""Doc\nNew {GMAIL}\n"""\n')
+        _write(tmp_path, f"litellm/proxy/new {name}", f'"""New {GMAIL}"""\n')
+
+    findings: Final = checks.example_pii_findings("HEAD", ("litellm/proxy",), repo_root=tmp_path)
+    expected: Final = sorted(
+        [(f"litellm/proxy/{name}", 2) for name in names]
+        + [(f"litellm/proxy/new {name}", 1) for name in names]
+    )
+    assert sorted((f.path, f.line_no) for f in findings) == expected
+
+
+def test_cli_output_does_not_repeat_flagged_values(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _commit_all(tmp_path)
+    _write(
+        tmp_path,
+        "litellm/proxy/endpoints.py",
+        f'"""{TEAM_EMAIL} {REAL_PHONE} {REAL_KEY}"""\n',
+    )
+
+    result: Final = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT_PATH), "--base=HEAD", f"--repo-root={tmp_path}", "litellm/proxy"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    combined: Final = result.stdout + result.stderr
+    assert "example-pii (3):" in result.stdout
+    for value in (TEAM_EMAIL, REAL_PHONE, REAL_KEY, REAL_KEY[3:]):
+        assert value not in combined, value
