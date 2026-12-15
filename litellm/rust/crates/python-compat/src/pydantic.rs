@@ -1,13 +1,22 @@
-//! Pydantic's lax `bool` and `int` validation: `TypeAdapter(bool)` and `TypeAdapter(int)`.
+//! Pydantic's lax `bool`, `int`, `float` and `datetime` validation: `TypeAdapter(bool)` and the
+//! like.
 
 use num_bigint::BigInt;
+use serde::{Deserialize, Deserializer, de::Error};
+use serde_with::DeserializeAs;
 
-use crate::Value;
+use crate::{
+    Value,
+    datetime::{IsoDateTime, fromisoformat},
+};
 
 const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+/// pydantic refuses an integer longer than this once cleaned, a `-` included. Checking first also
+/// keeps decimal parsing, quadratic in the digit count, from running on a huge string.
+const MAX_INT_TEXT_LEN: usize = 4300;
 
 /// `TypeAdapter(bool).validate_python(value)`, or `None` where pydantic raises `ValidationError`.
-pub fn lax_bool(value: &Value) -> Option<bool> {
+pub fn validate_bool(value: &Value) -> Option<bool> {
     match value {
         Value::Bool(flag) => Some(*flag),
         Value::Int(number) => match i8::try_from(number) {
@@ -26,8 +35,47 @@ pub fn lax_bool(value: &Value) -> Option<bool> {
     }
 }
 
+/// `TypeAdapter(float).validate_python(value)`, or `None` where pydantic raises `ValidationError`.
+/// A text value is read as `float(text)` reads it, which pydantic matches for the forms LiteLLM
+/// stores.
+pub fn validate_float(value: &Value) -> Option<f64> {
+    use num_traits::ToPrimitive;
+    match value {
+        Value::Float(number) => Some(*number),
+        Value::Int(number) => number.to_f64().filter(|number| number.is_finite()),
+        Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
+        Value::Str(text) => crate::number::float(text),
+        Value::Bytes(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(crate::number::float),
+        _ => None,
+    }
+}
+
+/// pydantic reads a number above this as milliseconds since 1970-01-01, and seconds otherwise.
+const MILLISECONDS_ABOVE: f64 = 2e10;
+
+/// `TypeAdapter(datetime).validate_python(value)`, or `None` where pydantic raises
+/// `ValidationError`. A number, or text that is one, is a UTC time since 1970-01-01. Other text is
+/// read as `datetime.fromisoformat` reads it, which pydantic matches for the forms LiteLLM stores.
+pub fn validate_datetime(value: &Value) -> Option<IsoDateTime> {
+    let number = match value {
+        Value::Bool(_) => return None,
+        Value::Str(text) => match crate::number::float(text) {
+            Some(number) => number,
+            None => return fromisoformat(text),
+        },
+        value => validate_float(value)?,
+    };
+    if number.abs() > MILLISECONDS_ABOVE {
+        IsoDateTime::from_milliseconds(number)
+    } else {
+        IsoDateTime::from_timestamp(number)
+    }
+}
+
 /// `TypeAdapter(int).validate_python(value)`, or `None` where pydantic raises `ValidationError`.
-pub fn lax_int(value: &Value) -> Option<BigInt> {
+pub fn validate_int(value: &Value) -> Option<BigInt> {
     match value {
         Value::Bool(flag) => Some(BigInt::from(u8::from(*flag))),
         Value::Int(number) => Some(number.clone()),
@@ -65,6 +113,23 @@ fn int_text(text: &str) -> Option<BigInt> {
     if !well_formed {
         return None;
     }
-    let magnitude = BigInt::parse_bytes(digits.replace('_', "").as_bytes(), 10)?;
+    let digits = digits.replace('_', "");
+    let significant = digits.trim_start_matches('0').len();
+    if usize::from(negative) + significant > MAX_INT_TEXT_LEN {
+        return None;
+    }
+    let magnitude = BigInt::parse_bytes(digits.as_bytes(), 10)?;
     Some(if negative { -magnitude } else { magnitude })
+}
+
+/// [`validate_int`] as a `serde_with` adapter on an `i64`, failing where pydantic raises or the integer
+/// does not fit.
+pub struct ValidatedI64;
+
+impl<'de> DeserializeAs<'de, i64> for ValidatedI64 {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        validate_int(&Value::deserialize(deserializer)?)
+            .and_then(|number| i64::try_from(number).ok())
+            .ok_or_else(|| D::Error::custom("expected an integer in the i64 range"))
+    }
 }

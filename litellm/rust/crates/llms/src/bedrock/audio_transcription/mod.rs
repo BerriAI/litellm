@@ -1,13 +1,16 @@
-use litellm_auth::AwsParams;
+use litellm_auth::{AwsParams, CredentialPlacement};
 use litellm_auth_aws::{
     AwsCredentialSource, CallerSigningHeaders, bedrock_model_id_and_region,
-    bedrock_runtime_endpoint, constants::BEDROCK_SERVICE, resolve_bedrock_region,
+    bedrock_runtime_endpoint,
+    constants::{AWS_BEARER_TOKEN_BEDROCK, BEDROCK_SERVICE},
+    resolve_bedrock_region,
 };
 use litellm_core_utils::core_helpers::json_type_name;
 use litellm_llms_types::{
     formats::audio_transcription::{AudioTranscriptionResponseData, AudioTranscriptionUsage},
     providers::bedrock::{ConverseResponse, ConverseUsage},
 };
+use litellm_secret_value::SecretValue;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use strum::IntoStaticStr;
@@ -21,6 +24,7 @@ use crate::{
         },
         auth::AuthScheme,
     },
+    bedrock::{common_utils::validated_region, messages::invoke::transformation::bearer_token},
 };
 
 const SUPPORTED_PARAMS: &[&str] = &["language", "prompt", "temperature", "response_format"];
@@ -79,7 +83,11 @@ fn optional_string<'a>(params: &'a Map<String, Value>, key: &str) -> Option<&'a 
 
 impl BaseAudioTranscriptionConfig for BedrockAudioTranscriptionConfig {
     fn secret_names(&self) -> Vec<&'static str> {
-        litellm_auth::AwsParams::secret_names().to_vec()
+        AwsParams::secret_names()
+            .iter()
+            .copied()
+            .chain([AWS_BEARER_TOKEN_BEDROCK])
+            .collect()
     }
 
     fn get_supported_openai_params(&self) -> &'static [&'static str] {
@@ -153,14 +161,16 @@ impl BaseAudioTranscriptionConfig for BedrockAudioTranscriptionConfig {
             &AwsParams::from_optional_params(optional_params),
             env_lookup,
         );
-        let endpoint = optional_params
+        let endpoint = match optional_params
             .get("aws_bedrock_runtime_endpoint")
             .and_then(Value::as_str)
             .or(api_base)
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| bedrock_runtime_endpoint(&region));
+        {
+            Some(endpoint) => endpoint.to_string(),
+            None => bedrock_runtime_endpoint(&validated_region(region)?),
+        };
         Ok(format!(
             "{}/model/{model_id}/converse",
             endpoint.trim_end_matches('/')
@@ -174,10 +184,20 @@ impl BaseAudioTranscriptionConfig for BedrockAudioTranscriptionConfig {
     fn validate_environment(
         &self,
         headers: Headers,
+        api_key: Option<&str>,
         model: &str,
         optional_params: &Map<String, Value>,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ValidatedEnvironment, Error> {
+        if let Some(token) = bearer_token(api_key, env_lookup) {
+            return Ok(ValidatedEnvironment {
+                headers,
+                auth: AuthScheme::Credential {
+                    placement: CredentialPlacement::Bearer,
+                    secret: SecretValue::new(token),
+                },
+            });
+        }
         let (_, model_region) = bedrock_model_id_and_region(model);
         let params = AwsParams::from_optional_params(optional_params);
         Ok(ValidatedEnvironment {
@@ -314,5 +334,25 @@ mod tests {
             url,
             "https://bedrock-runtime.eu-west-1.amazonaws.com/model/mistral.voxtral-mini-3b-2507/converse"
         );
+    }
+
+    #[rstest]
+    #[case::a_host_suffix("us-east-1.example.com#")]
+    #[case::a_path("us-east-1/x")]
+    fn a_region_that_is_not_a_region_name_never_reaches_the_default_endpoint(#[case] region: &str) {
+        let params = Map::from_iter([("aws_region_name".to_string(), json!(region))]);
+        let result = BEDROCK_AUDIO_TRANSCRIPTION_CONFIG.get_complete_url(
+            None,
+            "bedrock/mistral.voxtral-mini-3b-2507",
+            &params,
+            &no_env,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::InvalidRequest(ErrorDetail::InvalidValue {
+                field: "aws_region_name",
+                ..
+            }))
+        ));
     }
 }
