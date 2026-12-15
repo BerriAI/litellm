@@ -226,7 +226,10 @@ async def create_fine_tuning_job(
         return response
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.acreate_fine_tuning_job.value,
         )
         verbose_proxy_logger.exception(
             "litellm.proxy.proxy_server.create_fine_tuning_job(): Exception occurred - %s", e
@@ -367,7 +370,10 @@ async def retrieve_fine_tuning_job(
 
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.aretrieve_fine_tuning_job.value,
         )
         verbose_proxy_logger.exception(
             "litellm.proxy.proxy_server.retrieve_fine_tuning_job(): Exception occurred - %s", e
@@ -496,7 +502,10 @@ async def list_fine_tuning_jobs(
 
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.alist_fine_tuning_jobs.value,
         )
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.list_fine_tuning_jobs(): Exception occurred - %s", e)
         raise handle_exception_on_proxy(e)
@@ -635,7 +644,10 @@ async def cancel_fine_tuning_job(
 
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.acancel_fine_tuning_job.value,
         )
         verbose_proxy_logger.exception(
             "litellm.proxy.proxy_server.cancel_fine_tuning_job(): Exception occurred - %s", e

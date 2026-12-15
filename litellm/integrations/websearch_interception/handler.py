@@ -424,6 +424,20 @@ def _auto_keeping_parallel_tool_use_limit(tool_choice: object, auto_choice: str 
     return {**auto_choice, "disable_parallel_tool_use": choice["disable_parallel_tool_use"]}
 
 
+def _tool_choice_once_a_search_ran(
+    tools: object, tool_choice: object, is_search_tool: Callable[[Mapping[str, object]], bool]
+) -> object:
+    choice: Final = _as_str_mapping(tool_choice)
+    if choice is None:
+        return tool_choice
+    search_tool_names: Final = {
+        tool.get("name") for tool in _TOOL_MAPPINGS.validate_python(tools or ()) if is_search_tool(tool)
+    }
+    if choice.get("type") == "any" or (choice.get("type") == "tool" and choice.get("name") in search_tool_names):
+        return _auto_keeping_parallel_tool_use_limit(tool_choice, {"type": "auto"})
+    return tool_choice
+
+
 def _without_tool_only_chat_params(tool_params: Mapping[str, object]) -> Mapping[str, object]:
     if tool_params.get("tools") is not None:
         return tool_params
@@ -1879,7 +1893,18 @@ class WebSearchInterceptionLogger(CustomLogger):
                     ),
                 }
                 if capped
-                else optional_params_without_max_tokens
+                else {
+                    **optional_params_without_max_tokens,
+                    **(
+                        {
+                            "tool_choice": _tool_choice_once_a_search_ran(
+                                anthropic_params.get("tools"), anthropic_params["tool_choice"], is_web_search_tool
+                            )
+                        }
+                        if "tool_choice" in anthropic_params
+                        else {}
+                    ),
+                }
             ),
             kwargs=kwargs_for_followup,
         )

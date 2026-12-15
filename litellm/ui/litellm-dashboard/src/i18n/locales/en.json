@@ -3026,6 +3026,8 @@
         "budgetResetEvery": "Every {{duration}}, next ",
         "budgetFallbacks": "Budget Fallbacks",
         "routerSettings": "Router Settings",
+        "modelAliases": "Model Aliases",
+        "noModelAliases": "No model aliases configured",
         "tags": "Tags",
         "noTags": "No tags specified",
         "prompts": "Prompts",
@@ -3099,6 +3101,8 @@
       "fields": {
         "keyAlias": "Key Alias",
         "models": "Models",
+        "modelAliases": "Model Aliases",
+        "modelAliasesHint": "Map a custom model name to an underlying model. Requests made with this key can call the alias instead of the real model name.",
         "modelsDisabled": "Models field is disabled for this key type",
         "modelsPlaceholder": "Select models",
         "keyType": "Key Type",
@@ -6335,6 +6339,9 @@
         "requireAuthForPublicAIHub": {
           "label": "Require authentication for public AI Hub"
         },
+        "showAgentsAndMcpOnPublicAIHub": {
+          "label": "Show Agent Hub and MCP Hub on public AI Hub"
+        },
         "forwardClientHeaders": {
           "label": "Forward client headers to LLM API",
           "description": "Forwards client headers (Authorization, anthropic-beta, and x-* custom headers) to the upstream LLM. Enable for Claude Code with a Max subscription (forwards the OAuth token) or to pass custom/tracing headers through to the provider. Independent of the BYOK toggle — enable only the one(s) you need."
@@ -8962,10 +8969,8 @@
       "step1Title": "Select MCP Servers for the Hub",
       "selectAll": "Select All",
       "description": "Select the complete list of MCP servers to publish on the public hub. Uncheck a server to remove it from this list, or uncheck all to clear it. Authentication and access permissions still apply",
-      "legacyNote": "Legacy mode also lists servers with public IP access enabled. Set public_mcp_hub_strict_whitelist to true in your configuration to use only the publication list",
       "noServers": "No MCP servers available.",
       "publishServer": "Publish {{name}}",
-      "listedLegacy": "Listed by legacy mode",
       "listed": "Listed",
       "statusUnknown": "unknown",
       "moreTools": "+{{extra}} more",
@@ -8977,8 +8982,8 @@
       "publicWarning": "Anyone who can open <code>/ui/model_hub_table</code> can discover published servers. Explicitly published server IDs also allow requests from public IPs. Authentication and access permissions still apply",
       "publicationList": "MCP servers in the publication list:",
       "noPublished": "No explicitly published servers",
-      "savingSummary_one": "Saving replaces the publication list with <strong>{{count}}</strong> MCP server. Legacy mode may still list servers with public IP access enabled",
-      "savingSummary_other": "Saving replaces the publication list with <strong>{{count}}</strong> MCP servers. Legacy mode may still list servers with public IP access enabled",
+      "savingSummary_one": "Saving replaces the publication list with <strong>{{count}}</strong> MCP server",
+      "savingSummary_other": "Saving replaces the publication list with <strong>{{count}}</strong> MCP servers",
       "noMetadata": "This proxy does not provide explicit publication status for every MCP server. Update the proxy to manage visibility here, or edit litellm_settings.public_mcp_servers in its existing configuration",
       "loadingSettings": "Loading publication settings",
       "cancel": "Cancel",
@@ -9050,6 +9055,8 @@
       "perMillion": "/M",
       "modelsDescription": "Find pricing, context, and capabilities.",
       "skillsDescription": "Discover reusable skills for your agents.",
+      "agentsDescription": "Find agents you can call through this gateway.",
+      "mcpDescription": "Find MCP servers you can connect to through this gateway.",
       "filters": "Filters",
       "clearFilters": "Clear filters",
       "provider": "Provider",
@@ -9084,7 +9091,15 @@
       "clearAll": "Clear all",
       "loadingSkills": "Loading skills…",
       "skillCount_one": "{{count}} skill",
-      "skillCount_other": "{{count}} skills"
+      "skillCount_other": "{{count}} skills",
+      "agent": "Agent",
+      "mcpServer": "MCP server",
+      "allSkillTags": "All skill tags",
+      "allTransports": "All transports",
+      "agentCount_one": "{{count}} agent",
+      "agentCount_other": "{{count}} agents",
+      "mcpServerCount_one": "{{count}} MCP server",
+      "mcpServerCount_other": "{{count}} MCP servers"
     },
     "modelHubPage": {
       "loading": "Loading..."
@@ -9319,6 +9334,7 @@
       "connect": "Connect a client"
     },
     "resourcePane": {
+      "ambiguous": "Several entries share the name “{{name}}”. Close this dialog and choose one from the list.",
       "search": "Search {{noun}}"
     },
     "agentsPane": {
@@ -13508,7 +13524,7 @@
       },
       "categoryConfiguration": {
         "title": "Blocked topics",
-        "subtitle": "Select topics to block using keyword and semantic analysis",
+        "subtitle": "Select topics to block. Topics match keyword and phrase lists, not meaning, so paraphrases and translations may get through",
         "placeholder": "Select a content category",
         "noMatches": "No matching categories",
         "add": "Add",
@@ -16040,10 +16056,13 @@
       },
       "tools": {
         "fallbackName": "Tool {{index}}",
+        "webSearch": "Web search",
         "title": "Tools",
         "summary": "{{provided}} provided, {{called}} called",
+        "summaryWithUnattributedSearch": "{{provided}} provided, {{called}} confirmed called · Web search ran",
         "called": "called",
         "notCalled": "not called",
+        "unattributedCall": "call not attributed",
         "description": "Description",
         "formatted": "Formatted",
         "parameters": "Parameters",
@@ -20949,6 +20968,7 @@
       },
       "createdBy": {
         "definedInConfig": "Defined in config",
+        "enterpriseFeature": "Enterprise feature",
         "unknown": "Unknown",
         "unknownDate": "Unknown date"
       },

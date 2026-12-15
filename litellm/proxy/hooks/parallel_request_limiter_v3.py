@@ -1658,6 +1658,9 @@ class ParallelRequestLimiterHook(CustomLogger):
         """
         await self.async_release_request_parallel_slot()
 
+    async def release_realtime_session_slot(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        await self.async_release_request_parallel_slot()
+
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_release_request_parallel_slot(self) -> None:
         native_state: Final = _native_state(self, get_request_stash())
