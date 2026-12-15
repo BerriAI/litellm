@@ -2654,9 +2654,9 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     def validate_access_group_rules(cls, value: object) -> tuple[AccessGroupRule, ...] | None:
         return _validate_rules(value) if value is not None else None
 
-    use_spend_logs_ledger: bool = Field(
-        True,
-        description="Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.",
+    use_spend_logs_ledger: bool | None = Field(
+        None,
+        description="Apply request accounting from stored SpendLogs deliveries for every request. Unset or false, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues.",
     )
     disable_spend_logs: bool = Field(
         False,
