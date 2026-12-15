@@ -265,7 +265,7 @@ describe("DynamicForm presentation", () => {
       ],
     });
 
-    const badgeFor = (fieldName: string) => within(screen.getByText(fieldName).closest("tr")!);
+    const badgeFor = (fieldName: string) => within(screen.getByRole("row", { name: new RegExp(`^${fieldName}`) }));
     expect(badgeFor("budget_alert_ttl").getByText("Default")).toBeInTheDocument();
     expect(badgeFor("daily_spend_per_user_threshold").getByText("Not Set")).toBeInTheDocument();
     expect(badgeFor("outage_alert_ttl").getByText("In Config")).toBeInTheDocument();
