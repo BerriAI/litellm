@@ -2395,7 +2395,7 @@ async def test_async_post_call_failure_hook_propagates_trace_id_from_logging_obj
 @pytest.mark.asyncio
 async def test_failure_spend_row_drops_the_prompt_when_the_request_turned_redaction_on(
     monkeypatch: pytest.MonkeyPatch, request_fields: dict[str, object], code_word_is_stored: bool
-):
+) -> None:
     monkeypatch.setenv("STORE_PROMPTS_IN_SPEND_LOGS", "true")
     writer: Final = MagicMock(spec=DBSpendUpdateWriter)
     writer.update_database = AsyncMock()
