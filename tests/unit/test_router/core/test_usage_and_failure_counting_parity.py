@@ -34,7 +34,7 @@ from tests.unit.test_router.core.retries_health_helpers import (
     usage_since,
 )
 from tests.unit.test_router.core.scripted_host import Call, auth_error, deployment, server_error, timeout
-from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts, request_logging
+from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts, collect_texts_sync, request_logging
 
 USAGE: Final = {"prompt_tokens": 4, "completion_tokens": 8, "total_tokens": 12}
 PER_USER_COPILOT: Final = {
@@ -303,6 +303,59 @@ async def test_a_generate_content_fallback_target_is_cooled_down_past_a_logged_f
     _ = await core.agenerate_content(model="a", contents=[], litellm_logging_obj=request_logging())  # pyright: ignore[reportAttributeAccessIssue]  # see above
 
     assert sorted(cooled_down(core, ["a", "b", "c"])) == ["a", "b"]
+
+
+def stalled() -> Exception:
+    error: Final = timeout()
+    error.__cause__ = MidStreamFallbackError(message="stalled", model="b", llm_provider="openai")
+    return error
+
+
+@pytest.mark.parametrize(
+    ("model_list", "fallbacks", "model", "builder", "counted"),
+    [
+        ([deployment("g", "a", order=1), deployment("g", "b", order=2)], None, "g", server_error, 1),
+        ([deployment("a", "a"), deployment("b", "b")], [{"a": ["b"]}], "a", server_error, 1),
+        ([deployment("a", "a"), deployment("b", "b")], [{"a": ["b"]}], "a", stalled, 0),
+    ],
+    ids=["retry", "fallback", "stream-stall-exempt"],
+)
+async def test_a_target_whose_stream_breaks_is_counted_past_a_logged_401(
+    make_core: MakeCore,
+    host: SharedLoggingHost,
+    model_list: list[dict[str, object]],
+    fallbacks: list[dict[str, list[str]]] | None,
+    model: str,
+    builder: ErrorBuilder,
+    counted: int,
+) -> None:
+    core: Final = make_core(model_list=model_list, fallbacks=fallbacks, num_retries=2, cooldown_time=60)
+    host.answer("openai/a", fresh(auth_error))
+    error: Final = builder()
+    host.answer("openai/b", chat_stream("partial", error=error, model="b", logged=True))
+
+    stream: Final = await core.acompletion(model=model, messages=MESSAGES, stream=True, litellm_logging_obj=request_logging())  # pyright: ignore[reportAttributeAccessIssue]  # see above
+    with pytest.raises(type(error)):
+        _ = await collect_texts(stream)
+    await settle()
+
+    assert core.health().failures_this_minute("b") == counted
+
+
+def test_a_sync_target_whose_stream_breaks_is_counted_past_a_logged_401(
+    make_core: MakeCore, host: SharedLoggingHost
+) -> None:
+    core: Final = make_core(
+        model_list=[deployment("g", "a", order=1), deployment("g", "b", order=2)], num_retries=2, cooldown_time=60
+    )
+    host.answer("openai/a", fresh(auth_error))
+    host.answer("openai/b", chat_stream("partial", error=server_error(), model="b", logged=True, sync=True))
+
+    stream: Final = core.completion(model="g", messages=MESSAGES, stream=True, litellm_logging_obj=request_logging())  # pyright: ignore[reportAttributeAccessIssue]  # see above
+    with pytest.raises(litellm.InternalServerError):
+        _ = collect_texts_sync(stream)
+
+    assert core.health().failures_this_minute("b") == 1
 
 
 def test_a_sync_failure_counts_no_request(make_core: MakeCore, host: SharedLoggingHost) -> None:

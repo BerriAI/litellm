@@ -5541,6 +5541,7 @@ class _Driver:
             slot=slot,
             pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),
+            generic=self._plan.kind in _GENERIC_API_KINDS,
             caller_key_origin=self._caller_key_origin,
             total_deadline=current_total_deadline(),
         )
@@ -5631,8 +5632,6 @@ class _Driver:
         if not in_call or call is None:
             return False
         if failed.get("outside_deployment") is True and not _answered_without_an_image(error):
-            return False
-        if not failure_already_logged(call.kwargs, "sync_failure" if self._plan.sync else "async_failure"):
             return False
         if not self._core.outcome_callbacks(call.kwargs, sync=self._plan.sync).get("failure", True):
             return False
