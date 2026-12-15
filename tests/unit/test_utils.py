@@ -13909,3 +13909,13 @@ def test_router_judges_litellm_proxy_signatures_by_the_deployment_group_not_the_
     sent_id: Final = signed_id if keeps_signature else "call_1"
     sent_body: Final = _sent_body(openai_api)
     assert [sent_body["messages"][1]["tool_calls"][0]["id"], sent_body["messages"][2]["tool_call_id"]] == [sent_id, sent_id]
+
+
+@pytest.mark.parametrize("model", ("gpt-4o", "gpt-4.1", "o3", "gpt-3.5-turbo"))
+def test_encode_and_decode_use_the_encoding_token_counter_counts_with(model: str) -> None:
+    text: Final = "anthropomorphization counterrevolutionaries"
+
+    tokens: Final = litellm.encode(model=model, text=text)
+
+    assert len(tokens) == litellm.token_counter(model=model, text=text)
+    assert litellm.decode(model=model, tokens=tokens) == text
