@@ -45,6 +45,7 @@ interface AgentFormFieldsProps {
   panels: CollapsiblePanelsState;
   showAgentName?: boolean;
   visiblePanels?: string[];
+  proposalMode?: "create" | "edit";
 }
 
 const SkillsFieldArray = () => {
@@ -219,9 +220,17 @@ const StaticHeadersFieldArray = () => {
   );
 };
 
-const AgentFormFields: React.FC<AgentFormFieldsProps> = ({ panels, showAgentName = true, visiblePanels }) => {
+const AgentFormFields: React.FC<AgentFormFieldsProps> = ({
+  panels,
+  showAgentName = true,
+  visiblePanels,
+  proposalMode,
+}) => {
   const { t } = useTranslation();
   const shouldShow = (key: string) => !visiblePanels || visiblePanels.includes(key);
+  const capabilities = AGENT_FORM_CONFIG.capabilities.fields;
+  const parameters = AGENT_FORM_CONFIG.litellm.fields.filter((field) => !proposalMode || field.name === "model");
+  const visibleCapabilities = proposalMode ? capabilities.filter((field) => field.name === "streaming") : capabilities;
 
   return (
     <>
@@ -318,7 +327,7 @@ const AgentFormFields: React.FC<AgentFormFieldsProps> = ({ panels, showAgentName
             title={t(AGENT_FORM_CONFIG.capabilities.titleKey)}
             panels={panels}
           >
-            {AGENT_FORM_CONFIG.capabilities.fields.map((field) => (
+            {visibleCapabilities.map((field) => (
               <AgentFormField key={field.name} name={field.name} label={t(field.labelKey)}>
                 {({ value, onChange, ref, ...control }) => (
                   <Switch {...control} inputRef={ref} checked={value === true} onCheckedChange={onChange} />
@@ -370,7 +379,7 @@ const AgentFormFields: React.FC<AgentFormFieldsProps> = ({ panels, showAgentName
             title={t(AGENT_FORM_CONFIG.litellm.titleKey)}
             panels={panels}
           >
-            {AGENT_FORM_CONFIG.litellm.fields.map((field) => (
+            {parameters.map((field) => (
               <AgentFormField key={field.name} name={field.name} label={t(field.labelKey)}>
                 {({ value, onChange, ref, ...control }) =>
                   field.type === "switch" ? (
@@ -390,7 +399,7 @@ const AgentFormFields: React.FC<AgentFormFieldsProps> = ({ panels, showAgentName
           </AgentFormPanel>
         )}
 
-        {shouldShow(AUTH_HEADERS_PANEL_KEY) && (
+        {proposalMode !== "edit" && shouldShow(AUTH_HEADERS_PANEL_KEY) && (
           <AgentFormPanel
             panelKey={AUTH_HEADERS_PANEL_KEY}
             title={t("agents.formFields.authHeaders.title")}

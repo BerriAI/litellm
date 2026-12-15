@@ -148,6 +148,51 @@ export const mapAgentCreate = (
   return { agentData, selectedTeamId };
 };
 
+export const proposedCardEdits = (values: AgentFormValues, isDirty: (name: string) => boolean) => {
+  const { basic, skills, optional, capabilities } = AGENT_FORM_CONFIG;
+  const edits = (fields: typeof basic.fields) =>
+    Object.fromEntries(fields.filter(({ name }) => isDirty(name)).map(({ name }) => [name, values[name]]));
+  const toggles = edits(capabilities.fields);
+  return {
+    ...edits([...basic.fields, ...skills.fields, ...optional.fields]),
+    ...(Object.keys(toggles).length > 0 && { capabilities: toggles }),
+  };
+};
+
+const proposedCost = (input: unknown) => {
+  const value = String(input ?? "").trim();
+  if (!value) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : value;
+};
+
+export const proposedParamEdits = (values: AgentFormValues, isDirty: (name: string) => boolean) => ({
+  ...(isDirty("model") && { model: values.model || null }),
+  ...Object.fromEntries(
+    AGENT_FORM_CONFIG.cost.fields
+      .filter(({ name }) => isDirty(name))
+      .map(({ name }) => [name, proposedCost(values[name])]),
+  ),
+});
+
+const mapA2AEdit = (values: AgentFormValues, agent: Agent, isDirty: (name: string) => boolean): AgentRequestPayload => {
+  const payload: AgentRequestPayload = buildAgentDataFromForm(values, agent);
+  const { litellm_params: submitted, ...other } = payload;
+  const { litellm, cost } = AGENT_FORM_CONFIG;
+  const changed = [...litellm.fields, ...cost.fields]
+    .map(({ name }) => name)
+    .filter((name) => name in values && isDirty(name));
+  const saved = agent.litellm_params ?? {};
+
+  if (!changed.length) {
+    return Object.keys(saved).every((key) => Object.hasOwn(submitted ?? {}, key)) ? payload : other;
+  }
+
+  const retained = Object.entries(saved).filter(([name]) => !changed.includes(name));
+  const edits = changed.filter((name) => submitted?.[name] !== undefined).map((name) => [name, submitted?.[name]]);
+  return { ...other, litellm_params: Object.fromEntries([...retained, ...edits]) };
+};
+
 export const mapAgentEdit = (
   submitted: AgentFormValues,
   agent: Agent,
@@ -170,7 +215,7 @@ export const mapAgentEdit = (
 
   const built: AgentRequestPayload = dynamicInfo
     ? { ...buildDynamicAgentData(values, dynamicInfo, agent), agent_name: values.agent_name }
-    : buildAgentDataFromForm(values, agent);
+    : mapA2AEdit(values, agent, isDirty);
 
   const updateData = appliedDiscoveredSelection
     ? overlayDiscoveredCardParams(built, appliedDiscoveredSelection.selected_card)

@@ -24,6 +24,7 @@ import {
 interface DynamicAgentFormFieldsProps {
   agentTypeInfo: AgentCreateInfo;
   panels: CollapsiblePanelsState;
+  proposalFields?: "name" | "nameAndDescription";
 }
 
 export const unmountedDynamicFieldNames = (mountedPanels: readonly string[]): readonly string[] => [
@@ -108,7 +109,7 @@ const CredentialField = ({ field }: { field: AgentCredentialFieldMetadata }) => 
   );
 };
 
-const DynamicAgentFormFields: React.FC<DynamicAgentFormFieldsProps> = ({ agentTypeInfo, panels }) => (
+const DynamicAgentFormFields: React.FC<DynamicAgentFormFieldsProps> = ({ agentTypeInfo, panels, proposalFields }) => (
   <>
     <FieldGroup className="mb-4">
       <AgentFormField
@@ -130,46 +131,49 @@ const DynamicAgentFormFields: React.FC<DynamicAgentFormFieldsProps> = ({ agentTy
         )}
       </AgentFormField>
 
-      <AgentFormField
-        name="description"
-        label={labelWithHint(
-          i18n.t("agents.dynamicFields.description.label"),
-          i18n.t("agents.dynamicFields.description.hint"),
-        )}
-      >
-        {({ value, onChange, ref, ...control }) => (
-          <Textarea
-            {...control}
-            ref={ref}
-            rows={2}
-            placeholder={i18n.t("agents.dynamicFields.description.placeholder")}
-            value={typeof value === "string" ? value : ""}
-            onChange={onChange}
-          />
-        )}
-      </AgentFormField>
+      {proposalFields !== "name" && (
+        <AgentFormField
+          name="description"
+          label={labelWithHint(
+            i18n.t("agents.dynamicFields.description.label"),
+            i18n.t("agents.dynamicFields.description.hint"),
+          )}
+        >
+          {({ value, onChange, ref, ...control }) => (
+            <Textarea
+              {...control}
+              ref={ref}
+              rows={2}
+              placeholder={i18n.t("agents.dynamicFields.description.placeholder")}
+              value={typeof value === "string" ? value : ""}
+              onChange={onChange}
+            />
+          )}
+        </AgentFormField>
+      )}
 
-      {agentTypeInfo.credential_fields.map((field) => (
-        <CredentialField key={field.key} field={field} />
-      ))}
+      {!proposalFields &&
+        agentTypeInfo.credential_fields.map((field) => <CredentialField key={field.key} field={field} />)}
     </FieldGroup>
 
-    <div className="mb-4 rounded-md border border-border px-4">
-      <AgentFormPanel
-        panelKey={AGENT_FORM_CONFIG.cost.key}
-        title={i18n.t(AGENT_FORM_CONFIG.cost.titleKey)}
-        panels={panels}
-      >
-        <CostConfigFields />
-      </AgentFormPanel>
-      <AgentFormPanel
-        panelKey={KILL_SWITCH_PANEL_KEY}
-        title={i18n.t("agents.dynamicFields.killSwitch")}
-        panels={panels}
-      >
-        <KillSwitchFormFields />
-      </AgentFormPanel>
-    </div>
+    {!proposalFields && (
+      <div className="mb-4 rounded-md border border-border px-4">
+        <AgentFormPanel
+          panelKey={AGENT_FORM_CONFIG.cost.key}
+          title={i18n.t(AGENT_FORM_CONFIG.cost.titleKey)}
+          panels={panels}
+        >
+          <CostConfigFields />
+        </AgentFormPanel>
+        <AgentFormPanel
+          panelKey={KILL_SWITCH_PANEL_KEY}
+          title={i18n.t("agents.dynamicFields.killSwitch")}
+          panels={panels}
+        >
+          <KillSwitchFormFields />
+        </AgentFormPanel>
+      </div>
+    )}
   </>
 );
 
