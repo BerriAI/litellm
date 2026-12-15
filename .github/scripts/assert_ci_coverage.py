@@ -413,6 +413,48 @@ def _unassigned_shard_children(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class Shard:
+    name: str
+    matrix: str
+    selection: Selection
+
+
+def _matrix_entries(body: object) -> tuple[Mapping[str, object], ...]:
+    strategy: Final = body.get("strategy") if isinstance(body, Mapping) else None
+    matrix: Final = strategy.get("matrix") if isinstance(strategy, Mapping) else None
+    include: Final = matrix.get("include") if isinstance(matrix, Mapping) else None
+    return tuple(entry for entry in include if isinstance(entry, Mapping)) if isinstance(include, list) else ()
+
+
+def _shards(workflows: Iterable[pathlib.Path]) -> tuple[Shard, ...]:
+    return tuple(
+        Shard(
+            name=str(entry.get("shard", job)),
+            matrix=f"{path.name}:{job}:python-{entry.get('python-version')}",
+            selection=_selection_for_scalar(Scalar(key="test-path", value=test_path)),
+        )
+        for path in workflows
+        for job, body in (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("jobs", {}).items()
+        for entry in _matrix_entries(body)
+        for test_path in (entry.get("test-path"),)
+        if isinstance(test_path, str)
+    )
+
+
+def _tests_run_by_several_shards(shards: Iterable[Shard], test_files: Iterable[str]) -> tuple[Finding, ...]:
+    shards_by_matrix: Final[dict[str, list[Shard]]] = {}
+    for shard in shards:
+        shards_by_matrix.setdefault(shard.matrix, []).append(shard)
+    return tuple(
+        Finding(subject=relative_path, detail=f"runs in {', '.join(owners)}")
+        for relative_path in test_files
+        for siblings in shards_by_matrix.values()
+        for owners in (tuple(shard.name for shard in siblings if shard.selection.covers(relative_path)),)
+        if len(owners) > 1
+    )
+
+
 def _uncovered_dockerfiles(allowlist: Allowlist, tokens: frozenset[str]) -> tuple[Finding, ...]:
     return tuple(
         Finding(subject=relative_path, detail="built by no job")
@@ -518,6 +560,16 @@ def _check_shards() -> int:
             findings,
             "Add each to the shard it belongs to. A directory that is itself split across "
             "several shards belongs in SHARDED_ROOTS instead, so its own children get checked.",
+        )
+        return 1
+
+    repeated: Final = _tests_run_by_several_shards(_shards(_config_files()), _test_files())
+    if repeated:
+        _report(
+            "test files that several shards of one matrix run on the same Python version",
+            repeated,
+            "Keep each in one shard. Drop it from the others, or exclude it there with --ignore "
+            "for a directory selection and --deselect for a shell glob.",
         )
         return 1
 

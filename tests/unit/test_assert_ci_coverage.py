@@ -369,6 +369,74 @@ def test_a_character_class_glob_in_a_test_path_is_one_token_that_names_only_its_
     assert coverage._token_names("tests/unit/proxy/test_[_a-p]*.py", "tests/unit/proxy/test_route_llm_request.py") is False
 
 
+def _shard(name: str, test_path: str, matrix: str = "test-unit.yml:unit:python-3.12"):
+    return coverage.Shard(
+        name=name,
+        matrix=matrix,
+        selection=coverage._selection_for_scalar(coverage.Scalar(key="test-path", value=test_path)),
+    )
+
+
+def test_a_file_named_by_one_shard_and_swept_up_by_anothers_directory_is_reported() -> None:
+    findings: Final = coverage._tests_run_by_several_shards(
+        (_shard("named", "tests/unit/proxy/test_a.py"), _shard("directory", "tests/unit/proxy")),
+        ("tests/unit/proxy/test_a.py", "tests/unit/proxy/test_b.py"),
+    )
+    assert [(finding.subject, finding.detail) for finding in findings] == [
+        ("tests/unit/proxy/test_a.py", "runs in named, directory")
+    ]
+
+
+@pytest.mark.parametrize("flag", ["--ignore", "--deselect"])
+def test_a_file_the_broader_shard_excludes_runs_in_one_shard_only(flag: str) -> None:
+    shards: Final = (
+        _shard("named", "tests/unit/proxy/test_a.py"),
+        _shard("directory", f"tests/unit/proxy\n{flag}=tests/unit/proxy/test_a.py"),
+    )
+    assert coverage._tests_run_by_several_shards(shards, ("tests/unit/proxy/test_a.py",)) == ()
+
+
+def test_the_same_file_on_another_python_version_is_not_a_repeat() -> None:
+    shards: Final = (
+        _shard("py312", "tests/unit/lens"),
+        _shard("py310", "tests/unit/lens", matrix="test-unit.yml:unit:python-3.10"),
+    )
+    assert coverage._tests_run_by_several_shards(shards, ("tests/unit/lens/test_a.py",)) == ()
+
+
+def test_shards_are_read_from_each_matrix_entry_and_grouped_by_job_and_python_version(tmp_path: Path) -> None:
+    workflow: Final = tmp_path / "test-unit.yml"
+    workflow.write_text(
+        yaml.safe_dump(
+            {
+                "jobs": {
+                    "unit": {
+                        "strategy": {
+                            "matrix": {
+                                "include": [
+                                    {"shard": "a", "test-path": "tests/unit/a", "python-version": "3.12"},
+                                    {"shard": "b", "test-path": "tests/unit/a/test_x.py", "python-version": "3.12"},
+                                    {"shard": "c", "test-path": "tests/unit/a", "python-version": "3.10"},
+                                ]
+                            }
+                        }
+                    },
+                    "lint": {"steps": [{"run": "pytest tests/unit/a"}]},
+                }
+            }
+        )
+    )
+    findings: Final = coverage._tests_run_by_several_shards(coverage._shards((workflow,)), ("tests/unit/a/test_x.py",))
+    assert [(finding.subject, finding.detail) for finding in findings] == [("tests/unit/a/test_x.py", "runs in a, b")]
+
+
+def test_the_repo_as_it_stands_runs_no_test_file_in_two_shards_of_one_matrix() -> None:
+    findings: Final = coverage._tests_run_by_several_shards(
+        coverage._shards(coverage._config_files()), coverage._test_files()
+    )
+    assert [(finding.subject, finding.detail) for finding in findings] == []
+
+
 def test_check_shards_passes_on_the_repo_as_it_stands(capsys):
     assert coverage._check_shards() == 0
 
