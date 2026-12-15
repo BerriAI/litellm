@@ -416,5 +416,12 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "unbound": {
+    "api_key_env": "UNBOUND_API_KEY",
+    "base_url": "https://api.useunbound.ai/v1",
+    "supported_endpoints": [
+      "/v1/chat/completions"
+    ]
   }
 }
