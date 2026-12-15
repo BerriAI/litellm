@@ -693,7 +693,7 @@ async def test_shutdown_counts_a_failure_still_waiting_on_its_streams_success_lo
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
     monkeypatch.setattr(proxy_server, "db_writer_client", None)
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
-    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": True})
     _with_only_these_callbacks(monkeypatch, [gate, ProxyDBLogger(spend_writer=lambda: writer)])
     metadata: Final = {"user_api_key": "hashed-key", "user_api_key_user_id": "shutdown-user"}
     response: Final = await litellm.acompletion(
