@@ -684,16 +684,28 @@ async def update_specific_deployments_with_access_group(
     deployment actually written.
     """
     verbose_proxy_logger.debug("Updating specific deployment model_ids: %s", model_ids)
-    tagged: Final = [
-        await _tag_deployment_with_access_group(
-            model_id=model_id,
-            model_info=(await _find_deployment_or_400(model_id=model_id, prisma_client=prisma_client)),
-            access_group=access_group,
-            prisma_client=prisma_client,
+    deployments: Final = await _model_table(prisma_client).find_many(where={"model_id": {"in": model_ids}})
+    deployments_by_id: Final = MappingProxyType({deployment.model_id: deployment for deployment in deployments})
+    unknown_model_id: Final = next((model_id for model_id in model_ids if model_id not in deployments_by_id), None)
+    if unknown_model_id is not None:
+        raise _http_error(400, f"Deployment with model_id '{unknown_model_id}' not found in Database.")
+    rewrites: Final = tuple(
+        (model_id, model_info)
+        for model_id in dict.fromkeys(model_ids)
+        if (
+            model_info := _model_info_with_access_group(
+                model_id=model_id, model_info=deployments_by_id[model_id].model_info, access_group=access_group
+            )
         )
-        for model_id in model_ids
-    ]
-    return tuple(pair for pair in tagged if pair is not None)
+        is not None
+    )
+    if rewrites:
+        async with writer_wrapper(prisma_client.db).batch_() as batch:
+            for model_id, model_info in rewrites:
+                batch.litellm_proxymodeltable.update(
+                    where={"model_id": model_id}, data={"model_info": json.dumps(model_info)}
+                )
+    return rewrites
 
 
 def _selected_deployments_or_400(
@@ -723,16 +735,6 @@ def _selected_deployments_or_400(
         )
     selected_model_names: Final = frozenset(model_names)
     return tuple(deployment for deployment in deployments if deployment.model_name in selected_model_names)
-
-
-async def _find_deployment_or_400(model_id: str, prisma_client: PrismaClient) -> object:
-    deployment: Final = await _model_table(prisma_client).find_unique(where={"model_id": model_id})
-    if deployment is None:
-        raise HTTPException(
-            status_code=400,
-            detail={"error": f"Deployment with model_id '{model_id}' not found in Database."},
-        )
-    return deployment.model_info
 
 
 def remove_access_group_from_deployment(
