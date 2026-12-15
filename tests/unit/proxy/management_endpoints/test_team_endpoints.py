@@ -20571,6 +20571,8 @@ def test_team_logging_shape_preserves_empty_and_previously_accepted_object_confi
         (["openai/*"], ["openai/*"], True),
         (["openai/*"], ["openai/|*"], False),
         (["openai/*"], ["openai/gpt-*"], False),
+        (["foo[bar*"], ["foo[bar*"], True),
+        (["foo[bar*"], ["model-A"], False),
     ],
     ids=[
         "concrete-model-in-org-access-group",
@@ -20583,6 +20585,8 @@ def test_team_logging_shape_preserves_empty_and_previously_accepted_object_confi
         "exact-wildcard-org-model-allowed",
         "crafted-regex-wildcard-rejected",
         "sub-wildcard-not-exact-in-org-rejected",
+        "exact-match-with-unbalanced-regex-bracket-allowed",
+        "non-matching-model-under-unbalanced-regex-bracket-rejected",
     ],
 )
 async def test_check_org_team_limits_expands_org_access_groups(

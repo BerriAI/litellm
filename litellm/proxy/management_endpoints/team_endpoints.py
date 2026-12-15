@@ -14,6 +14,7 @@ import copy
 import itertools
 import json
 import math
+import re
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -1405,16 +1406,19 @@ async def _check_org_team_limits(
             pass
         else:
             for m in data.models:
-                is_wildcard_mismatch = isinstance(m, str) and "*" in m and m not in org_table.models
-                if (
-                    not isinstance(m, str)
-                    or is_wildcard_mismatch
-                    or not check_model_access_helper(
-                        model=m,
-                        llm_router=llm_router,
-                        models=org_table.models,
-                    )
-                ):
+                if isinstance(m, str) and m in org_table.models:
+                    continue
+                is_allowed = False
+                if isinstance(m, str) and "*" not in m:
+                    try:
+                        is_allowed = check_model_access_helper(
+                            model=m,
+                            llm_router=llm_router,
+                            models=org_table.models,
+                        )
+                    except re.error:
+                        is_allowed = False
+                if not is_allowed:
                     raise HTTPException(
                         status_code=400,
                         detail={
