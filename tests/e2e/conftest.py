@@ -110,6 +110,12 @@ def jwt_identity(idp: Keycloak, resources: ResourceManager, proxy: ProxyClient) 
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    hosted: Final = os.environ.get("E2E_MCP_HOSTED")
+    if hosted not in (None, "0", "1"):
+        raise pytest.UsageError("E2E_MCP_HOSTED must be 0 or 1")
+    if hosted == "1" and FIXTURE_MODE_RAW != "live":
+        raise pytest.UsageError("Hosted MCP requires live mode")
+    config.addinivalue_line("markers", "mcp_hosted: native sandbox read requiring E2E_MCP_HOSTED=1")
     config.addinivalue_line(
         "markers", "migration_startup: isolated container startup tests run by the migration CI workflow"
     )
@@ -217,6 +223,8 @@ def pytest_report_header(config: pytest.Config) -> list[str]:
 
 
 def _needs_unset_opt_in(item: pytest.Item) -> bool:
+    if item.get_closest_marker("mcp_hosted") and os.environ.get("E2E_MCP_HOSTED") != "1":
+        return True
     return any(
         item.get_closest_marker(marker) is not None and not os.environ.get(opt_in_env)
         for marker, opt_in_env in OPT_IN_MARKERS.items()
@@ -253,6 +261,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         config.hook.pytest_deselected(items=deselected)
         items[:] = [item for item in items if not _needs_unset_opt_in(item)]
     for item in items:
+        if item.get_closest_marker("mcp_hosted") and config.pluginmanager.hasplugin("rerunfailures"):
+            item.add_marker(pytest.mark.flaky(reruns=0, condition=False), append=False)
         attach_result_properties(item)
     if os.environ.get("LITELLM_MIGRATION_TESTS") != "1":
         deselected = [item for item in items if item.get_closest_marker("migration_startup") is not None]
@@ -320,6 +330,8 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
         return
     reason = _proxy_fail_reason()
     if reason is not None:
+        if item.get_closest_marker("mcp_hosted"):
+            pytest.fail("Hosted MCP setup failed at proxy liveness", pytrace=False)
         pytest.fail(reason)
 
 
@@ -331,7 +343,8 @@ def pytest_runtest_call(item: pytest.Item) -> None:
     so they must not arm the destructive DB truncate."""
     if not _reaches_proxy(item):
         return
-    item.session.stash[_E2E_TEST_RAN] = True
+    if not item.get_closest_marker("mcp_hosted"):
+        item.session.stash[_E2E_TEST_RAN] = True
 
 
 @pytest.hookimpl(wrapper=True)
