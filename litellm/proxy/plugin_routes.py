@@ -46,6 +46,7 @@ from litellm.proxy._types import PluginConfig, SpecialHeaders, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import derive_key_from_salt_key
 from litellm.proxy.common_utils.fips import fips_mode_active
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import without_ignored_caller_trace_context
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.types.llms.custom_http import httpxSpecialProvider
 
@@ -331,7 +332,9 @@ async def plugin_proxy(
 
     # Strip caller credentials and hop-by-hop headers from forwarded request
     strip: Final = _request_strip_headers()
-    forward_headers: Final = {k: v for k, v in request.headers.items() if k.lower() not in strip}
+    forward_headers: Final = {
+        k: v for k, v in without_ignored_caller_trace_context(request.headers).items() if k.lower() not in strip
+    }
 
     # Inject plugin's own credential as upstream auth (if configured)
     plugin_key: Final = plugin.plugin_key

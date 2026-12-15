@@ -184,17 +184,21 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
   in any letter case (`ignores_context_propagation` in `plumbing/named_trace.py`). That flag starts
   every HTTP server span as the root of a new trace, lets a `trace_id` in the request metadata name
   the Langfuse trace, leaves the caller's `traceparent`, `tracestate` and `baggage` out of the headers
-  a pass-through relay copies, so the relay sends the proxy's own trace instead
+  a pass-through relay or `/plugin-proxy` copies, so a pass-through relay sends the proxy's own trace instead
   (`without_ignored_caller_trace_context` in `litellm/proxy/pass_through_endpoints/pass_through_endpoints.py`),
-  keeps the MCP SDK's spans off a message's
+  keeps the spans of the MCP SDK, on `/mcp` and on the admin MCP server, off a message's
   `_meta` trace context, and runs the request without the caller's `baggage` (`_WithoutCallerBaggage`
   in `mount.py`), so the baggage processor copies none of its entries onto spans, its `user.id` does
   not name the request's user, and its `session.id` does not set the request's session ID
   (`_session_id_from_baggage` in `litellm/proxy/litellm_pre_call_utils.py`). Explicit choices still
-  read or send it: `request_tag_mappings` still map baggage entries to request tags, and a route's
-  `preserve_trace_context`, an `x-pass-baggage` header, or a `baggage` named in a route's, MCP
-  server's or A2A agent's headers still goes upstream as configured, whatever the caller sent, and so
-  does a `traceparent` the operator configures, with its `tracestate`. LiteLLM's
+  read or send it: `request_tag_mappings` still map baggage entries to request tags, a route's
+  `preserve_trace_context` still sends the caller's `traceparent` and `tracestate` (never its
+  `baggage`), and a `baggage` named in a route's, MCP server's or A2A agent's headers still goes
+  upstream as configured, whatever the caller sent, and so does a `traceparent` the operator
+  configures, with its `tracestate`. A caller's explicit `x-pass-traceparent` or
+  `x-pass-baggage` header still goes upstream and still replaces a route-configured value of the same
+  name, and an A2A caller's `x-a2a-<agent>-baggage` still goes upstream unless the agent's
+  `static_headers` set one, as they do with the flag off. LiteLLM's
   request trace ID still takes the `traceparent` trace ID, as it does with the flag off. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`

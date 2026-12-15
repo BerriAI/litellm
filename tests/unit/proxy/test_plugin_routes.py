@@ -310,6 +310,56 @@ def test_plugin_proxy_forwards_caller_identity_and_replaces_the_caller_credentia
     } == expected_identity_headers
 
 
+@pytest.mark.parametrize(
+    "otel_v2, setting, copied",
+    [("true", "true", False), ("true", "false", True), ("false", "true", True)],
+    ids=["ignoring", "honouring", "otel-v1"],
+)
+def test_plugin_proxy_copies_the_callers_trace_context_only_while_the_proxy_honours_its_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    otel_v2: str,
+    setting: str,
+    copied: bool,
+) -> None:
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+    from litellm.proxy.plugin_routes import plugin_proxy
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("LITELLM_OTEL_V2", otel_v2)
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    is_otel_v2_enabled.cache_clear()
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    register_plugins_from_config({"plugins": [{"name": "p", "url": "http://plugin.example"}]})
+    upstream = respx_mock.post("http://plugin.example/items?page=2").respond(text="plugin says hi")
+    trace_context: Final = {
+        "traceparent": "00-11111111111111111111111111111111-2222222222222222-01",
+        "tracestate": "vendor=caller",
+        "baggage": "tenant=caller",
+    }
+
+    try:
+        response = asyncio.run(
+            plugin_proxy(
+                "p",
+                "items",
+                _plugin_proxy_request({**trace_context, "X-Trace-Id": "t-1"}),
+                UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-1"),
+            )
+        )
+    finally:
+        register_plugins_from_config({})
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        is_otel_v2_enabled.cache_clear()
+
+    forwarded = upstream.calls[0].request
+    assert response.status_code == 200
+    assert forwarded.headers["x-trace-id"] == "t-1"
+    assert {name: forwarded.headers[name] for name in trace_context if name in forwarded.headers} == (
+        trace_context if copied else {}
+    )
+
+
 def test_plugin_proxy_refuses_non_admin_callers_without_contacting_the_plugin(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,

@@ -77,6 +77,7 @@ def _with_relays(config: Path, upstream: str, environment_variables: Mapping[str
     general: Final = {
         **settings["general_settings"],
         "pass_through_endpoints": [{**relay, "target": upstream + "/v1/messages", "auth": True} for relay in relays],
+        "plugins": [{"name": "echo", "url": upstream}],
     }
     variables: Final = {**settings.get("environment_variables", {}), **environment_variables}
     config.write_text(yaml.safe_dump({**settings, "general_settings": general, "environment_variables": variables}))
@@ -270,11 +271,12 @@ def test_a_relay_sends_the_trace_a_route_or_caller_chose_upstream_unchanged_when
     assert response.status_code == 200, response.text
 
     sent: Final = _sent_upstream(response)
+    callers_baggage: Final = None if rig.ignores else CALLER_BAGGAGE
     if rig.ignores or x_pass != "own":
         assert sent == {
             "traceparent": explicit or caller,
             "tracestate": CALLER_STATE if explicit is None else "vendor=explicit",
-            "baggage": CALLER_BAGGAGE if explicit is None else "tenant=explicit",
+            "baggage": callers_baggage if explicit is None else "tenant=explicit",
         }, sent
     else:
         assert str(sent["traceparent"]).split("-")[1] == caller_trace_id, sent
@@ -295,6 +297,18 @@ def test_a_relay_sends_the_trace_context_its_route_configures_even_when_the_call
         _, sent_trace, sent_span, _ = str(sent["traceparent"]).split("-")
         assert (sent_trace, sent_span != CALLER_SPAN) == (CONFIGURED_TRACE_ID, True), sent
         assert (sent["tracestate"], sent["baggage"]) == (CALLER_STATE, CALLER_BAGGAGE), sent
+
+
+def test_the_plugin_proxy_copies_the_callers_trace_context_only_while_the_proxy_honours_its_propagation(
+    rig: Rig,
+) -> None:
+    response: Final = rig.proxy.request(
+        "POST", "/plugin-proxy/echo/v1/messages", MESSAGE, headers=dict(CONFIGURED_TRACE_CONTEXT)
+    )
+    assert response.status_code == 200, response.text
+
+    sent: Final = _sent_upstream(response)
+    assert sent == (dict.fromkeys(CONFIGURED_TRACE_CONTEXT) if rig.ignores else dict(CONFIGURED_TRACE_CONTEXT)), sent
 
 
 def test_a_metadata_trace_id_names_the_langfuse_trace_of_a_request_with_a_traceparent_when_ignoring_propagation(

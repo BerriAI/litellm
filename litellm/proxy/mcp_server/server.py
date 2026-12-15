@@ -758,8 +758,14 @@ if MCP_AVAILABLE:
 
         return middleware
 
-    # The SDK takes extra middleware as in-place changes to `server.middleware`, its documented extension point.
-    server.middleware[:] = [_sdk_middleware_without_ignored_trace_context(sdk) for sdk in server.middleware]
+    def keep_sdk_spans_off_ignored_trace_context(sdk_server: MCPProtocolServer[object]) -> None:
+        """Wraps each of an MCP SDK server's own middleware so its spans follow the proxy's trace, not a message's
+        ``_meta``, while the proxy ignores context propagation."""
+        sdk_server.middleware[:] = [  # rebind-ok: the SDK's documented extension point is an in-place change
+            _sdk_middleware_without_ignored_trace_context(sdk) for sdk in sdk_server.middleware
+        ]
+
+    keep_sdk_spans_off_ignored_trace_context(server)
     server.middleware.extend((finish_scope_response, GatewayVersionPolicy(), _log_sdk_rejection))
     server.create_initialization_options = types.MethodType(_gateway_create_initialization_options, server)
     sse: Final[SseServerTransport] = SseServerTransport("/sse/messages")

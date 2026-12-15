@@ -6858,19 +6858,21 @@ async def test_pass_through_request_ignoring_caller_trace_context_still_sends_an
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("otel_v2")
+@pytest.mark.parametrize("setting, ignored", [("true", True), ("false", False)])
 @pytest.mark.parametrize("forward_headers", [True, False])
-async def test_pass_through_request_ignoring_caller_trace_context_still_preserves_it_when_the_route_asks(
-    monkeypatch: pytest.MonkeyPatch, forward_headers: bool
+async def test_a_route_preserving_trace_context_sends_the_callers_trace_and_its_baggage_only_while_honouring_it(
+    monkeypatch: pytest.MonkeyPatch, forward_headers: bool, setting: str, ignored: bool
 ):
-    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
     upstream_headers, _ = await _relay_with_trace_headers(
-        dict(_CALLER_TRACE_HEADERS),
+        {**_CALLER_TRACE_HEADERS, "baggage": _CALLER_BAGGAGE},
         forward_headers=forward_headers,
         preserve_trace_context=True,
         proxy_starts_its_own_trace=True,
     )
 
     assert _upstream_trace_headers(upstream_headers) == dict(_CALLER_TRACE_HEADERS)
+    assert upstream_headers.get("baggage") == (_CALLER_BAGGAGE if forward_headers and not ignored else None)
 
 
 _CALLER_BAGGAGE: Final = "litellm.team.id=team-from-caller,session.id=session-from-caller"
