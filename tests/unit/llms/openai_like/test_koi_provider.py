@@ -41,7 +41,7 @@ def test_koi_completion_request(respx_mock: respx.MockRouter):
                 "id": "req-test",
                 "object": "chat.completion",
                 "created": 1,
-                "model": "deepseek/deepseek-v4.1-flash-1017",
+                "model": "deepseek/deepseek-v4.1-flash-1214",
                 "choices": [
                     {
                         "index": 0,
@@ -59,7 +59,7 @@ def test_koi_completion_request(respx_mock: respx.MockRouter):
     )
 
     litellm.completion(
-        model="koi/deepseek/deepseek-v4.1-flash-1017",
+        model="koi/deepseek/deepseek-v4.1-flash-1214",
         api_key="test-key",
         messages=messages,
     )
@@ -69,7 +69,7 @@ def test_koi_completion_request(respx_mock: respx.MockRouter):
     assert str(request.url) == f"{KOI_API_BASE}/chat/completions"
     assert request.headers["Authorization"] == "Bearer test-key"
     request_body = json.loads(request.read())
-    assert request_body["model"] == "deepseek/deepseek-v4.1-flash-1017"
+    assert request_body["model"] == "deepseek/deepseek-v4.1-flash-1214"
     assert request_body["messages"] == messages
 
 
