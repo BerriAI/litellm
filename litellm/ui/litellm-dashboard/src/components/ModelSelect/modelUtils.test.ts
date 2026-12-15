@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { splitWildcardModels } from "./modelUtils";
+import { filterTeamModelsByOrganization, splitWildcardModels } from "./modelUtils";
 
 describe("splitWildcardModels", () => {
   it("should return empty arrays when given empty array", () => {
@@ -47,5 +47,68 @@ describe("splitWildcardModels", () => {
     expect(result.wildcard).toHaveLength(1);
     expect(result.wildcard[0]).toBe("provider/*");
     expect(result.regular).toHaveLength(2);
+  });
+});
+
+describe("filterTeamModelsByOrganization", () => {
+  it("expands organization access groups to their member models while keeping the group name", () => {
+    const allProxyModels = ["model-A", "model-B", "model-outside", "group-X", "group-Y"];
+    const accessGroupMembers = new Map<string, ReadonlySet<string>>([
+      ["group-X", new Set(["model-A", "model-B"])],
+      ["group-Y", new Set(["model-outside"])],
+    ]);
+
+    expect(filterTeamModelsByOrganization(allProxyModels, ["group-X"], accessGroupMembers)).toEqual([
+      "model-A",
+      "model-B",
+      "group-X",
+    ]);
+  });
+
+  it("matches provider and prefix wildcard patterns in organization models", () => {
+    const allProxyModels = [
+      "openai/*",
+      "openai/gpt-4o",
+      "openai/gpt-4.1",
+      "openai/o1",
+      "anthropic/claude-3",
+      "model-outside",
+    ];
+
+    expect(filterTeamModelsByOrganization(allProxyModels, ["openai/*"])).toEqual([
+      "openai/*",
+      "openai/gpt-4o",
+      "openai/gpt-4.1",
+      "openai/o1",
+    ]);
+
+    expect(filterTeamModelsByOrganization(allProxyModels, ["openai/gpt-4.*"])).toEqual(["openai/gpt-4.1"]);
+  });
+
+  it("expands wildcard deployments contained inside an organization access group", () => {
+    const allProxyModels = ["openai/*", "openai/gpt-4o", "anthropic/claude-3", "group-openai"];
+    const accessGroupMembers = new Map<string, ReadonlySet<string>>([["group-openai", new Set(["openai/*"])]]);
+
+    expect(filterTeamModelsByOrganization(allProxyModels, ["group-openai"], accessGroupMembers)).toEqual([
+      "openai/*",
+      "openai/gpt-4o",
+      "group-openai",
+    ]);
+  });
+
+  it("falls back to literal matching when access group members are unavailable or empty", () => {
+    const allProxyModels = ["model-A", "group-X", "model-outside"];
+
+    expect(filterTeamModelsByOrganization(allProxyModels, ["group-X"], undefined)).toEqual(["group-X"]);
+    expect(
+      filterTeamModelsByOrganization(allProxyModels, ["group-X"], new Map([["group-X", new Set<string>()]])),
+    ).toEqual(["group-X"]);
+  });
+
+  it("escapes regex metacharacters in literal and wildcard patterns", () => {
+    const allProxyModels = ["gpt-4.1", "gpt-4x1", "provider/model+v1", "provider/modelvv1"];
+
+    expect(filterTeamModelsByOrganization(allProxyModels, ["gpt-4.1"])).toEqual(["gpt-4.1"]);
+    expect(filterTeamModelsByOrganization(allProxyModels, ["provider/model+v*"])).toEqual(["provider/model+v1"]);
   });
 });

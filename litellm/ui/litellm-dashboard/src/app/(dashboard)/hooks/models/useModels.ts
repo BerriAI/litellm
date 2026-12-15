@@ -138,6 +138,7 @@ export interface AutoRouterDeployment extends AutoRouterCandidateDeployment {
     updated_at?: string | null;
     team_id?: string | null;
     created_by?: string | null;
+    access_groups?: string[] | null;
   } | null;
 }
 
@@ -181,23 +182,59 @@ export const selectPlainChatModelGroups = (deployments: AutoRouterDeployment[]):
       .filter((name): name is string => Boolean(name)),
   );
 
+export const selectModelAccessGroupMembers = (
+  deployments: AutoRouterDeployment[],
+): ReadonlyMap<string, ReadonlySet<string>> => {
+  const membersByGroup = new Map<string, Set<string>>();
+  for (const deployment of deployments) {
+    const modelName = deployment.model_name;
+    const accessGroups = deployment.model_info?.access_groups;
+    if (!modelName || !accessGroups) continue;
+    for (const group of accessGroups) {
+      if (!group) continue;
+      let members = membersByGroup.get(group);
+      if (!members) {
+        members = new Set<string>();
+        membersByGroup.set(group, members);
+      }
+      members.add(modelName);
+    }
+  }
+  return membersByGroup;
+};
+
 export const fetchAllModelDeployments = async (
   accessToken: string,
   userId: string,
   userRole: string,
+  options?: { includeTeamModels?: boolean; suppressToast?: boolean },
 ): Promise<AutoRouterDeployment[]> => {
-  const firstPage: PaginatedModelInfoResponse = await modelInfoCall(
-    accessToken,
-    userId,
-    userRole,
-    1,
-    AUTO_ROUTER_LOOKUP_PAGE_SIZE,
-  );
+  const fetchPage = (page: number): Promise<PaginatedModelInfoResponse> =>
+    options === undefined
+      ? modelInfoCall(accessToken, userId, userRole, page, AUTO_ROUTER_LOOKUP_PAGE_SIZE)
+      : modelInfoCall(
+          accessToken,
+          userId,
+          userRole,
+          page,
+          AUTO_ROUTER_LOOKUP_PAGE_SIZE,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          options,
+        );
+
+  const firstPage = await fetchPage(1);
   const totalPages = firstPage?.total_pages ?? 1;
   const remainingPages = await Promise.all(
-    Array.from({ length: Math.max(0, totalPages - 1) }, (_unused, index) =>
-      modelInfoCall(accessToken, userId, userRole, index + 2, AUTO_ROUTER_LOOKUP_PAGE_SIZE),
-    ),
+    Array.from({ length: Math.max(0, totalPages - 1) }, (_unused, index) => fetchPage(index + 2)),
   );
   return [firstPage, ...remainingPages].flatMap(
     (page: PaginatedModelInfoResponse) => page?.data ?? [],
@@ -249,6 +286,30 @@ export const usePlainChatModelDeployments = (): AutoRouterDeployment[] =>
 
 export const useAutoRouters = (): UseQueryResult<AutoRouterDeployment[], Error> =>
   useDeployments(selectAutoRouterDeployments);
+
+export const useModelAccessGroupMembers = ({ enabled = true }: { enabled?: boolean } = {}): UseQueryResult<
+  ReadonlyMap<string, ReadonlySet<string>>,
+  Error
+> => {
+  const { accessToken, userId, userRole } = useAuthorized();
+  return useQuery<AutoRouterDeployment[], Error, ReadonlyMap<string, ReadonlySet<string>>>({
+    queryKey: modelKeys.list({
+      filters: {
+        scope: "accessGroupMembers",
+        ...(userId && { userId }),
+        ...(userRole && { userRole }),
+      },
+    }),
+    queryFn: async () =>
+      await fetchAllModelDeployments(accessToken!, userId!, userRole!, {
+        includeTeamModels: false,
+        suppressToast: true,
+      }),
+    enabled: enabled && Boolean(accessToken && userId && userRole),
+    select: selectModelAccessGroupMembers,
+    staleTime: AUTO_ROUTER_LIST_STALE_MS,
+  });
+};
 
 export const useInvalidateAutoRouters = (): (() => Promise<void>) => {
   const queryClient = useQueryClient();
