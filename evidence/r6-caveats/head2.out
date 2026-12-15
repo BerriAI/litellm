@@ -1,0 +1,28 @@
+complete_input_dict after: {}
+request_str keeps prompt: True
+tree /home/yucheng_berri_ai/w/lit11195-cav-6ab859e8/litellm/__init__.py skip
+readiness 200
+claude cached plain -> {"id":"chatcmpl-d09cb7ec-5ed6-4d67-947d-390f2fbed12f","created":1797313228,"model":"claude  call_id=dcc22cbc-2a5a-4707-b276-8b8fd230cd43
+claude cached no-log -> {"id":"chatcmpl-e57fd3ca-ecff-4c36-9283-c4f6713cd273","created":1797313228,"model":"claude  call_id=b1b2a9c7-98d4-4fc7-b2e6-6800bba001b8
+claude cached redaction header -> {"id":"chatcmpl-f6cab325-8069-4934-aaf4-29c6ee4c31e6","created":1797313228,"model":"claude  call_id=3c52ec6e-6eac-424c-8fb3-74b64e08338e
+--- what each hook received (prompt = the request's marker)
+claude cached plain: events=5
+    post_api_call  messages_prompt=True raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=False raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    pre_api_call   messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    post_api_call  messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='{"id": "msg_probe", "type": "message", "role": "assistant", '
+    success        messages_prompt=True raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='{"id": "msg_probe", "type": "message", "role": "assistant", '
+    prompt_cache_alert update=Assessed event=hit prefix=CacheablePrefix body_keys=['max_tokens', 'messages', 'model', 'system'] original_response_redacted=False
+claude cached no-log: events=5
+    post_api_call  messages_prompt=False raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=False raw_response='redacted-by-litellm'
+    pre_api_call   messages_prompt=False raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='redacted-by-litellm'
+    post_api_call  messages_prompt=False raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=True raw_response='redacted-by-litellm'
+    success        messages_prompt=False raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=True raw_response='redacted-by-litellm'
+    prompt_cache_alert update=DeploymentReset event=None prefix=Unsupported body_keys=['model'] original_response_redacted=True
+claude cached redaction header: events=5
+    post_api_call  messages_prompt=False raw_request_prompt=False additional_args_prompt=False raw_request_typed_dict_prompt=False raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    pre_api_call   messages_prompt=False raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='<coroutine object AnthropicChatCompletion.completion.<locals'
+    post_api_call  messages_prompt=False raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='{"id": "msg_probe", "type": "message", "role": "assistant", '
+    success        messages_prompt=False raw_request_prompt=True additional_args_prompt=True raw_request_typed_dict_prompt=True raw_response='{"id": "msg_probe", "type": "message", "role": "assistant", '
+    prompt_cache_alert update=Assessed event=hit prefix=CacheablePrefix body_keys=['max_tokens', 'messages', 'model', 'system'] original_response_redacted=False
+leftover proxy processes: 0
+cvm exit=0
