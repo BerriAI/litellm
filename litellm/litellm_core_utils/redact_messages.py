@@ -386,6 +386,22 @@ def _guardrail_information_without_prompt_text(guardrail_information: object) ->
     return [_guardrail_entry_without_prompt_text(entry) for entry in entries]
 
 
+def _scanned_entry_without_prompt_text(entry: object) -> object:
+    stripped: Final = _guardrail_entry_without_prompt_text(entry)
+    fields: Final = _as_mapping(entry)
+    stripped_fields: Final = _as_mapping(stripped)
+    if fields is None or stripped_fields is None or fields.get("guardrail_response") != []:
+        return stripped
+    return {**stripped_fields, "guardrail_response": []}
+
+
+def scanned_guardrail_information_without_prompt_text(guardrail_information: object) -> object:
+    entries: Final = as_object_list(guardrail_information)
+    if entries is None:
+        return _scanned_entry_without_prompt_text(guardrail_information)
+    return [_scanned_entry_without_prompt_text(entry) for entry in entries]
+
+
 def _redact_provider_specific_fields(message: object) -> None:
     if (fields := _as_mapping(getattr(message, "provider_specific_fields", None))) is not None:
         setattr(message, "provider_specific_fields", _redacted_provider_specific_fields(fields))  # noqa: B010  # typed as object

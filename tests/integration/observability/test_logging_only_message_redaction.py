@@ -10,6 +10,7 @@ import yaml
 from _logging_only_scope_support import (
     JSON_OBJECT,
     _call_client,
+    _content_filter_configuration,
     _guardrail_entries,
     _model_armor_configuration,
     _provider_response,
@@ -34,14 +35,17 @@ def _token(_: Request) -> Reply:
     return Reply(body=b'{"access_token":"synthetic-model-armor-token","expires_in":3600,"token_type":"Bearer"}')
 
 
-def _redacted_configuration(tmp_path: Path, identity: str, armor_url: str, token_url: str) -> Path:
-    path: Final = _model_armor_configuration(tmp_path, identity, armor_url, token_url, "input")
+def _with_message_logging_off(path: Path) -> Path:
     config: Final = yaml.safe_load(path.read_text())
     config["litellm_settings"]["turn_off_message_logging"] = True
     config["general_settings"]["store_prompts_in_spend_logs"] = True
     del config["guardrails"][0]["litellm_params"]["logging_only_scope"]
     path.write_text(yaml.safe_dump(config))
     return path
+
+
+def _redacted_configuration(tmp_path: Path, identity: str, armor_url: str, token_url: str) -> Path:
+    return _with_message_logging_off(_model_armor_configuration(tmp_path, identity, armor_url, token_url, "input"))
 
 
 @pytest.mark.parametrize("stream", (False, True), ids=("complete", "stream"))
@@ -89,5 +93,39 @@ def test_logging_only_model_armor_scans_real_call_when_message_logging_is_off(
                     stored: Final = json.dumps(row)
                     assert REDACTED in json.dumps(row["response"]), row
                     assert prompt not in stored and reply not in stored, row
+    finally:
+        delete_scenario(upstream_handle)
+
+
+def test_a_passing_logging_only_content_filter_keeps_its_empty_verdict_when_message_logging_is_off(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    identity: Final = f"logging-only-redacted-pass-{uuid.uuid4().hex}"
+    reply: Final = f"synthetic passing reply {identity}"
+    upstream_handle: Final = register_scenario(identity, _provider_response("chat", identity, reply, False))
+    try:
+        with gateway.scenario() as scenario:
+            model: Final = scenario.model(
+                model="openai/gpt-4o-mini",
+                api_base=f"{upstream_handle.api_base()}/v1",
+                api_key="synthetic-provider-key",
+            )
+            config: Final = _with_message_logging_off(
+                _content_filter_configuration(tmp_path, identity, "input", f"absent-{identity}")
+            )
+            with owned_proxy(gateway, tmp_path, {}, config=config, workers=1) as candidate:
+                prompt: Final = f"synthetic passing prompt {identity}"
+                result: Final = _call_client("openai_sync", "chat", candidate, model, prompt, False, identity)
+                assert (result.status, result.text) == (200, reply), result
+                rows: Final = eventually(
+                    lambda: read_rows('SELECT metadata FROM "LiteLLM_SpendLogs" WHERE model_group=%s', (model,)),
+                    lambda values: len(values) == 1,
+                    seconds=70,
+                )
+                verdicts: Final = tuple(
+                    (entry["guardrail_mode"], entry["guardrail_status"], entry["guardrail_response"])
+                    for entry in _guardrail_entries(object_value(rows[0]))
+                )
+                assert verdicts == (("logging_only", "success", []),) * 2, rows[0]
     finally:
         delete_scenario(upstream_handle)

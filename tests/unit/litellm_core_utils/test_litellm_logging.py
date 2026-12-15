@@ -5250,6 +5250,65 @@ async def test_a_raw_logging_only_scan_emits_guardrail_spans_without_prompt_text
 
 
 @pytest.mark.asyncio
+async def test_a_passing_raw_logging_only_scan_keeps_its_empty_guardrail_response_in_logs_and_spans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.integrations.otel.logger as otel_logger
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.utils import GenericGuardrailAPIInputs
+
+    spans: Final[list[Mapping[str, object]]] = []
+    logged: Final[list[Mapping[str, object]]] = []
+    monkeypatch.setattr(otel_logger, "emit_guardrail_span", spans.append)
+
+    class RecordingLogger(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            logged.append(kwargs)
+
+    class PassingGuardrail(CustomGuardrail):
+        async def apply_guardrail(
+            self,
+            inputs: GenericGuardrailAPIInputs,
+            request_data: dict[str, object],
+            input_type: Literal["request", "response"],
+            logging_obj: object = None,
+        ) -> GenericGuardrailAPIInputs:
+            self.add_standard_logging_guardrail_information_to_request_data(
+                guardrail_json_response=[], request_data=request_data, guardrail_status="success"
+            )
+            return inputs
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "raw prompt"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="passing-guardrail",
+        function_id="passing-guardrail",
+        dynamic_async_success_callbacks=[
+            PassingGuardrail(guardrail_name="pass", default_on=True, event_hook=GuardrailEventHooks.logging_only),
+            RecordingLogger(),
+        ],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    await logging_obj.async_success_handler(
+        result=ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": "raw reply"}, "finish_reason": "stop", "index": 0}]
+        )
+    )
+
+    assert len(logged) == 1
+    verdicts: Final = logged[0]["standard_logging_object"]["guardrail_information"]
+    assert [(entry["guardrail_status"], entry["guardrail_response"]) for entry in verdicts] == [("success", [])] * 2
+    assert [(span["guardrail_status"], span["guardrail_response"]) for span in spans] == [("success", [])] * 2
+
+
+@pytest.mark.asyncio
 async def test_a_logging_only_guardrail_whose_run_check_raises_does_not_stop_redacted_success_logging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
