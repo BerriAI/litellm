@@ -731,7 +731,7 @@ def test_finish_chunk_of_another_choice_leaves_the_role_for_the_first_content_ch
 
     assert [
         (chunk.choices[0].delta.content, chunk.choices[0].delta.role) for chunk in emitted if chunk.choices
-    ] == [("A", "assistant"), (None, None), ("B", "assistant")], emitted
+    ] == [("A", "assistant"), ("", None), ("B", "assistant"), (None, None)], emitted
 
 
 def test_finish_only_stream_keeps_mcp_list_tools_next_to_the_assistant_role(logging_obj: Logging) -> None:
@@ -12267,7 +12267,7 @@ def test_openai_chunk_finishing_two_choices_closes_the_stream_with_the_closing_c
         for choice in chain.from_iterable(chunk.choices for chunk in emitted)
         if choice.finish_reason
     ]
-    assert finished == [(0, {"native_finish_reason": "length_zero"})]
+    assert finished == [(1, {"native_finish_reason": "length_one"}), (0, {"native_finish_reason": "length_zero"})]
 
 
 def test_openai_stream_keeps_the_choice_fields_of_chunks_that_finish_nothing_where_they_are(
@@ -12340,6 +12340,42 @@ def test_openai_stream_with_two_choices_keeps_the_other_choices_reason_on_the_wi
         for choice in chain.from_iterable(chunk.choices for chunk in emitted)
         if choice.get("provider_specific_fields")
     } == {(0, "eos_zero"), (1, "eos_one")}
+
+
+@pytest.mark.parametrize(
+    "finishing_chunks",
+    [
+        pytest.param(((0,), (1,)), id="zero-then-one"),
+        pytest.param(((1,), (0,)), id="one-then-zero"),
+    ],
+)
+def test_openai_stream_with_two_choices_finishes_each_choice_once_with_its_own_reason(
+    logging_obj: Logging, finishing_chunks: tuple[tuple[int, ...], ...]
+) -> None:
+    upstream_reasons: Final = {0: "stop", 1: "length"}
+    emitted: Final = _openai_chat_stream(
+        logging_obj,
+        (
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+                )
+                for index in (0, 1)
+            ),
+            *(
+                _openai_chat_chunk(
+                    [{"index": index, "delta": {}, "finish_reason": upstream_reasons[index]} for index in indices]
+                )
+                for indices in finishing_chunks
+            ),
+        ),
+    )
+
+    assert sorted(
+        (choice.index, choice.finish_reason)
+        for choice in chain.from_iterable(chunk.choices for chunk in emitted)
+        if choice.finish_reason
+    ) == [(0, "stop"), (1, "length")], emitted
 
 
 def _completion_chunk(

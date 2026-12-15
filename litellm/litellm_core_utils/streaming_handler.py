@@ -2152,7 +2152,10 @@ class CustomStreamWrapper:
                     raise Exception(
                         f"{self.custom_llm_provider} raised a streaming error - finish_reason: error, no content string given. Received Chunk={response_obj}"
                     )
-                self.received_finish_reason = response_obj["finish_reason"]
+                if _upstream_choice_index(chunk) == _CLOSING_CHOICE_INDEX:
+                    self.received_finish_reason = response_obj["finish_reason"]
+                else:
+                    response_obj["sibling_finish_reason"] = response_obj["finish_reason"]
             self._record_finishes(chunk)
             if response_obj.get("original_chunk", None) is not None:
                 if hasattr(response_obj["original_chunk"], "id"):
