@@ -75,7 +75,11 @@ def _drain_seconds() -> float:
 
 
 async def flush_accounting_deliveries(
-    writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
+    writer: "DBSpendUpdateWriter",
+    prisma_client: "PrismaClient",
+    proxy_logging_obj: "ProxyLogging",
+    *,
+    only_when_pending: bool = False,
 ) -> None:
     if not _applies_deliveries():
         return
@@ -92,6 +96,8 @@ async def flush_accounting_deliveries(
         clock=time.monotonic,
         drain_deadline=deadline,
     )
+    if only_when_pending and not await repository.has_pending():
+        return
     try:
         await asyncio.wait_for(
             _apply_pending_deliveries(writer, prisma_client, proxy_logging_obj, repository, deadline),

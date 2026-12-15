@@ -29,6 +29,11 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_teams
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
+from litellm.proxy.rust_forward.mode import SUPERVISED_ENV
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
+    capture_spend_logs_ledger_setting,
+    note_spend_logs_delivery_stored,
+)
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -75,6 +80,8 @@ class _Ledger:
     retry_due: bool = False
 
     async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if query.startswith("SELECT EXISTS"):
+            return ({"pending": self.pending},)
         if query.startswith("SELECT delivery_id, attempts"):
             if (
                 not self.pending
@@ -836,6 +843,43 @@ async def test_a_delivery_rejected_for_its_conflict_key_rechecks_the_key_after_i
     assert reads_inside_a_transaction
     assert not any(reads_inside_a_transaction)
     assert destructive_migration_runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pending", [True, False])
+async def test_a_flush_only_when_pending_applies_a_delivery_left_pending_and_otherwise_sends_only_the_check(
+    pending: bool,
+) -> None:
+    ledger: Final = _CountedLedger(pending=pending, unavailable=False)
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        _database_over(ledger),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        only_when_pending=True,
+    )
+
+    assert (ledger.pending, ledger.spend) == (False, 0.25 if pending else 0.0)
+    assert (ledger.statements > 1) is pending, f"sent the database {ledger.statements} statements"
+
+
+@pytest.mark.asyncio
+async def test_a_pod_with_the_ledger_setting_unset_applies_a_delivery_a_pod_of_an_earlier_release_left_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.delenv(SUPERVISED_ENV, raising=False)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    capture_spend_logs_ledger_setting({})()
+    note_spend_logs_delivery_stored()()
+    ledger: Final = _Ledger(pending=True, unavailable=False)
+
+    await DBSpendUpdateWriter(accounting_clock=lambda: 0.0).db_update_spend_transaction_handler(
+        _database_over(ledger), 0, ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+
+    assert (ledger.pending, ledger.spend) == (False, 0.25)
 
 
 @pytest.mark.asyncio

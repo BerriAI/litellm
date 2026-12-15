@@ -61,8 +61,9 @@ def note_spend_logs_delivery_stored() -> Callable[[], None]:
 
 
 def spend_logs_ledger_drains(live_settings: Mapping[str, object], *, behind_rust_gateway: bool) -> bool:
-    """Stored deliveries are applied only by a process with a reason to: the setting is true, the Rust gateway serves
-    requests in front of it, or it stored a delivery itself. Any other process never queries the delivery table."""
+    """Every flush applies stored deliveries in a process with a reason to: the setting is true, the Rust gateway
+    serves requests in front of it, or it stored a delivery itself. Any other process applies them only once it finds
+    one pending, which a pod of an earlier release that stored a delivery for every request can leave behind."""
     return spend_logs_ledger_enabled(live_settings) or behind_rust_gateway or _PROCESS.stored
 
 

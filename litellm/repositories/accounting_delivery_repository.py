@@ -143,6 +143,8 @@ _BACKLOG: Final = """SELECT COUNT(*) FILTER (WHERE state = 'pending') AS pending
         AS oldest_pending_seconds
 FROM "LiteLLM_SpendLogDelivery"
 WHERE state IN ('pending', 'parked')"""
+_ANY_PENDING: Final = """SELECT EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE state = 'pending') AS pending"""
+_PENDING_ROWS: Final = TypeAdapter(tuple[dict[str, bool], ...])
 _STORAGE: Final = """SELECT (SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHERE is_batch) AS batch_count,
     pg_total_relation_size('"LiteLLM_SpendLogDelivery"') AS table_bytes"""
 _UNDECODABLE: Final = """UPDATE "LiteLLM_SpendLogDelivery"
@@ -338,6 +340,10 @@ class AccountingDeliveryRepository:
     async def backlog(self) -> DeliveryBacklog:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
             return DeliveryBacklog.model_validate((await transaction.query_raw(_BACKLOG))[0])
+
+    async def has_pending(self) -> bool:
+        async with self._database.tx(timeout=self._transaction_timeout) as transaction:
+            return _PENDING_ROWS.validate_python(await transaction.query_raw(_ANY_PENDING))[0]["pending"]
 
     async def storage(self) -> DeliveryStorage:
         async with self._database.tx(timeout=self._transaction_timeout) as transaction:
