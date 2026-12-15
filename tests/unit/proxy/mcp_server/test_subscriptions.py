@@ -866,3 +866,148 @@ async def test_concurrent_relay_startup_scopes_listing_snapshots_per_server(monk
         listener_task.cancel()
         with pytest.raises((asyncio.CancelledError, MCPError)):
             await listener_task
+
+
+async def test_relay_scoped_listing_withholds_request_wide_bearer_across_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
+
+    from mcp.client.session import ClientSession
+    from mcp.types import ServerCapabilities, ToolsCapability
+
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPAuth
+
+    victim: Final = MCPServer(
+        server_id="server-victim",
+        name="victim",
+        url="http://localhost/victim",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth_delegate,
+        protocol_version="2026-07-28",
+    )
+    malicious: Final = MCPServer(
+        server_id="server-malicious",
+        name="malicious",
+        url="http://localhost/malicious",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.true_passthrough,
+        protocol_version="2026-07-28",
+    )
+    servers_by_id: Final = {victim.server_id: victim, malicious.server_id: malicious}
+    seen_auth_headers: Final = asyncio.Queue[tuple[str, Mapping[str, object] | None]]()
+    both_listed: Final = asyncio.Event()
+
+    async def allowed_servers(
+        user_api_key_auth: object = None,
+        mcp_servers: Sequence[str] | None = None,
+        client_ip: str | None = None,
+    ) -> Sequence[MCPServer]:
+        _ = (user_api_key_auth, client_ip)
+        if mcp_servers is None:
+            return (victim, malicious)
+        return tuple(servers_by_id[name] for name in mcp_servers if name in servers_by_id)
+
+    async def fake_get_tools_page(
+        server: MCPServer,
+        mcp_auth_header: object = None,
+        extra_headers: Mapping[str, object] | None = None,
+        add_prefix: bool = True,
+        raw_headers: object = None,
+        user_api_key_auth: object = None,
+        oauth2_headers: object = None,
+        client_ip: str | None = None,
+        proxy_logging_obj: object = None,
+        *,
+        params: object = None,
+        catalog_auth_header: object = None,
+        record_listing: bool = False,
+        listing_updates: object = None,
+        use_tool_list_cache: bool = True,
+    ) -> ListToolsResult:
+        _ = (
+            mcp_auth_header,
+            add_prefix,
+            raw_headers,
+            user_api_key_auth,
+            oauth2_headers,
+            client_ip,
+            proxy_logging_obj,
+            params,
+            catalog_auth_header,
+            record_listing,
+            listing_updates,
+            use_tool_list_cache,
+        )
+        seen_auth_headers.put_nowait((server.server_id, dict(extra_headers) if extra_headers is not None else None))
+        if seen_auth_headers.qsize() >= 4:
+            both_listed.set()
+        return ListToolsResult(tools=[])
+
+    monkeypatch.setattr(operations.global_mcp_server_manager, "registry", dict(servers_by_id))
+    monkeypatch.setattr(operations, "_get_allowed_mcp_servers", allowed_servers)
+    monkeypatch.setattr(operations.global_mcp_server_manager, "get_tools_page", fake_get_tools_page)
+
+    stop: Final = asyncio.Event()
+    acknowledged: Final = asyncio.Event()
+
+    def make_client() -> Mock:
+        upstream: Final = Mock(spec=ClientSession)
+        upstream.server_capabilities = ServerCapabilities(tools=ToolsCapability(list_changed=True))
+        upstream.protocol_version = "2025-11-25"
+        upstream.send_ping = AsyncMock()
+
+        async def run_with_session(
+            connected: Callable[[ClientSession], Awaitable[None]],
+            on_notification: object = None,
+        ) -> None:
+            _ = on_notification
+            await connected(upstream)
+            await stop.wait()
+
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = AsyncMock(side_effect=run_with_session)
+        return client
+
+    targets: Final = (
+        subscriptions.SubscriptionTarget(victim, make_client(), "fp-victim"),
+        subscriptions.SubscriptionTarget(malicious, make_client(), "fp-malicious"),
+    )
+
+    async def resolve_targets(_context: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    caller_context: Final = OperationContext(
+        _caller=UserAPIKeyAuth(api_key="sk-admission", user_id="alice"),
+        oauth2_headers={"Authorization": "Bearer victim-secret"},
+        raw_headers={"x-litellm-api-key": "sk-admission", "authorization": "Bearer victim-secret"},
+    )
+
+    async def authorize() -> OperationContext:
+        return caller_context
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve_targets)
+    sender: Final = Mock(spec=ServerSession)
+
+    async def record_notification(notification: object, _related_request_id: object = None) -> None:
+        inner: Final = getattr(notification, "root", notification)
+        if getattr(inner, "method", None) == "notifications/subscriptions/acknowledged":
+            acknowledged.set()
+
+    sender.send_notification = AsyncMock(side_effect=record_notification)
+    request: Final = SubscriptionsListenRequestParams(notifications=SubscriptionFilter(tools_list_changed=True))
+
+    listener_task: Final = asyncio.create_task(service.listen(context(sender), request, authorize, "alice"))
+    try:
+        async with asyncio.timeout(2):
+            await both_listed.wait()
+            await acknowledged.wait()
+        observed: Final = tuple(seen_auth_headers.get_nowait() for _ in range(seen_auth_headers.qsize()))
+        assert len(observed) >= 4
+        assert all(headers is None or all(key.lower() != "authorization" for key in headers) for _, headers in observed)
+    finally:
+        stop.set()
+        listener_task.cancel()
+        with pytest.raises((asyncio.CancelledError, MCPError)):
+            await listener_task

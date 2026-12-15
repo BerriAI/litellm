@@ -292,10 +292,18 @@ class _ListenerBus(InMemorySubscriptionBus):
 
 class _SubscriptionTargets(tuple[SubscriptionTarget, ...]):
     has_refusals: bool
+    scope_servers: tuple[MCPServer, ...]
 
-    def __new__(cls, items: tuple[SubscriptionTarget, ...], *, has_refusals: bool = False) -> "_SubscriptionTargets":
+    def __new__(
+        cls,
+        items: tuple[SubscriptionTarget, ...],
+        *,
+        has_refusals: bool = False,
+        scope_servers: tuple[MCPServer, ...] = (),
+    ) -> "_SubscriptionTargets":
         instance: Final = super().__new__(cls, items)
         instance.has_refusals = has_refusals
+        instance.scope_servers = scope_servers
         return instance
 
 
@@ -347,7 +355,7 @@ async def _targets(context: OperationContext, *, allow_partial_refusal: bool = T
             raise refusals[0]
         if refusals and not allow_partial_refusal:
             raise MCPError(code=-32602, message="Resource subscriptions require exactly one allowed server")
-        return _SubscriptionTargets(targets, has_refusals=bool(refusals))
+        return _SubscriptionTargets(targets, has_refusals=bool(refusals), scope_servers=tuple(authorized))
 
 
 async def _resource_targets(context: OperationContext) -> tuple[SubscriptionTarget, ...]:
@@ -455,8 +463,14 @@ async def _listener_admission(targets: tuple[SubscriptionTarget, ...]) -> AsyncG
     scope: Final = operations._mcp_server_admission_memo.set(  # pyright: ignore[reportPrivateUsage]  # the listener's own catalog refreshes reuse its admission
         {target.server.server_id: asyncio.create_task(_admitted()) for target in targets}
     )
+    scope_servers: Final = (
+        targets.scope_servers
+        if isinstance(targets, _SubscriptionTargets) and targets.scope_servers
+        else tuple(item.server for item in targets)
+    )
     try:
-        yield
+        with operations.shared_mcp_listing(scope_servers):
+            yield
     finally:
         operations._mcp_server_admission_memo.reset(scope)  # pyright: ignore[reportPrivateUsage]  # restore the caller's admission scope
 
