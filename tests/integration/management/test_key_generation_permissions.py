@@ -103,8 +103,6 @@ def test_a_team_admin_asking_for_a_management_key_is_told_it_needs_a_proxy_admin
             "/key/service-account/generate",
             {"team_id": keys.team_id, "allowed_routes": ["management_routes"]},
         ),
-        lambda keys: ("/key/update", {"key": keys.full_access, "allowed_routes": ["management_routes"]}),
-        lambda keys: ("/key/update", {"key": keys.management, "allowed_routes": []}),
         lambda keys: (f"/key/{keys.full_access}/regenerate", {"key_type": "management"}),
         lambda keys: ("/key/regenerate", {"key": keys.full_access, "key_type": "management"}),
     ),
@@ -112,8 +110,6 @@ def test_a_team_admin_asking_for_a_management_key_is_told_it_needs_a_proxy_admin
         "generate_routes",
         "service_account_key_type",
         "service_account_routes",
-        "update_to_management",
-        "update_away_from_management",
         "regenerate_path_key_type",
         "regenerate_body_key_type",
     ),
@@ -129,6 +125,30 @@ def test_every_key_route_tells_a_team_admin_that_management_needs_a_proxy_admin(
         after: Final = _team_key_rows(gateway, keys.team_id)
 
     _assert_told_management_needs_a_proxy_admin(response)
+    assert after == before
+
+
+@pytest.mark.parametrize(
+    "edit",
+    (
+        lambda keys: {"key": keys.full_access, "allowed_routes": ["management_routes"]},
+        lambda keys: {"key": keys.management, "allowed_routes": []},
+        lambda keys: {"key": keys.management, "allowed_routes": ["llm_api_routes"]},
+    ),
+    ids=("full_access_to_management", "management_to_full_access", "management_to_ai_apis"),
+)
+def test_a_team_admin_editing_key_routes_is_told_only_a_proxy_admin_can_without_key_type_advice(
+    gateway: Gateway, edit: Callable[[TeamAdminKeys], dict[str, JsonValue]]
+) -> None:
+    with gateway.scenario() as scenario:
+        keys: Final = _team_admin_keys(scenario)
+        before: Final = _team_key_rows(gateway, keys.team_id)
+        response: Final = gateway.request("POST", "/key/update", edit(keys), key=keys.caller)
+        after: Final = _team_key_rows(gateway, keys.team_id)
+
+    assert response.status_code == 403, response.text
+    assert "Only proxy admins" in response.text, response.text
+    assert "key_type" not in response.text, response.text
     assert after == before
 
 
