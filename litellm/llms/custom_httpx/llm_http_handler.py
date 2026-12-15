@@ -42,7 +42,7 @@ from h2.events import ConnectionTerminated
 from httpx import USE_CLIENT_DEFAULT
 from httpx._types import FileContent
 from openai.types.file_deleted import FileDeleted
-from pydantic import TypeAdapter
+from pydantic import SecretStr, TypeAdapter
 from typing_extensions import ReadOnly
 
 import litellm
@@ -1381,6 +1381,7 @@ class BaseLLMHTTPHandler:
         client: HTTPHandler | AsyncHTTPHandler | None = None,
         provider_config: BaseConfig | None = None,
         shared_session: Optional["ClientSession"] = None,
+        bearer_token: SecretStr | None = None,
     ):
         json_mode: Final[bool] = optional_params.pop("json_mode", False)
         extra_body: Final[Mapping[str, object] | None] = optional_params.pop("extra_body", None)
@@ -1460,6 +1461,9 @@ class BaseLLMHTTPHandler:
             )
             if litellm_params.get("_websearch_interception_converted_stream", False):
                 logging_obj.model_call_details["websearch_interception_converted_stream"] = True
+            if bearer_token is not None:
+                # pre_call retains the headers for callbacks, so only the transport gets this copy.
+                return data, {**signed[0], "Authorization": f"Bearer {bearer_token.get_secret_value()}"}, signed[1]
             return data, signed[0], signed[1]
 
         def dispatch_async(

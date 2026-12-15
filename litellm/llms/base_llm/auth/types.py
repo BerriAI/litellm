@@ -1,15 +1,24 @@
-"""Provider-agnostic types for the RFC 7523 JWT-bearer token exchange engine."""
+"""Provider-agnostic types for the JWT exchange engine."""
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal, Protocol, TypeAlias
 
 import httpx
-from pydantic import SecretStr
+from pydantic import ConfigDict, SecretStr
+
+from litellm.types.llms.base import LiteLLMBaseModel
 
 BodyEncoding: TypeAlias = Literal["json", "form"]
 AssertionReader: TypeAlias = Callable[[str], str | None]
 AssertionSource: TypeAlias = Callable[[], str | None]
+
+
+class TokenExchangeResponse(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+    access_token: str
+    expires_in: int | None = None
+    token_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +44,7 @@ class TokenExchangeSpec:
     cache_key_identity: tuple[str, ...]
     timeout_seconds: float = 30.0
     assertion_source: AssertionSource | None = None
+    response_model: type[TokenExchangeResponse] = TokenExchangeResponse
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +70,7 @@ class InsecureTokenUrl:
 class TokenEndpointError:
     status_code: int
     redacted_body: str
+    retry_after_seconds: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

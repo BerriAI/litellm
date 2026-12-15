@@ -361,6 +361,7 @@ from .llms.openai.transcriptions.handler import OpenAIAudioTranscription
 from .llms.openai.workload_identity import build_openai_client
 from .llms.openai_like.chat.handler import OpenAILikeChatHandler
 from .llms.openai_like.embedding.handler import OpenAILikeEmbeddingHandler
+from .llms.openrouter.wif import get_openrouter_wif_token
 from .llms.ovhcloud.chat.transformation import OVHCloudChatConfig
 from .llms.petals.completion import handler as petals_handler
 from .llms.predibase.chat.handler import PredibaseChatCompletion
@@ -4150,6 +4151,7 @@ def _complete_openrouter(ctx: CompletionDispatchContext) -> _CompletionDispatchR
         custom_llm_provider="openrouter",
         timeout=timeout,
         headers=headers,
+        bearer_token=get_openrouter_wif_token(model=model, api_base=api_base, api_key=api_key, headers=headers),
         encoding=_get_encoding(),
         api_key=api_key,
         logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements

@@ -1,4 +1,4 @@
-"""RFC 7523 JWT-bearer token exchange engine, shared across providers.
+"""JWT exchange engine, shared across providers.
 
 One sync state machine per process: bounded engine-owned entry map, two-tier
 refresh (advisory background refresh + mandatory single-flight), HTTPS pinning,
@@ -16,7 +16,7 @@ import threading
 import time
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
 from math import inf
 from types import MappingProxyType
@@ -45,7 +45,6 @@ from litellm.llms.base_llm.auth.types import (
     TokenExchangeSpec,
     TokenTransportError,
 )
-from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.services import ServiceTypes
 
 if TYPE_CHECKING:
@@ -86,12 +85,6 @@ _REFLECTION_MIN_RUN: Final = 8
 # still lines up against the assertion.
 _CREDENTIAL_CHARS: Final = re.compile(r"[^A-Za-z0-9._~+/=-]")
 _SENTINEL_BODY_MESSAGES: Final = frozenset({_OVERSIZED_BODY_MESSAGE, _NON_OBJECT_BODY_MESSAGE})
-
-
-class _TokenExchangeResponse(LiteLLMBaseModel):
-    access_token: str
-    expires_in: int | None = None
-    token_type: str | None = None
 
 
 _RedactableBody: TypeAlias = Mapping[str, object] | list[object] | str | int | float | bool | None
@@ -947,15 +940,22 @@ class JwtBearerTokenExchangeEngine:
             return TokenTransportError(detail=f"{type(e).__name__}: {e}"[:_REDACTION_CAP])
         if response.status_code == 401:
             return _Unauthorized(response=response, assertion=assertion)
-        return self._parse_response(response, assertion)
+        return self._parse_response(spec, response, assertion)
 
-    def _parse_response(self, response: httpx.Response, assertion: SecretStr) -> ExchangeResult:
+    def _parse_response(
+        self, spec: TokenExchangeSpec, response: httpx.Response, assertion: SecretStr
+    ) -> ExchangeResult:
         if not 200 <= response.status_code < 300:
-            return redact_oauth_error_body(response.status_code, _capped_body_text(response), assertion)
+            error: Final = redact_oauth_error_body(response.status_code, _capped_body_text(response), assertion)
+            if response.status_code == 429 and "retry-after" in response.headers:
+                retry_after: Final = response.headers["retry-after"]
+                if re.fullmatch(r"[0-9]{1,9}", retry_after):
+                    return replace(error, retry_after_seconds=int(retry_after))
+            return error
         if len(response.content) > MAX_RESPONSE_BYTES:
             return MalformedTokenResponse(detail="token response body exceeds the 1 MiB cap")
         try:
-            parsed: Final = _TokenExchangeResponse.model_validate_json(response.content)
+            parsed: Final = spec.response_model.model_validate_json(response.content)
         except ValidationError:
             return MalformedTokenResponse(detail="token response failed RFC 6749 5.1 schema validation")
         if parsed.token_type is not None and parsed.token_type.lower() != "bearer":
