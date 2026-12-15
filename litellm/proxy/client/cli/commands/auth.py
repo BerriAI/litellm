@@ -1250,10 +1250,12 @@ def print_token(ctx: click.Context, otel_headers: bool = False):
 
     Designed to be used as Claude Code's `apiKeyHelper`
     (https://docs.claude.com/en/docs/claude-code/settings): stdout must
-    contain only the token, so all diagnostics go to stderr. A token younger
-    than `LITELLM_CLI_JWT_EXPIRATION_HOURS` (default 24h) is printed without
-    asking the proxy. An older one is checked against the proxy and refused
-    only if the proxy rejects it. A `lite login --pkce`
+    contain only the token, so all diagnostics go to stderr. A token whose
+    expiry the proxy reported at login is printed until that expiry, without
+    asking the proxy. A login with no saved expiry falls back to the client's
+    `LITELLM_CLI_JWT_EXPIRATION_HOURS` (default 24h): a younger token is
+    printed without asking the proxy, and an older one is checked against the
+    proxy and refused only if the proxy rejects it. A `lite login --pkce`
     token renews itself here first, and once a token has expired for good,
     run the same `lite login` command again.
     """
