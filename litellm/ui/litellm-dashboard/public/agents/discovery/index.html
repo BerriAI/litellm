@@ -145,7 +145,7 @@
         return child;
       }
       const time = (stamp) => new Date(stamp).toISOString().slice(0, 19).replace("T", " ") + " UTC";
-      function render({ inventory: scan, registered, database_backed, database_empty }) {
+      function render({ inventory: scan, registered, database_backed, database_empty }, restore) {
         const platform = providers[scan.provider];
         const published = Boolean(scan.active_scan && scan.published_at);
         const scope = [scan.account, scan.project, scan.region].filter(Boolean).join(" · ") || scan.source;
@@ -208,14 +208,9 @@
         const focused = document.activeElement;
         const selected = focused?.dataset?.agentId;
         el("rows").replaceChildren();
-        if (
-          el("detail").open &&
-          (!published ||
-            el("detail").dataset.scope !== scopeId ||
-            !scan.agents.some((agent) => agent.id === el("detail").dataset.agent))
-        ) {
-          el("detail").close();
-        }
+        const detail = el("detail");
+        const match = published && detail.dataset.scope === scopeId && scan.agents.find((a) => a.id === detail.dataset.agent);
+        if (detail.open && !match) detail.close();
         for (const agent of published ? scan.agents : []) {
           function show(event) {
             if (event) el("detail").dataset.trigger = event.currentTarget === name ? "name" : "action";
@@ -236,7 +231,7 @@
             el("detail").dataset.scope = scopeId;
             if (!el("detail").open) el("detail").showModal();
           }
-          if (el("detail").open && el("detail").dataset.agent === agent.id) show();
+          if ((detail.open || restore) && agent === match) show();
           const row = el("rows").insertRow();
           const name = node("button", agent.name, "name");
           const open = node("button", "View details");
@@ -252,7 +247,7 @@
           }
         }
       }
-      async function load() {
+      async function load(restore = false) {
         if (pending || !key) return;
         pending = el("refresh").disabled = true;
         try {
@@ -264,11 +259,12 @@
             redirect: "error",
             cache: "no-store",
           });
+          const reopen = el("detail").open;
           if (!response.ok) el("detail").close();
           if (offset && response.status === 409) {
             offset = 0;
             el("data").hidden = true;
-            setTimeout(load, 0);
+            setTimeout(() => load(reopen), 0);
             return;
           }
           if ([401, 403].includes(response.status)) {
@@ -285,13 +281,15 @@
           if (!response.ok) throw Error();
           const snapshot = await response.json();
           if (offset && (snapshot.inventory.total <= offset || lastScan !== snapshot.inventory.active_scan)) {
+            const open = el("detail").open;
             el("detail").close();
             offset = 0;
-            setTimeout(load, 0);
+            el("data").hidden = true;
+            setTimeout(() => load(open), 0);
             return;
           }
           lastScan = snapshot.inventory.active_scan;
-          render(snapshot);
+          render(snapshot, restore);
           el("login").hidden = el("issue").hidden = true;
           el("data").hidden = el("view").hidden = el("lock").hidden = false;
         } catch (error) {
@@ -332,7 +330,7 @@
       }
       el("prev").onclick = () => move(-25);
       el("next").onclick = () => move(25);
-      el("refresh").onclick = load;
+      el("refresh").onclick = () => load();
       setInterval(() => {
         if (!document.hidden && el("login").hidden) load();
       }, 10000);

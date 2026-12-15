@@ -22,7 +22,7 @@ for (const database_backed of [true, false, undefined]) {
             close() {this.open = false},
             replaceChildren() {},
             insertRow() {
-              return {insertCell() {return {append(node, id) {cells.push(node.value); if (id) assert.equal(id.value, "one")}}}};
+              return {insertCell() {return {append(node, id) {cells.push(node.value); if (id) assert.equal(id.value, inventory.agents[0].id)}}}};
             }
           };
         }
@@ -33,11 +33,17 @@ for (const database_backed of [true, false, undefined]) {
           agents: [{name: "sample", id: "one"}], total: 1,
           active_scan: state === "pending" ? null : "scan", published_at: "2026-01-01T00:00:00Z",
         };
-        const load = runInNewContext(source + "\nload", {
+        let reload;
+        let replies = [];
+        const {load, next} = runInNewContext(source + "\n({load, next: () => {offset = 25; return load()}})", {
           document: {activeElement: active}, el, root: "https://example.org/", URL, providers: {vertex_ai: "Vertex"},
           time: String, text: (id, value) => {el(id).textContent = value},
           key: "test", pending: false, lastScan: null, offset: 0, endpoint: "https://example.org/",
-          fetch: async () => ({ok: true, json: async () => ({inventory, registered, database_backed, database_empty})}),
+          setTimeout: fn => {reload = fn},
+          fetch: async () => {
+            const status = replies.shift() ?? 200;
+            return {status, ok: status === 200, json: async () => ({inventory, registered, database_backed, database_empty})};
+          },
           node(tag, value) {
             const node = {value, dataset: {}, focus() {focused = value}};
             if (value === "View details") action = node;
@@ -62,6 +68,28 @@ for (const database_backed of [true, false, undefined]) {
           await refresh();
           assert.equal(el("detail").open, true, "a new scan should keep the same resource open");
           assert.equal(el("agent-name").textContent, "renamed");
+          for (const status of [409, 200]) {
+            for (const result of ["same", "scope", "missing", "unavailable", "closed"]) {
+              inventory.agents = [{name: "sample", id: "one"}];
+              inventory.source = "demo";
+              inventory.total = 26;
+              await refresh();
+              await next();
+              action.onclick({currentTarget: action});
+              if (result === "closed") el("detail").close();
+              inventory.active_scan += "-next";
+              replies = [status, result === "unavailable" ? 502 : 200];
+              await load();
+              assert.equal(el("detail").open, false);
+              assert.equal(el("data").hidden, true);
+              inventory.source = result === "scope" ? "other" : "demo";
+              inventory.agents = [{name: "updated", id: result === "missing" ? "two" : "one"}];
+              await reload();
+              assert.equal(el("detail").open, result === "same", status + " reset " + result);
+              if (result === "same") assert.equal(el("agent-name").textContent, "updated");
+            }
+          }
+          action.onclick({currentTarget: action});
           inventory.active_scan = "other";
           inventory.source = "other-source";
           await refresh();

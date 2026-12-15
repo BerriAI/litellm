@@ -47,7 +47,7 @@ def upper(values):
     return means[4749]
 
 
-async def compare(api, proxy, pairs):
+async def compare(api, proxy, pairs, *, seconds=12):
     results = []
     for pair in range(pairs):
         obs = {}
@@ -57,11 +57,19 @@ async def compare(api, proxy, pairs):
                 SOURCE, params={"expected_revision": current["revision"]}, json={**DEFINITION, "enabled": active}
             )
             before = response.raise_for_status().json()["active_scan"]
+            rejected = False
             if active and response.json()["published_at"] is not None:
                 sync = await api.post(SOURCE + "/sync")
                 assert sync.status_code in {202, 409}, sync.text
-            obs[active] = await window(proxy, 12)
+                rejected = sync.status_code == 409
+            obs[active] = await window(proxy, seconds)
             after = (await api.get(SOURCE)).raise_for_status().json()["active_scan"]
+            if rejected and before == after:
+                print(
+                    json.dumps({"gate": "not established", "reason": "sync rejected and no new scan observed"}),
+                    flush=True,
+                )
+                raise SystemExit(2)
             assert (before != after) == active, (active, before, after)
         results.append(obs)
         print(json.dumps(obs), flush=True)
